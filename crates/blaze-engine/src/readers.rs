@@ -25,7 +25,7 @@ use core::mem::size_of;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Kind, Name};
 use blaze_hash::{DigestKey, DigestState, Map, MapOpts, digest_word, fold_part};
-use blaze_own::{BTreeMap, SharedAlloc, Vec};
+use blaze_own::{Alloc, BTreeMap, SharedAlloc, Vec};
 
 use crate::engine::{CellId, Plant, SMap, SVec};
 
@@ -95,59 +95,75 @@ impl DigestKey for CompactCell {
     }
 }
 
-/// One sealed compact edge: 8 bytes total `(cell_u32, (reader_u31 << 1) | reads_bit)`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-struct CompactEdge {
-    cell: u32,
-    reader_and_bit: u32,
+/// One sealed compact edge: 8 bytes packed as `u64` = `(cell_u32 << 32) | (reader_u31 << 1) | reads_bit`.
+///
+/// Storing the packed `u64` directly makes `CompactEdge` a built-in `blaze_sort::RadixKey`
+/// (`BYTES = 8`, 1-to-1 order-preserving bijection onto `(cell, reader, reads)`) so
+/// `Paired::finish` runs `O(E)` LSD radix sort via `blaze_sort::sort_in` under `#![forbid(unsafe_code)]`.
+type CompactEdge = u64;
+
+#[inline(always)]
+fn edge_pack(cell: u32, reader: u32, reads: bool) -> CompactEdge {
+    debug_assert!(reader <= MAX_READER_ID);
+    (u64::from(cell) << 32) | (u64::from(reader) << 1) | if reads { 1 } else { 0 }
 }
 
-impl CompactEdge {
-    #[inline(always)]
-    const fn new(cell: u32, reader: u32, reads: bool) -> Self {
-        Self { cell, reader_and_bit: (reader << 1) | if reads { 1 } else { 0 } }
-    }
-
-    #[inline(always)]
-    const fn reader(self) -> u32 {
-        self.reader_and_bit >> 1
-    }
-
-    #[inline(always)]
-    const fn reads(self) -> bool {
-        (self.reader_and_bit & 1) != 0
-    }
-
-    #[inline(always)]
-    const fn pair_key(self) -> (u32, u32) {
-        (self.cell, self.reader_and_bit >> 1)
-    }
+#[inline(always)]
+const fn edge_cell(edge: CompactEdge) -> u32 {
+    let [_, _, _, _, h0, h1, h2, h3] = edge.to_le_bytes();
+    u32::from_le_bytes([h0, h1, h2, h3])
 }
 
-/// One unsealed write in the tail, carrying its insertion `place` so unstable sort keeps the
-/// newest write of each `(cell, reader)` pair last.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-struct TailEdge {
-    cell: u32,
-    reader_and_bit: u32,
-    place: u32,
+#[inline(always)]
+const fn edge_reader(edge: CompactEdge) -> u32 {
+    let [l0, l1, l2, l3, _, _, _, _] = edge.to_le_bytes();
+    u32::from_le_bytes([l0, l1, l2, l3]) >> 1
 }
 
-impl TailEdge {
-    #[inline(always)]
-    const fn pair_key(self) -> (u32, u32) {
-        (self.cell, self.reader_and_bit >> 1)
-    }
+#[inline(always)]
+const fn edge_reads(edge: CompactEdge) -> bool {
+    (edge & 1) != 0
+}
 
-    #[inline(always)]
-    const fn into_compact(self) -> CompactEdge {
-        CompactEdge { cell: self.cell, reader_and_bit: self.reader_and_bit }
-    }
+#[inline(always)]
+const fn edge_pair_key(edge: CompactEdge) -> u64 {
+    edge >> 1
+}
+
+/// One unsealed write in the tail: 12 bytes packed as `(u32, u32, u32)` = `(w0, w1, w2)` whose
+/// built-in `blaze_sort::RadixKey` 96-bit big-endian image `(w0 << 64) | (w1 << 32) | w2`
+/// encodes `(cell: u32, reader_id: u31, place: u32, reads: u1)`:
+/// - `w0` = `cell` (bits 95..=64)
+/// - `w1` = `(reader_id << 1) | (place >> 31)` (bits 63..=32)
+/// - `w2` = `(place << 1) | u32::from(reads)` (bits 31..=0)
+///
+/// This is a 1-to-1 order-preserving bijection for all `cell: u32`, `reader_id <= MAX_READER_ID`,
+/// `place: u32`, and `reads: bool`, strictly preserving `(pair_key, place)` order so
+/// `Paired::seal` runs `O(T)` LSD radix sort via `blaze_sort::sort_in` under `#![forbid(unsafe_code)]`.
+type TailEdge = (u32, u32, u32);
+
+#[inline(always)]
+const fn tail_pack(cell: u32, reader: u32, reads: bool, place: u32) -> TailEdge {
+    debug_assert!(reader <= MAX_READER_ID);
+    let w0 = cell;
+    let w1 = (reader << 1) | (place >> 31);
+    let w2 = (place << 1) | if reads { 1 } else { 0 };
+    (w0, w1, w2)
+}
+
+#[inline(always)]
+fn tail_pair_key(edge: TailEdge) -> u64 {
+    (u64::from(edge.0) << 31) | u64::from(edge.1 >> 1)
+}
+
+#[inline(always)]
+fn tail_into_compact(edge: TailEdge) -> CompactEdge {
+    let reader_and_bit = (edge.1 & !1) | (edge.2 & 1);
+    (u64::from(edge.0) << 32) | u64::from(reader_and_bit)
 }
 
 const _: () = assert!(size_of::<CompactEdge>() == 8);
+const _: () = assert!(size_of::<TailEdge>() == 12);
 
 /// What a reader index holds and has cost: the engine's [`crate::Report::index`], printed in
 /// the profile (read edges held, bytes an edge, allocations a phase).
@@ -245,10 +261,10 @@ impl<'a> ReaderEdits<'a> {
         match &self.repr {
             EditsRepr::Compact { edges, cells, names } => {
                 let edge = *edges.get(index)?;
-                let cc = *cells.get(usize::try_from(edge.cell).unwrap_or(usize::MAX))?;
+                let cc = *cells.get(usize::try_from(edge_cell(edge)).unwrap_or(usize::MAX))?;
                 let definer = *names.get(usize::try_from(cc.of).unwrap_or(usize::MAX))?;
-                let reader = *names.get(usize::try_from(edge.reader()).unwrap_or(usize::MAX))?;
-                Some(((CellId { of: definer, cell: cc.cell }, reader), edge.reads()))
+                let reader = *names.get(usize::try_from(edge_reader(edge)).unwrap_or(usize::MAX))?;
+                Some(((CellId { of: definer, cell: cc.cell }, reader), edge_reads(edge)))
             }
             EditsRepr::Flat(edits) => edits.get(index).copied(),
         }
@@ -263,9 +279,9 @@ impl<'a> ReaderEdits<'a> {
                     cells.binary_search_by(|cc| cc.of.cmp(&of_idx).then_with(|| cc.cell.cmp(&cell.cell))).ok()?,
                 )
                 .ok()?;
-                let from = edges.partition_point(|edge| edge.cell < cell_idx);
+                let from = edges.partition_point(|&edge| edge_cell(edge) < cell_idx);
                 let rest = edges.get(from..)?;
-                let len = rest.partition_point(|edge| edge.cell == cell_idx);
+                let len = rest.partition_point(|&edge| edge_cell(edge) == cell_idx);
                 let slice = rest.get(..len)?;
                 (!slice.is_empty()).then_some(Edits { slice: EditsSlice::Compact { edges: slice, names: names.as_slice() } })
             }
@@ -283,9 +299,9 @@ impl<'a> ReaderEdits<'a> {
     pub fn any_removed_of(&self, kind: Kind) -> bool {
         match &self.repr {
             EditsRepr::Compact { edges, cells, names } => {
-                for edge in edges.iter() {
-                    if !edge.reads()
-                        && let Some(cc) = cells.get(usize::try_from(edge.cell).unwrap_or(usize::MAX))
+                for &edge in edges.iter() {
+                    if !edge_reads(edge)
+                        && let Some(cc) = cells.get(usize::try_from(edge_cell(edge)).unwrap_or(usize::MAX))
                         && let Some(definer) = names.get(usize::try_from(cc.of).unwrap_or(usize::MAX))
                         && definer.kind == kind
                     {
@@ -329,10 +345,10 @@ impl<'a> ReaderEdits<'a> {
                 let mut kept = 0usize;
                 for at in 0..edges.len() {
                     let Some(&edge) = edges.get(at) else { break };
-                    let Some(&cc) = cells.get(usize::try_from(edge.cell).unwrap_or(usize::MAX)) else { continue };
+                    let Some(&cc) = cells.get(usize::try_from(edge_cell(edge)).unwrap_or(usize::MAX)) else { continue };
                     let Some(&definer) = names.get(usize::try_from(cc.of).unwrap_or(usize::MAX)) else { continue };
-                    let Some(&reader) = names.get(usize::try_from(edge.reader()).unwrap_or(usize::MAX)) else { continue };
-                    if keep(CellId { of: definer, cell: cc.cell }, reader, edge.reads())? {
+                    let Some(&reader) = names.get(usize::try_from(edge_reader(edge)).unwrap_or(usize::MAX)) else { continue };
+                    if keep(CellId { of: definer, cell: cc.cell }, reader, edge_reads(edge))? {
                         if let Some(dst) = edges.get_mut(kept) {
                             *dst = edge;
                         }
@@ -362,7 +378,7 @@ impl<'a> ReaderEdits<'a> {
     /// Drops every removal tombstone (`reads == false`), in place (for `Plant::LostReaderTombstone`).
     pub fn retain_added(&mut self) {
         match &mut self.repr {
-            EditsRepr::Compact { edges, .. } => edges.retain(|edge| edge.reads()),
+            EditsRepr::Compact { edges, .. } => edges.retain(|&edge| edge_reads(edge)),
             EditsRepr::Flat(edits) => edits.retain(|(_, added)| *added),
         }
     }
@@ -551,16 +567,16 @@ fn merge_compact_edits<'a>(
     drop(c2);
 
     let remap = |edge: CompactEdge, cm: &[u32], nm: &[u32]| -> CompactEdge {
-        let c = cm.get(usize::try_from(edge.cell).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let r = nm.get(usize::try_from(edge.reader()).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        CompactEdge::new(c, r, edge.reads())
+        let c = cm.get(usize::try_from(edge_cell(edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+        let r = nm.get(usize::try_from(edge_reader(edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+        edge_pack(c, r, edge_reads(edge))
     };
     let mut edges: SVec<'a, CompactEdge> = Vec::with_capacity_in(e1.len().saturating_add(e2.len()), alloc);
     let (mut i, mut j) = (0usize, 0usize);
     while let (Some(&raw_a), Some(&raw_b)) = (e1.get(i), e2.get(j)) {
         let a = remap(raw_a, &c1_map, &n1_map);
         let b = remap(raw_b, &c2_map, &n2_map);
-        match a.pair_key().cmp(&b.pair_key()) {
+        match edge_pair_key(a).cmp(&edge_pair_key(b)) {
             Ordering::Less => {
                 edges.push(a);
                 i += 1;
@@ -607,11 +623,11 @@ impl<'e> Iterator for ReaderEditsIter<'e> {
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
             ReaderEditsIterInner::Compact { edges, cells, names } => {
-                let first = edges.first()?;
-                let cell_idx = first.cell;
+                let first = *edges.first()?;
+                let cell_idx = edge_cell(first);
                 let mut end = 1usize;
-                while let Some(next) = edges.get(end)
-                    && next.cell == cell_idx
+                while let Some(&next) = edges.get(end)
+                    && edge_cell(next) == cell_idx
                 {
                     end += 1;
                 }
@@ -678,8 +694,8 @@ impl<'e> Edits<'e> {
         match self.slice {
             EditsSlice::Compact { edges, names } => {
                 let nr = u32::try_from(names.binary_search(reader).ok()?).ok()?;
-                let at = edges.binary_search_by_key(&nr, |edge| edge.reader()).ok()?;
-                edges.get(at).map(|edge| edge.reads())
+                let at = edges.binary_search_by_key(&nr, |&edge| edge_reader(edge)).ok()?;
+                edges.get(at).map(|&edge| edge_reads(edge))
             }
             EditsSlice::Flat(edits) => {
                 let at = edits.binary_search_by_key(reader, |((_, r), _)| *r).ok()?;
@@ -704,8 +720,8 @@ impl Iterator for EditsIter<'_> {
         let item = match self.slice {
             EditsSlice::Compact { edges, names } => {
                 let edge = *edges.get(self.at)?;
-                let reader = *names.get(usize::try_from(edge.reader()).unwrap_or(usize::MAX))?;
-                (reader, edge.reads())
+                let reader = *names.get(usize::try_from(edge_reader(edge)).unwrap_or(usize::MAX))?;
+                (reader, edge_reads(edge))
             }
             EditsSlice::Flat(edits) => {
                 let ((_, reader), reads) = *edits.get(self.at)?;
@@ -823,13 +839,24 @@ impl<'a> Paired<'a> {
             return;
         }
         self.seals = self.seals.saturating_add(1);
-        self.tail.sort_unstable_by(|a, b| a.pair_key().cmp(&b.pair_key()).then(a.place.cmp(&b.place)));
-        let unique = 1 + self.tail.windows(2).filter(|pair| pair.first().map(|e| e.pair_key()) != pair.get(1).map(|e| e.pair_key())).count();
+        // LSD radix sort on 12-byte `(u32, u32, u32)` keys (`O(T)` vs `O(T log T)` comparison sort),
+        // skipping unchanged upper bytes of `(cell, reader_id, place, reads)`.
+        if self.tail.len() >= blaze_sort::LSD_FROM {
+            self.allocations += 1;
+        }
+        if let Err(failure) = blaze_sort::sort_in(Alloc::from(self.alloc), &mut self.tail) {
+            panic!("blaze_engine::readers::Paired::seal: {failure}");
+        }
+        let unique = 1 + self
+            .tail
+            .windows(2)
+            .filter(|pair| pair.first().map(|&e| tail_pair_key(e)) != pair.get(1).map(|&e| tail_pair_key(e)))
+            .count();
         let mut run: SVec<'a, CompactEdge> = Vec::with_capacity_in(unique, self.alloc);
         self.allocations += 1;
-        for group in self.tail.chunk_by(|a, b| a.pair_key() == b.pair_key()) {
+        for group in self.tail.chunk_by(|&a, &b| tail_pair_key(a) == tail_pair_key(b)) {
             if let Some(&newest) = group.last() {
-                run.push(newest.into_compact());
+                run.push(tail_into_compact(newest));
             }
         }
         self.tail.clear();
@@ -860,7 +887,7 @@ fn merge_compact_runs<'a>(older: &[CompactEdge], newer: &[CompactEdge], alloc: S
     let mut out: SVec<'a, CompactEdge> = Vec::with_capacity_in(older.len().saturating_add(newer.len()), alloc);
     let (mut i, mut j) = (0usize, 0usize);
     while let (Some(&a), Some(&b)) = (older.get(i), newer.get(j)) {
-        match a.pair_key().cmp(&b.pair_key()) {
+        match edge_pair_key(a).cmp(&edge_pair_key(b)) {
             Ordering::Less => {
                 out.push(a);
                 i += 1;
@@ -936,9 +963,8 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         let cell = self.intern_cell(id);
         let reader_id = self.intern_name(reader);
         let place = u32::try_from(self.tail.len()).unwrap_or(u32::MAX);
-        let edge = CompactEdge::new(cell, reader_id, reads);
         let had = self.tail.capacity();
-        self.tail.push(TailEdge { cell: edge.cell, reader_and_bit: edge.reader_and_bit, place });
+        self.tail.push(tail_pack(cell, reader_id, reads, place));
         self.allocations += u64::from(self.tail.capacity() != had);
         self.writes += 1;
     }
@@ -953,12 +979,12 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         scratch.clear();
         let had = scratch.capacity();
         for (age, run) in (0u64..).zip(runs.iter()) {
-            let from = run.partition_point(|edge| edge.cell < cell_id);
+            let from = run.partition_point(|&edge| edge_cell(edge) < cell_id);
             for &edge in run.get(from..).unwrap_or(&[]) {
-                if edge.cell != cell_id {
+                if edge_cell(edge) != cell_id {
                     break;
                 }
-                scratch.push((edge.reader(), age, edge.reads()));
+                scratch.push((edge_reader(edge), age, edge_reads(edge)));
             }
         }
         *allocations += u64::from(scratch.capacity() != had);
@@ -983,7 +1009,7 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
 
     fn finish(mut self, alloc: SharedAlloc<'a>) -> ReaderEdits<'a> {
         self.seal();
-        let Paired { names, name_map, cells, cell_map, mut runs, tail, scratch, .. } = self;
+        let Paired { names, name_map, mut cells, cell_map, mut runs, tail, scratch, .. } = self;
         drop(name_map);
         drop(cell_map);
         drop(tail);
@@ -1028,29 +1054,42 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         drop(name_order);
         drop(names);
 
+        // Remap each cell's owner to its canonical `name_rank` once, then LSD radix-partition
+        // `cell_order` by `of: u32` (`O(C)`) and sort each same-owner run by `cell`.
+        for cc in cells.iter_mut() {
+            cc.of = name_rank.get(usize::try_from(cc.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+        }
         let mut cell_order: SVec<'a, u32> = Vec::with_capacity_in(cells.len(), alloc);
         for i in 0..cells.len() {
             cell_order.push(u32::try_from(i).unwrap_or(u32::MAX));
         }
-        cell_order.sort_unstable_by(|&a, &b| {
-            let ca = cells.get(usize::try_from(a).unwrap_or(usize::MAX));
-            let cb = cells.get(usize::try_from(b).unwrap_or(usize::MAX));
-            match (ca, cb) {
-                (Some(ca), Some(cb)) => {
-                    let ra = name_rank.get(usize::try_from(ca.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-                    let rb = name_rank.get(usize::try_from(cb.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-                    ra.cmp(&rb).then_with(|| ca.cell.cmp(&cb.cell))
-                }
-                _ => Ordering::Equal,
+        if let Err(failure) = blaze_sort::sort_by_key_in(Alloc::from(alloc), &mut cell_order, |&id| {
+            cells.get(usize::try_from(id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of)
+        }) {
+            panic!("blaze_engine::readers::Paired::finish (cell_order): {failure}");
+        }
+        let mut start = 0usize;
+        while let Some(&first_id) = cell_order.get(start) {
+            let group_of = cells.get(usize::try_from(first_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of);
+            let mut end = start + 1;
+            while let Some(&next_id) = cell_order.get(end)
+                && cells.get(usize::try_from(next_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of) == group_of
+            {
+                end += 1;
             }
-        });
+            if end - start > 1
+                && let Some(group) = cell_order.get_mut(start..end)
+            {
+                group.sort_unstable_by_key(|&id| cells.get(usize::try_from(id).unwrap_or(usize::MAX)).map(|cc| cc.cell));
+            }
+            start = end;
+        }
         let mut sorted_cells: SVec<'a, CompactCell> = Vec::with_capacity_in(cells.len(), alloc);
         let mut cell_rank: SVec<'a, u32> = Vec::from_elem_in(0u32, cells.len(), alloc);
         for (rank, &id) in cell_order.iter().enumerate() {
             let idx = usize::try_from(id).unwrap_or(usize::MAX);
             if let Some(&cc) = cells.get(idx) {
-                let of = name_rank.get(usize::try_from(cc.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-                sorted_cells.push(CompactCell { of, cell: cc.cell });
+                sorted_cells.push(cc);
             }
             if let Some(slot) = cell_rank.get_mut(idx) {
                 *slot = u32::try_from(rank).unwrap_or(u32::MAX);
@@ -1060,14 +1099,17 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         drop(cells);
 
         for edge in merged.iter_mut() {
-            let cr = cell_rank.get(usize::try_from(edge.cell).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-            let nr = name_rank.get(usize::try_from(edge.reader()).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-            edge.cell = cr;
-            edge.reader_and_bit = (nr << 1) | u32::from(edge.reads());
+            let cr = cell_rank.get(usize::try_from(edge_cell(*edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+            let nr = name_rank.get(usize::try_from(edge_reader(*edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+            *edge = edge_pack(cr, nr, edge_reads(*edge));
         }
         drop(cell_rank);
         drop(name_rank);
-        merged.sort_unstable_by_key(|edge| (u64::from(edge.cell) << 32) | u64::from(edge.reader_and_bit));
+        // LSD radix sort on 8-byte `u64` keys (`O(E)` vs `O(E log E)` comparison sort), skipping
+        // unchanged upper bytes of `cell` and `reader_and_bit`.
+        if let Err(failure) = blaze_sort::sort_in(Alloc::from(alloc), &mut merged) {
+            panic!("blaze_engine::readers::Paired::finish (merged): {failure}");
+        }
 
         ReaderEdits {
             repr: EditsRepr::Compact {
@@ -1358,5 +1400,160 @@ mod compact_reader_edits_tests {
         assert_eq!(merged_cf.len(), 4);
         assert_eq!(merged_cf.edits_of(c2).and_then(|d| d.get(&r0)), Some(true));
         assert_eq!(merged_cf.edits_of(c2).and_then(|d| d.get(&r2)), Some(true));
+    }
+
+    fn tail_unpack(edge: TailEdge) -> (u32, u32, u32, bool) {
+        let cell = edge.0;
+        let reader = edge.1 >> 1;
+        let place = ((edge.1 & 1) << 31) | (edge.2 >> 1);
+        let reads = (edge.2 & 1) != 0;
+        (cell, reader, place, reads)
+    }
+
+    #[test]
+    fn radix_sort_tail_and_compact_edge_boundary_and_equivalence() {
+        let alloc = blaze_own::testing::heap().shared();
+        let cells = [0u32, 1, 255, 256, 65_535, 65_536, u32::MAX - 1, u32::MAX];
+        let readers = [0u32, 1, 127, 128, 0x3FFF_FFFF, MAX_READER_ID - 1, MAX_READER_ID];
+        let places = [0u32, 1, 0x7FFF_FFFE, 0x7FFF_FFFF, 0x8000_0000, u32::MAX - 1, u32::MAX];
+
+        // 1. Exact round-trip and boundary ordering for `TailEdge` and `CompactEdge`.
+        let mut raw_tail: SVec<'_, (u32, u32, u32, bool)> = Vec::new_in(alloc);
+        let mut packed_tail: SVec<'_, TailEdge> = Vec::new_in(alloc);
+        let mut raw_compact: SVec<'_, (u32, u32, bool)> = Vec::new_in(alloc);
+        let mut packed_compact: SVec<'_, CompactEdge> = Vec::new_in(alloc);
+
+        // Push in scrambled order plus >= 8,192 synthetic records to force the LSD radix kernel.
+        for &c in cells.iter().rev() {
+            for &r in readers.iter().rev() {
+                for &p in places.iter().rev() {
+                    for reads in [true, false] {
+                        let t = tail_pack(c, r, reads, p);
+                        assert_eq!(tail_unpack(t), (c, r, p, reads));
+                        let ce = tail_into_compact(t);
+                        assert_eq!((edge_cell(ce), edge_reader(ce), edge_reads(ce)), (c, r, reads));
+                        assert_eq!(tail_pair_key(t), edge_pair_key(ce));
+                        raw_tail.push((c, r, p, reads));
+                        packed_tail.push(t);
+                    }
+                }
+                for reads in [true, false] {
+                    raw_compact.push((c, r, reads));
+                    packed_compact.push(edge_pack(c, r, reads));
+                }
+            }
+        }
+        for i in 0..8_192u32 {
+            let c = i.wrapping_mul(2_654_435_761);
+            let r = i.wrapping_mul(1_597_334_677) & MAX_READER_ID;
+            let p = i.wrapping_mul(2_246_822_519);
+            let reads = (i & 1) != 0;
+            raw_tail.push((c, r, p, reads));
+            packed_tail.push(tail_pack(c, r, reads, p));
+            raw_compact.push((c, r, reads));
+            packed_compact.push(edge_pack(c, r, reads));
+        }
+
+        raw_tail.sort_unstable();
+        blaze_sort::sort_in(Alloc::from(alloc), &mut packed_tail).expect("tail radix sort");
+        assert_eq!(packed_tail.len(), raw_tail.len());
+        for (&got, &want) in packed_tail.iter().zip(raw_tail.iter()) {
+            assert_eq!(tail_unpack(got), want);
+        }
+
+        raw_compact.sort_unstable();
+        blaze_sort::sort_in(Alloc::from(alloc), &mut packed_compact).expect("compact radix sort");
+        assert_eq!(packed_compact.len(), raw_compact.len());
+        for (&got, &want) in packed_compact.iter().zip(raw_compact.iter()) {
+            assert_eq!((edge_cell(got), edge_reader(got), edge_reads(got)), want);
+        }
+    }
+
+    #[test]
+    fn paired_seal_and_finish_radix_matches_reference_csr() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut paired = Paired::new_in(alloc, Plant::None);
+        let mut mapped = Mapped::new_in(alloc, Plant::None);
+        let mut scratch = Vec::new_in(alloc);
+
+        // 12,000 writes (> LSD_FROM * d^2) with multi-cell definers, single-cell definers,
+        // duplicate pairs in the same tail with alternating add/remove bits, and multiple seals.
+        paired.reserve(12_000);
+        for i in 0..12_000u32 {
+            let owner = if i % 5 == 0 { 10_000 + i } else { i % 97 };
+            let tag = i % 131;
+            let kind = match i % 4 {
+                0 => Kind::Signature,
+                1 => Kind::Given,
+                2 => Kind::Code,
+                _ => Kind::BodyCheck,
+            };
+            let cell = mk_cell(kind, owner, tag);
+            let reader = mk_name(Kind::BodyCheck, (i.wrapping_mul(37)) % 251);
+            let reads = (i % 3) != 0;
+            paired.write(cell, reader, reads);
+            mapped.write(cell, reader, reads);
+            // Duplicate write of the same pair in the same tail with opposite bit (newest must win).
+            if i % 11 == 0 {
+                paired.write(cell, reader, !reads);
+                mapped.write(cell, reader, !reads);
+            }
+            if i == 5_999 {
+                paired.edits_of(cell, &mut scratch);
+            }
+        }
+
+        let compact = paired.finish(alloc);
+        let flat = mapped.finish(alloc);
+        assert!(compact.pairs().eq(flat.pairs()), "radix-sorted Paired::finish must match Mapped::finish");
+
+        // Feed both into `Readers` CSR and verify byte-for-byte identical CSR structure.
+        let mut csr_compact = crate::engine::Readers::new_in(alloc);
+        let mut csr_flat = crate::engine::Readers::new_in(alloc);
+        csr_compact.apply_edits(&compact);
+        csr_flat.apply_edits(&flat);
+        assert_eq!(csr_compact, csr_flat, "CSR built from radix-sorted Paired::finish must match reference");
+    }
+
+    #[test]
+    fn control_tail_radix_pack_bug_is_caught() {
+        use blaze_sim::{Broke, Config as SimConfig, Tape, control};
+        use crate::sim::oracle;
+
+        let alloc = blaze_own::testing::heap().shared();
+        const MISMATCH: &str = "tail radix order differs from reference";
+        control(SimConfig::cases(32), false, true, MISMATCH, |tape: &Tape, drop_place_msb: bool| -> Result<(), Broke> {
+            let mut raw: SVec<'_, (u32, u32, u32, bool)> = Vec::new_in(alloc);
+            let mut packed: SVec<'_, TailEdge> = Vec::new_in(alloc);
+            let n = 16 + tape.below(64, "entries");
+            for i in 0..n {
+                let c = u32::try_from(tape.below(4, "cell")).unwrap_or(0);
+                let r = u32::try_from(tape.below(4, "reader")).unwrap_or(0);
+                let p = if tape.coin("high place bit") {
+                    0x8000_0000u32 | u32::try_from(i).unwrap_or(0)
+                } else {
+                    u32::try_from(i).unwrap_or(0)
+                };
+                let reads = tape.coin("reads");
+                raw.push((c, r, p, reads));
+                let mut edge = tail_pack(c, r, reads, p);
+                if drop_place_msb {
+                    // Planted bug: drop bit 31 of `place` from `w1`, breaking ordering across 2^31.
+                    edge.1 &= !1;
+                }
+                packed.push(edge);
+            }
+            raw.sort_unstable();
+            blaze_sort::sort_in(Alloc::from(alloc), &mut packed).expect("radix sort");
+            for (&got, &want) in packed.iter().zip(raw.iter()) {
+                let got_pair_reads = (got.0, got.1 >> 1, (got.2 & 1) != 0);
+                let want_pair_reads = (want.0, want.1, want.3);
+                oracle(
+                    got_pair_reads == want_pair_reads && tail_unpack(got) == want,
+                    || std::format!("{MISMATCH}: got {:?}, want {:?}", tail_unpack(got), want),
+                )?;
+            }
+            Ok(())
+        });
     }
 }

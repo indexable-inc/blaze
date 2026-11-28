@@ -327,7 +327,7 @@ pub struct ArenaVec<'id, T, I: LenIdx = u16> {
     off: u32,
     len: I,
     cap: I,
-    _brand: Brand<'id>,
+    _brand: PhantomData<Brand<'id>>,
     _owns: PhantomData<T>,
 }
 
@@ -345,7 +345,7 @@ impl<'id, T, I: LenIdx> ArenaVec<'id, T, I> {
             off: 0,
             len: I::ZERO,
             cap: if is_zst::<T>() { I::MAX } else { I::ZERO },
-            _brand: Brand::PHANTOM,
+            _brand: PhantomData,
             _owns: PhantomData,
         }
     }

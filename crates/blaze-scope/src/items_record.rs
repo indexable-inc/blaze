@@ -3845,7 +3845,7 @@ mod twins {
             for row in krate.values.iter() {
                 match record.attr_value(row.item, row.attr).expect("read attr value").expect("present") {
                     Ok(s) if s.len() > 240 => ok_long += 1,
-                    Err(w) if w.len() > 240 => err_long += 1,
+                    Err(crate::attr_values::RowRefusal::Recorded(w)) if w.len() > 240 => err_long += 1,
                     other => panic!("unexpected attr value round-trip: {other:?}"),
                 }
             }

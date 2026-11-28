@@ -948,3 +948,68 @@ fn overloaded_deref_on_freeze_const_is_promoted() {
         assert!(c.promoted.is_empty(), "`&*local` must NOT be promoted: {:?}", c.promoted);
     }
 }
+
+/// Memoization & `O(1)` `expr_def` regression: repeated shared DAG types in a promotion-heavy body
+/// (both `Freeze` and `!Freeze` / `Drop` nested structs reused across many borrows) produce the
+/// exact right promotion decisions.
+#[test]
+fn memoized_freeze_without_drop_handles_shared_dag_and_many_consts() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, [].into(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let freeze = fx.tr("Freeze", 1, [].into(), &[]);
+    fx.auto(freeze);
+    fx.lang(LangItem::Freeze, freeze);
+    let drop_tr = fx.tr("Drop", 1, [].into(), &[]);
+    fx.lang(LangItem::Drop, drop_tr);
+
+    let u64_ = fx.ty(PNode::Uint(UintTy::U64));
+    let p0 = fx.param(0);
+    let uc = fx.strukt("UnsafeCell", 1, &[("value", p0)]);
+    let uc_p0 = fx.adt(uc, &[p0]);
+    let neg_uc = fx.imp("!Freeze for UnsafeCell<T>", 1, uc_p0, Some((freeze, &[])), &[], [].into());
+    fx.set_polarity(neg_uc, ImplPolarity::Negative);
+    let uc_u64 = fx.adt(uc, &[u64_]);
+
+    // Deep shared diamond DAG of `Freeze` structs: L0 -> L1 (2x L0) -> L2 (2x L1) -> L3 (2x L2).
+    let l0 = fx.strukt("L0", 0, &[("a", u64_), ("b", u64_)]);
+    let l0_ty = fx.adt(l0, &[]);
+    let l1 = fx.strukt("L1", 0, &[("x", l0_ty), ("y", l0_ty)]);
+    let l1_ty = fx.adt(l1, &[]);
+    let l2 = fx.strukt("L2", 0, &[("x", l1_ty), ("y", l1_ty)]);
+    let l2_ty = fx.adt(l2, &[]);
+    let l3 = fx.strukt("L3", 0, &[("x", l2_ty), ("y", l2_ty)]);
+    let l3_ty = fx.adt(l3, &[]);
+    fx.konst("CLEAN_DAG", l3_ty);
+
+    // Dirty DAG sharing `L2` on one branch and `UnsafeCell<u64>` on the other.
+    let dirty = fx.strukt("DirtyDag", 0, &[("clean", l2_ty), ("cell", uc_u64)]);
+    let dirty_ty = fx.adt(dirty, &[]);
+    fx.konst("DIRTY_DAG", dirty_ty);
+
+    let unit = fx.unit();
+    let f = fx.func("f", 0, &[], unit, [].into());
+    fx.finish();
+
+    let mut bb = Bb::new();
+    let pairs = core::array::from_fn::<_, 32, _>(|_| {
+        let c = bb.path(&["CLEAN_DAG"]);
+        let r = bb.borrow(Mutbl::Not, c);
+        let s1 = bb.semi(r);
+        let d = bb.path(&["DIRTY_DAG"]);
+        let rd = bb.borrow(Mutbl::Not, d);
+        let s2 = bb.semi(rd);
+        (r, [s1, s2])
+    });
+    let mut expected_promoted = pairs.map(|(r, _)| r);
+    let stmts: [_; 64] = core::array::from_fn(|i| pairs[i / 2].1[i % 2]);
+    let root = bb.block(&stmts, None);
+    let c = check_body(&fx, &bb, f, root, Plant::None, InferPlant::None);
+    assert!(c.diags.is_empty(), "{:?}", c.diags);
+    expected_promoted.sort_unstable_by_key(|e| e.0);
+    assert_eq!(
+        &c.promoted[..],
+        &expected_promoted[..],
+        "all 32 CLEAN_DAG borrows promoted, all 32 DIRTY_DAG borrows rejected"
+    );
+}

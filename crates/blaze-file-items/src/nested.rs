@@ -2764,6 +2764,1364 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
     out
 }
 
+/// Whether expanding a macro definition can emit a textual-scope entry
+/// (`macro_rules!` / `#[macro_export] macro_rules!`, `#[macro_use] mod`, or an unknown
+/// item-position macro call) into the calling fragment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TextualEffect {
+    /// Provably cannot emit `macro_rules!`, `#[macro_use] mod`, or any unknown item-level
+    /// macro call into the calling fragment regardless of call arguments.
+    Never,
+    /// Definition template itself emits nothing textual, but transcribes `:item`, `:stmt`,
+    /// `:tt`, or matched `#[$attr:meta]` metavariables at item position (e.g. `cfg_if!`,
+    /// `libc`'s `s_no_extra_traits!` / `f!`). Safe to skip in `Cells::textual` iff
+    /// `!call_input_may_emit_textual(call_input)`.
+    IfInputMay,
+    /// May emit `macro_rules!`, `#[macro_use] mod`, or invoke an unknown macro at item position.
+    Always,
+}
+
+impl TextualEffect {
+    #[inline]
+    pub const fn join(self, other: TextualEffect) -> TextualEffect {
+        match (self, other) {
+            (TextualEffect::Always, _) | (_, TextualEffect::Always) => TextualEffect::Always,
+            (TextualEffect::IfInputMay, _) | (_, TextualEffect::IfInputMay) => TextualEffect::IfInputMay,
+            (TextualEffect::Never, TextualEffect::Never) => TextualEffect::Never,
+        }
+    }
+}
+
+/// Known leaf built-in function-like macros (sorted for binary search): each expands solely
+/// to a literal, `bool`, `Option<&'static str>`, or empty diagnostic and can NEVER emit a
+/// `macro_rules!`, `#[macro_use] mod`, or nested macro call (`Slot::Call`).
+///
+/// Explicitly excludes `assert`, `panic`, `unreachable` (which expand to `$crate::panic::*!`)
+/// and `assert_eq`, `debug_assert`, `todo`, `unimplemented`, `format_args` (which are
+/// `macro_rules!` or take arbitrary expressions).
+const NON_TEXTUAL_BUILTINS: [&str; 13] = [
+    "cfg",
+    "column",
+    "compile_error",
+    "concat",
+    "concat_bytes",
+    "env",
+    "file",
+    "include_bytes",
+    "include_str",
+    "line",
+    "module_path",
+    "option_env",
+    "stringify",
+];
+
+/// Whether `name` is a known built-in function-like macro that can never emit textual-scope
+/// entries (`macro_rules!`, `#[macro_use] mod`, or item-level macro calls).
+pub fn is_non_textual_builtin(name: &str) -> bool {
+    NON_TEXTUAL_BUILTINS.binary_search(&name).is_ok()
+}
+
+/// One-segment attributes that are inert/non-textual at item position (sorted for binary
+/// search): excludes `macro_use`, `macro_export`, `macro_escape`, `cfg_attr`, `unsafe`,
+/// `global_allocator`, `derive`, `derive_const`, `cfg_eval`, and `define_opaque`.
+const TEXTUAL_INERT_ATTRS: [&str; 77] = [
+    "align",
+    "allow",
+    "allow_internal_unsafe",
+    "allow_internal_unstable",
+    "automatically_derived",
+    "bench",
+    "cfg",
+    "cold",
+    "collapse_debuginfo",
+    "const_continue",
+    "const_trait",
+    "coroutine",
+    "coverage",
+    "crate_name",
+    "crate_type",
+    "custom_mir",
+    "debugger_visualizer",
+    "deny",
+    "deprecated",
+    "do_not_recommend",
+    "doc",
+    "expect",
+    "export_name",
+    "feature",
+    "ffi_const",
+    "ffi_pure",
+    "forbid",
+    "fundamental",
+    "ignore",
+    "inline",
+    "instruction_set",
+    "lang",
+    "link",
+    "link_name",
+    "link_ordinal",
+    "link_section",
+    "linkage",
+    "loop_match",
+    "marker",
+    "may_dangle",
+    "must_not_suspend",
+    "must_use",
+    "naked",
+    "no_builtins",
+    "no_core",
+    "no_implicit_prelude",
+    "no_link",
+    "no_main",
+    "no_mangle",
+    "no_std",
+    "non_exhaustive",
+    "omit_gdb_pretty_printer_section",
+    "optimize",
+    "panic_handler",
+    "patchable_function_entry",
+    "path",
+    "prelude_import",
+    "proc_macro",
+    "proc_macro_attribute",
+    "proc_macro_derive",
+    "recursion_limit",
+    "register_tool",
+    "repr",
+    "sanitize",
+    "should_panic",
+    "stable",
+    "target_feature",
+    "test",
+    "thread_local",
+    "track_caller",
+    "type_const",
+    "type_length_limit",
+    "unstable",
+    "unstable_feature_bound",
+    "used",
+    "warn",
+    "windows_subsystem",
+];
+
+/// Built-in derive macros whose fully-qualified `::core::...` / `::std::...` paths only emit
+/// `impl` blocks and never `macro_rules!` or `#[macro_use] mod` (sorted for binary search).
+const BUILTIN_DERIVES: [&str; 9] = ["Clone", "Copy", "Debug", "Default", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd"];
+
+const MAX_TEXTUAL_METAS: usize = 64;
+const MAX_TEXTUAL_DEPTH: usize = 64;
+const MAX_ATTR_DEPTH: usize = 16;
+
+#[inline]
+fn unraw_ident(w: &str) -> &str {
+    w.strip_prefix("r#").unwrap_or(w)
+}
+
+#[inline]
+fn is_trivia(kind: TokenKind) -> bool {
+    matches!(kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. })
+}
+
+#[inline]
+fn is_textual_forbidden_ident(w: &str) -> bool {
+    matches!(unraw_ident(w), "macro_rules" | "macro_use" | "macro_escape")
+}
+
+/// Returns the next non-trivia token `(kind, start, end)` starting at byte `*cursor` in `text`,
+/// advancing `*cursor` past it. Returns `None` on EOF or overflow.
+fn next_non_trivia(text: &str, cursor: &mut usize) -> Option<(TokenKind, usize, usize)> {
+    let rest = text.get(*cursor..)?;
+    let mut off = 0usize;
+    for tok in tokenize(rest, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let len = usize::try_from(tok.len).ok()?;
+        let start = *cursor + off;
+        let end = start.checked_add(len)?;
+        off += len;
+        if !is_trivia(tok.kind) {
+            *cursor = end;
+            return Some((tok.kind, start, end));
+        }
+    }
+    *cursor = text.len();
+    None
+}
+
+/// Given `*cursor` positioned immediately after an opening delimiter whose matching close token
+/// is `close`, advances `*cursor` past the matching close delimiter and returns `(inner_start,
+/// inner_end)` on success, or `None` if unbalanced or exceeding `MAX_TEXTUAL_DEPTH`.
+fn skip_balanced_delim(text: &str, cursor: &mut usize, open_close: TokenKind) -> Option<(usize, usize)> {
+    let inner_start = *cursor;
+    let mut stack = [TokenKind::CloseParen; MAX_TEXTUAL_DEPTH];
+    let mut sp = 1usize;
+    *stack.get_mut(0)? = open_close;
+    let rest = text.get(*cursor..)?;
+    let mut off = 0usize;
+    for tok in tokenize(rest, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let len = usize::try_from(tok.len).ok()?;
+        let tok_start = *cursor + off;
+        let tok_end = tok_start.checked_add(len)?;
+        off += len;
+        match tok.kind {
+            TokenKind::OpenParen => {
+                *stack.get_mut(sp)? = TokenKind::CloseParen;
+                sp += 1;
+            }
+            TokenKind::OpenBracket => {
+                *stack.get_mut(sp)? = TokenKind::CloseBracket;
+                sp += 1;
+            }
+            TokenKind::OpenBrace => {
+                *stack.get_mut(sp)? = TokenKind::CloseBrace;
+                sp += 1;
+            }
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                let top = sp.checked_sub(1)?;
+                if stack.get(top).copied()? != tok.kind {
+                    return None;
+                }
+                sp = top;
+                if sp == 0 {
+                    *cursor = tok_end;
+                    return Some((inner_start, tok_start));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Checks whether a comma-separated list of derive paths inside `::core::prelude::v1::derive(...)`
+/// consists solely of `::core::...` / `::std::...` paths naming built-in derives.
+fn is_global_builtin_derive_list(args: &str) -> bool {
+    let mut cursor = 0usize;
+    let mut any = false;
+    while let Some((first_kind, first_s, first_e)) = next_non_trivia(args, &mut cursor) {
+        if first_kind == TokenKind::Comma {
+            continue;
+        }
+        any = true;
+        // Must start with `::` (two adjacent Colons).
+        if first_kind != TokenKind::Colon {
+            return false;
+        }
+        let Some((c2_kind, c2_s, _)) = next_non_trivia(args, &mut cursor) else {
+            return false;
+        };
+        if c2_kind != TokenKind::Colon || c2_s != first_e {
+            return false;
+        }
+        let Some((root_kind, root_s, root_e)) = next_non_trivia(args, &mut cursor) else {
+            return false;
+        };
+        if !matches!(root_kind, TokenKind::Ident | TokenKind::RawIdent) {
+            return false;
+        }
+        let root_w = unraw_ident(args.get(root_s..root_e).unwrap_or(""));
+        if !matches!(root_w, "core" | "std") {
+            return false;
+        }
+        let mut last_seg = root_w;
+        let mut segs = 1u32;
+        loop {
+            let Some((k, s, e)) = next_non_trivia(args, &mut cursor) else {
+                break;
+            };
+            match k {
+                TokenKind::Comma => break,
+                TokenKind::Colon => {
+                    let Some((k2, s2, _)) = next_non_trivia(args, &mut cursor) else {
+                        return false;
+                    };
+                    if k2 != TokenKind::Colon || s2 != e {
+                        return false;
+                    }
+                    let Some((nk, ns, ne)) = next_non_trivia(args, &mut cursor) else {
+                        return false;
+                    };
+                    if !matches!(nk, TokenKind::Ident | TokenKind::RawIdent) {
+                        return false;
+                    }
+                    last_seg = unraw_ident(args.get(ns..ne).unwrap_or(""));
+                    segs = segs.saturating_add(1);
+                }
+                _ => {
+                    let _ = s;
+                    return false;
+                }
+            }
+        }
+        if segs < 2 || BUILTIN_DERIVES.binary_search(&last_seg).is_err() {
+            return false;
+        }
+        let _ = first_s;
+    }
+    any
+}
+
+/// Checks whether the interior `body` of an attribute `#[<body>]` / `#![<body>]` is provably
+/// inert/non-textual (cannot invoke an attribute macro, proc-macro derive, `macro_use`, or
+/// `macro_export`). Iteratively handles nested `cfg_attr(...)` and `unsafe(...)` up to
+/// `MAX_ATTR_DEPTH`.
+fn is_textual_inert_attr_body(body: &str) -> bool {
+    let mut work = [""; MAX_ATTR_DEPTH];
+    let mut wp = 1usize;
+    let Some(first_slot) = work.get_mut(0) else {
+        return false;
+    };
+    *first_slot = body;
+    while let Some(next_wp) = wp.checked_sub(1) {
+        wp = next_wp;
+        let Some(&cur) = work.get(wp) else {
+            return false;
+        };
+        let mut cursor = 0usize;
+        let Some((k0, s0, e0)) = next_non_trivia(cur, &mut cursor) else {
+            return false;
+        };
+        let mut leading_sep = false;
+        let (first_s, first_e) = if k0 == TokenKind::Colon {
+            let Some((k1, s1, _)) = next_non_trivia(cur, &mut cursor) else {
+                return false;
+            };
+            if k1 != TokenKind::Colon || s1 != e0 {
+                return false;
+            }
+            leading_sep = true;
+            let Some((ki, si, ei)) = next_non_trivia(cur, &mut cursor) else {
+                return false;
+            };
+            if !matches!(ki, TokenKind::Ident | TokenKind::RawIdent) {
+                return false;
+            }
+            (si, ei)
+        } else if matches!(k0, TokenKind::Ident | TokenKind::RawIdent) {
+            (s0, e0)
+        } else {
+            return false;
+        };
+        let first_w = unraw_ident(cur.get(first_s..first_e).unwrap_or(""));
+        let mut second_w = "";
+        let mut last_w = first_w;
+        let mut segs = 1u32;
+        let mut after_path: Option<(TokenKind, usize, usize)> = None;
+        while let Some((k, s, e)) = next_non_trivia(cur, &mut cursor) {
+            if k == TokenKind::Colon {
+                let Some((k2, s2, _)) = next_non_trivia(cur, &mut cursor) else {
+                    return false;
+                };
+                if k2 != TokenKind::Colon || s2 != e {
+                    return false;
+                }
+                let Some((nk, ns, ne)) = next_non_trivia(cur, &mut cursor) else {
+                    return false;
+                };
+                if !matches!(nk, TokenKind::Ident | TokenKind::RawIdent) {
+                    return false;
+                }
+                let seg = unraw_ident(cur.get(ns..ne).unwrap_or(""));
+                if segs == 1 {
+                    second_w = seg;
+                }
+                last_w = seg;
+                segs = segs.saturating_add(1);
+            } else {
+                after_path = Some((k, s, e));
+                break;
+            }
+        }
+        let is_prelude_path = leading_sep && segs == 4 && matches!(first_w, "core" | "std") && second_w == "prelude";
+        if !leading_sep && segs == 1 {
+            if first_w == "cfg_attr" {
+                let Some((TokenKind::OpenParen, _, _)) = after_path else {
+                    return false;
+                };
+                let Some((inner_s, inner_e)) = skip_balanced_delim(cur, &mut cursor, TokenKind::CloseParen) else {
+                    return false;
+                };
+                // Trailing tokens after `cfg_attr(...)` are malformed.
+                if next_non_trivia(cur, &mut cursor).is_some() {
+                    return false;
+                }
+                let Some(inner) = cur.get(inner_s..inner_e) else {
+                    return false;
+                };
+                // Split top-level comma-separated arguments: arg 0 is predicate, args 1.. are attributes.
+                let mut arg_idx = 0usize;
+                let mut arg_start = 0usize;
+                let mut depth = 0u32;
+                let mut off = 0usize;
+                for tok in tokenize(inner, FrontmatterAllowed::No, Cpu::BASELINE) {
+                    let Ok(len) = usize::try_from(tok.len) else {
+                        return false;
+                    };
+                    let t_start = off;
+                    off += len;
+                    match tok.kind {
+                        TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+                            depth = depth.saturating_add(1);
+                        }
+                        TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                            if depth == 0 {
+                                return false;
+                            }
+                            depth -= 1;
+                        }
+                        TokenKind::Comma if depth == 0 => {
+                            let part = inner.get(arg_start..t_start).unwrap_or("").trim();
+                            if arg_idx >= 1 && !part.is_empty() {
+                                let Some(slot) = work.get_mut(wp) else {
+                                    return false;
+                                };
+                                *slot = part;
+                                wp += 1;
+                            }
+                            arg_idx += 1;
+                            arg_start = off;
+                        }
+                        _ => {}
+                    }
+                }
+                if depth != 0 {
+                    return false;
+                }
+                let tail = inner.get(arg_start..).unwrap_or("").trim();
+                if arg_idx >= 1 && !tail.is_empty() {
+                    let Some(slot) = work.get_mut(wp) else {
+                        return false;
+                    };
+                    *slot = tail;
+                    wp += 1;
+                }
+                if arg_idx == 0 {
+                    return false;
+                }
+            } else if first_w == "unsafe" {
+                let Some((TokenKind::OpenParen, _, _)) = after_path else {
+                    return false;
+                };
+                let Some((inner_s, inner_e)) = skip_balanced_delim(cur, &mut cursor, TokenKind::CloseParen) else {
+                    return false;
+                };
+                if next_non_trivia(cur, &mut cursor).is_some() {
+                    return false;
+                }
+                let Some(inner) = cur.get(inner_s..inner_e) else {
+                    return false;
+                };
+                let Some(slot) = work.get_mut(wp) else {
+                    return false;
+                };
+                *slot = inner;
+                wp += 1;
+            } else if first_w.starts_with("rustc_") || TEXTUAL_INERT_ATTRS.binary_search(&first_w).is_ok() {
+                continue;
+            } else {
+                return false;
+            }
+        } else if !leading_sep && INERT_TOOLS.contains(&first_w) {
+            continue;
+        } else if is_prelude_path && last_w == "derive" {
+            let Some((TokenKind::OpenParen, _, _)) = after_path else {
+                return false;
+            };
+            let Some((inner_s, inner_e)) = skip_balanced_delim(cur, &mut cursor, TokenKind::CloseParen) else {
+                return false;
+            };
+            if next_non_trivia(cur, &mut cursor).is_some() {
+                return false;
+            }
+            let Some(inner) = cur.get(inner_s..inner_e) else {
+                return false;
+            };
+            if !is_global_builtin_derive_list(inner) {
+                return false;
+            }
+        } else if is_prelude_path && matches!(last_w, "test" | "bench") {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// If `body` consists solely of a single metavariable `$name` (ignoring trivia), returns `Some(name)`.
+fn single_metavar(body: &str) -> Option<&str> {
+    let mut cursor = 0usize;
+    let (k0, _, _) = next_non_trivia(body, &mut cursor)?;
+    if k0 != TokenKind::Dollar {
+        return None;
+    }
+    let (k1, s1, e1) = next_non_trivia(body, &mut cursor)?;
+    if !matches!(k1, TokenKind::Ident | TokenKind::RawIdent) {
+        return None;
+    }
+    if next_non_trivia(body, &mut cursor).is_some() {
+        return None;
+    }
+    body.get(s1..e1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetaKind {
+    /// `:ident | :literal | :lit | :path | :lifetime | :vis` — can never form a macro call `!`
+    /// or `macro_rules!` at item position.
+    AlwaysSafe,
+    /// `:expr | :expr_2021 | :ty | :pat | :pat_param` — safe inside an item header/signature
+    /// (`pending_kw != PendingKw::None`), but could start a macro-call item (`foo!();`) if
+    /// transcribed at bare item start (`pending_kw == PendingKw::None`), so `IfInputMay` there.
+    NonHeadExpr,
+    /// `:meta` matched immediately inside `#[ $var:meta ]` in the LHS.
+    MatchedAttrMeta,
+    /// `:meta` matched without an immediately enclosing `#[ ... ]` in the LHS.
+    BareMeta,
+    /// `:item | :stmt | :tt | :block` or any unknown fragment specifier.
+    MayEmit,
+}
+
+impl MetaKind {
+    #[inline]
+    const fn merge(self, other: MetaKind) -> MetaKind {
+        match (self, other) {
+            (MetaKind::MayEmit, _) | (_, MetaKind::MayEmit) => MetaKind::MayEmit,
+            (MetaKind::BareMeta, _) | (_, MetaKind::BareMeta) => MetaKind::BareMeta,
+            (MetaKind::MatchedAttrMeta, _) | (_, MetaKind::MatchedAttrMeta) => MetaKind::MatchedAttrMeta,
+            (MetaKind::NonHeadExpr, _) | (_, MetaKind::NonHeadExpr) => MetaKind::NonHeadExpr,
+            (MetaKind::AlwaysSafe, MetaKind::AlwaysSafe) => MetaKind::AlwaysSafe,
+        }
+    }
+}
+
+struct MetaTable<'a> {
+    entries: [(&'a str, MetaKind); MAX_TEXTUAL_METAS],
+    len: usize,
+}
+
+impl<'a> MetaTable<'a> {
+    fn new() -> Self {
+        Self { entries: [("", MetaKind::AlwaysSafe); MAX_TEXTUAL_METAS], len: 0 }
+    }
+
+    fn insert(&mut self, name: &'a str, kind: MetaKind) -> bool {
+        for slot in self.entries.get_mut(..self.len).unwrap_or(&mut []) {
+            if slot.0 == name {
+                slot.1 = slot.1.merge(kind);
+                return true;
+            }
+        }
+        if let Some(slot) = self.entries.get_mut(self.len) {
+            *slot = (name, kind);
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<MetaKind> {
+        self.entries.get(..self.len)?.iter().find(|e| e.0 == name).map(|e| e.1)
+    }
+}
+
+/// Parses every `$name:frag` metavariable from one rule's LHS `lhs`, checking balanced delimiters.
+fn parse_lhs_metas<'a>(lhs: &'a str) -> Option<MetaTable<'a>> {
+    let mut table = MetaTable::new();
+    let mut stack = [TokenKind::CloseParen; MAX_TEXTUAL_DEPTH];
+    let mut sp = 0usize;
+    let mut cursor = 0usize;
+    // Track whether the two preceding non-trivia tokens were `#` then `[` (outer attr start).
+    let mut prev2 = TokenKind::Whitespace;
+    let mut prev1 = TokenKind::Whitespace;
+    while let Some((kind, s, e)) = next_non_trivia(lhs, &mut cursor) {
+        match kind {
+            TokenKind::OpenParen => {
+                *stack.get_mut(sp)? = TokenKind::CloseParen;
+                sp += 1;
+            }
+            TokenKind::OpenBracket => {
+                *stack.get_mut(sp)? = TokenKind::CloseBracket;
+                sp += 1;
+            }
+            TokenKind::OpenBrace => {
+                *stack.get_mut(sp)? = TokenKind::CloseBrace;
+                sp += 1;
+            }
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                let top = sp.checked_sub(1)?;
+                if stack.get(top).copied()? != kind {
+                    return None;
+                }
+                sp = top;
+            }
+            TokenKind::Dollar => {
+                let matched_attr_prefix = prev2 == TokenKind::Pound && prev1 == TokenKind::OpenBracket;
+                let peek_cur = cursor;
+                if let Some((nk, ns, ne)) = next_non_trivia(lhs, &mut cursor) {
+                    if matches!(nk, TokenKind::Ident | TokenKind::RawIdent) {
+                        let name = lhs.get(ns..ne)?;
+                        let after_name = cursor;
+                        if let Some((TokenKind::Colon, _, _)) = next_non_trivia(lhs, &mut cursor) {
+                            let (fk, fs, fe) = next_non_trivia(lhs, &mut cursor)?;
+                            if fk != TokenKind::Ident {
+                                return None;
+                            }
+                            let frag = lhs.get(fs..fe)?;
+                            let after_frag = cursor;
+                            let next_is_close_bracket = next_non_trivia(lhs, &mut cursor)
+                                .is_some_and(|(ck, _, _)| ck == TokenKind::CloseBracket);
+                            cursor = after_frag;
+                            let mk = match frag {
+                                "ident" | "literal" | "lit" | "path" | "lifetime" | "vis" => MetaKind::AlwaysSafe,
+                                "expr" | "expr_2021" | "ty" | "pat" | "pat_param" => MetaKind::NonHeadExpr,
+                                "meta" => {
+                                    if matched_attr_prefix && next_is_close_bracket {
+                                        MetaKind::MatchedAttrMeta
+                                    } else {
+                                        MetaKind::BareMeta
+                                    }
+                                }
+                                _ => MetaKind::MayEmit,
+                            };
+                            if !table.insert(name, mk) {
+                                return None;
+                            }
+                            prev2 = TokenKind::Colon;
+                            prev1 = fk;
+                            continue;
+                        }
+                        cursor = after_name;
+                    } else {
+                        cursor = peek_cur;
+                    }
+                } else {
+                    cursor = peek_cur;
+                }
+            }
+            TokenKind::Unknown | TokenKind::InvalidIdent => return None,
+            _ => {}
+        }
+        prev2 = prev1;
+        prev1 = kind;
+    }
+    (sp == 0).then_some(table)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RhsDelim {
+    /// `(` or `[`; `is_rep`: `$( ... )` macro repetition group (stays in item position).
+    Group { close: TokenKind, is_rep: bool },
+    /// `{` opening an item container (`impl`, `trait`, `extern`, `mod`): interior is item position.
+    ItemBrace,
+    /// `{` opening a non-item body (`fn`, `struct`, `enum`, `union`, `const`, `static`, block).
+    BodyBrace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingKw {
+    None,
+    Const,
+    Extern,
+    Item,
+    Body,
+}
+
+/// Path state right before `!` at item position inside an RHS.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RhsPath<'a> {
+    None,
+    Dollar,
+    DollarCrate,
+    DollarCrateColon1(usize),
+    DollarCrateSep,
+    DollarCrateSeg(&'a str),
+    LeadColon1(usize),
+    LeadSep,
+    GlobalCoreStd { last: &'a str, segs: u32 },
+    GlobalCoreStdColon1 { last: &'a str, segs: u32, end: usize },
+    GlobalCoreStdSep { last: &'a str, segs: u32 },
+    Bare(&'a str),
+    Other,
+}
+
+/// Checks a slice (e.g. an attribute body or macro call arguments) for forbidden tokens
+/// (`macro_rules`, `macro_use`, `${`, unbalanced delimiters).
+fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
+    let mut stack = [TokenKind::CloseParen; MAX_TEXTUAL_DEPTH];
+    let mut sp = 0usize;
+    let mut prev_dollar = false;
+    let mut cursor = 0usize;
+    while let Some((kind, s, e)) = next_non_trivia(slice, &mut cursor) {
+        match kind {
+            TokenKind::Ident | TokenKind::RawIdent => {
+                if is_textual_forbidden_ident(slice.get(s..e).unwrap_or("")) {
+                    return true;
+                }
+                prev_dollar = false;
+            }
+            TokenKind::OpenBrace if prev_dollar => return true,
+            TokenKind::OpenParen => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return true;
+                };
+                *slot = TokenKind::CloseParen;
+                sp += 1;
+                prev_dollar = false;
+            }
+            TokenKind::OpenBracket => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return true;
+                };
+                *slot = TokenKind::CloseBracket;
+                sp += 1;
+                prev_dollar = false;
+            }
+            TokenKind::OpenBrace => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return true;
+                };
+                *slot = TokenKind::CloseBrace;
+                sp += 1;
+                prev_dollar = false;
+            }
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                let Some(top) = sp.checked_sub(1) else {
+                    return true;
+                };
+                if stack.get(top).copied() != Some(kind) {
+                    return true;
+                }
+                sp = top;
+                prev_dollar = false;
+            }
+            TokenKind::Dollar => prev_dollar = true,
+            TokenKind::Unknown | TokenKind::InvalidIdent => return true,
+            _ => prev_dollar = false,
+        }
+    }
+    sp != 0
+}
+
+/// Checks the argument slice of a recursive self-call (`$crate::<self>!(<args>)` or
+/// `<self>!(<args>)`): to preserve the inductive invariant that `!call_input_may_emit_textual`
+/// on the outer call implies `!call_input_may_emit_textual` on the recursive self-call, `<args>`
+/// must introduce no `macro_rules`, `macro_use`, `${`, macro-call `!`, or non-inert `#[...]`.
+fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
+    let mut effect = TextualEffect::Never;
+    let mut stack = [TokenKind::CloseParen; MAX_TEXTUAL_DEPTH];
+    let mut sp = 0usize;
+    let mut cursor = 0usize;
+    let mut prev_dollar = false;
+    let mut prev_ident_or_group = false;
+    while let Some((kind, s, e)) = next_non_trivia(args, &mut cursor) {
+        match kind {
+            TokenKind::Ident | TokenKind::RawIdent => {
+                let w = args.get(s..e).unwrap_or("");
+                if is_textual_forbidden_ident(w) {
+                    return TextualEffect::Always;
+                }
+                if prev_dollar && w != "crate" {
+                    match metas.get(w) {
+                        Some(MetaKind::AlwaysSafe) => {}
+                        Some(MetaKind::NonHeadExpr | MetaKind::MatchedAttrMeta | MetaKind::BareMeta | MetaKind::MayEmit) | None => {
+                            effect = effect.join(TextualEffect::IfInputMay);
+                        }
+                    }
+                    prev_ident_or_group = true;
+                } else {
+                    prev_ident_or_group = !not_a_macro(unraw_ident(w));
+                }
+                prev_dollar = false;
+            }
+            TokenKind::Dollar => {
+                prev_dollar = true;
+                prev_ident_or_group = false;
+            }
+            TokenKind::OpenBrace if prev_dollar => return TextualEffect::Always,
+            TokenKind::Pound => {
+                prev_dollar = false;
+                prev_ident_or_group = false;
+                let Some((nk, _, _)) = next_non_trivia(args, &mut cursor) else {
+                    return TextualEffect::Always;
+                };
+                let (is_inner, open_ok) = if nk == TokenKind::Bang {
+                    let Some((nk2, _, _)) = next_non_trivia(args, &mut cursor) else {
+                        return TextualEffect::Always;
+                    };
+                    (true, nk2 == TokenKind::OpenBracket)
+                } else {
+                    (false, nk == TokenKind::OpenBracket)
+                };
+                if !open_ok {
+                    // `#anon` style marker token inside self-call args (not an attribute).
+                    continue;
+                }
+                let Some((as_, ae)) = skip_balanced_delim(args, &mut cursor, TokenKind::CloseBracket) else {
+                    return TextualEffect::Always;
+                };
+                let Some(attr_body) = args.get(as_..ae) else {
+                    return TextualEffect::Always;
+                };
+                if slice_has_forbidden_rhs_tokens(attr_body) {
+                    return TextualEffect::Always;
+                }
+                if let Some(var) = single_metavar(attr_body) {
+                    if !is_inner && metas.get(var) == Some(MetaKind::MatchedAttrMeta) {
+                        effect = effect.join(TextualEffect::IfInputMay);
+                    } else {
+                        return TextualEffect::Always;
+                    }
+                } else if !is_textual_inert_attr_body(attr_body) {
+                    return TextualEffect::Always;
+                }
+            }
+            TokenKind::Bang if prev_ident_or_group => {
+                // Any macro-call `!` inside self-call args breaks the inductive input invariant.
+                let peek = cursor;
+                if let Some((nk, _, _)) = next_non_trivia(args, &mut cursor)
+                    && matches!(nk, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace | TokenKind::Dollar)
+                {
+                    return TextualEffect::Always;
+                }
+                cursor = peek;
+                prev_dollar = false;
+                prev_ident_or_group = false;
+            }
+            TokenKind::OpenParen => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return TextualEffect::Always;
+                };
+                *slot = TokenKind::CloseParen;
+                sp += 1;
+                prev_dollar = false;
+                prev_ident_or_group = false;
+            }
+            TokenKind::OpenBracket => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return TextualEffect::Always;
+                };
+                *slot = TokenKind::CloseBracket;
+                sp += 1;
+                prev_dollar = false;
+                prev_ident_or_group = false;
+            }
+            TokenKind::OpenBrace => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return TextualEffect::Always;
+                };
+                *slot = TokenKind::CloseBrace;
+                sp += 1;
+                prev_dollar = false;
+                prev_ident_or_group = false;
+            }
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                let Some(top) = sp.checked_sub(1) else {
+                    return TextualEffect::Always;
+                };
+                if stack.get(top).copied() != Some(kind) {
+                    return TextualEffect::Always;
+                }
+                sp = top;
+                prev_dollar = false;
+                prev_ident_or_group = kind == TokenKind::CloseParen;
+            }
+            TokenKind::Star | TokenKind::Plus | TokenKind::Question => {
+                prev_dollar = false;
+                // Keep `prev_ident_or_group` for `$($m)+!`.
+            }
+            TokenKind::Unknown | TokenKind::InvalidIdent => return TextualEffect::Always,
+            _ => {
+                prev_dollar = false;
+                prev_ident_or_group = false;
+            }
+        }
+    }
+    if sp != 0 {
+        return TextualEffect::Always;
+    }
+    effect
+}
+
+/// Classifies one rule's RHS `rhs` given its LHS metavariables `metas`, returning
+/// `(TextualEffect, bare_self_call)`.
+fn analyze_rhs(
+    self_name: &str,
+    metas: &MetaTable<'_>,
+    rhs: &str,
+) -> (TextualEffect, bool) {
+    let mut effect = TextualEffect::Never;
+    let mut bare_self_call = false;
+    let mut stack = [RhsDelim::BodyBrace; MAX_TEXTUAL_DEPTH];
+    let mut sp = 0usize;
+    let mut non_item_depth = 0usize;
+    let mut pending_kw = PendingKw::None;
+    let mut angle_depth = 0u32;
+    let mut prev_arrow = false;
+    let mut path = RhsPath::None;
+    let mut cursor = 0usize;
+
+    while let Some((kind, s, e)) = next_non_trivia(rhs, &mut cursor) {
+        let in_item_pos = non_item_depth == 0;
+        let was_dollar = matches!(path, RhsPath::Dollar);
+        let was_arrow = prev_arrow;
+        prev_arrow = matches!(kind, TokenKind::Minus | TokenKind::Eq);
+
+        // Global checks at EVERY depth: `macro_rules`, `macro_use`, `${...}`, unknown tokens.
+        match kind {
+            TokenKind::Unknown | TokenKind::InvalidIdent => return (TextualEffect::Always, false),
+            TokenKind::OpenBrace if was_dollar => return (TextualEffect::Always, false),
+            TokenKind::Ident | TokenKind::RawIdent => {
+                let w = rhs.get(s..e).unwrap_or("");
+                if is_textual_forbidden_ident(w) {
+                    return (TextualEffect::Always, false);
+                }
+            }
+            _ => {}
+        }
+
+        // Delimiter tracking (at all depths).
+        match kind {
+            TokenKind::OpenParen => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return (TextualEffect::Always, false);
+                };
+                let is_rep = was_dollar;
+                *slot = RhsDelim::Group { close: TokenKind::CloseParen, is_rep };
+                sp += 1;
+                if !is_rep {
+                    non_item_depth += 1;
+                }
+                path = RhsPath::None;
+                continue;
+            }
+            TokenKind::OpenBracket => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return (TextualEffect::Always, false);
+                };
+                *slot = RhsDelim::Group { close: TokenKind::CloseBracket, is_rep: false };
+                sp += 1;
+                non_item_depth += 1;
+                path = RhsPath::None;
+                continue;
+            }
+            TokenKind::OpenBrace => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return (TextualEffect::Always, false);
+                };
+                let frame = if in_item_pos && angle_depth == 0 && matches!(pending_kw, PendingKw::Item | PendingKw::Extern) {
+                    pending_kw = PendingKw::None;
+                    RhsDelim::ItemBrace
+                } else {
+                    if in_item_pos && angle_depth == 0 {
+                        pending_kw = PendingKw::None;
+                    }
+                    non_item_depth += 1;
+                    RhsDelim::BodyBrace
+                };
+                *slot = frame;
+                sp += 1;
+                path = RhsPath::None;
+                continue;
+            }
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                let Some(top) = sp.checked_sub(1) else {
+                    return (TextualEffect::Always, false);
+                };
+                let Some(frame) = stack.get(top).copied() else {
+                    return (TextualEffect::Always, false);
+                };
+                let expected = match frame {
+                    RhsDelim::Group { close, .. } => close,
+                    RhsDelim::ItemBrace | RhsDelim::BodyBrace => TokenKind::CloseBrace,
+                };
+                if expected != kind {
+                    return (TextualEffect::Always, false);
+                }
+                sp = top;
+                match frame {
+                    RhsDelim::Group { is_rep: false, .. } | RhsDelim::BodyBrace => {
+                        non_item_depth = non_item_depth.saturating_sub(1);
+                    }
+                    RhsDelim::Group { is_rep: true, .. } | RhsDelim::ItemBrace => {}
+                }
+                if non_item_depth == 0 {
+                    if matches!(frame, RhsDelim::ItemBrace | RhsDelim::BodyBrace) && angle_depth == 0 {
+                        pending_kw = PendingKw::None;
+                    }
+                    path = if matches!(frame, RhsDelim::Group { is_rep: true, .. }) {
+                        RhsPath::Other
+                    } else {
+                        RhsPath::None
+                    };
+                } else {
+                    path = RhsPath::None;
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if !in_item_pos {
+            path = if kind == TokenKind::Dollar { RhsPath::Dollar } else { RhsPath::None };
+            continue;
+        }
+
+        // Item-position checks (`non_item_depth == 0`).
+        match kind {
+            TokenKind::Semi => {
+                pending_kw = PendingKw::None;
+                angle_depth = 0;
+                path = RhsPath::None;
+            }
+            TokenKind::Lt => {
+                angle_depth = angle_depth.saturating_add(1);
+                path = RhsPath::None;
+            }
+            TokenKind::Gt if !was_arrow && angle_depth > 0 => {
+                angle_depth -= 1;
+                path = RhsPath::None;
+            }
+            TokenKind::Pound => {
+                path = RhsPath::None;
+                let peek = cursor;
+                let Some((nk, _, _)) = next_non_trivia(rhs, &mut cursor) else {
+                    return (TextualEffect::Always, false);
+                };
+                let (is_inner, open_ok) = if nk == TokenKind::Bang {
+                    let Some((nk2, _, _)) = next_non_trivia(rhs, &mut cursor) else {
+                        return (TextualEffect::Always, false);
+                    };
+                    (true, nk2 == TokenKind::OpenBracket)
+                } else {
+                    (false, nk == TokenKind::OpenBracket)
+                };
+                if !open_ok {
+                    cursor = peek;
+                    return (TextualEffect::Always, false);
+                }
+                let Some((as_, ae)) = skip_balanced_delim(rhs, &mut cursor, TokenKind::CloseBracket) else {
+                    return (TextualEffect::Always, false);
+                };
+                let Some(attr_body) = rhs.get(as_..ae) else {
+                    return (TextualEffect::Always, false);
+                };
+                if slice_has_forbidden_rhs_tokens(attr_body) {
+                    return (TextualEffect::Always, false);
+                }
+                if let Some(var) = single_metavar(attr_body) {
+                    if !is_inner && metas.get(var) == Some(MetaKind::MatchedAttrMeta) {
+                        effect = effect.join(TextualEffect::IfInputMay);
+                    } else {
+                        return (TextualEffect::Always, false);
+                    }
+                } else if !is_textual_inert_attr_body(attr_body) {
+                    return (TextualEffect::Always, false);
+                }
+            }
+            TokenKind::Dollar => {
+                path = RhsPath::Dollar;
+            }
+            TokenKind::Colon => {
+                path = match path {
+                    RhsPath::DollarCrate => RhsPath::DollarCrateColon1(e),
+                    RhsPath::DollarCrateColon1(prev_e) if s == prev_e => RhsPath::DollarCrateSep,
+                    RhsPath::GlobalCoreStd { last, segs } => RhsPath::GlobalCoreStdColon1 { last, segs, end: e },
+                    RhsPath::GlobalCoreStdColon1 { last, segs, end: prev_e } if s == prev_e => RhsPath::GlobalCoreStdSep { last, segs },
+                    RhsPath::None => RhsPath::LeadColon1(e),
+                    RhsPath::LeadColon1(prev_e) if s == prev_e => RhsPath::LeadSep,
+                    _ => RhsPath::Other,
+                };
+            }
+            TokenKind::Ident | TokenKind::RawIdent => {
+                let raw_word = rhs.get(s..e).unwrap_or("");
+                let w = unraw_ident(raw_word);
+                if was_dollar {
+                    if w == "crate" && kind == TokenKind::Ident {
+                        path = RhsPath::DollarCrate;
+                    } else {
+                        match metas.get(raw_word) {
+                            Some(MetaKind::AlwaysSafe) => {}
+                            Some(MetaKind::NonHeadExpr) if pending_kw != PendingKw::None => {}
+                            Some(MetaKind::NonHeadExpr | MetaKind::MatchedAttrMeta | MetaKind::BareMeta | MetaKind::MayEmit) | None => {
+                                effect = effect.join(TextualEffect::IfInputMay);
+                            }
+                        }
+                        path = RhsPath::Other;
+                    }
+                } else {
+                    if kind == TokenKind::Ident && angle_depth == 0 {
+                        pending_kw = match (pending_kw, w) {
+                            (PendingKw::None, "const") => PendingKw::Const,
+                            (PendingKw::None | PendingKw::Const, "extern") => PendingKw::Extern,
+                            (PendingKw::None | PendingKw::Const, "impl" | "trait" | "mod") => PendingKw::Item,
+                            (PendingKw::None | PendingKw::Const | PendingKw::Extern, "fn") => PendingKw::Body,
+                            (PendingKw::None, "struct" | "enum" | "union" | "static" | "type" | "use") => PendingKw::Body,
+                            (cur, _) => cur,
+                        };
+                    }
+                    path = match path {
+                        RhsPath::DollarCrateSep if kind == TokenKind::Ident => RhsPath::DollarCrateSeg(w),
+                        RhsPath::LeadSep if kind == TokenKind::Ident && matches!(w, "core" | "std") => {
+                            RhsPath::GlobalCoreStd { last: w, segs: 1 }
+                        }
+                        RhsPath::GlobalCoreStdSep { segs, .. } if kind == TokenKind::Ident => {
+                            RhsPath::GlobalCoreStd { last: w, segs: segs.saturating_add(1) }
+                        }
+                        RhsPath::None if kind == TokenKind::Ident => {
+                            if not_a_macro(w) { RhsPath::None } else { RhsPath::Bare(w) }
+                        }
+                        _ => RhsPath::Other,
+                    };
+                }
+            }
+            TokenKind::Bang => {
+                let peek = cursor;
+                let next_tok = next_non_trivia(rhs, &mut cursor);
+                let is_call_open = next_tok.and_then(|(nk, _, _)| match nk {
+                    TokenKind::OpenParen => Some(TokenKind::CloseParen),
+                    TokenKind::OpenBracket => Some(TokenKind::CloseBracket),
+                    TokenKind::OpenBrace => Some(TokenKind::CloseBrace),
+                    _ => None,
+                });
+                let is_dollar_args = next_tok.is_some_and(|(nk, _, _)| nk == TokenKind::Dollar);
+                if is_dollar_args {
+                    return (TextualEffect::Always, false);
+                }
+                let Some(close_tok) = is_call_open else {
+                    // Not a macro invocation (`!=`, unary `!expr`, `-> !`).
+                    cursor = peek;
+                    path = RhsPath::None;
+                    continue;
+                };
+                let Some((arg_s, arg_e)) = skip_balanced_delim(rhs, &mut cursor, close_tok) else {
+                    return (TextualEffect::Always, false);
+                };
+                let Some(args_slice) = rhs.get(arg_s..arg_e) else {
+                    return (TextualEffect::Always, false);
+                };
+                match path {
+                    RhsPath::DollarCrateSeg(seg) if !self_name.is_empty() && seg == self_name => {
+                        let sub = check_self_call_args(args_slice, metas);
+                        if sub == TextualEffect::Always {
+                            return (TextualEffect::Always, false);
+                        }
+                        effect = effect.join(sub);
+                    }
+                    RhsPath::Bare(seg) if !self_name.is_empty() && seg == self_name => {
+                        let sub = check_self_call_args(args_slice, metas);
+                        if sub == TextualEffect::Always {
+                            return (TextualEffect::Always, false);
+                        }
+                        bare_self_call = true;
+                        effect = effect.join(sub);
+                    }
+                    RhsPath::GlobalCoreStd { last, segs } if segs >= 2 && is_non_textual_builtin(last) => {
+                        if slice_has_forbidden_rhs_tokens(args_slice) {
+                            return (TextualEffect::Always, false);
+                        }
+                    }
+                    _ => return (TextualEffect::Always, false),
+                }
+                path = RhsPath::None;
+            }
+            TokenKind::Star | TokenKind::Plus | TokenKind::Question if matches!(path, RhsPath::Other) => {
+                // Keep `RhsPath::Other` across repetition operators so `$($m)+!()` is caught.
+            }
+            _ => {
+                path = RhsPath::None;
+            }
+        }
+    }
+
+    if sp != 0 {
+        return (TextualEffect::Always, false);
+    }
+    (effect, bare_self_call)
+}
+
+/// Classifies a `macro_rules!` body (the text inside `macro_rules! name { <rules> }`) with its
+/// defining name `self_name` (empty if unnamed) and `local_inner` (`#[macro_export(local_inner_macros)]`),
+/// returning `(TextualEffect, bare_self_call)`.
+pub fn textual_effect_rules_for(self_name: &str, rules: &str, _local_inner: bool) -> (TextualEffect, bool) {
+    let mut combined = TextualEffect::Never;
+    let mut bare_self = false;
+    let mut cursor = 0usize;
+    while let Some((open_kind, _, _)) = next_non_trivia(rules, &mut cursor) {
+        let lhs_close = match open_kind {
+            TokenKind::OpenParen => TokenKind::CloseParen,
+            TokenKind::OpenBracket => TokenKind::CloseBracket,
+            TokenKind::OpenBrace => TokenKind::CloseBrace,
+            _ => return (TextualEffect::Always, false),
+        };
+        let Some((lhs_s, lhs_e)) = skip_balanced_delim(rules, &mut cursor, lhs_close) else {
+            return (TextualEffect::Always, false);
+        };
+        let Some(lhs) = rules.get(lhs_s..lhs_e) else {
+            return (TextualEffect::Always, false);
+        };
+        let Some((TokenKind::Eq, _, eq_e)) = next_non_trivia(rules, &mut cursor) else {
+            return (TextualEffect::Always, false);
+        };
+        let Some((TokenKind::Gt, gt_s, _)) = next_non_trivia(rules, &mut cursor) else {
+            return (TextualEffect::Always, false);
+        };
+        if gt_s != eq_e {
+            return (TextualEffect::Always, false);
+        }
+        let Some((rhs_open, _, _)) = next_non_trivia(rules, &mut cursor) else {
+            return (TextualEffect::Always, false);
+        };
+        let rhs_close = match rhs_open {
+            TokenKind::OpenParen => TokenKind::CloseParen,
+            TokenKind::OpenBracket => TokenKind::CloseBracket,
+            TokenKind::OpenBrace => TokenKind::CloseBrace,
+            _ => return (TextualEffect::Always, false),
+        };
+        let Some((rhs_s, rhs_e)) = skip_balanced_delim(rules, &mut cursor, rhs_close) else {
+            return (TextualEffect::Always, false);
+        };
+        let Some(rhs) = rules.get(rhs_s..rhs_e) else {
+            return (TextualEffect::Always, false);
+        };
+        let Some(metas) = parse_lhs_metas(lhs) else {
+            return (TextualEffect::Always, false);
+        };
+        let (arm_effect, arm_bare_self) = analyze_rhs(self_name, &metas, rhs);
+        combined = combined.join(arm_effect);
+        bare_self |= arm_bare_self;
+        if combined == TextualEffect::Always {
+            return (TextualEffect::Always, false);
+        }
+        // Consume optional `;` or `,` arm separator.
+        let save = cursor;
+        if let Some((sep, _, _)) = next_non_trivia(rules, &mut cursor) {
+            if !matches!(sep, TokenKind::Semi | TokenKind::Comma) {
+                cursor = save;
+            }
+        }
+    }
+    (combined, bare_self)
+}
+
+/// Conservative static classification of a `macro_rules!` definition's rules (the interior of
+/// `macro_rules! m { <rules> }`).
+pub fn textual_effect_rules(rules: &str) -> TextualEffect {
+    textual_effect_rules_for("", rules, false).0
+}
+
+/// Classifies a `macro` 2.0 definition with its name `self_name`, optional parameter list
+/// (`macro m(<params>) { <body> }`) and body (`macro m { <arms> }`).
+pub fn textual_effect_macro2_for(self_name: &str, params: Option<&str>, body: &str) -> (TextualEffect, bool) {
+    match params {
+        Some(lhs) => {
+            let Some(metas) = parse_lhs_metas(lhs) else {
+                return (TextualEffect::Always, false);
+            };
+            analyze_rhs(self_name, &metas, body)
+        }
+        None => textual_effect_rules_for(self_name, body, false),
+    }
+}
+
+/// Conservative static classification of a `macro` 2.0 definition.
+pub fn textual_effect_macro2(params: Option<&str>, body: &str) -> TextualEffect {
+    textual_effect_macro2_for("", params, body).0
+}
+
+/// Fast single-pass token scan of a function-like macro call's input arguments: returns `true`
+/// if `input` could emit a textual-scope entry (`macro_rules!`, `#[macro_use] mod`, any macro
+/// call `!`, or any non-inert `#[...]` attribute) when transcribed into item position (even if
+/// nested inside `{ ... }` that a macro like `cfg_if!` strips).
+pub fn call_input_may_emit_textual(input: &str) -> bool {
+    let mut stack = [TokenKind::CloseParen; MAX_TEXTUAL_DEPTH];
+    let mut sp = 0usize;
+    let mut cursor = 0usize;
+    let mut prev_ident_or_group = false;
+    while let Some((kind, s, e)) = next_non_trivia(input, &mut cursor) {
+        match kind {
+            TokenKind::Ident | TokenKind::RawIdent => {
+                let w = input.get(s..e).unwrap_or("");
+                if is_textual_forbidden_ident(w) {
+                    return true;
+                }
+                prev_ident_or_group = !not_a_macro(unraw_ident(w));
+            }
+            TokenKind::Pound => {
+                prev_ident_or_group = false;
+                let peek = cursor;
+                let Some((nk, _, _)) = next_non_trivia(input, &mut cursor) else {
+                    return true;
+                };
+                let open_ok = if nk == TokenKind::Bang {
+                    next_non_trivia(input, &mut cursor).is_some_and(|(nk2, _, _)| nk2 == TokenKind::OpenBracket)
+                } else {
+                    nk == TokenKind::OpenBracket
+                };
+                if !open_ok {
+                    cursor = peek;
+                    continue;
+                }
+                let Some((as_, ae)) = skip_balanced_delim(input, &mut cursor, TokenKind::CloseBracket) else {
+                    return true;
+                };
+                let Some(attr_body) = input.get(as_..ae) else {
+                    return true;
+                };
+                if slice_has_forbidden_rhs_tokens(attr_body) || !is_textual_inert_attr_body(attr_body) {
+                    return true;
+                }
+            }
+            TokenKind::Bang if prev_ident_or_group => {
+                let peek = cursor;
+                if let Some((nk, _, _)) = next_non_trivia(input, &mut cursor)
+                    && matches!(nk, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace)
+                {
+                    return true;
+                }
+                cursor = peek;
+                prev_ident_or_group = false;
+            }
+            TokenKind::OpenParen => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return true;
+                };
+                *slot = TokenKind::CloseParen;
+                sp += 1;
+                prev_ident_or_group = false;
+            }
+            TokenKind::OpenBracket => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return true;
+                };
+                *slot = TokenKind::CloseBracket;
+                sp += 1;
+                prev_ident_or_group = false;
+            }
+            TokenKind::OpenBrace => {
+                let Some(slot) = stack.get_mut(sp) else {
+                    return true;
+                };
+                *slot = TokenKind::CloseBrace;
+                sp += 1;
+                prev_ident_or_group = false;
+            }
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                let Some(top) = sp.checked_sub(1) else {
+                    return true;
+                };
+                if stack.get(top).copied() != Some(kind) {
+                    return true;
+                }
+                sp = top;
+                prev_ident_or_group = kind == TokenKind::CloseParen;
+            }
+            TokenKind::Unknown | TokenKind::InvalidIdent => return true,
+            _ => prev_ident_or_group = false,
+        }
+    }
+    sp != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{NestedEnd, NestedKind, after_first_top_level_comma, may_declare_format_args, scan};
@@ -3526,5 +4884,291 @@ fn h() {
         });
         assert!(hash_whole, "comma_count exceeding u16::MAX must fall back to hashing the item whole instead of saturating");
         assert_eq!(fed, 0, "returning true must not emit partial digest bytes");
+    }
+
+    #[test]
+    fn textual_effect_tables_are_sorted() {
+        assert!(super::NON_TEXTUAL_BUILTINS.windows(2).all(|w| w[0] < w[1]));
+        assert!(super::TEXTUAL_INERT_ATTRS.windows(2).all(|w| w[0] < w[1]));
+        assert!(super::BUILTIN_DERIVES.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn textual_effect_classifies_real_world_and_adversarial_macros() {
+        use super::{
+            TextualEffect, call_input_may_emit_textual, is_non_textual_builtin, textual_effect_macro2,
+            textual_effect_rules, textual_effect_rules_for,
+        };
+
+        // 1. ripgrep's `rgtest!`: only `#[test]`, `stringify!` inside fn body, `:ident` & `:expr`.
+        let rgtest = r#"
+            ($name:ident, $fun:expr) => {
+                #[test]
+                fn $name() {
+                    let (dir, cmd) = crate::util::setup(stringify!($name));
+                    $fun(dir, cmd);
+                }
+            };
+        "#;
+        assert_eq!(textual_effect_rules(rgtest), TextualEffect::Never);
+
+        // 2. ripgrep's `eqnice!`: statement-position macro with `:expr` args at `PendingKw::None`
+        // (`let` is not an item header, so `:expr` classifies conservatively as `IfInputMay`, and
+        // `panic!` is inside the `if` body).
+        let eqnice = r#"
+            ($expected:expr, $got:expr) => {
+                let expected = &*$expected;
+                let got = &*$got;
+                if expected != got {
+                    panic!("mismatch: {:?} != {:?}", expected, got);
+                }
+            }
+        "#;
+        assert_eq!(textual_effect_rules(eqnice), TextualEffect::IfInputMay);
+
+        // 3. libc's `s_no_extra_traits!`-style struct/union macro with `::core::prelude::v1::derive`,
+        // `#[repr(C)]`, matched `$(#[$attr:meta])*`, and bare self-call.
+        let libc_s = r#"
+            ($(
+                $(#[$attr:meta])*
+                $pub:vis $t:ident $i:ident { $($field:tt)* }
+            )*) => ($(
+                s_no_extra_traits!(it: $(#[$attr])* $pub $t $i { $($field)* });
+            )*);
+            (it: $(#[$attr:meta])* $pub:vis struct $i:ident { $($field:tt)* }) => (
+                #[repr(C)]
+                #[::core::prelude::v1::derive(
+                    ::core::clone::Clone,
+                    ::core::marker::Copy,
+                    ::core::fmt::Debug,
+                )]
+                $(#[$attr])*
+                $pub struct $i { $($field)* }
+            );
+            (it: $(#[$attr:meta])* $pub:vis union $i:ident { $($field:tt)* }) => (
+                #[repr(C)]
+                #[::core::prelude::v1::derive(
+                    ::core::clone::Clone,
+                    ::core::marker::Copy,
+                )]
+                $(#[$attr])*
+                $pub union $i { $($field)* }
+                impl ::core::fmt::Debug for $i {
+                    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                        f.debug_struct(::core::stringify!($i)).finish_non_exhaustive()
+                    }
+                }
+            );
+        "#;
+        assert_eq!(
+            textual_effect_rules_for("s_no_extra_traits", libc_s, false),
+            (TextualEffect::IfInputMay, true),
+        );
+        assert!(!call_input_may_emit_textual("pub struct Foo { pub a: i32, pub b: [u8; 4] }"));
+        assert!(!call_input_may_emit_textual("#[cfg(unix)] #[allow(dead_code)] pub struct Foo { pub a: i32 }"));
+        assert!(call_input_may_emit_textual("#[my_attr_macro] pub struct Foo { pub a: i32 }"));
+        assert!(call_input_may_emit_textual("#[derive(MyDerive)] pub struct Foo { pub a: i32 }"));
+        assert!(call_input_may_emit_textual("pub struct Foo { pub a: [u8; make_len!()] }"));
+        assert!(call_input_may_emit_textual("macro_rules! sneaky { () => {} }"));
+        assert!(call_input_may_emit_textual("#[macro_use] mod inner;"));
+
+        // 4. `cfg_if!` with `$crate::cfg_if!` self-calls and `$($tokens:tt)*` at brace depth 0.
+        let cfg_if = r#"
+            (
+                if #[cfg( $($i_meta:tt)+ )] { $( $i_tokens:tt )* }
+                $( else if #[cfg( $($ei_meta:tt)+ )] { $( $ei_tokens:tt )* } )*
+                $( else { $( $e_tokens:tt )* } )?
+            ) => {
+                $crate::cfg_if! {
+                    @__items () ;
+                    (( $($i_meta)+ ) ( $( $i_tokens )* )),
+                    $( (( $($ei_meta)+ ) ( $( $ei_tokens )* )), )*
+                    $( (() ( $( $e_tokens )* )), )?
+                }
+            };
+            (@__items ( $( ($($_:tt)*) , )* ) ; ) => {};
+            (
+                @__items ( $( ($($no:tt)+) , )* ) ;
+                (( $( $($yes:tt)+ )? ) ( $( $tokens:tt )* )),
+                $( $rest:tt , )*
+            ) => {
+                #[cfg(all( $( $($yes)+ , )? not(any( $( $($no)+ ),* )) ))]
+                $crate::cfg_if! { @__temp_group $( $tokens )* }
+                $crate::cfg_if! {
+                    @__items ( $( ($($no)+) , )* $( ($($yes)+) , )? ) ;
+                    $( $rest , )*
+                }
+            };
+            (@__temp_group $( $tokens:tt )* ) => {
+                $( $tokens )*
+            };
+        "#;
+        assert_eq!(
+            textual_effect_rules_for("cfg_if", cfg_if, false),
+            (TextualEffect::IfInputMay, false),
+        );
+        // Without knowing `self_name`, `$crate::cfg_if!` is an unknown macro call → Always.
+        assert_eq!(textual_effect_rules(cfg_if), TextualEffect::Always);
+        // `cfg_if!` input with plain items is safe; with nested macro call inside `{ ... }` is NOT!
+        assert!(!call_input_may_emit_textual("if #[cfg(unix)] { pub const A: i32 = 1; pub fn f() {} }"));
+        assert!(call_input_may_emit_textual("if #[cfg(unix)] { emit_rules!(); }"));
+        assert!(call_input_may_emit_textual("if #[cfg(unix)] { macro_rules! foo { () => {} } }"));
+
+        // 5. Nested `macro_rules!` → Always.
+        assert_eq!(
+            textual_effect_rules("($name:ident) => { macro_rules! $name { () => {} } };"),
+            TextualEffect::Always,
+        );
+
+        // 6. `#[macro_export] macro_rules!` inside a `fn` body → Always.
+        assert_eq!(
+            textual_effect_rules(
+                "() => { fn f() { #[macro_export] macro_rules! sneaky { () => {} } } };"
+            ),
+            TextualEffect::Always,
+        );
+
+        // 7. `#[macro_use] mod` → Always (both direct and via `cfg_attr`).
+        assert_eq!(
+            textual_effect_rules("() => { #[macro_use] mod inner; };"),
+            TextualEffect::Always,
+        );
+        assert_eq!(
+            textual_effect_rules("() => { #[cfg_attr(unix, macro_use)] mod inner; };"),
+            TextualEffect::Always,
+        );
+
+        // 8. Attribute macro / proc-macro derive / unqualified derive at item position → Always.
+        assert_eq!(
+            textual_effect_rules("($name:ident) => { #[my_attr] fn $name() {} };"),
+            TextualEffect::Always,
+        );
+        assert_eq!(
+            textual_effect_rules("($name:ident) => { #[derive(MyProcDerive)] struct $name; };"),
+            TextualEffect::Always,
+        );
+        assert_eq!(
+            textual_effect_rules("($name:ident) => { #[derive(Clone)] struct $name; };"),
+            TextualEffect::Always,
+        );
+
+        // 9. Macro call directly inside `impl { ... }` or `trait { ... }` → Always.
+        assert_eq!(
+            textual_effect_rules("($t:ident) => { impl $t { unknown_assoc!(); } };"),
+            TextualEffect::Always,
+        );
+        assert_eq!(
+            textual_effect_rules("($t:ident) => { impl Tr for fn() { unknown_assoc!(); } };"),
+            TextualEffect::Always,
+        );
+
+        // 10. Bare `$m:meta` transcribed as `#[$m]` (without `#[` in LHS) → Always.
+        assert_eq!(
+            textual_effect_rules("($m:meta, $name:ident) => { #[$m] fn $name() {} };"),
+            TextualEffect::Always,
+        );
+
+        // 11. Self-call with nested `!` inside its own args (like `c_enum!`) → Always.
+        let c_enum_like = r#"
+            (@single $t:ident) => {
+                c_enum! { @variant ty: c_enum!(@ty); }
+            };
+            (@ty) => { i32 };
+        "#;
+        assert_eq!(textual_effect_rules_for("c_enum", c_enum_like, false).0, TextualEffect::Always);
+
+        // 12. `macro` 2.0 single-arm and multi-arm.
+        assert_eq!(
+            textual_effect_macro2(Some("$name:ident, $e:expr"), "#[inline] pub fn $name() -> i32 { $e }"),
+            TextualEffect::Never,
+        );
+        assert_eq!(
+            textual_effect_macro2(Some("$($it:item)*"), "$($it)*"),
+            TextualEffect::IfInputMay,
+        );
+        assert_eq!(
+            textual_effect_macro2(None, "($name:ident) => { pub fn $name() {} },"),
+            TextualEffect::Never,
+        );
+        assert_eq!(
+            textual_effect_macro2(Some("$name:ident"), "macro_rules! $name { () => {} }"),
+            TextualEffect::Always,
+        );
+
+        // 13. Unbalanced / malformed rules or inputs → Always / true.
+        assert_eq!(textual_effect_rules("($x:ident => { fn $x() {} }"), TextualEffect::Always);
+        assert!(call_input_may_emit_textual("pub struct Foo { pub a: i32"));
+
+        // 14. Non-leaf builtins (`assert!`, `panic!`, `unreachable!`, `debug_assert!`,
+        // `assert_eq!`) expand to nested macro calls (`$crate::panic::*!`) and are NOT in
+        // `NON_TEXTUAL_BUILTINS`; item-position calls to them → Always, while calls inside a
+        // `fn` body (`rgtest!`) remain Never.
+        for non_leaf in ["assert", "assert_eq", "debug_assert", "panic", "unreachable", "todo", "unimplemented", "format_args"] {
+            assert!(!is_non_textual_builtin(non_leaf), "{non_leaf} must not be a leaf builtin");
+        }
+        for leaf in ["cfg", "column", "compile_error", "concat", "concat_bytes", "env", "file", "include_bytes", "include_str", "line", "module_path", "option_env", "stringify"] {
+            assert!(is_non_textual_builtin(leaf), "{leaf} must be a leaf builtin");
+        }
+        assert_eq!(
+            textual_effect_rules("($e:expr) => { ::core::assert!($e); };"),
+            TextualEffect::Always,
+        );
+        assert_eq!(
+            textual_effect_rules("() => { ::core::panic!(\"boom\"); };"),
+            TextualEffect::Always,
+        );
+        assert_eq!(
+            textual_effect_rules("() => { ::core::unreachable!(); };"),
+            TextualEffect::Always,
+        );
+        // Bare `compile_error!` at item position could be locally shadowed → Always;
+        // global `::core::compile_error!` → Never.
+        assert_eq!(
+            textual_effect_rules("() => { compile_error!(\"err\"); };"),
+            TextualEffect::Always,
+        );
+        assert_eq!(
+            textual_effect_rules("() => { ::core::compile_error!(\"err\"); };"),
+            TextualEffect::Never,
+        );
+
+        // 15. `:literal` (Rust 2018+) is AlwaysSafe (`core`'s `impl_atomic_primitive!`),
+        // `:block` at item position is `IfInputMay` (`impl Foo $b`), and bare `$t:ty`/`$e:expr`
+        // at item start (`$t;`) is `IfInputMay` while inside an `impl`/`const` header it is safe.
+        assert_eq!(
+            textual_effect_rules("($size:literal, $t:ty) => { #[cfg(target_pointer_width = $size)] impl Tr for $t {} };"),
+            TextualEffect::Never,
+        );
+        assert_eq!(
+            textual_effect_rules("($b:block) => { impl Foo $b };"),
+            TextualEffect::IfInputMay,
+        );
+        assert_eq!(
+            textual_effect_rules("($t:ty) => { $t; };"),
+            TextualEffect::IfInputMay,
+        );
+        assert_eq!(
+            textual_effect_rules("($e:expr) => { $e; };"),
+            TextualEffect::IfInputMay,
+        );
+        assert_eq!(
+            textual_effect_rules("($t:ty, $e:expr) => { const C: $t = $e; };"),
+            TextualEffect::Never,
+        );
+
+        // 16. `#[macro_escape]` → Always; non-prelude 4-segment `::core::macros::builtin::test`
+        // → Always, while 4-segment `::core::prelude::v1::test` → Never.
+        assert_eq!(
+            textual_effect_rules("() => { #[macro_escape] mod m {} };"),
+            TextualEffect::Always,
+        );
+        assert_eq!(
+            textual_effect_rules("($name:ident) => { #[::core::macros::builtin::test] fn $name() {} };"),
+            TextualEffect::Always,
+        );
+        assert_eq!(
+            textual_effect_rules("($name:ident) => { #[::core::prelude::v1::test] fn $name() {} };"),
+            TextualEffect::Never,
+        );
     }
 }

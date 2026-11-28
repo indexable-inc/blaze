@@ -13,24 +13,14 @@
 
 use core::convert::Infallible;
 use core::fmt;
-use core::marker::PhantomData;
 use core::mem::size_of;
 
+pub use blaze_fixed::{Brand, with_brand};
 use crate::planted::{NoPlant, Planted, Plants};
 use crate::{Handler, Perform, Request};
 
 /// Default number of 64-bit bitset words in [`BufferRing`] (`8 * 64 = 512` Rx buffer slots).
 pub const DEFAULT_RING_WORDS: usize = 8;
-
-/// Zero-sized invariant lifetime brand tying a [`LeasedBuf`] to its originating [`BufferRing`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Brand<'id>(PhantomData<fn(&'id ()) -> &'id ()>);
-
-/// Runs `f` with a fresh, unforgeable invariant [`Brand<'id>`].
-#[inline]
-pub fn with_brand<R>(f: impl for<'id> FnOnce(Brand<'id>) -> R) -> R {
-    f(Brand(PhantomData))
-}
 
 /// Buffer group identifier (`bgid`) for a kernel provided-buffer ring.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

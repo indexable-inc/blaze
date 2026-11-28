@@ -15,7 +15,7 @@
 //! Rebuilding `blaze-cli` after editing `blaze-export` or CLI glue changes the binary's `LC_UUID`
 //! without invalidating cached `CodeRecord`s in `~/.blaze/v2`.
 
-use std::fmt::Write as _;
+use core::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;

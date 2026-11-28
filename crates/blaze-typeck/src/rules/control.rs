@@ -33,6 +33,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// opened, and the body and then the parameter patterns are pushed (so the patterns run
     /// first). Returns the declared output.
     pub(crate) fn start_body(&mut self) -> Result<Ty, Stop> {
+        // Verify trait-impl method signature and where-clauses against the trait BEFORE assuming
+        // `owner`'s own method clauses into `self.ty` (rules/impl_sig.rs, E0053 / E0276).
+        self.check_trait_impl_sig()?;
         let owner = self.body.owner;
         let preds = self.reads.predicates(owner)?;
         for clause in preds.clauses {
@@ -249,7 +252,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Whether any node reachable from `root` in `types` is `PNode::Infer`.
-    fn ptys_has_infer(types: crate::portable::PTys<'_>, root: crate::PTy, alloc: Alloc<'a>) -> Result<bool, Stop> {
+    pub(crate) fn ptys_has_infer(types: crate::portable::PTys<'_>, root: crate::PTy, alloc: Alloc<'a>) -> Result<bool, Stop> {
         let mut todo: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(alloc);
         todo.push(root.0);
         let mut steps = 0u32;

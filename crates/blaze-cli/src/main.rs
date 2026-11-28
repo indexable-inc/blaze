@@ -53,6 +53,7 @@ mod script_modules;
 mod scripts;
 mod sdk;
 mod not_checked;
+mod parallel_walk;
 mod peer;
 mod pgo_store;
 mod phases;
@@ -708,36 +709,20 @@ const fn build_process_name(version: &str, max_bytes: usize) -> [u8; 64] {
     }
     {
         let mut written = 0usize;
-        let mut dst = out.as_mut_slice();
-        let mut p = prefix.as_slice();
-        while written < limit {
-            let Some((&b, tail)) = p.split_first() else {
-                break;
-            };
-            let Some((slot, next_dst)) = core::mem::replace(&mut dst, &mut []).split_first_mut() else {
-                break;
-            };
-            *slot = b;
+        let mut i = 0usize;
+        while i < prefix.len() && written < limit {
+            out[written] = prefix[i];
             written += 1;
-            p = tail;
-            dst = next_dst;
+            i += 1;
         }
-        while written < limit {
-            let Some((&b, tail)) = v.split_first() else {
-                break;
-            };
-            v = tail;
+        let mut j = 0usize;
+        while j < v.len() && written < limit {
+            let b = v[j];
+            j += 1;
             if b != 0 {
-                let Some((slot, next_dst)) = core::mem::replace(&mut dst, &mut []).split_first_mut() else {
-                    break;
-                };
-                *slot = b;
+                out[written] = b;
                 written += 1;
-                dst = next_dst;
             }
-        }
-        if let Some((slot, _)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
-            *slot = 0;
         }
     }
     out

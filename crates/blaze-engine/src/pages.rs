@@ -800,6 +800,7 @@ pub struct WholePageBuilt<'a> {
     byte_len: u64,
     key: Key,
     bytes: SVec<'a, u8>,
+    crc: Option<u32>,
     records: SVec<'a, (Name, Key)>,
     files: SVec<'a, (Name, Option<ContentId>)>,
     changed: bool,
@@ -810,13 +811,25 @@ impl WholePageJob<'_, '_> {
     /// compute per-file plan digests for any `FILES` entries on this page, and BLAKE3-hash the
     /// finished page.
     pub fn run<'a>(&self, alloc: SharedAlloc<'a>) -> WholePageBuilt<'a> {
-        self.run_in(alloc, alloc)
+        self.run_in_with_crc(alloc, alloc, None::<fn(&[u8; 32], &[u8]) -> u32>)
     }
 
     /// [`WholePageJob::run`] with a separate reusable `scratch` allocator (such as a per-worker
     /// bump `Frame` reset between pages) so temporary dictionary tables never contend on the
     /// shared output allocator.
     pub fn run_in<'a, A: core::alloc::Allocator + Copy>(&self, alloc: SharedAlloc<'a>, scratch: A) -> WholePageBuilt<'a> {
+        self.run_in_with_crc(alloc, scratch, None::<fn(&[u8; 32], &[u8]) -> u32>)
+    }
+
+    /// [`WholePageJob::run_in`] with an optional caller-supplied record checksum function
+    /// `crc_fn(&key_bytes, &page_bytes)` run on the worker thread while `page` bytes are hot in
+    /// L1/L2 cache (adding zero crate dependencies to `blaze-engine`).
+    pub fn run_in_with_crc<'a, A: core::alloc::Allocator + Copy, C: Fn(&[u8; 32], &[u8]) -> u32>(
+        &self,
+        alloc: SharedAlloc<'a>,
+        scratch: A,
+        crc_fn: Option<C>,
+    ) -> WholePageBuilt<'a> {
         let counts = [
             self.rows.len(),
             self.cells.len(),
@@ -996,6 +1009,7 @@ impl WholePageJob<'_, '_> {
         let key = content_key(&page);
         let byte_len = u64::try_from(page.len()).unwrap_or(u64::MAX);
         let changed = self.last_flat_key != Some(key);
+        let crc = if changed { crc_fn.map(|f| f(&key.0.0, &page)) } else { None };
         let (bytes, records) = if changed {
             let mut recs: SVec<'a, (Name, Key)> = Vec::with_capacity_in(self.records.len(), alloc);
             for &(&name, &rec_key) in self.records {
@@ -1005,13 +1019,66 @@ impl WholePageJob<'_, '_> {
         } else {
             (Vec::new_in(alloc), Vec::new_in(alloc))
         };
-        WholePageBuilt { index: self.index, byte_len, key, bytes, records, files: file_digests, changed }
+        WholePageBuilt { index: self.index, byte_len, key, bytes, crc, records, files: file_digests, changed }
     }
 }
 
+/// Linear `O(|map| + |rows|)` sorted-key intersection between two strictly ascending `BTreeMap`
+/// streams (`causes`/`records` joined against `answer.rows`), replacing `O(|map| log |rows|)`
+/// B-tree point probes.
+struct SortedJoinNames<'a, V, MIter, RIter> {
+    map: MIter,
+    rows: RIter,
+    cur_row: Option<&'a Name>,
+    started: bool,
+    _marker: core::marker::PhantomData<&'a V>,
+}
+
+impl<'a, V: 'a, MIter, RIter> Iterator for SortedJoinNames<'a, V, MIter, RIter>
+where
+    MIter: Iterator<Item = (&'a Name, &'a V)>,
+    RIter: Iterator<Item = &'a Name>,
+{
+    type Item = (&'a Name, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        for (name, val) in self.map.by_ref() {
+            if !self.started {
+                self.started = true;
+                self.cur_row = self.rows.next();
+            }
+            while let Some(row_name) = self.cur_row {
+                match row_name.cmp(name) {
+                    core::cmp::Ordering::Less => {
+                        self.cur_row = self.rows.next();
+                    }
+                    core::cmp::Ordering::Equal => {
+                        self.cur_row = self.rows.next();
+                        return Some((name, val));
+                    }
+                    core::cmp::Ordering::Greater => break,
+                }
+            }
+            if self.cur_row.is_none() {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+fn sorted_join_names<'a, V: 'a>(
+    map: impl Iterator<Item = (&'a Name, &'a V)>,
+    rows: impl Iterator<Item = &'a Name>,
+) -> impl Iterator<Item = (&'a Name, &'a V)> {
+    SortedJoinNames { map, rows, cur_row: None, started: false, _marker: core::marker::PhantomData }
+}
+
 /// Stable CSR partition of an already-sorted stream into `count` page buckets, preserving exact
-/// ascending key order within every page while allocating only two flat buffers (zero for empty
-/// sections).
+/// ascending key order within every page while allocating only one flat `items` buffer plus
+/// `count + 1` offsets (zero intermediate `tagged` buffer; zero allocations for empty sections).
 struct Partitioned<'a, T> {
     items: SVec<'a, T>,
     offsets: SVec<'a, usize>,
@@ -1029,18 +1096,17 @@ impl<'a, T> Partitioned<'a, T> {
     }
 }
 
+/// Single-pass CSR partitioner: collects `(page, item)` once into a pre-sized temporary buffer
+/// (avoiding redundant B-tree / `Readers` traversals and duplicate `readers_page_of` splitmix64
+/// hashing), counts per-page bucket sizes in the same pass, and scatters sequentially into
+/// exact-sized `items`.
 fn partition_by_page<'a, T: Copy>(
     count: usize,
     iter: impl Iterator<Item = (u32, T)>,
     alloc: SharedAlloc<'a>,
 ) -> Partitioned<'a, T> {
-    let mut iter = iter.peekable();
-    if iter.peek().is_none() {
-        return Partitioned::empty(alloc);
-    }
-    let (lower, _) = iter.size_hint();
-    let mut tagged: SVec<'a, (u32, T)> = Vec::with_capacity_in(lower, alloc);
     let mut counts: SVec<'a, usize> = Vec::from_elem_in(0usize, count + 1, alloc);
+    let mut tagged: SVec<'a, (u32, T)> = Vec::with_capacity_in(iter.size_hint().0, alloc);
     for (page, item) in iter {
         let p = usize::try_from(page).unwrap_or(0);
         if let Some(slot) = counts.get_mut(p + 1) {
@@ -1048,16 +1114,16 @@ fn partition_by_page<'a, T: Copy>(
         }
         tagged.push((page, item));
     }
+    let Some(&(_, init)) = tagged.first() else {
+        return Partitioned::empty(alloc);
+    };
     let mut sum = 0usize;
     for slot in counts.iter_mut() {
         sum += *slot;
         *slot = sum;
     }
-    let Some(&(_, first_item)) = tagged.first() else {
-        return Partitioned::empty(alloc);
-    };
     let mut cursors: SVec<'a, usize> = Vec::from_slice_in(counts.get(..count).unwrap_or(&[]), alloc);
-    let mut items: SVec<'a, T> = Vec::from_elem_in(first_item, tagged.len(), alloc);
+    let mut items: SVec<'a, T> = Vec::from_elem_in(init, tagged.len(), alloc);
     for (page, item) in tagged {
         let p = usize::try_from(page).unwrap_or(0);
         if let Some(cursor) = cursors.get_mut(p) {
@@ -1069,6 +1135,102 @@ fn partition_by_page<'a, T: Copy>(
         }
     }
     Partitioned { items, offsets: counts }
+}
+
+/// One independent section-partitioning job of a whole-answer encode ([`encode_par`]): partitions
+/// one of the eight sections (`ROWS`, `CELLS`, `OWED_CELLS`, `OWED_TASKS`, `FILES`, `CAUSES`,
+/// `RECORDS`, or `READERS`) into CSR page buckets independently across worker threads while
+/// producing bit-identical output to serial [`encode`] (Rule 25).
+pub struct PartitionJob<'k, 'm> {
+    section: usize,
+    bits: u8,
+    count: usize,
+    kept: &'k Kept<'m>,
+}
+
+enum PartitionedSection<'k, 'm, 'a> {
+    Rows(Partitioned<'a, (&'k Name, &'k Row<'m>)>),
+    Cells(Partitioned<'a, (&'k CellId, &'k (ContentId, Gen))>),
+    OwedCells(Partitioned<'a, (&'k CellId, &'k Gen)>),
+    OwedTasks(Partitioned<'a, (&'k Name, &'k Planned)>),
+    Files(Partitioned<'a, (&'k Name, &'k SVec<'m, Name>)>),
+    Causes(Partitioned<'a, (&'k Name, &'k (Gen, Cause))>),
+    Records(Partitioned<'a, (&'k Name, &'k Key)>),
+    Readers(Partitioned<'a, (&'k CellId, &'k [Name])>),
+}
+
+/// The partitioned CSR page buckets produced by one [`PartitionJob`].
+pub struct PartitionBuilt<'k, 'm, 'a> {
+    section: PartitionedSection<'k, 'm, 'a>,
+}
+
+impl<'k, 'm> PartitionJob<'k, 'm> {
+    /// Partition this section into `1 << bits` CSR page buckets in `alloc`.
+    pub fn run<'a>(&self, alloc: SharedAlloc<'a>) -> PartitionBuilt<'k, 'm, 'a> {
+        let answer = &self.kept.answer;
+        let bits = self.bits;
+        let count = self.count;
+        let section = match self.section {
+            ROWS => PartitionedSection::Rows(partition_by_page(
+                count,
+                answer.rows.iter().map(|(name, row)| (content_page_of(*name, bits), (name, row))),
+                alloc,
+            )),
+            CELLS => PartitionedSection::Cells(partition_by_page(
+                count,
+                answer.cells.iter().map(|(id, val)| (content_page_of(id.of, bits), (id, val))),
+                alloc,
+            )),
+            OWED_CELLS => PartitionedSection::OwedCells(partition_by_page(
+                count,
+                answer.owed_cells.iter().map(|(id, moved)| (content_page_of(id.of, bits), (id, moved))),
+                alloc,
+            )),
+            OWED_TASKS => PartitionedSection::OwedTasks(partition_by_page(
+                count,
+                answer.owed_tasks.iter().map(|(name, planned)| (content_page_of(*name, bits), (name, planned))),
+                alloc,
+            )),
+            FILES => PartitionedSection::Files(partition_by_page(
+                count,
+                answer.by_file.iter().map(|(file, names)| (content_page_of(*file, bits), (file, names))),
+                alloc,
+            )),
+            CAUSES => PartitionedSection::Causes(partition_by_page(
+                count,
+                sorted_join_names(self.kept.causes.iter(), answer.rows.keys())
+                    .map(|(name, cause)| (content_page_of(*name, bits), (name, cause))),
+                alloc,
+            )),
+            RECORDS => PartitionedSection::Records(partition_by_page(
+                count,
+                sorted_join_names(self.kept.records.iter(), answer.rows.keys())
+                    .map(|(name, key)| (content_page_of(*name, bits), (name, key))),
+                alloc,
+            )),
+            _ => PartitionedSection::Readers(partition_by_page(
+                count,
+                answer.readers.iter().map(|(id, names)| (readers_page_of(id, bits), (id, names))),
+                alloc,
+            )),
+        };
+        PartitionBuilt { section }
+    }
+}
+
+/// Output of [`encode_par`]: the canonical [`Encoded`] answer plus optional worker-computed
+/// record CRCs (`page_crcs[i]` matches `encoded.puts[i]` for `i < encoded.task_puts`).
+pub struct EncodedPar<'a> {
+    pub encoded: Encoded<'a>,
+    pub page_crcs: SVec<'a, Option<u32>>,
+}
+
+fn run_parts_serial<'k, 'm, 'a>(jobs: &[PartitionJob<'k, 'm>], alloc: SharedAlloc<'a>) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>> {
+    let mut out = Vec::with_capacity_in(jobs.len(), alloc);
+    for job in jobs {
+        out.push(job.run(alloc));
+    }
+    out
 }
 
 fn run_whole_serial<'a>(jobs: &[WholePageJob<'_, '_>], alloc: SharedAlloc<'a>) -> SVec<'a, WholePageBuilt<'a>> {
@@ -1086,37 +1248,65 @@ pub fn encode<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'
     encode_planted(kept, last, PagesPlant::None, alloc)
 }
 
-/// [`encode`] with a caller-supplied executor for independent [`WholePageJob`]s so a
-/// multi-threaded driver can serialize, compute per-file plan digests, and BLAKE3-hash every
+/// [`encode`] with caller-supplied executors for both the 8 independent [`PartitionJob`]s and
+/// the independent [`WholePageJob`]s so a multi-threaded driver can partition all sections,
+/// serialize pages, compute per-file plan digests, BLAKE3-hash, and CRC-32C-checksum every
 /// non-empty page in parallel while producing output byte-for-byte identical to serial [`encode`]
 /// (Rule 25).
-pub fn encode_par<'a, F>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'a>, run_pages: F) -> Encoded<'a>
+pub fn encode_par<'k, 'm, 'a, FP, F>(
+    kept: &'k Kept<'m>,
+    last: Option<&Root<'_>>,
+    alloc: SharedAlloc<'a>,
+    run_parts: FP,
+    run_pages: F,
+) -> EncodedPar<'a>
 where
+    FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
     F: FnOnce(&[WholePageJob<'_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
-    encode_inner(kept, last, None, PagesPlant::None, alloc, run_pages)
+    encode_inner(kept, last, None, PagesPlant::None, alloc, run_parts, run_pages)
 }
 
 /// `kept` encoded at an explicit `bits` count (clamped to `1..=MOST_BITS`), primarily for testing
 /// large-paging radix trees (`bits = 10..=16`) without allocating gigabytes of synthetic rows.
 pub fn encode_at_bits<'a>(kept: &Kept<'_>, bits: u8, alloc: SharedAlloc<'a>) -> Encoded<'a> {
-    encode_inner(kept, None, Some(bits.clamp(1, blaze_drive::answers::MOST_BITS)), PagesPlant::None, alloc, |jobs| run_whole_serial(jobs, alloc))
+    encode_inner(
+        kept,
+        None,
+        Some(bits.clamp(1, blaze_drive::answers::MOST_BITS)),
+        PagesPlant::None,
+        alloc,
+        |jobs| run_parts_serial(jobs, alloc),
+        |jobs| run_whole_serial(jobs, alloc),
+    )
+    .encoded
 }
 
 /// [`encode`] with a planted bug ([`PagesPlant`]).
 pub fn encode_planted<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, plant: PagesPlant, alloc: SharedAlloc<'a>) -> Encoded<'a> {
-    encode_inner(kept, last, None, plant, alloc, |jobs| run_whole_serial(jobs, alloc))
+    encode_inner(
+        kept,
+        last,
+        None,
+        plant,
+        alloc,
+        |jobs| run_parts_serial(jobs, alloc),
+        |jobs| run_whole_serial(jobs, alloc),
+    )
+    .encoded
 }
 
-fn encode_inner<'a, F>(
-    kept: &Kept<'_>,
+fn encode_inner<'k, 'm, 'a, FP, F>(
+    kept: &'k Kept<'m>,
     last: Option<&Root<'_>>,
     forced_bits: Option<u8>,
     plant: PagesPlant,
     alloc: SharedAlloc<'a>,
+    run_parts: FP,
     run_pages: F,
-) -> Encoded<'a>
+) -> EncodedPar<'a>
 where
+    FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
     F: FnOnce(&[WholePageJob<'_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
     let answer = &kept.answer;
@@ -1129,7 +1319,6 @@ where
             }),
         "every non-inline row in Answer.rows must be listed under its `row.file` in Answer.by_file (otherwise Edit.files cannot retire stale rows)"
     );
-    let has_row = |name: &Name| answer.rows.contains_key(name);
     let bits = match forced_bits {
         Some(bits) => bits.clamp(1, blaze_drive::answers::MOST_BITS),
         None => {
@@ -1146,46 +1335,66 @@ where
                 let f = NAME + 4 + bep6::FILE_MEMBER_V6 * names.len();
                 total = total.saturating_add(u64::try_from(f).unwrap_or(u64::MAX));
             }
-            for names in answer.readers.values() {
-                let r = bep6::IDX + 4 + bep6::IDX * names.len();
-                total = total.saturating_add(u64::try_from(r).unwrap_or(u64::MAX));
-            }
-            let cause_bytes: usize = kept
-                .causes
-                .iter()
-                .filter(|(name, _)| has_row(name))
+            let reader_bytes = u64::try_from(bep6::IDX + 4)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(u64::try_from(answer.readers.len()).unwrap_or(u64::MAX))
+                .saturating_add(
+                    u64::try_from(bep6::IDX)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(u64::try_from(answer.readers.edges()).unwrap_or(u64::MAX)),
+                );
+            total = total.saturating_add(reader_bytes);
+            // Linear `O(|causes| + |records| + |rows|)` sorted merge instead of B-tree point probes.
+            let cause_bytes: usize = sorted_join_names(kept.causes.iter(), answer.rows.keys())
                 .map(|(_, &(_, cause))| bep6::cause_len_v6(cause))
                 .sum();
-            let rec_bytes = (bep6::RECORD_V6 + ID) * kept.records.keys().filter(|name| has_row(*name)).count();
+            let rec_bytes = (bep6::RECORD_V6 + ID) * sorted_join_names(kept.records.iter(), answer.rows.keys()).count();
             total = total.saturating_add(u64::try_from(cause_bytes.saturating_add(rec_bytes)).unwrap_or(u64::MAX));
             bits_kept_partitioned(total, last.map(|root| root.bits))
         }
     };
     let count = 1usize << bits;
-    let rows_part = partition_by_page(count, answer.rows.iter().map(|(name, row)| (content_page_of(*name, bits), (name, row))), alloc);
-    let cells_part = partition_by_page(count, answer.cells.iter().map(|(id, val)| (content_page_of(id.of, bits), (id, val))), alloc);
-    let owed_cells_part = partition_by_page(count, answer.owed_cells.iter().map(|(id, moved)| (content_page_of(id.of, bits), (id, moved))), alloc);
-    let owed_tasks_part = partition_by_page(count, answer.owed_tasks.iter().map(|(name, planned)| (content_page_of(*name, bits), (name, planned))), alloc);
-    let files_part = if files_kept {
-        partition_by_page(count, answer.by_file.iter().map(|(file, names)| (content_page_of(*file, bits), (file, names))), alloc)
-    } else {
-        Partitioned::empty(alloc)
-    };
-    let causes_part = partition_by_page(
-        count,
-        kept.causes.iter().filter(|(name, _)| has_row(name)).map(|(name, cause)| (content_page_of(*name, bits), (name, cause))),
-        alloc,
-    );
-    let records_part = partition_by_page(
-        count,
-        kept.records.iter().filter(|(name, _)| has_row(name)).map(|(name, key)| (content_page_of(*name, bits), (name, key))),
-        alloc,
-    );
-    let readers_part = partition_by_page(
-        count,
-        answer.readers.iter().map(|(id, names)| (readers_page_of(id, bits), (id, names))),
-        alloc,
-    );
+    // Schedule non-empty sections heaviest-first so parallel work stealing starts the largest
+    // partitions (`READERS`, `ROWS`, `CELLS`) immediately.
+    let mut part_jobs: SVec<'a, PartitionJob<'k, 'm>> = Vec::with_capacity_in(SECTIONS, alloc);
+    let candidates: [(usize, bool); SECTIONS] = [
+        (READERS, !answer.readers.is_empty()),
+        (ROWS, !answer.rows.is_empty()),
+        (CELLS, !answer.cells.is_empty()),
+        (CAUSES, !kept.causes.is_empty() && !answer.rows.is_empty()),
+        (RECORDS, !kept.records.is_empty() && !answer.rows.is_empty()),
+        (FILES, files_kept && !answer.by_file.is_empty()),
+        (OWED_CELLS, !answer.owed_cells.is_empty()),
+        (OWED_TASKS, !answer.owed_tasks.is_empty()),
+    ];
+    for (section, non_empty) in candidates {
+        if non_empty {
+            part_jobs.push(PartitionJob { section, bits, count, kept });
+        }
+    }
+    let built_parts = run_parts(&part_jobs);
+    drop(part_jobs);
+
+    let mut rows_part = Partitioned::empty(alloc);
+    let mut cells_part = Partitioned::empty(alloc);
+    let mut owed_cells_part = Partitioned::empty(alloc);
+    let mut owed_tasks_part = Partitioned::empty(alloc);
+    let mut files_part = Partitioned::empty(alloc);
+    let mut causes_part = Partitioned::empty(alloc);
+    let mut records_part = Partitioned::empty(alloc);
+    let mut readers_part = Partitioned::empty(alloc);
+    for one in built_parts {
+        match one.section {
+            PartitionedSection::Rows(p) => rows_part = p,
+            PartitionedSection::Cells(p) => cells_part = p,
+            PartitionedSection::OwedCells(p) => owed_cells_part = p,
+            PartitionedSection::OwedTasks(p) => owed_tasks_part = p,
+            PartitionedSection::Files(p) => files_part = p,
+            PartitionedSection::Causes(p) => causes_part = p,
+            PartitionedSection::Records(p) => records_part = p,
+            PartitionedSection::Readers(p) => readers_part = p,
+        }
+    }
 
     let same_paging = last.filter(|root| root.bits == bits);
     let radix_same_paging = bits > RADIX_FLAT_MAX_BITS && same_paging.is_some();
@@ -1251,6 +1460,7 @@ where
     let mut directory = changes::directory(kept, alloc);
     let mut pages: SVec<'a, Key> = Vec::from_elem_in(Key::default(), count, alloc);
     let mut puts: SVec<'a, (Key, SVec<'a, u8>)> = Vec::new_in(alloc);
+    let mut page_crcs: SVec<'a, Option<u32>> = Vec::new_in(alloc);
     let mut records = Vec::new_in(alloc);
     let mut bytes = 0u64;
     let mut live_pages = 0u32;
@@ -1283,6 +1493,7 @@ where
             if !shard_unchanged.get(shard_idx).copied().unwrap_or(false) {
                 records.push((one.key, one.records));
                 puts.push((one.key, one.bytes));
+                page_crcs.push(one.crc);
             }
         }
     } else {
@@ -1299,6 +1510,7 @@ where
             if one.changed {
                 records.push((one.key, one.records));
                 puts.push((one.key, one.bytes));
+                page_crcs.push(one.crc);
             }
         }
     }
@@ -1308,7 +1520,8 @@ where
     directory.bits = bits;
     directory.bytes = bytes;
     directory.live_pages = live_pages;
-    directory.finish_whole(pages, same_paging, puts, records, plant, alloc)
+    let encoded = directory.finish_whole(pages, same_paging, puts, records, plant, alloc);
+    EncodedPar { encoded, page_crcs }
 }
 
 
@@ -1641,14 +1854,47 @@ mod codex_regression_tests {
         let owed_cid = CellId { of: owed_name, cell: Cell([3; 16]) };
         kept.answer.owed_cells.insert(owed_cid, Gen(7));
 
-        let serial = encode(&kept, None, alloc);
-        let par_rev = encode_par(&kept, None, alloc, |jobs| {
-            let mut out = Vec::with_capacity_in(jobs.len(), alloc);
-            for job in jobs.iter().rev() {
-                out.push(job.run(alloc));
+        // Add orphan causes & records (names absent from `answer.rows`: before, between, and after
+        // existing keys) to verify `SortedJoinNames` matches `BTreeMap::contains_key` filtering.
+        for orphan in 200..216u32 {
+            let ghost = Name::new(Kind::BodyCheck, ContentId::of("par ghost", &orphan.to_le_bytes()));
+            kept.causes.insert(ghost, (Gen(7), Cause::KeyMoved));
+            kept.records.insert(ghost, Key(ContentId::of("par ghost rec", &orphan.to_le_bytes())));
+        }
+
+        let synthetic_crc = |k: &[u8; 32], bytes: &[u8]| -> u32 {
+            let mut h = u32::from_le_bytes([k[0], k[1], k[2], k[3]]) ^ u32::try_from(bytes.len()).unwrap_or(0);
+            for &b in bytes {
+                h = h.rotate_left(5).wrapping_add(u32::from(b));
             }
-            out
-        });
+            h
+        };
+        let serial = encode(&kept, None, alloc);
+        let par_rev_out = encode_par(
+            &kept,
+            None,
+            alloc,
+            |part_jobs| {
+                let mut out = Vec::with_capacity_in(part_jobs.len(), alloc);
+                for job in part_jobs.iter().rev() {
+                    out.push(job.run(alloc));
+                }
+                out
+            },
+            |jobs| {
+                let mut out = Vec::with_capacity_in(jobs.len(), alloc);
+                for job in jobs.iter().rev() {
+                    out.push(job.run_in_with_crc(alloc, alloc, Some(synthetic_crc)));
+                }
+                out
+            },
+        );
+        let par_rev = par_rev_out.encoded;
+        assert_eq!(par_rev_out.page_crcs.len(), usize::try_from(par_rev.task_puts).unwrap_or(0));
+        for (i, crc) in par_rev_out.page_crcs.iter().enumerate() {
+            let (pk, pb) = &par_rev.puts[i];
+            assert_eq!(*crc, Some(synthetic_crc(&pk.0.0, pb.as_slice())), "worker CRC must match page {i}");
+        }
         assert_eq!(serial.root, par_rev.root, "encode_par must match serial encode root byte-for-byte");
         assert_eq!(serial.bits, par_rev.bits);
         assert_eq!(serial.bytes, par_rev.bytes);

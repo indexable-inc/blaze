@@ -651,3 +651,270 @@ fn a_git_fact_reruns_its_script_only_when_its_answer_changes() {
     assert_ne!(broken, first);
     assert_ne!(broken, moved);
 }
+
+/// Under `OptLevel::None` + `RegallocAlgorithm::Backtracking`, fuel accounting stays exact and
+/// deterministic, memory limits stay enforced, and `cranelift_nan_canonicalization(true)` turns
+/// non-canonical NaN payloads into the canonical IEEE-754 quiet NaN (`0x7ff8_0000_0000_0000`).
+#[test]
+fn fast_tier_preserves_fuel_accounting_memory_limits_and_nan_determinism() {
+    const I32_STORE: [u8; 3] = [0x36, 2, 0];
+    const F64_STORE: [u8; 3] = [0x39, 3, 0];
+    const F64_CONST: u8 = 0x44;
+    const F64_ADD: u8 = 0xa0;
+    const I32_SUB: u8 = 0x6b;
+
+    // 1. Deterministic fuel accounting on a 100-iteration memory-counter loop + tight-fuel refusal.
+    let counter_addr = 2080i64;
+    let mut loop_body = Vec::new();
+    loop_body.extend(i32c(counter_addr));
+    loop_body.extend(i32c(100));
+    loop_body.extend(I32_STORE);
+    loop_body.extend(LOOP);
+    loop_body.extend(i32c(counter_addr));
+    loop_body.extend(i32c(counter_addr));
+    loop_body.extend(LOAD);
+    loop_body.extend(i32c(1));
+    loop_body.push(I32_SUB);
+    loop_body.extend(I32_STORE);
+    loop_body.extend(i32c(counter_addr));
+    loop_body.extend(LOAD);
+    loop_body.extend(BR_IF0);
+    loop_body.push(END);
+
+    let store = folder("fast-tier-fuel-nan");
+    let runtime = runtime_at(&store).expect("the runtime");
+    let loaded = load(&runtime, "fuel-check", &loop_body);
+    let vars = env_of("0");
+    let first = runtime
+        .run(&loaded, script("fuel-check", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let second = runtime
+        .run(&loaded, script("fuel-check", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(first.fuel > 0, "loop must consume non-zero fuel");
+    assert_eq!(first.fuel, second.fuel, "fuel consumption must be deterministic across runs");
+
+    // Tightening the budget by 1 unit must stop the exact same script with `ScriptLimit::Fuel`.
+    let mut tight = Script::clone(&script("fuel-check", tree(0, 0), vars.clone()));
+    tight.limits.fuel = first.fuel.saturating_sub(1);
+    let fuel_err = runtime
+        .run(&loaded, Arc::new(tight), &as_env(&vars), Alloc::global())
+        .err()
+        .expect("fuel budget below exact cost must fail");
+    assert!(matches!(fuel_err.why, ScriptWhy::Limit(ScriptLimit::Fuel, _)), "{fuel_err}");
+
+    // 2. Memory limit enforcement: growing 1 page succeeds within a 3-page cap, growing 4 fails.
+    let mut grow_one = i32c(1);
+    grow_one.extend(GROW);
+    grow_one.push(DROP);
+    let loaded_grow = load(&runtime, "mem-ok", &grow_one);
+    let mut capped = Script::clone(&script("mem-ok", tree(0, 0), vars.clone()));
+    capped.limits.memory = 3 << 16;
+    let mem_ok = runtime
+        .run(&loaded_grow, Arc::new(capped), &as_env(&vars), Alloc::global())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(mem_ok.peak_memory, 3 << 16);
+
+    let mut capped_small = Script::clone(&script("mem-over", tree(0, 0), vars.clone()));
+    capped_small.limits.memory = 2 << 16;
+    let mut grow_trap = LOOP.to_vec();
+    grow_trap.extend(i32c(4));
+    grow_trap.extend(GROW);
+    grow_trap.extend(i32c(-1));
+    grow_trap.push(NE);
+    grow_trap.extend(BR_IF0);
+    grow_trap.push(END);
+    grow_trap.push(UNREACHABLE);
+    let loaded_over = load(&runtime, "mem-over", &grow_trap);
+    let mem_err = runtime
+        .run(&loaded_over, Arc::new(capped_small), &as_env(&vars), Alloc::global())
+        .err()
+        .expect("memory growth past limit must fail");
+    assert!(matches!(mem_err.why, ScriptWhy::Limit(ScriptLimit::Memory, _)), "{mem_err}");
+
+    // 3. NaN canonicalization: two distinct non-canonical NaN payloads added to finite values
+    //    must both serialize to canonical quiet NaN `0x7ff8_0000_0000_0000` in OUT_DIR/big.
+    let nan_buf = 2048i64;
+    let nan_iov = 2064i64;
+    let mut nan_body = Vec::new();
+    // Store f64.add(0x7ff8_0000_0000_0123, 1.0) at nan_buf.
+    nan_body.extend(i32c(nan_buf));
+    nan_body.push(F64_CONST);
+    nan_body.extend_from_slice(&0x7ff8_0000_0000_0123u64.to_le_bytes());
+    nan_body.push(F64_CONST);
+    nan_body.extend_from_slice(&1.0f64.to_le_bytes());
+    nan_body.push(F64_ADD);
+    nan_body.extend(F64_STORE);
+    // Store f64.add(0xfff8_0000_0000_0456, 0.0) at nan_buf + 8.
+    nan_body.extend(i32c(nan_buf + 8));
+    nan_body.push(F64_CONST);
+    nan_body.extend_from_slice(&0xfff8_0000_0000_0456u64.to_le_bytes());
+    nan_body.push(F64_CONST);
+    nan_body.extend_from_slice(&0.0f64.to_le_bytes());
+    nan_body.push(F64_ADD);
+    nan_body.extend(F64_STORE);
+    // Populate iovec { ptr: nan_buf, len: 16 } at nan_iov and write it to OUT_DIR/big.
+    nan_body.extend(i32c(nan_iov));
+    nan_body.extend(i32c(nan_buf));
+    nan_body.extend(I32_STORE);
+    nan_body.extend(i32c(nan_iov + 4));
+    nan_body.extend(i32c(16));
+    nan_body.extend(I32_STORE);
+    nan_body.extend(open(BIG, 1 | 8, 1 << 6));
+    let mut fd = i32c(OPENED);
+    fd.extend(LOAD);
+    nan_body.extend(write(fd, nan_iov));
+
+    let nan_wasm = wasm(&nan_body);
+    let loaded_nan_a = runtime.load("nan-det 0.0.0", &nan_wasm).unwrap_or_else(|e| panic!("{e}"));
+    let run_a = runtime
+        .run(&loaded_nan_a, script("nan-det", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let bytes_a = run_a.outputs.file("big").expect("OUT_DIR/big written");
+    let mut canonical_pair = Vec::with_capacity(16);
+    canonical_pair.extend_from_slice(&0x7ff8_0000_0000_0000u64.to_le_bytes());
+    canonical_pair.extend_from_slice(&0x7ff8_0000_0000_0000u64.to_le_bytes());
+    assert_eq!(bytes_a, canonical_pair.as_slice(), "both NaNs must canonicalize to 0x7ff8_0000_0000_0000");
+
+    // Re-loading from the sealed `.cwasm` in a fresh runtime must produce identical NaN bits.
+    let runtime_b = runtime_at(&store).expect("second runtime");
+    let loaded_nan_b = runtime_b.load("nan-det 0.0.0", &nan_wasm).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!loaded_nan_b.compiled, "second runtime must hit sealed .cwasm");
+    let run_b = runtime_b
+        .run(&loaded_nan_b, script("nan-det", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(run_b.outputs.file("big"), Some(canonical_pair.as_slice()));
+}
+
+/// `.cwasm` trust hardening (Code Review Rule "Trust", Rule 9, Rule 21):
+/// - First load compiles and writes `code` + `code.seal` atomically;
+/// - Same runtime hits its bounded in-process cache without deserializing again;
+/// - Fresh runtime hits the verified sealed `.cwasm` via `deserialize_open_file`;
+/// - Missing `.seal`, corrupt `.seal`, mismatched `.seal` key, and truncated `code` are all
+///   rejected and cleanly recompiled;
+/// - A group/world-writable compiled store directory fails closed with `ScriptWhy::OpenStore`.
+#[test]
+fn cwasm_seal_hit_in_process_dedup_corrupt_rejection_and_open_store_refusal() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let store = folder("cwasm-seal");
+    let mut body = open(A_TXT, 0, 2);
+    body.extend(print_cfg());
+    let module_bytes = wasm(&body);
+    let vars = env_of("0");
+
+    // 1. Cold compile writes both `code` and `code.seal`.
+    let rt1 = runtime_at(&store).expect("rt1");
+    let key = rt1.code_key(&module_bytes);
+    let entry_dir = store.join("build-script/compiled").join(&key);
+    let code_path = entry_dir.join("code");
+    let seal_path = entry_dir.join("code.seal");
+
+    let first = rt1.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert!(first.compiled, "cold load must compile");
+    assert!(code_path.is_file(), "compiled code record must exist");
+    assert!(seal_path.is_file(), "code.seal must exist after compile");
+    let seal_text = std::fs::read_to_string(&seal_path).expect("read code.seal");
+    let code_len = std::fs::metadata(&code_path).expect("code metadata").len();
+    assert!(seal_text.contains(&format!("size {code_len}\n")), "seal missing size: {seal_text:?}");
+    assert!(seal_text.contains(&format!("code-key {key}\n")), "seal missing key: {seal_text:?}");
+    assert!(seal_text.contains(&format!("code-id {}\n", rt1.code_id())), "seal missing code-id: {seal_text:?}");
+
+    // 2. Same runtime hits in-process dedup cache (even if disk is untouched).
+    let dedup = rt1.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!dedup.compiled, "same ScriptRuntime must hit in-process dedup cache");
+    assert_eq!(dedup.sha256, first.sha256);
+
+    // 3. Fresh runtime hits verified sealed `.cwasm` on disk and executes identically.
+    let rt2 = runtime_at(&store).expect("rt2");
+    let cached = rt2.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!cached.compiled, "fresh runtime must hit sealed .cwasm on disk");
+    let out_cached = rt2
+        .run(&cached, script("sealed", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(out_cached.outputs.cfgs.len(), 1);
+
+    // 4. Missing `code.seal` (simulating crash between renames) -> rejected & recompiled cleanly.
+    std::fs::remove_file(&seal_path).expect("remove code.seal");
+    let rt3 = runtime_at(&store).expect("rt3");
+    let unsealed = rt3.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert!(unsealed.compiled, "missing code.seal must reject unsealed code and recompile");
+    assert!(seal_path.is_file(), "recompile must restore code.seal");
+
+    // 5. Corrupt `code.seal` (invalid UTF-8 / garbage) -> rejected & recompiled cleanly.
+    std::fs::write(&seal_path, b"corrupt\xff\xfe").expect("write corrupt seal");
+    let rt4 = runtime_at(&store).expect("rt4");
+    let corrupt_seal = rt4.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert!(corrupt_seal.compiled, "corrupt code.seal must trigger clean recompile");
+
+    // 6. Mismatched `code-key` in `code.seal` -> rejected & recompiled cleanly.
+    std::fs::write(&seal_path, format!("size {code_len}\ncode-key wrong\nwasm-sha256 wrong\ncode-id wrong\n"))
+        .expect("write mismatched seal");
+    let rt5 = runtime_at(&store).expect("rt5");
+    let wrong_key = rt5.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert!(wrong_key.compiled, "mismatched code.seal key must trigger clean recompile");
+
+    // 7. Truncated `code` (size mismatch against valid seal) -> rejected & recompiled cleanly.
+    let bytes = std::fs::read(&code_path).expect("read code");
+    std::fs::write(&code_path, &bytes[..bytes.len() - 1]).expect("truncate code");
+    let rt6 = runtime_at(&store).expect("rt6");
+    let truncated = rt6.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert!(truncated.compiled, "truncated code must trigger clean recompile");
+
+    // 7b. World-writable `code` file (`0o666`) -> rejected & cleanly recompiled.
+    std::fs::set_permissions(&code_path, std::fs::Permissions::from_mode(0o666)).expect("chmod 0666");
+    let rt6b = runtime_at(&store).expect("rt6b");
+    let writable_file = rt6b.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert!(writable_file.compiled, "group/world-writable code file must trigger clean recompile");
+
+    // Verify subsequent fresh runtime hits the freshly restored sealed record cleanly.
+    let rt7 = runtime_at(&store).expect("rt7");
+    let restored = rt7.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!restored.compiled, "restored sealed record must be accepted");
+    let out_restored = rt7
+        .run(&restored, script("sealed", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(out_restored.outputs.cfgs.len(), 1);
+
+    // 8. Group/world-writable compiled directory must fail closed with `ScriptWhy::OpenStore`.
+    let compiled_root = store.join("build-script/compiled");
+    let orig_mode = std::fs::metadata(&compiled_root).expect("dir meta").permissions().mode();
+    std::fs::set_permissions(&compiled_root, std::fs::Permissions::from_mode(0o777)).expect("chmod 0777");
+    let rt8 = runtime_at(&store).expect("rt8");
+    let open_err = rt8.load("sealed 0.0.0", &module_bytes).err().expect("world-writable dir must be refused");
+    std::fs::set_permissions(&compiled_root, std::fs::Permissions::from_mode(orig_mode)).expect("restore perms");
+    assert!(
+        matches!(open_err.why, ScriptWhy::OpenStore { ref dir, mode } if *dir == compiled_root && mode & 0o022 != 0),
+        "expected OpenStore refusal, got: {open_err}"
+    );
+}
+
+/// Rule 16 & Rule 21: `ScriptSettings::standard()` uses `OptLevel::None` +
+/// `RegallocAlgorithm::Backtracking` (never `SinglePass`), and every compiler tier change
+/// (`regalloc` or `opt_level`) produces a distinct `code_id` so stale `.cwasm` records can never
+/// be loaded across tier changes.
+#[test]
+fn script_settings_uses_opt_none_backtracking_and_keys_regalloc_into_code_id() {
+    use crate::script::ScriptSettings;
+    use wasmtime::{Engine, OptLevel, RegallocAlgorithm};
+
+    let std_cfg = ScriptSettings::standard();
+    assert_eq!(std_cfg.opt_level, OptLevel::None);
+    assert_eq!(std_cfg.regalloc, RegallocAlgorithm::Backtracking);
+
+    let std_engine = Engine::new(&std_cfg.config()).expect("standard engine");
+    let std_id = std_cfg.code_id_with(&std_engine);
+
+    let sp_cfg = ScriptSettings { regalloc: RegallocAlgorithm::SinglePass, ..ScriptSettings::standard() };
+    let sp_engine = Engine::new(&sp_cfg.config()).expect("single_pass engine");
+    let sp_id = sp_cfg.code_id_with(&sp_engine);
+    assert_ne!(std_id, sp_id, "SinglePass vs Backtracking must produce distinct .cwasm code_ids");
+
+    let speed_cfg = ScriptSettings { opt_level: OptLevel::Speed, ..ScriptSettings::standard() };
+    let speed_engine = Engine::new(&speed_cfg.config()).expect("speed engine");
+    let speed_id = speed_cfg.code_id_with(&speed_engine);
+    assert_ne!(std_id, speed_id, "OptLevel::None vs OptLevel::Speed must produce distinct .cwasm code_ids");
+
+    let rt = runtime_at(&folder("code-id-check")).expect("runtime");
+    assert_eq!(rt.code_id(), std_id, "ScriptRuntime::code_id must match ScriptSettings::standard()");
+}

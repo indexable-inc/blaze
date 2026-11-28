@@ -301,7 +301,10 @@ fn item_digest<'a>(items: &ItemsRecord<'a>, key: ItemKey, read: ReadText<'_, 'a>
                 if let Some(answer) = items.attr_value(key, attr)? {
                     let (state, text) = match answer {
                         Ok(value) => (0u8, value),
-                        Err(words) => (1u8, words),
+                        Err(crate::attr_values::RowRefusal::Recorded(words)) => (1u8, words),
+                        Err(crate::attr_values::RowRefusal::Typed(_)) => {
+                            return Err(ItemsRecordError::Byte { what: "a value row's state", byte: 2 });
+                        }
                     };
                     h.update(&[6, byte as u8, state]).update(&(text.len() as u64).to_le_bytes()).update(text.as_bytes());
                 }
@@ -644,7 +647,10 @@ fn exports_digest<'a>(items: &ItemsRecord<'a>, read: ReadText<'_, 'a>) -> Result
         if let Some(answer) = items.attr_value(row.key, "export_name")? {
             let (state, val) = match answer {
                 Ok(v) => (0u8, v),
-                Err(w) => (1u8, w),
+                Err(crate::attr_values::RowRefusal::Recorded(w)) => (1u8, w),
+                Err(crate::attr_values::RowRefusal::Typed(_)) => {
+                    return Err(ItemsRecordError::Byte { what: "a value row's state", byte: 2 });
+                }
             };
             h.update(&[1, state]).part(val.as_bytes());
         } else {

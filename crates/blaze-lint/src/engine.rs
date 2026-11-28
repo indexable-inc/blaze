@@ -15,7 +15,7 @@ use crate::sequences::{
     ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, MAX_WORD_LEN, MIN_WORD_LEN, NE, NO_WORD, OPEN, OTHER,
     SEP, SEQS, TRIE, W_ALLOC, W_ALLOC_TYPE, W_ARC, W_AS, W_BLOCK_ON, W_CLONE, W_CRATE, W_EXPECT, W_EXTERN, W_FALSE,
     W_FILE, W_FIND, W_FN, W_FOR, W_GET, W_GLOBAL, W_GLOBAL_FN, W_IMPL, W_IN, W_INSTANT, W_IS_SOME_AND, W_JOIN, W_LEN,
-    W_LET, W_LIBC, W_LOCK, W_MOD, W_MUT, W_ORDERING, W_RECV, W_REF, W_RUSTIX, W_SELF, W_SEQCST, W_SOME, W_STARTS_WITH, W_STD,
+    W_LET, W_LIBC, W_LOCK, W_LOOP, W_MOD, W_MUT, W_ORDERING, W_RECV, W_REF, W_RUSTIX, W_SELF, W_SEQCST, W_SOME, W_STARTS_WITH, W_STD,
     W_STRING, W_SYSTEM_TIME, W_THREAD_LOCAL, W_TRAIT, W_TRUE, W_TRY_INTO, W_TYPE, W_UNIQ, W_UNSAFE, W_UNWRAP, W_USE, W_VEC,
     W_WAIT, WC_COLLECTION, WC_DEFINING, WC_DISPATCHED, WC_IO_MODULE, WC_IO_TYPE, WC_LOCK_TYPE, WC_PRINT_MACRO,
     WC_RENAME, WC_SANS_IO, WC_STATIC, WORD, WORD_CLASS, WORD_FIRST_BY_LEN,
@@ -68,6 +68,7 @@ const SAW_MUT: u8 = 1 << 2;
 const SAW_LEAK: u8 = 1 << 3;
 const SAW_VEC: u8 = 1 << 4;
 const SAW_SEQ: u8 = 1 << 5;
+const SAW_LOOP: u8 = 1 << 6;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tok {
@@ -349,6 +350,9 @@ pub(crate) fn run_with<'a>(
     if (pass.saw & SAW_VEC) != 0 && rules.runs(Rule::ParallelVecs) {
         pass.parallel_vecs_pass();
     }
+    if (pass.saw & SAW_LOOP) != 0 && rules.runs(Rule::LinearInLoop) {
+        pass.linear_in_loop_pass();
+    }
     let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
     let from = count(out.list.len())?;
     pass.emit(out)?;
@@ -536,6 +540,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         2 if s == b"Io" => self.saw |= SAW_IO,
                         4 if s == b"leak" => self.saw |= SAW_LEAK,
                         4 if s == b"AVec" => self.saw |= SAW_VEC,
+                        5 if s == b"while" => self.saw |= SAW_LOOP,
                         6 if s == b"StdVec" => self.saw |= SAW_VEC,
                         _ => {}
                     }
@@ -559,6 +564,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             self.saw |= SAW_MUT;
                         } else if w == W_VEC {
                             self.saw |= SAW_VEC;
+                        } else if w == W_FOR || w == W_LOOP {
+                            self.saw |= SAW_LOOP;
                         }
                         if TRIE.root(w) != DEAD {
                             self.saw |= SAW_SEQ;

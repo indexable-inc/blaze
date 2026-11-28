@@ -99,6 +99,10 @@ pub(crate) const WRITE_BOUND: core::time::Duration = core::time::Duration::from_
 /// table): one past it is refused, never wrapped.
 pub(crate) const MOST_SLOTS: u32 = 1 << 20;
 
+/// Maximum uncached direct callees or invalidated start-list functions speculatively begun in
+/// parallel under [`Codes::Pooled`] at any time (Rule 18: bounded speculative prefetch).
+pub(crate) const PREFETCH_LIMIT: usize = 16;
+
 /// The records folder beneath the home: content-named, so two runs of one program share it.
 pub(crate) const RECORDS: &str = ".blaze/v2/run/records";
 
@@ -1333,6 +1337,13 @@ pub(crate) struct Lazy<'r, 'a, F: Front, D: Folder> {
     codes: Codes,
     /// Under `Pooled`: the one row begun and waiting for its code ([`Lazy::asked`]).
     asked: Option<Asked>,
+    /// Under `Pooled`: up to [`PREFETCH_LIMIT`] speculatively begun rows (invalidated `start_list`
+    /// delta pre-warm entries and direct callees discovered by `walk.finish`), ready for idle code
+    /// workers in parallel alongside the child process.
+    prefetched: AVec<'a, Asked>,
+    /// Speculative pre-warm / prefetch errors held per symbol until/unless the child actually
+    /// requests that symbol via `Up::Need` (never failing a run for an uncalled branch).
+    held_errors: AVec<'a, ([u8; 32], ParentError)>,
     /// Under `Pooled`: the rows the forward walk stepped for the need at hand, kept across
     /// its waits so the bound [`MOST_WALKED`] is the need's, not each try's.
     walked: usize,
@@ -1459,6 +1470,8 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             built: Built::No,
             codes: Codes::Serial,
             asked: None,
+            prefetched: Vec::new_in(alloc),
+            held_errors: Vec::new_in(alloc),
             walked: 0,
             readying: Vec::new_in(alloc),
         }
@@ -1478,9 +1491,262 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         Some(Ask { key: asked.pending.key(), order: asked.pending.order(), name: started.walk.name(row), proof: asked.proof })
     }
 
+    /// Number of speculatively begun (`start_list` delta pre-warm or direct callee prefetch) rows
+    /// currently queued/in-flight under [`Codes::Pooled`] (bounded by [`PREFETCH_LIMIT`]).
+    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by pooled code-worker drivers and Wave 2D prefetch tests"))]
+    pub(crate) fn prefetched_len(&self) -> usize {
+        self.prefetched.len()
+    }
+
+    /// Returns `(symbol, Ask)` for the `index`-th speculatively begun row under [`Codes::Pooled`],
+    /// ready to dispatch onto an idle code worker in parallel.
+    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by pooled code-worker drivers and Wave 2D prefetch tests"))]
+    pub(crate) fn prefetched_ask(&self, index: usize) -> Option<([u8; 32], Ask<'_>)> {
+        let asked = self.prefetched.get(index)?;
+        let started = self.started.as_ref()?;
+        let row = asked.pending.row();
+        Some((
+            asked.symbol,
+            Ask { key: asked.pending.key(), order: asked.pending.order(), name: started.walk.name(row), proof: asked.proof },
+        ))
+    }
+
+    /// Speculatively begins `row` (an `Instance` row in `How::Waiting`) under [`Codes::Pooled`]:
+    /// - Enforces the `Runnable` proof gate (`Cleared::gated`) before dispatch;
+    /// - On `HomeCodeStore` hit (`Begun::Stepped`), caches the row in `self.ahead` immediately;
+    /// - On cache miss (`Begun::Make`), enqueues it into `self.prefetched` (up to [`PREFETCH_LIMIT`]);
+    /// - Any gate or walk error is held per-symbol in `self.held_errors` and never fails the caller.
+    fn try_begin_speculative(&mut self, row: usize) -> bool {
+        if self.codes != Codes::Pooled || self.prefetched.len() >= PREFETCH_LIMIT {
+            return false;
+        }
+        let Some(started) = self.started.as_mut() else { return false };
+        if started.walk.how(row) != How::Waiting || started.walk.kind(row) != RowKind::Instance {
+            return false;
+        }
+        let symbol = started.walk.symbol(row).0;
+        if self.placed.binary_search_by_key(&symbol, |p| p.0).is_ok()
+            || self.asked.as_ref().is_some_and(|a| a.symbol == symbol)
+            || self.prefetched.iter().any(|a| a.symbol == symbol)
+            || self.held_errors.iter().any(|(s, _)| *s == symbol)
+        {
+            return false;
+        }
+        let cleared = match clear(&mut self.front, started, row) {
+            Ok(cleared) => cleared,
+            Err(err) => {
+                self.held_errors.push((symbol, err));
+                return false;
+            }
+        };
+        let (WalkRow(row), proof) = cleared.into_parts();
+        let tabled = started.walk.tabled(row);
+        let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
+        let heavy = match heavy(&mut self.front, &mut started.heavy, &started.start) {
+            Ok(heavy) => heavy,
+            Err(err) => {
+                self.held_errors.push((symbol, err));
+                return false;
+            }
+        };
+        self.front.set_local_enclosers(&mut heavy.maker, enclosers);
+        match started.walk.begin(
+            row,
+            &heavy.ids,
+            &mut *self.store,
+            &self.builder,
+            &self.builder.producer,
+            &mut heavy.maker,
+            self.front.form(),
+            MOST_WALKED,
+            &mut started.scratch,
+        ) {
+            Ok(body_ids::Begun::Stepped(one)) => {
+                let stepped = match one.stepped {
+                    body_ids::Stepped::Found(key) => Stepped::Found(key),
+                    body_ids::Stepped::Made(key) => {
+                        self.front.record_made(&mut heavy.maker, &heavy.ids, CodeSymbol(symbol), tabled, started.walk.name(row), started.scratch.made(), key, &self.builder);
+                        Stepped::Made(Made::Put(key))
+                    }
+                    body_ids::Stepped::Unkeyed(unkeyed) => Stepped::Made(Made::Unkeyed(unkeyed)),
+                };
+                self.ahead.push(ahead_of_step(row, stepped, &started.scratch, self.alloc));
+                false
+            }
+            Ok(body_ids::Begun::Make(pending)) => {
+                self.prefetched.push(Asked { pending, proof, symbol });
+                true
+            }
+            Err(why) => {
+                self.held_errors.push((symbol, ParentError::Walk { symbol, why }));
+                false
+            }
+        }
+    }
+
+    /// Speculatively enqueues up to [`PREFETCH_LIMIT`] uncached runnable direct callees of `row`
+    /// discovered by `walk.finish` onto `self.prefetched`.
+    fn prefetch_direct_callees(&mut self, row: usize) {
+        if self.codes != Codes::Pooled || self.prefetched.len() >= PREFETCH_LIMIT {
+            return;
+        }
+        let mut callees: AVec<'_, usize> = Vec::new_in(self.alloc);
+        if let Some(started) = self.started.as_ref() {
+            for &callee in started.walk.declared(row) {
+                let Ok(idx) = usize::try_from(callee) else { continue };
+                if started.walk.kind(idx) == RowKind::Instance && started.walk.how(idx) == How::Waiting {
+                    callees.push(idx);
+                    if callees.len() >= PREFETCH_LIMIT {
+                        break;
+                    }
+                }
+            }
+        }
+        for callee in callees {
+            if self.prefetched.len() >= PREFETCH_LIMIT {
+                break;
+            }
+            let _ = self.try_begin_speculative(callee);
+        }
+    }
+
+    /// Delta pre-warm of invalidated `start_list` symbols under [`Codes::Pooled`]: steps cached
+    /// `HomeCodeStore` hits into `self.ahead` and enqueues up to [`PREFETCH_LIMIT`] invalidated
+    /// functions into `self.prefetched` in parallel before/alongside spawning the child process.
+    pub(crate) fn prewarm_start_list(&mut self, symbols: start_list::Symbols<'_>, placed: &[TodayGroup<'_>]) -> usize {
+        if self.codes != Codes::Pooled || self.prefetched.len() >= PREFETCH_LIMIT {
+            return 0;
+        }
+        if ensure(&mut self.started, &mut self.front, self.alloc).is_err() {
+            return 0;
+        }
+        // First step any placed roots that are already in the walk so their direct callees
+        // (including workspace functions invalidated by an edit) become reachable rows in `walk`.
+        let mut placed_at = 0usize;
+        while let Some(started) = self.started.as_mut()
+            && placed_at < started.walk.len()
+        {
+            if started.walk.how(placed_at) == How::Waiting
+                && let Some(cleared) = Cleared::placed(&started.walk, self.placed.as_slice(), placed_at)
+            {
+                let mut none_asked = None;
+                let _ = step(self.cx, &mut self.front, started, &mut *self.store, &self.builder, Codes::Pooled, &mut none_asked, cleared);
+                if let Some(asked) = none_asked {
+                    if self.prefetched.len() < PREFETCH_LIMIT {
+                        self.prefetched.push(asked);
+                    } else {
+                        let _ = started.walk.abandon::<RunError>(asked.pending);
+                    }
+                }
+            }
+            placed_at += 1;
+        }
+        let mut enqueued = 0usize;
+        for sym in symbols.iter() {
+            if self.prefetched.len() >= PREFETCH_LIMIT {
+                break;
+            }
+            if placed.iter().any(|g| g.code().symbol == sym) {
+                continue;
+            }
+            let row = self.started.as_ref().and_then(|s| s.walk.row_of(&CodeSymbol(sym.0)));
+            if let Some(row) = row
+                && self.try_begin_speculative(row)
+            {
+                enqueued += 1;
+            }
+        }
+        enqueued
+    }
+
+    /// Finishes a speculatively begun row (`symbol`) whose code `entry` was built by a worker.
+    /// Stores the result in `self.ahead` (and puts it into `self.store` under its key) and
+    /// speculatively enqueues newly discovered uncached direct callees up to [`PREFETCH_LIMIT`].
+    /// Any error during `walk.finish` is held in `self.held_errors` for `symbol` so an uncalled
+    /// speculative branch never fails the run. Returns `Ok(true)` if `symbol` matched an in-flight
+    /// speculative row (or `self.asked`).
+    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by pooled code-worker drivers and Wave 2D prefetch tests"))]
+    pub(crate) fn finish_prefetched(&mut self, symbol: [u8; 32], entry: &[u8]) -> Result<bool, ParentError> {
+        if self.asked.as_ref().is_some_and(|a| a.symbol == symbol) {
+            self.made(entry)?;
+            return Ok(true);
+        }
+        let Some(pos) = self.prefetched.iter().position(|a| a.symbol == symbol) else {
+            return Ok(false);
+        };
+        let Asked { pending, symbol, .. } = self.prefetched.swap_remove(pos);
+        let started = self.started.as_mut().ok_or(ParentError::NothingAsked)?;
+        let heavy = started.heavy.as_mut().ok_or(ParentError::NothingAsked)?;
+        let row = pending.row();
+        let one = match started.walk.finish::<RunError>(pending, entry, &heavy.ids, &mut *self.store, self.front.form(), MOST_WALKED, &mut started.scratch) {
+            Ok(one) => one,
+            Err(why) => {
+                self.held_errors.push((symbol, ParentError::Walk { symbol, why }));
+                return Ok(true);
+            }
+        };
+        let stepped = match one.stepped {
+            body_ids::Stepped::Found(key) => Stepped::Found(key),
+            body_ids::Stepped::Made(key) => {
+                self.front.record_made(
+                    &mut heavy.maker,
+                    &heavy.ids,
+                    CodeSymbol(symbol),
+                    started.walk.tabled(row),
+                    started.walk.name(row),
+                    entry,
+                    key,
+                    &self.builder,
+                );
+                Stepped::Made(Made::Put(key))
+            }
+            body_ids::Stepped::Unkeyed(unkeyed) => Stepped::Made(Made::Unkeyed(unkeyed)),
+        };
+        let kept = match stepped {
+            Stepped::Found(key) => Ahead::Found { row: WalkRow(row), key },
+            Stepped::Made(made) => {
+                let mut kept: AVec<'_, u8> = Vec::new_in(self.alloc);
+                kept.extend_from_slice(entry);
+                Ahead::Made { row: WalkRow(row), made, entry: kept }
+            }
+        };
+        self.ahead.push(kept);
+        self.prefetch_direct_callees(row);
+        Ok(true)
+    }
+
+    /// Records a worker refusal for a speculatively begun row (`symbol`), returning the row to
+    /// `How::Waiting` via `walk.abandon` and holding `CodeRefused` per-symbol until/unless the
+    /// child actually requests `symbol` via `Up::Need`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by pooled code-worker drivers and Wave 2D prefetch tests"))]
+    pub(crate) fn refuse_prefetched(&mut self, symbol: [u8; 32], why: CodeRefusal) -> Result<bool, ParentError> {
+        let Some(pos) = self.prefetched.iter().position(|a| a.symbol == symbol) else {
+            return Ok(false);
+        };
+        let Asked { pending, symbol, .. } = self.prefetched.swap_remove(pos);
+        if let Some(started) = self.started.as_mut() {
+            started.walk.abandon::<RunError>(pending).map_err(|err| ParentError::Walk { symbol, why: err })?;
+        }
+        self.held_errors.push((symbol, ParentError::CodeRefused { symbol, why }));
+        Ok(true)
+    }
+
+    /// Abandons all currently in-flight speculative rows so the walk holds no dangling `Making` row.
+    #[cfg_attr(not(test), allow(dead_code, reason = "consumed by pooled code-worker drivers and Wave 2D prefetch tests"))]
+    pub(crate) fn withdraw_all_prefetched(&mut self) -> Result<(), ParentError> {
+        while let Some(Asked { pending, symbol, .. }) = self.prefetched.pop() {
+            if let Some(started) = self.started.as_mut() {
+                started.walk.abandon::<RunError>(pending).map_err(|why| ParentError::Walk { symbol, why })?;
+            }
+        }
+        Ok(())
+    }
+
     /// The code the waiting row asked for came: `entry`, made by a worker ([`body_ids::Order::make`]).
     /// The walk finishes the row (puts the entry under its key, reaches what it declares), and
     /// the row is kept to be served when its need is asked again, as a row stepped ahead is.
+    /// Under [`Codes::Pooled`], also speculatively enqueues up to [`PREFETCH_LIMIT`] newly
+    /// discovered uncached runnable direct callees onto idle workers.
     pub(crate) fn made(&mut self, entry: &[u8]) -> Result<(), ParentError> {
         let Asked { pending, symbol, .. } = self.asked.take().ok_or(ParentError::NothingAsked)?;
         let started = self.started.as_mut().ok_or(ParentError::NothingAsked)?;
@@ -1514,6 +1780,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
         };
         self.ahead.push(kept);
+        self.prefetch_direct_callees(row);
         Ok(())
     }
 
@@ -1950,12 +2217,23 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
     }
 
     fn publication(&mut self, symbol: &Symbol, values: &mut AVec<'_, u8>) -> Result<Resolved<'_>, ParentError> {
-        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, asked, walked, readying } = self;
+        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, asked, prefetched, held_errors, walked, readying } = self;
         let codes = *codes;
         // What the last answer queued and the one writer did not take is not on the wire.
         folder.begin();
-        // A row waits for its code: nothing more is stepped until it comes (one make at a time).
+        // Surface a held speculative error ONLY now that the child actually asked for `symbol`.
+        if let Some(pos) = held_errors.iter().position(|(sym, _)| *sym == symbol.0) {
+            let (_, err) = held_errors.swap_remove(pos);
+            return Err(err);
+        }
+        // A row waits for its code: nothing more is stepped until it comes (one demand make at a time).
         if asked.is_some() {
+            return Ok(Resolved::Waiting);
+        }
+        // If `symbol` is already compiling speculatively in `prefetched`, promote it to the demand
+        // `asked` slot so the caller awaits or drives it directly without re-beginning the row.
+        if let Some(pos) = prefetched.iter().position(|a| a.symbol == symbol.0) {
+            *asked = Some(prefetched.swap_remove(pos));
             return Ok(Resolved::Waiting);
         }
         // The forward walk's bound is the need's: under `Pooled` it is kept across the need's
@@ -2043,7 +2321,16 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             at += 1;
         }
         *walked = 0;
-        let Some(row) = row else { return Ok(Resolved::Unknown) };
+        let Some(row) = row else {
+            // If speculative prefetches are still in flight, one of them may declare `symbol` once
+            // finished: promote the oldest in-flight speculative row to demand-wait before ever
+            // settling `symbol` as `Unknown`.
+            if codes == Codes::Pooled && !prefetched.is_empty() {
+                *asked = Some(prefetched.swap_remove(0));
+                return Ok(Resolved::Waiting);
+            }
+            return Ok(Resolved::Unknown);
+        };
         // A static or a thread-local is no call target: its symbol is never a need (the child
         // binds its word).
         if matches!(started.walk.kind(row), RowKind::Static | RowKind::ThreadLocal) {
@@ -2175,6 +2462,9 @@ pub(crate) fn ahead_of_closed<'b, F: Front, D: Folder, A: Allocator>(
     if !closed.is_empty() {
         place_groups(symbols.closed_groups(closed), lazy, needs, kept, out)?;
     }
+    // Under `Codes::Pooled`, immediately enqueue invalidated `start_list` entries onto idle
+    // workers in parallel before/alongside spawning the child process (bounded by PREFETCH_LIMIT).
+    let _ = lazy.prewarm_start_list(symbols, kept.as_slice());
     Ok(head)
 }
 

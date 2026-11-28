@@ -16,6 +16,8 @@ repository.workspace = true
 
 # A dependency here is a dependency of every crate's collections: only crates on `core` alone.
 [dependencies]
+# Shared core-only primitives (`FixedVec`, `Full`, `Brand`, `Planted`): zero dependencies.
+blaze-fixed.workspace = true
 # `Vec::contains` and `Vec::position` on bytes: NEON or SSE2, 64 bytes a step (`spec::Find`).
 # no_std, and itself depends only on blaze-int, which depends on nothing.
 blaze-memchr.workspace = true

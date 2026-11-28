@@ -104,84 +104,107 @@ pub struct SharedLazyFrontStats {
     pub poly_canonicalized_calls: u64,
 }
 
+struct ShardCounterRow {
+    head_hits: AtomicU64,
+    head_misses: AtomicU64,
+    head_puts: AtomicU64,
+    const_bit_hits: AtomicU64,
+    const_bit_misses: AtomicU64,
+    pure_const_hits: AtomicU64,
+    pure_const_misses: AtomicU64,
+    pure_static_hits: AtomicU64,
+    pure_static_misses: AtomicU64,
+    member_index_hits: AtomicU64,
+    member_index_misses: AtomicU64,
+    typed_hits: AtomicU64,
+    typed_misses: AtomicU64,
+    typed_puts: AtomicU64,
+    poly_usage_hits: AtomicU64,
+    poly_usage_misses: AtomicU64,
+    poly_usage_puts: AtomicU64,
+    poly_generic_calls: AtomicU64,
+    poly_canonicalized_calls: AtomicU64,
+}
+
+impl ShardCounterRow {
+    const fn new() -> Self {
+        Self {
+            head_hits: AtomicU64::new(0),
+            head_misses: AtomicU64::new(0),
+            head_puts: AtomicU64::new(0),
+            const_bit_hits: AtomicU64::new(0),
+            const_bit_misses: AtomicU64::new(0),
+            pure_const_hits: AtomicU64::new(0),
+            pure_const_misses: AtomicU64::new(0),
+            pure_static_hits: AtomicU64::new(0),
+            pure_static_misses: AtomicU64::new(0),
+            member_index_hits: AtomicU64::new(0),
+            member_index_misses: AtomicU64::new(0),
+            typed_hits: AtomicU64::new(0),
+            typed_misses: AtomicU64::new(0),
+            typed_puts: AtomicU64::new(0),
+            poly_usage_hits: AtomicU64::new(0),
+            poly_usage_misses: AtomicU64::new(0),
+            poly_usage_puts: AtomicU64::new(0),
+            poly_generic_calls: AtomicU64::new(0),
+            poly_canonicalized_calls: AtomicU64::new(0),
+        }
+    }
+}
+
 struct ShardCounters {
-    head_hits: CachePadded<AtomicU64>,
-    head_misses: CachePadded<AtomicU64>,
-    head_puts: CachePadded<AtomicU64>,
-    const_bit_hits: CachePadded<AtomicU64>,
-    const_bit_misses: CachePadded<AtomicU64>,
-    pure_const_hits: CachePadded<AtomicU64>,
-    pure_const_misses: CachePadded<AtomicU64>,
-    pure_static_hits: CachePadded<AtomicU64>,
-    pure_static_misses: CachePadded<AtomicU64>,
-    member_index_hits: CachePadded<AtomicU64>,
-    member_index_misses: CachePadded<AtomicU64>,
-    typed_hits: CachePadded<AtomicU64>,
-    typed_misses: CachePadded<AtomicU64>,
-    typed_puts: CachePadded<AtomicU64>,
-    poly_usage_hits: CachePadded<AtomicU64>,
-    poly_usage_misses: CachePadded<AtomicU64>,
-    poly_usage_puts: CachePadded<AtomicU64>,
-    poly_generic_calls: CachePadded<AtomicU64>,
-    poly_canonicalized_calls: CachePadded<AtomicU64>,
+    rows: [CachePadded<ShardCounterRow>; SHARDS],
 }
 
 impl ShardCounters {
     const fn new() -> Self {
-        Self {
-            head_hits: CachePadded::new(AtomicU64::new(0)),
-            head_misses: CachePadded::new(AtomicU64::new(0)),
-            head_puts: CachePadded::new(AtomicU64::new(0)),
-            const_bit_hits: CachePadded::new(AtomicU64::new(0)),
-            const_bit_misses: CachePadded::new(AtomicU64::new(0)),
-            pure_const_hits: CachePadded::new(AtomicU64::new(0)),
-            pure_const_misses: CachePadded::new(AtomicU64::new(0)),
-            pure_static_hits: CachePadded::new(AtomicU64::new(0)),
-            pure_static_misses: CachePadded::new(AtomicU64::new(0)),
-            member_index_hits: CachePadded::new(AtomicU64::new(0)),
-            member_index_misses: CachePadded::new(AtomicU64::new(0)),
-            typed_hits: CachePadded::new(AtomicU64::new(0)),
-            typed_misses: CachePadded::new(AtomicU64::new(0)),
-            typed_puts: CachePadded::new(AtomicU64::new(0)),
-            poly_usage_hits: CachePadded::new(AtomicU64::new(0)),
-            poly_usage_misses: CachePadded::new(AtomicU64::new(0)),
-            poly_usage_puts: CachePadded::new(AtomicU64::new(0)),
-            poly_generic_calls: CachePadded::new(AtomicU64::new(0)),
-            poly_canonicalized_calls: CachePadded::new(AtomicU64::new(0)),
-        }
+        Self { rows: [const { CachePadded::new(ShardCounterRow::new()) }; SHARDS] }
+    }
+
+    #[inline]
+    fn row(&self, shard: usize) -> &ShardCounterRow {
+        &self.rows[shard & (SHARDS - 1)].0
     }
 
     fn snapshot(&self) -> SharedLazyFrontStats {
-        SharedLazyFrontStats {
-            head_hits: self.head_hits.0.load(Ordering::Relaxed),
-            head_misses: self.head_misses.0.load(Ordering::Relaxed),
-            head_puts: self.head_puts.0.load(Ordering::Relaxed),
-            const_bit_hits: self.const_bit_hits.0.load(Ordering::Relaxed),
-            const_bit_misses: self.const_bit_misses.0.load(Ordering::Relaxed),
-            pure_const_hits: self.pure_const_hits.0.load(Ordering::Relaxed),
-            pure_const_misses: self.pure_const_misses.0.load(Ordering::Relaxed),
-            pure_static_hits: self.pure_static_hits.0.load(Ordering::Relaxed),
-            pure_static_misses: self.pure_static_misses.0.load(Ordering::Relaxed),
-            member_index_hits: self.member_index_hits.0.load(Ordering::Relaxed),
-            member_index_misses: self.member_index_misses.0.load(Ordering::Relaxed),
-            typed_hits: self.typed_hits.0.load(Ordering::Relaxed),
-            typed_misses: self.typed_misses.0.load(Ordering::Relaxed),
-            typed_puts: self.typed_puts.0.load(Ordering::Relaxed),
-            poly_usage_hits: self.poly_usage_hits.0.load(Ordering::Relaxed),
-            poly_usage_misses: self.poly_usage_misses.0.load(Ordering::Relaxed),
-            poly_usage_puts: self.poly_usage_puts.0.load(Ordering::Relaxed),
-            poly_generic_calls: self.poly_generic_calls.0.load(Ordering::Relaxed),
-            poly_canonicalized_calls: self.poly_canonicalized_calls.0.load(Ordering::Relaxed),
+        let mut out = SharedLazyFrontStats::default();
+        for padded in self.rows.iter() {
+            let r = &padded.0;
+            out.head_hits += r.head_hits.load(Ordering::Relaxed);
+            out.head_misses += r.head_misses.load(Ordering::Relaxed);
+            out.head_puts += r.head_puts.load(Ordering::Relaxed);
+            out.const_bit_hits += r.const_bit_hits.load(Ordering::Relaxed);
+            out.const_bit_misses += r.const_bit_misses.load(Ordering::Relaxed);
+            out.pure_const_hits += r.pure_const_hits.load(Ordering::Relaxed);
+            out.pure_const_misses += r.pure_const_misses.load(Ordering::Relaxed);
+            out.pure_static_hits += r.pure_static_hits.load(Ordering::Relaxed);
+            out.pure_static_misses += r.pure_static_misses.load(Ordering::Relaxed);
+            out.member_index_hits += r.member_index_hits.load(Ordering::Relaxed);
+            out.member_index_misses += r.member_index_misses.load(Ordering::Relaxed);
+            out.typed_hits += r.typed_hits.load(Ordering::Relaxed);
+            out.typed_misses += r.typed_misses.load(Ordering::Relaxed);
+            out.typed_puts += r.typed_puts.load(Ordering::Relaxed);
+            out.poly_usage_hits += r.poly_usage_hits.load(Ordering::Relaxed);
+            out.poly_usage_misses += r.poly_usage_misses.load(Ordering::Relaxed);
+            out.poly_usage_puts += r.poly_usage_puts.load(Ordering::Relaxed);
+            out.poly_generic_calls += r.poly_generic_calls.load(Ordering::Relaxed);
+            out.poly_canonicalized_calls += r.poly_canonicalized_calls.load(Ordering::Relaxed);
         }
+        out
     }
+}
+
+struct MapShard<K, V> {
+    map: ReadLock<Map<K, V, FixedState, SharedAlloc<'static>>>,
+    count: AtomicUsize,
 }
 
 /// Bounded append-only 64-shard concurrent map using named [`ReadLock`]s and explicit
 /// [`SharedAlloc`] (Rules 11, 12, 18).
 struct ShardedMap<K, V> {
-    shards: OwnVec<CachePadded<ReadLock<Map<K, V, FixedState, SharedAlloc<'static>>>>, SharedAlloc<'static>>,
-    count: CachePadded<AtomicUsize>,
+    shards: OwnVec<CachePadded<MapShard<K, V>>, SharedAlloc<'static>>,
     cap: usize,
+    per_shard_cap: usize,
 }
 
 impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
@@ -189,9 +212,12 @@ impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
         let mut shards = OwnVec::with_capacity_in(SHARDS, alloc);
         for _ in 0..SHARDS {
             let map = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-            shards.push(CachePadded::new(ReadLock::new(lock_name, map)));
+            shards.push(CachePadded::new(MapShard {
+                map: ReadLock::new(lock_name, map),
+                count: AtomicUsize::new(0),
+            }));
         }
-        Self { shards, count: CachePadded::new(AtomicUsize::new(0)), cap }
+        Self { shards, cap, per_shard_cap: cap / SHARDS }
     }
 
     #[inline]
@@ -199,43 +225,60 @@ impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
     where
         V: Clone,
     {
-        let guard = self.shards[shard & (SHARDS - 1)].0.read();
+        let bucket = self.shards.get(shard & (SHARDS - 1))?;
+        let guard = bucket.0.map.read();
         guard.get(key).cloned()
     }
 
     #[inline]
     fn contains(&self, shard: usize, key: &K) -> bool {
-        let guard = self.shards[shard & (SHARDS - 1)].0.read();
+        let Some(bucket) = self.shards.get(shard & (SHARDS - 1)) else {
+            return false;
+        };
+        let guard = bucket.0.map.read();
         guard.contains_key(key)
+    }
+
+    #[inline]
+    fn at_cap(&self, shard_entry: &MapShard<K, V>) -> bool {
+        if self.per_shard_cap > 0 {
+            shard_entry.count.load(Ordering::Relaxed) >= self.per_shard_cap
+        } else {
+            self.len() >= self.cap
+        }
     }
 
     /// Inserts `(key, value)` if absent and under [`Self::cap`]. Returns `true` iff newly inserted.
     fn insert_if_absent(&self, shard: usize, key: K, make_val: impl FnOnce() -> V) -> bool {
+        let Some(bucket) = self.shards.get(shard & (SHARDS - 1)) else {
+            return false;
+        };
+        let entry = &bucket.0;
         // Fast pre-check under read lock avoids write-lock acquisition on duplicates.
         {
-            let guard = self.shards[shard & (SHARDS - 1)].0.read();
+            let guard = entry.map.read();
             if guard.contains_key(&key) {
                 return false;
             }
         }
-        if self.count.0.load(Ordering::Relaxed) >= self.cap {
+        if self.at_cap(entry) {
             return false;
         }
         let val = make_val();
-        let mut guard = self.shards[shard & (SHARDS - 1)].0.write();
+        let mut guard = entry.map.write();
         if guard.contains_key(&key) {
             return false;
         }
-        if self.count.0.load(Ordering::Relaxed) >= self.cap {
+        if self.at_cap(entry) {
             return false;
         }
         guard.insert(key, val);
-        self.count.0.fetch_add(1, Ordering::Relaxed);
+        entry.count.fetch_add(1, Ordering::Relaxed);
         true
     }
 
     fn len(&self) -> usize {
-        self.count.0.load(Ordering::Relaxed)
+        self.shards.iter().map(|s| s.0.count.load(Ordering::Relaxed)).sum()
     }
 }
 
@@ -254,13 +297,19 @@ pub struct SharedDataRecord {
 }
 
 /// Returns `true` iff `record` has zero evaluator-local relocations (`DataTarget::Fn` or
-/// `DataTarget::Vtable`), so its bytes + relocations can be reused safely on any worker without
-/// consulting the producing worker's `Consts` table.
+/// `DataTarget::Vtable`) and zero body-local static relocations (`DataTarget::Static` with
+/// `is_body_local`), so its bytes + relocations can be reused safely on any worker without
+/// consulting the producing worker's `Consts` table or body-local `Keys` entries.
 pub fn is_self_contained_data_record<A: core::alloc::Allocator>(record: &DataRecord<A>) -> bool {
     for alloc in record.allocs.iter() {
         for reloc in alloc.relocs.iter() {
             match reloc.target {
-                DataTarget::Local(_) | DataTarget::Static(_) => {}
+                DataTarget::Local(_) => {}
+                DataTarget::Static(k) => {
+                    if is_body_local(k) {
+                        return false;
+                    }
+                }
                 DataTarget::Fn(_) | DataTarget::Vtable(_) => return false,
             }
         }
@@ -400,16 +449,72 @@ fn shard_of_item_key(key: ItemKey) -> usize {
     ((lo as usize) ^ ((lo >> 8) as usize) ^ ((lo >> 16) as usize)) & (SHARDS - 1)
 }
 
+/// Non-local origin of a checker [`ItemKey`] stored alongside cached [`SharedPolyUsage`] entries
+/// so sibling compiles and fresh worker epochs can register every transitive callee and ADT into
+/// their local `Keys` table without scanning crate member indexes or failing with `NoAdt`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SharedKeyOrigin {
+    /// A module-level library item (ADT, free fn, enum variant, etc.).
+    Item(LibKey),
+    /// A member of a non-local trait, impl, or struct container (keyed by container's [`LibKey`]).
+    Member {
+        container: LibKey,
+        kind: MemberKind,
+        name: OwnString<SharedAlloc<'static>>,
+    },
+}
+
+impl SharedKeyOrigin {
+    /// Constructs a [`SharedKeyOrigin::Member`] with `name` allocated in `alloc`.
+    pub fn member_in(container: LibKey, kind: MemberKind, name: &str, alloc: SharedAlloc<'static>) -> Self {
+        let mut owned = OwnString::with_capacity_in(name.len(), alloc);
+        owned.push_str(name);
+        Self::Member { container, kind, name: owned }
+    }
+
+    /// Returns `true` iff this origin's backing `LibKey` has the body-local `INNER` bit set.
+    #[inline]
+    pub fn is_body_local(&self) -> bool {
+        let lib = match self {
+            Self::Item(lib) => *lib,
+            Self::Member { container, .. } => *container,
+        };
+        lib.0.0[8] & LibKey::INNER != 0
+    }
+
+    /// Verifies that `key` is the exact checker [`ItemKey`] derived from this origin.
+    #[inline]
+    pub fn matches_key(&self, key: ItemKey) -> bool {
+        match self {
+            Self::Item(lib) => crate::front2::keys::checker_of(*lib) == key,
+            Self::Member { container, kind, name } => {
+                let container_ck = crate::front2::keys::checker_of(*container);
+                crate::front2::keys::member_key_of(container_ck, *kind, name.as_str()) == key
+            }
+        }
+    }
+}
+
+/// One dependency (`dep` or `adt_dep`) in [`SharedPolyUsage`] paired with its verified non-local
+/// [`SharedKeyOrigin`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct SharedPolyItem {
+    pub key: ItemKey,
+    pub origin: SharedKeyOrigin,
+}
+
 /// Immutable converged polymorphization summary shared across parallel workers for one non-local
 /// generic function `ItemKey`.
 pub struct SharedPolyUsage {
     pub usage: OwnVec<crate::front2::poly_canon::ParamUse, SharedAlloc<'static>>,
     /// Function items (self + any analyzed transitive callees) whose `ReadKind::PolyBodyText`
-    /// must be logged whenever a caller canonicalizes a call to this function.
-    pub deps: OwnVec<ItemKey, SharedAlloc<'static>>,
+    /// must be logged whenever a caller canonicalizes a call to this function, paired with their
+    /// verified non-local [`SharedKeyOrigin`]s.
+    pub deps: OwnVec<SharedPolyItem, SharedAlloc<'static>>,
     /// ADTs whose layout/drop summaries contributed to `usage` (so callers log `ReadKind::Adt`
-    /// / `ReadKind::DropImpl` when canonicalizing).
-    pub adt_deps: OwnVec<ItemKey, SharedAlloc<'static>>,
+    /// / `ReadKind::DropImpl` when canonicalizing), paired with their verified non-local
+    /// [`SharedKeyOrigin::Item`]s.
+    pub adt_deps: OwnVec<SharedPolyItem, SharedAlloc<'static>>,
     pub can_canon: bool,
 }
 
@@ -511,11 +616,13 @@ impl SharedLazyFront {
 
     /// Looks up a previously frozen `BZFZ` head cell by `want_bytes(cell)`.
     pub fn get_head(&self, key: &[u8; WANT_BYTES]) -> Option<SharedBytes> {
-        let found = self.heads.get_cloned(shard_of_want(key), key);
+        let shard = shard_of_want(key);
+        let found = self.heads.get_cloned(shard, key);
+        let row = self.counters.row(shard);
         if found.is_some() {
-            self.counters.head_hits.0.fetch_add(1, Ordering::Relaxed);
+            row.head_hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.counters.head_misses.0.fetch_add(1, Ordering::Relaxed);
+            row.head_misses.fetch_add(1, Ordering::Relaxed);
         }
         found
     }
@@ -528,13 +635,14 @@ impl SharedLazyFront {
     /// Publishes canonical `BZFZ` frozen head bytes for `key`. Returns `true` if newly inserted.
     pub fn put_head(&self, key: [u8; WANT_BYTES], bytes: &[u8]) -> bool {
         let alloc = self.alloc;
-        let inserted = self.heads.insert_if_absent(shard_of_want(&key), key, || {
+        let shard = shard_of_want(&key);
+        let inserted = self.heads.insert_if_absent(shard, key, || {
             let mut buf = OwnVec::with_capacity_in(bytes.len(), alloc);
             buf.extend_from_slice(bytes);
             Arc::new_in(buf, alloc)
         });
         if inserted {
-            self.counters.head_puts.0.fetch_add(1, Ordering::Relaxed);
+            self.counters.row(shard).head_puts.fetch_add(1, Ordering::Relaxed);
         }
         inserted
     }
@@ -542,11 +650,13 @@ impl SharedLazyFront {
     // ---- Evaluated const-generic / array-length bit patterns ----
 
     pub fn get_const_bit(&self, key: LibKey) -> Option<u128> {
-        let found = self.const_bits.get_cloned(shard_of_lib_key(key), &key);
+        let shard = shard_of_lib_key(key);
+        let found = self.const_bits.get_cloned(shard, &key);
+        let row = self.counters.row(shard);
         if found.is_some() {
-            self.counters.const_bit_hits.0.fetch_add(1, Ordering::Relaxed);
+            row.const_bit_hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.counters.const_bit_misses.0.fetch_add(1, Ordering::Relaxed);
+            row.const_bit_misses.fetch_add(1, Ordering::Relaxed);
         }
         found
     }
@@ -561,12 +671,14 @@ impl SharedLazyFront {
         if is_body_local(key) {
             return None;
         }
-        let found = self.pure_consts.get_cloned(shard_of_item_key(key), &key);
+        let shard = shard_of_item_key(key);
+        let found = self.pure_consts.get_cloned(shard, &key);
+        let row = self.counters.row(shard);
         if let Some(rec) = found {
-            self.counters.pure_const_hits.0.fetch_add(1, Ordering::Relaxed);
+            row.pure_const_hits.fetch_add(1, Ordering::Relaxed);
             Some(rec.to_global_record())
         } else {
-            self.counters.pure_const_misses.0.fetch_add(1, Ordering::Relaxed);
+            row.pure_const_misses.fetch_add(1, Ordering::Relaxed);
             None
         }
     }
@@ -587,12 +699,14 @@ impl SharedLazyFront {
         if is_body_local(key) {
             return None;
         }
-        let found = self.pure_statics.get_cloned(shard_of_item_key(key), &key);
+        let shard = shard_of_item_key(key);
+        let found = self.pure_statics.get_cloned(shard, &key);
+        let row = self.counters.row(shard);
         if let Some((rec, kind)) = found {
-            self.counters.pure_static_hits.0.fetch_add(1, Ordering::Relaxed);
+            row.pure_static_hits.fetch_add(1, Ordering::Relaxed);
             Some((rec.to_global_record(), kind))
         } else {
-            self.counters.pure_static_misses.0.fetch_add(1, Ordering::Relaxed);
+            row.pure_static_misses.fetch_add(1, Ordering::Relaxed);
             None
         }
     }
@@ -613,10 +727,11 @@ impl SharedLazyFront {
         let guard = self.crate_members.0.read();
         let found = guard.get(&krate).cloned();
         drop(guard);
+        let row = self.counters.row(usize::from(krate.0.0[0]));
         if found.is_some() {
-            self.counters.member_index_hits.0.fetch_add(1, Ordering::Relaxed);
+            row.member_index_hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.counters.member_index_misses.0.fetch_add(1, Ordering::Relaxed);
+            row.member_index_misses.fetch_add(1, Ordering::Relaxed);
         }
         found
     }
@@ -641,10 +756,11 @@ impl SharedLazyFront {
         let guard = self.lang_members.0.read();
         let found = guard.get(&krate).cloned();
         drop(guard);
+        let row = self.counters.row(usize::from(krate.0.0[0]));
         if found.is_some() {
-            self.counters.member_index_hits.0.fetch_add(1, Ordering::Relaxed);
+            row.member_index_hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.counters.member_index_misses.0.fetch_add(1, Ordering::Relaxed);
+            row.member_index_misses.fetch_add(1, Ordering::Relaxed);
         }
         found
     }
@@ -672,11 +788,13 @@ impl SharedLazyFront {
         if is_body_local(key) {
             return None;
         }
-        let found = self.typed.get_cloned(shard_of_item_key(key), &key);
+        let shard = shard_of_item_key(key);
+        let found = self.typed.get_cloned(shard, &key);
+        let row = self.counters.row(shard);
         if found.is_some() {
-            self.counters.typed_hits.0.fetch_add(1, Ordering::Relaxed);
+            row.typed_hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.counters.typed_misses.0.fetch_add(1, Ordering::Relaxed);
+            row.typed_misses.fetch_add(1, Ordering::Relaxed);
         }
         found
     }
@@ -688,13 +806,14 @@ impl SharedLazyFront {
             return false;
         }
         let alloc = self.alloc;
-        let inserted = self.typed.insert_if_absent(shard_of_item_key(key), key, || {
+        let shard = shard_of_item_key(key);
+        let inserted = self.typed.insert_if_absent(shard, key, || {
             let mut buf = OwnVec::with_capacity_in(bytes.len(), alloc);
             buf.extend_from_slice(bytes);
             Arc::new_in(buf, alloc)
         });
         if inserted {
-            self.counters.typed_puts.0.fetch_add(1, Ordering::Relaxed);
+            self.counters.row(shard).typed_puts.fetch_add(1, Ordering::Relaxed);
         }
         inserted
     }
@@ -702,43 +821,64 @@ impl SharedLazyFront {
     // ---- Shared converged polymorphization parameter-usage summaries ----
 
     /// Looks up the converged polymorphization summary for non-local generic function `key`.
+    ///
+    /// Note: we intentionally do NOT filter `key` by `is_body_local(key)` here because non-local
+    /// `Origin::Member` keys (trait/impl methods) have a BLAKE3 hash in byte 8 whose high bit is
+    /// set ~50% of the time; body-local entries are strictly rejected on insert in
+    /// [`Self::put_poly_usage`] via `root_origin.is_body_local()`.
     pub fn get_poly_usage(&self, key: ItemKey) -> Option<Arc<SharedPolyUsage, SharedAlloc<'static>>> {
-        if is_body_local(key) {
-            return None;
-        }
-        let found = self.poly_usage.get_cloned(shard_of_item_key(key), &key);
+        let shard = shard_of_item_key(key);
+        let found = self.poly_usage.get_cloned(shard, &key);
+        let row = self.counters.row(shard);
         if found.is_some() {
-            self.counters.poly_usage_hits.0.fetch_add(1, Ordering::Relaxed);
+            row.poly_usage_hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.counters.poly_usage_misses.0.fetch_add(1, Ordering::Relaxed);
+            row.poly_usage_misses.fetch_add(1, Ordering::Relaxed);
         }
         found
     }
 
     /// Publishes the converged polymorphization summary for non-local generic function `key`.
+    ///
+    /// Rejects caching (returns `false`) if:
+    /// - `root_origin` is body-local or does not derive `key`;
+    /// - any `dep` has a body-local origin or mismatched key;
+    /// - any `adt_dep` is body-local, is not a `SharedKeyOrigin::Item`, or has a mismatched key.
     pub fn put_poly_usage(
         &self,
         key: ItemKey,
+        root_origin: &SharedKeyOrigin,
         usage: &[crate::front2::poly_canon::ParamUse],
-        deps: &[ItemKey],
-        adt_deps: &[ItemKey],
+        deps: OwnVec<SharedPolyItem, SharedAlloc<'static>>,
+        adt_deps: OwnVec<SharedPolyItem, SharedAlloc<'static>>,
         can_canon: bool,
     ) -> bool {
-        if is_body_local(key) {
+        if root_origin.is_body_local() || !root_origin.matches_key(key) {
             return false;
         }
+        for dep in deps.iter() {
+            if dep.origin.is_body_local() || !dep.origin.matches_key(dep.key) {
+                return false;
+            }
+        }
+        for adt in adt_deps.iter() {
+            if is_body_local(adt.key)
+                || !matches!(adt.origin, SharedKeyOrigin::Item(_))
+                || adt.origin.is_body_local()
+                || !adt.origin.matches_key(adt.key)
+            {
+                return false;
+            }
+        }
         let alloc = self.alloc;
-        let inserted = self.poly_usage.insert_if_absent(shard_of_item_key(key), key, || {
+        let shard = shard_of_item_key(key);
+        let inserted = self.poly_usage.insert_if_absent(shard, key, || {
             let mut u = OwnVec::with_capacity_in(usage.len(), alloc);
             u.extend_from_slice(usage);
-            let mut d = OwnVec::with_capacity_in(deps.len(), alloc);
-            d.extend_from_slice(deps);
-            let mut a = OwnVec::with_capacity_in(adt_deps.len(), alloc);
-            a.extend_from_slice(adt_deps);
-            Arc::new_in(SharedPolyUsage { usage: u, deps: d, adt_deps: a, can_canon }, alloc)
+            Arc::new_in(SharedPolyUsage { usage: u, deps, adt_deps, can_canon }, alloc)
         });
         if inserted {
-            self.counters.poly_usage_puts.0.fetch_add(1, Ordering::Relaxed);
+            self.counters.row(shard).poly_usage_puts.fetch_add(1, Ordering::Relaxed);
         }
         inserted
     }
@@ -746,9 +886,10 @@ impl SharedLazyFront {
     /// Records one generic call-site canonicalization attempt across parallel workers.
     #[inline]
     pub fn record_poly_call(&self, canonicalized: bool) {
-        self.counters.poly_generic_calls.0.fetch_add(1, Ordering::Relaxed);
+        let row = self.counters.row(0);
+        row.poly_generic_calls.fetch_add(1, Ordering::Relaxed);
         if canonicalized {
-            self.counters.poly_canonicalized_calls.0.fetch_add(1, Ordering::Relaxed);
+            row.poly_canonicalized_calls.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -886,5 +1027,115 @@ mod tests {
         assert_eq!(stats.typed_puts, items as u64, "each typed key inserted exactly once");
         assert_eq!(stats.head_hits, (threads * items) as u64);
         assert_eq!(stats.typed_hits, (threads * items) as u64);
+    }
+
+    #[test]
+    fn poly_usage_round_trips_origins_and_rejects_body_locals() {
+        use crate::front2::keys::{checker_of, member_key_of};
+        use crate::front2::poly_canon::ParamUse;
+
+        let alloc = blaze_own::testing::heap().shared();
+        let shared = SharedLazyFront::new_in(alloc);
+
+        // Non-local container and ADT LibKeys (byte 8 bit 7 = 0).
+        let mut impl_bytes = [0u8; 32];
+        impl_bytes[0] = 1;
+        impl_bytes[15] = 0x10;
+        let impl_lib = LibKey(ContentId(impl_bytes));
+        let impl_ck = checker_of(impl_lib);
+
+        let mut adt_bytes = [0u8; 32];
+        adt_bytes[0] = 1;
+        adt_bytes[15] = 0x20;
+        let adt_lib = LibKey(ContentId(adt_bytes));
+        let adt_ck = checker_of(adt_lib);
+
+        let mut helper_bytes = [0u8; 32];
+        helper_bytes[0] = 1;
+        helper_bytes[15] = 0x30;
+        let helper_lib = LibKey(ContentId(helper_bytes));
+        let helper_ck = checker_of(helper_lib);
+
+        // Method key derived from non-local impl container.
+        let root_key = member_key_of(impl_ck, MemberKind::Fn, "take");
+        let root_origin = SharedKeyOrigin::member_in(impl_lib, MemberKind::Fn, "take", alloc);
+
+        let mut deps = OwnVec::new_in(alloc);
+        deps.push(SharedPolyItem {
+            key: root_key,
+            origin: SharedKeyOrigin::member_in(impl_lib, MemberKind::Fn, "take", alloc),
+        });
+        deps.push(SharedPolyItem {
+            key: helper_ck,
+            origin: SharedKeyOrigin::Item(helper_lib),
+        });
+        let mut adt_deps = OwnVec::new_in(alloc);
+        adt_deps.push(SharedPolyItem {
+            key: adt_ck,
+            origin: SharedKeyOrigin::Item(adt_lib),
+        });
+
+        let usage = [ParamUse::BY_VALUE];
+        assert!(shared.put_poly_usage(root_key, &root_origin, &usage, deps, adt_deps, true));
+        let got = shared.get_poly_usage(root_key).expect("poly_usage hit");
+        assert!(got.can_canon);
+        assert_eq!(got.usage.as_slice(), &usage);
+        assert_eq!(got.deps.len(), 2);
+        assert_eq!(got.deps[0].key, root_key);
+        assert_eq!(got.deps[0].origin, root_origin);
+        assert_eq!(got.deps[1].key, helper_ck);
+        assert_eq!(got.deps[1].origin, SharedKeyOrigin::Item(helper_lib));
+        assert_eq!(got.adt_deps.len(), 1);
+        assert_eq!(got.adt_deps[0].key, adt_ck);
+        assert_eq!(got.adt_deps[0].origin, SharedKeyOrigin::Item(adt_lib));
+
+        // Body-local ADT dependency (`LibKey::INNER` set in byte 8) must be rejected.
+        let mut local_adt_bytes = [0u8; 32];
+        local_adt_bytes[0] = 1;
+        local_adt_bytes[8] = LibKey::INNER;
+        local_adt_bytes[15] = 0x44;
+        let local_adt_lib = LibKey(ContentId(local_adt_bytes));
+        let local_adt_ck = checker_of(local_adt_lib);
+        assert!(is_body_local(local_adt_ck));
+
+        let other_root = member_key_of(impl_ck, MemberKind::Fn, "with_local_adt");
+        let other_origin = SharedKeyOrigin::member_in(impl_lib, MemberKind::Fn, "with_local_adt", alloc);
+        let mut bad_adts = OwnVec::new_in(alloc);
+        bad_adts.push(SharedPolyItem {
+            key: local_adt_ck,
+            origin: SharedKeyOrigin::Item(local_adt_lib),
+        });
+        assert!(
+            !shared.put_poly_usage(other_root, &other_origin, &usage, OwnVec::new_in(alloc), bad_adts, true),
+            "body-local adt_deps must never be published to SharedLazyFront"
+        );
+        assert!(shared.get_poly_usage(other_root).is_none());
+
+        // Body-local root function must be rejected.
+        let local_root_origin = SharedKeyOrigin::Item(local_adt_lib);
+        assert!(
+            !shared.put_poly_usage(
+                local_adt_ck,
+                &local_root_origin,
+                &usage,
+                OwnVec::new_in(alloc),
+                OwnVec::new_in(alloc),
+                false,
+            ),
+            "body-local root key must never be published to SharedLazyFront"
+        );
+
+        // Body-local DataTarget::Static relocation must be rejected by is_self_contained_data_record.
+        let mut bytes = std::vec::Vec::new_in(Global);
+        bytes.extend_from_slice(&[0u8; 8]);
+        let mut relocs = std::vec::Vec::new_in(Global);
+        relocs.push(DataReloc { offset: 0, target: DataTarget::Static(local_adt_ck) });
+        let mut allocs = std::vec::Vec::new_in(Global);
+        allocs.push(DataAlloc { bytes, align: 3, mutable: false, relocs });
+        let local_static_rec = DataRecord { allocs };
+        assert!(
+            !is_self_contained_data_record(&local_static_rec),
+            "body-local static relocation must not be cached in SharedLazyFront"
+        );
     }
 }

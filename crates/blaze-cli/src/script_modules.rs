@@ -149,11 +149,13 @@ pub(crate) struct Wanted<'w> {
 /// One build-script module lookup & on-miss `wasm64` self-compile: looks up
 /// `<home>/.blaze/v2/build-script/modules/<key>` matching `wanted`, and on a `RanAs::Wasm` miss
 /// self-compiles the build script directly via `blaze-lir -> wasm64-blaze-wasip1` (zero `rustc`).
+#[expect(clippy::too_many_arguments, reason = "build-script module lookup takes cx, home, wanted, compile inputs, live slot handle, task, and frame")]
 pub(crate) fn run<'b>(
     cx: &Cx,
     home: Option<&str>,
     wanted: Wanted<'_>,
     compile: Option<crate::wasm64_compile::CompileInputs<'_>>,
+    slot: crate::engine_status::SlotHandle<'_>,
     task: &Task<'_>,
     held: &'b bstd::mem::Frame,
 ) -> Result<Did<'b>, CliError> {
@@ -183,7 +185,7 @@ pub(crate) fn run<'b>(
             && let Some(inputs) = compile
         {
             let _compile_cx = cx.span("script module: self-compile build.rs to wasm64");
-            match crate::wasm64_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, deps, expected_probes) {
+            match crate::wasm64_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, deps, expected_probes, slot) {
                 Ok(wasm_sha256) => {
                     let mut made = Made::new_in(name, held);
                     made.out = ContentId::of(OUT_DOMAIN, wasm_sha256.trim().as_bytes());

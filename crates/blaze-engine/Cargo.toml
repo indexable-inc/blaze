@@ -25,6 +25,9 @@ blaze-answer.workspace = true
 # `DigestKey` for `CellId`: a cell's table hash is its digest's word, its other fields folded
 # in (blaze-hash digest.rs). No cycle: blaze-hash depends on blaze-own and blaze-swiss only.
 blaze-hash.workspace = true
+# LSD radix sort (`sort_in`, `sort_by_key_in`) for `Paired::seal` and `Paired::finish`.
+# No cycle: blaze-sort depends only on blaze-own, blaze-hash and blaze-memchr.
+blaze-sort.workspace = true
 
 [dev-dependencies]
 # `check` and `control`: the history simulations and their planted-bug controls.

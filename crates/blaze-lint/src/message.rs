@@ -296,6 +296,14 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("3+ adjacent `Vec`/`AVec` columns in `").str(range)
                 .str("`: prefer `blaze_own::Soa` / `blaze_own::soa!` so all columns share one length, capacity and backing allocation");
         }
+        Template::LinearShiftInLoop => {
+            out.str("`").str(range)
+                .str("` performs an `O(N)` shift inside a loop (`O(N²)` total): prefer `push` + sort + dedup, `remove_swap`, a `VecDeque`, or a `Map`/`Set` or dense `Id`-indexed table (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
+        }
+        Template::LinearScanInLoop => {
+            out.str("`").str(range)
+                .str("` performs an `O(N)` linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, a dense `Id`-indexed table, or `push` + sort + dedup (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
+        }
         Template::VariantCount | Template::VariantCountMany => {
             let names = || {
                 args.iter().filter_map(|arg| match arg {

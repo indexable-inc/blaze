@@ -297,10 +297,12 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
 
     /// As [`ProjectWorld::over_with_pointers`], reusing an already-populated stretch [`Store`]
     /// (whose persistent head tables live in `HEADS_STRETCH_FRAME` and whose per-body scratch
-    /// fields have been rebound to `work` via `Store::begin_body_reuse`).
+    /// fields have been rebound to `work` via `Store::begin_body_reuse`), and optionally a
+    /// stretch-reused [`Buckets`] wrapping a `HEADS_STRETCH_FRAME`-backed [`super::buckets::BucketIndex`].
     pub(super) fn over_with_store(
         front: Front2<'n, S>,
         mut store: Store<'n>,
+        buckets: Option<Buckets>,
         prepared: Option<&'n Prepares<'n>>,
         alloc: Alloc<'static>,
     ) -> ProjectWorld<'n, S> {
@@ -312,13 +314,15 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
         };
         store.prepared = Some(prepared);
-        ProjectWorld { front, store, buckets: None, consts: Consts::default(), prepared, alloc, by_chain: None }
+        ProjectWorld { front, store, buckets, consts: Consts::default(), prepared, alloc, by_chain: None }
     }
 
-    /// Consumes this per-body world, dropping its per-body `Buckets` and `Consts` and returning
-    /// its reusable [`Store`] and [`super::keys::Keys`].
-    pub(super) fn into_store_and_keys(self) -> (Store<'n>, super::keys::Keys) {
-        (self.store, self.front.keys)
+    /// Consumes this per-body world, dropping its per-body `Buckets` answer tables and `Consts`,
+    /// and returning its reusable [`Store`], [`super::keys::Keys`], and underlying
+    /// [`super::buckets::BucketIndex`] (when buckets were initialized).
+    pub(super) fn into_store_and_keys(self) -> (Store<'n>, super::keys::Keys, Option<super::buckets::BucketIndex>) {
+        let bucket_index = self.buckets.map(Buckets::into_index);
+        (self.store, self.front.keys, bucket_index)
     }
 
     /// The meter the checks file their parts in (front2 tables/cost.rs): a measurement only.

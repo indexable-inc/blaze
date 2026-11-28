@@ -138,6 +138,7 @@ crates/blaze-keyed/src/kind.rs	LAYOUT	none
 crates/blaze-keyed/src/kind.rs	VERSION	none
 crates/blaze-keyed/src/store.rs	FORMAT	none
 crates/blaze-keyed/src/store.rs	MAGIC	none
+crates/blaze-ladder/src/body_ids.rs	LIR_STUB_MAGIC	not persisted: in-memory walk stub consumed by LTO in the same command
 crates/blaze-ladder/src/code_records.rs	ENTRY_MAGIC	none
 crates/blaze-ladder/src/front2/adt_facts.rs	ADT_FACTS_VERSION	none
 crates/blaze-ladder/src/front2/buckets/records.rs	FRAMED_MAGIC	none

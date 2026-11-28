@@ -297,19 +297,34 @@ pub struct StoreConsts<'r, 'n, S> {
     pub prepared: &'r Prepares<'n>,
 }
 
-impl<'n, S: NamesSource<'n>> ConstValues<'n> for StoreConsts<'_, 'n, S> {
-    fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
+impl<'n, S: NamesSource<'n>> StoreConsts<'_, 'n, S> {
+    /// Evaluates constant `c` using caller-owned reusable `bucket_scratch` (reset before and
+    /// after evaluation via [`FreezeScratch::with_batch_alloc`]), avoiding repeated 512 MiB
+    /// `mmap`/`munmap` churn across constant evaluations on one worker.
+    pub fn eval_in_scratch(
+        &mut self,
+        store: &mut Store<'n>,
+        keys: &mut Keys,
+        c: LibKey,
+        bucket_scratch: &mut FreezeScratch,
+    ) -> Result<(), ConstFail> {
         let mut consts = Consts::default();
-        // Back transient `Buckets` in a per-eval `FreezeScratch` so repeated `StoreConsts::eval`
-        // calls inside a single head task release their `ImplRow` tables immediately instead of
-        // accumulating in the outer bump-only `FreezeScratch` (`heads_of`).
-        let mut bucket_scratch = FreezeScratch::new(512 << 20, 0, blaze_mem::Tag::Infer)
-            .map_err(|_| ConstFail::Eval("could not reserve constant-evaluation buckets scratch frame".into()))?;
         bucket_scratch.with_batch_alloc(|bucket_alloc, _| {
             let mut buckets = Some(crate::front2::buckets::Buckets::for_source_in(self.names, self.index, bucket_alloc));
             let mut r = Records { names: self.names, keys, index: self.index, store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, self.prepared)) };
             eval_len(&mut r, c)
         })
+    }
+}
+
+impl<'n, S: NamesSource<'n>> ConstValues<'n> for StoreConsts<'_, 'n, S> {
+    fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
+        // Back transient `Buckets` in a per-eval `FreezeScratch` so repeated `StoreConsts::eval`
+        // calls inside a single head task release their `ImplRow` tables immediately instead of
+        // accumulating in the outer bump-only `FreezeScratch` (`heads_of`).
+        let mut bucket_scratch = FreezeScratch::new(512 << 20, 0, blaze_mem::Tag::Infer)
+            .map_err(|_| ConstFail::Eval("could not reserve constant-evaluation buckets scratch frame".into()))?;
+        self.eval_in_scratch(store, keys, c, &mut bucket_scratch)
     }
 }
 
@@ -2037,6 +2052,13 @@ pub struct SeededHeads<'n, 'a, N> {
     /// Parked in-progress freeze frames corresponding to `making` (slot `i` holds the parked
     /// `MakingFrame` for `making[i]`, or `None` before its first step / while actively stepping).
     making_frames: AVec<'a, Option<MakingFrame<'n, 'a>>>,
+    /// Singleflight claim tokens parallel to `making` (`KnownHeads::known_or_claim`), released
+    /// immediately after `publish_closed` on success or by `ClearScratchGuard` on error/unwind.
+    making_claims: AVec<'a, Option<(Want, u64)>>,
+    /// Singleflight claim acquired in `made` for an inner `need` right before parking on
+    /// `FreezeError::Unfrozen`, transferred into `making_claims` by `drive` (or released by
+    /// `ClearScratchGuard` on error/unwind).
+    pending_claim: Option<(Want, u64)>,
     /// Small LIFO pool of reset, empty `(Box<Store>, Keys)` pairs reused across freezes in this
     /// source (bounded to 16 so deep dependency chains stay warm without hoarding memory).
     free_stores: AVec<'a, (blaze_own::Box<Store<'n>, Alloc<'static>>, Keys)>,
@@ -2073,6 +2095,9 @@ pub struct SeededHeads<'n, 'a, N> {
     known: Option<&'a (dyn KnownHeads + 'a)>,
     /// For each kept cell (at its index in `kept`), whether it was copied from `known`.
     from_known: AVec<'a, bool>,
+    /// For each kept cell (at its index in `kept`), whether it was already published early via
+    /// [`KnownHeads::publish_closed`] when its freeze finished inside `drive`.
+    published_early: AVec<'a, bool>,
     /// The cells copied from `known`.
     pub taken: u32,
     /// Told each cell's freeze as it begins and ends ([`SeededHeadsOpts::owners`]).
@@ -2149,6 +2174,42 @@ pub trait KnownHeads {
     /// Cell `cell`'s frozen bytes (the `BZFZ` form) when known; else whether the asker may
     /// freeze it itself, or must not (a head only its owner's task freezes).
     fn known(&self, cell: Want) -> Known<'_>;
+
+    /// Like [`KnownHeads::known`], additionally consulting rank-ordered singleflight for closed
+    /// dependency heads when `caller_stack` permits a strictly rank-decreasing wait. Returns
+    /// [`KnownClaim::Freeze`] with an optional claim token that MUST be released via
+    /// [`KnownHeads::release_claim`] on every exit path (success, error, or panic unwind).
+    fn known_or_claim(&self, cell: Want, _caller_stack: &[Want]) -> KnownClaim<'_> {
+        match self.known(cell) {
+            Known::Bytes(bytes) => KnownClaim::Bytes(bytes),
+            Known::Freeze => KnownClaim::Freeze(None),
+            Known::Refused(why) => KnownClaim::Refused(why),
+        }
+    }
+
+    /// Immediately publishes a newly frozen closed dependency cell so peer workers observe it
+    /// without waiting for the outermost member head task to finish. Returns `true` when the
+    /// cell was published into the shared table (so batch publish skips re-publishing it);
+    /// returns `false` for non-closed cells or on error (leaving batch publish to report it).
+    fn publish_closed(&self, _want: Want, _bytes: &[u8], _out: ContentId) -> bool {
+        false
+    }
+
+    /// Releases a singleflight claim previously acquired through [`KnownHeads::known_or_claim`],
+    /// waking waiting peer workers (safe during error or panic unwind, rule 20).
+    fn release_claim(&self, _cell: Want, _token: u64) {}
+}
+
+/// What [`KnownHeads::known_or_claim`] answers of one cell before a worker freezes it.
+#[derive(Clone, Copy, Debug)]
+pub enum KnownClaim<'k> {
+    /// Its frozen bytes (the `BZFZ` form): already cached or completed by a singleflight peer.
+    Bytes(&'k [u8]),
+    /// Not known: the asker freezes it; `Some(token)` carries a singleflight claim to release via
+    /// [`KnownHeads::release_claim`].
+    Freeze(Option<u64>),
+    /// Not known, and not the asker's to freeze: refused, typed ([`FreezeError::NotTheirs`]).
+    Refused(NotTheirs),
 }
 
 /// What [`KnownHeads::known`] answers of one cell.
@@ -2227,6 +2288,8 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             values: AVec::new_in(o.alloc),
             making: AVec::new_in(o.alloc),
             making_frames: AVec::new_in(o.alloc),
+            making_claims: AVec::new_in(o.alloc),
+            pending_claim: None,
             free_stores: AVec::new_in(o.alloc),
             enc_scratch: head_record::EncodeScratch::new_in(o.alloc),
             import_cache: FrozenImportCacheIn::new_in(o.alloc),
@@ -2241,6 +2304,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             reentered: 0,
             known: o.known,
             from_known: AVec::new_in(o.alloc),
+            published_early: AVec::new_in(o.alloc),
             taken: 0,
             owners: o.owners,
             at: Map::new(MapOpts { hasher: FixedState, alloc: o.alloc, capacity: None }),
@@ -2323,10 +2387,18 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     }
 
     /// Each cell kept from index `from` on that this source froze itself (not one taken from
-    /// its known heads), with its frozen bytes, in the order finished: what a caller publishes
-    /// after an ask (seeds.rs `RequestSeed`).
+    /// its known heads and not already published early via [`KnownHeads::publish_closed`]), with
+    /// its frozen bytes, in the order finished: what a caller publishes after an ask
+    /// (seeds.rs `RequestSeed`).
     pub fn frozen_from(&self, from: usize) -> impl Iterator<Item = (Want, &[u8])> + '_ {
-        self.kept.cells.iter().zip(self.from_known.iter()).skip(from).filter(|(_, known)| !**known).map(|((w, bytes), _)| (*w, &bytes[..]))
+        self.kept
+            .cells
+            .iter()
+            .zip(self.from_known.iter())
+            .zip(self.published_early.iter())
+            .skip(from)
+            .filter(|((_, known), early)| !**known && !**early)
+            .map(|(((w, bytes), _), _)| (*w, &bytes[..]))
     }
 
     /// Cell `want`'s index in `kept`, frozen on first ask ([`freeze_seeded`], this source the
@@ -2343,13 +2415,18 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             let unmade = self.failed[at].1;
             return Err(unmade.again(want));
         }
-        // Known already (the request's table, another worker's freeze): copied in, so its
-        // bytes are read like a cell frozen here, and never frozen again.
-        // Not the asker's to freeze: refused by the knower's words, never frozen here.
-        let bytes = match self.known.map(|known| known.known(want)) {
-            Some(Known::Bytes(bytes)) => Some(bytes),
-            Some(Known::Refused(why)) => return Err(FreezeError::NotTheirs { want, why }),
-            Some(Known::Freeze) | None => None,
+        // Known already (the request's table, another worker's freeze, or completed by a
+        // singleflight peer): copied in, so its bytes are read like a cell frozen here, and
+        // never frozen again. Not the asker's to freeze: refused by the knower's words.
+        let mut claim: Option<(Want, u64)> = None;
+        let bytes = match self.known.map(|known| known.known_or_claim(want, &self.making)) {
+            Some(KnownClaim::Bytes(bytes)) => Some(bytes),
+            Some(KnownClaim::Refused(why)) => return Err(FreezeError::NotTheirs { want, why }),
+            Some(KnownClaim::Freeze(tok)) => {
+                claim = tok.map(|t| (want, t));
+                None
+            }
+            None => None,
         };
         if let Some(bytes) = bytes {
             let mut copy = RecordBytes::with_capacity_in(bytes.len(), self.alloc);
@@ -2360,18 +2437,37 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             self.values.push(AVec::new_in(self.alloc));
             self.lowered_each.push(0);
             self.from_known.push(true);
+            self.published_early.push(false);
             self.taken += 1;
             return Ok(self.kept.cells.len() - 1);
         }
         if !self.making.is_empty() {
+            if let (Some((prev_w, prev_tok)), Some(known)) = (self.pending_claim.take(), self.known) {
+                known.release_claim(prev_w, prev_tok);
+            }
+            self.pending_claim = claim;
             return Err(FreezeError::Unfrozen { need: want });
         }
-        // Drop every `scratch`-backed `MakingFrame` and pooled `(Box<Store>, Keys)` on exit
-        // (including error and panic unwind paths) so callers using a per-worker bump `Frame` as
-        // `scratch` can reset it immediately after each freeze with zero dangling references.
+        // Drop every `scratch`-backed `MakingFrame`, pooled `(Box<Store>, Keys)`, and active
+        // singleflight claim on exit (including error and panic unwind paths, rule 20) so callers
+        // using a per-worker bump `Frame` as `scratch` can reset it immediately and waiting peers
+        // never stall.
         struct ClearScratchGuard<'s, 'n, 'a, N>(&'s mut SeededHeads<'n, 'a, N>);
         impl<N> Drop for ClearScratchGuard<'_, '_, '_, N> {
             fn drop(&mut self) {
+                if let Some(known) = self.0.known {
+                    if let Some((w, tok)) = self.0.pending_claim.take() {
+                        known.release_claim(w, tok);
+                    }
+                    while let Some(claim) = self.0.making_claims.pop() {
+                        if let Some((w, tok)) = claim {
+                            known.release_claim(w, tok);
+                        }
+                    }
+                } else {
+                    self.0.pending_claim = None;
+                    self.0.making_claims.clear();
+                }
                 self.0.making.clear();
                 self.0.making_frames.clear();
                 self.0.free_stores.clear();
@@ -2380,6 +2476,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         let guard = ClearScratchGuard(self);
         guard.0.making.push(want);
         guard.0.making_frames.push(None);
+        guard.0.making_claims.push(claim);
         let driven = guard.0.drive(want);
         drop(guard);
         driven?;
@@ -2453,10 +2550,27 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             }
             match attempt {
                 Ok(f) => {
+                    if let (Some((w, tok)), Some(known)) = (self.pending_claim.take(), self.known) {
+                        known.release_claim(w, tok);
+                    }
                     self.making.pop();
                     self.making_frames.pop();
+                    let claim = self.making_claims.pop().flatten();
                     if let Some(frame) = active.take() {
                         self.recycle_store(frame.store, frame.keys);
+                    }
+                    // Immediately publish closed-dep heads before releasing any singleflight claim
+                    // so woken peers observe the published bytes on their very next lookup.
+                    let early = if let Some(known) = self.known {
+                        match FrozenHead::read(&f.bytes) {
+                            Ok(frozen) => known.publish_closed(top, &f.bytes, frozen.meaning()),
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if let (Some((w, tok)), Some(known)) = (claim, self.known) {
+                        known.release_claim(w, tok);
                     }
                     self.lowered += f.lowered;
                     self.eval_lowered += f.eval_lowered;
@@ -2466,18 +2580,33 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                     self.reads.push(f.reads);
                     self.values.push(f.consts);
                     self.from_known.push(false);
+                    self.published_early.push(early);
                 }
                 Err(FreezeError::Unfrozen { need }) => {
                     if let (Some(frame), Some(slot)) = (active.take(), self.making_frames.last_mut()) {
                         *slot = Some(frame);
                     }
+                    let next_claim = match self.pending_claim.take() {
+                        Some((w, tok)) if w == need => Some((w, tok)),
+                        Some((w, tok)) => {
+                            if let Some(known) = self.known {
+                                known.release_claim(w, tok);
+                            }
+                            None
+                        }
+                        None => None,
+                    };
                     if self.making.len() == MOST_MAKING {
+                        if let (Some((w, tok)), Some(known)) = (next_claim, self.known) {
+                            known.release_claim(w, tok);
+                        }
                         let m = &self.making[..];
                         let innermost = [m[m.len() - 4], m[m.len() - 3], m[m.len() - 2], m[m.len() - 1]];
                         return Err(FreezeError::TooDeep { depth: m.len(), outermost: m[0], innermost });
                     }
                     self.making.push(need);
                     self.making_frames.push(None);
+                    self.making_claims.push(next_claim);
                 }
                 Err(e) => {
                     if let (Some(frame), Some(slot)) = (active.take(), self.making_frames.last_mut()) {
@@ -2751,5 +2880,27 @@ impl FreezeScratch {
         // once all scratch-backed `MakingFrame`s and pooled `Store`s have dropped.
         let scratch_alloc: Alloc<'static> = unsafe { core::mem::transmute::<Alloc<'_>, Alloc<'static>>(erased.handle()) };
         f(scratch_alloc, &reset)
+    }
+}
+
+#[cfg(test)]
+mod singleflight_hook_tests {
+    use super::*;
+
+    struct DefaultKnown;
+
+    impl KnownHeads for DefaultKnown {
+        fn known(&self, _cell: Want) -> Known<'_> {
+            Known::Freeze
+        }
+    }
+
+    #[test]
+    fn known_heads_defaults_preserve_existing_contract() {
+        let k = DefaultKnown;
+        let want = Want::Fn(LibKey(ContentId([7u8; 32])));
+        assert!(matches!(k.known_or_claim(want, &[]), KnownClaim::Freeze(None)));
+        assert!(!k.publish_closed(want, b"", ContentId([0u8; 32])));
+        k.release_claim(want, 1);
     }
 }

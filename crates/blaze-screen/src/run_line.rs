@@ -38,7 +38,7 @@ pub const PATH_BYTES: usize = 192;
 /// Maximum active items rendered per category row (longest-running first).
 pub const MAX_GROUP_ITEMS: usize = 3;
 /// Maximum UTF-8 bytes kept for one active item's label.
-pub const ITEM_LABEL_BYTES: usize = 64;
+pub const ITEM_LABEL_BYTES: usize = 96;
 /// Maximum UTF-8 bytes kept for the concise stage hint (e.g. `names / bodies`).
 pub const HINT_BYTES: usize = 48;
 /// Number of distinct work categories in [`WorkKind`].
@@ -1402,5 +1402,42 @@ mod tests {
         dur.clear();
         write_elapsed_secs(&mut dur, 65_230).expect("dur fits");
         assert_eq!(dur.as_str(), "1m 05.23s");
+    }
+
+    /// `ITEM_LABEL_BYTES` (96) preserves long live per-item progress labels (including inner
+    /// phase, `(done/total)` counts, and function name) without premature 64-byte truncation,
+    /// while cleanly truncating labels exceeding 96 bytes on a UTF-8 character boundary.
+    #[test]
+    fn active_item_label_keeps_up_to_96_utf8_bytes() {
+        assert_eq!(ITEM_LABEL_BYTES, 96);
+        let mut tui = check_status(140, 24);
+        // 78 UTF-8 bytes (> 64, <= 96): must be retained intact.
+        let long_fit = "serde_derive · compiling 412/1240 · serde_derive::de::deserialize_identifier";
+        assert!(long_fit.len() > 64 && long_fit.len() <= ITEM_LABEL_BYTES);
+        // > 96 UTF-8 bytes with multi-byte `·` crossing the 96-byte boundary: must truncate cleanly.
+        let over = concat!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "·tail"
+        );
+        assert_eq!(over.len(), 95 + "·tail".len());
+        let items = [
+            ActiveItemRef { label: long_fit, elapsed_ms: 4_200 },
+            ActiveItemRef { label: over, elapsed_ms: 1_100 },
+        ];
+        let groups = [ActiveGroupRef { kind: WorkKind::ProcMacro, items: &items, extra: 0 }];
+        tui.see(5_000, Step::Activity(Activity {
+            verb: "checking",
+            progress: Some((10, 20)),
+            active: 2,
+            hint: None,
+            groups: &groups,
+        }));
+        let block = tui.block(0);
+        let group = block.groups[0].expect("proc-macro group");
+        assert_eq!(group.items[0].expect("first item").label, long_fit);
+        let truncated = group.items[1].expect("second item").label;
+        assert_eq!(truncated.len(), 95, "must stop before 2-byte char crossing 96-byte limit");
+        assert!(truncated.bytes().all(|b| b == b'a'));
     }
 }

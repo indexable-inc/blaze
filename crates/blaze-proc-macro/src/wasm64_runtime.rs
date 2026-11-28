@@ -13,8 +13,9 @@ use core::fmt::{self, Write as _};
 
 use blaze_own::{AString, AVec, Alloc};
 use wasmtime::{
-    Caller, Config, Engine, Extern, Instance, Linker, Memory, Module, OptLevel, Store, StoreLimits,
-    StoreLimitsBuilder, Trap, Val, WasmBacktraceDetails, WasmParams, WasmResults,
+    Caller, Config, Engine, Extern, Instance, Linker, Memory, Module, OptLevel, RegallocAlgorithm,
+    Store, StoreLimits, StoreLimitsBuilder, Trap, Val, WasmBacktraceDetails, WasmParams,
+    WasmResults,
 };
 
 use crate::host::{MAX_WASM_STACK, fuel_cost};
@@ -236,6 +237,12 @@ pub struct Wasm64Engine {
 
 impl Wasm64Engine {
     /// Builds a deterministic Wasmtime `memory64` engine with `blaze_host_v1` linked.
+    ///
+    /// Algorithm / complexity (Rule 16): uses `OptLevel::None` (skips Cranelift e-graph passes for
+    /// fast compile latency) with `RegallocAlgorithm::Backtracking` (Wasmtime's production
+    /// register allocator, avoiding `SinglePass`'s 4x–8x / 3.6x-alloc spill blowup on large
+    /// unoptimized wasm64 modules) while preserving NaN canonicalization, fuel metering, memory64,
+    /// bulk memory, and stack bounds.
     pub fn new(alloc: Alloc<'static>) -> Result<Wasm64Engine, Wasm64RunError> {
         let mut config = Config::new();
         config
@@ -244,7 +251,8 @@ impl Wasm64Engine {
             .consume_fuel(true)
             .operator_cost(fuel_cost())
             .cranelift_nan_canonicalization(true)
-            .cranelift_opt_level(OptLevel::Speed)
+            .cranelift_opt_level(OptLevel::None)
+            .cranelift_regalloc_algorithm(RegallocAlgorithm::Backtracking)
             .max_wasm_stack(MAX_WASM_STACK)
             .async_stack_size(MAX_WASM_STACK)
             .wasm_backtrace_details(WasmBacktraceDetails::Disable);

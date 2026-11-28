@@ -14,7 +14,14 @@
 //!   tree (by `..` or a link) stops the run with [`ProcLimit::Paths`], naming the path.
 //! - Standard output and error are dropped.
 
-use std::{ffi::{OsStr, OsString}, fs, io::ErrorKind, os::unix::ffi::OsStrExt, path::{Component, Path, PathBuf}};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{Error, ErrorKind},
+    os::unix::ffi::OsStrExt,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 use blaze_expand::ProcLimit;
 use blaze_ids::ContentId;
@@ -99,14 +106,14 @@ pub enum Files {
     Folder(PathBuf),
     /// A record's files (a fetched package's, read in place from its fetch record), by their
     /// path from the package's folder, sorted by path, each once.
-    Listed(std::sync::Arc<[(String, ListedBytes)]>),
+    Listed(Arc<[(String, ListedBytes)]>),
     /// A workspace member's (D96 (3)): its workspace's folder on disk, served at `/workspace`
     /// with the member at `root`'s dir in it; paths are from the workspace's folder.
     Member { workspace: PathBuf, root: crate::script_sandbox::ScriptRoot },
 }
 
-impl std::fmt::Debug for Files {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Files {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Files::Folder(dir) => write!(f, "Folder({})", dir.display()),
             Files::Listed(files) => write!(f, "Listed({} files)", files.len()),
@@ -160,12 +167,12 @@ impl Files {
                 format!("{}/{}", seen.mount(), rel.to_string_lossy())
             }
         };
-        let real = match std::fs::canonicalize(root.join(rel)) {
+        let real = match disk_canonicalize(&root.join(rel)) {
             Ok(real) => real,
             Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(Real::Loop),
             Err(_) => return Ok(Real::Missing),
         };
-        let Ok(top) = std::fs::canonicalize(root) else {
+        let Ok(top) = disk_canonicalize(root) else {
             return Err(format!("opened {}, but the folder {} is served from cannot be resolved", shown(), seen.mount()));
         };
         if !real.starts_with(&top) {
@@ -175,14 +182,21 @@ impl Files {
     }
 
     /// The listed files under the folder `rel` (`""`: the package's).
-    fn under<'f>(files: &'f [(String, ListedBytes)], rel: &str) -> impl Iterator<Item = (&'f str, &'f ListedBytes)> + 'f {
-        let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
-        let start = files.partition_point(|(path, _)| path.as_str() < prefix.as_str());
-        let n = prefix.len();
-        files[start..]
-            .iter()
-            .take_while(move |(path, _)| path.starts_with(prefix.as_str()))
-            .map(move |(path, bytes)| (&path[n..], bytes))
+    fn under<'f>(files: &'f [(String, ListedBytes)], rel: &'f str) -> impl Iterator<Item = (&'f str, &'f ListedBytes)> + 'f {
+        let start = if rel.is_empty() {
+            0
+        } else {
+            files.partition_point(|(path, _)| {
+                path.as_bytes().iter().copied().lt(rel.as_bytes().iter().copied().chain(core::iter::once(b'/')))
+            })
+        };
+        files[start..].iter().map_while(move |(path, bytes)| {
+            if rel.is_empty() {
+                Some((path.as_str(), bytes))
+            } else {
+                path.strip_prefix(rel)?.strip_prefix('/').map(|rest| (rest, bytes))
+            }
+        })
     }
 
     fn submodule_covering(&self, rel: &str) -> Option<(&str, [u8; 20])> {
@@ -270,7 +284,7 @@ impl Files {
     fn bytes(&self, rel: &Path) -> Result<Option<Vec<u8>>, String> {
         match self {
             Files::Folder(root) | Files::Member { workspace: root, .. } => Ok(match self.real(root, rel)? {
-                Real::Found(real, _) => std::fs::read(real).ok(),
+                Real::Found(real, _) => fs::read(real).ok(),
                 Real::Missing | Real::Loop => None,
             }),
             Files::Listed(files) => {
@@ -358,7 +372,7 @@ struct Opened {
 
 /// One run's sandbox.
 pub struct Sandbox {
-    package: std::sync::Arc<Package>,
+    package: Arc<Package>,
     files: Vec<Option<Opened>>,
     pub(crate) reads: Vec<Read>,
     /// Why the sandbox stopped the run, when a limit did.
@@ -367,14 +381,29 @@ pub struct Sandbox {
     pub(crate) env_refused: Option<EnvRefused>,
 }
 
+const READ_DOMAIN: &str = "blaze proc-macro read";
+
 fn digest(bytes: &[u8]) -> ContentId {
-    ContentId::of("blaze proc-macro read", bytes)
+    ContentId::of(READ_DOMAIN, bytes)
+}
+
+fn disk_canonicalize(path: &Path) -> Result<PathBuf, Error> {
+    fs::canonicalize(path)
+}
+
+fn disk_metadata(path: &Path, follow: bool) -> Result<fs::Metadata, Error> {
+    if follow { fs::metadata(path) } else { fs::symlink_metadata(path) }
+}
+
+fn read_normalized_link(top: &Path, path: &Path) -> Result<Option<(bool, PathBuf)>, Error> {
+    let target = fs::read_link(path)?;
+    Ok(normalize_link_target(top, &target))
 }
 
 /// A folder's entries, sorted by name.
 fn listing(real: &Path) -> Vec<(Vec<u8>, Filetype)> {
     let mut entries = Vec::new();
-    if let Ok(dir) = std::fs::read_dir(real) {
+    if let Ok(dir) = fs::read_dir(real) {
         for entry in dir.flatten() {
             let filetype = match entry.file_type() {
                 Ok(ft) if ft.is_symlink() => Filetype::SymbolicLink,
@@ -390,22 +419,19 @@ fn listing(real: &Path) -> Vec<(Vec<u8>, Filetype)> {
 
 /// What a folder's read is answered by: its canonical in-tree path and its names, in order.
 fn listing_digest(canon: &Path, entries: &[(Vec<u8>, Filetype)]) -> ContentId {
-    let mut names = Vec::new();
-    names.extend_from_slice(canon.as_os_str().as_encoded_bytes());
-    names.push(0);
+    let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
+    hasher.update(canon.as_os_str().as_encoded_bytes()).update(&[0]);
     for (name, filetype) in entries {
-        names.extend_from_slice(name);
-        names.push(0);
-        names.push(*filetype as u8);
+        hasher.update(name).update(&[0, *filetype as u8]);
     }
-    digest(&names)
+    hasher.finish()
 }
 
 /// What a stat is answered by: the type and the size.
 fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
-    let mut bytes = vec![filetype as u8];
-    bytes.extend_from_slice(&size.to_le_bytes());
-    digest(&bytes)
+    let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
+    hasher.update(&[filetype as u8]).update(&size.to_le_bytes());
+    hasher.finish()
 }
 
 /// Virtualized byte length of a symlink target: relative targets keep their byte length;
@@ -413,10 +439,10 @@ fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
 /// `lstat` sizes and digests are independent of the host checkout path; out-of-tree absolute
 /// targets report `0`.
 fn virtual_link_len(top: &Path, mount: &str, path: &Path, fallback: u64) -> u64 {
-    let Ok(target) = fs::read_link(path) else {
+    let Ok(norm) = read_normalized_link(top, path) else {
         return fallback;
     };
-    let len = match normalize_link_target(top, &target) {
+    let len = match norm {
         Some((false, rel)) => rel.as_os_str().as_encoded_bytes().len(),
         Some((true, norm)) => {
             let n = norm.as_os_str().as_encoded_bytes().len();
@@ -428,7 +454,7 @@ fn virtual_link_len(top: &Path, mount: &str, path: &Path, fallback: u64) -> u64 
 }
 
 fn stat_of(path: &Path, follow: bool, top: &Path, mount: &str) -> Option<Found> {
-    let meta = if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }.ok()?;
+    let meta = disk_metadata(path, follow).ok()?;
     let ft = meta.file_type();
     Some(if ft.is_symlink() {
         Found::Link(virtual_link_len(top, mount, path, meta.len()))
@@ -479,7 +505,7 @@ fn normalize_link_target(top: &Path, target: &Path) -> Option<(bool, PathBuf)> {
     let mut comps = target.components();
     let mut tail = [Component::CurDir; 0].to_vec();
     let canon = loop {
-        if let Ok(canon) = fs::canonicalize(comps.as_path()) {
+        if let Ok(canon) = disk_canonicalize(comps.as_path()) {
             break canon;
         }
         let comp = comps.next_back()?;
@@ -511,9 +537,9 @@ fn normalize_link_target(top: &Path, target: &Path) -> Option<(bool, PathBuf)> {
 /// Deterministic digest of a normalized symlink target (`is_abs`, `target`), independent of
 /// the machine checkout path.
 fn link_target_digest(is_abs: bool, target: &Path) -> ContentId {
-    let mut bytes = [u8::from(is_abs)].to_vec();
-    bytes.extend_from_slice(target.as_os_str().as_encoded_bytes());
-    digest(&bytes)
+    let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
+    hasher.update(&[u8::from(is_abs)]).update(target.as_os_str().as_encoded_bytes());
+    hasher.finish()
 }
 
 /// What the read `subject` (as a [`Read`] names it) is answered by now, in `package`: the
@@ -566,11 +592,9 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
                     None
                 } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
                     match files.real(root, parent).map_err(UnknownSubject)? {
-                        Real::Found(parent_real, top) => match fs::read_link(parent_real.join(name)) {
-                            Ok(target) => match normalize_link_target(&top, &target) {
-                                Some((is_abs, norm)) => Some(link_target_digest(is_abs, &norm)),
-                                None => return Err(unknown()),
-                            },
+                        Real::Found(parent_real, top) => match read_normalized_link(&top, &parent_real.join(name)) {
+                            Ok(Some((is_abs, norm))) => Some(link_target_digest(is_abs, &norm)),
+                            Ok(None) => return Err(unknown()),
                             Err(_) => None,
                         },
                         Real::Missing | Real::Loop => None,
@@ -586,7 +610,7 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
 }
 
 impl Sandbox {
-    pub fn new(package: std::sync::Arc<Package>) -> Sandbox {
+    pub fn new(package: Arc<Package>) -> Sandbox {
         Sandbox { package, files: Vec::new(), reads: Vec::new(), refused: None, env_refused: None }
     }
 
@@ -652,6 +676,17 @@ impl Sandbox {
         stop
     }
 
+    fn refuse_link_out(&mut self, mount: &str, link: &Path) -> Stop {
+        self.refuse(format!("opened {mount}/{}, a link out of {mount}, the tree the macro is served", link.to_string_lossy()))
+    }
+
+    fn refuse_escape(&mut self, mount: &str, raw_shown: &str, last_link: Option<&Path>) -> Stop {
+        match last_link {
+            Some(link) => self.refuse_link_out(mount, link),
+            None => self.refuse(format!("named {raw_shown}, outside {mount}, the tree the macro is served, the only one it may read")),
+        }
+    }
+
     /// `path`, named from the directory descriptor `at` (`ROOT_FD` for `/`, or an open folder's
     /// descriptor), as a path from the served tree's root together with `at`'s inheriting rights:
     /// walks components in POSIX/WASI order so intermediate symlinks expand before `..` is
@@ -666,7 +701,7 @@ impl Sandbox {
         let top = match &self.package.files {
             Files::Folder(root) | Files::Member { workspace: root, .. } => {
                 let root = if root.as_os_str().is_empty() { Path::new(".") } else { root.as_path() };
-                fs::canonicalize(root).ok()
+                disk_canonicalize(root).ok()
             }
             Files::Listed(_) => None,
         };
@@ -674,7 +709,7 @@ impl Sandbox {
         let mut pending = [OsString::new(); 0].to_vec();
         let has_trailing_slash = path.ends_with(b"/");
         let (parent_inheriting, from_dir_fd, raw_shown) = if at == ROOT_FD {
-            let Ok(text) = std::str::from_utf8(path) else {
+            let Ok(text) = core::str::from_utf8(path) else {
                 return Err(self.refuse(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path))));
             };
             for part in text.split('/').rev() {
@@ -719,7 +754,8 @@ impl Sandbox {
             }
             let shown_dir = folder.to_string_lossy();
             let shown_path = OsStr::from_bytes(path).to_string_lossy();
-            let shown = if shown_dir.is_empty() { format!("{mount}/{shown_path}") } else { format!("{mount}/{shown_dir}/{shown_path}") };
+            let sep = if shown_dir.is_empty() { "" } else { "/" };
+            let shown = format!("{mount}/{shown_dir}{sep}{shown_path}");
             (rights_inheriting, true, shown)
         };
 
@@ -731,11 +767,7 @@ impl Sandbox {
             }
             if seg.as_os_str() == OsStr::new("..") {
                 if parts.len() == 1 && parts.first().map(OsString::as_os_str) == Some(mount_name) && (from_dir_fd || last_link.is_some()) {
-                    let why = match &last_link {
-                        Some(link) => format!("opened {mount}/{}, a link out of {mount}, the tree the macro is served", link.to_string_lossy()),
-                        None => format!("named {raw_shown}, outside {mount}, the tree the macro is served, the only one it may read"),
-                    };
-                    return Err(self.refuse(why));
+                    return Err(self.refuse_escape(mount, &raw_shown, last_link.as_deref()));
                 }
                 if parts.pop().is_none() {
                     return Err(self.refuse(format!("named {raw_shown:?}, which leaves the root")));
@@ -751,7 +783,7 @@ impl Sandbox {
                 }
                 if let Some(top_dir) = &top {
                     let cur_disk = top_dir.join(&cur_rel);
-                    match fs::symlink_metadata(&cur_disk) {
+                    match disk_metadata(&cur_disk, false) {
                         Ok(meta) => {
                             if meta.file_type().is_symlink() {
                                 hops += 1;
@@ -760,12 +792,10 @@ impl Sandbox {
                                     self.record(Self::subject("lstat", &cur_rel), Some(stat_digest(Filetype::SymbolicLink, len)));
                                     return Ok(Err(Errno::LOOP));
                                 }
-                                let Ok(target) = fs::read_link(&cur_disk) else {
-                                    return Ok(Err(Errno::IO));
-                                };
-                                let link_shown = cur_rel.to_string_lossy().into_owned();
-                                let Some((is_abs, norm)) = normalize_link_target(top_dir, &target) else {
-                                    return Err(self.refuse(format!("opened {mount}/{link_shown}, a link out of {mount}, the tree the macro is served")));
+                                let (is_abs, norm) = match read_normalized_link(top_dir, &cur_disk) {
+                                    Ok(Some(resolved)) => resolved,
+                                    Ok(None) => return Err(self.refuse_link_out(mount, &cur_rel)),
+                                    Err(_) => return Ok(Err(Errno::IO)),
                                 };
                                 self.record(Self::subject("link", &cur_rel), Some(link_target_digest(is_abs, &norm)));
                                 last_link = Some(cur_rel);
@@ -807,11 +837,7 @@ impl Sandbox {
             }
         }
         if parts.first().map(OsString::as_os_str) != Some(mount_name) {
-            let why = match &last_link {
-                Some(link) => format!("opened {mount}/{}, a link out of {mount}, the tree the macro is served", link.to_string_lossy()),
-                None => format!("named {raw_shown}, outside {mount}, the tree the macro is served, the only one it may read"),
-            };
-            return Err(self.refuse(why));
+            return Err(self.refuse_escape(mount, &raw_shown, last_link.as_deref()));
         }
         let mut rel = PathBuf::new();
         for seg in parts.iter().skip(1) {
@@ -1047,12 +1073,13 @@ impl System for Sandbox {
 
 #[cfg(test)]
 mod seen_tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    use super::{Files, Package, Sandbox};
+    use super::{Arc, Files, ListedBytes, Package, Path, PathBuf, Sandbox};
     use crate::package_env::PackageEnv;
     use crate::script_sandbox::ScriptRoot;
+
+    fn wrap(pkg: Package) -> Sandbox {
+        Sandbox::new(Arc::new(pkg))
+    }
 
     /// D96 (3): a member's macro runs in `/workspace/<dir>` and opens its workspace's files by
     /// their path from the workspace's folder; `/package` is not its tree. A dependency's runs
@@ -1065,12 +1092,12 @@ mod seen_tests {
         let member = Package::new(Files::Member { workspace: PathBuf::from("/nonexistent-ws"), root }, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(member.cwd(), "/workspace/crates/m");
         let dependency = Package::new(
-            Files::Listed(Arc::from([(String::from("src/lib.rs"), super::ListedBytes::Static(b""))])),
+            Files::Listed(Arc::from([("src/lib.rs".into(), ListedBytes::Static(b""))])),
             PackageEnv::default(),
         )
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(dependency.cwd(), "/package");
-        let mut sandbox = Sandbox::new(Arc::new(member));
+        let mut sandbox = wrap(member);
         assert_eq!(
             sandbox.resolve_at(blaze_wasi::ROOT_FD, b"/workspace/crates/m/Cargo.toml", super::RIGHT_PATH_OPEN, None).ok().and_then(Result::ok).map(|(p, _)| p),
             Some(PathBuf::from("crates/m/Cargo.toml"))
@@ -1080,7 +1107,7 @@ mod seen_tests {
             Some(PathBuf::from("Cargo.toml"))
         );
         assert!(sandbox.resolve_at(blaze_wasi::ROOT_FD, b"/package/Cargo.toml", super::RIGHT_PATH_OPEN, None).is_err(), "a member's macro is not served /package");
-        let mut dep = Sandbox::new(Arc::new(dependency));
+        let mut dep = wrap(dependency);
         assert_eq!(
             dep.resolve_at(blaze_wasi::ROOT_FD, b"/package/src/lib.rs", super::RIGHT_PATH_OPEN, None).ok().and_then(Result::ok).map(|(p, _)| p),
             Some(PathBuf::from("src/lib.rs"))
@@ -1091,14 +1118,14 @@ mod seen_tests {
         // and fail closed on find/bytes/listing.
         let oid = [0xcd; 20];
         let with_sub = Files::Listed(Arc::from([
-            (String::from("Cargo.toml"), super::ListedBytes::Static(b"[package]\n")),
-            (String::from("v8"), super::ListedBytes::Submodule(oid)),
+            ("Cargo.toml".into(), ListedBytes::Static(b"[package]\n")),
+            ("v8".into(), ListedBytes::Submodule(oid)),
         ]));
-        assert!(with_sub.bytes(std::path::Path::new("Cargo.toml")).expect("manifest").is_some());
-        let (_, root_list) = with_sub.listing(std::path::Path::new("")).expect("root listing");
+        assert!(with_sub.bytes(Path::new("Cargo.toml")).expect("manifest").is_some());
+        let (_, root_list) = with_sub.listing(Path::new("")).expect("root listing");
         assert!(root_list.iter().any(|(name, ft)| name.as_slice() == b"v8" && *ft == blaze_wasi::Filetype::Directory));
         for bad in ["v8", "v8/include/v8.h"] {
-            let bad_p = std::path::Path::new(bad);
+            let bad_p = Path::new(bad);
             assert!(with_sub.find(bad_p, true).is_err(), "{bad} find must fail closed");
             assert!(with_sub.find(bad_p, false).is_err(), "{bad} lstat find must fail closed");
             assert!(with_sub.bytes(bad_p).is_err(), "{bad} bytes must fail closed");
@@ -1137,7 +1164,7 @@ mod seen_tests {
         let root = ScriptRoot::member("src").unwrap_or_else(|e| panic!("{e}"));
         let member = Package::new(Files::Member { workspace: PathBuf::new(), root }, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(member.cwd(), "/workspace/src");
-        let mut sandbox = Sandbox::new(Arc::new(member));
+        let mut sandbox = wrap(member);
         let entered = sandbox.path_stat(ROOT_FD, b"workspace/src", true);
         assert!(
             matches!(&entered, Ok(Ok(stat)) if stat.filetype == Filetype::Directory),
@@ -1163,14 +1190,19 @@ mod seen_tests {
 
 #[cfg(test)]
 mod dir_fd_tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use core::str::from_utf8;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use std::{env, process};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     use blaze_expand::ProcLimit;
+    use blaze_own::{Alloc, Vec as OwnVec};
     use blaze_wasi::{Errno, Filetype, Open, ROOT_FD, System};
 
-    use super::{Files, ListedBytes, Package, RIGHT_PATH_FILESTAT_GET, RIGHT_PATH_OPEN, Sandbox, answer_now};
+    #[cfg(unix)]
+    use super::{OsStr, OsStrExt};
+    use super::{Arc, Files, ListedBytes, Package, PathBuf, RIGHT_PATH_FILESTAT_GET, RIGHT_PATH_OPEN, Sandbox, answer_now, fs};
     use crate::package_env::PackageEnv;
     use crate::script_sandbox::ScriptRoot;
 
@@ -1185,31 +1217,48 @@ mod dir_fd_tests {
     };
     const WRITE_ONLY: Open = Open { dirflags: 1, oflags: 1, rights_base: 1 << 6, rights_inheriting: 0, fdflags: 0 };
 
-    fn read_all(sandbox: &mut Sandbox, fd: u32) -> Vec<u8> {
-        let mut out = Vec::new();
+    fn read_all(sandbox: &mut Sandbox, fd: u32) -> OwnVec<u8, Alloc<'static>> {
+        let mut out = OwnVec::new_in(blaze_own::testing::heap().alloc());
         let mut buf = [0u8; 64];
         loop {
             match sandbox.read(fd, &mut buf) {
                 Ok(Ok(0)) => return out,
-                Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+                Ok(Ok(n)) => {
+                    for &b in &buf[..n] {
+                        out.push(b);
+                    }
+                }
                 other => panic!("unexpected read result: {other:?}"),
             }
         }
     }
 
-    fn collect_dir_entries(sandbox: &mut Sandbox, fd: u32) -> Vec<(Vec<u8>, Filetype)> {
-        let mut out = Vec::new();
+    fn collect_dir_entries(sandbox: &mut Sandbox, fd: u32) -> OwnVec<(OwnVec<u8, Alloc<'static>>, Filetype), Alloc<'static>> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = OwnVec::new_in(alloc);
         let mut cookie = 0u64;
         loop {
             match sandbox.dir_entry(fd, cookie) {
                 Ok(Ok(Some(ent))) => {
-                    out.push((ent.name.to_vec(), ent.filetype));
+                    let mut name = OwnVec::new_in(alloc);
+                    for &b in ent.name {
+                        name.push(b);
+                    }
+                    out.push((name, ent.filetype));
                     cookie += 1;
                 }
                 Ok(Ok(None)) => return out,
                 Ok(Err(errno)) => panic!("unexpected dir_entry errno: {errno:?}"),
                 Err(stop) => panic!("unexpected dir_entry stop: {stop}"),
             }
+        }
+    }
+
+    fn assert_entries(actual: &[(OwnVec<u8, Alloc<'static>>, Filetype)], expected: &[(&[u8], Filetype)]) {
+        assert_eq!(actual.len(), expected.len(), "entries mismatch: {actual:?} vs {expected:?}");
+        for ((name, ft), (exp_name, exp_ft)) in actual.iter().zip(expected.iter()) {
+            assert_eq!(name.as_slice(), *exp_name);
+            assert_eq!(ft, exp_ft);
         }
     }
 
@@ -1220,18 +1269,18 @@ mod dir_fd_tests {
 
     impl Drop for TempTree {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.base);
+            let _ = fs::remove_dir_all(&self.base);
         }
     }
 
     fn make_workspace(tag: &str) -> TempTree {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("blaze-sandbox-dirfd-{}-{tag}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = env::temp_dir().join(format!("blaze-sandbox-dirfd-{}-{tag}-{n}", process::id()));
+        let _ = fs::remove_dir_all(&base);
         let ws = base.join("ws");
-        std::fs::create_dir_all(base.join("outside")).expect("outside dir");
-        std::fs::write(base.join("outside/secret.txt"), b"top-secret").expect("outside file");
+        fs::create_dir_all(base.join("outside")).expect("outside dir");
+        fs::write(base.join("outside/secret.txt"), b"top-secret").expect("outside file");
         for (rel, content) in [
             ("Cargo.toml", b"[workspace]\nmembers = [\"crates/m\"]\n".as_slice()),
             ("crates/m/Cargo.toml", b"[package]\nname = \"m\"\n".as_slice()),
@@ -1240,24 +1289,31 @@ mod dir_fd_tests {
             ("crates/m/parts/sub/deep/c.rs", b"pub fn c() {}\n".as_slice()),
         ] {
             let at = ws.join(rel);
-            std::fs::create_dir_all(at.parent().expect("parent")).expect("dir");
-            std::fs::write(&at, content).expect("file");
+            fs::create_dir_all(at.parent().expect("parent")).expect("dir");
+            fs::write(&at, content).expect("file");
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::symlink;
             symlink("sub/b.rs", ws.join("crates/m/parts/inside_link")).expect("inside symlink");
             symlink("../../../../outside/secret.txt", ws.join("crates/m/parts/escape")).expect("escape symlink");
         }
         TempTree { base, ws }
     }
 
-    fn member_sandbox(tree: &TempTree) -> (Arc<Package>, Sandbox) {
+    fn member_sandbox_at(workspace: PathBuf) -> (Arc<Package>, Sandbox) {
         let root = ScriptRoot::member("crates/m").unwrap_or_else(|e| panic!("{e}"));
-        let pkg = Arc::new(
-            Package::new(Files::Member { workspace: tree.ws.clone(), root }, PackageEnv::default())
-                .unwrap_or_else(|e| panic!("{e}")),
-        );
+        let pkg = Arc::new(Package::new(Files::Member { workspace, root }, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}")));
+        let sandbox = Sandbox::new(Arc::clone(&pkg));
+        (pkg, sandbox)
+    }
+
+    fn member_sandbox(tree: &TempTree) -> (Arc<Package>, Sandbox) {
+        member_sandbox_at(tree.ws.clone())
+    }
+
+    fn listed_sandbox(entries: &[(&str, &'static [u8])]) -> (Arc<Package>, Sandbox) {
+        let listed = Files::Listed(entries.iter().map(|&(p, b)| (p.into(), ListedBytes::Static(b))).collect());
+        let pkg = Arc::new(Package::new(listed, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}")));
         let sandbox = Sandbox::new(Arc::clone(&pkg));
         (pkg, sandbox)
     }
@@ -1283,30 +1339,30 @@ mod dir_fd_tests {
         assert_eq!(a_stat.filetype, Filetype::RegularFile);
         assert_eq!(a_stat.size, b"pub fn a() {}\n".len() as u64);
         let a_fd = sandbox.open(dir_fd, b"a.rs", READ_ONLY).expect("not stopped").expect("a.rs open");
-        assert_eq!(read_all(&mut sandbox, a_fd), b"pub fn a() {}\n");
+        assert_eq!(read_all(&mut sandbox, a_fd).as_slice(), b"pub fn a() {}\n");
 
         // Nested subdir: dir_fd -> sub_fd -> b.rs AND sub_fd -> deep_fd -> c.rs
         let sub_stat = sandbox.path_stat(dir_fd, b"sub", false).expect("not stopped").expect("sub stat");
         assert_eq!(sub_stat.filetype, Filetype::Directory);
         let sub_fd = sandbox.open(dir_fd, b"sub", READ_ONLY).expect("not stopped").expect("sub open");
         let sub_entries = collect_dir_entries(&mut sandbox, sub_fd);
-        assert_eq!(sub_entries, vec![(b"b.rs".to_vec(), Filetype::RegularFile), (b"deep".to_vec(), Filetype::Directory)]);
+        assert_entries(sub_entries.as_slice(), &[(b"b.rs", Filetype::RegularFile), (b"deep", Filetype::Directory)]);
 
         let b_fd = sandbox.open(sub_fd, b"b.rs", READ_ONLY).expect("not stopped").expect("b.rs open");
-        assert_eq!(read_all(&mut sandbox, b_fd), b"pub fn b() {}\n");
+        assert_eq!(read_all(&mut sandbox, b_fd).as_slice(), b"pub fn b() {}\n");
 
         let deep_fd = sandbox.open(sub_fd, b"deep", READ_ONLY).expect("not stopped").expect("deep open");
         let c_stat = sandbox.path_stat(deep_fd, b"c.rs", true).expect("not stopped").expect("c.rs stat");
         assert_eq!(c_stat.filetype, Filetype::RegularFile);
         assert_eq!(c_stat.size, b"pub fn c() {}\n".len() as u64);
         let c_fd = sandbox.open(deep_fd, b"c.rs", READ_ONLY).expect("not stopped").expect("c.rs open");
-        assert_eq!(read_all(&mut sandbox, c_fd), b"pub fn c() {}\n");
+        assert_eq!(read_all(&mut sandbox, c_fd).as_slice(), b"pub fn c() {}\n");
 
         // Inside-workspace symlink relative to dir_fd succeeds and records normalized path.
         #[cfg(unix)]
         {
             let link_fd = sandbox.open(dir_fd, b"inside_link", READ_ONLY).expect("not stopped").expect("inside symlink");
-            assert_eq!(read_all(&mut sandbox, link_fd), b"pub fn b() {}\n");
+            assert_eq!(read_all(&mut sandbox, link_fd).as_slice(), b"pub fn b() {}\n");
         }
 
         // Absent child file/stat relative to dir_fd returns ENOENT and records type-sensitive absence.
@@ -1314,7 +1370,6 @@ mod dir_fd_tests {
         assert_eq!(sandbox.path_stat(dir_fd, b"missing_stat.rs", true).expect("not stopped"), Err(Errno::NOENT));
 
         // Normalized read tracking and Rule 21 `answer_now` parity.
-        let subjects: Vec<&str> = sandbox.reads.iter().map(|r| r.subject.as_str()).collect();
         for expected in [
             "dir:crates/m/parts",
             "lstat:crates/m/parts/a.rs",
@@ -1328,7 +1383,7 @@ mod dir_fd_tests {
             "stat:crates/m/parts/missing.rs",
             "stat:crates/m/parts/missing_stat.rs",
         ] {
-            assert!(subjects.contains(&expected), "missing recorded read {expected:?} in {subjects:?}");
+            assert!(sandbox.reads.iter().any(|r| r.subject == expected), "missing recorded read {expected:?} in {:?}", sandbox.reads);
         }
         for read in &sandbox.reads {
             assert_eq!(
@@ -1346,21 +1401,16 @@ mod dir_fd_tests {
     /// while `open(ROOT_FD, b".")` stays refused (outside `/package`).
     #[test]
     fn dot_open_and_stat_work_at_mount_root_and_subdir_fd() {
-        let listed = Files::Listed(Arc::from([
-            (String::from("Cargo.toml"), ListedBytes::Static(b"[package]\nname = \"dep\"\n")),
-            (String::from("src/lib.rs"), ListedBytes::Static(b"pub mod sub;\n")),
-            (String::from("src/sub/mod.rs"), ListedBytes::Static(b"pub const X: u32 = 1;\n")),
-        ]));
-        let pkg = Arc::new(Package::new(listed, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}")));
-        let mut sandbox = Sandbox::new(Arc::clone(&pkg));
+        let (pkg, mut sandbox) = listed_sandbox(&[
+            ("Cargo.toml", b"[package]\nname = \"dep\"\n"),
+            ("src/lib.rs", b"pub mod sub;\n"),
+            ("src/sub/mod.rs", b"pub const X: u32 = 1;\n"),
+        ]);
 
         // Opening `/package/.` via ROOT_FD opens the package root (folder == "").
         let root_fd = sandbox.open(ROOT_FD, b"/package/.", READ_ONLY).expect("not stopped").expect("package/. opens");
         let root_entries = collect_dir_entries(&mut sandbox, root_fd);
-        assert_eq!(
-            root_entries,
-            vec![(b"Cargo.toml".to_vec(), Filetype::RegularFile), (b"src".to_vec(), Filetype::Directory)]
-        );
+        assert_entries(root_entries.as_slice(), &[(b"Cargo.toml", Filetype::RegularFile), (b"src", Filetype::Directory)]);
 
         // Opening and statting "." relative to the root dir fd (empty folder).
         let dot_root_fd = sandbox.open(root_fd, b".", READ_ONLY).expect("not stopped").expect("root_fd . opens");
@@ -1369,21 +1419,21 @@ mod dir_fd_tests {
         assert_eq!(dot_root_stat.filetype, Filetype::Directory);
 
         let manifest_fd = sandbox.open(root_fd, b"Cargo.toml", READ_ONLY).expect("not stopped").expect("Cargo.toml");
-        assert_eq!(read_all(&mut sandbox, manifest_fd), b"[package]\nname = \"dep\"\n");
+        assert_eq!(read_all(&mut sandbox, manifest_fd).as_slice(), b"[package]\nname = \"dep\"\n");
 
         // Opening and statting "." relative to a subdirectory fd, plus nested traversal.
         let src_fd = sandbox.open(root_fd, b"src", READ_ONLY).expect("not stopped").expect("src opens");
         let dot_src_fd = sandbox.open(src_fd, b".", READ_ONLY).expect("not stopped").expect("src_fd . opens");
-        assert_eq!(
-            collect_dir_entries(&mut sandbox, dot_src_fd),
-            vec![(b"lib.rs".to_vec(), Filetype::RegularFile), (b"sub".to_vec(), Filetype::Directory)]
+        assert_entries(
+            collect_dir_entries(&mut sandbox, dot_src_fd).as_slice(),
+            &[(b"lib.rs", Filetype::RegularFile), (b"sub", Filetype::Directory)],
         );
         let dot_src_stat = sandbox.path_stat(src_fd, b".", true).expect("not stopped").expect("src_fd . stat");
         assert_eq!(dot_src_stat.filetype, Filetype::Directory);
 
         let sub_fd = sandbox.open(src_fd, b"sub", READ_ONLY).expect("not stopped").expect("sub opens");
         let mod_fd = sandbox.open(sub_fd, b"mod.rs", READ_ONLY).expect("not stopped").expect("mod.rs opens");
-        assert_eq!(read_all(&mut sandbox, mod_fd), b"pub const X: u32 = 1;\n");
+        assert_eq!(read_all(&mut sandbox, mod_fd).as_slice(), b"pub const X: u32 = 1;\n");
 
         // `answer_now` parity for all recorded reads.
         for read in &sandbox.reads {
@@ -1438,7 +1488,7 @@ mod dir_fd_tests {
             let (_pkg, mut sandbox) = member_sandbox(&tree);
             let dir_fd = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts", READ_ONLY).expect("not stopped").expect("dir");
             let Err(open_stop) = sandbox.open(dir_fd, escape_path, READ_ONLY) else {
-                panic!("traversal open {:?} must be refused", std::str::from_utf8(escape_path));
+                panic!("traversal open {:?} must be refused", from_utf8(escape_path));
             };
             assert!(!open_stop.0.contains(&ws_str), "must not leak host path: {}", open_stop.0);
             assert!(matches!(sandbox.refused, Some((ProcLimit::Paths, _))));
@@ -1446,7 +1496,7 @@ mod dir_fd_tests {
             let (_pkg, mut sandbox) = member_sandbox(&tree);
             let dir_fd = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts", READ_ONLY).expect("not stopped").expect("dir");
             let Err(stat_stop) = sandbox.path_stat(dir_fd, escape_path, true) else {
-                panic!("traversal stat {:?} must be refused", std::str::from_utf8(escape_path));
+                panic!("traversal stat {:?} must be refused", from_utf8(escape_path));
             };
             assert!(!stat_stop.0.contains(&ws_str), "must not leak host path: {}", stat_stop.0);
             assert!(matches!(sandbox.refused, Some((ProcLimit::Paths, _))));
@@ -1468,7 +1518,7 @@ mod dir_fd_tests {
             let (_pkg, mut sandbox) = member_sandbox(&tree);
             let dir_fd = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts", READ_ONLY).expect("not stopped").expect("dir");
             let Err(open_stop) = sandbox.open(dir_fd, abs_path, READ_ONLY) else {
-                panic!("absolute open {:?} via dir_fd must be refused", std::str::from_utf8(abs_path));
+                panic!("absolute open {:?} via dir_fd must be refused", from_utf8(abs_path));
             };
             assert!(open_stop.0.contains("absolute path"), "{}", open_stop.0);
             assert!(matches!(sandbox.refused, Some((ProcLimit::Paths, _))));
@@ -1476,7 +1526,7 @@ mod dir_fd_tests {
             let (_pkg, mut sandbox) = member_sandbox(&tree);
             let dir_fd = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts", READ_ONLY).expect("not stopped").expect("dir");
             let Err(stat_stop) = sandbox.path_stat(dir_fd, abs_path, true) else {
-                panic!("absolute stat {:?} via dir_fd must be refused", std::str::from_utf8(abs_path));
+                panic!("absolute stat {:?} via dir_fd must be refused", from_utf8(abs_path));
             };
             assert!(stat_stop.0.contains("absolute path"), "{}", stat_stop.0);
             assert!(matches!(sandbox.refused, Some((ProcLimit::Paths, _))));
@@ -1542,10 +1592,10 @@ mod dir_fd_tests {
         assert_eq!(answer_now(&pkg, &notdir_read.subject), Ok(notdir_read.digest));
 
         // Turn both absent paths into directories, and replace `a.rs` with a directory.
-        std::fs::create_dir(tree.ws.join("crates/m/parts/future_dir")).expect("create future_dir");
-        std::fs::create_dir(tree.ws.join("crates/m/parts/future_root_dir")).expect("create future_root_dir");
-        std::fs::remove_file(tree.ws.join("crates/m/parts/a.rs")).expect("remove a.rs");
-        std::fs::create_dir(tree.ws.join("crates/m/parts/a.rs")).expect("dir at a.rs");
+        fs::create_dir(tree.ws.join("crates/m/parts/future_dir")).expect("create future_dir");
+        fs::create_dir(tree.ws.join("crates/m/parts/future_root_dir")).expect("create future_root_dir");
+        fs::remove_file(tree.ws.join("crates/m/parts/a.rs")).expect("remove a.rs");
+        fs::create_dir(tree.ws.join("crates/m/parts/a.rs")).expect("dir at a.rs");
 
         // Every recorded read must now disagree with `answer_now` (cache invalidation!).
         assert_ne!(answer_now(&pkg, &future_dir_read.subject), Ok(future_dir_read.digest), "absent dir-fd open must invalidate when path becomes a directory");
@@ -1561,16 +1611,14 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn symlink_dir_fd_resolves_dotdot_from_canonical_target_and_blocks_escapes() {
-        use std::os::unix::fs::symlink;
-
         let tree = make_workspace("symlink_dirfd");
         let m = tree.ws.join("crates/m");
-        std::fs::create_dir_all(m.join("real/sub")).expect("real/sub");
-        std::fs::create_dir_all(m.join("other/sub")).expect("other/sub");
-        std::fs::write(m.join("real/sub/item.rs"), b"real item").expect("real item");
-        std::fs::write(m.join("other/sub/item.rs"), b"other item").expect("other item");
-        std::fs::write(m.join("real/sibling.txt"), b"from-real-sibling").expect("real sibling");
-        std::fs::write(m.join("sibling.txt"), b"from-wrong-lexical-sibling").expect("lexical sibling");
+        fs::create_dir_all(m.join("real/sub")).expect("real/sub");
+        fs::create_dir_all(m.join("other/sub")).expect("other/sub");
+        fs::write(m.join("real/sub/item.rs"), b"real item").expect("real item");
+        fs::write(m.join("other/sub/item.rs"), b"other item").expect("other item");
+        fs::write(m.join("real/sibling.txt"), b"from-real-sibling").expect("real sibling");
+        fs::write(m.join("sibling.txt"), b"from-wrong-lexical-sibling").expect("lexical sibling");
         symlink("real/sub", m.join("alias")).expect("alias symlink");
 
         let (pkg, mut sandbox) = member_sandbox(&tree);
@@ -1581,7 +1629,7 @@ mod dir_fd_tests {
 
         // `../sibling.txt` relative to `alias` (`-> real/sub`) must read `real/sibling.txt`, NOT `sibling.txt`.
         let sib_fd = sandbox.open(alias_fd, b"../sibling.txt", READ_ONLY).expect("not stopped").expect("../sibling.txt opens");
-        assert_eq!(read_all(&mut sandbox, sib_fd), b"from-real-sibling");
+        assert_eq!(read_all(&mut sandbox, sib_fd).as_slice(), b"from-real-sibling");
         assert!(
             sandbox.reads.iter().any(|r| r.subject == "file:crates/m/real/sibling.txt"),
             "read key must record resolved target path, got {:?}",
@@ -1598,7 +1646,7 @@ mod dir_fd_tests {
         // Retargeting `alias` to `other/sub` (which has the exact same entry name `item.rs`!)
         // must still change `answer_now("dir:crates/m/alias")` so cached expansions invalidate.
         let alias_dir_read = sandbox.reads.iter().find(|r| r.subject == "dir:crates/m/alias").expect("dir read").clone();
-        std::fs::remove_file(m.join("alias")).expect("unlink alias");
+        fs::remove_file(m.join("alias")).expect("unlink alias");
         symlink("other/sub", m.join("alias")).expect("retarget alias");
         assert_ne!(
             answer_now(&pkg, &alias_dir_read.subject),
@@ -1623,8 +1671,6 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn path_stat_honors_no_follow_for_dir_and_dangling_symlinks_and_blocks_intermediate_escapes() {
-        use std::os::unix::fs::symlink;
-
         let tree = make_workspace("nofollow");
         let ws_str = tree.ws.to_string_lossy().into_owned();
         let parts = tree.ws.join("crates/m/parts");
@@ -1655,14 +1701,13 @@ mod dir_fd_tests {
         assert_eq!(sandbox.path_stat(dir_fd, b"dangling", true).expect("not stopped"), Err(Errno::NOENT));
 
         // Verify both `lstat:` and `stat:` subjects are recorded and match `answer_now`.
-        let subjects: Vec<&str> = sandbox.reads.iter().map(|r| r.subject.as_str()).collect();
         for expected in [
             "lstat:crates/m/parts/dir_link",
             "stat:crates/m/parts/dir_link",
             "lstat:crates/m/parts/dangling",
             "stat:crates/m/parts/dangling",
         ] {
-            assert!(subjects.contains(&expected), "missing {expected:?} in {subjects:?}");
+            assert!(sandbox.reads.iter().any(|r| r.subject == expected), "missing {expected:?} in {:?}", sandbox.reads);
         }
         for read in &sandbox.reads {
             assert_eq!(answer_now(&pkg, &read.subject), Ok(read.digest), "parity for {}", read.subject);
@@ -1690,8 +1735,6 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn open_honors_o_nofollow_on_symlinks_via_dir_fd() {
-        use std::os::unix::fs::symlink;
-
         let tree = make_workspace("o_nofollow");
         let parts = tree.ws.join("crates/m/parts");
         symlink("sub", parts.join("dir_link")).expect("dir symlink");
@@ -1703,7 +1746,7 @@ mod dir_fd_tests {
         let nofollow = Open { dirflags: 0, ..READ_ONLY };
         // Regular file with O_NOFOLLOW still opens cleanly.
         let reg_fd = sandbox.open(dir_fd, b"a.rs", nofollow).expect("not stopped").expect("regular file opens with O_NOFOLLOW");
-        assert_eq!(read_all(&mut sandbox, reg_fd), b"pub fn a() {}\n");
+        assert_eq!(read_all(&mut sandbox, reg_fd).as_slice(), b"pub fn a() {}\n");
 
         // File symlink, directory symlink, and dangling symlink with O_NOFOLLOW all return ELOOP.
         assert_eq!(sandbox.open(dir_fd, b"inside_link", nofollow).expect("not stopped"), Err(Errno::LOOP));
@@ -1715,7 +1758,7 @@ mod dir_fd_tests {
 
         // Same in-tree symlink with follow=true succeeds and reads the target.
         let followed_fd = sandbox.open(dir_fd, b"inside_link", READ_ONLY).expect("not stopped").expect("followed symlink");
-        assert_eq!(read_all(&mut sandbox, followed_fd), b"pub fn b() {}\n");
+        assert_eq!(read_all(&mut sandbox, followed_fd).as_slice(), b"pub fn b() {}\n");
 
         // Verify type-sensitive `lstat:` reads were recorded and match `answer_now`.
         for expected in ["lstat:crates/m/parts/inside_link", "lstat:crates/m/parts/dir_link", "lstat:crates/m/parts/dangling"] {
@@ -1731,17 +1774,13 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn symlink_to_non_utf8_dir_opens_lists_and_reads_children_via_dir_fd() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
-
         let tree = make_workspace("non_utf8_dir");
         let m = tree.ws.join("crates/m");
         let non_utf8_parent = m.join(OsStr::from_bytes(b"real_\xff"));
         let non_utf8_sub = non_utf8_parent.join("sub");
-        std::fs::create_dir_all(&non_utf8_sub).expect("non-utf8 dir");
-        std::fs::write(non_utf8_sub.join("child.txt"), b"from-non-utf8-child").expect("child");
-        std::fs::write(non_utf8_parent.join("sibling.txt"), b"from-non-utf8-sibling").expect("sibling");
+        fs::create_dir_all(&non_utf8_sub).expect("non-utf8 dir");
+        fs::write(non_utf8_sub.join("child.txt"), b"from-non-utf8-child").expect("child");
+        fs::write(non_utf8_parent.join("sibling.txt"), b"from-non-utf8-sibling").expect("sibling");
         symlink(OsStr::from_bytes(b"real_\xff/sub"), m.join("utf8_alias")).expect("utf8 symlink to non-utf8 dir");
 
         let (pkg, mut sandbox) = member_sandbox(&tree);
@@ -1751,13 +1790,13 @@ mod dir_fd_tests {
             .expect("utf8 alias to non-utf8 dir opens");
 
         let entries = collect_dir_entries(&mut sandbox, alias_fd);
-        assert_eq!(entries, vec![(b"child.txt".to_vec(), Filetype::RegularFile)]);
+        assert_entries(entries.as_slice(), &[(b"child.txt", Filetype::RegularFile)]);
 
         let child_fd = sandbox.open(alias_fd, b"child.txt", READ_ONLY).expect("not stopped").expect("child opens");
-        assert_eq!(read_all(&mut sandbox, child_fd), b"from-non-utf8-child");
+        assert_eq!(read_all(&mut sandbox, child_fd).as_slice(), b"from-non-utf8-child");
 
         let sib_fd = sandbox.open(alias_fd, b"../sibling.txt", READ_ONLY).expect("not stopped").expect("sibling opens");
-        assert_eq!(read_all(&mut sandbox, sib_fd), b"from-non-utf8-sibling");
+        assert_eq!(read_all(&mut sandbox, sib_fd).as_slice(), b"from-non-utf8-sibling");
 
         // All recorded reads (including `-hex:` subjects for non-UTF-8 paths) match `answer_now`.
         assert!(sandbox.reads.iter().any(|r| r.subject.starts_with("file-hex:")), "expected hex subject in {:?}", sandbox.reads);
@@ -1823,7 +1862,7 @@ mod dir_fd_tests {
         // 4. Positive: full read-only dir rights succeed across nested opens and stats.
         let full_fd = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts", READ_ONLY).expect("not stopped").expect("full dir");
         let a_fd = sandbox.open(full_fd, b"a.rs", READ_ONLY).expect("not stopped").expect("a.rs opens");
-        assert_eq!(read_all(&mut sandbox, a_fd), b"pub fn a() {}\n");
+        assert_eq!(read_all(&mut sandbox, a_fd).as_slice(), b"pub fn a() {}\n");
         assert!(sandbox.refused.is_none());
     }
 
@@ -1865,7 +1904,7 @@ mod dir_fd_tests {
             fdflags: 0,
         };
         let a_fd = sandbox.open(dir_fd, b"a.rs", advertised).expect("not stopped").expect("advertised child open succeeds");
-        assert_eq!(read_all(&mut sandbox, a_fd), b"pub fn a() {}\n");
+        assert_eq!(read_all(&mut sandbox, a_fd).as_slice(), b"pub fn a() {}\n");
 
         let file_stat = sandbox.fd_fdstat(a_fd).expect("not stopped").expect("file fdstat");
         assert_eq!(file_stat.filetype, Filetype::RegularFile);
@@ -1883,8 +1922,6 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn no_follow_stat_preserves_symlink_target_length_and_invalidates_on_retarget() {
-        use std::os::unix::fs::symlink;
-
         let tree = make_workspace("lstat_len");
         let parts = tree.ws.join("crates/m/parts");
         symlink("sub", parts.join("var_link")).expect("short symlink");
@@ -1900,7 +1937,7 @@ mod dir_fd_tests {
         assert_eq!(answer_now(&pkg, &read.subject), Ok(read.digest));
 
         // Retarget to a different-length target (`sub/deep`): `answer_now` must change!
-        std::fs::remove_file(parts.join("var_link")).expect("unlink");
+        fs::remove_file(parts.join("var_link")).expect("unlink");
         symlink("sub/deep", parts.join("var_link")).expect("longer symlink");
         let st2 = sandbox.path_stat(dir_fd, b"var_link", false).expect("not stopped").expect("lstat long");
         assert_eq!(st2.filetype, Filetype::SymbolicLink);
@@ -1916,11 +1953,9 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn intermediate_symlink_resolves_before_dotdot_and_loops_return_eloop() {
-        use std::os::unix::fs::symlink;
-
         let tree = make_workspace("intermediate_symlink");
         let parts = tree.ws.join("crates/m/parts");
-        std::fs::write(parts.join("b.rs"), b"WRONG decoy in parts/").expect("decoy b.rs");
+        fs::write(parts.join("b.rs"), b"WRONG decoy in parts/").expect("decoy b.rs");
         symlink("sub/deep", parts.join("link")).expect("link -> sub/deep");
         symlink("loop_b", parts.join("loop_a")).expect("loop_a -> loop_b");
         symlink("loop_a", parts.join("loop_b")).expect("loop_b -> loop_a");
@@ -1930,7 +1965,7 @@ mod dir_fd_tests {
 
         // `link/../b.rs` must resolve through `link` (`sub/deep`), then pop `deep`, reading `sub/b.rs`.
         let b_fd = sandbox.open(dir_fd, b"link/../b.rs", READ_ONLY).expect("not stopped").expect("link/../b.rs opens");
-        assert_eq!(read_all(&mut sandbox, b_fd), b"pub fn b() {}\n");
+        assert_eq!(read_all(&mut sandbox, b_fd).as_slice(), b"pub fn b() {}\n");
         assert!(sandbox.reads.iter().any(|r| r.subject == "file:crates/m/parts/sub/b.rs"), "{:?}", sandbox.reads);
         assert!(!sandbox.reads.iter().any(|r| r.subject == "file:crates/m/parts/b.rs"), "must not read decoy");
         let link_read = sandbox.reads.iter().find(|r| r.subject == "link:crates/m/parts/link").expect("link read").clone();
@@ -1948,7 +1983,7 @@ mod dir_fd_tests {
         assert_eq!(sandbox.path_stat(dir_fd, b"loop_a", false).expect("not stopped").expect("lstat loop_a").filetype, Filetype::SymbolicLink);
 
         // Retargeting the intermediate symlink invalidates its recorded `link:` read!
-        std::fs::remove_file(parts.join("link")).expect("unlink");
+        fs::remove_file(parts.join("link")).expect("unlink");
         symlink("sub", parts.join("link")).expect("retarget link");
         assert_ne!(answer_now(&pkg, &link_read.subject), Ok(link_read.digest), "retargeting intermediate symlink must invalidate link read");
     }
@@ -1978,11 +2013,11 @@ mod dir_fd_tests {
         assert_eq!(answer_now(&pkg, &missing_read.subject), Ok(None));
 
         // Creating `missing/` makes `missing/../a.rs` valid and must invalidate the cached read.
-        std::fs::create_dir(tree.ws.join("crates/m/parts/missing")).expect("create missing dir");
+        fs::create_dir(tree.ws.join("crates/m/parts/missing")).expect("create missing dir");
         assert_ne!(answer_now(&pkg, &missing_read.subject), Ok(missing_read.digest));
 
         let a_fd = sandbox.open(dir_fd, b"missing/../a.rs", READ_ONLY).expect("not stopped").expect("now opens");
-        assert_eq!(read_all(&mut sandbox, a_fd), b"pub fn a() {}\n");
+        assert_eq!(read_all(&mut sandbox, a_fd).as_slice(), b"pub fn a() {}\n");
     }
 
     /// Codex Round 4 P2 #2: a 41-symlink intermediate chain hits the hop limit (`Errno::LOOP`)
@@ -1990,8 +2025,6 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn hop_limit_records_41st_symlink_so_replacing_with_dir_invalidates() {
-        use std::os::unix::fs::symlink;
-
         let tree = make_workspace("hop_limit_41");
         let parts = tree.ws.join("crates/m/parts");
         // Chain: l0 -> l1 -> ... -> l40 -> sub (41 symlinks total; l40 is the 41st hop).
@@ -2017,8 +2050,8 @@ mod dir_fd_tests {
 
         // Replace the 41st symlink with a real directory while leaving the first 40 links untouched:
         // the recorded read for `l40` must now disagree with `answer_now`.
-        std::fs::remove_file(parts.join("l40")).expect("unlink l40");
-        std::fs::create_dir(parts.join("l40")).expect("create dir l40");
+        fs::remove_file(parts.join("l40")).expect("unlink l40");
+        fs::create_dir(parts.join("l40")).expect("create dir l40");
         assert_ne!(answer_now(&pkg, &last_read.subject), Ok(last_read.digest), "replacing 41st link with dir must invalidate");
     }
 
@@ -2028,12 +2061,10 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn absolute_in_tree_symlink_hashes_identically_across_checkout_paths() {
-        use std::os::unix::fs::symlink;
-
         let tree_a = make_workspace("abs_checkout_alpha");
         let tree_b = make_workspace("abs_checkout_beta_longer_machine_path");
-        let target_a = std::fs::canonicalize(&tree_a.ws).expect("canon a").join("crates/m/parts/sub/deep");
-        let target_b = std::fs::canonicalize(&tree_b.ws).expect("canon b").join("crates/m/parts/sub/deep");
+        let target_a = fs::canonicalize(&tree_a.ws).expect("canon a").join("crates/m/parts/sub/deep");
+        let target_b = fs::canonicalize(&tree_b.ws).expect("canon b").join("crates/m/parts/sub/deep");
         assert_ne!(target_a, target_b);
         symlink(&target_a, tree_a.ws.join("crates/m/parts/abs_link")).expect("abs link a");
         symlink(&target_b, tree_b.ws.join("crates/m/parts/abs_link")).expect("abs link b");
@@ -2046,8 +2077,8 @@ mod dir_fd_tests {
 
         let b_fd_a = sb_a.open(fd_a, b"abs_link/../b.rs", READ_ONLY).expect("not stopped").expect("open a");
         let b_fd_b = sb_b.open(fd_b, b"abs_link/../b.rs", READ_ONLY).expect("not stopped").expect("open b");
-        assert_eq!(read_all(&mut sb_a, b_fd_a), b"pub fn b() {}\n");
-        assert_eq!(read_all(&mut sb_b, b_fd_b), b"pub fn b() {}\n");
+        assert_eq!(read_all(&mut sb_a, b_fd_a).as_slice(), b"pub fn b() {}\n");
+        assert_eq!(read_all(&mut sb_b, b_fd_b).as_slice(), b"pub fn b() {}\n");
 
         let link_a = sb_a.reads.iter().find(|r| r.subject == "link:crates/m/parts/abs_link").expect("link a");
         let link_b = sb_b.reads.iter().find(|r| r.subject == "link:crates/m/parts/abs_link").expect("link b");
@@ -2062,12 +2093,10 @@ mod dir_fd_tests {
     /// (`src/../Cargo.toml`) succeeds.
     #[test]
     fn listed_tree_rejects_file_and_missing_intermediates_before_dotdot() {
-        let listed = Files::Listed(Arc::from([
-            (String::from("Cargo.toml"), ListedBytes::Static(b"[package]\nname = \"dep\"\n")),
-            (String::from("src/lib.rs"), ListedBytes::Static(b"pub fn lib() {}\n")),
-        ]));
-        let pkg = Arc::new(Package::new(listed, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}")));
-        let mut sandbox = Sandbox::new(Arc::clone(&pkg));
+        let (pkg, mut sandbox) = listed_sandbox(&[
+            ("Cargo.toml", b"[package]\nname = \"dep\"\n"),
+            ("src/lib.rs", b"pub fn lib() {}\n"),
+        ]);
         let root_fd = sandbox.open(ROOT_FD, b"/package", READ_ONLY).expect("not stopped").expect("package root");
 
         assert_eq!(sandbox.open(root_fd, b"Cargo.toml/../src/lib.rs", READ_ONLY).expect("not stopped"), Err(Errno::NOTDIR));
@@ -2077,7 +2106,7 @@ mod dir_fd_tests {
 
         // Positive control: `src/../Cargo.toml` goes through real directory `src` and succeeds.
         let m_fd = sandbox.open(root_fd, b"src/../Cargo.toml", READ_ONLY).expect("not stopped").expect("src/../Cargo.toml opens");
-        assert_eq!(read_all(&mut sandbox, m_fd), b"[package]\nname = \"dep\"\n");
+        assert_eq!(read_all(&mut sandbox, m_fd).as_slice(), b"[package]\nname = \"dep\"\n");
         for read in &sandbox.reads {
             assert_eq!(answer_now(&pkg, &read.subject), Ok(read.digest), "parity for {}", read.subject);
         }
@@ -2091,8 +2120,6 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn dangling_absolute_link_under_symlinked_workspace_root_returns_enoent() {
-        use std::os::unix::fs::symlink;
-
         let tree = make_workspace("symlinked_ws_root");
         let alias_root = tree.base.join("checkout-alias");
         symlink(&tree.ws, &alias_root).expect("host symlink to ws");
@@ -2100,12 +2127,7 @@ mod dir_fd_tests {
         symlink(alias_root.join("missing"), parts.join("dangling_in_tree")).expect("dangling in-tree abs link");
         symlink(tree.base.join("outside/missing"), parts.join("dangling_outside")).expect("dangling out-of-tree abs link");
 
-        let root = ScriptRoot::member("crates/m").unwrap_or_else(|e| panic!("{e}"));
-        let pkg = Arc::new(
-            Package::new(Files::Member { workspace: alias_root, root }, PackageEnv::default())
-                .unwrap_or_else(|e| panic!("{e}")),
-        );
-        let mut sandbox = Sandbox::new(Arc::clone(&pkg));
+        let (pkg, mut sandbox) = member_sandbox_at(alias_root);
         let dir_fd = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts", READ_ONLY).expect("not stopped").expect("dir");
 
         // Intermediate dangling absolute target inside symlinked workspace root -> ENOENT, NOT refused!
@@ -2130,12 +2152,10 @@ mod dir_fd_tests {
     #[cfg(unix)]
     #[test]
     fn absolute_in_tree_symlink_reports_identical_lstat_size_and_digest_across_checkouts() {
-        use std::os::unix::fs::symlink;
-
         let tree_a = make_workspace("lstat_a");
         let tree_b = make_workspace("lstat_beta_with_a_much_longer_checkout_directory_name");
-        let target_a = std::fs::canonicalize(&tree_a.ws).expect("canon a").join("crates/m/parts/sub");
-        let target_b = std::fs::canonicalize(&tree_b.ws).expect("canon b").join("crates/m/parts/sub");
+        let target_a = fs::canonicalize(&tree_a.ws).expect("canon a").join("crates/m/parts/sub");
+        let target_b = fs::canonicalize(&tree_b.ws).expect("canon b").join("crates/m/parts/sub");
         assert_ne!(target_a.as_os_str().len(), target_b.as_os_str().len());
         symlink(&target_a, tree_a.ws.join("crates/m/parts/abs_link")).expect("abs link a");
         symlink(&target_b, tree_b.ws.join("crates/m/parts/abs_link")).expect("abs link b");

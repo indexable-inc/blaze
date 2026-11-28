@@ -160,6 +160,7 @@ pub(crate) const W_FILE: u8 = word("File");
 pub(crate) const W_RECV: u8 = word("recv");
 pub(crate) const W_JOIN: u8 = word("join");
 pub(crate) const W_LOCK: u8 = word("lock");
+pub(crate) const W_LOOP: u8 = word("loop");
 pub(crate) const W_WAIT: u8 = word("wait");
 pub(crate) const W_BLOCK_ON: u8 = word("block_on");
 pub(crate) const W_INSTANT: u8 = word("Instant");

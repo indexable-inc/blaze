@@ -34,10 +34,10 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-pub mod fixed;
+pub use blaze_fixed::fixed;
 pub mod graph;
 pub mod lease;
-pub mod planted;
+pub use blaze_fixed::planted;
 pub mod record;
 pub mod script;
 pub mod task_frame;

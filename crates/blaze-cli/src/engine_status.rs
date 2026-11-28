@@ -148,6 +148,9 @@ struct Slot {
     from_ns: u64,
     /// Its frame's bytes used when it began (a worker's frame is not read from another thread).
     frame: u64,
+    /// Unique claim ticket from `Board::cursor` so a stale [`SlotHandle`] cannot overwrite a
+    /// reused slot.
+    ticket: usize,
 }
 
 /// Default [`blaze_screen::WorkKind`] for an engine [`Stage`].
@@ -219,12 +222,54 @@ pub(crate) struct Board<'r> {
     over: AtomicBool,
 }
 
+/// Cheap `Copy + Send + Sync` handle for updating an active [`Board`] slot's label in place
+/// without altering its `from_ns` start time. Zero-alloc and zero-lock when unwatched
+/// (`SlotHandle::NONE` or a task started while `slots_active` is false).
+#[derive(Clone, Copy)]
+pub(crate) struct SlotHandle<'b> {
+    board: Option<&'b Board<'b>>,
+    slot: Option<usize>,
+    ticket: usize,
+}
+
+impl<'b> SlotHandle<'b> {
+    /// Inert handle: `is_watched()` is `false` and `set_label` is a zero-cost no-op.
+    pub(crate) const NONE: SlotHandle<'static> = SlotHandle { board: None, slot: None, ticket: 0 };
+
+    /// Whether this handle points to a live watched slot.
+    #[inline]
+    pub(crate) fn is_watched(self) -> bool {
+        self.slot.is_some()
+    }
+
+    /// Zero-alloc, zero-lock no-op when unwatched (`self.slot.is_none()`).
+    /// Formats into a stack [`Label`] before locking the 128B-padded slot for a 96-byte copy.
+    #[inline]
+    pub(crate) fn set_label(self, make: impl FnOnce(&mut Label)) {
+        let (Some(board), Some(at)) = (self.board, self.slot) else {
+            return;
+        };
+        let Some(slot) = board.slots.get(at) else {
+            return;
+        };
+        let mut label = Label::EMPTY;
+        make(&mut label);
+        let mut held = slot.lock();
+        if let Some(entry) = held.as_mut()
+            && entry.ticket == self.ticket
+        {
+            entry.label = label;
+        }
+    }
+}
+
 /// A task started on the board: [`Running::end`] when it ends; dropped without it (a panic),
 /// it only frees its slot.
 pub(crate) struct Running<'b> {
     board: &'b Board<'b>,
     stage: Stage,
     slot: Option<usize>,
+    ticket: usize,
     from_ns: u64,
 }
 
@@ -233,6 +278,25 @@ pub(crate) struct Running<'b> {
 pub(crate) struct ActivityGuard<'b> {
     board: &'b Board<'b>,
     slot: Option<usize>,
+    ticket: usize,
+}
+
+impl<'b> ActivityGuard<'b> {
+    /// Handle for updating this live sub-activity's label in place while it runs.
+    #[inline]
+    pub(crate) fn handle(&self) -> SlotHandle<'b> {
+        match self.slot {
+            Some(at) => SlotHandle { board: Some(self.board), slot: Some(at), ticket: self.ticket },
+            None => SlotHandle::NONE,
+        }
+    }
+
+    /// Updates this live sub-activity's label in place without altering its start time.
+    /// Zero-alloc, zero-lock no-op when unwatched.
+    #[inline]
+    pub(crate) fn set_label(&self, make: impl FnOnce(&mut Label)) {
+        self.handle().set_label(make);
+    }
 }
 
 impl Drop for ActivityGuard<'_> {
@@ -369,7 +433,7 @@ impl<'r> Board<'r> {
         if let Some(counts) = self.counts.get(stage.index()) {
             counts.started.fetch_add(1, Ordering::AcqRel);
         }
-        Running { board: self, stage, slot: None, from_ns: now }
+        Running { board: self, stage, slot: None, ticket: 0, from_ns: now }
     }
 
     /// A task of `stage` starts now, deferring `label` construction so unwatched runs skip both
@@ -402,11 +466,15 @@ impl<'r> Board<'r> {
         if let Some(counts) = self.counts.get(stage.index()) {
             counts.started.fetch_add(1, Ordering::AcqRel);
         }
-        let slot = self.claim_slot(Slot { stage: Some(stage), kind, label, from_ns: now, frame });
-        if slot.is_none() {
-            self.unslotted.fetch_add(1, Ordering::AcqRel);
-        }
-        Running { board: self, stage, slot, from_ns: now }
+        let claimed = self.claim_slot(Slot { stage: Some(stage), kind, label, from_ns: now, frame, ticket: 0 });
+        let (slot, ticket) = match claimed {
+            Some((at, ticket)) => (Some(at), ticket),
+            None => {
+                self.unslotted.fetch_add(1, Ordering::AcqRel);
+                (None, 0)
+            }
+        };
+        Running { board: self, stage, slot, ticket, from_ns: now }
     }
 
     /// A live sub-activity (e.g. Wasmtime proc-macro expansion) starts now: shown in the live TUI
@@ -417,23 +485,28 @@ impl<'r> Board<'r> {
         label: Label,
         now: u64,
     ) -> ActivityGuard<'_> {
-        let slot = if self.slots_active.load(Ordering::Relaxed) {
-            self.claim_slot(Slot { stage: None, kind, label, from_ns: now, frame: 0 })
+        let claimed = if self.slots_active.load(Ordering::Relaxed) {
+            self.claim_slot(Slot { stage: None, kind, label, from_ns: now, frame: 0, ticket: 0 })
         } else {
             None
         };
-        ActivityGuard { board: self, slot }
+        let (slot, ticket) = match claimed {
+            Some((at, ticket)) => (Some(at), ticket),
+            None => (None, 0),
+        };
+        ActivityGuard { board: self, slot, ticket }
     }
 
-    fn claim_slot(&self, entry: Slot) -> Option<usize> {
+    fn claim_slot(&self, mut entry: Slot) -> Option<(usize, usize)> {
         let first = self.cursor.fetch_add(1, Ordering::Relaxed);
+        entry.ticket = first;
         for step in 0..SLOTS {
             let at = (first + step) % SLOTS;
             let Some(slot) = self.slots.get(at) else { continue };
             let mut held = slot.lock();
             if held.is_none() {
                 *held = Some(entry);
-                return Some(at);
+                return Some((at, first));
             }
         }
         None
@@ -495,7 +568,23 @@ impl<'r> Board<'r> {
     }
 }
 
-impl Running<'_> {
+impl<'b> Running<'b> {
+    /// Handle for updating this task's live status label in place while it runs.
+    #[inline]
+    pub(crate) fn handle(&self) -> SlotHandle<'b> {
+        match self.slot {
+            Some(at) => SlotHandle { board: Some(self.board), slot: Some(at), ticket: self.ticket },
+            None => SlotHandle::NONE,
+        }
+    }
+
+    /// Updates this task's live status label in place without altering its start time.
+    /// Zero-alloc, zero-lock no-op when unwatched.
+    #[inline]
+    pub(crate) fn set_label(&self, make: impl FnOnce(&mut Label)) {
+        self.handle().set_label(make);
+    }
+
     /// The task ended now.
     pub(crate) fn end(self, now: u64) {
         let board = self.board;
@@ -1145,5 +1234,115 @@ mod board_fast_path_tests {
         assert!(board.slots.get(slot_idx).expect("slot").lock().is_some());
         active.end(2100);
         assert!(board.slots.get(slot_idx).expect("slot").lock().is_none(), "Drop frees claimed slot");
+    }
+
+    #[test]
+    fn slot_handle_updates_live_label_preserving_from_ns_and_is_noop_when_unwatched_or_stale() {
+        fn assert_copy_send_sync<T: Copy + Send + Sync>() {}
+        assert_copy_send_sync::<SlotHandle<'_>>();
+
+        // 1. SlotHandle::NONE is unwatched and never invokes the formatting closure.
+        let mut called = false;
+        assert!(!SlotHandle::NONE.is_watched());
+        SlotHandle::NONE.set_label(|label| {
+            called = true;
+            let _ = label.write_str("never");
+        });
+        assert!(!called, "SlotHandle::NONE must skip label formatting");
+
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+
+        // 2. Unwatched Running and ActivityGuard produce unwatched handles that skip both
+        //    formatting and slot locks.
+        {
+            let _unwatched = SlotsActiveGuard::new(&board, false);
+            let run = board.show(Stage::Scripts, Label::of("serde_derive"), 0, 1_000);
+            let act = board.show_activity(blaze_screen::WorkKind::ProcMacro, Label::of("quote"), 2_000);
+            assert!(!run.handle().is_watched());
+            assert!(!act.handle().is_watched());
+            let mut ran_closure = false;
+            run.set_label(|_| ran_closure = true);
+            act.set_label(|_| ran_closure = true);
+            assert!(!ran_closure, "unwatched guards must skip label formatting");
+            run.end(1_500);
+            drop(act);
+        }
+
+        // 3. Watched Running updates label in place while preserving from_ns, stage, kind, frame.
+        let run = board.show_kind(
+            Stage::Scripts,
+            blaze_screen::WorkKind::ProcMacro,
+            Label::of("serde_derive"),
+            4096,
+            5_000_000_000,
+        );
+        let handle = run.handle();
+        assert!(handle.is_watched());
+        let slot_idx = run.slot.expect("watched Running claims a slot");
+        handle.set_label(|label| {
+            let _ = write!(label, "serde_derive · compiling 42/318 · deserialize_struct");
+        });
+        {
+            let entry = board.slots.get(slot_idx).expect("slot").lock().expect("occupied");
+            assert_eq!(entry.label.as_str(), "serde_derive · compiling 42/318 · deserialize_struct");
+            assert_eq!(entry.from_ns, 5_000_000_000, "set_label must preserve from_ns");
+            assert_eq!(entry.stage, Some(Stage::Scripts));
+            assert_eq!(entry.kind, blaze_screen::WorkKind::ProcMacro);
+            assert_eq!(entry.frame, 4096);
+        }
+
+        // Direct `Running::set_label` also updates the same live slot.
+        run.set_label(|label| {
+            let _ = label.write_str("serde_derive · linking");
+        });
+        assert_eq!(
+            board.slots.get(slot_idx).expect("slot").lock().expect("occupied").label.as_str(),
+            "serde_derive · linking"
+        );
+
+        // 4. Stale SlotHandle after guard drop is a no-op (both when empty and if slot is reused).
+        run.end(6_000_000_000);
+        handle.set_label(|label| {
+            let _ = label.write_str("stale_after_drop");
+        });
+        assert!(board.slots.get(slot_idx).expect("slot").lock().is_none(), "stale handle must not re-populate empty slot");
+
+        // Force slot reuse at the same index after wrap-around (`SLOTS`), giving a distinct ticket.
+        board.cursor.store(slot_idx + SLOTS, Ordering::Relaxed);
+        let reused = board.show_activity(
+            blaze_screen::WorkKind::ProcMacro,
+            Label::of("tokio_macros"),
+            7_000_000_000,
+        );
+        assert_eq!(reused.slot, Some(slot_idx));
+        handle.set_label(|label| {
+            let _ = label.write_str("stale_clobber");
+        });
+        assert_eq!(
+            board.slots.get(slot_idx).expect("slot").lock().expect("occupied").label.as_str(),
+            "tokio_macros",
+            "stale SlotHandle must not clobber a reused slot"
+        );
+
+        // 5. Watched ActivityGuard::handle() and ActivityGuard::set_label() update cleanly.
+        let act_handle = reused.handle();
+        assert!(act_handle.is_watched());
+        act_handle.set_label(|label| {
+            let _ = write!(label, "tokio_macros · compiling 7/19 · expand_main");
+        });
+        {
+            let entry = board.slots.get(slot_idx).expect("slot").lock().expect("occupied");
+            assert_eq!(entry.label.as_str(), "tokio_macros · compiling 7/19 · expand_main");
+            assert_eq!(entry.from_ns, 7_000_000_000);
+            assert_eq!(entry.stage, None);
+        }
+        reused.set_label(|label| {
+            let _ = label.write_str("tokio_macros · linking");
+        });
+        assert_eq!(
+            board.slots.get(slot_idx).expect("slot").lock().expect("occupied").label.as_str(),
+            "tokio_macros · linking"
+        );
+        drop(reused);
     }
 }

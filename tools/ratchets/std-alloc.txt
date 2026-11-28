@@ -25,7 +25,7 @@ blaze-cad-picture	1	0	0	0
 blaze-cas	85	1	4	391
 blaze-cbor	0	0	1	0
 blaze-check	72	1	0	107
-blaze-cli	667	1	0	450
+blaze-cli	665	1	0	450
 blaze-columns	29	0	1	23
 blaze-comptime/rungs/derive-hello	0	1	0	0
 blaze-cond	1	0	0	11
@@ -80,7 +80,7 @@ blaze-own	67	0	29	38
 blaze-parquet	0	0	2	0
 blaze-pg	0	0	7	39
 blaze-preview	0	0	0	1
-blaze-proc-macro	516	1	0	997
+blaze-proc-macro	497	1	0	993
 blaze-protocol	27	1	1	157
 blaze-queue	0	0	3	0
 blaze-radix	2	1	1	23
@@ -91,7 +91,7 @@ blaze-remote	76	1	4	404
 blaze-report	11	1	0	99
 blaze-resolve	103	1	0	326
 blaze-run	2	0	0	1
-blaze-scope	126	0	0	381
+blaze-scope	124	0	0	381
 blaze-screen	0	0	11	132
 blaze-script	127	1	0	330
 blaze-semver	0	0	4	0
@@ -121,7 +121,7 @@ blaze-unit-graph	18	0	0	18
 blaze-url	0	0	3	18
 blaze-v2-proof	11	1	0	25
 blaze-wasi	0	0	3	4
-blaze-world	100	0	0	158
+blaze-world	99	0	0	157
 const-ast	0	0	5	0
 edition	0	0	3	1
 gpu-macros	0	1	0	32

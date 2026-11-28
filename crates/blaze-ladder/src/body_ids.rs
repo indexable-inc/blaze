@@ -69,17 +69,357 @@
 
 use core::fmt;
 
-use blaze_code::record::{MAGIC, Symbol};
+use blaze_code::datum::DatumView;
+use blaze_code::record::{MAGIC, RecordError, Symbol};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc, Vec};
 pub use blaze_run::parent::Read;
 use blaze_typeck::ItemKey;
 
-use crate::code_records::reads::Verdict;
+use crate::code_records::reads::{ReadList, Verdict};
 use crate::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView};
-use crate::code_records::{Builder, CodeClass, CodeKey, CodeStore, ENTRY_FORM, EntryError, EntryView, PanicStrategy, StoreError, triple};
+use crate::code_records::{Builder, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, ENTRY_FORM, EntryError, EntryView, PanicStrategy, StoreError, VtableDatum, triple};
 use crate::symbols::{fn_symbol_of_name, static_symbol, tls_symbol};
+
+/// Magic + format version for lightweight LIR-only walk entries (`BLZLRS01`): carries all
+/// walk-facing declarations, direct call-graph edges, vtable datums, and canonical read-list rows
+/// without emitting throwaway `TierName::Reference` machine code on cold `--release` AOT walks.
+///
+/// Store isolation invariant (Rule 21 & Rule 51): a `BLZLRS01` stub has no machine code and must
+/// never be stored into `HomeCodeStore` under a `TierName::Reference` key.
+pub const LIR_STUB_MAGIC: &[u8; 8] = b"BLZLRS01";
+
+/// Encodes a canonical `BLZLRS01` LIR-only walk entry carrying `declared`, `statics`, `tls`,
+/// sorted/deduped `direct_calls`, `vtables`, and canonical `reads` (no machine code).
+///
+/// Layout (little-endian):
+/// - `LIR_STUB_MAGIC` (8B)
+/// - `ENTRY_FORM` (4B)
+/// - `declared`: count (u32), then each `(tabled: 16B, name_len: u32, name: [u8])`, sorted & deduped
+/// - `statics`: count (u32), then each `ItemKey` (16B), ascending & unique
+/// - `tls`: count (u32), then each `ItemKey` (16B), ascending & unique
+/// - `direct_calls`: count (u32), then each `[u8; 32]` (32B), ascending & unique
+/// - `vtables`: count (u32), then each `(symbol: 32B, datum_len: u32, datum: [u8])`, ascending & unique
+/// - `reads`: count (u32), then each `(question_len: u32, question: [u8], answer: 32B)`, ascending & unique
+#[expect(clippy::too_many_arguments, reason = "encodes every canonical section of a BLZLRS01 LIR-only walk stub")]
+pub fn make_lir_stub_entry<'a, 'd>(
+    declared: &mut AVec<'_, Declared<'d>>,
+    statics: &[ItemKey],
+    tls: &[ItemKey],
+    direct_calls: &mut AVec<'_, [u8; 32]>,
+    vtables: &mut AVec<'_, VtableDatum<'_>>,
+    reads: &ReadList<'_>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, u8>, CodeRecordError> {
+    declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
+    declared.dedup();
+    direct_calls.sort_unstable();
+    direct_calls.dedup();
+    vtables.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
+    vtables.dedup_by(|a, b| a.symbol == b.symbol);
+
+    let len32 = |n: usize, what: &'static str| {
+        u32::try_from(n).map_err(|_| CodeRecordError::Seal(RecordError::TooLarge { what }))
+    };
+
+    let mut out: AVec<'a, u8> = Vec::new_in(alloc);
+    out.extend_from_slice(LIR_STUB_MAGIC);
+    out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+
+    out.extend_from_slice(&len32(declared.len(), "LIR stub's declared instances")?.to_le_bytes());
+    for d in declared.iter() {
+        out.extend_from_slice(&d.tabled.0.to_le_bytes());
+        out.extend_from_slice(&len32(d.name.len(), "LIR stub's declared instance name")?.to_le_bytes());
+        out.extend_from_slice(d.name);
+    }
+
+    crate::code_records::put_statics(statics, &mut out, alloc)
+        .map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+    crate::code_records::put_statics(tls, &mut out, alloc)
+        .map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+
+    out.extend_from_slice(&len32(direct_calls.len(), "LIR stub's direct calls")?.to_le_bytes());
+    for sym in direct_calls.iter() {
+        out.extend_from_slice(sym);
+    }
+
+    out.extend_from_slice(&len32(vtables.len(), "LIR stub's vtables")?.to_le_bytes());
+    for v in vtables.iter() {
+        out.extend_from_slice(&v.symbol.0);
+        out.extend_from_slice(&len32(v.datum.len(), "LIR stub's vtable datum")?.to_le_bytes());
+        out.extend_from_slice(v.datum);
+    }
+
+    out.extend_from_slice(&len32(reads.len(), "LIR stub's read list")?.to_le_bytes());
+    for (question, answer) in reads.rows() {
+        out.extend_from_slice(&len32(question.len(), "LIR stub's read-list question")?.to_le_bytes());
+        out.extend_from_slice(question);
+        out.extend_from_slice(&answer.0);
+    }
+    Ok(out)
+}
+
+/// Zero-copy validated view over a `BLZLRS01` LIR-only walk stub.
+#[derive(Clone, Copy)]
+pub struct LirStubView<'b> {
+    declared: &'b [u8],
+    declared_count: u32,
+    statics: &'b [u8],
+    thread_locals: &'b [u8],
+    direct_calls: &'b [u8],
+    direct_calls_count: u32,
+    vtables: &'b [u8],
+    vtables_count: u32,
+    reads: &'b [u8],
+    reads_count: u32,
+}
+
+struct StubCursor<'b> {
+    bytes: &'b [u8],
+    at: usize,
+}
+
+impl<'b> StubCursor<'b> {
+    fn take(&mut self, n: usize, what: &'static str) -> Result<&'b [u8], EntryError> {
+        let end = self.at.checked_add(n).ok_or(EntryError::Truncated { what })?;
+        let out = self.bytes.get(self.at..end).ok_or(EntryError::Truncated { what })?;
+        self.at = end;
+        Ok(out)
+    }
+
+    fn take_array<const N: usize>(&mut self, what: &'static str) -> Result<[u8; N], EntryError> {
+        let slice = self.take(N, what)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    fn u32(&mut self, what: &'static str) -> Result<u32, EntryError> {
+        Ok(u32::from_le_bytes(self.take_array::<4>(what)?))
+    }
+
+    fn len(&mut self, what: &'static str) -> Result<usize, EntryError> {
+        usize::try_from(self.u32(what)?).map_err(|_| EntryError::Truncated { what })
+    }
+
+    fn declared(&mut self) -> Result<Declared<'b>, EntryError> {
+        let key = u128::from_le_bytes(self.take_array::<16>("LIR stub declared instance's fn")?);
+        let len = self.len("LIR stub declared instance's name length")?;
+        let name = self.take(len, "LIR stub declared instance's name")?;
+        Ok(Declared { tabled: ItemKey(key), name })
+    }
+
+    fn statics_block(&mut self, what: &'static str) -> Result<&'b [u8], EntryError> {
+        let count = self.len(what)?;
+        let byte_len = count.checked_mul(16).ok_or(EntryError::Truncated { what })?;
+        let keys = self.take(byte_len, what)?;
+        let mut last: Option<u128> = None;
+        for chunk in keys.chunks_exact(16) {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            let key = u128::from_le_bytes(arr);
+            if last.is_some_and(|before| before >= key) {
+                return Err(EntryError::StaticsOrder);
+            }
+            last = Some(key);
+        }
+        Ok(keys)
+    }
+
+    fn vtable_raw(&mut self) -> Result<(Symbol, &'b [u8]), EntryError> {
+        let sym = self.take_array::<32>("LIR stub vtable symbol")?;
+        let len = self.len("LIR stub vtable datum length")?;
+        let bytes = self.take(len, "LIR stub vtable datum")?;
+        Ok((Symbol(sym), bytes))
+    }
+
+    fn read_row(&mut self) -> Result<(&'b [u8], ContentId), EntryError> {
+        let len = self.len("LIR stub read-list question length")?;
+        let question = self.take(len, "LIR stub read-list question")?;
+        let answer = self.take_array::<32>("LIR stub read-list answer")?;
+        Ok((question, ContentId(answer)))
+    }
+}
+
+impl<'b> LirStubView<'b> {
+    /// Validates and decodes `bytes` as a `BLZLRS01` LIR-only walk stub in place.
+    pub fn read(bytes: &'b [u8]) -> Result<LirStubView<'b>, EntryError> {
+        let mut c = StubCursor { bytes, at: 0 };
+        if c.take(8, "LIR stub magic")? != LIR_STUB_MAGIC {
+            return Err(EntryError::Magic);
+        }
+        let form = c.u32("LIR stub form")?;
+        if form != ENTRY_FORM {
+            return Err(EntryError::Form { found: form });
+        }
+
+        let declared_count = c.u32("LIR stub declared count")?;
+        let declared_start = c.at;
+        for _ in 0..declared_count {
+            let _ = c.declared()?;
+        }
+        let declared = bytes
+            .get(declared_start..c.at)
+            .ok_or(EntryError::Truncated { what: "LIR stub declared instances" })?;
+
+        let statics = c.statics_block("LIR stub declared statics")?;
+        let thread_locals = c.statics_block("LIR stub declared thread-locals")?;
+
+        let direct_calls_count = c.u32("LIR stub direct calls count")?;
+        let dc_usize = usize::try_from(direct_calls_count).map_err(|_| EntryError::Truncated { what: "LIR stub direct calls" })?;
+        let dc_bytes = dc_usize.checked_mul(32).ok_or(EntryError::Truncated { what: "LIR stub direct calls" })?;
+        let direct_calls = c.take(dc_bytes, "LIR stub direct calls")?;
+        let mut last_call: Option<[u8; 32]> = None;
+        for chunk in direct_calls.chunks_exact(32) {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(chunk);
+            if last_call.is_some_and(|before| before >= sym) {
+                return Err(EntryError::VtablesOrder);
+            }
+            last_call = Some(sym);
+        }
+
+        let vtables_count = c.u32("LIR stub vtables count")?;
+        let vtables_start = c.at;
+        let mut last_vtable: Option<[u8; 32]> = None;
+        for _ in 0..vtables_count {
+            let (symbol, datum_bytes) = c.vtable_raw()?;
+            let _ = DatumView::read(datum_bytes).map_err(EntryError::VtableDatum)?;
+            if last_vtable.is_some_and(|before| before >= symbol.0) {
+                return Err(EntryError::VtablesOrder);
+            }
+            last_vtable = Some(symbol.0);
+        }
+        let vtables = bytes
+            .get(vtables_start..c.at)
+            .ok_or(EntryError::Truncated { what: "LIR stub vtables" })?;
+
+        let reads_count = c.u32("LIR stub read-list count")?;
+        let reads_start = c.at;
+        let mut last_q: Option<&[u8]> = None;
+        for _ in 0..reads_count {
+            let (question, _) = c.read_row()?;
+            if last_q.is_some_and(|before| before >= question) {
+                return Err(EntryError::ReadsOrder);
+            }
+            last_q = Some(question);
+        }
+        if c.at != bytes.len() {
+            return Err(EntryError::Trailing);
+        }
+        let reads = bytes
+            .get(reads_start..)
+            .ok_or(EntryError::Truncated { what: "LIR stub read list" })?;
+        Ok(LirStubView {
+            declared,
+            declared_count,
+            statics,
+            thread_locals,
+            direct_calls,
+            direct_calls_count,
+            vtables,
+            vtables_count,
+            reads,
+            reads_count,
+        })
+    }
+
+    pub fn declared_count(&self) -> u32 {
+        self.declared_count
+    }
+
+    pub fn each_declared<E>(
+        &self,
+        mut each: impl FnMut(Declared<'b>) -> Result<(), E>,
+        malformed: impl Fn(EntryError) -> E,
+    ) -> Result<(), E> {
+        let mut c = StubCursor { bytes: self.declared, at: 0 };
+        for _ in 0..self.declared_count {
+            each(c.declared().map_err(&malformed)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn each_static(&self, mut each: impl FnMut(ItemKey)) {
+        for chunk in self.statics.chunks_exact(16) {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            each(ItemKey(u128::from_le_bytes(arr)));
+        }
+    }
+
+    pub fn each_thread_local(&self, mut each: impl FnMut(ItemKey)) {
+        for chunk in self.thread_locals.chunks_exact(16) {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            each(ItemKey(u128::from_le_bytes(arr)));
+        }
+    }
+
+    pub fn direct_calls_count(&self) -> u32 {
+        self.direct_calls_count
+    }
+
+    /// Raw packed `[u8; 32]` bytes of sorted, deduplicated direct `Space::Func` callee symbols.
+    pub fn direct_calls_bytes(&self) -> &'b [u8] {
+        self.direct_calls
+    }
+
+    pub fn each_direct_call(&self, mut each: impl FnMut([u8; 32])) {
+        for chunk in self.direct_calls.chunks_exact(32) {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(chunk);
+            each(sym);
+        }
+    }
+
+    pub fn vtables_count(&self) -> u32 {
+        self.vtables_count
+    }
+
+    pub fn each_vtable<E>(
+        &self,
+        mut each: impl FnMut(Symbol, DatumView<'b>) -> Result<(), E>,
+        malformed: impl Fn(EntryError) -> E,
+    ) -> Result<(), E> {
+        let mut c = StubCursor { bytes: self.vtables, at: 0 };
+        for _ in 0..self.vtables_count {
+            let (symbol, datum_bytes) = c.vtable_raw().map_err(&malformed)?;
+            let datum = DatumView::read(datum_bytes).map_err(EntryError::VtableDatum).map_err(&malformed)?;
+            each(symbol, datum)?;
+        }
+        Ok(())
+    }
+
+    /// Iterates every carried `(vtable_symbol, raw_datum_bytes)` slice without re-parsing datums.
+    pub fn each_vtable_bytes<E>(
+        &self,
+        mut each: impl FnMut(Symbol, &'b [u8]) -> Result<(), E>,
+        malformed: impl Fn(EntryError) -> E,
+    ) -> Result<(), E> {
+        let mut c = StubCursor { bytes: self.vtables, at: 0 };
+        for _ in 0..self.vtables_count {
+            let (symbol, datum_bytes) = c.vtable_raw().map_err(&malformed)?;
+            each(symbol, datum_bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn reads_count(&self) -> u32 {
+        self.reads_count
+    }
+
+    /// Canonical read-list payload bytes (the `reads_count` rows, in `EntryView`'s exact wire form).
+    pub fn reads_raw_bytes(&self) -> &'b [u8] {
+        self.reads
+    }
+
+    pub fn reads(&self) -> impl Iterator<Item = Result<(&'b [u8], ContentId), EntryError>> + 'b {
+        let mut c = StubCursor { bytes: self.reads, at: 0 };
+        (0..self.reads_count).map(move |_| c.read_row())
+    }
+}
 
 /// Version 3 (F20): an entry found under its key is taken only when its read list holds today,
 /// and a key names its entry through a pointer to the entry's content key. Every key of version
@@ -396,6 +736,19 @@ impl Form for EntryForm {
             view.each_static(|item| out.push_static(item));
             return Ok(());
         }
+        if entry.starts_with(LIR_STUB_MAGIC) {
+            let view = LirStubView::read(entry)?;
+            view.each_declared(
+                |d| {
+                    out.push(d.tabled, d.name);
+                    Ok(())
+                },
+                |e| e,
+            )?;
+            view.each_static(|item| out.push_static(item));
+            view.each_thread_local(|item| out.push_thread_local(item));
+            return Ok(());
+        }
         let view = EntryView::read(entry)?;
         view.each_declared(
             |d| {
@@ -409,11 +762,14 @@ impl Form for EntryForm {
         Ok(())
     }
 
-    /// A code entry's read-list rows (code_records.rs `EntryView::reads_count`); a static's
-    /// entry carries none (the module doc's OPEN).
+    /// A code entry's (or `BLZLRS01` LIR-only stub's) read-list rows; a static's entry carries
+    /// none (the module doc's OPEN).
     fn reads(&self, entry: &[u8]) -> Result<u32, EntryError> {
         if entry.starts_with(&STATIC_ENTRY_MAGIC[..]) {
             return Ok(0);
+        }
+        if entry.starts_with(LIR_STUB_MAGIC) {
+            return Ok(LirStubView::read(entry)?.reads_count());
         }
         Ok(EntryView::read(entry)?.reads_count())
     }
@@ -1472,7 +1828,7 @@ pub const MAX_LOCAL_ENCLOSERS: usize = 8;
 
 /// Body-local item keys (`LibKey::INNER` set) in a row's tabled key or generic arguments together
 /// with their outermost-first same-crate declarer chain from [`Walk::declarer`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalEnclosers {
     pub locals: [ItemKey; MAX_LOCAL_ENCLOSERS],
     pub locals_len: usize,
@@ -1501,10 +1857,18 @@ impl LocalEnclosers {
     }
 }
 
-/// Collects any body-local keys (`LibKey::INNER` set) in `key` or the encoded generic arguments of
-/// `row`, together with their outermost-first same-crate declarer chain from [`Walk::declarer`]
-/// (fast-path returns empty in ~20 ns when no key is local).
-pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnclosers {
+/// Pure chain-walker shared by [`local_enclosers_of`] (over [`Walk`]) and
+/// [`crate::run::make_one::wasm64::Wasm64Plan`] (Rule 30).
+///
+/// Collects any body-local keys (`LibKey::INNER` set) in `tabled` or the encoded generic arguments
+/// `name`, together with their outermost-first same-crate declarer chain walked via `parent_of`
+/// starting from `start_row` (fast-path returns empty when no key is local).
+pub fn local_enclosers_from(
+    tabled: ItemKey,
+    name: &[u8],
+    mut parent_of: impl FnMut(usize) -> Option<(usize, ItemKey)>,
+    start_row: usize,
+) -> LocalEnclosers {
     let mut out = LocalEnclosers::default();
     let mut push_local = |k: ItemKey| {
         if crate::front2::program::lazy::typed::is_local(k)
@@ -1515,28 +1879,26 @@ pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnc
             out.locals_len += 1;
         }
     };
-    push_local(key);
-    let name = walk.name(row);
+    push_local(tabled);
     if !name.is_empty() {
         let _ = each_item(name, |k| push_local(k));
     }
     if out.locals_len == 0 {
         return out;
     }
-    let mut cur = row;
+    let mut cur = start_row;
     let mut hops = 0usize;
-    while let Some(parent) = walk.declarer(cur) {
+    while let Some((parent, parent_tabled)) = parent_of(cur) {
         hops += 1;
         if hops > MAX_LOCAL_ENCLOSERS * 2 || out.len >= MAX_LOCAL_ENCLOSERS {
             break;
         }
-        let tabled = walk.tabled(parent);
-        let prefix = tabled.0 >> 64;
-        if out.locals().iter().any(|l| (l.0 >> 64) == prefix && *l != tabled)
-            && !out.enclosers().contains(&tabled)
+        let prefix = parent_tabled.0 >> 64;
+        if out.locals().iter().any(|l| (l.0 >> 64) == prefix && *l != parent_tabled)
+            && !out.enclosers().contains(&parent_tabled)
             && let Some(slot) = out.items.get_mut(out.len)
         {
-            *slot = tabled;
+            *slot = parent_tabled;
             out.len += 1;
         }
         cur = parent;
@@ -1545,6 +1907,18 @@ pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnc
         slice.reverse();
     }
     out
+}
+
+/// Collects any body-local keys (`LibKey::INNER` set) in `key` or the encoded generic arguments of
+/// `row`, together with their outermost-first same-crate declarer chain from [`Walk::declarer`]
+/// (fast-path returns empty in ~20 ns when no key is local).
+pub fn local_enclosers_of(walk: &Walk<'_>, row: usize, key: ItemKey) -> LocalEnclosers {
+    local_enclosers_from(
+        key,
+        walk.name(row),
+        |r| walk.declarer(r).map(|p| (p, walk.tabled(p))),
+        row,
+    )
 }
 
 /// [`Walk::start`]'s answer: [`Begun`] with no borrow of the walk.
@@ -2450,5 +2824,149 @@ mod tests {
         assert_eq!(tool_store.put_classes.len(), 1);
         assert_eq!(tool_store.put_classes[0].1, CodeClass::Toolchain, "pure toolchain fn stays Toolchain");
         assert_eq!(tool_store.point_classes[0].1, CodeClass::Toolchain, "pure toolchain pointer stays Toolchain");
+    }
+
+    #[test]
+    fn blzlrs01_lir_stub_round_trip_canonicalization_and_entry_form_dispatch() {
+        use crate::code_records::reads::{ReadLog, ReadPlant};
+        use crate::code_records::{Declared, VtableDatum};
+        use blaze_code::datum::{Datum, Place};
+        use blaze_typeck::PortableTys;
+
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        // 1. Empty stub round-trips cleanly and dispatches via `EntryForm`.
+        let mut empty_decl: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
+        let mut empty_calls: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
+        let mut empty_vts: AVec<'_, VtableDatum<'_>> = Vec::new_in(alloc);
+        let empty_reads = ReadList::empty(alloc);
+        let empty_bytes = make_lir_stub_entry(&mut empty_decl, &[], &[], &mut empty_calls, &mut empty_vts, &empty_reads, alloc)
+            .expect("encode empty BLZLRS01");
+        assert!(empty_bytes.starts_with(LIR_STUB_MAGIC));
+        let empty_view = LirStubView::read(empty_bytes.as_slice()).expect("decode empty BLZLRS01");
+        assert_eq!(
+            (
+                empty_view.declared_count(),
+                empty_view.direct_calls_count(),
+                empty_view.vtables_count(),
+                empty_view.reads_count(),
+            ),
+            (0, 0, 0, 0)
+        );
+        let mut form_out = DeclaredList::new_in(alloc);
+        EntryForm.declared(empty_bytes.as_slice(), &mut form_out).expect("EntryForm::declared empty");
+        assert!(form_out.is_empty());
+        assert_eq!(EntryForm.reads(empty_bytes.as_slice()).expect("EntryForm::reads empty"), 0);
+
+        // 2. Populated stub with unsorted/duplicate inputs canonicalizes and round-trips losslessly.
+        let mut vt_datum_a = Datum::new_in(Place::ReadOnly, 8, alloc);
+        vt_datum_a.bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut vt_bytes_a: AVec<'_, u8> = Vec::new_in(alloc);
+        vt_datum_a.seal().expect("seal vt_a").encode(&mut vt_bytes_a);
+
+        let mut vt_datum_b = Datum::new_in(Place::ReadOnly, 8, alloc);
+        vt_datum_b.bytes.extend_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        let mut vt_bytes_b: AVec<'_, u8> = Vec::new_in(alloc);
+        vt_datum_b.seal().expect("seal vt_b").encode(&mut vt_bytes_b);
+
+        let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
+        declared.push(Declared { tabled: ItemKey(0x20), name: b"beta" });
+        declared.push(Declared { tabled: ItemKey(0x10), name: b"alpha" });
+        declared.push(Declared { tabled: ItemKey(0x10), name: b"alpha" });
+
+        let statics = [ItemKey(0x300), ItemKey(0x100), ItemKey(0x300)];
+        let tls = [ItemKey(0x400), ItemKey(0x200), ItemKey(0x200)];
+
+        let sym_b = [0xBB; 32];
+        let sym_a = [0xAA; 32];
+        let mut direct_calls: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
+        direct_calls.push(sym_b);
+        direct_calls.push(sym_a);
+        direct_calls.push(sym_b);
+
+        let vt_sym_b = Symbol([0x22; 32]);
+        let vt_sym_a = Symbol([0x11; 32]);
+        let mut vtables: AVec<'_, VtableDatum<'_>> = Vec::new_in(alloc);
+        vtables.push(VtableDatum { symbol: vt_sym_b, datum: vt_bytes_b.as_slice() });
+        vtables.push(VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() });
+        vtables.push(VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() });
+
+        let log = ReadLog::new(ReadPlant::None);
+        log.ask_foreign_fn(ItemKey(0x99), Some("puts"));
+        log.ask_foreign_static(ItemKey(0x88), None);
+        let mut ground = PortableTys::new_in(alloc);
+        let read_list = log.seal(&mut ground, alloc).expect("seal read list");
+
+        let stub = make_lir_stub_entry(
+            &mut declared,
+            &statics,
+            &tls,
+            &mut direct_calls,
+            &mut vtables,
+            &read_list,
+            alloc,
+        )
+        .expect("encode populated BLZLRS01");
+
+        let view = LirStubView::read(stub.as_slice()).expect("decode populated BLZLRS01");
+        assert_eq!(view.declared_count(), 2);
+        assert_eq!(view.direct_calls_count(), 2);
+        assert_eq!(view.vtables_count(), 2);
+        assert_eq!(view.reads_count(), 2);
+
+        let mut got_decl: AVec<'_, (ItemKey, &[u8])> = Vec::new_in(alloc);
+        view.each_declared(|d| { got_decl.push((d.tabled, d.name)); Ok(()) }, |e| e).expect("each_declared");
+        assert_eq!(got_decl.as_slice(), &[(ItemKey(0x10), &b"alpha"[..]), (ItemKey(0x20), &b"beta"[..])]);
+
+        let mut got_statics: AVec<'_, ItemKey> = Vec::new_in(alloc);
+        view.each_static(|k| got_statics.push(k));
+        assert_eq!(got_statics.as_slice(), &[ItemKey(0x100), ItemKey(0x300)]);
+
+        let mut got_tls: AVec<'_, ItemKey> = Vec::new_in(alloc);
+        view.each_thread_local(|k| got_tls.push(k));
+        assert_eq!(got_tls.as_slice(), &[ItemKey(0x200), ItemKey(0x400)]);
+
+        let mut got_calls: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
+        view.each_direct_call(|s| got_calls.push(s));
+        assert_eq!(got_calls.as_slice(), &[sym_a, sym_b]);
+
+        let mut got_vts: AVec<'_, (Symbol, &[u8])> = Vec::new_in(alloc);
+        view.each_vtable_bytes(|s, b| { got_vts.push((s, b)); Ok(()) }, |e| e).expect("each_vtable_bytes");
+        assert_eq!(got_vts.as_slice(), &[(vt_sym_a, vt_bytes_a.as_slice()), (vt_sym_b, vt_bytes_b.as_slice())]);
+
+        let mut got_reads: AVec<'_, (&[u8], ContentId)> = Vec::new_in(alloc);
+        for row in view.reads() {
+            got_reads.push(row.expect("read row"));
+        }
+        let mut expected_reads: AVec<'_, (&[u8], ContentId)> = Vec::new_in(alloc);
+        expected_reads.extend(read_list.rows());
+        assert_eq!(got_reads.as_slice(), expected_reads.as_slice());
+
+        // `EntryForm` dispatch extracts declared, statics, tls, and reads identically.
+        form_out.clear();
+        EntryForm.declared(stub.as_slice(), &mut form_out).expect("EntryForm::declared");
+        assert_eq!(form_out.len(), 2);
+        assert_eq!(form_out.row(0), (ItemKey(0x10), &b"alpha"[..]));
+        assert_eq!(form_out.row(1), (ItemKey(0x20), &b"beta"[..]));
+        assert_eq!(form_out.statics(), &[ItemKey(0x100), ItemKey(0x300)]);
+        assert_eq!(form_out.thread_locals(), &[ItemKey(0x200), ItemKey(0x400)]);
+        assert_eq!(EntryForm.reads(stub.as_slice()).expect("EntryForm::reads"), 2);
+
+        // 3. Corruption, truncation, trailing bytes, and bad magic/form are refused (Rule 3).
+        assert_eq!(LirStubView::read(&stub[..stub.len() - 1]).err(), Some(EntryError::Truncated { what: "LIR stub read-list answer" }));
+        let mut with_trailing: AVec<'_, u8> = Vec::new_in(alloc);
+        with_trailing.extend_from_slice(stub.as_slice());
+        with_trailing.push(0);
+        assert_eq!(LirStubView::read(with_trailing.as_slice()).err(), Some(EntryError::Trailing));
+        let mut bad_magic: AVec<'_, u8> = Vec::new_in(alloc);
+        bad_magic.extend_from_slice(stub.as_slice());
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(LirStubView::read(bad_magic.as_slice()).err(), Some(EntryError::Magic));
+        let mut bad_form: AVec<'_, u8> = Vec::new_in(alloc);
+        bad_form.extend_from_slice(stub.as_slice());
+        bad_form[8] = bad_form[8].wrapping_add(1);
+        assert!(matches!(LirStubView::read(bad_form.as_slice()).err(), Some(EntryError::Form { .. })));
     }
 }

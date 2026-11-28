@@ -598,4 +598,7 @@ pub(super) const BLAZE: &[Lint] = &[
     // No `.do` suspension point inside a `#![blaze::sans_io]` body, checked by blaze-typeck's `suspend-in-sans-io` rule.
     l("blaze::suspend_in_sans_io", Deny, "detects a `.do` suspension point inside a `#![blaze::sans_io]` body")
         .externally_loaded(),
+    // O(N) collection shift or linear scan inside a loop (O(N^2) risk), checked by blaze-lint's `linear-in-loop` rule.
+    l("blaze::linear_in_loop", Allow, "detects an O(N) collection shift (`insert_shift`, `remove_shift`, `insert(0, ..)`, `remove(0)`) or linear scan (`.iter().{any,find,position,rposition}`, slice/vec `.contains`) inside a loop where a `Map`/`Set`, dense `Id` table, or `push` + sort + dedup avoids O(N^2) scaling")
+        .externally_loaded(),
 ];

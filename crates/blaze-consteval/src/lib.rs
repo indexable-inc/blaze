@@ -131,6 +131,10 @@ pub struct Typed<'b> {
     /// Structural union pattern bindings (`UnionPat::Variant` / `UnionPat::Residual`), sorted by
     /// pattern id.
     pub union_pats: (&'b [PatId], &'b [UnionPat]),
+    /// An expression whose rows in `adjusts` are skipped during evaluation (e.g. a `const { .. }`
+    /// block or promoted autoref/index base whose adjustments belong to its enclosing expression
+    /// in the owner's body, so one immutable `Checked` is shared across all roots of the owner).
+    pub skip_adjusts: Option<ExprId>,
 }
 
 impl<'b> Typed<'b> {
@@ -154,7 +158,20 @@ impl<'b> Typed<'b> {
             default_fields: (checked.default_fields.column::<0>(), checked.default_fields.column::<1>(), checked.default_fields.column::<2>()),
             fru_fields: (checked.fru_fields.column::<0>(), checked.fru_fields.column::<1>(), checked.fru_fields.column::<2>()),
             union_pats: (checked.union_pats.column::<0>(), checked.union_pats.column::<1>()),
+            skip_adjusts: None,
         }
+    }
+
+    /// The index range of `e`'s rows in `self.adjusts`, empty when `self.skip_adjusts == Some(e)`.
+    #[inline]
+    pub fn adjust_rows(&self, e: ExprId) -> core::ops::Range<usize> {
+        if self.skip_adjusts == Some(e) {
+            return 0..0;
+        }
+        let col = self.adjusts.0;
+        let lo = col.partition_point(|&k| k < e);
+        let hi = col.partition_point(|&k| k <= e);
+        lo..hi
     }
 }
 

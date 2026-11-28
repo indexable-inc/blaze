@@ -39,6 +39,7 @@ pub(crate) mod do_expr;
 pub(crate) mod expect_inputs;
 pub(crate) mod fallback;
 pub(crate) mod field;
+pub(crate) mod impl_sig;
 pub(crate) mod legacy_const;
 pub(crate) mod lit_path;
 pub(crate) mod method;

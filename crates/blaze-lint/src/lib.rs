@@ -52,6 +52,7 @@ mod autofix;
 pub mod dup;
 mod engine;
 mod fix;
+mod linear_in_loop;
 mod marks;
 mod matcher;
 mod message;
@@ -324,6 +325,12 @@ pub enum Rule {
     /// `blaze-typeck` (`rules/capability.rs`), never by this crate's token pass ([`Rule::typed`]).
     /// Error at every step ([`Step::levels`]). The lint `blaze::suspend_in_sans_io`.
     SuspendInSansIo = 50,
+    /// An `O(N)` collection shift or linear scan (`insert_shift`, `remove_shift`, `insert(0, ..)`,
+    /// `remove(0)`, `.iter().{any,find,position,rposition}(..)`, `.iter().rev().find(..)`,
+    /// `.scan_for(..)`, or `.contains(..)` on a `Vec`/slice) inside a `for`/`while`/`loop` body,
+    /// creating hidden `O(N²)` complexity. Default-on from [`Step::Suggest`] up.
+    /// The lint `blaze::linear_in_loop`.
+    LinearInLoop = 51,
 }
 
 impl Rule {
@@ -382,6 +389,7 @@ impl Rule {
         Rule::CapabilityInSansIo,
         Rule::LocalBorrowAcrossDo,
         Rule::SuspendInSansIo,
+        Rule::LinearInLoop,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -456,6 +464,7 @@ impl Rule {
             Rule::CapabilityInSansIo => "capability-in-sans-io",
             Rule::LocalBorrowAcrossDo => "local-borrow-across-do",
             Rule::SuspendInSansIo => "suspend-in-sans-io",
+            Rule::LinearInLoop => "linear-in-loop",
         }
     }
 
@@ -502,6 +511,7 @@ impl Rule {
             Rule::CapabilityInSansIo => Some("capability_in_sans_io"),
             Rule::LocalBorrowAcrossDo => Some("local_borrow_across_do"),
             Rule::SuspendInSansIo => Some("suspend_in_sans_io"),
+            Rule::LinearInLoop => Some("linear_in_loop"),
             _ => None,
         }
     }
@@ -767,6 +777,12 @@ pub enum Template {
     HeapLeak = 410,
     /// 3+ adjacent `Vec`/`AVec`/`StdVec` local bindings or struct fields; argument: count.
     ParallelVecs = 420,
+    /// An `O(N)` collection shift (`insert_shift`, `remove_shift`, `insert(0, ..)`, `remove(0)`)
+    /// inside a loop body (`O(N²)` total).
+    LinearShiftInLoop = 430,
+    /// An `O(N)` linear scan (`.iter().{any,find,position,rposition}(..)`, `.iter().rev().find(..)`,
+    /// `.scan_for(..)`, or `.contains(..)` on a `Vec`/slice) inside a loop body (`O(N²)` total).
+    LinearScanInLoop = 431,
 }
 
 impl Template {
@@ -816,6 +832,7 @@ impl Template {
             400 => Rule::UnusedMut,
             410 => Rule::HeapLeak,
             420 => Rule::ParallelVecs,
+            430..=431 => Rule::LinearInLoop,
             _ => Rule::VariantCount,
         }
     }
@@ -914,6 +931,8 @@ impl Template {
             Template::UnusedMut => "unused-mut",
             Template::HeapLeak => "heap-leak",
             Template::ParallelVecs => "parallel-vecs",
+            Template::LinearShiftInLoop => "linear-shift-in-loop",
+            Template::LinearScanInLoop => "linear-scan-in-loop",
         }
     }
 }
@@ -1476,16 +1495,17 @@ pub enum Step {
 }
 
 impl Step {
-    /// The rules of [`Step::Suggest`]. `variant-count` is a defect class in any Rust (a count
-    /// that a new variant leaves stale); its fix names a nightly feature, which blaze's own
-    /// toolchain has.
-    pub const SUGGEST: [Rule; 4] = [Rule::UnsafeComment, Rule::Untyped, Rule::Recursion, Rule::VariantCount];
+    /// The rules of [`Step::Suggest`]. `variant-count` and `linear-in-loop` are defect classes in
+    /// any Rust (a count that a new variant leaves stale; an `O(N)` collection shift or scan
+    /// inside a loop creating `O(N²)` blowup).
+    pub const SUGGEST: [Rule; 5] = [Rule::UnsafeComment, Rule::Untyped, Rule::Recursion, Rule::VariantCount, Rule::LinearInLoop];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 13] = [
+    pub const EDITION: [Rule; 14] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
         Rule::VariantCount,
+        Rule::LinearInLoop,
         Rule::Stops,
         Rule::Casts,
         Rule::Clones,
@@ -1523,7 +1543,7 @@ impl Step {
             Step::Rust => RuleSet::only(&[]),
             Step::Suggest => RuleSet::only(&Step::SUGGEST),
             Step::Edition => RuleSet::only(&Step::EDITION),
-            Step::Strict => RuleSet::only(&Rule::HOUSE).with(Rule::VariantCount),
+            Step::Strict => RuleSet::only(&Rule::HOUSE).with(Rule::VariantCount).with(Rule::LinearInLoop),
         }
     }
 

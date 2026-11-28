@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use blaze_build_script::key::CMode;
 use blaze_build_script::outputs::OutputsRef;
 use blaze_build_script::toolchain::Mode;
+use blaze_core::lock::Lock as BlazeLock;
 use blaze_emit::{Isa, Os};
 use blaze_export::wasm64::{Wasm64Opts, check_wasm64};
 use blaze_fetch::{FileBytes, PackView};
@@ -26,20 +27,22 @@ use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
 use blaze_ladder::body_ids::Grant;
 use blaze_ladder::code_records::{Builder, Settings, TierName};
 use blaze_ladder::crates::DirShelf;
-use blaze_ladder::front2::body_host::{BodySources, Sourced};
+use blaze_ladder::front2::body_host::Sourced;
 use blaze_ladder::front2::keys::checker_of;
+use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::run::OverflowChecks;
+use blaze_ladder::run::closure::{AlwaysCheck, SharedTyping, WorkerEpochBudget};
 use blaze_ladder::run::make_one::wasm64::{
-    Wasm64BuildError, Wasm64BuildOpts, compile_items_to_wasm64, compile_roots_to_wasm64,
-    default_wasm64_import, fn_symbol_of_item,
+    Wasm64BuildError, Wasm64BuildOpts, Wasm64Plan, default_wasm64_import, fn_symbol_of_item,
 };
-use blaze_ladder::run::make_one::{Maker, NamesRecords, SecondCheck};
+use blaze_ladder::run::make_one::{Maker, NamesRecords};
 use blaze_ladder::run::special::{MakerStart, run_roots};
 use blaze_ladder::symbols::static_symbol;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_mem::{Arena, Frame, Tag};
-use blaze_own::{AVec, Alloc, Bump, Erased, Vec as OwnVec};
+use blaze_own::{AVec, Alloc, Arc as OwnArc, Bump, Erased, SharedAlloc, Vec as OwnVec};
+use blaze_own::arc::Weak as OwnWeak;
 use blaze_proc_macro::module::{Exported, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
 use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with_submodules};
@@ -87,7 +90,10 @@ static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// resolution semantics live inside that directory (`exports.bin`, `inner.bin`, `read.bin`,
 /// `names.bin`, `items.bin`, `expansions.bin`), so any compiler or record-format upgrade misses
 /// cleanly instead of reading stale bytes (`NotThisRecord`).
-const WASM64_SYSROOT_DIR_DOMAIN: &str = "blaze-cli wasm64 sysroot dir 1";
+///
+/// Version `"2"` upgrades `expansions.bin` to the `BZWEXP02` sorted-offset-index format for
+/// zero-copy `mmap` O(log N) lookup (Rule 51).
+const WASM64_SYSROOT_DIR_DOMAIN: &str = "blaze-cli wasm64 sysroot dir 2";
 
 /// Computes the content-addressed directory name under `<store>/wasm64-sysroot-v2/` covering
 /// `tc_id`, every producer row that produces or decodes sysroot records stored there, and
@@ -155,6 +161,125 @@ fn fold_extra_cfgs_bytes<A: core::alloc::Allocator>(
 /// crate records on a completely cold store, preventing N parallel build-script/proc-macro
 /// workers from simultaneously re-parsing `core`/`alloc`/`std` (~3.5x peak RSS reduction).
 static SYSROOT_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Active-wave shared front-end + cooperative single-flight LIR cache held via `Weak` ONLY while
+/// at least one `wasm64_compile` call in the same command wave is running (Rule 51, Rule 70):
+/// when the last concurrent build-script / proc-macro compile finishes, strong count hits 0 and
+/// 100% of memory is reclaimed immediately before `Stage::Names` begins.
+pub(crate) struct Wasm64WaveCache {
+    shared_front: SharedLazyFrontHandle,
+    lir_build_script: crate::parallel_walk::Wasm64LirCache,
+    lir_proc_macro: crate::parallel_walk::Wasm64LirCache,
+    /// Lazily initialized [`ScriptRuntime`] reused across all dependency build-script runs in this
+    /// active command wave (dropped when the wave ends; zero cross-command state, Rule 51).
+    script_runtime: BlazeLock<Option<(PathBuf, Arc<ScriptRuntime>)>>,
+}
+
+impl Wasm64WaveCache {
+    fn new_in(shared: SharedAlloc<'static>) -> Self {
+        Self {
+            shared_front: Arc::new_in(SharedLazyFront::new_in(shared), shared),
+            lir_build_script: crate::parallel_walk::Wasm64LirCache::new_in(
+                crate::parallel_walk::MAX_WASM64_LIR_CACHE_ENTRIES,
+                shared,
+            ),
+            lir_proc_macro: crate::parallel_walk::Wasm64LirCache::new_in(
+                crate::parallel_walk::MAX_WASM64_LIR_CACHE_ENTRIES,
+                shared,
+            ),
+            script_runtime: BlazeLock::new("wasm64.wave.script_runtime", None),
+        }
+    }
+
+    fn script_runtime(
+        &self,
+        store: &Path,
+    ) -> Result<Arc<ScriptRuntime>, blaze_proc_macro::script::RuntimeError> {
+        let mut guard = self.script_runtime.lock();
+        if let Some((cached_store, rt)) = guard.as_ref()
+            && cached_store == store
+        {
+            return Ok(Arc::clone(rt));
+        }
+        let rt = Arc::new(ScriptRuntime::new(store)?);
+        *guard = Some((store.to_path_buf(), Arc::clone(&rt)));
+        Ok(rt)
+    }
+
+    fn lir_cache(&self, mode: CompileMode) -> &crate::parallel_walk::Wasm64LirCache {
+        match mode {
+            CompileMode::BuildScript => &self.lir_build_script,
+            CompileMode::ProcMacro => &self.lir_proc_macro,
+        }
+    }
+}
+
+/// Active-wave `Weak` slot: zero cross-command persistence; isolates concurrent runs/tests by
+/// full input content key (toolchain, producers, extra cfgs, unit graph, wasm64 graph, lockfile,
+/// and checkout root).
+static ACTIVE_WAVE: BlazeLock<Option<(ContentId, OwnWeak<Wasm64WaveCache, SharedAlloc<'static>>)>> =
+    BlazeLock::new("wasm64.active_wave", None);
+
+fn wave_cache_key(
+    tc_id: ToolchainId,
+    inputs: CompileInputs<'_>,
+    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
+) -> ContentId {
+    let mut h = blaze_ids::Hasher::new("blaze-cli wasm64 wave cache 1");
+    h.part(&tc_id.0);
+    h.id(inputs.producers.get::<blaze_ids::producer::Names>().id());
+    h.id(inputs.producers.get::<blaze_ids::producer::Expander>().id());
+    h.id(inputs.producers.get::<blaze_ids::producer::Lowering>().id());
+    h.id(inputs.producers.get::<blaze_ids::producer::CodeBuilder>().id());
+    h.id(inputs.producers.get::<blaze_ids::producer::Whole>().id());
+    for &(name, value) in WASM64_TARGET_EXTRA_CFGS {
+        h.part(name.as_bytes());
+        match value {
+            Some(v) => {
+                h.part(&[1]);
+                h.part(v.as_bytes());
+            }
+            None => {
+                h.part(&[0]);
+            }
+        }
+    }
+    h.part(&blaze_blake3::hash(inputs.graph));
+    h.part(&blaze_blake3::hash(inputs.wasm_graph));
+    h.part(&blaze_blake3::hash(inputs.lock));
+    h.part(checkout.path().as_os_str().as_encoded_bytes());
+    h.finish()
+}
+
+fn acquire_wave_cache(
+    key: ContentId,
+    heap: &'static blaze_own::Heap,
+) -> OwnArc<Wasm64WaveCache, SharedAlloc<'static>> {
+    let mut guard = ACTIVE_WAVE.lock();
+    if let Some((active_key, weak)) = guard.as_ref()
+        && *active_key == key
+        && let Some(existing) = weak.upgrade()
+    {
+        return existing;
+    }
+    let shared = heap.shared();
+    let created = OwnArc::new_in(Wasm64WaveCache::new_in(shared), shared);
+    *guard = Some((key, OwnArc::downgrade(&created)));
+    created
+}
+
+/// Tighter worker epoch budget for nested `wasm64_compile` runs (up to 15 concurrent tasks in
+/// `Stage::Scripts` sharing one `SharedLazyFront` + `Wasm64LirCache`): bounds committed worker
+/// frames to ~16–128 MiB per active compile instead of 512 MiB–1 GiB (Rule 18).
+const WASM64_COMPILE_EPOCH_BUDGET: WorkerEpochBudget = WorkerEpochBudget {
+    frame_headroom: 64 << 20,
+    frame_hard_reset_at: 128 << 20,
+    frame_keep: 8 << 20,
+    soft_live_bodies: 512,
+    hard_live_bodies: 1024,
+    soft_store_tys: 262_144,
+    hard_store_tys: 524_288,
+};
 
 /// Stack-allocated 64-byte lowercase ASCII hex digest (zero heap allocation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -527,6 +652,8 @@ pub(crate) struct CompileInputs<'a> {
     /// Running binary's producer identities (Rule 21, Rule 52): keys `<store>/wasm64-sysroot-v2/`
     /// and the internal LIR/wasm64 builder.
     pub producers: Producers,
+    /// Monotonic command clock for bounded channel waits and live progress throttling (Rule 75).
+    pub clock: &'a bstd::clock::Clock,
     /// Process heap for `Maker` tables (reclaimed when `Maker` drops).
     pub heap: &'static blaze_own::Heap,
     /// Shared command-level lazy C-probe and derived-fact pin holder (opened on demand only when
@@ -537,20 +664,29 @@ pub(crate) struct CompileInputs<'a> {
 
 /// Lazy command-level probe/pin handle threaded from [`CompileInputs`] into dependency build
 /// scripts executed during wasm64 self-compilation, plus the frozen `expected_probes` identity
-/// captured during keying for mid-compile revalidation before publishing (Rule 21).
+/// captured during keying for mid-compile revalidation before publishing (Rule 21), and the
+/// active-wave shared front-end / LIR cache handle.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DepScriptProbes<'a> {
     pub(crate) shared: Option<crate::scripts::CommandProbes<'a>>,
     pub(crate) expected_probes: Option<Hex64>,
+    pub(crate) wave: Option<&'a Wasm64WaveCache>,
 }
 
 impl<'a> DepScriptProbes<'a> {
     fn from_inputs(inputs: CompileInputs<'a>) -> Self {
-        Self { shared: inputs.probes, expected_probes: None }
+        Self { shared: inputs.probes, expected_probes: None, wave: None }
     }
 
     fn with_expected(self, expected_probes: Option<Hex64>) -> Self {
-        Self { shared: self.shared, expected_probes }
+        Self { shared: self.shared, expected_probes, wave: self.wave }
+    }
+
+    fn with_wave<'b>(self, wave: &'b Wasm64WaveCache) -> DepScriptProbes<'b>
+    where
+        'a: 'b,
+    {
+        DepScriptProbes { shared: self.shared, expected_probes: self.expected_probes, wave: Some(wave) }
     }
 }
 
@@ -835,25 +971,49 @@ enum CrateOrigin<'a> {
     Toolchain { view: PackView<'a>, prefix: &'a str },
 }
 
-struct Wasm64Sources<'a, 'p> {
-    origins: AVec<'a, CrateOrigin<'a>>,
-    envs: AVec<'a, Option<CrateEnv<'a>>>,
-    editions: AVec<'a, Edition>,
-    proc_keys: AVec<'a, (usize, CrateItemKey)>,
+/// Immutable, `Sync` source table shared safely across parallel wasm64 codegen workers (zero
+/// `unsafe`). Each worker wraps this in [`WorkerWasm64Sources`] inside its own resettable `Frame`
+/// so decompressed pack files and lazily built `CrateEnv`s are reclaimed on worker epoch reset.
+struct FrozenWasm64Sources<'a, 'p> {
+    origins: &'a [CrateOrigin<'a>],
+    env_facts: &'a [Option<EnvFacts<'a>>],
+    editions: &'a [Edition],
+    proc_keys: &'a [(usize, CrateItemKey)],
     procs: Option<&'p blaze_proc_macro::hook::ProcMacros<'p>>,
-    arena: &'a Arena,
 }
 
-impl<'a> Wasm64Sources<'a, '_> {
-    fn read_bytes_raw(&self, krate: usize, path: &str) -> Option<&'a [u8]> {
-        let origin = self.origins.get(krate)?;
+struct WorkerWasm64Sources<'a, 'p, 'w> {
+    shared: &'a FrozenWasm64Sources<'a, 'p>,
+    frame: &'w Frame,
+    alloc: Alloc<'w>,
+    envs: &'w [core::cell::OnceCell<Option<CrateEnv<'w>>>],
+}
+
+impl<'a, 'p, 'w> WorkerWasm64Sources<'a, 'p, 'w>
+where
+    'a: 'w,
+{
+    fn new_in(shared: &'a FrozenWasm64Sources<'a, 'p>, frame: &'w Frame) -> &'w Self {
+        let erased: &'w Erased<&'w Frame> = frame.alloc(Erased::new(frame));
+        let alloc = erased.handle();
+        let mut env_cells: OwnVec<core::cell::OnceCell<Option<CrateEnv<'w>>>, &'w Frame> =
+            OwnVec::with_capacity_in(shared.env_facts.len(), frame);
+        for _ in 0..shared.env_facts.len() {
+            env_cells.push(core::cell::OnceCell::new());
+        }
+        let envs: &'w [core::cell::OnceCell<Option<CrateEnv<'w>>>] = env_cells.into_bump_slice();
+        frame.alloc(Self { shared, frame, alloc, envs })
+    }
+
+    fn read_bytes_raw(&self, krate: usize, path: &str) -> Option<&'w [u8]> {
+        let origin = self.shared.origins.get(krate)?;
         match origin {
             CrateOrigin::Virtual { root, text } => (path == *root).then_some(text.as_bytes()),
             CrateOrigin::Checkout { pkg_dir, prefix } => {
                 let rel = path.strip_prefix(*prefix)?;
                 let full = pkg_dir.join(rel);
                 let bytes = std::fs::read(&full).ok()?;
-                Some(self.arena.local().alloc_slice_copy(&bytes))
+                Some(self.frame.alloc_slice_copy(&bytes))
             }
             CrateOrigin::Pack { view, prefix, dir } => {
                 let rel = path.strip_prefix(*prefix)?;
@@ -863,26 +1023,24 @@ impl<'a> Wasm64Sources<'a, '_> {
                     std::format!("{dir}/{rel}")
                 };
                 let entry = view.find_entry(&lookup)?;
-                let local = self.arena.local();
-                match entry.read_in(&local).ok()? {
+                match entry.read_in(self.frame).ok()? {
                     FileBytes::Borrowed(bytes) => Some(bytes),
-                    FileBytes::Owned(bytes) => Some(local.alloc_slice_copy(bytes.as_slice())),
+                    FileBytes::Owned(bytes) => Some(self.frame.alloc_slice_copy(bytes.as_slice())),
                 }
             }
             CrateOrigin::Toolchain { view, prefix } => {
                 let rel = path.strip_prefix(*prefix)?;
                 let entry = view.find_entry(rel)?;
-                let local = self.arena.local();
-                match entry.read_in(&local).ok()? {
+                match entry.read_in(self.frame).ok()? {
                     FileBytes::Borrowed(bytes) => Some(bytes),
-                    FileBytes::Owned(bytes) => Some(local.alloc_slice_copy(bytes.as_slice())),
+                    FileBytes::Owned(bytes) => Some(self.frame.alloc_slice_copy(bytes.as_slice())),
                 }
             }
         }
     }
 
     fn caller_package(&self, krate: usize) -> Arc<blaze_proc_macro::sandbox::Package> {
-        let files = match self.origins.get(krate) {
+        let files = match self.shared.origins.get(krate) {
             Some(CrateOrigin::Checkout { pkg_dir, .. }) => {
                 blaze_proc_macro::sandbox::Files::Folder(pkg_dir.clone())
             }
@@ -890,7 +1048,7 @@ impl<'a> Wasm64Sources<'a, '_> {
         };
         let mut pairs: std::vec::Vec<(std::string::String, std::string::String)> =
             std::vec::Vec::new();
-        if let Some(Some(env)) = self.envs.get(krate) {
+        if let Some(env) = self.crate_env(krate) {
             for key in [
                 "CARGO_PKG_NAME",
                 "CARGO_PKG_VERSION",
@@ -916,22 +1074,30 @@ impl<'a> Wasm64Sources<'a, '_> {
     }
 }
 
-impl<'a> SourceTexts<'a> for Wasm64Sources<'a, '_> {
-    fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+impl<'a, 'p, 'w> SourceTexts<'w> for WorkerWasm64Sources<'a, 'p, 'w>
+where
+    'a: 'w,
+{
+    fn read(&self, krate: usize, path: &str) -> Option<&'w str> {
         let bytes = self.read_bytes_raw(krate, path)?;
         core::str::from_utf8(bytes).ok()
     }
 
-    fn read_data(&self, krate: usize, _from: &str, path: &str) -> Option<&'a [u8]> {
+    fn read_data(&self, krate: usize, _from: &str, path: &str) -> Option<&'w [u8]> {
         self.read_bytes_raw(krate, path)
     }
 
-    fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'a>> {
-        self.envs.get(krate).and_then(|e| e.as_ref())
+    fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'w>> {
+        let cell = self.envs.get(krate)?;
+        cell.get_or_init(|| {
+            let facts = self.shared.env_facts.get(krate).copied().flatten()?;
+            CrateEnv::of(facts, self.alloc).ok()
+        })
+        .as_ref()
     }
 
     fn proc_macro_key(&self, krate: usize) -> Option<CrateItemKey> {
-        self.proc_keys.iter().find(|&&(idx, _)| idx == krate).map(|&(_, key)| key)
+        self.shared.proc_keys.iter().find(|&&(idx, _)| idx == krate).map(|&(_, key)| key)
     }
 
     fn run_proc_macro<'b>(
@@ -941,92 +1107,210 @@ impl<'a> SourceTexts<'a> for Wasm64Sources<'a, '_> {
         call: blaze_expand::ProcCall<'_>,
         alloc: Alloc<'b>,
     ) -> Result<blaze_expand::Produced<'b>, blaze_expand::HostError> {
-        let Some(procs) = self.procs else {
+        let Some(procs) = self.shared.procs else {
             return Err(blaze_expand::HostError {
                 ask: blaze_expand::HostAsk::ProcMacro,
                 why: blaze_expand::HostWhy::Refused,
             });
         };
-        let edition = self.editions.get(krate).copied().unwrap_or(Edition::E2021);
+        let edition = self.shared.editions.get(krate).copied().unwrap_or(Edition::E2021);
         let package = self.caller_package(krate);
         procs.run(def, &call, edition, &package, alloc)
     }
 }
 
-/// Builds a [`CrateEnv`] for a toolchain or synthesized crate (`package: None`,
+/// Builds [`EnvFacts`] for a toolchain or synthesized crate (`package: None`,
 /// `seen: SeenRoot::Package`), matching `blaze_world::list`'s toolchain crates so
 /// `CARGO_CRATE_NAME` (e.g. `"std"` for `env!("STD_ENV_ARCH")`), `CARGO_MANIFEST_DIR`,
 /// and `file!()` resolve instead of failing with `HostError { ask: Env, why: Refused }`.
-fn toolchain_crate_env<'a>(
-    crate_name: &'a str,
-    read_folder: &'a str,
-    alloc: Alloc<'a>,
-) -> Option<CrateEnv<'a>> {
-    CrateEnv::of(
-        EnvFacts {
-            crate_name,
-            package: None,
-            bin: None,
-            seen: SeenRoot::Package,
-            read_folder,
-            build_script: false,
-            script: None,
-            test_or_bench: false,
-            bin_exes: BinNames::NONE,
-            meta: None,
-        },
-        alloc,
-    )
-    .ok()
+fn toolchain_env_facts<'a>(crate_name: &'a str, read_folder: &'a str) -> EnvFacts<'a> {
+    EnvFacts {
+        crate_name,
+        package: None,
+        bin: None,
+        seen: SeenRoot::Package,
+        read_folder,
+        build_script: false,
+        script: None,
+        test_or_bench: false,
+        bin_exes: BinNames::NONE,
+        meta: None,
+    }
 }
 
-struct KeptRecords<'a> {
-    names: OwnVec<&'a [u8], Alloc<'a>>,
-    items: OwnVec<&'a [u8], Alloc<'a>>,
-    files: OwnVec<blaze_own::BTreeMap<&'a str, &'a str, Alloc<'a>>, Alloc<'a>>,
-    tc_packs: OwnVec<Option<PackView<'a>>, Alloc<'a>>,
-    arena: &'a Arena,
-    expansions: OwnVec<blaze_own::BTreeMap<LibKey, &'a str, Alloc<'a>>, Alloc<'a>>,
-    origins: OwnVec<blaze_own::BTreeMap<LibKey, &'a [u8], Alloc<'a>>, Alloc<'a>>,
+/// Immutable, `Sync` frozen resolved crate records shared across all parallel wasm64 codegen
+/// workers (zero `unsafe`, pre-verified `NamesRecord`/`ItemsRecord` proofs per Rule 74, and
+/// zero-copy `mmap` O(log N) binary-search expansion tables per Rule 51).
+struct FrozenKeptRecords<'a> {
+    names: &'a [&'a [u8]],
+    names_proofs: &'a [Option<blaze_scope::names_record::Verified<'a>>],
+    items: &'a [&'a [u8]],
+    items_proofs: &'a [Option<blaze_scope::items_record::VerifiedItems<'a>>],
+    proc_macros: &'a [bool],
+    files: &'a [&'a [(&'a str, &'a str)]],
+    tc_packs: &'a [Option<PackView<'a>>],
+    expansions: &'a [&'a [(LibKey, &'a str)]],
+    origins: &'a [&'a [(LibKey, &'a [u8])]],
+    mapped_expansions: &'a [Option<&'a [u8]>],
 }
 
-impl<'a> Load<'a> for KeptRecords<'a> {
-    fn names(&self, krate: usize) -> Option<&'a [u8]> {
-        self.names.get(krate).copied()
+const _: fn() = || {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<FrozenKeptRecords<'_>>();
+    assert_sync::<FrozenWasm64Sources<'_, '_>>();
+};
+
+struct WorkerKeptRecords<'a, 'w> {
+    shared: &'a FrozenKeptRecords<'a>,
+    frame: &'w Frame,
+}
+
+impl<'a, 'w> Load<'w> for WorkerKeptRecords<'a, 'w>
+where
+    'a: 'w,
+{
+    fn names(&self, krate: usize) -> Option<&'w [u8]> {
+        self.shared.names.get(krate).copied()
     }
 
-    fn items(&self, krate: usize) -> Option<&'a [u8]> {
-        self.items.get(krate).copied()
+    fn names_verified(&self, krate: usize) -> Option<blaze_scope::names_record::Verified<'w>> {
+        self.shared.names_proofs.get(krate).copied().flatten()
+    }
+
+    fn items(&self, krate: usize) -> Option<&'w [u8]> {
+        self.shared.items.get(krate).copied()
+    }
+
+    fn items_verified(&self, krate: usize) -> Option<blaze_scope::items_record::VerifiedItems<'w>> {
+        self.shared.items_proofs.get(krate).copied().flatten()
+    }
+
+    fn proc_macro(&self, krate: usize) -> Option<bool> {
+        self.shared.proc_macros.get(krate).copied()
     }
 
     fn file(
         &self,
         krate: usize,
         path: blaze_scope::package_path::PackagePath<'_>,
-    ) -> Option<&'a str> {
-        if let Some(text) = self.files.get(krate).and_then(|m| m.get(&path.as_str()).copied()) {
+    ) -> Option<&'w str> {
+        if let Some(table) = self.shared.files.get(krate)
+            && let Ok(idx) = table.binary_search_by_key(&path.as_str(), |(p, _)| *p)
+            && let Some(&(_, text)) = table.get(idx)
+        {
             return Some(text);
         }
-        let pack = self.tc_packs.get(krate).copied().flatten()?;
+        let pack = self.shared.tc_packs.get(krate).copied().flatten()?;
         let entry = pack.find_entry(path.as_str())?;
-        let local = self.arena.local();
-        let bytes = match entry.read_in(&local).ok()? {
+        let bytes: &'w [u8] = match entry.read_in(self.frame).ok()? {
             FileBytes::Borrowed(b) => b,
-            FileBytes::Owned(b) => local.alloc_slice_copy(b.as_slice()),
+            FileBytes::Owned(b) => self.frame.alloc_slice_copy(b.as_slice()),
         };
         core::str::from_utf8(bytes).ok()
     }
 
-    fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'a>> {
-        let text = self.expansions.get(krate)?.get(&call).copied()?;
-        let origins = self.origins.get(krate).and_then(|m| m.get(&call)).copied().map(|bytes| {
-            if bytes.is_empty() {
-                (&[][..], &[][..])
-            } else {
-                blaze_scope::expansion_origins::split(bytes).unwrap_or((&[][..], &[][..]))
-            }
-        });
+    fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'w>> {
+        if let Some(mapped) = self.shared.mapped_expansions.get(krate).copied().flatten() {
+            return lookup_mapped_expansion_v2(mapped, call);
+        }
+        let exp_table = self.shared.expansions.get(krate)?;
+        let idx = exp_table.binary_search_by_key(&call, |(k, _)| *k).ok()?;
+        let &(_, text) = exp_table.get(idx)?;
+        let origins = self
+            .shared
+            .origins
+            .get(krate)
+            .and_then(|ot| {
+                let oidx = ot.binary_search_by_key(&call, |(k, _)| *k).ok()?;
+                ot.get(oidx).map(|&(_, b)| b)
+            })
+            .map(|bytes| {
+                if bytes.is_empty() {
+                    (&[][..], &[][..])
+                } else {
+                    blaze_scope::expansion_origins::split(bytes).unwrap_or((&[][..], &[][..]))
+                }
+            });
         Some(LoadedExpansion { text, origins })
+    }
+}
+
+struct Wasm64CompileFactory<'a, 'p> {
+    keys: &'a [CrateItemKey],
+    crate_names: &'a [&'a str],
+    lang_crates: &'a [usize],
+    kept: &'a FrozenKeptRecords<'a>,
+    sources: &'a FrozenWasm64Sources<'a, 'p>,
+    builder: Builder,
+    maker_entry: Option<ItemKey>,
+    maker_start: MakerStart,
+    shim_override: Option<usize>,
+    heap: &'static blaze_own::Heap,
+}
+
+impl<'a, 'p> crate::parallel_walk::WorkerMakerFactory for Wasm64CompileFactory<'a, 'p> {
+    type Grant = SelfCompileGrant;
+    type Typing<'w> = SharedTyping<AlwaysCheck>
+    where
+        Self: 'w;
+    type PendingBatch = ();
+
+    fn make_epoch<'w>(
+        &'w self,
+        _worker: usize,
+        _wcx: &'w bstd::cx::Cx,
+        frame: &'w Frame,
+        shared_front: &SharedLazyFrontHandle,
+    ) -> Result<
+        Maker<'w, Self::Grant, Self::Typing<'w>>,
+        crate::parallel_walk::WorkerInitError,
+    > {
+        let erased: &'w Erased<&'w Frame> = frame.alloc(Erased::new(frame));
+        let alloc = erased.handle();
+        let worker_load: &'w WorkerKeptRecords<'a, 'w> =
+            frame.alloc(WorkerKeptRecords { shared: self.kept, frame });
+        let log: &'w Log<'w> = frame.alloc(Log::new(self.crate_names, alloc));
+        let records: &'w Records<'w> =
+            frame.alloc(Records::new(self.keys, worker_load, log, frame, alloc));
+        let worker_sources = WorkerWasm64Sources::new_in(self.sources, frame);
+        let body_sources: &'w Sourced<'w, WorkerWasm64Sources<'a, 'p, 'w>> =
+            frame.alloc(Sourced(worker_sources));
+        let nr = NamesRecords {
+            records,
+            frame,
+            lang_crates: self.lang_crates,
+            body_sources: Some(body_sources),
+        };
+        let mut maker = Maker::of_start(
+            nr,
+            self.maker_entry,
+            self.maker_start,
+            SharedTyping::new(AlwaysCheck, shared_front, self.heap.alloc()),
+            &self.builder,
+            Some(crate::run_parent::command_make_watch()),
+            self.heap.alloc(),
+        );
+        if let Some(shim_crate) = self.shim_override {
+            // Register the injected proc-macro shim crate as an export-override crate on EVERY
+            // worker epoch so `libc::getenv` binds to `blaze_wasm64_pm_shim::getenv` ->
+            // `blaze_proc_macro_64::env_var` regardless of which worker compiles a body.
+            maker.set_export_override_crates(&[shim_crate]);
+        }
+        Ok(maker)
+    }
+
+    fn take_pending<'w>(
+        &self,
+        _maker: &mut Maker<'w, Self::Grant, Self::Typing<'w>>,
+    ) -> Option<Self::PendingBatch>
+    where
+        Self: 'w,
+    {
+        None
+    }
+
+    fn epoch_budget(&self) -> WorkerEpochBudget {
+        WASM64_COMPILE_EPOCH_BUDGET
     }
 }
 
@@ -1181,8 +1465,7 @@ fn select_build_script_unit(
 /// Ensures the build-script unit `script_id` (`package version features`, expected `deps_digest`)
 /// has a compiled `wasm64` module in `<store>/build-script/modules/` and returns its
 /// `wasm-sha256` hex digest.
-#[expect(clippy::too_many_arguments, reason = "build-script compile entry point taking cx, store, inputs, exact UnitId, package identity, and expected deps digest")]
-#[expect(clippy::too_many_arguments, reason = "top-level wasm64 build-script entry takes cx, store, compile inputs, unit id, metadata, expected deps, and frozen planned probes")]
+#[expect(clippy::too_many_arguments, reason = "top-level wasm64 build-script entry takes cx, store, compile inputs, unit id, metadata, expected deps, frozen planned probes, and live status slot")]
 pub(crate) fn compile_build_script(
     cx: &bstd::cx::Cx,
     store: &Path,
@@ -1193,13 +1476,14 @@ pub(crate) fn compile_build_script(
     features: &[&str],
     expected_deps: Option<&str>,
     expected_probes: Option<Hex64>,
+    slot: crate::engine_status::SlotHandle<'_>,
 ) -> Result<std::string::String, SelfCompileError> {
     let Some(checkout) = inputs.checkout else {
         return Err(SelfCompileError::Failed(std::format!(
             "cannot self-compile build script {package} {version}: no on-disk checkout"
         )));
     };
-    let frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
+    let frame = Frame::with_reserve(64 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::Failed(std::string::String::from("failed to reserve wasm64 compile frame")))?;
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
@@ -1219,8 +1503,10 @@ pub(crate) fn compile_build_script(
     let mut want_sorted: std::vec::Vec<&str> = features.to_vec();
     want_sorted.sort_unstable();
     let script_id = select_build_script_unit(&decoded.graph, script_id, package, version, &want_sorted, &frame)?;
+    let wave = acquire_wave_cache(wave_cache_key(blaze_toolchain::PINNED, inputs, checkout), inputs.heap);
     ensure_build_script_unit(
         cx,
+        inputs.clock,
         store,
         &decoded.graph,
         wasm_decoded.as_ref().map(|d| &d.graph),
@@ -1229,7 +1515,8 @@ pub(crate) fn compile_build_script(
         inputs.members,
         &inputs.producers,
         inputs.heap,
-        DepScriptProbes::from_inputs(inputs).with_expected(expected_probes),
+        DepScriptProbes::from_inputs(inputs).with_expected(expected_probes).with_wave(&wave),
+        slot,
         script_id,
         expected_deps,
         0,
@@ -1319,9 +1606,10 @@ fn lookup_cached_build_script_module<'a>(
 
 /// Recursively compiles `script_id` (and any build-script dependencies of its build-dependencies)
 /// into `<store>/build-script/modules/<key>` and returns its `wasm-sha256` digest.
-#[expect(clippy::too_many_arguments, reason = "recursive build-script compilation over cx, store, graph, wasm_graph, lock, checkout, members, heap, dep_probes, unit, expected_deps, and depth")]
+#[expect(clippy::too_many_arguments, reason = "recursive build-script compilation over cx, clock, store, graph, wasm_graph, lock, checkout, members, heap, dep_probes, slot, unit, expected_deps, and depth")]
 fn ensure_build_script_unit(
     cx: &bstd::cx::Cx,
+    clock: &bstd::clock::Clock,
     store: &Path,
     graph: &UnitGraph<'_>,
     wasm_graph: Option<&UnitGraph<'_>>,
@@ -1331,6 +1619,7 @@ fn ensure_build_script_unit(
     producers: &Producers,
     heap: &'static blaze_own::Heap,
     dep_probes: DepScriptProbes<'_>,
+    slot: crate::engine_status::SlotHandle<'_>,
     script_id: UnitId,
     expected_deps: Option<&str>,
     depth: u8,
@@ -1448,6 +1737,7 @@ fn ensure_build_script_unit(
 
     let wasm = compile_unit_to_wasm64(
         cx,
+        clock,
         store,
         graph,
         effective_wasm_graph,
@@ -1457,6 +1747,8 @@ fn ensure_build_script_unit(
         producers,
         heap,
         dep_probes.with_expected(frozen_probes),
+        slot,
+        None,
         script_id,
         CompileMode::BuildScript,
         depth,
@@ -1506,6 +1798,7 @@ fn ensure_build_script_unit(
 #[expect(clippy::too_many_arguments, reason = "mirrors compile_unit_to_wasm64 inputs")]
 fn ensure_proc_macro_unit(
     cx: &bstd::cx::Cx,
+    clock: &bstd::clock::Clock,
     store: &Path,
     graph: &UnitGraph<'_>,
     lock: &Lock<'_>,
@@ -1514,6 +1807,7 @@ fn ensure_proc_macro_unit(
     producers: &Producers,
     heap: &'static blaze_own::Heap,
     dep_probes: DepScriptProbes<'_>,
+    slot: crate::engine_status::SlotHandle<'_>,
     pm_id: UnitId,
     depth: u8,
 ) -> Result<(CrateItemKey, blaze_proc_macro::module::ModuleRecord, std::string::String, std::string::String), SelfCompileError> {
@@ -1583,6 +1877,7 @@ fn ensure_proc_macro_unit(
         Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => {
             let built = compile_unit_to_wasm64(
                 cx,
+                clock,
                 store,
                 graph,
                 Some(graph),
@@ -1592,6 +1887,8 @@ fn ensure_proc_macro_unit(
                 producers,
                 heap,
                 dep_probes.with_expected(frozen_probes),
+                slot,
+                None,
                 pm_id,
                 CompileMode::ProcMacro,
                 depth,
@@ -1639,6 +1936,7 @@ pub(crate) fn compile_proc_macro(
     inputs: CompileInputs<'_>,
     identity: &blaze_world::procs::MacroIdentity,
     expected_probes: Option<Hex64>,
+    slot: crate::engine_status::SlotHandle<'_>,
 ) -> Result<std::string::String, SelfCompileError> {
     let Some(checkout) = inputs.checkout else {
         return Err(SelfCompileError::Failed(std::format!(
@@ -1646,7 +1944,7 @@ pub(crate) fn compile_proc_macro(
             identity.package, identity.version
         )));
     };
-    let frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
+    let frame = Frame::with_reserve(64 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::Failed(std::string::String::from("failed to reserve wasm64 compile frame")))?;
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
@@ -1729,8 +2027,10 @@ pub(crate) fn compile_proc_macro(
         }
         (None, _) => None,
     };
+    let wave = acquire_wave_cache(wave_cache_key(blaze_toolchain::PINNED, inputs, checkout), inputs.heap);
     let built = compile_unit_to_wasm64(
         cx,
+        inputs.clock,
         store,
         &decoded.graph,
         wasm_graph_ref,
@@ -1739,7 +2039,9 @@ pub(crate) fn compile_proc_macro(
         inputs.members,
         &inputs.producers,
         inputs.heap,
-        DepScriptProbes::from_inputs(inputs).with_expected(frozen_probes),
+        DepScriptProbes::from_inputs(inputs).with_expected(frozen_probes).with_wave(&wave),
+        slot,
+        None,
         pm_id,
         CompileMode::ProcMacro,
         0,
@@ -1899,6 +2201,7 @@ fn scan_wasm64_feature_rows<'a>(
 #[expect(clippy::too_many_arguments, reason = "dependency build-script execution on wasm64")]
 fn run_dep_build_script(
     cx: &bstd::cx::Cx,
+    clock: &bstd::clock::Clock,
     store: &Path,
     graph: &UnitGraph<'_>,
     lock: &Lock<'_>,
@@ -1907,6 +2210,7 @@ fn run_dep_build_script(
     producers: &Producers,
     heap: &'static blaze_own::Heap,
     dep_probes: DepScriptProbes<'_>,
+    slot: crate::engine_status::SlotHandle<'_>,
     bs_id: UnitId,
     tc_cfg: &[(std::string::String, Option<std::string::String>)],
     tc_names: &[std::string::String],
@@ -1914,7 +2218,7 @@ fn run_dep_build_script(
     depth: u8,
 ) -> Result<std::vec::Vec<u8>, SelfCompileError> {
     // Ensure the build script's own wasm64 module exists first (`graph` here is already `wasm_graph`).
-    let _ = ensure_build_script_unit(cx, store, graph, Some(graph), lock, checkout, members, producers, heap, dep_probes, bs_id, None, depth + 1)?;
+    let _ = ensure_build_script_unit(cx, clock, store, graph, Some(graph), lock, checkout, members, producers, heap, dep_probes, slot, bs_id, None, depth + 1)?;
     let frame = Frame::with_reserve(128 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::Failed(std::string::String::from("failed to reserve dep build-script frame")))?;
     let erased = Erased::new(&frame);
@@ -1970,7 +2274,14 @@ fn run_dep_build_script(
         )
     };
 
-    let rt = ScriptRuntime::new(store).map_err(|e| std::format!("ScriptRuntime init: {e}"))?;
+    let rt: Arc<ScriptRuntime> = match dep_probes.wave {
+        Some(wave) => wave
+            .script_runtime(store)
+            .map_err(|e| std::format!("ScriptRuntime init: {e}"))?,
+        None => Arc::new(
+            ScriptRuntime::new(store).map_err(|e| std::format!("ScriptRuntime init: {e}"))?,
+        ),
+    };
     let shipped = tc_names.iter().map(|s| s.as_str());
     let rows = blaze_world::script_setting::pinned_table(WASM64_TARGET, shipped, alloc);
     let mut table: std::vec::Vec<blaze_build_script::probe::Row> = rows.as_slice().to_vec();
@@ -2396,10 +2707,11 @@ fn resolve_wasm64_graph<'r>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "whole-program wasm64 compilation over cx, store, graph, pre-resolved wasm_graph, lock, checkout, members, dep_probes, root unit, mode, and recursion depth"
+    reason = "whole-program wasm64 compilation over cx, clock, store, graph, pre-resolved wasm_graph, lock, checkout, members, dep_probes, slot, worker_budget, root unit, mode, and recursion depth"
 )]
 fn compile_unit_to_wasm64(
     cx: &bstd::cx::Cx,
+    clock: &bstd::clock::Clock,
     store: &Path,
     graph: &UnitGraph<'_>,
     pre_wasm_graph: Option<&UnitGraph<'_>>,
@@ -2409,6 +2721,8 @@ fn compile_unit_to_wasm64(
     producers: &Producers,
     heap: &'static blaze_own::Heap,
     dep_probes: DepScriptProbes<'_>,
+    slot: crate::engine_status::SlotHandle<'_>,
+    worker_budget_override: Option<usize>,
     root_unit: UnitId,
     mode: CompileMode,
     depth: u8,
@@ -2511,6 +2825,7 @@ fn compile_unit_to_wasm64(
         if wasm_graph.units.get(uid.index()).is_some_and(|u| u.kind == UnitKind::ProcMacro) {
             let (pm_key, record, pkg, ver) = ensure_proc_macro_unit(
                 cx,
+                clock,
                 store,
                 wasm_graph,
                 lock,
@@ -2519,6 +2834,7 @@ fn compile_unit_to_wasm64(
                 producers,
                 heap,
                 dep_probes,
+                crate::engine_status::SlotHandle::NONE,
                 uid,
                 depth + 1,
             )?;
@@ -2555,13 +2871,14 @@ fn compile_unit_to_wasm64(
 
     let frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
         .map_err(|_| SelfCompileError::Failed("failed to reserve wasm64 compile frame".into()))?;
-    let infer_frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Infer)
+    let infer_frame = Frame::with_reserve(256 << 20, Tag::Infer)
         .map_err(|_| SelfCompileError::Failed("failed to reserve wasm64 infer frame".into()))?;
     let arena = Arena::new(Tag::Other);
     let erased = Erased::new(&frame);
     let bump = erased.bump();
     let result = compile_unit_in(
         cx,
+        clock,
         store,
         wasm_graph,
         lock,
@@ -2570,6 +2887,8 @@ fn compile_unit_to_wasm64(
         producers,
         heap,
         dep_probes,
+        slot,
+        worker_budget_override,
         wasm_root_unit,
         unit_order.as_slice(),
         &unit_to_pos,
@@ -2647,12 +2966,288 @@ fn mark_wasm64_sysroot<'a>(
     }
 }
 
+/// Computes injective, workspace-independent deterministic [`CrateItemKey`]s for every unit in
+/// `unit_order` in topological bottom-up order (dependencies before dependents), folding package
+/// metadata, root file path, sorted features, `WASM64_TARGET_EXTRA_CFGS`, dependency build-script
+/// output digest, and sorted direct dependency crate keys (Rules 21 & 25).
+fn compute_wasm64_unit_keys<'a>(
+    graph: &UnitGraph<'_>,
+    unit_order: &[UnitId],
+    unit_to_pos: &blaze_own::BTreeMap<UnitId, usize, Alloc<'_>>,
+    dep_script_bytes: &HashMap<UnitId, &[u8]>,
+    alloc: Alloc<'a>,
+) -> AVec<'a, CrateItemKey> {
+    let n = unit_order.len();
+    let mut keys: AVec<'a, Option<CrateItemKey>> = OwnVec::with_capacity_in(n, alloc);
+    keys.resize(n, None);
+    let mut visited: AVec<'a, u8> = OwnVec::with_capacity_in(n, alloc);
+    visited.resize(n, 0);
+    let mut stack: AVec<'a, (usize, bool)> = OwnVec::with_capacity_in(n, alloc);
+
+    for root_pos in 0..n {
+        if visited[root_pos] == 2 {
+            continue;
+        }
+        stack.push((root_pos, false));
+        while let Some((pos, expanded)) = stack.pop() {
+            if expanded {
+                if keys[pos].is_some() {
+                    visited[pos] = 2;
+                    continue;
+                }
+                let uid = unit_order[pos];
+                let u = &graph.units[uid.index()];
+                let mut key_buf: OwnVec<u8, Alloc<'_>> = OwnVec::new_in(alloc);
+                key_buf.extend_from_slice(u.name.as_str().as_bytes());
+                key_buf.push(0);
+                key_buf.extend_from_slice(u.version.as_str().as_bytes());
+                key_buf.push(0);
+                key_buf.extend_from_slice(u.crate_name.as_str().as_bytes());
+                key_buf.push(0);
+                let kind_byte: u8 = match u.kind {
+                    UnitKind::Lib => 1,
+                    UnitKind::ProcMacro => 2,
+                    UnitKind::BuildScript => 3,
+                    UnitKind::Bin(_) => 4,
+                    UnitKind::Test { .. } => 5,
+                    UnitKind::Example(_) => 6,
+                    UnitKind::Bench(_) => 7,
+                    _ => 8,
+                };
+                key_buf.push(kind_byte);
+                key_buf.extend_from_slice(u.root.as_str().as_bytes());
+                key_buf.push(0);
+                let mut sorted_feats: OwnVec<&str, Alloc<'_>> = OwnVec::with_capacity_in(u.features.len(), alloc);
+                for f in u.features.iter() {
+                    sorted_feats.push(f.as_str());
+                }
+                sorted_feats.sort_unstable();
+                sorted_feats.dedup();
+                for f in sorted_feats {
+                    key_buf.push(0);
+                    key_buf.extend_from_slice(f.as_bytes());
+                }
+                fold_extra_cfgs_bytes(&mut key_buf, WASM64_TARGET_EXTRA_CFGS);
+                if let Some(&script_bytes) = dep_script_bytes.get(&uid) {
+                    key_buf.push(1);
+                    key_buf.extend_from_slice(&blaze_blake3::hash(script_bytes));
+                } else {
+                    key_buf.push(0);
+                }
+                let mut dep_entries: OwnVec<(&str, [u8; 32]), Alloc<'_>> =
+                    OwnVec::with_capacity_in(u.deps.len(), alloc);
+                for dep in u.deps.iter() {
+                    if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
+                        && let Some(dep_key) = keys[dep_pos]
+                    {
+                        dep_entries.push((dep.name.as_str(), dep_key.0.0));
+                    }
+                }
+                dep_entries.sort_unstable();
+                for (dep_name, dep_id) in dep_entries {
+                    key_buf.push(0xfe);
+                    key_buf.extend_from_slice(dep_name.as_bytes());
+                    key_buf.push(0);
+                    key_buf.extend_from_slice(&dep_id);
+                }
+                keys[pos] = Some(CrateItemKey(ContentId::of("blaze wasm64 unit 3", key_buf.as_slice())));
+                visited[pos] = 2;
+                continue;
+            }
+            if visited[pos] != 0 {
+                continue;
+            }
+            visited[pos] = 1;
+            stack.push((pos, true));
+            let uid = unit_order[pos];
+            if let Some(u) = graph.units.get(uid.index()) {
+                for dep in u.deps.iter() {
+                    if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
+                        && visited[dep_pos] == 0
+                    {
+                        stack.push((dep_pos, false));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: AVec<'a, CrateItemKey> = OwnVec::with_capacity_in(n, alloc);
+    for key in keys {
+        out.push(key.unwrap_or(CrateItemKey(ContentId([0; 32]))));
+    }
+    out
+}
+
+/// Checks whether any outer `#[...]` attribute prefix of `item_text` names `no_mangle`,
+/// `export_name`, `global_allocator`, `panic_handler`, or `lang` (zero extra crate deps).
+fn item_has_global_override_attr(item_text: &str) -> bool {
+    let bytes = item_text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Skip whitespace and comments between outer attributes.
+        while i < bytes.len() {
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else if bytes.get(i..i + 2) == Some(b"//") {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if bytes.get(i..i + 2) == Some(b"/*") {
+                i += 2;
+                let mut depth = 1usize;
+                while i + 1 < bytes.len() && depth > 0 {
+                    if bytes.get(i..i + 2) == Some(b"/*") {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes.get(i..i + 2) == Some(b"*/") {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        // Only inspect leading outer `#[...]` attributes (stop at item keywords/visibility).
+        if bytes.get(i..i + 2) != Some(b"#[") {
+            break;
+        }
+        i += 2;
+        let attr_start = i;
+        let mut depth = 1usize;
+        let mut in_str = false;
+        let mut escape = false;
+        while i < bytes.len() && depth > 0 {
+            let b = bytes[i];
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        let attr_end = i.saturating_sub(1);
+        if let Some(body) = item_text.get(attr_start..attr_end) {
+            let trimmed = body.trim();
+            let inner = trimmed
+                .strip_prefix("unsafe")
+                .map(str::trim_start)
+                .and_then(|s| s.strip_prefix('('))
+                .and_then(|s| s.strip_suffix(')'))
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            let head = inner.split(['(', '=']).next().unwrap_or("").trim();
+            if matches!(
+                head,
+                "no_mangle" | "export_name" | "global_allocator" | "panic_handler" | "lang"
+            ) || head.ends_with("::no_mangle")
+                || head.ends_with("::export_name")
+                || head.ends_with("::global_allocator")
+                || head.ends_with("::panic_handler")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_override_keyword(text: &str) -> bool {
+    text.contains("no_mangle")
+        || text.contains("export_name")
+        || text.contains("global_allocator")
+        || text.contains("panic_handler")
+        || text.contains("#[lang")
+}
+
+/// Returns `true` iff any non-sysroot crate (`0..tc_base`, excluding the synthesized proc-macro
+/// shim crate) defines a global override attribute (`#[no_mangle]`, `#[export_name]`,
+/// `#[global_allocator]`, `#[panic_handler]`, or `#[lang = ...]`) that could alter symbol binding
+/// or lang-item selection for shared sysroot functions across sibling compiles in a wave.
+fn user_crates_define_global_overrides<'r, 'k>(
+    records: &'r Records<'r>,
+    kept: &FrozenKeptRecords<'k>,
+    tc_base: usize,
+    shim_idx: Option<usize>,
+) -> bool {
+    for krate in 0..tc_base {
+        if shim_idx == Some(krate) {
+            continue;
+        }
+        let mut files_hit = false;
+        if let Some(table) = kept.files.get(krate) {
+            for &(_, text) in table.iter() {
+                if has_override_keyword(text) {
+                    files_hit = true;
+                    break;
+                }
+            }
+        }
+        let mut exps_hit = false;
+        if !files_hit
+            && let Some(table) = kept.expansions.get(krate)
+        {
+            for &(_, text) in table.iter() {
+                if has_override_keyword(text) {
+                    exps_hit = true;
+                    break;
+                }
+            }
+        }
+        if !files_hit && !exps_hit {
+            continue;
+        }
+        let mut found = false;
+        records.each_item(krate, &mut |key, _| {
+            if found {
+                return;
+            }
+            if matches!(
+                records.kind_of_item(key),
+                Some(
+                    ItemKind::Function
+                        | ItemKind::Static
+                        | ItemKind::Struct
+                        | ItemKind::Enum
+                        | ItemKind::Trait
+                        | ItemKind::TypeAlias
+                )
+            ) && records.extern_abi(key).flatten().is_none()
+                && let Some(item_text) = records.signature_text_of(key)
+                && has_override_keyword(item_text.text)
+                && item_has_global_override_attr(item_text.text)
+            {
+                found = true;
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "whole-program wasm64 compilation over arena-backed frames"
 )]
 fn compile_unit_in<'a>(
     cx: &bstd::cx::Cx,
+    clock: &bstd::clock::Clock,
     store: &Path,
     graph: &'a UnitGraph<'a>,
     lock: &'a Lock<'a>,
@@ -2661,6 +3256,8 @@ fn compile_unit_in<'a>(
     producers: &Producers,
     heap: &'static blaze_own::Heap,
     dep_probes: DepScriptProbes<'_>,
+    slot: crate::engine_status::SlotHandle<'_>,
+    worker_budget_override: Option<usize>,
     root_unit: UnitId,
     unit_order: &[UnitId],
     unit_to_pos: &blaze_own::BTreeMap<UnitId, usize, Alloc<'_>>,
@@ -2791,6 +3388,7 @@ fn compile_unit_in<'a>(
         if let Some(bs_id) = graph.units.get(uid.index()).and_then(|u| u.build_script) {
             let encoded = run_dep_build_script(
                 cx,
+                clock,
                 store,
                 graph,
                 lock,
@@ -2799,6 +3397,7 @@ fn compile_unit_in<'a>(
                 producers,
                 heap,
                 dep_probes,
+                crate::engine_status::SlotHandle::NONE,
                 bs_id,
                 &tc_cfg_owned,
                 &tc_names,
@@ -2827,10 +3426,10 @@ fn compile_unit_in<'a>(
     let total_crates = tc_base + tc_units.len();
 
     let mut crates: AVec<'_, CrateInput<'_>> = OwnVec::with_capacity_in(total_crates, alloc);
-    let mut origins: AVec<'_, CrateOrigin<'_>> = OwnVec::with_capacity_in(total_crates, alloc);
-    let mut envs: AVec<'_, Option<CrateEnv<'_>>> = OwnVec::with_capacity_in(total_crates, alloc);
-    let mut editions: AVec<'_, Edition> = OwnVec::with_capacity_in(total_crates, alloc);
-    let mut proc_keys: AVec<'_, (usize, CrateItemKey)> = OwnVec::new_in(alloc);
+    let mut origins: OwnVec<CrateOrigin<'a>, Bump<'a>> = OwnVec::with_capacity_in(total_crates, bump);
+    let mut env_facts: OwnVec<Option<EnvFacts<'a>>, Bump<'a>> = OwnVec::with_capacity_in(total_crates, bump);
+    let mut editions: OwnVec<Edition, Bump<'a>> = OwnVec::with_capacity_in(total_crates, bump);
+    let mut proc_keys: OwnVec<(usize, CrateItemKey), Bump<'a>> = OwnVec::new_in(bump);
 
     // Base wasm64 cfg atoms slice (with `debug_assertions` matching dev profile).
     let mut base_cfg: AVec<'_, (&str, Option<&str>)> =
@@ -2844,6 +3443,11 @@ fn compile_unit_in<'a>(
         .iter()
         .position(|u| u.name == "proc_macro")
         .map(|i| tc_base + i);
+
+    // Compute injective, workspace-independent deterministic `CrateItemKey`s for all units in
+    // `unit_order` bottom-up (dependencies before dependents), folding source root, features,
+    // target cfgs, dep build-script outputs, and direct dep crate keys (Rules 21 & 25).
+    let unit_crate_keys = compute_wasm64_unit_keys(graph, unit_order, unit_to_pos, &dep_script_bytes, alloc);
 
     // UnitGraph crates (`root_unit` at index 0 and its transitive dependencies).
     for (pos, &uid) in unit_order.iter().enumerate() {
@@ -2914,55 +3518,20 @@ fn compile_unit_in<'a>(
         }
 
         let unit_implicit = implicit(u.edition, &u.kind);
+        let crate_key = unit_crate_keys[pos];
 
-        // Workspace-independent deterministic crate key (Rule 25): never hashes host `UnitId(uid.0)`,
-        // so compiling the same build script or proc-macro from any workspace emits byte-identical
-        // `.wasm` output.
-        let mut key_buf: OwnVec<u8, Alloc<'_>> = OwnVec::new_in(alloc);
-        key_buf.extend_from_slice(u.name.as_str().as_bytes());
-        key_buf.push(0);
-        key_buf.extend_from_slice(u.version.as_str().as_bytes());
-        key_buf.push(0);
-        key_buf.extend_from_slice(u.crate_name.as_str().as_bytes());
-        key_buf.push(0);
-        let kind_byte: u8 = match u.kind {
-            UnitKind::Lib => 1,
-            UnitKind::ProcMacro => 2,
-            UnitKind::BuildScript => 3,
-            UnitKind::Bin(_) => 4,
-            UnitKind::Test { .. } => 5,
-            UnitKind::Example(_) => 6,
-            UnitKind::Bench(_) => 7,
-            _ => 8,
+        let facts = EnvFacts {
+            crate_name: bump.alloc_str(u.crate_name.as_str()),
+            package: Some((bump.alloc_str(u.name.as_str()), bump.alloc_str(u.version.as_str()))),
+            bin: None,
+            seen: seen_root,
+            read_folder: prefix_str,
+            build_script: u.build_script.is_some(),
+            script: script_ref,
+            test_or_bench: false,
+            bin_exes: BinNames::NONE,
+            meta: graph.meta_of(u.package).map(|m| m.vars()),
         };
-        key_buf.push(kind_byte);
-        let mut sorted_feats: OwnVec<&str, Alloc<'_>> = OwnVec::with_capacity_in(feats_slice.len(), alloc);
-        sorted_feats.extend_from_slice(feats_slice);
-        sorted_feats.sort_unstable();
-        sorted_feats.dedup();
-        for f in sorted_feats {
-            key_buf.push(0);
-            key_buf.extend_from_slice(f.as_bytes());
-        }
-        fold_extra_cfgs_bytes(&mut key_buf, WASM64_TARGET_EXTRA_CFGS);
-        let crate_key = CrateItemKey(ContentId::of("blaze wasm64 unit 2", key_buf.as_slice()));
-
-        let env = CrateEnv::of(
-            EnvFacts {
-                crate_name: bump.alloc_str(u.crate_name.as_str()),
-                package: Some((bump.alloc_str(u.name.as_str()), bump.alloc_str(u.version.as_str()))),
-                bin: None,
-                seen: seen_root,
-                read_folder: prefix_str,
-                build_script: u.build_script.is_some(),
-                script: script_ref,
-                test_or_bench: false,
-                bin_exes: BinNames::NONE,
-                meta: graph.meta_of(u.package).map(|m| m.vars()),
-            },
-            alloc,
-        )
-        .ok();
 
         let unit_edition = syntax_edition(u.edition);
         crates.push(CrateInput {
@@ -2978,7 +3547,7 @@ fn compile_unit_in<'a>(
             script: script_ref,
         });
         origins.push(origin);
-        envs.push(env);
+        env_facts.push(Some(facts));
         editions.push(unit_edition);
         if let Some(&pm_key) = dep_pm_keys_by_unit.get(&uid) {
             proc_keys.push((krate_idx, pm_key));
@@ -3014,7 +3583,7 @@ fn compile_unit_in<'a>(
             script: None,
         });
         origins.push(CrateOrigin::Virtual { root: shim_root, text: WASM64_PROC_MACRO_SHIM });
-        envs.push(toolchain_crate_env("blaze_wasm64_pm_shim", "/virtual/shim/", alloc));
+        env_facts.push(Some(toolchain_env_facts("blaze_wasm64_pm_shim", "/virtual/shim/")));
         editions.push(Edition::E2024);
     }
 
@@ -3057,7 +3626,7 @@ fn compile_unit_in<'a>(
             script: None,
         });
         origins.push(CrateOrigin::Toolchain { view: u.pack, prefix: u.prefix });
-        envs.push(toolchain_crate_env(u.name, u.prefix, alloc));
+        env_facts.push(Some(toolchain_env_facts(u.name, u.prefix)));
         editions.push(u.edition);
     }
 
@@ -3076,148 +3645,252 @@ fn compile_unit_in<'a>(
         bstd: role_id(Role::Bstd),
     };
 
-    // 5. Resolve all crates together with `blaze-scope`, reusing persisted disk records for
-    //    `wasm64-blaze-wasip1` sysroot crates (`krate >= tc_base`) under
-    //    `<store>/wasm64-sysroot-v2/<tc_id>-<producers_hash>/` (Rule 21 & Rule 51: content-addressed
-    //    records on disk keyed by toolchain + producer/format identity, page cache only, zero
-    //    in-memory cross-command cache).
-    let sources: &'a Wasm64Sources<'a, 'a> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
-        Wasm64Sources {
-            origins,
-            envs,
-            editions,
-            proc_keys,
-            procs: pm_hook,
-            arena,
-        },
-        frame,
-    ));
-    let par = CompilePar::new()?;
+    // 5. Resolve all crates together with `blaze-scope` inside a dedicated `scope_frame`, reusing
+    //    zero-copy `mmap` persisted disk records for `wasm64-blaze-wasip1` sysroot crates
+    //    (`krate >= tc_base`) under `<store>/wasm64-sysroot-v2/<tc_id>-<producers_hash>/`
+    //    (Rule 21 & Rule 51). Immediately after extracting/encoding records into `frame`, drop
+    //    `solved`, `sysroot_kept`, and `scope_frame` BEFORE codegen starts so ~260–500 MiB of
+    //    `CrateNames` ASTs/scopes and `exports`/`inner`/`read` mappings are freed up front.
+    let module_name = graph.units[root_unit.index()].name.as_str();
+    let live_slot = if depth == 0 { slot } else { crate::engine_status::SlotHandle::NONE };
+    live_slot.set_label(|dst| {
+        let _ = write!(dst, "{module_name} · resolving");
+    });
+    let frozen_sources: &'a FrozenWasm64Sources<'a, 'a> = frame.alloc(FrozenWasm64Sources {
+        origins: origins.into_bump_slice(),
+        env_facts: env_facts.into_bump_slice(),
+        editions: editions.into_bump_slice(),
+        proc_keys: proc_keys.into_bump_slice(),
+        procs: pm_hook,
+    });
     let sysroot_dir = store
         .join("wasm64-sysroot-v2")
         .join(wasm64_sysroot_dir_name(tc_id, producers, alloc).as_str());
-    let mut sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump);
-    let sysroot_guard = if sysroot_kept.has_missing() {
-        let guard = SYSROOT_INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump);
-        if sysroot_kept.has_missing() { Some(guard) } else { None }
-    } else {
-        None
-    };
-    let ready = Ready::serial(core::time::Duration::from_secs(120));
-    let (solved, _) = resolve_kept(crates.as_slice(), sysroot, sources, &par, &ready, &sysroot_kept, bump)
-        .map_err(|(at, e)| {
-            let name = crates.get(at).map_or("<unknown>", |c| c.name);
-            classify_scope_resolve_error(name, &e)
-        })?;
-    // Release `call_frame` and `solve_frame` before record encoding and wasm64 codegen.
-    drop(par);
 
-    // Extract proc-macro exports in exact `_DECLS` order (including macro-generated
-    // `#[proc_macro*]` items such as `derive_more-impl`'s `create_derive!`) if in ProcMacro mode.
     let mut exported_macros: std::vec::Vec<Exported> = std::vec::Vec::new();
-    if mode == CompileMode::ProcMacro
-        && let Some(Solved::Solved(pm_scope)) = solved.first()
-    {
-        for (idx, entry) in pm_scope.names.proc_exports.iter().enumerate() {
-            let helper_list: std::vec::Vec<std::string::String> = entry
-                .helpers
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            exported_macros.push(Exported {
-                index: u32::try_from(idx).unwrap_or(u32::MAX),
-                kind: match entry.kind {
-                    blaze_surface::ProcKind::Derive => ProcKind::Derive,
-                    blaze_surface::ProcKind::Attr => ProcKind::Attr,
-                    blaze_surface::ProcKind::FnLike => ProcKind::FnLike,
-                },
-                name: entry.macro_name.to_owned(),
-                helpers: helper_list,
-            });
-        }
-    }
+    let mut root_scope_notes: blaze_own::String<Bump<'a>> = blaze_own::String::new_in(bump);
+    let mut kept_names: OwnVec<&'a [u8], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_names_proofs: OwnVec<Option<blaze_scope::names_record::Verified<'a>>, Bump<'a>> =
+        OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_items: OwnVec<&'a [u8], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_items_proofs: OwnVec<Option<blaze_scope::items_record::VerifiedItems<'a>>, Bump<'a>> =
+        OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_proc_macros: OwnVec<bool, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_files: OwnVec<&'a [(&'a str, &'a str)], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_tc_packs: OwnVec<Option<PackView<'a>>, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_expansions: OwnVec<&'a [(LibKey, &'a str)], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_origins: OwnVec<&'a [(LibKey, &'a [u8])], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
+    let mut kept_mapped_expansions: OwnVec<Option<&'a [u8]>, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
 
-    // 6. Collect names & items records into `bump`, atomically persist newly-solved sysroot
-    //    records, and construct `blaze-ladder` `Records`.
-    let fresh_sysroot = sysroot_kept.take_fresh();
-    let mut kept = KeptRecords {
-        names: OwnVec::with_capacity_in(crates.len(), alloc),
-        items: OwnVec::with_capacity_in(crates.len(), alloc),
-        files: OwnVec::with_capacity_in(crates.len(), alloc),
-        tc_packs: OwnVec::with_capacity_in(crates.len(), alloc),
-        arena,
-        expansions: OwnVec::with_capacity_in(crates.len(), alloc),
-        origins: OwnVec::with_capacity_in(crates.len(), alloc),
-    };
-    for (krate, entry) in solved.iter().enumerate() {
-        let tc_pack = (krate >= tc_base).then(|| tc_units[krate - tc_base].pack);
-        kept.tc_packs.push(tc_pack);
-        match entry {
-            Solved::Solved(scope) => {
-                let c = scope.names;
-                if let Some(fresh) = fresh_sysroot.get(&krate) {
-                    kept.names.push(aligned(&fresh.names, bump));
-                    kept.items.push(aligned(&fresh.items, bump));
-                } else {
-                    let nr = names_record::encode(c, alloc)
-                        .map_err(|e| std::format!("names_record encode for `{}`: {e:?}", c.name))?;
-                    kept.names.push(aligned(&nr, bump));
-                    let ir = items_record::encode(c, alloc)
-                        .map_err(|e| std::format!("items_record encode for `{}`: {e:?}", c.name))?;
-                    kept.items.push(aligned(&ir, bump));
+    {
+        let scope_frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
+            .map_err(|_| SelfCompileError::Failed("failed to reserve wasm64 scope frame".into()))?;
+        let scope_erased = Erased::new(&scope_frame);
+        let scope_bump = scope_erased.bump();
+        let scope_alloc = scope_erased.handle();
+
+        let (sysroot_kept, sysroot_guard) = {
+            let _open_span = cx.span("wasm64: open sysroot");
+            let mut kept = Wasm64SysrootKept::open(
+                &sysroot_dir,
+                tc_base,
+                crates.as_slice(),
+                &scope_frame,
+                scope_bump,
+                frame,
+                bump,
+            );
+            let guard = if kept.has_missing() {
+                let g = SYSROOT_INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                kept = Wasm64SysrootKept::open(
+                    &sysroot_dir,
+                    tc_base,
+                    crates.as_slice(),
+                    &scope_frame,
+                    scope_bump,
+                    frame,
+                    bump,
+                );
+                if kept.has_missing() { Some(g) } else { None }
+            } else {
+                None
+            };
+            (kept, guard)
+        };
+
+        let solved = {
+            let _resolve_span = cx.span("wasm64: resolve_kept");
+            let scope_sources = WorkerWasm64Sources::new_in(frozen_sources, &scope_frame);
+            let par = CompilePar::new()?;
+            let ready = Ready::serial(core::time::Duration::from_secs(120));
+            let (solved, _) = resolve_kept(
+                crates.as_slice(),
+                sysroot,
+                scope_sources,
+                &par,
+                &ready,
+                &sysroot_kept,
+                scope_bump,
+            )
+            .map_err(|(at, e)| {
+                let name = crates.get(at).map_or("<unknown>", |c| c.name);
+                classify_scope_resolve_error(name, &e)
+            })?;
+            // Release `call_frame` and `solve_frame` before record encoding and wasm64 codegen.
+            drop(par);
+            solved
+        };
+
+        // Extract proc-macro exports in exact `_DECLS` order (including macro-generated
+        // `#[proc_macro*]` items such as `derive_more-impl`'s `create_derive!`) and up to 6 root
+        // scope diagnostic notes before `scope_frame` drops.
+        if let Some(Solved::Solved(root_scope)) = solved.first() {
+            if mode == CompileMode::ProcMacro {
+                for (idx, entry) in root_scope.names.proc_exports.iter().enumerate() {
+                    let helper_list: std::vec::Vec<std::string::String> = entry
+                        .helpers
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    exported_macros.push(Exported {
+                        index: u32::try_from(idx).unwrap_or(u32::MAX),
+                        kind: match entry.kind {
+                            blaze_surface::ProcKind::Derive => ProcKind::Derive,
+                            blaze_surface::ProcKind::Attr => ProcKind::Attr,
+                            blaze_surface::ProcKind::FnLike => ProcKind::FnLike,
+                        },
+                        name: entry.macro_name.to_owned(),
+                        helpers: helper_list,
+                    });
                 }
-                let mut f_map = blaze_own::BTreeMap::new_in(alloc);
-                for f in c.files.iter() {
-                    f_map.insert(&*bump.alloc_str(f.package.as_str()), f.text);
-                }
-                kept.files.push(f_map);
-                let mut e_map = blaze_own::BTreeMap::new_in(alloc);
-                let mut o_map = blaze_own::BTreeMap::new_in(alloc);
-                for (call, e) in c.expansions.iter() {
-                    if let Some(m) = e.made.as_ref() {
-                        e_map.insert(*call, m.text);
-                        let bytes: &'a [u8] = match &m.origins {
-                            Ok(b) => bump.alloc_slice_copy(b),
-                            Err(_) => &[],
+            }
+            for n in root_scope.names.notes.iter().take(6) {
+                let _ = write!(root_scope_notes, "; scope note: {n:?}");
+            }
+        }
+
+        // 6. Collect names & items records into `frame`-backed `Sync` slices, pre-verify proofs
+        //    ONCE per crate (Rule 74), and atomically persist newly-solved sysroot records.
+        let _freeze_span = cx.span("wasm64: freeze records");
+        let fresh_sysroot = sysroot_kept.take_fresh();
+        for (krate, entry) in solved.iter().enumerate() {
+            let tc_pack = (krate >= tc_base).then(|| tc_units[krate - tc_base].pack);
+            kept_tc_packs.push(tc_pack);
+            let is_pm = crates.get(krate).is_some_and(|c| c.implicit.proc_macro);
+            kept_proc_macros.push(is_pm);
+            match entry {
+                Solved::Solved(scope) => {
+                    let c = scope.names;
+                    let (names_bytes, items_bytes): (&'a [u8], &'a [u8]) =
+                        if let Some(fresh) = fresh_sysroot.get(&krate) {
+                            (aligned(&fresh.names, bump), aligned(&fresh.items, bump))
+                        } else {
+                            let nr = names_record::encode(c, scope_alloc)
+                                .map_err(|e| std::format!("names_record encode for `{}`: {e:?}", c.name))?;
+                            let ir = items_record::encode(c, scope_alloc)
+                                .map_err(|e| std::format!("items_record encode for `{}`: {e:?}", c.name))?;
+                            (aligned(&nr, bump), aligned(&ir, bump))
                         };
-                        o_map.insert(*call, bytes);
+                    kept_names.push(names_bytes);
+                    kept_names_proofs.push(
+                        blaze_scope::names_record::Verified::check_header(names_bytes)
+                            .ok()
+                            .map(|v| v.bind_bump_cache(bump)),
+                    );
+                    kept_items.push(items_bytes);
+                    kept_items_proofs.push(
+                        blaze_scope::items_record::VerifiedItems::check_header(items_bytes).ok(),
+                    );
+                    if krate >= tc_base {
+                        // Toolchain files are served directly from `tc_packs[krate]` (zero extra copy).
+                        kept_files.push(&[]);
+                    } else {
+                        let mut f_vec: OwnVec<(&'a str, &'a str), Bump<'a>> =
+                            OwnVec::with_capacity_in(c.files.len(), bump);
+                        for f in c.files.iter() {
+                            // Copy package path and file text out of `scope_frame` into `frame` (`'a`)
+                            // so `scope_frame` drops freely before codegen begins.
+                            f_vec.push((&*bump.alloc_str(f.package.as_str()), bump.alloc_str(f.text)));
+                        }
+                        f_vec.sort_unstable_by_key(|(p, _)| *p);
+                        f_vec.dedup_by_key(|(p, _)| *p);
+                        kept_files.push(f_vec.into_bump_slice());
+                    }
+
+                    let mut e_map = blaze_own::BTreeMap::new_in(scope_alloc);
+                    let mut o_map = blaze_own::BTreeMap::new_in(scope_alloc);
+                    for (call, e) in c.expansions.iter() {
+                        if let Some(m) = e.made.as_ref() {
+                            e_map.insert(*call, m.text);
+                            let bytes: &[u8] = match &m.origins {
+                                Ok(b) => b.as_slice(),
+                                Err(_) => &[],
+                            };
+                            o_map.insert(*call, bytes);
+                        }
+                    }
+                    if krate >= tc_base
+                        && let Some(fresh) = fresh_sysroot.get(&krate)
+                    {
+                        let exp_bytes = encode_expansions_v2(&e_map, &o_map, scope_alloc);
+                        let key_hex_buf = hex_bytes_buf(&crates[krate].key.0.0);
+                        let key_hex = core::str::from_utf8(&key_hex_buf).unwrap_or("");
+                        let _ = publish_sysroot_crate(&sysroot_dir, key_hex, fresh, exp_bytes.as_slice());
+                        let held_exp: &'a [u8] = bump.alloc_slice_copy(exp_bytes.as_slice());
+                        kept_expansions.push(&[]);
+                        kept_origins.push(&[]);
+                        kept_mapped_expansions.push(Some(held_exp));
+                    } else {
+                        let mut e_vec: OwnVec<(LibKey, &'a str), Bump<'a>> =
+                            OwnVec::with_capacity_in(e_map.len(), bump);
+                        for (&call, &text) in e_map.iter() {
+                            // Copy expansion text out of `scope_frame` into `frame` so `scope_frame` drops freely.
+                            e_vec.push((call, bump.alloc_str(text)));
+                        }
+                        let mut o_vec: OwnVec<(LibKey, &'a [u8]), Bump<'a>> =
+                            OwnVec::with_capacity_in(o_map.len(), bump);
+                        for (&call, &bytes) in o_map.iter() {
+                            o_vec.push((call, bump.alloc_slice_copy(bytes)));
+                        }
+                        kept_expansions.push(e_vec.into_bump_slice());
+                        kept_origins.push(o_vec.into_bump_slice());
+                        kept_mapped_expansions.push(None);
                     }
                 }
-                if krate >= tc_base
-                    && let Some(fresh) = fresh_sysroot.get(&krate)
-                {
-                    let exp_bytes = encode_expansions_table(&e_map, &o_map);
-                    let key_hex_buf = hex_bytes_buf(&crates[krate].key.0.0);
-                    let key_hex = core::str::from_utf8(&key_hex_buf).unwrap_or("");
-                    let _ = publish_sysroot_crate(&sysroot_dir, key_hex, fresh, &exp_bytes);
+                Solved::Found { .. } => {
+                    let cached = sysroot_kept.loaded_at(krate).ok_or_else(|| {
+                        let name = crates.get(krate).map_or("<unknown>", |c| c.name);
+                        SelfCompileError::StoreError(std::format!(
+                            "cached sysroot crate `{name}` missing loaded records"
+                        ))
+                    })?;
+                    validate_expansions_v2(cached.expansions)
+                        .map_err(SelfCompileError::StoreError)?;
+                    kept_names.push(cached.names);
+                    kept_names_proofs.push(
+                        blaze_scope::names_record::Verified::check_header(cached.names)
+                            .ok()
+                            .map(|v| v.bind_bump_cache(bump)),
+                    );
+                    kept_items.push(cached.items);
+                    kept_items_proofs.push(
+                        blaze_scope::items_record::VerifiedItems::check_header(cached.items).ok(),
+                    );
+                    // Toolchain files are served directly from `tc_packs[krate]` (zero extra copy).
+                    kept_files.push(&[]);
+                    // Sysroot expansions are queried directly in-place via O(log N) binary search
+                    // over the read-only mmap'd `BZWEXP02` file (zero copy, zero upfront decode).
+                    kept_expansions.push(&[]);
+                    kept_origins.push(&[]);
+                    kept_mapped_expansions.push(Some(cached.expansions));
                 }
-                kept.expansions.push(e_map);
-                kept.origins.push(o_map);
-            }
-            Solved::Found { .. } => {
-                let cached = sysroot_kept.loaded_at(krate).ok_or_else(|| {
-                    let name = crates.get(krate).map_or("<unknown>", |c| c.name);
-                    SelfCompileError::StoreError(std::format!(
-                        "cached sysroot crate `{name}` missing loaded records"
-                    ))
-                })?;
-                kept.names.push(cached.names);
-                kept.items.push(cached.items);
-                // Toolchain files are served directly from `tc_packs[krate]` (zero extra copy).
-                kept.files.push(blaze_own::BTreeMap::new_in(alloc));
-                let mut e_map = blaze_own::BTreeMap::new_in(alloc);
-                let mut o_map = blaze_own::BTreeMap::new_in(alloc);
-                decode_expansions_table(cached.expansions, &mut e_map, &mut o_map)
-                    .map_err(SelfCompileError::StoreError)?;
-                kept.expansions.push(e_map);
-                kept.origins.push(o_map);
             }
         }
+        drop(sysroot_guard);
+        // `solved`, `sysroot_kept` (`exports`/`inner`/`read` mappings), and `scope_frame` all drop here!
     }
-    drop(sysroot_guard);
 
     let keys: &'a [CrateItemKey] = {
         let mut v: OwnVec<CrateItemKey, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
@@ -3252,42 +3925,61 @@ fn compile_unit_in<'a>(
         v.into_bump_slice()
     };
 
-    let load: &'a KeptRecords<'a> =
-        blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(kept, frame));
+    let frozen_kept: &'a FrozenKeptRecords<'a> = frame.alloc(FrozenKeptRecords {
+        names: kept_names.into_bump_slice(),
+        names_proofs: kept_names_proofs.into_bump_slice(),
+        items: kept_items.into_bump_slice(),
+        items_proofs: kept_items_proofs.into_bump_slice(),
+        proc_macros: kept_proc_macros.into_bump_slice(),
+        files: kept_files.into_bump_slice(),
+        tc_packs: kept_tc_packs.into_bump_slice(),
+        expansions: kept_expansions.into_bump_slice(),
+        origins: kept_origins.into_bump_slice(),
+        mapped_expansions: kept_mapped_expansions.into_bump_slice(),
+    });
+    let coord_load: &'a WorkerKeptRecords<'a, 'a> =
+        frame.alloc(WorkerKeptRecords { shared: frozen_kept, frame });
     let log: &'a Log<'a> =
         blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Log::new(crate_names, alloc), frame));
     let records: &'a Records<'a> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
-        Records::new(keys, load, log, infer_frame, alloc),
+        Records::new(keys, coord_load, log, infer_frame, alloc),
         frame,
     ));
-    let module_name = graph.units[root_unit.index()].name.as_str();
     let pm_crate_key = crates.first().map(|c| c.key);
-    let body_sources: &'a Sourced<'a, Wasm64Sources<'a, 'a>> =
-        blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Sourced(sources), frame));
+    let worker_budget = worker_budget_override.unwrap_or_else(|| {
+        usize::try_from(cx.workers().saturating_sub(1))
+            .unwrap_or(0)
+            .min(crate::parallel_walk::MAX_WORKERS)
+    });
     let wasm = emit_wasm64_from_records(
+        cx,
+        clock,
         records,
         infer_frame,
+        keys,
+        crate_names,
         lang_crates,
-        body_sources,
+        frozen_kept,
+        frozen_sources,
         tc_id,
         producers,
         mode,
+        tc_base,
         shim_idx,
         module_name,
         pm_crate_key,
+        worker_budget,
+        dep_probes.wave,
+        live_slot,
         alloc,
-        heap.alloc(),
+        heap,
     )
     .map_err(|err| {
-        if let Some(Solved::Solved(scope)) = solved.first()
-            && !scope.names.notes.is_empty()
-        {
-            let mut note_str = std::string::String::new();
-            for n in scope.names.notes.iter().take(6) {
-                let _ = write!(note_str, "; scope note: {n:?}");
-            }
+        if !root_scope_notes.is_empty() {
             return match err {
-                SelfCompileError::Failed(msg) => SelfCompileError::Failed(std::format!("{msg}{note_str}")),
+                SelfCompileError::Failed(msg) => {
+                    SelfCompileError::Failed(std::format!("{msg}{}", root_scope_notes.as_str()))
+                }
                 other => other,
             };
         }
@@ -3296,45 +3988,90 @@ fn compile_unit_in<'a>(
     Ok(CompiledWasm64 { wasm, macros: exported_macros })
 }
 
-#[expect(clippy::too_many_arguments, reason = "ties NamesRecords<'n> lifetime cleanly to &records")]
-fn emit_wasm64_from_records<'n>(
-    records: &'n Records<'n>,
-    infer_frame: &'n Frame,
-    lang_crates: &'n [usize],
-    body_sources: &'n dyn BodySources,
+#[expect(clippy::too_many_arguments, reason = "ties frozen Sync wasm64 records/sources, wave cache, and parallel closure driver cleanly")]
+fn emit_wasm64_from_records<'a, 'p>(
+    cx: &bstd::cx::Cx,
+    clock: &bstd::clock::Clock,
+    records: &'a Records<'a>,
+    infer_frame: &'a Frame,
+    keys: &'a [CrateItemKey],
+    crate_names: &'a [&'a str],
+    lang_crates: &'a [usize],
+    frozen_kept: &'a FrozenKeptRecords<'a>,
+    frozen_sources: &'a FrozenWasm64Sources<'a, 'p>,
     tc_id: ToolchainId,
     producers: &Producers,
     mode: CompileMode,
+    tc_base: usize,
     shim_idx: Option<usize>,
     module_name: &str,
     pm_crate_key: Option<CrateItemKey>,
-    alloc: Alloc<'n>,
-    heap_alloc: Alloc<'static>,
+    worker_budget: usize,
+    wave: Option<&Wasm64WaveCache>,
+    slot: crate::engine_status::SlotHandle<'_>,
+    alloc: Alloc<'a>,
+    heap: &'static blaze_own::Heap,
 ) -> Result<std::vec::Vec<u8>, SelfCompileError> {
-    let nr = NamesRecords { records, frame: infer_frame, lang_crates, body_sources: Some(body_sources) };
+    let heap_alloc = heap.alloc();
+    let shared_alloc = heap.shared();
     let builder = wasm64_builder(tc_id, producers);
+    let local_front: Option<SharedLazyFrontHandle> = match wave {
+        Some(_) => None,
+        None => Some(Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc)),
+    };
+    let shared_front: &SharedLazyFrontHandle = match (wave, &local_front) {
+        (Some(w), _) => &w.shared_front,
+        (None, Some(f)) => f,
+        (None, None) => {
+            return Err(SelfCompileError::Failed(std::string::String::from(
+                "missing wasm64 SharedLazyFront handle",
+            )));
+        }
+    };
+    let lir_cache = match wave {
+        Some(w) if !user_crates_define_global_overrides(records, frozen_kept, tc_base, shim_idx) => {
+            Some(w.lir_cache(mode))
+        }
+        _ => None,
+    };
 
-    // 7. Single-pass LIR -> Wasm64 compilation! Use `heap_alloc` for the growing worklist,
-    //    `Vec<OwnedFunc>`, and emitted wasm buffer so reallocations free old backing storage
-    //    instead of accumulating inside the bump-only scratch frame.
+    let map_walk_err = |err: crate::parallel_walk::Wasm64WalkError<SelfCompileError>| -> SelfCompileError {
+        match err {
+            crate::parallel_walk::Wasm64WalkError::Caller(e) => e,
+            crate::parallel_walk::Wasm64WalkError::Plan(e) => map_wasm64_build_error(module_name, mode, e),
+            crate::parallel_walk::Wasm64WalkError::Worker { symbol, message } => {
+                let kind = match mode {
+                    CompileMode::BuildScript => "build-script",
+                    CompileMode::ProcMacro => "proc-macro",
+                };
+                let hex = Hex64::from_bytes(symbol);
+                SelfCompileError::Failed(std::format!(
+                    "wasm64 {kind} compile failed for {}: {}",
+                    hex.as_str(),
+                    message.as_str()
+                ))
+            }
+            crate::parallel_walk::Wasm64WalkError::Infra(message) => {
+                SelfCompileError::Failed(std::string::String::from(message.as_str()))
+            }
+        }
+    };
+
+    // 7. Parallel LIR -> Wasm64 closure compilation over `Wasm64Plan` + command-wave
+    //    `SharedLazyFront` + cooperative single-flight `Wasm64LirCache` + `AffinityScheduler`,
+    //    with canonical `[u8; 32]` key-sort determinism barrier in `Wasm64Plan::finish_emit` (Rule 25).
     let mut wasm_out: AVec<'static, u8> = OwnVec::new_in(heap_alloc);
     match mode {
         CompileMode::BuildScript => {
-            let roots = run_roots(nr.records, nr.lang_crates, builder.settings.panic, &[], nr.frame, heap_alloc, alloc)
-                .map_err(|e| std::format!("build-script run_roots failed: {e}"))?;
+            let roots = {
+                let _span = cx.span("wasm64: run_roots");
+                run_roots(records, lang_crates, builder.settings.panic, &[], infer_frame, heap_alloc, alloc)
+                    .map_err(|e| std::format!("build-script run_roots failed: {e}"))?
+            };
             let maker_entry = match roots.shim() {
                 Some(shim) => Some(shim.main.tabled),
                 None => (!roots.is_empty()).then(|| roots.root(0).tabled),
             };
-            let mut maker = Maker::<SelfCompileGrant, SecondCheck>::of_roots(
-                nr,
-                maker_entry,
-                &roots,
-                SecondCheck,
-                &builder,
-                Some(crate::run_parent::command_make_watch()),
-                heap_alloc,
-            );
             let opts = Wasm64BuildOpts {
                 module_name,
                 start_symbol: Some(roots.entry),
@@ -3343,16 +4080,58 @@ fn emit_wasm64_from_records<'n>(
                 include_blaze_host_v1: false,
                 opts: Wasm64Opts::USER_PROGRAM,
             };
-            compile_roots_to_wasm64(
-                &roots,
-                |_| Some(SelfCompileGrant),
-                &mut maker,
-                &opts,
-                default_wasm64_import,
-                &mut wasm_out,
-                heap_alloc,
-            )
-            .map_err(|e| map_wasm64_build_error(module_name, CompileMode::BuildScript, e))?;
+            let mut plan = Wasm64Plan::from_roots(&roots, records, &opts, heap_alloc, shared_alloc)
+                .map_err(|e| map_wasm64_build_error(module_name, CompileMode::BuildScript, e))?;
+            let factory = Wasm64CompileFactory {
+                keys,
+                crate_names,
+                lang_crates,
+                kept: frozen_kept,
+                sources: frozen_sources,
+                builder,
+                maker_entry,
+                maker_start: roots.maker_start,
+                shim_override: None,
+                heap,
+            };
+            {
+                let _span = cx.span("wasm64: closure walk");
+                crate::parallel_walk::run_wasm64_closure_with_cache(
+                    cx,
+                    clock,
+                    &mut plan,
+                    &factory,
+                    shared_front,
+                    lir_cache,
+                    worker_budget,
+                    |_, _| Ok::<SelfCompileGrant, SelfCompileError>(SelfCompileGrant),
+                    |_| Ok(()),
+                    |tabled, out| crate::parallel_walk::format_item_short_label(records, tabled, 36, out),
+                    crate::parallel_walk::WalkProgress::Slot { handle: slot, prefix: module_name, phase: "compiling" },
+                    heap_alloc,
+                    heap,
+                )
+                .map_err(map_walk_err)?;
+            }
+            slot.set_label(|dst| {
+                let _ = write!(dst, "{module_name} · linking");
+            });
+            {
+                let _span = cx.span("wasm64: finish_emit");
+                plan.finish_emit(
+                    &opts,
+                    |tabled, _| {
+                        let lib = records.key_beginning(tabled.0.to_be_bytes())?;
+                        let shown = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib);
+                        let path = shown.path()?;
+                        Some(blaze_own::String::from_str_in(path, heap_alloc))
+                    },
+                    default_wasm64_import,
+                    &mut wasm_out,
+                    heap_alloc,
+                )
+                .map_err(|e| map_wasm64_build_error(module_name, CompileMode::BuildScript, e))?;
+            }
         }
         CompileMode::ProcMacro => {
             let shim_crate = shim_idx
@@ -3384,20 +4163,6 @@ fn emit_wasm64_from_records<'n>(
                 .map_err(|e| std::format!("symbol for blaze_proc_macro_expand: {e}"))?;
             let decls_sym = static_symbol(decls_item);
 
-            let mut maker = Maker::<SelfCompileGrant, SecondCheck>::of_start(
-                nr,
-                Some(expand_item),
-                MakerStart::Direct(expand_lib),
-                SecondCheck,
-                &builder,
-                Some(crate::run_parent::command_make_watch()),
-                heap_alloc,
-            );
-            // Register the injected proc-macro shim crate as an export-override crate so
-            // `export_shim` binds `libc::getenv` to `blaze_wasm64_pm_shim::getenv` (->
-            // `blaze_proc_macro_64::env_var`) instead of `wasi_rt::rt::env::getenv` (whose
-            // `ENV` is uninitialized in reactor modules that enter via `_initialize`).
-            maker.set_export_override_crates(&[shim_crate]);
             let exports = [
                 (init_sym, "_initialize"),
                 (alloc_sym, "blaze_proc_macro_alloc"),
@@ -3412,23 +4177,74 @@ fn emit_wasm64_from_records<'n>(
                 include_blaze_host_v1: false,
                 opts: Wasm64Opts::USER_PROGRAM,
             };
-            compile_items_to_wasm64(
+            let mut plan = Wasm64Plan::from_items(
                 &[init_item, alloc_item, expand_item],
                 &[decls_item],
-                |_| Some(SelfCompileGrant),
-                &mut maker,
+                records,
                 &opts,
-                default_wasm64_import,
-                &mut wasm_out,
                 heap_alloc,
+                shared_alloc,
             )
             .map_err(|e| map_wasm64_build_error(module_name, CompileMode::ProcMacro, e))?;
+            let factory = Wasm64CompileFactory {
+                keys,
+                crate_names,
+                lang_crates,
+                kept: frozen_kept,
+                sources: frozen_sources,
+                builder,
+                maker_entry: Some(expand_item),
+                maker_start: MakerStart::Direct(expand_lib),
+                shim_override: Some(shim_crate),
+                heap,
+            };
+            {
+                let _span = cx.span("wasm64: closure walk");
+                crate::parallel_walk::run_wasm64_closure_with_cache(
+                    cx,
+                    clock,
+                    &mut plan,
+                    &factory,
+                    shared_front,
+                    lir_cache,
+                    worker_budget,
+                    |_, _| Ok::<SelfCompileGrant, SelfCompileError>(SelfCompileGrant),
+                    |_| Ok(()),
+                    |tabled, out| crate::parallel_walk::format_item_short_label(records, tabled, 36, out),
+                    crate::parallel_walk::WalkProgress::Slot { handle: slot, prefix: module_name, phase: "compiling" },
+                    heap_alloc,
+                    heap,
+                )
+                .map_err(map_walk_err)?;
+            }
+            slot.set_label(|dst| {
+                let _ = write!(dst, "{module_name} · linking");
+            });
+            {
+                let _span = cx.span("wasm64: finish_emit");
+                plan.finish_emit(
+                    &opts,
+                    |tabled, _| {
+                        let lib = records.key_beginning(tabled.0.to_be_bytes())?;
+                        let shown = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib);
+                        let path = shown.path()?;
+                        Some(blaze_own::String::from_str_in(path, heap_alloc))
+                    },
+                    default_wasm64_import,
+                    &mut wasm_out,
+                    heap_alloc,
+                )
+                .map_err(|e| map_wasm64_build_error(module_name, CompileMode::ProcMacro, e))?;
+            }
         }
     }
 
     // Verify the emitted wasm64 module before publishing.
-    check_wasm64(wasm_out.as_slice())
-        .map_err(|e| std::format!("emitted wasm64 failed validation: {e}"))?;
+    {
+        let _span = cx.span("wasm64: check_wasm64");
+        check_wasm64(wasm_out.as_slice())
+            .map_err(|e| std::format!("emitted wasm64 failed validation: {e}"))?;
+    }
 
     Ok(wasm_out.as_slice().to_vec())
 }
@@ -3558,10 +4374,33 @@ fn publish_proc_macro_module(
     )
 }
 
-struct CachedSysrootCrate<'a> {
-    exports: &'a [u8],
-    inner: &'a [u8],
-    read: &'a [u8],
+/// Maps a sysroot record file read-only into `frame` via the kernel page cache (Rule 51),
+/// returning its bytes in place (zero copy) when 16-byte aligned (normal `mmap` pages) or
+/// copying into an aligned bump slice only for tiny unaligned fallback mappings.
+fn map_aligned_in<'f>(path: &Path, frame: &'f Frame, bump: Bump<'f>) -> Option<&'f [u8]> {
+    let mapping = blaze_core::Mapping::map_file(path).ok()?;
+    let held: &'f blaze_core::Mapping =
+        blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(mapping, frame));
+    let bytes = held.bytes();
+    if bytes.as_ptr().addr().is_multiple_of(16) {
+        Some(bytes)
+    } else {
+        Some(aligned(bytes, bump))
+    }
+}
+
+/// Maps a sysroot byte file read-only into `frame` via the kernel page cache with zero copies.
+fn map_raw_in<'f>(path: &Path, frame: &'f Frame) -> Option<&'f [u8]> {
+    let mapping = blaze_core::Mapping::map_file(path).ok()?;
+    let held: &'f blaze_core::Mapping =
+        blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(mapping, frame));
+    Some(held.bytes())
+}
+
+struct CachedSysrootCrate<'s, 'a> {
+    exports: &'s [u8],
+    inner: &'s [u8],
+    read: &'s [u8],
     names: &'a [u8],
     items: &'a [u8],
     expansions: &'a [u8],
@@ -3578,18 +4417,26 @@ struct FreshSysrootCrate {
 
 /// Persisted disk record store for resolved `wasm64-blaze-wasip1` sysroot crates
 /// (`<store>/wasm64-sysroot-v2/<tc_id>-<producers_hash>/<crate_key_hex>/`). Follows Rule 21 &
-/// Rule 51: content-addressed records written once via atomic staging-dir rename, read in place
-/// via the kernel page cache, and verified by `resolve_kept`'s read-list check
-/// (`blaze_scope::asked::check`).
-struct Wasm64SysrootKept<'a> {
+/// Rule 51: content-addressed records written once via atomic staging-dir rename, mapped
+/// read-only via the kernel page cache (zero copy into frames/heap), and verified by
+/// `resolve_kept`'s read-list check (`blaze_scope::asked::check`).
+struct Wasm64SysrootKept<'s, 'a> {
     tc_base: usize,
-    loaded: std::vec::Vec<Option<CachedSysrootCrate<'a>>>,
-    fresh: std::sync::Mutex<HashMap<usize, FreshSysrootCrate>>,
+    loaded: OwnVec<Option<CachedSysrootCrate<'s, 'a>>, Bump<'s>>,
+    fresh: BlazeLock<HashMap<usize, FreshSysrootCrate>>,
 }
 
-impl<'a> Wasm64SysrootKept<'a> {
-    fn open(sysroot_dir: &Path, tc_base: usize, crates: &[CrateInput<'_>], bump: Bump<'a>) -> Self {
-        let mut loaded = std::vec::Vec::with_capacity(crates.len());
+impl<'s, 'a> Wasm64SysrootKept<'s, 'a> {
+    fn open(
+        sysroot_dir: &Path,
+        tc_base: usize,
+        crates: &[CrateInput<'_>],
+        scope_frame: &'s Frame,
+        scope_bump: Bump<'s>,
+        codegen_frame: &'a Frame,
+        codegen_bump: Bump<'a>,
+    ) -> Self {
+        let mut loaded = OwnVec::with_capacity_in(crates.len(), scope_bump);
         for (krate, input) in crates.iter().enumerate() {
             if krate < tc_base {
                 loaded.push(None);
@@ -3597,42 +4444,46 @@ impl<'a> Wasm64SysrootKept<'a> {
             }
             let key_hex_buf = hex_bytes_buf(&input.key.0.0);
             let dir = sysroot_dir.join(core::str::from_utf8(&key_hex_buf).unwrap_or(""));
-            let rec = (|| -> Option<CachedSysrootCrate<'a>> {
-                let exports = std::fs::read(dir.join("exports.bin")).ok()?;
-                let inner = std::fs::read(dir.join("inner.bin")).ok()?;
-                let read = std::fs::read(dir.join("read.bin")).ok()?;
-                let names = std::fs::read(dir.join("names.bin")).ok()?;
-                let items = std::fs::read(dir.join("items.bin")).ok()?;
-                let expansions = std::fs::read(dir.join("expansions.bin")).ok()?;
-                Some(CachedSysrootCrate {
-                    exports: aligned(&exports, bump),
-                    inner: aligned(&inner, bump),
-                    read: aligned(&read, bump),
-                    names: aligned(&names, bump),
-                    items: aligned(&items, bump),
-                    expansions: bump.alloc_slice_copy(&expansions),
-                })
+            let rec = (|| -> Option<CachedSysrootCrate<'s, 'a>> {
+                let exports = map_aligned_in(&dir.join("exports.bin"), scope_frame, scope_bump)?;
+                let inner = map_aligned_in(&dir.join("inner.bin"), scope_frame, scope_bump)?;
+                let read = map_aligned_in(&dir.join("read.bin"), scope_frame, scope_bump)?;
+                let names = map_aligned_in(&dir.join("names.bin"), codegen_frame, codegen_bump)?;
+                let items = map_aligned_in(&dir.join("items.bin"), codegen_frame, codegen_bump)?;
+                let expansions = map_raw_in(&dir.join("expansions.bin"), codegen_frame)?;
+                if exports.is_empty()
+                    || names.is_empty()
+                    || items.is_empty()
+                    || validate_expansions_v2(expansions).is_err()
+                {
+                    return None;
+                }
+                Some(CachedSysrootCrate { exports, inner, read, names, items, expansions })
             })();
             loaded.push(rec);
         }
-        Self { tc_base, loaded, fresh: std::sync::Mutex::new(HashMap::new()) }
+        Self {
+            tc_base,
+            loaded,
+            fresh: BlazeLock::new("wasm64.sysroot.fresh", HashMap::new()),
+        }
     }
 
     fn has_missing(&self) -> bool {
         self.loaded.iter().skip(self.tc_base).any(Option::is_none)
     }
 
-    fn loaded_at(&self, krate: usize) -> Option<&CachedSysrootCrate<'a>> {
+    fn loaded_at(&self, krate: usize) -> Option<&CachedSysrootCrate<'s, 'a>> {
         self.loaded.get(krate)?.as_ref()
     }
 
     fn take_fresh(&self) -> HashMap<usize, FreshSysrootCrate> {
-        let mut guard = self.fresh.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.fresh.lock();
         core::mem::take(&mut *guard)
     }
 }
 
-impl Kept for Wasm64SysrootKept<'_> {
+impl Kept for Wasm64SysrootKept<'_, '_> {
     fn find(&self, krate: usize) -> Option<(&[u8], &[u8], &[u8])> {
         let c = self.loaded.get(krate)?.as_ref()?;
         Some((c.exports, c.inner, c.read))
@@ -3642,7 +4493,7 @@ impl Kept for Wasm64SysrootKept<'_> {
         if krate < self.tc_base {
             return;
         }
-        let mut guard = self.fresh.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.fresh.lock();
         let entry = guard.entry(krate).or_default();
         entry.exports = record.to_vec();
         entry.inner = inner.to_vec();
@@ -3657,7 +4508,7 @@ impl Kept for Wasm64SysrootKept<'_> {
         if krate < self.tc_base {
             return;
         }
-        let mut guard = self.fresh.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.fresh.lock();
         guard.entry(krate).or_default().names = names.to_vec();
     }
 
@@ -3669,7 +4520,7 @@ impl Kept for Wasm64SysrootKept<'_> {
         if krate < self.tc_base {
             return;
         }
-        let mut guard = self.fresh.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.fresh.lock();
         guard.entry(krate).or_default().items = items.to_vec();
     }
 }
@@ -3707,55 +4558,109 @@ fn hex_bytes_buf(bytes: &[u8; 32]) -> [u8; 64] {
     out
 }
 
-fn encode_expansions_table(
+/// Magic header for indexed zero-copy `wasm64-sysroot-v2` `expansions.bin` files:
+/// `[magic: 8][count: u32 LE][index: count * 48][payload...]` where each 48-byte index row is
+/// `[key: 32][text_off: u32 LE][text_len: u32 LE][orig_off: u32 LE][orig_len: u32 LE]` sorted in
+/// strictly ascending `LibKey` order for O(log N) in-place lookup over read-only `mmap` bytes.
+const EXPANSIONS_V2_MAGIC: [u8; 8] = *b"BZWEXP02";
+const EXPANSIONS_V2_HEADER: usize = 12;
+const EXPANSIONS_V2_ROW: usize = 48;
+
+fn encode_expansions_v2<'a>(
     expansions: &blaze_own::BTreeMap<LibKey, &str, Alloc<'_>>,
     origins: &blaze_own::BTreeMap<LibKey, &[u8], Alloc<'_>>,
-) -> std::vec::Vec<u8> {
-    let mut out = std::vec::Vec::new();
-    let count = u32::try_from(expansions.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&count.to_le_bytes());
+    alloc: Alloc<'a>,
+) -> AVec<'a, u8> {
+    let count = expansions.len();
+    let payload_base = EXPANSIONS_V2_HEADER + count * EXPANSIONS_V2_ROW;
+    let payload_len: usize = expansions
+        .iter()
+        .map(|(call, text)| text.len() + origins.get(call).map_or(0, |o| o.len()))
+        .sum();
+    let mut out: AVec<'a, u8> = OwnVec::with_capacity_in(payload_base + payload_len, alloc);
+    out.extend_from_slice(&EXPANSIONS_V2_MAGIC);
+    out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
+
+    let mut cursor = payload_base;
     for (&call, &text) in expansions.iter() {
         let orig = origins.get(&call).copied().unwrap_or(&[]);
+        let text_off = u32::try_from(cursor).unwrap_or(u32::MAX);
+        let text_len = u32::try_from(text.len()).unwrap_or(u32::MAX);
+        cursor = cursor.saturating_add(text.len());
+        let orig_off = u32::try_from(cursor).unwrap_or(u32::MAX);
+        let orig_len = u32::try_from(orig.len()).unwrap_or(u32::MAX);
+        cursor = cursor.saturating_add(orig.len());
+
         out.extend_from_slice(&call.0.0);
-        out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_le_bytes());
-        out.extend_from_slice(&u32::try_from(orig.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(&text_off.to_le_bytes());
+        out.extend_from_slice(&text_len.to_le_bytes());
+        out.extend_from_slice(&orig_off.to_le_bytes());
+        out.extend_from_slice(&orig_len.to_le_bytes());
+    }
+    for (call, text) in expansions.iter() {
+        let orig = origins.get(call).copied().unwrap_or(&[]);
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(orig);
     }
     out
 }
 
-fn decode_expansions_table<'a>(
-    bytes: &'a [u8],
-    expansions: &mut blaze_own::BTreeMap<LibKey, &'a str, Alloc<'a>>,
-    origins: &mut blaze_own::BTreeMap<LibKey, &'a [u8], Alloc<'a>>,
-) -> Result<(), std::string::String> {
-    if bytes.len() < 4 {
-        return Err(std::string::String::from("truncated wasm64 sysroot expansions table"));
+fn validate_expansions_v2(bytes: &[u8]) -> Result<(), std::string::String> {
+    if bytes.len() < EXPANSIONS_V2_HEADER || bytes.get(..8) != Some(EXPANSIONS_V2_MAGIC.as_slice()) {
+        return Err(std::string::String::from("invalid or legacy wasm64 sysroot expansions.bin header"));
     }
-    let count = usize::try_from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).unwrap_or(0);
-    let mut at = 4usize;
-    for _ in 0..count {
-        if at + 40 > bytes.len() {
-            return Err(std::string::String::from("truncated wasm64 sysroot expansion entry header"));
-        }
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&bytes[at..at + 32]);
-        let key = LibKey(ContentId(id));
-        let tlen = usize::try_from(u32::from_le_bytes([bytes[at + 32], bytes[at + 33], bytes[at + 34], bytes[at + 35]])).unwrap_or(0);
-        let olen = usize::try_from(u32::from_le_bytes([bytes[at + 36], bytes[at + 37], bytes[at + 38], bytes[at + 39]])).unwrap_or(0);
-        at += 40;
-        if at + tlen + olen > bytes.len() {
-            return Err(std::string::String::from("truncated wasm64 sysroot expansion entry payload"));
-        }
-        let text = core::str::from_utf8(&bytes[at..at + tlen])
-            .map_err(|_| std::string::String::from("non-utf8 wasm64 sysroot expansion text"))?;
-        let orig = &bytes[at + tlen..at + tlen + olen];
-        at += tlen + olen;
-        expansions.insert(key, text);
-        origins.insert(key, orig);
+    let count = usize::try_from(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])).unwrap_or(usize::MAX);
+    let table_end = count
+        .checked_mul(EXPANSIONS_V2_ROW)
+        .and_then(|n| n.checked_add(EXPANSIONS_V2_HEADER))
+        .ok_or_else(|| std::string::String::from("overflow in wasm64 sysroot expansions.bin index"))?;
+    if table_end > bytes.len() {
+        return Err(std::string::String::from("truncated wasm64 sysroot expansions.bin index"));
     }
     Ok(())
+}
+
+fn lookup_mapped_expansion_v2<'a>(bytes: &'a [u8], call: LibKey) -> Option<LoadedExpansion<'a>> {
+    if bytes.len() < EXPANSIONS_V2_HEADER || bytes.get(..8) != Some(EXPANSIONS_V2_MAGIC.as_slice()) {
+        return None;
+    }
+    let count = usize::try_from(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])).ok()?;
+    let table_end = count.checked_mul(EXPANSIONS_V2_ROW)?.checked_add(EXPANSIONS_V2_HEADER)?;
+    if table_end > bytes.len() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let row_at = EXPANSIONS_V2_HEADER + mid * EXPANSIONS_V2_ROW;
+        let row_key = bytes.get(row_at..row_at + 32)?;
+        match row_key.cmp(&call.0.0) {
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid,
+            core::cmp::Ordering::Equal => {
+                let le32 = |off: usize| -> Option<usize> {
+                    let s = bytes.get(row_at + off..row_at + off + 4)?;
+                    usize::try_from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok()
+                };
+                let text_off = le32(32)?;
+                let text_len = le32(36)?;
+                let orig_off = le32(40)?;
+                let orig_len = le32(44)?;
+                let text_end = text_off.checked_add(text_len)?;
+                let orig_end = orig_off.checked_add(orig_len)?;
+                let text = core::str::from_utf8(bytes.get(text_off..text_end)?).ok()?;
+                let orig_bytes = bytes.get(orig_off..orig_end)?;
+                let origins = if orig_bytes.is_empty() {
+                    Some((&[][..], &[][..]))
+                } else {
+                    Some(blaze_scope::expansion_origins::split(orig_bytes).unwrap_or((&[][..], &[][..])))
+                };
+                return Some(LoadedExpansion { text, origins });
+            }
+        }
+    }
+    None
 }
 
 fn publish_sysroot_crate(
@@ -3764,7 +4669,11 @@ fn publish_sysroot_crate(
     fresh: &FreshSysrootCrate,
     expansions: &[u8],
 ) -> Result<(), std::string::String> {
-    if fresh.exports.is_empty() || fresh.names.is_empty() || fresh.items.is_empty() {
+    if fresh.exports.is_empty()
+        || fresh.names.is_empty()
+        || fresh.items.is_empty()
+        || validate_expansions_v2(expansions).is_err()
+    {
         return Ok(());
     }
     std::fs::create_dir_all(sysroot_dir)
@@ -4380,11 +5289,13 @@ mod tests {
         let heap = blaze_own::testing::heap();
 
         let io = bstd::test::native(&checkout_dir).expect("native io");
+        let clock = io.need_clock().expect("clock");
         let cx = io
             .cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME)
             .expect("root cx");
         let compiled = compile_unit_to_wasm64(
             &cx,
+            &clock,
             &store_dir,
             &graph,
             None,
@@ -4394,11 +5305,37 @@ mod tests {
             &producers,
             heap,
             DepScriptProbes::default(),
+            crate::engine_status::SlotHandle::NONE,
+            Some(1),
             UnitId(0),
             CompileMode::BuildScript,
             0,
         )
         .expect("build.rs compiles cleanly to wasm64 without bstd");
+
+        let compiled_par = compile_unit_to_wasm64(
+            &cx,
+            &clock,
+            &store_dir,
+            &graph,
+            None,
+            &lock,
+            &checkout,
+            &members,
+            &producers,
+            heap,
+            DepScriptProbes::default(),
+            crate::engine_status::SlotHandle::NONE,
+            Some(4),
+            UnitId(0),
+            CompileMode::BuildScript,
+            0,
+        )
+        .expect("parallel 4-worker build.rs compiles cleanly to wasm64");
+        assert_eq!(
+            compiled.wasm, compiled_par.wasm,
+            "1-worker and 4-worker parallel wasm64 self-compilation must emit byte-identical .wasm (Rule 25)"
+        );
 
         let checked = check_wasm64(&compiled.wasm).expect("valid wasm64");
         assert!(checked.memory64, "emitted module must use memory64");
@@ -4625,7 +5562,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let erased = Erased::new(&frame);
         let a = erased.handle();
 
-        let env = toolchain_crate_env("std", "/toolchain/3/", a)
+        let env = CrateEnv::of(toolchain_env_facts("std", "/toolchain/3/"), a)
             .expect("toolchain CrateEnv must construct with package: None");
         assert_eq!(env.get("CARGO_CRATE_NAME"), Ok(Some("std")));
         assert_eq!(env.get("CARGO_MANIFEST_DIR"), Ok(Some("/package")));
@@ -4751,6 +5688,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             checkout: None,
             members: &[],
             producers: Producers::for_tests(b"wasm64-compile-test"),
+            clock: &env_with_home.clock,
             heap: blaze_own::testing::heap(),
             probes: Some(probes),
         };
@@ -6354,6 +7292,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let checkout = blaze_proc_macro::script_sandbox::RealRoot::resolve(tmp).expect("real root");
         let err = ensure_proc_macro_unit(
             &cx,
+            &fetch_env.clock,
             tmp,
             &graph,
             lock.lock,
@@ -6361,7 +7300,8 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             &[],
             &producers,
             heap,
-            DepScriptProbes { shared: Some(probes), expected_probes: Some(planned_a) },
+            DepScriptProbes { shared: Some(probes), expected_probes: Some(planned_a), wave: None },
+            crate::engine_status::SlotHandle::NONE,
             UnitId(2),
             0,
         )
@@ -6428,12 +7368,14 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         let members = [(LockId(0), "", blaze_world::PathKind::Member)];
         let producers = Producers::for_tests(b"wasm64-pm-getenv-test");
         let heap = blaze_own::testing::heap();
+        let clock = io.need_clock().expect("clock");
         let cx = io
             .cx(core::time::Duration::from_secs(120), bstd::mem::TASK_FRAME)
             .expect("cx");
 
         let compiled = compile_unit_to_wasm64(
             &cx,
+            &clock,
             &store_dir,
             &graph,
             None,
@@ -6443,6 +7385,8 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
             &producers,
             heap,
             DepScriptProbes::default(),
+            crate::engine_status::SlotHandle::NONE,
+            None,
             UnitId(0),
             CompileMode::ProcMacro,
             0,
@@ -6949,5 +7893,110 @@ macro_rules! make_items {\n\
             fixed_peak < control_peak,
             "CompilePar (solve_scratch + !track_by_place) must keep main frame peak strictly below pre-fix control ({fixed_peak} >= {control_peak})"
         );
+    }
+
+    #[test]
+    fn expansions_v2_round_trip_lookup_and_corrupt_rejection() {
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut e_map = blaze_own::BTreeMap::new_in(alloc);
+        let mut o_map = blaze_own::BTreeMap::new_in(alloc);
+        let k1 = LibKey(ContentId([0x10; 32]));
+        let k2 = LibKey(ContentId([0x20; 32]));
+        let k3 = LibKey(ContentId([0x30; 32]));
+        let missing = LibKey(ContentId([0x25; 32]));
+        e_map.insert(k2, "struct Two;");
+        o_map.insert(k2, &[][..]);
+        e_map.insert(k1, "fn one() {}");
+        o_map.insert(k1, &[][..]);
+        e_map.insert(k3, "const THREE: u32 = 3;");
+        o_map.insert(k3, &[][..]);
+
+        let encoded = encode_expansions_v2(&e_map, &o_map, alloc);
+        validate_expansions_v2(encoded.as_slice()).expect("valid BZWEXP02 header");
+
+        let hit1 = lookup_mapped_expansion_v2(encoded.as_slice(), k1).expect("hit k1");
+        assert_eq!(hit1.text, "fn one() {}");
+        let hit2 = lookup_mapped_expansion_v2(encoded.as_slice(), k2).expect("hit k2");
+        assert_eq!(hit2.text, "struct Two;");
+        let hit3 = lookup_mapped_expansion_v2(encoded.as_slice(), k3).expect("hit k3");
+        assert_eq!(hit3.text, "const THREE: u32 = 3;");
+        assert!(lookup_mapped_expansion_v2(encoded.as_slice(), missing).is_none());
+
+        // Legacy v1 or truncated headers must be rejected cleanly as StoreError inputs.
+        assert!(validate_expansions_v2(&[0u8; 4]).is_err());
+        assert!(validate_expansions_v2(b"BZWEXP01\x00\x00\x00\x00").is_err());
+        assert!(validate_expansions_v2(b"BZWEXP02\x05\x00\x00\x00").is_err());
+    }
+
+    #[test]
+    fn wave_cache_shares_while_active_and_reclaims_when_dropped() {
+        let heap = blaze_own::testing::heap();
+        let key_a = ContentId::of("wave cache test", b"a");
+        let key_b = ContentId::of("wave cache test", b"b");
+
+        let w1 = acquire_wave_cache(key_a, heap);
+        let w2 = acquire_wave_cache(key_a, heap);
+        assert!(
+            OwnArc::ptr_eq(&w1, &w2),
+            "concurrent callers with identical wave key must share one Wasm64WaveCache"
+        );
+        let w_other = acquire_wave_cache(key_b, heap);
+        assert!(
+            !OwnArc::ptr_eq(&w1, &w_other),
+            "distinct wave keys must never alias"
+        );
+        let weak_a = OwnArc::downgrade(&w1);
+        drop(w1);
+        drop(w2);
+        assert!(
+            weak_a.upgrade().is_none(),
+            "wave cache must reclaim immediately once the last active holder drops"
+        );
+        drop(w_other);
+    }
+
+    #[test]
+    fn sysroot_publish_skips_corrupt_expansions_and_open_rejects_missing_dir() {
+        let missing_dir = Path::new("/nonexistent-blaze-sysroot-v2-test");
+        let fresh = FreshSysrootCrate {
+            exports: [1u8, 2, 3, 4].into(),
+            inner: [5u8, 6].into(),
+            read: [7u8, 8].into(),
+            names: [9u8, 10, 11, 12].into(),
+            items: [13u8, 14, 15, 16].into(),
+        };
+        // Corrupt/truncated expansions must be refused before any filesystem mkdir/write.
+        assert!(publish_sysroot_crate(missing_dir, "0000", &fresh, b"BAD!").is_ok());
+
+        // Missing directory must cleanly report `has_missing() == true` in `Wasm64SysrootKept::open`.
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let scope_frame = Frame::with_reserve(1 << 20, Tag::Other).expect("scope frame");
+        let scope_erased = Erased::new(&scope_frame);
+        let crate_key = CrateItemKey(ContentId::of("sysroot atomic test", b"core"));
+        let dummy_crate = CrateInput {
+            name: "core",
+            key: crate_key,
+            edition: Edition::E2024,
+            implicit: implicit(edition::PackageEdition::of_manifest("2024").expect("2024"), &UnitKind::Lib),
+            root: "/tc/core/lib.rs",
+            shown_from: "/tc/core/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+        let kept = Wasm64SysrootKept::open(
+            missing_dir,
+            0,
+            &[dummy_crate],
+            &scope_frame,
+            scope_erased.bump(),
+            &frame,
+            erased.bump(),
+        );
+        assert!(kept.has_missing());
     }
 }

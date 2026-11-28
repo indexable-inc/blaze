@@ -89,6 +89,15 @@ enum CommittedCheck {
     Conflict(usize, Entry),
 }
 
+/// Outcome of one parallel read-namespace probe in [`Plain::probe_reads_batch_par`].
+#[derive(Clone, Copy)]
+pub(super) enum ReadProbeHit {
+    /// Matched an uncommitted record in `Plain::held`/`Plain::sealed` of this namespace.
+    Held(Namespace),
+    /// Matched a committed record in `Plain::maps[map_idx]`.
+    Mapped(usize, Entry),
+}
+
 /// Builds a framed segment Bloom filter from a sorted `ENTRY`-byte `run`, using
 /// [`BloomBuilder::build_par_from`] when large and `par.workers() > 1`.
 fn bloom_from_run_par<P: Par, B: Allocator + Copy>(
@@ -3650,6 +3659,141 @@ impl<A: Allocator + Clone> Plain<A> {
         self.held.iter().chain(self.sealed.iter()).any(|it| !it.batch.is_empty())
     }
 
+    /// Whether the store currently holds zero committed local segments and zero uncommitted
+    /// records in `held`/`sealed`, so batch puts can skip store probing completely.
+    pub fn is_empty_for_reads(&self) -> bool {
+        self.view.is_empty() && !self.holds_uncommitted()
+    }
+
+    /// Parallel read-namespace probe of `keys` across uncommitted `held`/`sealed` batches and
+    /// already-mapped committed segments in `self.cfg.reads` order (requires [`Plain::whole`]).
+    ///
+    /// Returns one entry per key in `keys`:
+    /// - `Ok(None)` when absent across all read namespaces;
+    /// - `Ok(Some(ReadProbeHit::Held(ns)))` when present in `self.held`/`self.sealed` of `ns`;
+    /// - `Ok(Some(ReadProbeHit::Mapped(map_idx, entry)))` when present in `self.maps[map_idx]`.
+    pub(super) fn probe_reads_batch_par<P: Par>(
+        &self,
+        keys: &[Key],
+        par: &P,
+    ) -> Result<blaze_own::Vec<Option<ReadProbeHit>, A>, StoreError> {
+        if let Some(why) = &self.broken {
+            return Err(why.clone());
+        }
+        if !self.ready() {
+            return Err(StoreError::Busy { phase: self.what() });
+        }
+        assert!(self.eager, "Plain::probe_reads_batch_par requires a whole store (Plain::map_all first)");
+        let count = keys.len();
+        let mut out: blaze_own::Vec<Option<ReadProbeHit>, A> = blaze_own::Vec::with_capacity_in(count, self.alloc.clone());
+        out.resize(count, None);
+        if count == 0 || (self.maps.is_empty() && !self.holds_uncommitted()) {
+            return Ok(out);
+        }
+        let ignores_ns = self.plant() == Plant::IgnoresNamespace;
+        // Build per-namespace probe lists in exact `self.cfg.reads` order matching `find_in`.
+        let mut probe_segs: blaze_own::Vec<(usize, Option<BloomRef>), &A> = blaze_own::Vec::with_capacity_in(self.view.len(), &self.alloc);
+        let mut space_ranges: blaze_own::Vec<(Namespace, usize, usize), &A> = blaze_own::Vec::with_capacity_in(self.cfg.reads.len().max(1), &self.alloc);
+        if ignores_ns {
+            for &row in self.view.iter() {
+                let Some(seg) = self.manifest.segments.get(row) else { continue };
+                if seg.count == 0 {
+                    continue;
+                }
+                if let Some(at) = self.mapped_row(row) {
+                    probe_segs.push((at, self.bloom_ref_for(seg)));
+                }
+            }
+            space_ranges.push((Namespace::LOCAL, 0, probe_segs.len()));
+        } else {
+            for &space in self.cfg.reads.iter() {
+                let start = probe_segs.len();
+                for &row in self.view.iter() {
+                    let Some(seg) = self.manifest.segments.get(row) else { continue };
+                    if seg.count == 0 || seg.namespace != space {
+                        continue;
+                    }
+                    if let Some(at) = self.mapped_row(row) {
+                        probe_segs.push((at, self.bloom_ref_for(seg)));
+                    }
+                }
+                space_ranges.push((space, start, probe_segs.len()));
+            }
+        }
+        let has_held = self.holds_uncommitted();
+        let bloom_shared = self.bloom_shared_mapped();
+        let bloom_ref = bloom_shared.as_ref();
+        let maps = self.maps.as_slice();
+        let probe_slice = probe_segs.as_slice();
+        let ranges_slice = space_ranges.as_slice();
+        let held_slice = self.held.as_slice();
+        let sealed_slice = self.sealed.as_slice();
+        let probe_one = |key: &Key| -> Option<ReadProbeHit> {
+            if ignores_ns {
+                if has_held
+                    && let Some(held) = held_slice.iter().chain(sealed_slice.iter()).find(|h| h.entry(key).is_some())
+                {
+                    return Some(ReadProbeHit::Held(held.batch.namespace));
+                }
+                return probe_slice.iter().find_map(|(at, bloom)| {
+                    if bloom.as_ref().is_some_and(|b| !b.may_contain(bloom_ref, &key.0.0)) {
+                        return None;
+                    }
+                    let mapped = maps.get(*at)?;
+                    let run = mapped.run();
+                    let i = format::find(run, &key.0)?;
+                    let slice = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY))?;
+                    Some(ReadProbeHit::Mapped(*at, Entry::read(slice)))
+                });
+            }
+            for &(space, start, end) in ranges_slice {
+                if has_held
+                    && held_slice
+                        .iter()
+                        .chain(sealed_slice.iter())
+                        .any(|h| h.batch.namespace == space && h.entry(key).is_some())
+                {
+                    return Some(ReadProbeHit::Held(space));
+                }
+                if let Some(slice) = probe_slice.get(start..end)
+                    && let Some(hit) = slice.iter().find_map(|(at, bloom)| {
+                        if bloom.as_ref().is_some_and(|b| !b.may_contain(bloom_ref, &key.0.0)) {
+                            return None;
+                        }
+                        let mapped = maps.get(*at)?;
+                        let run = mapped.run();
+                        let i = format::find(run, &key.0)?;
+                        let entry_bytes = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY))?;
+                        Some(ReadProbeHit::Mapped(*at, Entry::read(entry_bytes)))
+                    })
+                {
+                    return Some(hit);
+                }
+            }
+            None
+        };
+        if count >= PAR_TWO_VALUES_MIN_KEYS && par.workers() > 1 {
+            let grain = count.div_ceil(par.workers().saturating_mul(2)).max(16);
+            par.for_each_mut_chunks(out.as_mut_slice(), grain, |start, chunk| {
+                for (offset, slot) in chunk.iter_mut().enumerate() {
+                    if let Some(key) = keys.get(start.saturating_add(offset)) {
+                        *slot = probe_one(key);
+                    }
+                }
+            });
+        } else {
+            for (slot, key) in out.iter_mut().zip(keys.iter()) {
+                *slot = probe_one(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads an uncommitted record held in `self.held`/`self.sealed` for `namespace` and `key`.
+    pub(super) fn held_get_record(&self, namespace: Namespace, key: &Key) -> Option<Got<'_>> {
+        self.held_get(namespace, key)
+    }
+
     /// The record under `key`, read in place from its proved segment's mapping: no check (the
     /// segment's bytes were proved once, `Verified`).
     pub fn get(&self, key: &Key) -> Option<Got<'_>> {
@@ -3689,6 +3833,14 @@ impl<A: Allocator + Clone> Plain<A> {
     /// are compared with the put's, with no read of the payload kept. A difference there is two
     /// values under one key, refused; only then are the kept bytes read, to name both.
     pub fn put(&mut self, key: Key, namespace: Namespace, tag: Tag, value: &[u8]) -> Result<Put, PutError> {
+        let crc = record_crc(&key.0, tag, value);
+        self.put_with_crc(key, namespace, tag, value, crc)
+    }
+
+    /// [`Plain::put`] taking a caller-computed [`record_crc`] so hot paths that already hashed
+    /// `value` on worker threads skip redundant serial CRC-32C passes.
+    pub fn put_with_crc(&mut self, key: Key, namespace: Namespace, tag: Tag, value: &[u8], crc: u32) -> Result<Put, PutError> {
+        debug_assert_eq!(crc, record_crc(&key.0, tag, value), "put_with_crc CRC must match format::record_crc");
         let Some(at) = self.cfg.writes.iter().position(|it| *it == namespace) else {
             return Err(PutError::NotWritable { namespace });
         };
@@ -3697,7 +3849,6 @@ impl<A: Allocator + Clone> Plain<A> {
         {
             return Err(PutError::Machine { key, namespace, at, needle });
         }
-        let crc = record_crc(&key.0, tag, value);
         let same = |entry: &Entry| entry.tag == tag && entry.len as usize == value.len() && entry.crc == crc;
         if let Some((held, entry)) = self.held_in(namespace, &key) {
             if same(&entry) {
@@ -3785,6 +3936,147 @@ impl<A: Allocator + Clone> Plain<A> {
             vacant.insert(count);
         }
         Ok(key)
+    }
+
+    /// Pre-sorted, pre-hashed, pre-CRC'd twin of [`Plain::index_beside`]: takes `owner_beside`
+    /// (`beside_key(owner)`), packed strictly ascending unique 32-byte key `bytes`, and precomputed
+    /// `crc` (`record_crc(&owner_beside.0, ReservedTag::Index.tag(), bytes)`).
+    ///
+    /// Wire-identical to [`Plain::index_beside`] while skipping `sorted_keys` reallocation/sort,
+    /// `beside_key` BLAKE3 hashing, and serial CRC-32C on the caller's thread.
+    pub fn index_beside_presorted(&mut self, owner_beside: Key, bytes: &[u8], crc: u32) -> Result<Key, StoreError> {
+        if bytes.len() % 32 != 0 {
+            return Err(StoreError::Other { what: "a pre-sorted beside index must hold whole 32-byte keys" });
+        }
+        let count = (bytes.len() / 32) as u64;
+        if count > INDEX_KEYS_MOST as u64 {
+            return Err(StoreError::IndexOver { keys: count, most: INDEX_KEYS_MOST as u64 });
+        }
+        if !is_strictly_sorted_keys(bytes) {
+            return Err(StoreError::Other { what: "a pre-sorted beside index must be strictly ascending and deduplicated" });
+        }
+        let index = ReservedTag::Index.tag();
+        self.put_with_crc(owner_beside, Namespace::LOCAL, index, bytes, crc).map_err(|it| it.into_store(index))?;
+        if let HashEntry::Vacant(vacant) = self.indexes_made.entry(owner_beside.0.0) {
+            vacant.insert(count);
+        }
+        Ok(owner_beside)
+    }
+
+    /// Batched twin of [`Plain::index_beside_presorted`]: validates every item (`len % 32 == 0`,
+    /// `count <= INDEX_KEYS_MOST`, strictly ascending) and runs committed-segment `TwoValues`
+    /// probes in parallel through `par` (Rule 21, Rule 25), skipping `sorted_keys`, `beside_key`,
+    /// and serial CRC-32C completely.
+    pub fn index_beside_presorted_batch_par<P: Par>(
+        &mut self,
+        items: &[(Key, &[u8], u32)],
+        par: &P,
+    ) -> Result<(), StoreError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let index = ReservedTag::Index.tag();
+        let Some(local_at) = self.cfg.writes.iter().position(|it| *it == Namespace::LOCAL) else {
+            return Err(PutError::NotWritable { namespace: Namespace::LOCAL }.into_store(index));
+        };
+        // Validate every item's framing, cap, and strict ascending order (in parallel when large).
+        let mut bad: blaze_own::Vec<u8, &A> = blaze_own::Vec::with_capacity_in(items.len(), &self.alloc);
+        bad.resize(items.len(), 0u8);
+        let validate_one = |(key, bytes, crc): (Key, &[u8], u32)| -> u8 {
+            if bytes.len() % 32 != 0 {
+                return 1;
+            }
+            if (bytes.len() / 32) > INDEX_KEYS_MOST {
+                return 2;
+            }
+            if !is_strictly_sorted_keys(bytes) {
+                return 3;
+            }
+            debug_assert_eq!(crc, record_crc(&key.0, index, bytes), "index_beside_presorted_batch_par CRC mismatch");
+            0
+        };
+        if items.len() >= PAR_TWO_VALUES_MIN_KEYS && par.workers() > 1 {
+            let grain = items.len().div_ceil(par.workers().saturating_mul(2)).max(16);
+            par.for_each_mut_chunks(bad.as_mut_slice(), grain, |start, chunk| {
+                for (offset, flag) in chunk.iter_mut().enumerate() {
+                    if let Some(&item) = items.get(start.saturating_add(offset)) {
+                        *flag = validate_one(item);
+                    }
+                }
+            });
+        } else {
+            for (flag, &item) in bad.iter_mut().zip(items.iter()) {
+                *flag = validate_one(item);
+            }
+        }
+        for (idx, &code) in bad.iter().enumerate() {
+            match code {
+                0 => {}
+                1 => return Err(StoreError::Other { what: "a pre-sorted beside index must hold whole 32-byte keys" }),
+                2 => {
+                    let count = items.get(idx).map_or(0, |(_, b, _)| (b.len() / 32) as u64);
+                    return Err(StoreError::IndexOver { keys: count, most: INDEX_KEYS_MOST as u64 });
+                }
+                _ => return Err(StoreError::Other { what: "a pre-sorted beside index must be strictly ascending and deduplicated" }),
+            }
+        }
+        drop(bad);
+
+        // Probe committed LOCAL segments in parallel (empty when cold store has 0 mapped segments).
+        let committed = self.check_committed_par(
+            Namespace::LOCAL,
+            items.len(),
+            false,
+            |i| {
+                let (key, bytes, crc) = items.get(i).copied().unwrap_or((Key(ContentId([0; 32])), &[], 0));
+                Entry { key: key.0, tag: index, at: 0, len: u32::try_from(bytes.len()).unwrap_or(u32::MAX), crc }
+            },
+            par,
+        );
+        // Check `TwoValues` and insert into `self.held[local_at]` in deterministic batch order.
+        let mut to_write: blaze_own::Vec<usize, A> = blaze_own::Vec::with_capacity_in(items.len(), self.alloc.clone());
+        for (i, &(key, bytes, crc)) in items.iter().enumerate() {
+            let same = |entry: &Entry| entry.tag == index && entry.len as usize == bytes.len() && entry.crc == crc;
+            if let Some((held, entry)) = self.held_in(Namespace::LOCAL, &key) {
+                if !same(&entry) {
+                    let kept = held.batch.payload(&entry);
+                    return Err(PutError::Mismatch(two_values(&key, Holder::ThisProcess, entry.tag, kept, index, bytes)).into_store(index));
+                }
+                continue;
+            }
+            match committed.get(i).copied().unwrap_or(CommittedCheck::Keep) {
+                CommittedCheck::Keep => to_write.push(i),
+                CommittedCheck::SkipSame => {}
+                CommittedCheck::Conflict(mapped, entry) => {
+                    let kept = self.maps[mapped].payload(&entry);
+                    return Err(PutError::Mismatch(two_values(&key, Holder::Committed, entry.tag, kept, index, bytes)).into_store(index));
+                }
+            }
+        }
+        drop(committed);
+
+        // Write unique new entries into `held[local_at]` (guarding intra-batch duplicate keys too).
+        for idx in to_write {
+            let Some(&(key, bytes, crc)) = items.get(idx) else { continue };
+            let same = |entry: &Entry| entry.tag == index && entry.len as usize == bytes.len() && entry.crc == crc;
+            if let Some((held, entry)) = self.held_in(Namespace::LOCAL, &key) {
+                if !same(&entry) {
+                    let kept = held.batch.payload(&entry);
+                    return Err(PutError::Mismatch(two_values(&key, Holder::ThisProcess, entry.tag, kept, index, bytes)).into_store(index));
+                }
+                continue;
+            }
+            let held = &mut self.held[local_at];
+            held.batch.put_crc(key, index, bytes, crc).map_err(|it| it.into_store(index))?;
+            held.at.insert(key, held.batch.entries.len() - 1);
+        }
+        for &(key, bytes, _) in items {
+            let count = (bytes.len() / 32) as u64;
+            if let HashEntry::Vacant(vacant) = self.indexes_made.entry(key.0.0) {
+                vacant.insert(count);
+            }
+        }
+        Ok(())
     }
 
     /// [`Plain::root_for`] of INDEXES: the root `name` names the index records `indexes` (each
@@ -9573,6 +9865,21 @@ fn laid_of<A: Allocator + Clone>(mut out: Batch, alloc: A) -> Result<Laid<A>, St
     let mut pieces = Vec::with_capacity_in(1, alloc);
     pieces.push((HEADER as u64, out.bytes));
     Ok(Laid { pieces, index_at, run, namespace })
+}
+
+/// Whether `bytes` (length a multiple of 32) holds strictly ascending, unique 32-byte keys.
+fn is_strictly_sorted_keys(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(32);
+    let Some(mut prev) = chunks.next() else {
+        return true;
+    };
+    for cur in chunks {
+        if prev >= cur {
+            return false;
+        }
+        prev = cur;
+    }
+    true
 }
 
 /// `keys` sorted and each once, as the 32-byte array a root's or an index's record holds: in

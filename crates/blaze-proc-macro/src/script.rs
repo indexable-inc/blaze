@@ -12,10 +12,15 @@
 //!   (decision D115, docs/v2/plan/design/drive.md), whose read list the
 //!   task makes from [`ScriptRun::reads`].
 //!
-//! The compiled-for-host module is `<store>/build-script/compiled/<key>/code`.
+//! The compiled-for-host module is `<store>/build-script/compiled/<key>/code`, verified by its
+//! sibling seal `<store>/build-script/compiled/<key>/code.seal` (mirroring `host.rs` Trust rules).
 
 use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{self, File},
     hash::{Hash as _, Hasher as _},
+    io::{ErrorKind, Read as _},
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -27,10 +32,14 @@ use blaze_build_script::{
     outputs::{FileError, FileLimits},
     probe::Table,
 };
+use blaze_core::lock::Lock;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_wasi::{Answer, Errno, Stop, W32, W64, Width};
-use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, ResourceLimiter, Store as WasmStore, Trap, TypedFunc, WasmBacktraceDetails};
+use wasmtime::{
+    Caller, Config, Engine, InstancePre, Linker, Memory, Module, OperatorCost, OptLevel,
+    RegallocAlgorithm, ResourceLimiter, Store as WasmStore, Trap, TypedFunc, WasmBacktraceDetails,
+};
 
 use crate::{
     host::{MAX_WASM_STACK, fuel_cost},
@@ -84,6 +93,9 @@ pub enum ScriptWhy {
     File { name: String, error: FileError },
     /// The module does not load or link.
     Load(String),
+    /// The compiled-module store directory can be written by group or others, or has another
+    /// owner than its parent compiled store: no compiled code is read from it or written to it.
+    OpenStore { dir: PathBuf, mode: u32 },
 }
 
 /// A [`ScriptWhy`] with the package it is about.
@@ -109,6 +121,11 @@ impl std::fmt::Display for ScriptError {
             ScriptWhy::Output(error) => write!(f, "the build script of {package} printed what blaze does not take: {error:?}"),
             ScriptWhy::File { name, error } => write!(f, "the build script of {package} left OUT_DIR/{name}, which the record does not take: {error:?}"),
             ScriptWhy::Load(why) => write!(f, "the build script of {package} does not load: {why}"),
+            ScriptWhy::OpenStore { dir, mode } => write!(
+                f,
+                "the build script of {package} refused {}: mode {mode:o} lets group or others write it (or owner mismatch), so no compiled module is read from it or kept in it",
+                dir.display()
+            ),
         }
     }
 }
@@ -135,17 +152,54 @@ impl std::fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+/// Upper bound on in-process cached `InstancePre` entries per [`ScriptRuntime`] (Rule 18).
+const MAX_LOADED_CACHE: usize = 256;
+
+/// Upper bound on a `code.seal` file read from disk (Rule 18).
+const MAX_SEAL_BYTES: u64 = 4096;
+
+/// Bounded FIFO in-process cache of compiled/instantiated build-script modules keyed by wasm
+/// SHA-256, avoiding repeated disk deserialization and linker instantiation within one command.
+#[derive(Default)]
+struct LoadedCache {
+    by_sha256: BTreeMap<[u8; 32], Arc<InstancePre<ScriptHost>>>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl LoadedCache {
+    fn get(&self, sha256: &[u8; 32]) -> Option<Arc<InstancePre<ScriptHost>>> {
+        self.by_sha256.get(sha256).map(Arc::clone)
+    }
+
+    fn insert(&mut self, sha256: [u8; 32], pre: Arc<InstancePre<ScriptHost>>) -> Arc<InstancePre<ScriptHost>> {
+        if let Some(existing) = self.by_sha256.get(&sha256) {
+            return Arc::clone(existing);
+        }
+        while self.by_sha256.len() >= MAX_LOADED_CACHE {
+            let Some(oldest) = self.order.pop_front() else {
+                self.by_sha256.clear();
+                break;
+            };
+            self.by_sha256.remove(&oldest);
+        }
+        self.by_sha256.insert(sha256, Arc::clone(&pre));
+        self.order.push_back(sha256);
+        pre
+    }
+}
+
 /// The engine and linker build scripts run in, and the store their compiled modules are kept in.
 pub struct ScriptRuntime {
     engine: Engine,
     linker: Linker<ScriptHost>,
     code_id: String,
     store: PathBuf,
+    loaded: Lock<LoadedCache>,
 }
 
 /// A script's module compiled for this host.
 pub struct LoadedScript {
-    pre: InstancePre<ScriptHost>,
+    pre: Arc<InstancePre<ScriptHost>>,
     /// The SHA-256 of the module's bytes, which the run's key holds.
     pub sha256: [u8; 32],
     /// Whether this load compiled it.
@@ -391,64 +445,279 @@ impl std::hash::Hasher for Bytes {
     }
 }
 
-impl ScriptRuntime {
-    /// The runtime keeping compiled modules under `store` (`build-script/compiled`).
-    pub fn new(store: &Path) -> Result<ScriptRuntime, RuntimeError> {
+/// Every compiler and sandbox setting passed to Wasmtime for build scripts.
+/// Both [`ScriptSettings::config`] and [`ScriptSettings::hash_into`] read from this single
+/// definition so `.cwasm` cache keys cover every engine input (Rule 21, Rule 30).
+///
+/// Algorithm / complexity (Rule 16): uses `OptLevel::None` (skips Cranelift e-graph/mid-end
+/// optimization passes for fast one-shot compile latency) paired with
+/// `RegallocAlgorithm::Backtracking` (Wasmtime's production register allocator). Live 18-core Mac
+/// pure-cold ripgrep measurements showed `RegallocAlgorithm::SinglePass` (`fastalloc`) caused a
+/// 4.15x total / 7.8x worst-script regression (`11x 216 s, most 75 s, 97,797,845 allocs` vs
+/// `12x 52 s, most 9.6 s, 27,352,262 allocs` with `Backtracking`) due to spill/move blowup on
+/// large unoptimized wasm64 modules.
+pub(crate) struct ScriptSettings {
+    pub(crate) opt_level: OptLevel,
+    pub(crate) regalloc: RegallocAlgorithm,
+    pub(crate) nan_canonicalization: bool,
+    pub(crate) consume_fuel: bool,
+    pub(crate) fuel_cost: OperatorCost,
+    pub(crate) max_wasm_stack: usize,
+    pub(crate) async_stack_size: usize,
+    pub(crate) wasm_backtrace_details: bool,
+    pub(crate) wasm_memory64: bool,
+}
+
+impl ScriptSettings {
+    pub(crate) fn standard() -> Self {
+        Self {
+            opt_level: OptLevel::None,
+            regalloc: RegallocAlgorithm::Backtracking,
+            nan_canonicalization: true,
+            consume_fuel: true,
+            fuel_cost: fuel_cost(),
+            max_wasm_stack: MAX_WASM_STACK,
+            async_stack_size: MAX_WASM_STACK,
+            wasm_backtrace_details: false,
+            wasm_memory64: true,
+        }
+    }
+
+    pub(crate) fn config(&self) -> Config {
         let mut config = Config::new();
         config
-            .cranelift_opt_level(OptLevel::Speed)
+            .cranelift_opt_level(self.opt_level)
+            .cranelift_regalloc_algorithm(self.regalloc)
             // A NaN's bits are the same on every host, so a script that prints a float gives
             // the same output wherever it ran.
-            .cranelift_nan_canonicalization(true)
-            .consume_fuel(true)
-            .operator_cost(fuel_cost())
-            .max_wasm_stack(MAX_WASM_STACK)
-            .async_stack_size(MAX_WASM_STACK)
-            .wasm_backtrace_details(WasmBacktraceDetails::Disable)
-            .wasm_memory64(true);
-        let engine = Engine::new(&config).map_err(RuntimeError::Engine)?;
+            .cranelift_nan_canonicalization(self.nan_canonicalization)
+            .consume_fuel(self.consume_fuel)
+            .operator_cost(self.fuel_cost.clone())
+            .max_wasm_stack(self.max_wasm_stack)
+            .async_stack_size(self.async_stack_size)
+            .wasm_backtrace_details(if self.wasm_backtrace_details {
+                WasmBacktraceDetails::Enable
+            } else {
+                WasmBacktraceDetails::Disable
+            })
+            .wasm_memory64(self.wasm_memory64);
+        config
+    }
+
+    fn hash_into(&self, bytes: &mut Bytes) {
+        let opt_tag: &[u8] = match self.opt_level {
+            OptLevel::None => b"opt=none\n",
+            OptLevel::Speed => b"opt=speed\n",
+            OptLevel::SpeedAndSize => b"opt=speed_and_size\n",
+            _ => b"opt=other\n",
+        };
+        let regalloc_tag: &[u8] = match self.regalloc {
+            RegallocAlgorithm::SinglePass => b"regalloc=single_pass\n",
+            RegallocAlgorithm::Backtracking => b"regalloc=backtracking\n",
+            _ => b"regalloc=other\n",
+        };
+        bytes.write(opt_tag);
+        bytes.write(regalloc_tag);
+        self.nan_canonicalization.hash(bytes);
+        self.consume_fuel.hash(bytes);
+        self.fuel_cost.hash(bytes);
+        (self.max_wasm_stack as u64).hash(bytes);
+        (self.async_stack_size as u64).hash(bytes);
+        self.wasm_backtrace_details.hash(bytes);
+        self.wasm_memory64.hash(bytes);
+    }
+
+    pub(crate) fn code_id_with(&self, engine: &Engine) -> String {
         let mut bytes = Bytes::default();
-        bytes.write(b"blaze build-script host 3\n");
+        bytes.write(b"blaze build-script host 5\n");
+        self.hash_into(&mut bytes);
         engine.precompile_compatibility_hash().hash(&mut bytes);
         bytes.write(std::env::consts::ARCH.as_bytes());
         bytes.write(std::env::consts::OS.as_bytes());
-        let code_id = sha256_hex(&bytes.0);
+        sha256_hex(&bytes.0)
+    }
+}
+
+/// The seal of a compiled build-script record: its byte size on the first line, then the key's
+/// parts. Written atomically only after `code` is atomically renamed into place (rule 74).
+fn script_seal(key: &str, wasm_sha256: &str, code_id: &str, len: u64) -> String {
+    format!("size {len}\ncode-key {key}\nwasm-sha256 {wasm_sha256}\ncode-id {code_id}\n")
+}
+
+/// Verifies that `dir` is not writable by group or others (`mode & 0o022 == 0`), returning its
+/// owner uid, or a typed `ScriptWhy::OpenStore` refusal (Rule 9 / Trust).
+fn private_dir(package: &str, dir: &Path) -> Result<u32, ScriptError> {
+    let meta = fs::metadata(dir).map_err(|error| ScriptError {
+        package: package.to_owned(),
+        why: ScriptWhy::Load(format!("{}: {error}", dir.display())),
+    })?;
+    if meta.mode() & 0o022 != 0 {
+        return Err(ScriptError {
+            package: package.to_owned(),
+            why: ScriptWhy::OpenStore { dir: dir.to_owned(), mode: meta.mode() & 0o7777 },
+        });
+    }
+    Ok(meta.uid())
+}
+
+impl ScriptRuntime {
+    /// The runtime keeping compiled modules under `store` (`build-script/compiled`).
+    pub fn new(store: &Path) -> Result<ScriptRuntime, RuntimeError> {
+        let settings = ScriptSettings::standard();
+        let engine = Engine::new(&settings.config()).map_err(RuntimeError::Engine)?;
+        let code_id = settings.code_id_with(&engine);
         let mut linker = Linker::new(&engine);
         imports::<W32>(&mut linker).map_err(RuntimeError::Link)?;
         imports::<W64>(&mut linker).map_err(RuntimeError::Link)?;
         blaze_wasi::link::<W32, ScriptHost>(&mut linker).map_err(RuntimeError::Link)?;
         blaze_wasi::link::<W64, ScriptHost>(&mut linker).map_err(RuntimeError::Link)?;
-        Ok(ScriptRuntime { engine, linker, code_id, store: store.to_owned() })
+        Ok(ScriptRuntime {
+            engine,
+            linker,
+            code_id,
+            store: store.to_owned(),
+            loaded: Lock::new("script_runtime.loaded", LoadedCache::default()),
+        })
     }
 
-    /// `wasm`, the module of `package`'s script, compiled for this host: from its compiled
-    /// record, or compiled and the record written.
+    /// Host/compiler identity hashed into every compiled build-script record key.
+    pub fn code_id(&self) -> &str {
+        &self.code_id
+    }
+
+    /// Compiled record directory key for `wasm` under this runtime's [`Self::code_id`].
+    pub fn code_key(&self, wasm: &[u8]) -> String {
+        sha256_hex(format!("{}\n{}\n", sha256_hex(wasm), self.code_id).as_bytes())
+    }
+
+    /// Opens `<dir>/code` once and verifies its open-fd `fstat` (regular file, `mode & 0o022 == 0`,
+    /// `uid == owner`, exact size) against `<dir>/code.seal` (also verified via open-fd `fstat`
+    /// and exact `(key, wasm_sha256, code_id, len)` match). Returns `Ok(None)` when missing,
+    /// unsealed, or rejected (removing corrupt/mismatched files so the caller recompiles cleanly).
+    fn open_sealed(
+        &self,
+        package: &str,
+        key: &str,
+        wasm_hex: &str,
+        path: &Path,
+        seal_path: &Path,
+        owner: u32,
+    ) -> Result<Option<File>, ScriptError> {
+        let io = |at: &Path, error: std::io::Error| ScriptError {
+            package: package.to_owned(),
+            why: ScriptWhy::Load(format!("{}: {error}", at.display())),
+        };
+        let seal_file = match File::open(seal_path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(io(seal_path, error)),
+        };
+        let code_file = match File::open(path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(io(path, error)),
+        };
+        let unsealed = match (seal_file, code_file) {
+            (None, None) => return Ok(None),
+            // Unsealed: leave `code` in place in case a concurrent writer is between its two
+            // atomic renames; the caller compiles and atomically replaces both.
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (Some(mut seal_file), Some(code_file)) => {
+                // Verify mode, owner, regular-file kind, and size on the open descriptors
+                // themselves (no TOCTOU window before `Module::deserialize_open_file`).
+                let record = code_file.metadata().map_err(|e| io(path, e))?;
+                let sealed = seal_file.metadata().map_err(|e| io(seal_path, e))?;
+                let trust_ok = [&record, &sealed]
+                    .into_iter()
+                    .all(|meta| meta.is_file() && meta.mode() & 0o022 == 0 && meta.uid() == owner);
+                if trust_ok && sealed.len() <= MAX_SEAL_BYTES {
+                    let mut held_bytes = Vec::new();
+                    let mut limited = (&mut seal_file).take(MAX_SEAL_BYTES + 1);
+                    limited.read_to_end(&mut held_bytes).map_err(|e| io(seal_path, e))?;
+                    if (held_bytes.len() as u64) <= MAX_SEAL_BYTES
+                        && let Ok(held) = std::str::from_utf8(&held_bytes)
+                        && held == script_seal(key, wasm_hex, &self.code_id, record.len())
+                    {
+                        return Ok(Some(code_file));
+                    }
+                }
+                false
+            }
+        };
+        if !unsealed {
+            for at in [path, seal_path] {
+                match fs::remove_file(at) {
+                    Err(error) if error.kind() != ErrorKind::NotFound => return Err(io(at, error)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `wasm`, the module of `package`'s script, compiled for this host: from the bounded
+    /// in-process cache, its verified sealed compiled record, or compiled and written atomically.
     #[allow(unsafe_code)]
     pub fn load(&self, package: &str, wasm: &[u8]) -> Result<LoadedScript, ScriptError> {
         let failed = |why: String| ScriptError { package: package.to_owned(), why: ScriptWhy::Load(why) };
         let sha256 = blaze_sha256::digest(wasm);
-        let key = sha256_hex(format!("{}\n{}\n", sha256_hex(wasm), self.code_id).as_bytes());
-        let dir = self.store.join("build-script/compiled").join(key);
+        if let Some(pre) = self.loaded.lock().get(&sha256) {
+            return Ok(LoadedScript { pre, sha256, compiled: false });
+        }
+        let wasm_hex = sha256_hex(wasm);
+        let key = sha256_hex(format!("{wasm_hex}\n{}\n", self.code_id).as_bytes());
+        let compiled_root = self.store.join("build-script/compiled");
+        let dir = compiled_root.join(&key);
+        let io = |path: &Path, error: std::io::Error| failed(format!("{}: {error}", path.display()));
+        fs::create_dir_all(&compiled_root).map_err(|e| io(&compiled_root, e))?;
+        let root_owner = private_dir(package, &compiled_root)?;
+        fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+        let dir_owner = private_dir(package, &dir)?;
+        if dir_owner != root_owner {
+            let mode = fs::metadata(&dir).map(|m| m.mode() & 0o7777).unwrap_or(0);
+            return Err(ScriptError {
+                package: package.to_owned(),
+                why: ScriptWhy::OpenStore { dir, mode },
+            });
+        }
         let path = dir.join("code");
-        let (compiled, compiled_now) = if path.exists() {
-            // SAFETY: `deserialize_file` runs the file as machine code, checking only the
-            // engine's version and settings. The file is this host's own compiled record: only
-            // `load` writes it (below), from `Module::serialize` of this engine, under a key
-            // holding the engine's code id; the store's folder is the user's own.
-            let module = unsafe { Module::deserialize_file(&self.engine, &path) };
-            (module.map_err(|e| failed(format!("its compiled record {} does not load: {e:#}", path.display())))?, false)
-        } else {
-            let compiled = Module::new(&self.engine, wasm).map_err(|e| failed(format!("{e:#}")))?;
-            let code = compiled.serialize().map_err(|e| failed(format!("{e:#}")))?;
-            let io = |path: &Path, error: std::io::Error| failed(format!("{}: {error}", path.display()));
-            // A temporary name of its own a write, then a rename (blaze-core fs.rs
-            // `write_unsynced`): two scripts of one process loading the same module side by
-            // side (lane CX25) each write their own file, where `code.<pid>.tmp` was one name
-            // for both and a reader could map a file another thread was still writing.
-            blaze_core::fs::write_unsynced(&path, &code).map_err(|e| io(&path, e))?;
-            (compiled, true)
+        let seal_path = dir.join("code.seal");
+        let (compiled, compiled_now) = match self.open_sealed(package, &key, &wasm_hex, &path, &seal_path, root_owner)? {
+            Some(file) => {
+                let _span = tracing::info_span!("script: wasmtime deserialize", package = %package).entered();
+                // SAFETY: `Module::deserialize_open_file` maps `file` and executes its bytes as
+                // native machine code. Trust invariants verified before this call:
+                // 1. Both `<store>/build-script/compiled` and `<key>` are verified non-group/world-
+                //    writable (`mode & 0o022 == 0`) and share the same owner uid (`root_owner`).
+                // 2. `file` was opened once and verified via `fstat` (`file.metadata()`) on that
+                //    open descriptor: regular file, `mode & 0o022 == 0`, `uid == root_owner`, and
+                //    exact byte length matching `code.seal`.
+                // 3. `code.seal` was opened once, verified via `fstat` (`is_file`, `mode & 0o022 == 0`,
+                //    `uid == root_owner`, bounded length), and matches `(key, wasm_sha256, code_id, len)`
+                //    where `code_id` hashes every `ScriptSettings` field, Wasmtime's
+                //    `precompile_compatibility_hash`, `ARCH`, and `OS`.
+                // 4. Writers publish `code` then `code.seal` via atomic temp+rename (`write_unsynced`),
+                //    never mutating `code` in place, so this open inode's bytes cannot change.
+                let module = unsafe { Module::deserialize_open_file(&self.engine, file) };
+                (module.map_err(|e| failed(format!("its compiled record {} does not load: {e:#}", path.display())))?, false)
+            }
+            None => {
+                let _span = tracing::info_span!("script: wasmtime compile", package = %package).entered();
+                let compiled = Module::new(&self.engine, wasm).map_err(|e| failed(format!("{e:#}")))?;
+                let code = compiled.serialize().map_err(|e| failed(format!("{e:#}")))?;
+                let len = u64::try_from(code.len()).unwrap_or(u64::MAX);
+                // Write `code` via unique temp+rename first, then `code.seal` via unique temp+rename:
+                // two threads loading the same module side-by-side never collide on one temp name,
+                // and `code.seal` never names incomplete `code` bytes.
+                blaze_core::fs::write_unsynced(&path, &code).map_err(|e| io(&path, e))?;
+                let seal = script_seal(&key, &wasm_hex, &self.code_id, len);
+                blaze_core::fs::write_unsynced(&seal_path, seal.as_bytes()).map_err(|e| io(&seal_path, e))?;
+                (compiled, true)
+            }
         };
-        let pre = self.linker.instantiate_pre(&compiled).map_err(|e| failed(format!("{e:#}")))?;
+        let pre = Arc::new(self.linker.instantiate_pre(&compiled).map_err(|e| failed(format!("{e:#}")))?);
+        let pre = self.loaded.lock().insert(sha256, pre);
         Ok(LoadedScript { pre, sha256, compiled: compiled_now })
     }
 
@@ -502,7 +771,10 @@ impl ScriptRuntime {
         let mut store = WasmStore::new(&self.engine, host);
         store.limiter(|host| &mut host.limiter);
         store.set_fuel(limits.fuel).map_err(|e| named(ScriptWhy::Load(format!("{e:#}"))))?;
-        let ran = start(&mut store, loaded);
+        let ran = {
+            let _span = tracing::info_span!("script: wasmtime exec _start", package = %package).entered();
+            start(&mut store, loaded)
+        };
         let fuel = limits.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         let mut host = store.into_data();
         if let Err(error) = ran {

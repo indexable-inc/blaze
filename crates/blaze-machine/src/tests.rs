@@ -1491,3 +1491,30 @@ fn record_handler_replays_live_machine_as_zero_io_script() {
     assert!(cancel_text.contains("script.expect_stop("), "missing expect_stop:\n{cancel_text}");
     assert!(cancel_text.contains("Stopped::cancelled("), "missing Stopped::cancelled:\n{cancel_text}");
 }
+
+#[test]
+fn unified_primitives_share_nominal_types_with_blaze_own() {
+    use core::any::TypeId;
+
+    assert_eq!(TypeId::of::<FixedVec<u32, 4>>(), TypeId::of::<blaze_own::FixedVec<u32, 4>>());
+    assert_eq!(TypeId::of::<crate::Full<u32>>(), TypeId::of::<blaze_own::Full<u32>>());
+    assert_eq!(TypeId::of::<crate::NoPlant>(), TypeId::of::<blaze_own::planted::NoPlant>());
+    assert_eq!(
+        TypeId::of::<crate::Plant<TaskFramePlant>>(),
+        TypeId::of::<blaze_own::planted::Plant<TaskFramePlant>>()
+    );
+
+    // `Brand` from `blaze_machine::with_brand` passes directly into `blaze_own::BrandedBump`
+    // and `blaze_machine::BufferRing` in the same branded scope.
+    let arena = Inline::<256>::new();
+    with_brand(|brand| {
+        let bump = BrandedBump::new(&arena, brand);
+        let mut ring = BufferRing::<1>::with_words(RingGroupId(1), 4, brand).unwrap();
+        let mut v: FrameVec<'_, u32> = FrameVec::new();
+        v.push(42, &bump);
+        assert_eq!(v.as_slice(), &[42]);
+        let lease = ring.acquire_for_rx(16).unwrap();
+        assert_eq!(ring.release(lease.into_return()), Ok(()));
+        assert_eq!(ring.verify_drained(), Ok(()));
+    });
+}

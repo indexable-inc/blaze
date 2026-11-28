@@ -365,6 +365,7 @@ pub(crate) fn run<'b>(
     crates: &mut Option<std::sync::Arc<MacroCrates>>,
     place: Place<'_, '_>,
     compile: Option<crate::wasm64_compile::CompileInputs<'_>>,
+    slot: crate::engine_status::SlotHandle<'_>,
     task: &Task<'_>,
     frame: &Frame,
     held: &'b Frame,
@@ -426,7 +427,7 @@ pub(crate) fn run<'b>(
         Err(ModuleError::Missing { name: package, version, key }) => {
             if let Some(inputs) = compile {
                 let _compile_cx = cx.span("macro module: self-compile proc-macro to wasm64");
-                match crate::wasm64_compile::compile_proc_macro(&cx, &modules, inputs, identity, listed.dep_probes) {
+                match crate::wasm64_compile::compile_proc_macro(&cx, &modules, inputs, identity, listed.dep_probes, slot) {
                     Ok(wasm_sha256) => {
                         let mut made = Made::new_in(name, held);
                         made.out = ContentId::of(OUT_DOMAIN, wasm_sha256.as_bytes());

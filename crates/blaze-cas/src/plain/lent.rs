@@ -29,7 +29,7 @@ use blaze_mem::Kept;
 use blaze_own::Arc;
 
 use super::arena::{Arena, ArenaView, RunEntry, Visibility};
-use super::core::{Batch, CommitDurability, Committed, GcPlan, LentRecord, Named, POINTER_LEN, PidCheck, Probes, PutPath, Renewed, Report, Sliced};
+use super::core::{Batch, CommitDurability, Committed, GcPlan, LentRecord, Named, POINTER_LEN, PidCheck, Probes, PutPath, ReadProbeHit, Renewed, Report, Sliced};
 use super::driven::{Driven, HeadIdentity};
 use super::format::record_crc;
 use super::par::{Par, Serial};
@@ -764,17 +764,152 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         Ok(Put::Written)
     }
 
+    /// Batched pre-CRC'd twin of [`Lent::put_parts`] for one `namespace`: takes worker-computed
+    /// `(Key, Tag, &[u8], crc)` items (verified against [`record_crc`] in debug builds), skips
+    /// committed-segment probing completely when the store has zero committed segments, or probes
+    /// mapped segments in parallel through `par` when committed segments exist, preserving exact
+    /// `TwoValues` conflict detection (Rule 21) and durable insertion order (Rule 43).
+    ///
+    /// Returns `Ok(items.len())` on success, or `Err((fail_idx, err))` naming the exact failing
+    /// index.
+    pub fn put_batch_with_crc<P: Par>(
+        &self,
+        namespace: Namespace,
+        items: &[(Key, Tag, &[u8], u32)],
+        par: &P,
+    ) -> Result<usize, (usize, LentError)> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut inner = self.inner.borrow_mut();
+        let inner = &mut *inner;
+        if let Some(why) = inner.store.core().broken() {
+            return Err((0, stopped("checking a put batch against the store")(why.clone())));
+        }
+        if !inner.store.core().writes().contains(&namespace) {
+            return Err((0, LentError::NotWritable { namespace }));
+        }
+        for (idx, &(key, tag, _, _)) in items.iter().enumerate() {
+            if tag == ReservedTag::Pointer.tag() {
+                return Err((idx, LentError::PointerTag { key }));
+            }
+        }
+        let empty_store = inner.store.core().is_empty_for_reads();
+        let par_hits = if !empty_store && inner.store.core().whole() && items.len() >= 32 && par.workers() > 1 {
+            let mut keys: Vec<Key, A> = Vec::with_capacity_in(items.len(), self.alloc.clone());
+            for &(key, _, _, _) in items {
+                keys.push(key);
+            }
+            let hits = inner
+                .store
+                .core()
+                .probe_reads_batch_par(&keys, par)
+                .map_err(|why| (0, stopped("probing committed segments for a put batch")(why)))?;
+            Some(hits)
+        } else {
+            None
+        };
+        let _ = inner.puts.try_reserve(items.len());
+        let _ = inner.order.try_reserve(items.len());
+        for (idx, &(key, tag, bytes, crc)) in items.iter().enumerate() {
+            inner.counts.puts += 1;
+            if let Some(at) = inner.puts.get(&key.0.0).copied() {
+                let kept = inner.kept(&at);
+                if kept == bytes && at.namespace == namespace && at.tag == tag {
+                    inner.counts.puts_same += 1;
+                    continue;
+                }
+                let held = Held { namespace: at.namespace, tag: at.tag, bytes: kept, own: true };
+                return Err((idx, held.against(&key, namespace, tag, bytes)));
+            }
+            if !empty_store {
+                if let Some(ref hits) = par_hits {
+                    match hits.get(idx).copied().flatten() {
+                        None => {}
+                        Some(ReadProbeHit::Held(ns)) => {
+                            if let Some(got) = inner.store.core().held_get_record(ns, &key) {
+                                if got.bytes == bytes && got.tag == tag {
+                                    inner.counts.puts_same += 1;
+                                    continue;
+                                }
+                                let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
+                                return Err((idx, held.against(&key, namespace, tag, bytes)));
+                            }
+                        }
+                        Some(ReadProbeHit::Mapped(map_idx, entry)) => {
+                            let mapped = inner.store.core().mapped_at(map_idx);
+                            if entry.tag == tag && entry.len as usize == bytes.len() && entry.crc == crc {
+                                let kept = mapped.payload(&entry);
+                                if kept == bytes {
+                                    inner.counts.puts_same += 1;
+                                    continue;
+                                }
+                                let held = Held { namespace: mapped.seg().namespace, tag: entry.tag, bytes: kept, own: false };
+                                return Err((idx, held.against(&key, namespace, tag, bytes)));
+                            }
+                            let kept = mapped.payload(&entry);
+                            let held = Held { namespace: mapped.seg().namespace, tag: entry.tag, bytes: kept, own: false };
+                            return Err((idx, held.against(&key, namespace, tag, bytes)));
+                        }
+                    }
+                } else if let Some(found) = inner
+                    .store
+                    .get(&key)
+                    .map_err(|why| (idx, stopped("checking a put against the store")(why)))?
+                {
+                    let got = inner.store.got(found);
+                    if got.bytes == bytes && got.tag == tag {
+                        inner.counts.puts_same += 1;
+                        continue;
+                    }
+                    let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
+                    return Err((idx, held.against(&key, namespace, tag, bytes)));
+                }
+            }
+            let (place, block, len) = self
+                .copy_in_with_crc(inner, &key, tag, &[bytes], Some(crc))
+                .map_err(|err| (idx, err))?;
+            let at = PutAt { place, block, len, tag, namespace, order: inner.order.len() as u32 };
+            inner.puts.insert(key.0.0, at);
+            inner.order.push(key.0.0);
+            inner.uncommitted_bytes += bytes.len() as u64;
+        }
+        Ok(items.len())
+    }
+
     /// The concatenation of `parts` copied into the arena, within a chunk's capacity (`lend`'s
     /// contract), with room reserved for one more put and its place in the order:
     /// `(place, block, len)`. Under `Visibility::InArena`, into the shared arena (made at the
     /// first put after a commit), whole, with one publish (arena.rs `Arena::append`).
     fn copy_in(&self, inner: &mut Inner<D, A>, key: &Key, tag: Tag, parts: &[&[u8]]) -> Result<(Place, u32, u32), LentError> {
+        self.copy_in_with_crc(inner, key, tag, parts, None)
+    }
+
+    fn copy_in_with_crc(
+        &self,
+        inner: &mut Inner<D, A>,
+        key: &Key,
+        tag: Tag,
+        parts: &[&[u8]],
+        pre_crc: Option<u32>,
+    ) -> Result<(Place, u32, u32), LentError> {
         let total: usize = parts.iter().map(|part| part.len()).sum();
         let need = total.div_ceil(16).max(1);
         if let Visibility::InArena { shared } = self.visibility {
-            // The CRC at the put (rule 77): over the parts as they are copied in, so the commit
-            // reads the record once (its layout's copy) and never computes it again.
-            let crc = parts.iter().fold(record_crc(&key.0, tag, &[]), |crc, part| crc32c::extend(crc, part));
+            // The CRC at the put (rule 77): taken from the worker when precomputed while bytes
+            // were hot in L1/L2 cache, else computed over the parts as they are copied in, so the
+            // commit reads the record once (its layout's copy) and never computes it again.
+            let crc = match pre_crc {
+                Some(crc) => {
+                    debug_assert_eq!(
+                        crc,
+                        parts.iter().fold(record_crc(&key.0, tag, &[]), |c, part| crc32c::extend(c, part)),
+                        "pre-computed CRC must match format::record_crc"
+                    );
+                    crc
+                }
+                None => parts.iter().fold(record_crc(&key.0, tag, &[]), |crc, part| crc32c::extend(crc, part)),
+            };
             let len = u32::try_from(total).map_err(|_| LentError::Arena { bytes: total })?;
             inner.puts.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
             inner.order.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
@@ -1217,6 +1352,24 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.index_beside(owner, keys).map_err(stopped("putting an index beside a record"))
     }
 
+    /// Pre-sorted, pre-hashed, pre-CRC'd twin of [`Lent::index_beside`] (`Plain::index_beside_presorted`).
+    pub fn index_beside_presorted(&self, owner_beside: Key, bytes: &[u8], crc: u32) -> Result<Key, LentError> {
+        self.inner
+            .borrow_mut()
+            .store
+            .index_beside_presorted(owner_beside, bytes, crc)
+            .map_err(stopped("putting a pre-sorted index beside a record"))
+    }
+
+    /// Batched twin of [`Lent::index_beside_presorted`] (`Plain::index_beside_presorted_batch_par`).
+    pub fn index_beside_presorted_batch_par<P: Par>(&self, items: &[(Key, &[u8], u32)], par: &P) -> Result<(), LentError> {
+        self.inner
+            .borrow_mut()
+            .store
+            .index_beside_presorted_batch_par(items, par)
+            .map_err(stopped("putting a batch of pre-sorted indexes beside records"))
+    }
+
     /// Every root the generation this store holds names, with its expiry (wall ns): the
     /// command's cleanup line counts the unexpired ones (`Plain::roots_expiring`).
     pub fn roots_expiring(&self) -> Vec<(String, Key, u64), A> {
@@ -1473,3 +1626,226 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
 #[cfg(test)]
 #[path = "lent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod batch_crc_and_presorted_tests {
+    use blaze_core::FileName;
+    use blaze_core::sim::{Faults, Sim};
+    use blaze_ids::ContentId;
+    use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
+    use blaze_mem::Kept;
+
+    use super::{Lent, LentError, Visibility, record_crc};
+    use crate::Key;
+    use crate::plain::core::{Liveness, LockStep, PlainConfig, TAGS, beside_key};
+    use crate::plain::driven::Driven;
+    use crate::plain::par::{Serial, ShuffledPar};
+    use crate::plain::settings::Settings;
+    use crate::plain::test_root;
+
+    const TEST_TAG: Tag = ReservedTag::Drive.tag();
+
+    fn make_key(tag: &'static str, n: u32) -> Key {
+        Key(ContentId::of(tag, &n.to_le_bytes()))
+    }
+
+    fn open_lent<'f>(sim: Sim, nonce: u64, alloc: &'f blaze_mem::Frame) -> Lent<Sim, &'f blaze_mem::Frame> {
+        let settings = Settings::default();
+        let cfg = PlainConfig {
+            dir: FileName::new("plain").expect("dir"),
+            tags: TAGS,
+            cap_bytes: u64::MAX,
+            boot: 1,
+            nonce,
+            durable: false,
+            machine: PlainConfig::empty_machine(alloc),
+            writes: settings.writes(alloc),
+            reads: settings.reads(alloc),
+            liveness: Liveness::Reached,
+            lock_step: LockStep::Backoff,
+        };
+        let driven = Driven::with(sim, std::path::Path::new("/"), cfg, alloc).expect("open driven");
+        Lent::with_visibility(driven, alloc, Visibility::InArena { shared: Kept(blaze_mem::Tag::Store) })
+    }
+
+    #[test]
+    fn index_beside_presorted_and_batch_match_index_beside_byte_for_byte() {
+        let frame = test_root();
+        let ref_lent = open_lent(Sim::new(101, Faults::default()), 1001, &frame);
+        let fast_lent = open_lent(Sim::new(101, Faults::default()), 1001, &frame);
+
+        let index_tag = ReservedTag::Index.tag();
+        let mut owners: Vec<Key, _> = Vec::new_in(&frame);
+        let mut packed_bufs: Vec<Vec<u8, &blaze_mem::Frame>, _> = Vec::new_in(&frame);
+        let mut expected_beside: Vec<Key, _> = Vec::new_in(&frame);
+
+        // Cover empty (0 keys), single (1 key), and multi-key (up to 48 keys, with duplicates in
+        // the unsorted input given to `index_beside`).
+        for i in 0..48u32 {
+            let owner = make_key("presorted owner", i);
+            owners.push(owner);
+            let mut raw_keys: Vec<Key, _> = Vec::new_in(&frame);
+            if i == 0 {
+                // empty
+            } else if i == 1 {
+                raw_keys.push(owner);
+            } else {
+                raw_keys.push(owner);
+                for j in 0..(i % 17 + 1) {
+                    let k = make_key("presorted child", i * 100 + j);
+                    raw_keys.push(k);
+                    if j % 3 == 0 {
+                        raw_keys.push(k); // intentional duplicate for reference path
+                    }
+                }
+            }
+            let ref_beside = ref_lent.index_beside(owner, &raw_keys).expect("ref index_beside");
+            expected_beside.push(ref_beside);
+
+            let mut sorted: Vec<Key, _> = Vec::with_capacity_in(raw_keys.len(), &frame);
+            sorted.extend_from_slice(&raw_keys);
+            sorted.sort_unstable();
+            sorted.dedup();
+            let mut packed: Vec<u8, _> = Vec::with_capacity_in(sorted.len() * 32, &frame);
+            for k in &sorted {
+                packed.extend_from_slice(&k.0.0);
+            }
+            packed_bufs.push(packed);
+        }
+
+        // First two via single `index_beside_presorted`, rest via `index_beside_presorted_batch_par`
+        // under `ShuffledPar` (verifying order independence, Rule 25).
+        for idx in 0..2usize {
+            let beside = beside_key(owners[idx]);
+            assert_eq!(beside, expected_beside[idx]);
+            let crc = record_crc(&beside.0, index_tag, &packed_bufs[idx]);
+            let got = fast_lent.index_beside_presorted(beside, &packed_bufs[idx], crc).expect("single presorted");
+            assert_eq!(got, expected_beside[idx]);
+        }
+        let mut batch_items: Vec<(Key, &[u8], u32), _> = Vec::with_capacity_in(owners.len().saturating_sub(2), &frame);
+        for idx in 2..owners.len() {
+            let beside = beside_key(owners[idx]);
+            let bytes = packed_bufs[idx].as_slice();
+            let crc = record_crc(&beside.0, index_tag, bytes);
+            batch_items.push((beside, bytes, crc));
+        }
+        let shuffled = ShuffledPar::from_seed(4, 77);
+        fast_lent.index_beside_presorted_batch_par(&batch_items, &shuffled).expect("batch presorted");
+
+        // Commit both and compare every beside index record byte-for-byte!
+        ref_lent.commit().expect("ref commit");
+        fast_lent.commit().expect("fast commit");
+        for &beside in &expected_beside {
+            let a = ref_lent.get(&beside).expect("ref get").expect("ref present");
+            let b = fast_lent.get(&beside).expect("fast get").expect("fast present");
+            assert_eq!(a.tag, b.tag);
+            assert_eq!(a.namespace, b.namespace);
+            assert_eq!(a.bytes, b.bytes, "presorted index bytes must match index_beside byte-for-byte");
+        }
+
+        // Reject non-multiple-of-32 bytes and unsorted/duplicate bytes cleanly.
+        let bad_beside = beside_key(make_key("bad owner", 1));
+        assert!(fast_lent.index_beside_presorted(bad_beside, &[1u8; 31], record_crc(&bad_beside.0, index_tag, &[1u8; 31])).is_err());
+        let dup_key = make_key("dup", 1);
+        let mut dup_bytes: Vec<u8, _> = Vec::with_capacity_in(64, &frame);
+        dup_bytes.extend_from_slice(&dup_key.0.0);
+        dup_bytes.extend_from_slice(&dup_key.0.0);
+        assert!(fast_lent.index_beside_presorted(bad_beside, &dup_bytes, record_crc(&bad_beside.0, index_tag, &dup_bytes)).is_err());
+
+        // `TwoValues` conflict against already-committed beside index is refused cleanly.
+        let clash_beside = expected_beside[2];
+        let alt_key = make_key("alt child", 999);
+        let alt_bytes = &alt_key.0.0[..];
+        let alt_crc = record_crc(&clash_beside.0, index_tag, alt_bytes);
+        assert!(fast_lent.index_beside_presorted(clash_beside, alt_bytes, alt_crc).is_err());
+        assert!(fast_lent.index_beside_presorted_batch_par(&[(clash_beside, alt_bytes, alt_crc)], &shuffled).is_err());
+    }
+
+    #[test]
+    fn put_batch_with_crc_round_trips_dedups_and_detects_two_values() {
+        let frame = test_root();
+        let sim = Sim::new(202, Faults::default());
+        let lent = open_lent(sim, 2002, &frame);
+        let shuffled = ShuffledPar::from_seed(4, 123);
+
+        // Cold store fast path (zero committed segments): 64 records in one batch.
+        let mut keys: Vec<Key, _> = Vec::with_capacity_in(64, &frame);
+        let mut payloads: Vec<Vec<u8, &blaze_mem::Frame>, _> = Vec::with_capacity_in(64, &frame);
+        for i in 0..64u32 {
+            keys.push(make_key("batch crc", i));
+            let len = 64 + usize::try_from(i).unwrap_or(0);
+            let mut v: Vec<u8, _> = Vec::with_capacity_in(len, &frame);
+            for j in 0..(64 + i) {
+                v.push(u8::try_from((i.wrapping_mul(31) ^ j) & 0xff).unwrap_or(0));
+            }
+            payloads.push(v);
+        }
+        let mut batch1: Vec<(Key, Tag, &[u8], u32), _> = Vec::with_capacity_in(64, &frame);
+        for (&k, p) in keys.iter().zip(payloads.iter()) {
+            batch1.push((k, TEST_TAG, p.as_slice(), record_crc(&k.0, TEST_TAG, p.as_slice())));
+        }
+        assert_eq!(lent.put_batch_with_crc(Namespace::LOCAL, &batch1, &shuffled).expect("cold batch put"), 64);
+
+        // Re-putting identical batch against uncommitted arena deduplicates as `Put::Same`.
+        let before_same = lent.counts().puts_same;
+        assert_eq!(lent.put_batch_with_crc(Namespace::LOCAL, &batch1, &Serial).expect("same batch put"), 64);
+        assert_eq!(lent.counts().puts_same - before_same, 64);
+
+        // Conflicting payload against uncommitted arena fails with `LentError::TwoValues` at exact index.
+        let bad_bytes = b"conflicting-uncommitted-payload";
+        let bad_crc = record_crc(&keys[7].0, TEST_TAG, bad_bytes);
+        let conflict_uncommitted = [
+            batch1[0],
+            (keys[7], TEST_TAG, bad_bytes.as_slice(), bad_crc),
+        ];
+        match lent.put_batch_with_crc(Namespace::LOCAL, &conflict_uncommitted, &Serial) {
+            Err((1, LentError::TwoValues { .. })) => {}
+            other => panic!("expected TwoValues at index 1 against arena, got {other:?}"),
+        }
+
+        // Commit, map_all, then test parallel committed-segment probing (`ShuffledPar`) on a mixed
+        // batch of 32 existing records + 32 new records.
+        lent.commit_par(&shuffled).expect("commit 1");
+        lent.map_all().expect("map_all");
+
+        let mut new_keys: Vec<Key, _> = Vec::with_capacity_in(32, &frame);
+        let mut new_payloads: Vec<Vec<u8, &blaze_mem::Frame>, _> = Vec::with_capacity_in(32, &frame);
+        for i in 64..96u32 {
+            new_keys.push(make_key("batch crc", i));
+            let mut v: Vec<u8, _> = Vec::with_capacity_in(80, &frame);
+            v.resize(80, u8::try_from(i & 0xff).unwrap_or(0));
+            new_payloads.push(v);
+        }
+        let mut mixed: Vec<(Key, Tag, &[u8], u32), _> = Vec::with_capacity_in(64, &frame);
+        for i in 0..32usize {
+            mixed.push(batch1[i]);
+        }
+        for (k, p) in new_keys.iter().zip(new_payloads.iter()) {
+            mixed.push((*k, TEST_TAG, p.as_slice(), record_crc(&k.0, TEST_TAG, p.as_slice())));
+        }
+        let before_same2 = lent.counts().puts_same;
+        assert_eq!(lent.put_batch_with_crc(Namespace::LOCAL, &mixed, &shuffled).expect("warm par batch put"), 64);
+        assert_eq!(lent.counts().puts_same - before_same2, 32, "32 committed records must deduplicate as Same");
+
+        // Conflicting payload against committed segment under parallel probing must fail with `TwoValues`.
+        let mut clash_batch: Vec<(Key, Tag, &[u8], u32), _> = Vec::with_capacity_in(mixed.len(), &frame);
+        clash_batch.extend_from_slice(&mixed);
+        let clash_bytes = b"conflicting-committed-payload";
+        clash_batch[15] = (keys[15], TEST_TAG, clash_bytes.as_slice(), record_crc(&keys[15].0, TEST_TAG, clash_bytes));
+        match lent.put_batch_with_crc(Namespace::LOCAL, &clash_batch, &shuffled) {
+            Err((15, LentError::TwoValues { .. })) => {}
+            other => panic!("expected TwoValues at index 15 against committed segment, got {other:?}"),
+        }
+
+        // Commit and reopen on a fresh boot to prove round-trip durability + scrub CRC integrity!
+        lent.commit_par(&shuffled).expect("commit 2");
+        let sim = lent.into_store().into_driver();
+        let reopened = open_lent(sim, 2003, &frame);
+        for (k, p) in keys.iter().zip(payloads.iter()).chain(new_keys.iter().zip(new_payloads.iter())) {
+            let held = reopened.get(k).expect("get").expect("present after reopen");
+            assert_eq!(held.bytes, p.as_slice());
+        }
+        let corrupt = reopened.into_store().scrub().expect("scrub");
+        assert!(corrupt.is_empty(), "every pre-CRC'd record must pass scrub CRC verification: {corrupt:?}");
+    }
+}

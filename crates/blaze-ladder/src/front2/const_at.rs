@@ -37,6 +37,7 @@
 
 use core::alloc::Allocator;
 use core::fmt;
+use core::hash::{BuildHasher, Hash, Hasher as _};
 // The builder's data record's own vector and allocator (blaze-build data.rs): its form.
 use std::{alloc::Global, vec::Vec as DataVec};
 
@@ -44,15 +45,16 @@ use blaze_build::BuildError;
 use blaze_build::data::{DataAlloc, DataRecord};
 use blaze_build::layout::LayoutFacts;
 use blaze_consteval::ConstRecord;
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::Hasher;
-use blaze_own::{Alloc, SortedMap, Vec};
+use blaze_own::{Alloc, Vec};
 use blaze_typeck::{BodyView, Checked, Def, Expr, ExprId, ItemKey, List, PNode, PTy, PTys, PortableTys};
 
 use super::consts::{BodyRoot, ConstFail};
 use crate::seam::FrontEnd;
 
 /// One constant an instance's body reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConstNeed {
     /// A constant item read by path (`Def::Const` in `expr_defs`): a trait's constant as the
     /// trait declares it (the impl is selected at the arguments' `Self`), or an inherent
@@ -68,15 +70,6 @@ pub enum ConstNeed {
 }
 
 impl ConstNeed {
-    /// The table's order key: the need's kind, its item, its expression.
-    fn order(self) -> (u8, u128, u32) {
-        match self {
-            ConstNeed::Item(k) => (0, k.0, 0),
-            ConstNeed::Block { owner, block } => (1, owner.0, block.0),
-            ConstNeed::Promoted { owner, borrow } => (2, owner.0, borrow.0),
-        }
-    }
-
     /// The item a refusal of the need is about: the constant, or the fn whose body holds it.
     pub fn item(self) -> ItemKey {
         match self {
@@ -139,16 +132,34 @@ pub struct Needs<A: Allocator + Copy> {
     /// The need and its arguments' range in `args`.
     rows: Vec<(ConstNeed, u32, u32), A>,
     args: Vec<PTy, A>,
+    /// Hash index from `(ConstNeed, &[PTy])` digest to the head row index in `rows`, paired with
+    /// `next` for collision chaining (`u32::MAX` terminates a chain), giving O(1) dedup in `push`.
+    by_hash: Map<u64, u32, FixedState, A>,
+    next: Vec<u32, A>,
+}
+
+fn hash_need(need: ConstNeed, args: &[PTy]) -> u64 {
+    let mut h = FixedState.build_hasher();
+    need.hash(&mut h);
+    args.hash(&mut h);
+    h.finish()
 }
 
 impl<A: Allocator + Copy> Needs<A> {
     pub fn new_in(alloc: A) -> Needs<A> {
-        Needs { rows: Vec::new_in(alloc), args: Vec::new_in(alloc) }
+        Needs {
+            rows: Vec::new_in(alloc),
+            args: Vec::new_in(alloc),
+            by_hash: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            next: Vec::new_in(alloc),
+        }
     }
 
     pub fn clear(&mut self) {
         self.rows.clear();
         self.args.clear();
+        self.by_hash.clear();
+        self.next.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -164,14 +175,34 @@ impl<A: Allocator + Copy> Needs<A> {
     /// list (run/make_one.rs `verify_instance`): a found entry's constant rows are pulled at
     /// their arguments before they are asked again, with no body checked.
     pub fn push(&mut self, need: ConstNeed, args: &[PTy]) -> Result<(), BuildError> {
-        if self.iter().any(|(n, a)| n == need && a == args) {
-            return Ok(());
+        let h = hash_need(need, args);
+        if let Some(&head) = self.by_hash.get(&h) {
+            let mut cur = head;
+            while cur != u32::MAX {
+                let Ok(idx) = usize::try_from(cur) else { break };
+                let Some(&(n, start, len)) = self.rows.get(idx) else { break };
+                if n == need
+                    && let Ok(s) = usize::try_from(start)
+                    && let Ok(l) = usize::try_from(len)
+                    && let Some(e) = s.checked_add(l)
+                    && self.args.get(s..e) == Some(args)
+                {
+                    return Ok(());
+                }
+                cur = self.next.get(idx).copied().unwrap_or(u32::MAX);
+            }
         }
         let full = || BuildError::Malformed { what: "more constant needs' arguments than a u32 counts" };
+        let row_idx = u32::try_from(self.rows.len()).map_err(|_| full())?;
+        if row_idx == u32::MAX {
+            return Err(full());
+        }
         let start = u32::try_from(self.args.len()).map_err(|_| full())?;
         let len = u32::try_from(args.len()).map_err(|_| full())?;
         self.args.extend_from_slice(args);
         self.rows.push((need, start, len));
+        let prev = self.by_hash.insert(h, row_idx).unwrap_or(u32::MAX);
+        self.next.push(prev);
         Ok(())
     }
 }
@@ -293,40 +324,60 @@ pub fn plain_needs_of<A: Allocator + Copy>(done: &Checked<'_>, out: &mut Needs<A
 /// table, interned: equal types have one id): filled by [`pull`] before each instance's walk,
 /// read by the builder's `Adts` during it.
 pub struct ConstTable<A: Allocator + Copy> {
-    rows: SortedMap<(u8, u128, u32), Vec<(Vec<PTy, A>, DataRecord<Global>), A>, A>,
+    rows: Map<ConstNeed, Vec<(Vec<PTy, A>, DataRecord<Global>), A>, FixedState, A>,
     alloc: A,
 }
 
 impl<A: Allocator + Copy> ConstTable<A> {
     pub fn new_in(alloc: A) -> ConstTable<A> {
-        ConstTable { rows: SortedMap::new_in(alloc), alloc }
+        ConstTable {
+            rows: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            alloc,
+        }
     }
 
     /// The value of `need` at `args`, if pulled.
     pub fn get(&self, need: ConstNeed, args: &[PTy]) -> Option<&DataRecord<Global>> {
-        self.rows.get(&need.order())?.iter().find(|(a, _)| a[..] == *args).map(|(_, record)| record)
+        self.rows.get(&need)?.iter().find(|(a, _)| a[..] == *args).map(|(_, record)| record)
     }
 
     fn insert(&mut self, need: ConstNeed, args: &[PTy], record: DataRecord<Global>) {
         let alloc = self.alloc;
-        let at = self.rows.get_or_insert_with(&need.order(), |&k| (k, Vec::new_in(alloc)));
         let mut kept = Vec::new_in(alloc);
         kept.extend_from_slice(args);
-        at.push((kept, record));
+        match self.rows.get_mut(&need) {
+            Some(at) => at.push((kept, record)),
+            None => {
+                let mut at = Vec::with_capacity_in(1, alloc);
+                at.push((kept, record));
+                self.rows.insert(need, at);
+            }
+        }
     }
 }
 
 /// Build-side facts for laying out closure and coroutine types met during constant evaluation
-/// (`Box::new` at a closure or async block reads `<T as SizedTypeProperties>::LAYOUT`).
+/// (`Box::new` at a closure or async block reads `<T as SizedTypeProperties>::LAYOUT`), and
+/// optionally the maker's already-checked bodies so in-body constants reuse them without
+/// re-lowering or re-typechecking.
 #[derive(Clone, Copy)]
 pub struct BuildFacts<'a> {
     pub closures: &'a crate::run::ClosureTable,
     pub(crate) coroutines: Option<&'a super::coroutines::Coroutines>,
+    pub(crate) checked: Option<&'a [Option<Checked<'static>>]>,
 }
 
 impl<'a> BuildFacts<'a> {
     pub(crate) fn new(closures: &'a crate::run::ClosureTable, coroutines: &'a super::coroutines::Coroutines) -> BuildFacts<'a> {
-        BuildFacts { closures, coroutines: Some(coroutines) }
+        BuildFacts { closures, coroutines: Some(coroutines), checked: None }
+    }
+
+    /// Attaches the maker's per-row `Checked` slice (indexed by `FrontEnd::fn_index`) so
+    /// `LazyProgram::const_at` can pass pre-lowered and pre-checked owner bodies into
+    /// `Consts::body_value_prechecked`.
+    pub fn with_checked(mut self, checked: &'a [Option<Checked<'static>>]) -> Self {
+        self.checked = Some(checked);
+        self
     }
 }
 
@@ -406,90 +457,188 @@ impl fmt::Display for CopyFail {
 }
 
 /// The ground types `args` of `from`, copied into `into` (each node after its children: a
-/// node's children have smaller indices, so marking from the top down and mapping in index
-/// order needs no recursion), as one list of `into`.
+/// node's children have smaller indices, so a sparse DFS collecting only reachable nodes and
+/// mapping them in ascending index order needs no recursion and runs in `O(K log K)` in the
+/// reachable subgraph size `K` rather than `O(|args| · |from|)`), as one list of `into`.
 pub fn copy_ground(from: PTys<'_>, args: &[PTy], into: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<List, CopyFail> {
-    let mut out: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(args.len(), scratch);
-    let mut reached: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
-    let mut mapped: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    if args.is_empty() {
+        return into.intern_list(&[]).map_err(|_| CopyFail::Full);
+    }
+    let mut mapped: Map<PTy, PTy, FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(args.len()) });
+    let mut stack: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(args.len(), scratch);
+    let mut order: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(args.len(), scratch);
     let mut children: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    let mut list: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
     for &ty in args {
-        let top = ty.0 as usize;
-        reached.clear();
-        reached.resize(top + 1, false);
-        reached[top] = true;
-        mapped.clear();
-        mapped.resize(top + 1, PTy(u32::MAX));
-        for at in (0..=top).rev() {
-            if !reached[at] {
-                continue;
+        if mapped.insert(ty, PTy(u32::MAX)).is_none() {
+            stack.push(ty);
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        order.push(cur);
+        children.clear();
+        let node = from.node(cur).map_err(|_| CopyFail::Malformed)?;
+        blaze_build::instance::each_child(from, node, &mut children).map_err(|_| CopyFail::Malformed)?;
+        for &c in children.iter() {
+            if c.0 >= cur.0 {
+                return Err(CopyFail::Malformed);
             }
-            children.clear();
-            let node = from.node(PTy(at as u32)).map_err(|_| CopyFail::Malformed)?;
-            blaze_build::instance::each_child(from, node, &mut children).map_err(|_| CopyFail::Malformed)?;
-            for c in children.iter() {
-                *reached.get_mut(c.0 as usize).ok_or(CopyFail::Malformed)? = true;
+            if mapped.insert(c, PTy(u32::MAX)).is_none() {
+                stack.push(c);
             }
         }
-        for at in 0..=top {
-            if !reached[at] {
+    }
+    order.sort_unstable();
+    let mut list: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    for &at_pty in order.iter() {
+        let raw_node = from.node(at_pty).map_err(|_| CopyFail::Malformed)?;
+        if let PNode::Record(s, _) = raw_node
+            && let Some(names) = from.record_names(s)
+        {
+            into.register_record_schema(s, names).map_err(|_| CopyFail::Full)?;
+        }
+        let map_list = |l: List, list: &mut Vec<PTy, Alloc<'_>>, mapped: &Map<PTy, PTy, FixedState, Alloc<'_>>, into: &mut PortableTys<'_>| -> Result<List, CopyFail> {
+            list.clear();
+            for t in from.list(l).map_err(|_| CopyFail::Malformed)? {
+                let id = mapped.get(t).copied().filter(|&v| v != PTy(u32::MAX)).ok_or(CopyFail::Malformed)?;
+                list.push(id);
+            }
+            into.intern_list(list).map_err(|_| CopyFail::Full)
+        };
+        let m = |t: PTy, mapped: &Map<PTy, PTy, FixedState, Alloc<'_>>| {
+            mapped.get(&t).copied().filter(|&v| v != PTy(u32::MAX)).ok_or(CopyFail::Malformed)
+        };
+        if let PNode::Record(s, l) = raw_node {
+            let tag = from.record_defaults_tag(at_pty);
+            if tag != 0 {
+                let nl = map_list(l, &mut list, &mapped, into)?;
+                let id = into.intern_record_with_defaults(s, nl, tag).map_err(|_| CopyFail::Full)?;
+                mapped.insert(at_pty, id);
                 continue;
             }
-            let at_pty = PTy(u32::try_from(at).map_err(|_| CopyFail::Malformed)?);
-            let raw_node = from.node(at_pty).map_err(|_| CopyFail::Malformed)?;
-            if let PNode::Record(s, _) = raw_node
-                && let Some(names) = from.record_names(s)
-            {
-                into.register_record_schema(s, names).map_err(|_| CopyFail::Full)?;
-            }
-            let mut map_list = |l: List, list: &mut Vec<PTy, Alloc<'_>>| -> Result<List, CopyFail> {
-                list.clear();
-                for t in from.list(l).map_err(|_| CopyFail::Malformed)? {
-                    list.push(*mapped.get(t.0 as usize).ok_or(CopyFail::Malformed)?);
-                }
-                into.intern_list(list).map_err(|_| CopyFail::Full)
-            };
-            let m = |t: PTy| mapped.get(t.0 as usize).copied().ok_or(CopyFail::Malformed);
-            if let PNode::Record(s, l) = raw_node {
-                let tag = from.record_defaults_tag(at_pty);
-                if tag != 0 {
-                    let nl = map_list(l, &mut list)?;
-                    let id = into.intern_record_with_defaults(s, nl, tag).map_err(|_| CopyFail::Full)?;
-                    *mapped.get_mut(at).ok_or(CopyFail::Malformed)? = id;
-                    continue;
-                }
-            }
-            let node = match raw_node {
-                PNode::Param(_) | PNode::ConstParam(_) => return Err(CopyFail::NotGround { what: "a generic parameter" }),
-                PNode::Alias { .. } => return Err(CopyFail::NotGround { what: "a projection" }),
-                PNode::Opaque(..) => return Err(CopyFail::NotGround { what: "an `impl Trait` type" }),
-                PNode::Infer | PNode::Error => return Err(CopyFail::NotGround { what: "a hole or an error type" }),
-                PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: m(ty)?, bits },
-                n @ (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never) => n,
-                PNode::Tuple(l) => PNode::Tuple(map_list(l, &mut list)?),
-                PNode::Record(s, l) => PNode::Record(s, map_list(l, &mut list)?),
-                PNode::Union(l) => PNode::Union(map_list(l, &mut list)?),
-                PNode::Ref(mu, t) => PNode::Ref(mu, m(t)?),
-                PNode::Ptr(mu, t) => PNode::Ptr(mu, m(t)?),
-                PNode::Array(t, n) => PNode::Array(m(t)?, m(n)?),
-                PNode::Slice(t) => PNode::Slice(m(t)?),
-                PNode::Pat(t, l) => PNode::Pat(m(t)?, map_list(l, &mut list)?),
-                PNode::Adt(key, l) => PNode::Adt(key, map_list(l, &mut list)?),
-                PNode::FnDef(key, l) => PNode::FnDef(key, map_list(l, &mut list)?),
-                PNode::FnPtr(l, header) => PNode::FnPtr(map_list(l, &mut list)?, header),
-                PNode::Closure { owner, ordinal, args } => PNode::Closure { owner, ordinal, args: map_list(args, &mut list)? },
-                PNode::Future(e, o, i) => PNode::Future(e, m(o)?, m(i)?),
-                PNode::Coroutine { owner, ordinal, args } => PNode::Coroutine { owner, ordinal, args: map_list(args, &mut list)? },
-                PNode::Dynamic(l) => PNode::Dynamic(map_list(l, &mut list)?),
-                PNode::ExTrait(key, l) => PNode::ExTrait(key, map_list(l, &mut list)?),
-                PNode::ExProj { trait_, name, args, term } => PNode::ExProj { trait_, name, args: map_list(args, &mut list)?, term: m(term)? },
-                PNode::ExAuto(key) => PNode::ExAuto(key),
-                PNode::Foreign(key) => PNode::Foreign(key),
-            };
-            mapped[at] = into.intern(node).map_err(|_| CopyFail::Full)?;
         }
-        out.push(mapped[top]);
+        let node = match raw_node {
+            PNode::Param(_) | PNode::ConstParam(_) => return Err(CopyFail::NotGround { what: "a generic parameter" }),
+            PNode::Alias { .. } => return Err(CopyFail::NotGround { what: "a projection" }),
+            PNode::Opaque(..) => return Err(CopyFail::NotGround { what: "an `impl Trait` type" }),
+            PNode::Infer | PNode::Error => return Err(CopyFail::NotGround { what: "a hole or an error type" }),
+            PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: m(ty, &mapped)?, bits },
+            n @ (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never) => n,
+            PNode::Tuple(l) => PNode::Tuple(map_list(l, &mut list, &mapped, into)?),
+            PNode::Record(s, l) => PNode::Record(s, map_list(l, &mut list, &mapped, into)?),
+            PNode::Union(l) => PNode::Union(map_list(l, &mut list, &mapped, into)?),
+            PNode::Ref(mu, t) => PNode::Ref(mu, m(t, &mapped)?),
+            PNode::Ptr(mu, t) => PNode::Ptr(mu, m(t, &mapped)?),
+            PNode::Array(t, n) => PNode::Array(m(t, &mapped)?, m(n, &mapped)?),
+            PNode::Slice(t) => PNode::Slice(m(t, &mapped)?),
+            PNode::Pat(t, l) => PNode::Pat(m(t, &mapped)?, map_list(l, &mut list, &mapped, into)?),
+            PNode::Adt(key, l) => PNode::Adt(key, map_list(l, &mut list, &mapped, into)?),
+            PNode::FnDef(key, l) => PNode::FnDef(key, map_list(l, &mut list, &mapped, into)?),
+            PNode::FnPtr(l, header) => PNode::FnPtr(map_list(l, &mut list, &mapped, into)?, header),
+            PNode::Closure { owner, ordinal, args } => PNode::Closure { owner, ordinal, args: map_list(args, &mut list, &mapped, into)? },
+            PNode::Future(e, o, i) => PNode::Future(e, m(o, &mapped)?, m(i, &mapped)?),
+            PNode::Coroutine { owner, ordinal, args } => PNode::Coroutine { owner, ordinal, args: map_list(args, &mut list, &mapped, into)? },
+            PNode::Dynamic(l) => PNode::Dynamic(map_list(l, &mut list, &mapped, into)?),
+            PNode::ExTrait(key, l) => PNode::ExTrait(key, map_list(l, &mut list, &mapped, into)?),
+            PNode::ExProj { trait_, name, args, term } => PNode::ExProj { trait_, name, args: map_list(args, &mut list, &mapped, into)?, term: m(term, &mapped)? },
+            PNode::ExAuto(key) => PNode::ExAuto(key),
+            PNode::Foreign(key) => PNode::Foreign(key),
+        };
+        let id = into.intern(node).map_err(|_| CopyFail::Full)?;
+        mapped.insert(at_pty, id);
+    }
+    let mut out: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(args.len(), scratch);
+    for &ty in args {
+        let id = mapped.get(&ty).copied().filter(|&v| v != PTy(u32::MAX)).ok_or(CopyFail::Malformed)?;
+        out.push(id);
     }
     into.intern_list(&out).map_err(|_| CopyFail::Full)
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_mem::Frame as MemFrame;
+    use blaze_typeck::{Mutbl, UintTy};
+
+    use super::*;
+
+    #[test]
+    fn copy_ground_sparse_copies_high_index_and_shared_subtrees() {
+        let Ok(frame) = MemFrame::new(blaze_mem::tag::Tag::Infer) else { unreachable!() };
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut from = PortableTys::new_in(alloc);
+        let empty = from.intern_list(&[]).ok().unwrap_or_else(|| unreachable!());
+        for i in 0..2048u128 {
+            let _ = from.intern(PNode::Adt(ItemKey(i + 1), empty)).ok().unwrap_or_else(|| unreachable!());
+        }
+        let u8_ty = from.intern(PNode::Uint(UintTy::U8)).ok().unwrap_or_else(|| unreachable!());
+        let ptr_u8 = from.intern(PNode::Ptr(Mutbl::Not, u8_ty)).ok().unwrap_or_else(|| unreachable!());
+        let tup_elems = from.intern_list(&[u8_ty, ptr_u8]).ok().unwrap_or_else(|| unreachable!());
+        let tup = from.intern(PNode::Tuple(tup_elems)).ok().unwrap_or_else(|| unreachable!());
+        let adt_args = from.intern_list(&[tup, ptr_u8]).ok().unwrap_or_else(|| unreachable!());
+        let adt = from.intern(PNode::Adt(ItemKey(99_999), adt_args)).ok().unwrap_or_else(|| unreachable!());
+
+        let mut into = PortableTys::new_in(alloc);
+        let copied_list = copy_ground(from.view(), &[adt, tup, adt], &mut into, alloc).ok().unwrap_or_else(|| unreachable!());
+        let copied = into.view().list(copied_list).ok().unwrap_or_else(|| unreachable!());
+        assert_eq!(copied.len(), 3);
+        assert_eq!(copied[0], copied[2], "duplicate args must map to identical interned PTy");
+        assert!(into.view().len() <= 5, "sparse copy must intern only reachable nodes, got {}", into.view().len());
+        match into.view().node(copied[0]).ok() {
+            Some(PNode::Adt(ItemKey(99_999), l)) => {
+                let elems = into.view().list(l).ok().unwrap_or_else(|| unreachable!());
+                assert_eq!(elems.len(), 2);
+                assert_eq!(elems[0], copied[1]);
+            }
+            other => panic!("unexpected copied root node: {other:?}"),
+        }
+
+        let empty_copied = copy_ground(from.view(), &[], &mut into, alloc).ok().unwrap_or_else(|| unreachable!());
+        assert_eq!(into.view().list(empty_copied).ok(), Some(&[][..]));
+
+        let param = from.intern(PNode::Param(0)).ok().unwrap_or_else(|| unreachable!());
+        assert_eq!(copy_ground(from.view(), &[param], &mut into, alloc), Err(CopyFail::NotGround { what: "a generic parameter" }));
+        assert_eq!(copy_ground(from.view(), &[PTy(999_999)], &mut into, alloc), Err(CopyFail::Malformed));
+    }
+
+    #[test]
+    fn needs_push_dedups_in_insertion_order() {
+        let Ok(frame) = MemFrame::new(blaze_mem::tag::Tag::Infer) else { unreachable!() };
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut needs = Needs::new_in(alloc);
+        let item = ConstNeed::Item(ItemKey(7));
+        let promo_a = ConstNeed::Promoted { owner: ItemKey(1), borrow: ExprId(10) };
+        let promo_b = ConstNeed::Promoted { owner: ItemKey(1), borrow: ExprId(11) };
+
+        assert!(needs.push(item, &[PTy(1)]).is_ok());
+        assert!(needs.push(item, &[PTy(1)]).is_ok());
+        assert!(needs.push(item, &[PTy(2)]).is_ok());
+        assert!(needs.push(promo_a, &[PTy(1), PTy(2)]).is_ok());
+        assert!(needs.push(promo_b, &[PTy(1), PTy(2)]).is_ok());
+        assert!(needs.push(promo_a, &[PTy(1), PTy(2)]).is_ok());
+
+        let got: Vec<(ConstNeed, Vec<PTy, Alloc<'_>>), Alloc<'_>> = {
+            let mut v = Vec::new_in(alloc);
+            for (n, a) in needs.iter() {
+                let mut slice = Vec::new_in(alloc);
+                slice.extend_from_slice(a);
+                v.push((n, slice));
+            }
+            v
+        };
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0].0, item);
+        assert_eq!(got[0].1.as_slice(), &[PTy(1)]);
+        assert_eq!(got[1].0, item);
+        assert_eq!(got[1].1.as_slice(), &[PTy(2)]);
+        assert_eq!(got[2].0, promo_a);
+        assert_eq!(got[3].0, promo_b);
+
+        needs.clear();
+        assert!(needs.is_empty());
+        assert!(needs.push(item, &[PTy(1)]).is_ok());
+        assert_eq!(needs.iter().count(), 1);
+    }
 }

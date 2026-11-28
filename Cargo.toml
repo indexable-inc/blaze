@@ -136,6 +136,7 @@ std-allow-rust = [
     "blaze-facts",
     "blaze-fetch",
     "blaze-file-items",
+    "blaze-fixed",
     "blaze-flow",
     "blaze-flow-lower",
     "blaze-fmt",
@@ -344,6 +345,7 @@ rustc_lexer.opt-level = 3
 # Hot compiler pipeline and crypto crates run inside integration tests (variadic_call,
 # native_so_descriptor, impls, sha512): opt-level = 2 cuts debug test runtime by ~10x while
 # keeping dev rebuilds fast.
+blaze-fixed.opt-level = 2
 blaze-own.opt-level = 2
 blaze-ids.opt-level = 2
 blaze-lower.opt-level = 2
@@ -564,6 +566,7 @@ blaze-source = { path = "crates/blaze-source" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" } # Features and cfgs per crate by cargo's rules, sans-IO: the unit graph of the new layer.
 blaze-units = { path = "crates/blaze-units" }
 blaze-facts = { path = "crates/blaze-facts" }
+blaze-fixed = { path = "crates/blaze-fixed" }
 blaze-fmt = { path = "crates/blaze-fmt" }
 blaze-fuzz = { path = "crates/blaze-fuzz" }
 blaze-core = { path = "crates/blaze-core" }

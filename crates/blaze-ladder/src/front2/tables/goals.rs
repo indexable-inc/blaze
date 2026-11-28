@@ -83,12 +83,24 @@ struct Row<A: Allocator> {
     reads_digest: u64,
 }
 
-/// The request's table (module docs), backed by one [`blaze_core::SharedMap`] in `A` (`Global`
-/// or `SharedAlloc<'static>` in `engine_bodies.rs`) and dropped when `Bodies` ends (rule 70).
+/// Number of cache-line-padded shards in [`GoalTable`]: eliminates single-map lock contention
+/// (`"ladder.goals"`) and `len` cache-line bouncing across 18–128 cores.
+const GOAL_SHARDS: usize = 64;
+const GOAL_SHARD_MASK: u8 = 63;
+
+/// One cache-line-isolated shard of [`GoalTable`].
+#[repr(align(128))]
+struct GoalShard<A: Allocator + Clone> {
+    rows: blaze_core::SharedMap<u128, Row<A>, A>,
+    len: AtomicUsize,
+}
+
+/// The request's table (module docs), backed by [`GOAL_SHARDS`] cache-line-padded
+/// [`blaze_core::SharedMap`] shards in `A` (`Global` or `SharedAlloc<'static>` in
+/// `engine_bodies.rs`) and dropped when `Bodies` ends (rule 70).
 pub struct GoalTable<A: Allocator + Clone = Global> {
     opts: GoalTableOpts,
-    len: AtomicUsize,
-    rows: blaze_core::SharedMap<u128, Row<A>, A>,
+    shards: Vec<GoalShard<A>, A>,
     alloc: A,
 }
 
@@ -100,21 +112,30 @@ impl GoalTable<Global> {
 
 impl<A: Allocator + Copy + Send + Sync + 'static> GoalTable<A> {
     pub fn new_in(opts: GoalTableOpts, alloc: A) -> GoalTable<A> {
-        GoalTable {
-            opts,
-            len: AtomicUsize::new(0),
-            rows: blaze_core::SharedMap::new_in("ladder.goals", alloc),
-            alloc,
+        let mut shards = Vec::with_capacity_in(GOAL_SHARDS, alloc);
+        for _ in 0..GOAL_SHARDS {
+            shards.push(GoalShard {
+                rows: blaze_core::SharedMap::new_in("ladder.goals", alloc),
+                len: AtomicUsize::new(0),
+            });
         }
+        GoalTable { opts, shards, alloc }
     }
 
-    /// The rows the table holds.
+    #[inline]
+    fn shard(&self, digest: u128) -> Option<&GoalShard<A>> {
+        let [low, ..] = digest.to_le_bytes();
+        let idx = usize::from(low & GOAL_SHARD_MASK);
+        self.shards.get(idx)
+    }
+
+    /// The rows the table holds across all shards.
     pub fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
+        self.shards.iter().map(|s| s.len.load(Ordering::Relaxed)).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.shards.iter().all(|s| s.len.load(Ordering::Relaxed) == 0)
     }
 }
 
@@ -124,7 +145,8 @@ impl<A: Allocator + Copy + Send + Sync + 'static> GoalShare for GoalTable<A> {
     }
 
     fn contains(&self, key: GoalKey<'_>) -> Result<bool, ShareRefused> {
-        let rows = self.rows.pin();
+        let Some(shard) = self.shard(key.digest) else { return Ok(false) };
+        let rows = shard.rows.pin();
         let Some(r) = rows.get(&key.digest) else { return Ok(false) };
         if r.words.as_slice() != key.words {
             return Err(ShareRefused::Collision { digest: key.digest });
@@ -133,7 +155,8 @@ impl<A: Allocator + Copy + Send + Sync + 'static> GoalShare for GoalTable<A> {
     }
 
     fn get(&self, key: GoalKey<'_>, see: &mut dyn FnMut(SharedGoal<'_>)) -> Result<bool, ShareRefused> {
-        let rows = self.rows.pin();
+        let Some(shard) = self.shard(key.digest) else { return Ok(false) };
+        let rows = shard.rows.pin();
         let Some(r) = rows.get(&key.digest) else { return Ok(false) };
         if r.words.as_slice() != key.words {
             return Err(ShareRefused::Collision { digest: key.digest });
@@ -147,14 +170,26 @@ impl<A: Allocator + Copy + Send + Sync + 'static> GoalShare for GoalTable<A> {
         if goal.reads.iter().any(read_is_body_local) {
             return Ok(false);
         }
-        let rows = self.rows.pin();
+        let Some(shard) = self.shard(key.digest) else { return Ok(false) };
+        let rows = shard.rows.pin();
         if let Some(r) = rows.get(&key.digest) {
             return if r.words.as_slice() == key.words { Ok(false) } else { Err(ShareRefused::Collision { digest: key.digest }) };
         }
         let most = self.opts.most;
-        if self.len.fetch_add(1, Ordering::Relaxed) >= most {
-            self.len.fetch_sub(1, Ordering::Relaxed);
+        if most == 0 {
             return Err(ShareRefused::Full { most });
+        }
+        let shard_cap = most / GOAL_SHARDS;
+        if shard_cap > 0 {
+            if shard.len.fetch_add(1, Ordering::Relaxed) >= shard_cap {
+                shard.len.fetch_sub(1, Ordering::Relaxed);
+                return Err(ShareRefused::Full { most });
+            }
+        } else {
+            if self.len() >= most {
+                return Err(ShareRefused::Full { most });
+            }
+            shard.len.fetch_add(1, Ordering::Relaxed);
         }
         let mut words = Vec::with_capacity_in(key.words.len(), self.alloc);
         words.extend_from_slice(key.words);
@@ -177,7 +212,7 @@ impl<A: Allocator + Copy + Send + Sync + 'static> GoalShare for GoalTable<A> {
             Ok(_) => Ok(true),
             // Another worker put it first: its row stays (equal by the key, rule 25).
             Err(lost) => {
-                self.len.fetch_sub(1, Ordering::Relaxed);
+                shard.len.fetch_sub(1, Ordering::Relaxed);
                 if lost.current.words.as_slice() == key.words { Ok(false) } else { Err(ShareRefused::Collision { digest: key.digest }) }
             }
         }
@@ -232,5 +267,36 @@ mod tests {
         assert_eq!(table.put(inner_key, inner_goal), Ok(false));
         assert_eq!(table.contains(inner_key), Ok(false));
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn goal_table_shards_distribute_and_enforce_cap() {
+        let alloc = blaze_own::testing::heap().shared();
+        let table = GoalTable::new_in(GoalTableOpts { share: share_opts_same_scope(), most: 128 }, alloc);
+        let goal = SharedGoal {
+            ans: None,
+            required_depth: 1,
+            overflow: false,
+            reads: &[SRead { question: SQ::Lang(Lang::Sized), digest: 3 }],
+            reads_digest: 42,
+        };
+        // Insert 2 distinct goals into every one of the 64 shards (per-shard cap = 2).
+        for shard in 0u128..64 {
+            for copy in 0u128..2 {
+                let digest = (copy << 8) | shard;
+                let words = [u32::try_from(shard).unwrap_or(0), u32::try_from(copy).unwrap_or(0)];
+                let key = GoalKey { digest, words: &words };
+                assert_eq!(table.put(key, goal), Ok(true));
+                assert_eq!(table.contains(key), Ok(true));
+            }
+            // A third distinct goal in the same shard hits the per-shard cap cleanly.
+            let overflow_digest = (2u128 << 8) | shard;
+            let overflow_words = [u32::try_from(shard).unwrap_or(0), 2];
+            assert_eq!(
+                table.put(GoalKey { digest: overflow_digest, words: &overflow_words }, goal),
+                Err(ShareRefused::Full { most: 128 }),
+            );
+        }
+        assert_eq!(table.len(), 128);
     }
 }

@@ -3422,6 +3422,20 @@ struct Member<'n> {
     written_by: Option<LibKey>,
 }
 
+impl Member<'_> {
+    /// Records the signature read for a function member before lowering its text:
+    /// `NameCell::Members` (`blaze-scope/src/names_cells.rs` `members_digest`) intentionally
+    /// skips `member.text` for `ItemKind::Function` so body edits do not invalidate `Members`,
+    /// relying on every head lowerer that parses a function member's text to record its
+    /// signature (`TableRead::Signature` or `NameCell::Expansion` when macro-written; rule 21).
+    #[inline]
+    fn record_signature_if_fn<'n, S: super::source::NamesSource<'n>>(&self, names: S) {
+        if matches!(self.detail, ItemDetail::Fn { .. }) {
+            names.read_member_signature(self.lib, self.written_by);
+        }
+    }
+}
+
 /// The members of trait or impl `key` from `Names::members`: those written in its body and
 /// those a macro call there expands to (core's `impl u32 { uint_impl! { .. } }`), one list.
 fn members<'n, S: super::source::NamesSource<'n>>(names: S, key: LibKey, alloc: Alloc<'static>) -> Result<blaze_own::Vec<Member<'n>, Alloc<'static>>, HeadError> {
@@ -3580,7 +3594,7 @@ impl<'n> Store<'n> {
             rpitit_defaults: Rows::new_in(alloc),
             rpitit_impls: Rows::new_in(alloc),
             hidden: super::opaque_auto::HiddenTable::new_in(alloc),
-            locals: super::locals::Locals::new(frame),
+            locals: super::locals::Locals::new(frame, alloc),
             anon_marks: HashMap::new_in(frame),
             lives: super::lifetimes::Lives::new_in(alloc),
             sources: None,
@@ -3797,7 +3811,7 @@ impl<'n> Store<'n> {
         self.alloc_shims.set([None; 6]);
         self.const_waits = Rows::new_in(work);
         self.hidden = super::opaque_auto::HiddenTable::new_in(work);
-        self.locals.clear();
+        self.locals.begin_body_reuse(work);
         self.anon_marks.clear();
         self.reads = super::body_reads::Digests::new_in(work);
         self.closures = super::foreign_closures::ClosureRows::new_in(work);
@@ -3874,7 +3888,7 @@ impl<'n> Store<'n> {
         self.alloc_shims.set([None; 6]);
         self.const_waits = Rows::new_in(heads_alloc);
         self.hidden = super::opaque_auto::HiddenTable::new_in(heads_alloc);
-        self.locals.clear();
+        self.locals.end_body_reuse(heads_alloc);
         self.anon_marks.clear();
         self.reads = super::body_reads::Digests::new_in(heads_alloc);
         self.closures = super::foreign_closures::ClosureRows::new_in(heads_alloc);
@@ -5754,6 +5768,7 @@ impl<'n> Store<'n> {
         let mut members = blaze_own::Vec::new_in(alloc);
         let mut scratch = self.take_parse_scratch();
         for m in &ms {
+            m.record_signature_if_fn(names);
             with_lowered_in(&mut scratch, names, key, m.text, blaze_lower::ItemContext::Trait, |mv| -> Result<(), Why> {
                 if mv.cfg_out() {
                     return Ok(());
@@ -6180,6 +6195,7 @@ impl<'n> Store<'n> {
             // (A `cfg_out()` member is never inserted into `self.fns` or `self.fn_gaps`.)
             let pre_mk = match m.detail {
                 ItemDetail::Fn { .. } => {
+                    m.record_signature_if_fn(names);
                     let mk = keys.member(ck, MemberKind::Fn, m.name).map_err(&why_key)?;
                     if self.fns.contains_key(&mk) || self.fn_gaps.contains_key(&mk) {
                         continue;
@@ -6852,6 +6868,7 @@ impl<'n> Store<'n> {
         let mut pending_assoc: blaze_own::Vec<Name, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         let mut scratch = self.take_parse_scratch();
         for m in &ms {
+            m.record_signature_if_fn(names);
             with_lowered_in(&mut scratch, names, key, m.text, blaze_lower::ItemContext::TopLevel, |mv| -> Result<(), Why> {
                 if mv.cfg_out() {
                     return Ok(());
@@ -7536,21 +7553,28 @@ impl<'n> Store<'n> {
         };
         let mut bounds = exact_in(outer_bounds, alloc);
         let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(key), expanded: None };
-        // The return type's builder: an expanded return type is a text of its own, read at the
-        // fn's module; the item's marks are not its tokens', while enclosing head ownership is
-        // carried through `ExpandedOwner` so item-declaring const blocks in the expansion resolve
-        // to the `blaze-scope` expansion block modules created under the direct head call.
-        let exp_marks = expanded.as_ref().and_then(|(_, x)| x.expansion_marks());
-        let ret_expanded = match (&expanded, owner) {
-            (Some((ret_text, x)), Some((item, owner_text))) => blaze_scope::expansion_origins::offset_in(owner_text, ret_text).map(|base_offset| {
-                super::types::ExpandedOwner { item, owner_text, base_offset, view: x.view(), marks: exp_marks }
-            }),
-            _ => None,
-        };
+        // The return type's builder: `rb.marks` MUST remain the enclosing item's `marks` (never
+        // `exp_marks`, whose `.text` is only `x.view().expanded_text()`), because non-expansion
+        // paths (`!range.in_expansion()`, e.g. `WhereClause` in `Result<(Option<WhereClause>,
+        // Option<Token![;]>)>`) lie in `ret_text` (a subslice of the enclosing item's text), while
+        // expansion paths already carry their per-path mark in `rv.mark_of_path(p)`. Expansion
+        // marks (`exp_marks`) live on `ExpandedOwner::marks` so `Builder::marks_for` selects them
+        // only for const-expression slices inside `x.view().expanded_text()`, even when `owner`
+        // is `None`; enclosing head ownership (`ExpandedHead`) maps item-declaring const blocks in
+        // the expansion back to `blaze-scope`'s expansion block modules.
+        let ret_expanded = expanded.as_ref().map(|(ret_text, x)| {
+            let exp_marks = x.expansion_marks();
+            let head = owner.and_then(|(item, owner_text)| {
+                blaze_scope::expansion_origins::offset_in(owner_text, ret_text).map(|base_offset| {
+                    super::types::ExpandedHead { item, owner_text, base_offset }
+                })
+            });
+            super::types::ExpandedOwner { head, view: x.view(), marks: exp_marks }
+        });
         let rb = Builder {
             resolver: Paths { names },
             heads: &self.maps,
-            marks: if expanded.is_some() { exp_marks } else { marks },
+            marks,
             owner,
             owner_key: Some(key),
             expanded: ret_expanded,
@@ -9426,5 +9450,99 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
             alloc: g,
         });
         assert!(seeded.cell(Want::Head(alias_user_refusal)).is_ok(), "genuine user const refusal must still freeze as AliasGap");
+    }
+
+    /// Regression test for `serde_derive` / `syn::derive::data_struct` (`MarkMiss::NotInText`):
+    /// a file-written `fn` whose return type mixes a directly-written path (`WhereClause`) with a
+    /// type macro (`Token![;]`) expanding via `$crate::...` must keep `Builder::marks` as the
+    /// enclosing item's marks (`None` for file-written items, outer marks for macro-written items)
+    /// while still resolving `$crate`-hygienic paths/consts inside the expansion via `ExpandedOwner`.
+    #[test]
+    fn fn_return_type_with_macro_keeps_outer_path_marks_and_expansion_marks() {
+        use blaze_id::{ContentId, CrateItemKey};
+        use blaze_scope::graph::Sysroot;
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+        use blaze_surface::Edition;
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+        const SRC: &str = "#![feature(no_core, lang_items)]
+#![no_core]
+
+#[lang = \"sized\"]
+trait Sized {}
+
+pub mod token {
+    pub struct Semi;
+}
+
+pub struct WhereClause;
+pub struct Fields;
+pub enum Opt<T> { Some(T), None }
+pub enum Res<T, E> { Ok(T), Err(E) }
+pub struct Err;
+
+#[macro_export]
+macro_rules! Token {
+    [;] => { $crate::token::Semi };
+}
+
+pub fn data_struct() -> Res<(Opt<WhereClause>, Fields, Opt<Token![;]>), Err> {
+    loop {}
+}
+
+macro_rules! define_fn {
+    () => {
+        pub fn macro_written_fn() -> Res<(Opt<WhereClause>, Opt<Token![;]>), Err> {
+            loop {}
+        }
+    };
+}
+define_fn!();
+";
+        struct SrcText(&'static str);
+        impl<'a> SourceTexts<'a> for SrcText {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                (krate == 0 && path == "/app/lib.rs").then_some(self.0)
+            }
+        }
+        let g = a();
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let bump = frame.alloc(blaze_own::Erased::new(&frame)).bump();
+        let crates = [CrateInput {
+            name: "app",
+            key: CrateItemKey(ContentId::of("fn return macro marks test", b"app")),
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/app/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        }];
+        let solved = resolve_crates(&crates, Sysroot::default(), &SrcText(SRC), &Serial, bump).expect("resolve_crates");
+        let names = &solved;
+        let find = |wanted: &str| -> LibKey {
+            let mut found = None;
+            NamesSource::each_item(names, 0, &mut |key, _| {
+                if NamesSource::name_of(names, key) == Some(wanted) {
+                    found = Some(key);
+                }
+            });
+            found.unwrap_or_else(|| panic!("`{wanted}` in fixture"))
+        };
+        let sized = Some(find("Sized"));
+        let mut store = Store::new(sized, &frame, g);
+        let mut keys = Keys::new();
+
+        // Both the file-written fn and the macro-written fn with mixed outer path + type macro
+        // must lower cleanly without `MarkMiss::NotInText`.
+        let data_struct_key = find("data_struct");
+        store.ensure(names, &mut keys, Want::Fn(data_struct_key))
+            .unwrap_or_else(|e| panic!("ensure `data_struct` failed: {e:?}"));
+        let macro_fn_key = find("macro_written_fn");
+        store.ensure(names, &mut keys, Want::Fn(macro_fn_key))
+            .unwrap_or_else(|e| panic!("ensure `macro_written_fn` failed: {e:?}"));
     }
 }

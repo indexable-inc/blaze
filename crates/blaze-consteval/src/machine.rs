@@ -2618,6 +2618,25 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 self.load_i(pl, info)
             }
+            // The pinned core (library/core/src/intrinsics/mod.rs): `write_via_move::<T>(ptr, val)`
+            // is the implementation detail of `core::ptr::write` (and `core::mem::replace`).
+            Intrinsic::WriteViaMove => {
+                let t = t0.ok_or(malformed("`write_via_move` with no type"))?;
+                let (dst, _) = *vals.first().ok_or(malformed("`write_via_move` with no pointer"))?;
+                let (val, _) = *vals.get(1).ok_or(malformed("`write_via_move` with no value"))?;
+                let pl = self.deref(dst)?;
+                let info = self.tyinfo(t)?;
+                if info.repr == Repr::Zst && pl.alloc == NO_ALLOC {
+                    let (_, align_log2) = self.size_align(t)?;
+                    let align = 1u64 << align_log2;
+                    if pl.offset == 0 || !pl.offset.is_multiple_of(align) {
+                        return Err(Stop::Refused(Refusal::IntAsPointer));
+                    }
+                    return Ok(Val::Zst);
+                }
+                self.store_i(pl, info, val)?;
+                Ok(Val::Zst)
+            }
             Intrinsic::WriteBytes => {
                 let t = t0.ok_or(malformed("`write_bytes` with no type"))?;
                 let (dst, _) = *vals.first().ok_or(malformed("`write_bytes` arguments"))?;

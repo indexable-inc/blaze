@@ -41,6 +41,9 @@ use crate::place::{self, Body, Entry, PlaceError, Target, VtableImage, VtableWor
 use crate::tls_index::{self, TlsVars};
 use crate::class_chain::class_chain;
 
+/// Unified sans-IO parallel closure scheduler, worker epoch reset policy, and shared typing.
+pub mod closure;
+
 /// D106: one missing instance made for the record walk (body_ids.rs `Walk`).
 pub mod make_one;
 

@@ -1253,7 +1253,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     fn final_ty_c(&mut self, cc: &mut Cc<'w, '_>, e: ExprId) -> R<'a, PTy> {
         let typed = cc.typed;
-        let r = rows(typed.adjusts.0, e);
+        let r = typed.adjust_rows(e);
         match r.end.checked_sub(1).filter(|&l| l >= r.start) {
             Some(last) => self.cg(cc, typed.adjusts.2[last]),
             None => self.ety_c(cc, e),
@@ -1699,7 +1699,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// Whether `e`, through parentheses, is a local kept in a register, with no adjustment.
     fn reg_local(&self, cc: &Cc<'w, '_>, mut e: ExprId) -> Option<Reg> {
         loop {
-            if !rows(cc.typed.adjusts.0, e).is_empty() {
+            if !cc.typed.adjust_rows(e).is_empty() {
                 return None;
             }
             match cc.typed.body.exprs.get(e.ix())? {
@@ -2651,7 +2651,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if is_async {
                     return Err(unsupported("an `async` closure in a constant"));
                 }
-                let coerced = rows(typed.adjusts.0, e).any(|i| typed.adjusts.1[i] == AdjustKind::ClosureFnPointer);
+                let coerced = typed.adjust_rows(e).any(|i| typed.adjusts.1[i] == AdjustKind::ClosureFnPointer);
                 if !coerced {
                     let t = self.ety_c(cc, e)?;
                     let ty = self.ty(code, t)?;
@@ -2765,7 +2765,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// Whether `operand`'s last adjustment is an overloaded dereference: the checker records
     /// overloaded `*x` on `x` itself (rules/op.rs `expr_unary`), so `x`'s adjusted place IS `*x`.
     fn deref_on_operand(&self, cc: &Cc<'w, '_>, operand: ExprId) -> bool {
-        rows(cc.typed.adjusts.0, operand)
+        cc.typed
+            .adjust_rows(operand)
             .last()
             .and_then(|i| cc.typed.adjusts.1.get(i))
             .is_some_and(|k| matches!(k, AdjustKind::Deref { overloaded: Some(_) }))
@@ -2868,7 +2869,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let typed = cc.typed;
         let mut out = self.pop_r(cc)?;
         let mut ty = self.ety_c(cc, e)?;
-        for i in rows(typed.adjusts.0, e) {
+        for i in typed.adjust_rows(e) {
             let next = self.cg(cc, typed.adjusts.2[i])?;
             out = match typed.adjusts.1[i] {
                 // A fn pointer's safety, like a raw pointer's mutability: the same value.

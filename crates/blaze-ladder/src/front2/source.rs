@@ -31,7 +31,7 @@ use core::cell::{Cell, OnceCell, Ref, RefCell};
 use blaze_hash::HashMap;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::{ARc, AVec, Alloc, Bump, Erased, LocalShare};
-use blaze_scope::attr_values::{RowRefusal, RowValue};
+use blaze_scope::attr_values::RowValue;
 use blaze_scope::items_record::{CurrentFile, ImplRow, ItemsDecoded, ItemsRecord, ItemsRecordError, LoadItems, RecordItems};
 use blaze_scope::names::{self, PathError, Resolved, Unheld, VariantHit, Why, World, Written};
 use blaze_scope::names_record::{Decoded, NamesRecord, NamesRecordError, Verified};
@@ -2226,7 +2226,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         };
         // No record: the loader filed `NoRecord` the one time it was asked.
         let record = self.items_of(krate)?;
-        Some(self.read(krate, record.attr_value(key, attr))?.map(|answer| answer.map_err(RowRefusal::Recorded)))
+        Some(self.read(krate, record.attr_value(key, attr))?)
     }
 
     fn in_sans_io_scope(self, key: ItemKey, module: ItemKey) -> bool {

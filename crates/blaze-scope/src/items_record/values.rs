@@ -30,7 +30,7 @@ use blaze_own::{AString, AVec, Alloc};
 use blaze_surface::RecordBytes;
 
 use super::{ItemsRecord, ItemsRecordError, key_at, le32, pad, put32, u32_of};
-use crate::attr_values::{ATTRS, ValueRow};
+use crate::attr_values::{ATTRS, RowRefusal, RowValue, ValueRow};
 
 /// The header field holding how many rows the section has (0: no section).
 pub(crate) const F_VALUES_COUNT: usize = 27;
@@ -158,10 +158,11 @@ impl<'a> ItemsRecord<'a> {
     }
 
     /// The value of `attr` (`link_name` or `export_name`) on `item`, written as a macro call and
-    /// expanded at the item by the crate's solve: `Ok(value)` its string, `Err(words)` the
-    /// refusal's words. One binary search of the section; no text of the crate is read.
-    /// `Ok(None)`: no row (the value is no call, or the item has no such attribute).
-    pub fn attr_value(&self, item: ItemKey, attr: &str) -> Result<Option<Result<&'a str, &'a str>>, ItemsRecordError> {
+    /// expanded at the item by the crate's solve: `Ok(value)` its string,
+    /// `Err(RowRefusal::Recorded(words))` the refusal's words. One binary search of the section;
+    /// no text of the crate is read. `Ok(None)`: no row (the value is no call, or the item has no
+    /// such attribute).
+    pub fn attr_value(&self, item: ItemKey, attr: &str) -> Result<Option<RowValue<'a>>, ItemsRecordError> {
         let Some(attr) = attr_byte(attr) else { return Ok(None) };
         let Some((base, count, text_at, text_len)) = self.value_table()? else { return Ok(None) };
         let row_key = |i: usize| {
@@ -192,7 +193,7 @@ impl<'a> ItemsRecord<'a> {
         let text = core::str::from_utf8(bytes).map_err(|_| ItemsRecordError::Utf8 { what: "a value row's text", at: lo })?;
         match state {
             VALUE => Ok(Some(Ok(text))),
-            REFUSED => Ok(Some(Err(text))),
+            REFUSED => Ok(Some(Err(RowRefusal::Recorded(text)))),
             byte => Err(ItemsRecordError::Byte { what: "a value row's state", byte }),
         }
     }

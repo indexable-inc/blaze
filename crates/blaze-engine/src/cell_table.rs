@@ -23,6 +23,11 @@ fn same_remainder(a: &CellId, b: &CellId) -> bool {
     a.of.kind == b.of.kind && a.cell == b.cell && a.of.subject.0[8..] == b.of.subject.0[8..]
 }
 
+#[inline(always)]
+fn home(tag: u64, mask: usize) -> usize {
+    (tag as usize) & mask
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     tag: u64,
@@ -60,7 +65,7 @@ impl<'a, V> CellTable<'a, V> {
     // half bounds the walk even when all the keys have the same tag.
     fn probe<const TAG_ONLY: bool>(&self, id: &CellId, tag: u64) -> Result<(usize, usize), usize> {
         let mask = self.slots.len() - 1;
-        let mut at = tag as usize & mask;
+        let mut at = home(tag, mask);
         loop {
             let slot = self.slots[at];
             if slot.row == usize::MAX {
@@ -92,11 +97,12 @@ impl<'a, V> CellTable<'a, V> {
     fn grow(&mut self) {
         // Slot size bounds any allocated length well below usize::MAX / 2.
         let size = (self.slots.len() * 2).max(2);
+        let mask = size - 1;
         let mut slots = SVec::from_elem_in(Slot::EMPTY, size, *self.slots.allocator());
         for slot in self.slots.iter().filter(|slot| slot.row != usize::MAX) {
-            let mut at = slot.tag as usize & (size - 1);
+            let mut at = home(slot.tag, mask);
             while slots[at].row != usize::MAX {
-                at = (at + 1) & (size - 1);
+                at = (at + 1) & mask;
             }
             slots[at] = *slot;
         }
@@ -140,9 +146,9 @@ impl<'a, V> CellTable<'a, V> {
         let mut next = (hole + 1) & mask;
         while self.slots[next].row != usize::MAX {
             let slot = self.slots[next];
-            let home = slot.tag as usize & mask;
+            let slot_home = home(slot.tag, mask);
             // Shift a slot back if its probe from home crosses the hole, including wraparound.
-            if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
+            if (hole.wrapping_sub(slot_home) & mask) < (next.wrapping_sub(slot_home) & mask) {
                 self.slots[hole] = slot;
                 hole = next;
             }
@@ -187,6 +193,70 @@ impl<'a, V> CellTable<'a, V> {
     }
 }
 
+impl<'a, V> CellTable<'a, Option<V>> {
+    /// Drops `None` tombstones and unwraps `Some` entries into a dense [`CellTable<'a, V>`].
+    ///
+    /// - **All-`Some` fast path** (`O(n)`, 0 rehashes, 0 `grow()`, 0 re-sort): unwraps `rows` in
+    ///   one linear pass and moves `slots` and `order` directly since every row index is unchanged.
+    /// - **Tombstone path** (`O(n)`, 1 slot allocation, 0 `grow()`): pre-sizes the power-of-two
+    ///   slot array once to `(present * 2).next_power_of_two()` and populates in one pass,
+    ///   projecting `order` linearly when already established.
+    pub fn into_present(self) -> CellTable<'a, V> {
+        let alloc = *self.rows.allocator();
+        let old_len = self.rows.len();
+        if old_len == 0 {
+            return CellTable::new_in(alloc);
+        }
+        let present = self.rows.iter().filter(|(_, value)| value.is_some()).count();
+        if present == 0 {
+            return CellTable::new_in(alloc);
+        }
+        if present == old_len {
+            let mut rows = SVec::with_capacity_in(present, alloc);
+            for (id, value) in self.rows.into_iter() {
+                if let Some(value) = value {
+                    rows.push((id, value));
+                }
+            }
+            return CellTable { slots: self.slots, rows, order: self.order };
+        }
+        let keep_order = self.order.len() == old_len;
+        let size = present.saturating_mul(2).next_power_of_two().max(2);
+        let mask = size - 1;
+        let mut slots = SVec::from_elem_in(Slot::EMPTY, size, alloc);
+        let mut rows = SVec::with_capacity_in(present, alloc);
+        let mut remap = if keep_order { SVec::from_elem_in(usize::MAX, old_len, alloc) } else { SVec::new_in(alloc) };
+        for (old_row, (id, value)) in self.rows.into_iter().enumerate() {
+            let Some(value) = value else { continue };
+            let new_row = rows.len();
+            let t = tag(&id);
+            let mut at = home(t, mask);
+            while slots[at].row != usize::MAX {
+                at = (at + 1) & mask;
+            }
+            slots[at] = Slot { tag: t, row: new_row };
+            rows.push((id, value));
+            if let Some(slot) = remap.get_mut(old_row) {
+                *slot = new_row;
+            }
+        }
+        let order = if keep_order {
+            let mut order = SVec::with_capacity_in(present, alloc);
+            for &old_row in self.order.iter() {
+                if let Some(&new_row) = remap.get(old_row)
+                    && new_row != usize::MAX
+                {
+                    order.push(new_row);
+                }
+            }
+            order
+        } else {
+            SVec::new_in(alloc)
+        };
+        CellTable { slots, rows, order }
+    }
+}
+
 impl<V: PartialEq> PartialEq for CellTable<'_, V> {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len() && self.rows.iter().all(|(id, value)| other.get(id) == Some(value))
@@ -198,3 +268,167 @@ impl<V: Eq> Eq for CellTable<'_, V> {}
 #[cfg(test)]
 #[path = "cell_table_sim.rs"]
 mod tests;
+
+#[cfg(test)]
+mod into_present_tests {
+    use super::*;
+    use blaze_drive::cells::Cell;
+    use blaze_drive::key::{Kind, Name};
+    use blaze_id::ContentId;
+    use blaze_sim::{Broke, Config, Tape, check};
+    use crate::engine::Gen;
+    use crate::sim::oracle;
+
+    fn make_key(seed: u64, i: u64) -> CellId {
+        let mut subject = [0u8; 32];
+        let mut selector = [0u8; 16];
+        let mut kind = Kind::CrateScope;
+        if i < 6 {
+            subject[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+            subject[24..32].copy_from_slice(&seed.to_le_bytes());
+            match i {
+                1 => kind = Kind::Signature,
+                2 => selector[15] = 1,
+                3 => subject[31] ^= 1,
+                4 => {
+                    subject[0] ^= 1;
+                    selector[0] ^= 1;
+                }
+                5 => {
+                    subject[8] ^= 1;
+                    subject[2] ^= 0x80;
+                }
+                _ => {}
+            }
+        } else {
+            let input = (u128::from(seed) << 64) | u128::from(i);
+            let digest = ContentId::of("cell_table into_present test", &input.to_le_bytes());
+            subject = digest.0;
+            selector[..8].copy_from_slice(&digest.0[..8]);
+            selector[8..].copy_from_slice(&i.to_le_bytes());
+        }
+        CellId { of: Name::new(kind, ContentId(subject)), cell: Cell(selector) }
+    }
+
+    fn verify_same(dense: &CellTable<'_, (ContentId, Gen)>, reference: &CellTable<'_, (ContentId, Gen)>, probes: &[CellId]) -> Result<(), Broke> {
+        oracle(dense.len() == reference.len(), || std::format!("len mismatch: {} vs {}", dense.len(), reference.len()))?;
+        oracle(dense.is_empty() == reference.is_empty(), || std::string::String::from("is_empty mismatch"))?;
+        if !dense.is_empty() {
+            oracle(
+                dense.slots.len().is_power_of_two() && dense.len() <= dense.slots.len() / 2,
+                || std::format!("slot invariant broken: len={} slots={}", dense.len(), dense.slots.len()),
+            )?;
+        }
+        oracle(dense == reference, || std::string::String::from("table equality failed"))?;
+        oracle(dense.keys().eq(reference.keys()), || std::string::String::from("ascending keys() order mismatch"))?;
+        oracle(dense.iter().eq(reference.iter()), || std::string::String::from("iter() mismatch"))?;
+        for id in probes {
+            oracle(dense.get(id) == reference.get(id), || std::format!("get mismatch for {id:?}"))?;
+            let mut other_kind = *id;
+            other_kind.of.kind = Kind::Lint;
+            oracle(
+                dense.get(&other_kind) == reference.get(&other_kind),
+                || std::string::String::from("colliding-kind get mismatch"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn into_present_all_some_fast_path_moves_slots_and_order_without_rehash() {
+        let alloc = blaze_own::testing::heap().shared();
+        check(Config::cases(16), |tape: &Tape| -> Result<(), Broke> {
+            let seed = tape.next_u64("seed");
+            let finish_first = tape.coin("finish order before into_present");
+            for size in [0usize, 1, 2, 6, 64, 128, 129, 513] {
+                let mut src: CellTable<'_, Option<(ContentId, Gen)>> = CellTable::new_in(alloc);
+                let mut reference: CellTable<'_, (ContentId, Gen)> = CellTable::new_in(alloc);
+                let mut probes = SVec::with_capacity_in(size + 2, alloc);
+                for step in 0..size {
+                    let i = step as u64;
+                    let id = make_key(seed, i);
+                    let val = (ContentId::of("val", &i.to_le_bytes()), Gen(i + 1));
+                    src.insert(id, Some(val));
+                    reference.insert(id, val);
+                    probes.push(id);
+                }
+                probes.push(make_key(seed, size as u64 + 17));
+                if finish_first {
+                    src.finish_order();
+                }
+                let orig_slots_ptr = src.slots.as_ptr();
+                let orig_slots_len = src.slots.len();
+                let orig_order_ptr = src.order.as_ptr();
+                let orig_order_len = src.order.len();
+
+                let dense = src.into_present();
+                if size > 0 {
+                    oracle(
+                        dense.slots.as_ptr() == orig_slots_ptr && dense.slots.len() == orig_slots_len,
+                        || std::string::String::from("all-Some fast path must move slots verbatim without rehashing"),
+                    )?;
+                    if orig_order_len == size {
+                        oracle(
+                            dense.order.as_ptr() == orig_order_ptr && dense.order.len() == orig_order_len,
+                            || std::string::String::from("all-Some fast path must move order verbatim without re-sorting"),
+                        )?;
+                    }
+                }
+                verify_same(&dense, &reference, &probes)?;
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn into_present_mixed_tombstones_matches_element_insertion() {
+        let alloc = blaze_own::testing::heap().shared();
+        check(Config::cases(32), |tape: &Tape| -> Result<(), Broke> {
+            let seed = tape.next_u64("seed");
+            let size = usize::try_from(tape.below(260, "table size")).unwrap_or(0);
+            let mode = tape.index(4, "tombstone density");
+            let finish_first = tape.coin("finish order before into_present");
+            let mut src: CellTable<'_, Option<(ContentId, Gen)>> = CellTable::new_in(alloc);
+            let mut reference: CellTable<'_, (ContentId, Gen)> = CellTable::new_in(alloc);
+            let mut probes = SVec::with_capacity_in(size + 2, alloc);
+            for step in 0..size {
+                let i = step as u64;
+                let id = make_key(seed, i);
+                let present = match mode {
+                    0 => false,                  // all None
+                    1 => step == size / 2,       // single Some
+                    2 => tape.coin("present"),   // ~50% tombstones
+                    _ => step != 0,              // single None tombstone
+                };
+                let entry = present.then(|| (ContentId::of("tomb", &i.to_le_bytes()), Gen(i + 1)));
+                src.insert(id, entry);
+                if let Some(val) = entry {
+                    reference.insert(id, val);
+                }
+                probes.push(id);
+            }
+            probes.push(make_key(seed, size as u64 + 99));
+            if finish_first {
+                src.finish_order();
+            }
+            let had_order = src.order.len() == src.len();
+            let mut dense = src.into_present();
+            if had_order {
+                oracle(
+                    dense.order.len() == dense.len(),
+                    || std::string::String::from("tombstone path should preserve order index without re-sort"),
+                )?;
+            }
+            verify_same(&dense, &reference, &probes)?;
+            // Verify subsequent mutations work cleanly on the compacted slot array.
+            for &id in probes.iter().step_by(5) {
+                oracle(
+                    dense.remove(&id) == reference.remove(&id),
+                    || std::string::String::from("post-compact remove mismatch"),
+                )?;
+            }
+            verify_same(&dense, &reference, &probes)?;
+            Ok(())
+        });
+    }
+}

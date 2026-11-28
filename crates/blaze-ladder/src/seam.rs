@@ -544,6 +544,27 @@ pub trait FrontEnd {
     fn shared_front(&self) -> Option<crate::front2::program::lazy::SharedLazyFrontHandle> {
         None
     }
+    /// Returns the verified non-local [`SharedKeyOrigin`] of `key` if known to this front end
+    /// (allocating any member name in `alloc`). Returns `None` for body-local, synthetic, or
+    /// unknown keys.
+    fn key_origin(
+        &self,
+        _key: ItemKey,
+        _alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Option<crate::front2::program::lazy::shared::SharedKeyOrigin> {
+        None
+    }
+    /// Registers a cached non-local [`SharedKeyOrigin`] for `key` into this front end's key map
+    /// when its owning crate and item exist in this program. Returns `true` iff `key` is valid
+    /// and registered (or already known) in this program; returns `false` if the origin refers
+    /// to an absent crate/item or mismatches `key`.
+    fn ensure_key_origin(
+        &mut self,
+        _key: ItemKey,
+        _origin: &crate::front2::program::lazy::shared::SharedKeyOrigin,
+    ) -> bool {
+        true
+    }
     /// Returns `true` iff row `i`'s live body contains any `inline for` loops (which reflect on
     /// concrete generic type parameters and must remain concrete under polymorphization).
     fn has_inline_for(&self, _i: usize) -> bool {

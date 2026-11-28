@@ -1127,7 +1127,7 @@ mod tests {
         let refused = link_name(below, "x").value.expect_err("a macro written after the item is not in its scope");
         let words = std::format!("{refused}");
         let (_, record) = items_record_of(below);
-        assert_eq!(record.attr_value(key_named(below, "x"), "link_name").ok(), Some(Some(Err(words.as_str()))), "the refusal's words");
+        assert_eq!(record.attr_value(key_named(below, "x"), "link_name").ok(), Some(Some(Err(RowRefusal::Recorded(words.as_str())))), "the refusal's words");
         std::println!("attr_values: the record reads back {} and a refusal's words", solved_value.unwrap_or(""));
     }
 

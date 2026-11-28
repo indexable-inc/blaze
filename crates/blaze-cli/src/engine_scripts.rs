@@ -188,7 +188,13 @@ impl<'m> crate::store::Store<'m> for LookupStore<'_> {
 }
 
 impl ModuleJob<'_> {
-    fn run(self, cx: &Cx, task: EngineTask, heap: &'static blaze_own::Heap) -> Result<WorkerOutput, CliError> {
+    fn run(
+        self,
+        cx: &Cx,
+        task: EngineTask,
+        slot: crate::engine_status::SlotHandle<'_>,
+        heap: &'static blaze_own::Heap,
+    ) -> Result<WorkerOutput, CliError> {
         let frame = cx.frame();
         let erased = blaze_own::Erased::new(frame);
         let alloc = erased.handle();
@@ -196,7 +202,7 @@ impl ModuleJob<'_> {
         let drive = |inputs| drive_task(name, task.key, task.planned.source, inputs, Vec::new_in(alloc), alloc);
         let did = match self {
             Self::Build { wanted, home, compile } => {
-                crate::script_modules::run(cx, home, wanted, compile, &drive(Vec::new_in(alloc)), frame)?
+                crate::script_modules::run(cx, home, wanted, compile, slot, &drive(Vec::new_in(alloc)), frame)?
             }
             #[cfg(test)]
             Self::Fixture => return Ok(WorkerOutput::Module(ModuleAnswer::Found(name.subject))),
@@ -206,7 +212,7 @@ impl ModuleJob<'_> {
                 inputs.extend(graph);
                 let rows = crate::sweep::Rows::new_in(frame);
                 let place = crate::macros::Place { home, checkout, members: None, rows: &rows };
-                crate::macros::run(cx, &mut handed, None, &mut crates, place, compile, &drive(inputs), frame, frame)?
+                crate::macros::run(cx, &mut handed, None, &mut crates, place, compile, slot, &drive(inputs), frame, frame)?
             }
         };
         let answer = match did {
@@ -315,10 +321,6 @@ pub(crate) struct ScriptQueue<'s> {
     slots: &'s PoolSlots,
     width: usize,
     native_running: usize,
-    proc_running: usize,
-    /// Proc-macro `MacroModule` tasks admitted to `Stage::Scripts` that have not yet been filed
-    /// in `ScriptsStage::finish` (so `names.mark` has not yet recorded their `out`).
-    proc_unfiled: usize,
     compile_inputs: Option<crate::wasm64_compile::CompileInputs<'s>>,
     order: BTreeMap<(bool, Name), EngineTask, &'s Frame>,
     waiting: BTreeMap<(ScriptLane, bool, Name), EngineTask, &'s Frame>,
@@ -340,7 +342,7 @@ impl<'s> ScriptQueue<'s> {
             scope, jobs, waiter: jobs.alloc(blaze_core::wait::Parker::new()),
             slots: jobs.alloc(PoolSlots { width, used: core::cell::Cell::new(0) }),
             width, native_running: 0,
-            proc_running: 0, proc_unfiled: 0, compile_inputs: None,
+            compile_inputs: None,
             order: BTreeMap::new_in(jobs), waiting: BTreeMap::new_in(jobs), running: BTreeMap::new_in(jobs),
             answered: BTreeMap::new_in(jobs),
             joined_later: Vec::new_in(jobs), clock: &handles.env.clock,
@@ -393,6 +395,7 @@ impl<'s> ScriptQueue<'s> {
             checkout: Some(root),
             members: members.into_bump_slice(),
             producers: handles.producers,
+            clock: &handles.env.clock,
             heap: handles.env.heap,
             probes: Some(handles.probes),
         };
@@ -402,14 +405,6 @@ impl<'s> ScriptQueue<'s> {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.order.is_empty()
-    }
-
-    /// True when any proc-macro `MacroModule` lookup/self-compile is still waiting, running, or
-    /// awaiting filing in `ScriptsStage::finish`. `Stage::Names` must wait for these so no
-    /// `CrateScope` task invokes `ProcRunner` before a self-compiled proc-macro module is
-    /// published to disk and marked on `NamesStage`.
-    pub(crate) fn has_pending_proc_macro_module(&self) -> bool {
-        proc_macro_modules_pending(self.proc_unfiled, self.proc_running, &self.waiting)
     }
 
     fn next_dispatchable(&self, max_native_roots: usize) -> Option<(ScriptLane, bool, Name)> {
@@ -443,9 +438,6 @@ impl<'s> ScriptQueue<'s> {
             if let Err(error) = run.handle.join(cx) { failure.get_or_insert(error); }
             // Frame cells have no destructor. Drop an unconsumed worker result on error.
             drop(run.output.lock().take());
-            if run.lane == ScriptLane::ProcLookup {
-                self.proc_running = self.proc_running.saturating_sub(1);
-            }
             self.slots.release();
         }
         for handle in self.joined_later.drain(..) {
@@ -626,6 +618,7 @@ pub(crate) trait ScriptClock {
     fn names_finished(&self, _name: Name, _tick: u64) {}
     fn global_names_barrier(&self) -> bool { false }
     fn drop_names_producer(&self) -> bool { false }
+    fn simulate_macro_modules(&self) -> bool { false }
 }
 
 #[cfg(test)]
@@ -1556,7 +1549,6 @@ impl<'f> ScriptsStage<'f> {
             let lane = if run.is_some_and(|run| run.native) {
                 ScriptLane::Native
             } else if name.kind == Kind::MacroModule && names.names.as_ref().is_some_and(|world| world.script_module(name.subject).is_none()) {
-                queue.proc_unfiled += 1;
                 ScriptLane::ProcLookup
             } else {
                 ScriptLane::Other
@@ -1654,7 +1646,9 @@ impl<'f> ScriptsStage<'f> {
                     #[cfg(test)]
                     if let Some(sim) = runner_clock() {
                         let now = self.tick.max(sim.now());
-                        let due = if name.kind == Kind::Script { sim.start(name, now) } else { now };
+                        let timed = name.kind == Kind::Script
+                            || (name.kind == Kind::MacroModule && sim.simulate_macro_modules());
+                        let due = if timed { sim.start(name, now) } else { now };
                         queue.calendar.insert((due, name), ());
                     }
                     let scope: &'s bstd::task::Scope<'s> = queue.scope;
@@ -1662,8 +1656,9 @@ impl<'f> ScriptsStage<'f> {
                         let _notice = notice;
                         let began = crate::engine_times::ns(clock.now().since_start());
                         let shown = board.show_kind(Stage::Scripts, work_kind, label, 0, board.now(clock));
+                        let slot = shown.handle();
                         let result = match job {
-                            ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, heap)) {
+                            ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, slot, heap)) {
                                 Ok(result) => result?,
                                 Err(work::Panicked) => {
                                     let why = Why::Panicked { used: cx.frame().committed() as u64, limit: crate::scripts::SCRIPT_FRAME as u64 };
@@ -1680,7 +1675,6 @@ impl<'f> ScriptsStage<'f> {
                         Ok::<_, CliError>(())
                     });
                     queue.native_running += usize::from(lane == ScriptLane::Native);
-                    queue.proc_running += usize::from(lane == ScriptLane::ProcLookup);
                     queue.running.insert(name, Running { task, drive, finished, output, handle, lane });
                 }
             }
@@ -1710,7 +1704,9 @@ impl<'f> ScriptsStage<'f> {
             Some(clock) => {
                 let ((end, name), ()) = queue.calendar.pop_first().ok_or(CliError::Text { what: "no simulated script is running (engine_scripts.rs)" })?;
                 self.tick = end;
-                if name.kind == Kind::Script { clock.end(name, end); }
+                let timed = name.kind == Kind::Script
+                    || (name.kind == Kind::MacroModule && clock.simulate_macro_modules());
+                if timed { clock.end(name, end); }
                 name
             }
             None => next()?,
@@ -1746,7 +1742,6 @@ impl<'f> ScriptsStage<'f> {
         self.completed.insert(name, done);
         queue.answered.insert(name, (task, start, end));
         queue.native_running -= usize::from(lane == ScriptLane::Native);
-        queue.proc_running -= usize::from(lane == ScriptLane::ProcLookup);
         self.dispatch(cx, store, handles, names, queue, frame)
     }
 
@@ -1765,9 +1760,6 @@ impl<'f> ScriptsStage<'f> {
         times.interval(name, start, end);
         if queue.order.remove(&(false, name)).is_none() && queue.order.remove(&(true, name)).is_none() {
             return Err(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOrder, key: name }.into());
-        }
-        if name.kind == Kind::MacroModule && names.names.as_ref().is_some_and(|world| world.script_module(name.subject).is_none()) {
-            queue.proc_unfiled = queue.proc_unfiled.saturating_sub(1);
         }
         if name.kind == Kind::Given {
             let at = self.given.binary_search_by_key(&name, |(name, _, _)| *name)
@@ -2005,6 +1997,10 @@ impl<'f> ScriptsStage<'f> {
             };
             return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, compile }), drive));
         }
+        #[cfg(test)]
+        if self.runner.is_some() && runner_clock().is_some_and(|clock| clock.simulate_macro_modules()) {
+            return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Fixture), drive));
+        }
         let Some(side) = handles.side else {
             let failure = TaskFailure { name, why: Why::Refused { what: "a proc-macro module's lookup with no lock read this command", rule: RULE } };
             return Ok(Dispatch::Answered(Completed::answer(drive, Did::FailedSaying(failure, "a proc-macro crate's module is looked up by its lock entry, and this command read no lock"))?));
@@ -2080,7 +2076,8 @@ struct NamesReadiness<'s> {
     self_unsettled: Vec<bool, &'s Frame>,
     in_flight: Vec<bool, &'s Frame>,
     unsettled: Vec<bool, &'s Frame>,
-    script_blocked: Vec<usize, &'s Frame>,
+    /// Each `(crate_idx, producer_name)` where `producer_name` is `Kind::Script` or `Kind::MacroModule`.
+    script_blocked: Vec<(usize, Name), &'s Frame>,
     just_finished: Vec<usize, &'s Frame>,
     need_check: Vec<usize, &'s Frame>,
     ready_pending: usize,
@@ -2197,13 +2194,24 @@ impl<'s> NamesReadiness<'s> {
                     *slot = unsettled_fn(name);
                 }
                 if !drop_scripts
-                    && let Some(script) = names.names.as_ref().and_then(|world| world.script_of(u))
-                    && (unsettled_fn(script) || !scripts.producers_ready(script, unsettled_fn, script_reads))
+                    && let Some(world) = names.names.as_ref()
                 {
-                    if let Some(left) = self.deps_left.get_mut(u) {
-                        *left = 1;
+                    if let Some(script) = world.script_of(u)
+                        && (unsettled_fn(script) || !scripts.producers_ready(script, unsettled_fn, script_reads))
+                    {
+                        if let Some(left) = self.deps_left.get_mut(u) {
+                            *left = left.saturating_add(1);
+                        }
+                        self.script_blocked.push((u, script));
                     }
-                    self.script_blocked.push(u);
+                    if let Some(mm) = crate::engine_names::macro_module_of(world.list(), u)
+                        && (unsettled_fn(mm) || !scripts.producers_ready(mm, unsettled_fn, script_reads))
+                    {
+                        if let Some(left) = self.deps_left.get_mut(u) {
+                            *left = left.saturating_add(1);
+                        }
+                        self.script_blocked.push((u, mm));
+                    }
                 }
             }
             for &u_u32 in dag.topo() {
@@ -2235,38 +2243,7 @@ impl<'s> NamesReadiness<'s> {
         }
 
         if self.scripts_moved && !self.script_blocked.is_empty() {
-            self.scripts_moved = false;
-            let mut kept = 0usize;
-            for i in 0..self.script_blocked.len() {
-                let Some(&u) = self.script_blocked.get(i) else { continue };
-                let still_blocked = if drop_scripts {
-                    false
-                } else if let Some(script) = names.names.as_ref().and_then(|world| world.script_of(u)) {
-                    unsettled_fn(script) || !scripts.producers_ready(script, unsettled_fn, script_reads)
-                } else {
-                    false
-                };
-                if still_blocked {
-                    if let Some(dst) = self.script_blocked.get_mut(kept) {
-                        *dst = u;
-                    }
-                    kept = kept.saturating_add(1);
-                } else if let Some(left) = self.deps_left.get_mut(u)
-                    && *left > 0
-                {
-                    *left -= 1;
-                    if *left == 0 && self.unsettled.get(u).copied().unwrap_or(false) {
-                        if self.self_unsettled.get(u).copied().unwrap_or(false) {
-                            if !self.in_flight.get(u).copied().unwrap_or(false) {
-                                self.ready_pending = self.ready_pending.saturating_add(1);
-                            }
-                        } else {
-                            self.need_check.push(u);
-                        }
-                    }
-                }
-            }
-            self.script_blocked.truncate(kept);
+            self.recheck_producers(scripts, unsettled_fn, script_reads, drop_scripts);
         }
 
         while let Some(v) = self.need_check.pop() {
@@ -2308,6 +2285,44 @@ impl<'s> NamesReadiness<'s> {
                 }
             }
         }
+    }
+
+    /// Rechecks every blocked `(crate_idx, producer)` entry (`Kind::Script` or `Kind::MacroModule`),
+    /// decrementing `deps_left[u]` for each settled producer and unblocking `u` once `deps_left[u] == 0`.
+    fn recheck_producers(
+        &mut self,
+        scripts: &ScriptsStage<'_>,
+        unsettled_fn: &dyn Fn(Name) -> bool,
+        script_reads: &mut ScriptReady<'_>,
+        drop_producers: bool,
+    ) {
+        self.scripts_moved = false;
+        let mut kept = 0usize;
+        for i in 0..self.script_blocked.len() {
+            let Some(&(u, producer)) = self.script_blocked.get(i) else { continue };
+            let still_blocked = !drop_producers
+                && (unsettled_fn(producer) || !scripts.producers_ready(producer, unsettled_fn, script_reads));
+            if still_blocked {
+                if let Some(dst) = self.script_blocked.get_mut(kept) {
+                    *dst = (u, producer);
+                }
+                kept = kept.saturating_add(1);
+            } else if let Some(left) = self.deps_left.get_mut(u)
+                && *left > 0
+            {
+                *left -= 1;
+                if *left == 0 && self.unsettled.get(u).copied().unwrap_or(false) {
+                    if self.self_unsettled.get(u).copied().unwrap_or(false) {
+                        if !self.in_flight.get(u).copied().unwrap_or(false) {
+                            self.ready_pending = self.ready_pending.saturating_add(1);
+                        }
+                    } else {
+                        self.need_check.push(u);
+                    }
+                }
+            }
+        }
+        self.script_blocked.truncate(kept);
     }
 
     /// Marks admitted tasks as `in_flight` and queues any `asked_ready` tasks that `engine.enter`
@@ -2381,7 +2396,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         // (which opens dependency crate records via `EngineRecords`). That is worker-count
         // invariant, keeps `Scripts` at 0 crate records read when no script runs, and lets
         // `Names` run at full unthrottled width once it is known whether any `Script` woke up.
-        if self.scripts.only_given() || self.scripts.has_pending_proc_macro_module() {
+        if self.scripts.only_given() {
             return Ok(());
         }
         #[cfg(test)]
@@ -2419,10 +2434,14 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                 } else {
                     names.producers_ready(name, &mut |producer| {
                         #[cfg(test)]
-                        if producer.kind == Kind::Script && runner_clock().is_some_and(|clock| clock.drop_names_producer()) {
+                        if matches!(producer.kind, Kind::Script | Kind::MacroModule)
+                            && runner_clock().is_some_and(|clock| clock.drop_names_producer())
+                        {
                             return false;
                         }
-                        pending(producer) || (producer.kind == Kind::Script && !scripts.producers_ready(producer, pending, &mut self.script_reads))
+                        pending(producer)
+                            || (matches!(producer.kind, Kind::Script | Kind::MacroModule)
+                                && !scripts.producers_ready(producer, pending, &mut self.script_reads))
                     }, &mut self.name_reads)
                 }
             })?;
@@ -2549,8 +2568,8 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                 }
             }
             entered.push(task);
-            // A script may immediately release a reader, including one in the same Names wave.
-            if name.kind == Kind::Script {
+            // A script or proc-macro module may immediately release a reader, including one in the same Names wave.
+            if matches!(name.kind, Kind::Script | Kind::MacroModule) {
                 break;
             }
             let next = if is_script_phase {
@@ -2569,16 +2588,6 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         let joined = self.names.drain(cx).and(self.scripts.drain(cx));
         joined.and(stopped)
     }
-}
-
-fn proc_macro_modules_pending(
-    proc_unfiled: usize,
-    proc_running: usize,
-    waiting: &BTreeMap<(ScriptLane, bool, Name), EngineTask, &Frame>,
-) -> bool {
-    proc_unfiled > 0
-        || proc_running > 0
-        || waiting.keys().any(|(lane, _, _)| *lane == ScriptLane::ProcLookup)
 }
 
 fn next_dispatchable_from(
@@ -2604,7 +2613,7 @@ mod readiness_tests {
         //   4 (leaf_free): no deps, no dependents
         let edges: [&[usize]; 5] = [&[], &[], &[0, 1], &[2], &[]];
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("readiness test frame");
-        let dag = crate::engine_names::build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), &frame).expect("acyclic");
+        let dag = crate::engine_names::build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), |_| false, &frame).expect("acyclic");
 
         // Cold build: all 5 crates initially pending.
         let mut r = NamesReadiness::new(&frame);
@@ -2676,8 +2685,6 @@ mod readiness_tests {
     fn proc_lookup_lane_dispatches_concurrently_and_blocks_names_until_settled() {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("queue test frame");
         let mut waiting = BTreeMap::new_in(&frame);
-        let mut proc_unfiled = 0usize;
-        let mut proc_running = 0usize;
 
         for i in 0u8..4 {
             let id = ContentId::of("proc-lookup-test", &[i]);
@@ -2686,7 +2693,6 @@ mod readiness_tests {
                 planned: Planned { name, phase: Phase::new(Stage::Scripts, 0), source: id, file: name },
                 key: Key(id),
             };
-            proc_unfiled += 1;
             waiting.insert((ScriptLane::ProcLookup, false, name), task);
         }
         // Also queue an `Other` build-script task to verify `ProcLookup` schedules ahead of it.
@@ -2699,27 +2705,109 @@ mod readiness_tests {
                 key: Key(other_id),
             },
         );
-        assert!(proc_macro_modules_pending(proc_unfiled, proc_running, &waiting));
 
         // All 4 proc-macro lookups must be dispatchable concurrently (never serialized at 1).
-        for dispatched in 1..=4usize {
+        for _ in 0..4usize {
             let next = next_dispatchable_from(&waiting, 0, 4).expect("another ProcLookup must be dispatchable concurrently");
             assert_eq!(next.0, ScriptLane::ProcLookup);
             waiting.remove(&next);
-            proc_running += 1;
-            assert_eq!(proc_running, dispatched);
-            assert!(proc_macro_modules_pending(proc_unfiled, proc_running, &waiting));
         }
-
-        // Only the `Other` task remains waiting; `Names` stays blocked while `proc_running > 0` or `proc_unfiled > 0`.
         assert_eq!(next_dispatchable_from(&waiting, 0, 4).map(|k| k.0), Some(ScriptLane::Other));
-        for _ in 0..4 {
-            proc_running -= 1;
-            assert!(proc_macro_modules_pending(proc_unfiled, proc_running, &waiting));
+
+        // Per-crate `NamesReadiness` blocking:
+        //   0 (free):           unrelated crate -> ready immediately while MacroModules are pending
+        //   1 (pm):             proc-macro crate blocked by `mm_pm`
+        //   2 (app):            depends on `pm` -> blocked until `mm_pm` AND `pm` settle
+        //   3 (pm_with_script): proc-macro crate with build.rs -> blocked by BOTH `mm_both` and `script_both`
+        //   4 (app2):           depends on `pm_with_script`
+        let edges: [&[usize]; 5] = [&[], &[], &[1], &[], &[3]];
+        let dag = crate::engine_names::build_names_dag(
+            edges.len(),
+            |_| true,
+            |at| edges[at].iter().copied(),
+            |at| at == 1 || at == 3,
+            &frame,
+        )
+        .expect("acyclic");
+        assert!(!dag.uses_proc_macro(0));
+        assert!(dag.uses_proc_macro(1) && dag.uses_proc_macro(2));
+        assert!(dag.uses_proc_macro(3) && dag.uses_proc_macro(4));
+
+        let mm_pm = Name::new(Kind::MacroModule, ContentId::of("readiness-mm", b"pm"));
+        let mm_both = Name::new(Kind::MacroModule, ContentId::of("readiness-mm", b"pm_with_script"));
+        let script_both = Name::new(Kind::Script, ContentId::of("readiness-script", b"pm_with_script"));
+
+        let mut r = NamesReadiness::new(&frame);
+        r.deps_left.resize(5, 0);
+        r.self_unsettled.resize(5, true);
+        r.in_flight.resize(5, false);
+        r.unsettled.resize(5, false);
+        r.deps_left[1] = 1;
+        r.script_blocked.push((1, mm_pm));
+        r.deps_left[3] = 2;
+        r.script_blocked.push((3, script_both));
+        r.script_blocked.push((3, mm_both));
+        for &u_u32 in dag.topo() {
+            let u = usize::try_from(u_u32).expect("small");
+            let mut left = r.deps_left[u];
+            for &g_u32 in dag.deps_of(u) {
+                let g = usize::try_from(g_u32).expect("small");
+                if r.unsettled[g] {
+                    left = left.saturating_add(1);
+                }
+            }
+            r.deps_left[u] = left;
+            r.unsettled[u] = r.self_unsettled[u] || left > 0;
+            if r.self_unsettled[u] && left == 0 {
+                r.ready_pending += 1;
+            }
         }
-        for remaining in (0..4).rev() {
-            proc_unfiled -= 1;
-            assert_eq!(proc_macro_modules_pending(proc_unfiled, proc_running, &waiting), remaining > 0);
-        }
+        r.initialized = true;
+
+        // Unrelated crate 0 is ready immediately; proc-macro crates and their dependents stay blocked.
+        assert_eq!(r.deps_left.as_slice(), &[0, 1, 1, 2, 1]);
+        assert!(r.is_ready(0), "unrelated crate must not wait on pending MacroModules");
+        assert!(!r.is_ready(1) && !r.is_ready(2) && !r.is_ready(3) && !r.is_ready(4));
+        assert_eq!(r.ready_pending, 1);
+
+        let scripts = ScriptsStage::new(&frame);
+        let mut script_reads = ScriptReady::new(&frame);
+
+        // Settle `mm_pm`: unblocks `pm` (1), keeps `app` (2) blocked until `pm` finishes.
+        r.note_script_finished();
+        script_reads.clear();
+        r.recheck_producers(&scripts, &|n| n == mm_both || n == script_both, &mut script_reads, false);
+        assert!(r.is_ready(1), "pm unblocks as soon as its MacroModule settles");
+        assert!(!r.is_ready(2), "app still waits for pm's CrateScope");
+        assert!(!r.is_ready(3), "pm_with_script still waits for both producers");
+
+        // Admit and finish `pm` (1): cascades to unblock `app` (2).
+        r.in_flight[1] = true;
+        r.ready_pending -= 1;
+        r.note_crate_finished(1);
+        r.pre_cascade(&dag);
+        assert!(r.is_ready(2), "app unblocks once pm finishes");
+
+        // Settle only `mm_both`: `pm_with_script` (3) drops from 2 -> 1 and stays blocked on `script_both`.
+        r.note_script_finished();
+        script_reads.clear();
+        r.recheck_producers(&scripts, &|n| n == script_both, &mut script_reads, false);
+        assert_eq!(r.deps_left[3], 1);
+        assert!(!r.is_ready(3), "proc-macro crate with build.rs must wait until BOTH MacroModule and Script settle");
+
+        // Settle `script_both`: `pm_with_script` (3) drops from 1 -> 0 and unblocks.
+        r.note_script_finished();
+        script_reads.clear();
+        r.recheck_producers(&scripts, &|_| false, &mut script_reads, false);
+        assert_eq!(r.deps_left[3], 0);
+        assert!(r.is_ready(3), "pm_with_script unblocks once both MacroModule and Script settle");
+        assert!(!r.is_ready(4), "app2 still waits for pm_with_script's CrateScope");
+
+        // Finish `pm_with_script` (3): cascades to unblock `app2` (4).
+        r.in_flight[3] = true;
+        r.ready_pending -= 1;
+        r.note_crate_finished(3);
+        r.pre_cascade(&dag);
+        assert!(r.is_ready(4));
     }
 }

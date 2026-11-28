@@ -57,6 +57,7 @@ mod all_crates;
 pub use all_crates::{
     CachedLtoStatus, CachedLtoView, ExportAllLtoOut, ExportLirBuilder, LtoRowResult,
     MakerLirBuilder, decode_lto_scc_header, extract_direct_calls, optimize_export_all_par_cached,
+    optimize_export_all_par_with_calls,
 };
 
 pub use blaze_lir::lto::LtoRunner as ExportLtoRunner;

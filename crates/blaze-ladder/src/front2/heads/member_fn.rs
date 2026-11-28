@@ -99,6 +99,7 @@ impl<'n> Store<'n> {
             if !matches!(m.detail, ItemDetail::Fn { .. }) || m.name != name {
                 continue;
             }
+            names.read_member_signature(m.lib, m.written_by);
             let low = lower_alloc(names, impl_, m.text, alloc).map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
             let v = low.view();
             if v.cfg_out() {

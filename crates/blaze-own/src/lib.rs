@@ -139,8 +139,8 @@ pub mod lz77;
 pub mod make;
 pub mod packed;
 pub mod paths;
-// The plant seam shipped code takes a planted bug through (D165): `Planted`, `NoPlant`.
-pub mod planted;
+// The plant seam shipped code takes a planted bug through (D165): `Planted`, `NoPlant`, `Plant`.
+pub use blaze_fixed::planted;
 /// Safe plain-old-data (`Pod`), `Zeroable`, `CheckedBitPattern`, and `TransparentWrapper`
 /// conversions — `#![no_std]`, zero dependencies, zero `transmute`.
 #[macro_use]

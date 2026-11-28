@@ -202,8 +202,63 @@ pub(crate) struct MemberRow<'r, 'a> {
     pub(crate) block_locals: AVec<'a, (ItemKey, ItemKey)>,
 }
 
+/// Pre-indexed view of [`MemberRow::written`] sorted once per member by `(file, entry, orig)` so
+/// per-file slicing, per-entry lookup, and ancestor `taken_above` checks run in `O(log W)` while
+/// preserving exact `written_by` order within each `(file, entry)` (rule 25).
+pub(crate) struct WrittenIndex<'r, 'a> {
+    sorted: AVec<'a, (u32, u32, usize, Written<'r>)>,
+}
+
+impl<'r, 'a> WrittenIndex<'r, 'a> {
+    /// Builds the sorted index over `written` in `O(W log W)`.
+    pub(crate) fn build(written: &[Written<'r>], alloc: Alloc<'a>) -> Self {
+        let mut sorted = AVec::with_capacity_in(written.len(), alloc);
+        for (orig, &w) in written.iter().enumerate() {
+            sorted.push((w.top.0, w.top.1.0, orig, w));
+        }
+        sorted.sort_unstable_by_key(|&(file, entry, orig, _)| (file, entry, orig));
+        Self { sorted }
+    }
+
+    /// The written bodies whose walk ends at an entry of `file`, sorted by `(entry, orig)`.
+    pub(crate) fn for_file(&self, file: u32) -> WrittenFileSlice<'_, 'r> {
+        let from = self.sorted.partition_point(|&(f, _, _, _)| f < file);
+        let rest = self.sorted.get(from..).unwrap_or(&[]);
+        let len = rest.partition_point(|&(f, _, _, _)| f == file);
+        WrittenFileSlice { slice: rest.get(..len).unwrap_or(&[]) }
+    }
+}
+
+/// Contiguous slice of one file's entries inside [`WrittenIndex`].
+#[derive(Clone, Copy)]
+pub(crate) struct WrittenFileSlice<'s, 'r> {
+    slice: &'s [(u32, u32, usize, Written<'r>)],
+}
+
+impl<'s, 'r> WrittenFileSlice<'s, 'r> {
+    /// All written bodies at outline `entry` of this file, in exact `written_by` order (`O(log W)`).
+    pub(crate) fn at_entry(&self, entry: u32) -> &'s [(u32, u32, usize, Written<'r>)] {
+        let from = self.slice.partition_point(|&(_, e, _, _)| e < entry);
+        let rest = self.slice.get(from..).unwrap_or(&[]);
+        let len = rest.partition_point(|&(_, e, _, _)| e == entry);
+        rest.get(..len).unwrap_or(&[])
+    }
+
+    /// True iff any written body in this file is placed at outline `entry` (`O(log W)`).
+    pub(crate) fn has_entry(&self, entry: u32) -> bool {
+        self.slice.binary_search_by_key(&entry, |&(_, e, _, _)| e).is_ok()
+    }
+}
+
 impl<'r> MemberRow<'r, '_> {
-    /// The written bodies whose walk ends at an entry of file `file`, in order.
+    /// Builds a [`WrittenIndex`] over this row's written bodies once per member (`O(W log W)`),
+    /// avoiding repeated `O(F * W)` per-file scans and `O(W)` per-entry linear searches.
+    pub(crate) fn written_index<'a>(&self, alloc: Alloc<'a>) -> WrittenIndex<'r, 'a> {
+        WrittenIndex::build(&self.written, alloc)
+    }
+
+    /// Brute-force reference iterator over written bodies in `file` (retained as test oracle).
+    #[cfg(test)]
     pub(crate) fn written_in<'s>(&'s self, file: u32) -> impl Iterator<Item = &'s Written<'r>> + 's {
         self.written.iter().filter(move |w| w.top.0 == file)
     }
@@ -227,19 +282,28 @@ fn kept_text<'a>(frame: &'a bstd::mem::Frame, args: fmt::Arguments<'_>) -> &'a s
 /// texts are `texts` (`None`: its crate has none), from its WHOLE listing: what the Bodies phase
 /// took from that listing each command (module doc, THE ROW), derived exactly as it was there.
 pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'n>>, frame: &'n bstd::mem::Frame, alloc: Alloc<'n>) -> MemberRow<'n, 'n> {
-    let listed = list_with(records, Listing::FnsAndInitializers, alloc);
+    // Only walk the crate's full listing when expansion texts exist: `written_by` and `in_blocks`
+    // are both empty when `texts` is `None`.
     let (written, blocks) = match texts {
-        Some(texts) => (covered::written_by(records, texts, &listed, alloc), covered::in_blocks(records, texts, &listed, alloc)),
+        Some(texts) => {
+            let listed = list_with(records, Listing::FnsAndInitializers, alloc);
+            (covered::written_by(records, texts, &listed, alloc), covered::in_blocks(records, texts, &listed, alloc))
+        }
         None => (AVec::new_in(alloc), Ok(AVec::new_in(alloc))),
     };
     // The bodies a macro wrote that no entry covers: neither at a file entry nor in a block's
     // module (counted only when the blocks were told apart, as before).
     let mut uncovered = 0u32;
     let mut named: AVec<'n, &'n str> = AVec::new_in(alloc);
-    if let Ok(blocks) = blocks.as_ref() {
+    if let Ok(blocks) = blocks.as_ref()
+        && written.iter().any(|w| w.top.is_err())
+    {
+        let mut block_keys: AVec<'n, ItemKey> = AVec::with_capacity_in(blocks.len(), alloc);
+        block_keys.extend(blocks.iter().map(|one| one.key));
+        block_keys.sort_unstable();
         for w in written.iter().filter(|w| w.top.is_err()) {
             let key = covered::body_key(records, w.listed.body);
-            if !key.is_some_and(|key| blocks.iter().any(|one| one.key == key)) {
+            if !key.is_some_and(|key| block_keys.binary_search(&key).is_ok()) {
                 uncovered = uncovered.saturating_add(1);
                 if named.len() < MOST_UNCOVERED_NAMED {
                     named.push(kept_text(frame, format_args!("{}", covered::written_label(records, w))));
@@ -259,34 +323,44 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
     });
     let mut block_locals: AVec<'n, (ItemKey, ItemKey)> = AVec::new_in(alloc);
     if let Some(items) = records.items_record(0) {
-        let mut stop_blocks: AVec<'n, ItemKey> = AVec::new_in(alloc);
-        if texts.is_some() {
-            let krate = items.key();
-            for idx in 0..items.items() {
-                if let Ok(Some(id)) = items.identity_at(idx) {
-                    stop_blocks.push(covered::block_key(krate, id.key));
-                    if matches!(id.kind, blaze_surface::ItemKind::Impl | blaze_surface::ItemKind::Trait) {
-                        NamesSource::each_member(records, id.key, &mut |m| {
-                            stop_blocks.push(covered::block_key(krate, m.key));
-                        });
-                    }
-                }
-            }
-            stop_blocks.sort_unstable();
-            stop_blocks.dedup();
-        }
-        let stop = |at: ItemKey| stop_blocks.binary_search(&at).is_ok();
+        // First collect all expansion-placed fn/const/static items. Only build `stop_blocks` and
+        // run `walk_up` when at least one exists and `texts` is present, and read impl/trait
+        // member keys straight from `items.members` (zero `member_now` file/text proofs).
         for idx in 0..items.items() {
             if let Ok(Some(id)) = items.identity_at(idx)
                 && matches!(id.kind, blaze_surface::ItemKind::Function | blaze_surface::ItemKind::Const | blaze_surface::ItemKind::Static)
                 && let Some(blaze_scope::resolve::At::Expansion(exp)) = id.at
             {
                 block_locals.push((exp, id.key));
-                if let Some(texts) = texts
-                    && !stop(exp)
+            }
+        }
+        if let Some(texts) = texts
+            && !block_locals.is_empty()
+        {
+            let krate = items.key();
+            let mut stop_blocks: AVec<'n, ItemKey> = AVec::with_capacity_in(items.items(), alloc);
+            for idx in 0..items.items() {
+                if let Ok(Some(id)) = items.identity_at(idx) {
+                    stop_blocks.push(covered::block_key(krate, id.key));
+                    if matches!(id.kind, blaze_surface::ItemKind::Impl | blaze_surface::ItemKind::Trait)
+                        && let Ok(Some(members)) = items.members(id.key)
+                    {
+                        for m in members.iter().flatten() {
+                            stop_blocks.push(covered::block_key(krate, m.key));
+                        }
+                    }
+                }
+            }
+            stop_blocks.sort_unstable();
+            stop_blocks.dedup();
+            let stop = |at: ItemKey| stop_blocks.binary_search(&at).is_ok();
+            let direct_len = block_locals.len();
+            for i in 0..direct_len {
+                let (exp, key) = block_locals[i];
+                if !stop(exp)
                     && let Ok(covered::Up::Stopped(block)) = covered::walk_up(texts, exp, &mut |_, _| {}, &stop)
                 {
-                    block_locals.push((block, id.key));
+                    block_locals.push((block, key));
                 }
             }
         }
@@ -297,8 +371,8 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
 }
 
 /// `row`'s bytes appended to `into` (module doc, THE FORM).
-pub(crate) fn encode(row: &MemberRow<'_, '_>, into: &mut AVec<'_, u8>) {
-    fn text(into: &mut AVec<'_, u8>, text: &str) {
+pub(crate) fn encode<A: core::alloc::Allocator>(row: &MemberRow<'_, '_>, into: &mut blaze_own::Vec<u8, A>) {
+    fn text<A: core::alloc::Allocator>(into: &mut blaze_own::Vec<u8, A>, text: &str) {
         into.extend_from_slice(&count(text.len()));
         into.extend_from_slice(text.as_bytes());
     }
@@ -685,5 +759,60 @@ mod tests {
         assert_eq!(unmoved(&row_key), None, "every input moves the row's key");
         let planted = |p: &RowKey<'_>| row_key(&RowKey { files: &[], ..*p });
         assert_eq!(unmoved(&planted), Some("a file's text"), "PLANTED: a key without the files' digests is caught");
+    }
+
+    /// `WrittenIndex` matches brute-force `written_in` + `find` / `filter` / `any` identically
+    /// across unsorted multi-file inputs and preserves exact `written_by` order within each
+    /// `(file, entry)` (rule 25).
+    #[test]
+    fn written_index_matches_brute_force_and_preserves_order() {
+        let heap = blaze_own::testing::heap();
+        let g = heap.alloc();
+        let mut written = AVec::new_in(g);
+        // Intentionally unsorted by file and entry, with multiple bodies sharing `(2, 5)`.
+        written.push(Written { top: (2, ItemIndex(5)), key: Some(key(10)), by: "first_m", label: "lbl_first" });
+        written.push(Written { top: (0, ItemIndex(9)), key: Some(key(11)), by: "m0", label: "lbl_0_9" });
+        written.push(Written { top: (2, ItemIndex(5)), key: Some(key(12)), by: "second_m", label: "lbl_second" });
+        written.push(Written { top: (2, ItemIndex(1)), key: None, by: "m_none", label: "lbl_2_1" });
+        written.push(Written { top: (2, ItemIndex(5)), key: Some(key(13)), by: "third_m", label: "lbl_third" });
+        written.push(Written { top: (0, ItemIndex(2)), key: Some(key(14)), by: "m0_early", label: "lbl_0_2" });
+        let row = MemberRow {
+            uncovered: 0,
+            named: AVec::new_in(g),
+            written,
+            blocks: Ok(AVec::new_in(g)),
+            block_locals: AVec::new_in(g),
+        };
+        let idx = row.written_index(g);
+        for file in 0..4u32 {
+            let brute_file: AVec<'_, Written<'_>> = {
+                let mut v = AVec::new_in(g);
+                v.extend(row.written_in(file).copied());
+                v
+            };
+            let indexed_file = idx.for_file(file);
+            for entry in 0..12u32 {
+                let top = (file, ItemIndex(entry));
+                let brute_by = brute_file.iter().find(|w| w.top == top).map(|w| w.by);
+                let indexed_entries = indexed_file.at_entry(entry);
+                let indexed_by = indexed_entries.first().map(|e| e.3.by);
+                assert_eq!(indexed_by, brute_by, "first `by` mismatch at ({file}, {entry})");
+
+                let brute_all: AVec<'_, Written<'_>> = {
+                    let mut v = AVec::new_in(g);
+                    v.extend(brute_file.iter().filter(|w| w.top == top).copied());
+                    v
+                };
+                let indexed_all: AVec<'_, Written<'_>> = {
+                    let mut v = AVec::new_in(g);
+                    v.extend(indexed_entries.iter().map(|e| e.3));
+                    v
+                };
+                assert_eq!(indexed_all.as_slice(), brute_all.as_slice(), "entries order/content mismatch at ({file}, {entry})");
+
+                let brute_any = brute_file.iter().any(|w| w.top == top);
+                assert_eq!(indexed_file.has_entry(entry), brute_any, "has_entry mismatch at ({file}, {entry})");
+            }
+        }
     }
 }

@@ -25,6 +25,9 @@
 //!   first; a local item's own body continues in the blocks around its declaration (its
 //!   enclosing body's), never in that body's generics or locals; nothing found: the module.
 
+use core::alloc::{Allocator, Layout};
+use core::ptr::NonNull;
+
 use blaze_hash::HashMap;
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::{Range, RowIdx, ScopeId, View};
@@ -447,26 +450,116 @@ pub(super) struct HeadAnon<'n> {
     pub edits: &'n [super::anon::TextEdit],
 }
 
-/// The local items of every body lowered in this command, kept in the command's frame.
+struct RawBlock {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+/// Owns per-body slice and string allocations made through `alloc` (`BODY_SCRATCH` during
+/// stretch reuse, or `Store`'s allocator otherwise) and deallocates every block on `clear` /
+/// `drop` (no-op on bump frames, real free on heap allocators — zero leaks and zero stretch
+/// frame growth past body #1).
+///
+/// Storing `(NonNull<u8>, Layout)` rather than `Box<[T]>` ensures that growing `blocks` never
+/// retags a `Unique` pointer that live `&'n [T]` / `&'n str` slices borrow from.
+struct BodyArena {
+    alloc: Alloc<'static>,
+    blocks: blaze_own::Vec<RawBlock, Alloc<'static>>,
+}
+
+impl BodyArena {
+    fn new_in(alloc: Alloc<'static>) -> Self {
+        Self { alloc, blocks: blaze_own::Vec::new_in(alloc) }
+    }
+
+    fn freeze_vec<'n, T: Copy>(&mut self, v: blaze_own::Vec<T, Alloc<'static>>) -> &'n [T] {
+        let (ptr, len, cap, alloc) = v.into_raw_parts_with_alloc();
+        if len == 0 {
+            if cap > 0 && core::mem::size_of::<T>() > 0 {
+                if let Ok(layout) = Layout::array::<T>(cap) {
+                    // SAFETY: `ptr` was allocated by `alloc` with `Layout::array::<T>(cap)` and is
+                    // no longer owned by `v` after `into_raw_parts_with_alloc`.
+                    unsafe { alloc.deallocate(ptr.cast::<u8>(), layout) };
+                }
+            }
+            return &[];
+        }
+        if cap > 0 && core::mem::size_of::<T>() > 0 {
+            if let Ok(layout) = Layout::array::<T>(cap) {
+                self.blocks.push(RawBlock { ptr: ptr.cast::<u8>(), layout });
+            }
+        }
+        // SAFETY: `ptr` points to `len` initialized `Copy` values owned by `self.blocks` (or
+        // dangling for a ZST) and remains valid and immutable until `BodyArena::clear` / `Drop`
+        // runs strictly after every map/head borrowing `'n` from this `Locals` has been cleared
+        // or dropped (`Locals::end_body_reuse` / `Locals::clear`).
+        unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) }
+    }
+
+    fn alloc_slice_copy<'n, T: Copy>(&mut self, values: &[T]) -> &'n [T] {
+        if values.is_empty() {
+            return &[];
+        }
+        let mut v = blaze_own::Vec::with_capacity_in(values.len(), self.alloc);
+        v.extend_from_slice(values);
+        self.freeze_vec(v)
+    }
+
+    fn alloc_str<'n>(&mut self, text: &str) -> &'n str {
+        if text.is_empty() {
+            return "";
+        }
+        let bytes = self.alloc_slice_copy(text.as_bytes());
+        // SAFETY: `bytes` is an exact byte copy of valid UTF-8 `text`.
+        unsafe { core::str::from_utf8_unchecked(bytes) }
+    }
+
+    fn clear(&mut self) {
+        for block in self.blocks.drain(..) {
+            // SAFETY: every `RawBlock` in `self.blocks` was allocated by `self.alloc` with
+            // `block.layout` and is deallocated at most once here.
+            unsafe { self.alloc.deallocate(block.ptr, block.layout) };
+        }
+    }
+
+    fn reset_in(&mut self, alloc: Alloc<'static>) {
+        self.clear();
+        self.blocks = blaze_own::Vec::new_in(alloc);
+        self.alloc = alloc;
+    }
+}
+
+impl Drop for BodyArena {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// The local items of every body lowered in this command, with stretch-lived synthetic text in
+/// `frame` and per-body local-item tables + slice/string storage in `arena` (`BODY_SCRATCH` under
+/// stretch reuse, detached back to zero-capacity shells in `heads_alloc` on `end_body_reuse`).
 pub struct Locals<'n> {
     frame: &'n Frame,
-    bodies: HashMap<ItemKey, BodyLocals<'n>, &'n Frame>,
-    heads: HashMap<ItemKey, LocalHead<'n>, &'n Frame>,
+    bodies: HashMap<ItemKey, BodyLocals<'n>, Alloc<'static>>,
+    heads: HashMap<ItemKey, LocalHead<'n>, Alloc<'static>>,
     /// The fns and statics of `extern` blocks declared in bodies, by checker key: each one's
     /// block's ABI and its safety ([`super::foreign_locals`]). Each is in `heads` too.
-    foreign: HashMap<ItemKey, LocalForeign<'n>, &'n Frame>,
+    foreign: HashMap<ItemKey, LocalForeign<'n>, Alloc<'static>>,
     /// The anonymous constants written in a body that name its items ([`super::anon::Ask::in_body`]),
     /// by checker key: the body and the block the expression is written in. A name in the
     /// constant's own body continues there ([`Locals::find`]), as a local item's does; the
     /// constant is no item, so it is not in `heads`.
-    anons: HashMap<ItemKey, (ItemKey, u32), &'n Frame>,
+    anons: HashMap<ItemKey, (ItemKey, u32), Alloc<'static>>,
     /// Head-level anonymous constants that may declare items or invoke macros inside a block,
     /// mapped back to the enclosing library item whose `blaze-scope` block modules hold them.
-    head_anons: HashMap<ItemKey, HeadAnon<'n>, &'n Frame>,
+    head_anons: HashMap<ItemKey, HeadAnon<'n>, Alloc<'static>>,
     /// Each block module (`__blaze_block_*`) owned by a lowered body, mapping the block module's
     /// library key back to its enclosing body's checker key: what `type_name` prints items
     /// declared in that block (`struct LocalStruct;` in `fn outer`) under (`crate::outer::LocalStruct`).
-    block_owners: HashMap<LibKey, ItemKey, &'n Frame>,
+    block_owners: HashMap<LibKey, ItemKey, Alloc<'static>>,
+    /// Per-body slice/string backing storage; declared AFTER every map above so maps drop before
+    /// `arena` deallocates its blocks.
+    arena: BodyArena,
     /// The scope table's planted bug, for the test that must catch it; `Planted::None` else.
     planted: super::scope_table::Planted,
     /// Under `BlockScopes::Bodies`, each body's record ([`BodyScopes`]); `None` under `Modules`.
@@ -482,30 +575,62 @@ fn covariant<'s, 'l: 's>(locals: &'s Locals<'l>) -> &'s Locals<'s> {
 }
 
 impl<'n> Locals<'n> {
-    pub fn new(frame: &'n Frame) -> Locals<'n> {
+    pub fn new(frame: &'n Frame, alloc: Alloc<'static>) -> Locals<'n> {
         Locals {
             frame,
-            bodies: HashMap::new_in(frame),
-            heads: HashMap::new_in(frame),
-            foreign: HashMap::new_in(frame),
-            anons: HashMap::new_in(frame),
-            head_anons: HashMap::new_in(frame),
-            block_owners: HashMap::new_in(frame),
+            bodies: HashMap::new_in(alloc),
+            heads: HashMap::new_in(alloc),
+            foreign: HashMap::new_in(alloc),
+            anons: HashMap::new_in(alloc),
+            head_anons: HashMap::new_in(alloc),
+            block_owners: HashMap::new_in(alloc),
+            arena: BodyArena::new_in(alloc),
             planted: super::scope_table::Planted::None,
             body_scopes: None,
         }
     }
 
     pub fn clear(&mut self) {
-        let Locals { frame: _, bodies, heads, foreign, anons, head_anons, block_owners, planted, body_scopes } = self;
+        let Locals { frame: _, bodies, heads, foreign, anons, head_anons, block_owners, arena, planted, body_scopes } = self;
         bodies.clear();
         heads.clear();
         foreign.clear();
         anons.clear();
         head_anons.clear();
         block_owners.clear();
+        arena.clear();
         *planted = super::scope_table::Planted::None;
         *body_scopes = None;
+    }
+
+    /// Rebinds every per-body table and slice/string arena to `work` (`BODY_SCRATCH`) before
+    /// checking a body over a stretch-reused [`super::heads::Store`], so local items allocate
+    /// zero bytes into the stretch `frame` or `HEADS_STRETCH_FRAME`.
+    pub(super) fn begin_body_reuse(&mut self, work: Alloc<'static>) {
+        self.bodies = HashMap::new_in(work);
+        self.heads = HashMap::new_in(work);
+        self.foreign = HashMap::new_in(work);
+        self.anons = HashMap::new_in(work);
+        self.head_anons = HashMap::new_in(work);
+        self.block_owners = HashMap::new_in(work);
+        self.arena.reset_in(work);
+        self.planted = super::scope_table::Planted::None;
+        self.body_scopes = None;
+    }
+
+    /// Drops every per-body table and slice/string allocation backed by `work` and swaps every
+    /// container back to a zero-capacity shell in `heads_alloc` strictly before `BODY_SCRATCH`
+    /// resets.
+    pub(super) fn end_body_reuse(&mut self, heads_alloc: Alloc<'static>) {
+        self.bodies = HashMap::new_in(heads_alloc);
+        self.heads = HashMap::new_in(heads_alloc);
+        self.foreign = HashMap::new_in(heads_alloc);
+        self.anons = HashMap::new_in(heads_alloc);
+        self.head_anons = HashMap::new_in(heads_alloc);
+        self.block_owners = HashMap::new_in(heads_alloc);
+        self.arena.reset_in(heads_alloc);
+        self.planted = super::scope_table::Planted::None;
+        self.body_scopes = None;
     }
 
     /// Reads every body kept after this under `BlockScopes::Bodies`: its block names from its
@@ -623,7 +748,7 @@ impl<'n> Locals<'n> {
         // not read has no text for the body's item either.
         let crate_key = names.crate_key(at.krate).ok_or(HeadError::NoText(at.item))?;
         let parent = Self::parent(crate_key, at);
-        let frame = self.frame;
+        let body_alloc = self.arena.alloc;
         // The body's blocks as the names library made them modules: the same scan of the same
         // text, so the same keys (`blaze_scope::blocks::block_modules`). A local fn's, const's
         // or static's own body is the library's item of its block's module when its blocks
@@ -641,8 +766,9 @@ impl<'n> Locals<'n> {
         // the blocks around it.
         let mut known: blaze_own::AVec<'_, bool> = blaze_own::AVec::new_in(alloc);
         known.resize(nested.blocks.len(), false);
-        let parents: &'n mut [Option<u32>] = frame.alloc_slice_fill_with(scopes, |_| None);
-        let mut rows: blaze_own::Vec<Row<'n>, &'n Frame> = blaze_own::Vec::new_in(frame);
+        let mut parents: blaze_own::Vec<Option<u32>, Alloc<'static>> = blaze_own::Vec::with_capacity_in(scopes, body_alloc);
+        parents.resize(scopes, None);
+        let mut rows: blaze_own::Vec<Row<'n>, Alloc<'static>> = blaze_own::Vec::new_in(body_alloc);
         for (s, slot) in parents.iter_mut().enumerate() {
             let scope = view.scope(ScopeId(s as u32)).map_err(|b| bad(Why::from(b)))?;
             *slot = scope.parent.map(|p| p.0);
@@ -659,7 +785,7 @@ impl<'n> Locals<'n> {
                 let kind = LocalKind::of(it.syntax);
                 let range = view.site(it.range).map_err(|t| bad(Why::from(t)))?;
                 // The text: the enclosing item's own where written there, else (an
-                // expansion's) a copy into the frame, kept for the command.
+                // expansion's) a copy into the per-body arena, freed when the body ends.
                 // Its words' marks: the enclosing text's, of which a row written there is a
                 // slice ([`LocalHead::marks`]); a copy's, made with it from the lowered body's
                 // marks of the expansion words it copies (`View::marks_in`), since no column
@@ -668,14 +794,14 @@ impl<'n> Locals<'n> {
                 let (text, marks): (&'n str, Option<TextMarks<'n>>) = match view.item_relative(it.range) {
                     Some(r) => (at.text.get(r.start as usize..r.end as usize).ok_or_else(|| bad(Why::from(blaze_lower::TextAt::Malformed(it.range))))?, at.marks),
                     None => {
-                        let copy: &'n str = frame.alloc_str(view.text_at(it.range).map_err(|t| bad(Why::from(t)))?);
+                        let copy: &'n str = self.arena.alloc_str(view.text_at(it.range).map_err(|t| bad(Why::from(t)))?);
                         let marked = view.marks_in(it.range, alloc).map_err(|t| bad(Why::from(t)))?;
                         let marks = match marked.is_empty() {
                             true => None,
                             false => {
                                 let unwritten = |_| bad(Why::Unsupported("a local item's copied text whose marks' column cannot be written", range));
                                 let bytes = blaze_lower::mark_site::column_of_copy(copy, &marked, alloc).map_err(unwritten)?;
-                                let bytes: &'n [u8] = frame.alloc_slice_copy(&bytes);
+                                let bytes: &'n [u8] = self.arena.alloc_slice_copy(&bytes);
                                 let (column, _) = blaze_expand::origin_column::OriginsRef::open(bytes).map_err(unwritten)?;
                                 Some(TextMarks { text: copy, column })
                             }
@@ -684,7 +810,7 @@ impl<'n> Locals<'n> {
                     }
                 };
                 let name: &'n str = match it.name {
-                    Some(n) => frame.alloc_str(view.name_text(n).map_err(|t| bad(Why::from(t)))?),
+                    Some(n) => self.arena.alloc_str(view.name_text(n).map_err(|t| bad(Why::from(t)))?),
                     None => "",
                 };
                 // An `extern crate`'s lowering row has no name (its crate is a NAME_REF and
@@ -726,7 +852,7 @@ impl<'n> Locals<'n> {
                             }
                             _ => None,
                         };
-                        let path: &'n [&'n str] = frame.alloc_slice_copy(&leaf.segments);
+                        let path: &'n [&'n str] = self.arena.alloc_slice_copy(&leaf.segments);
                         rows.push(Row { scope: s as u32, kind, name: bound, key: parent, range, path, abs: leaf.abs, first_mark, module: None });
                     }
                     continue;
@@ -824,8 +950,9 @@ impl<'n> Locals<'n> {
                 self.heads.insert(ck, LocalHead { lib: key, kind, text, module: at.module, names_at, enclosing: at.owner, scope: s as u32, range, copied, marks });
             }
         }
-        let rows: &'n [Row<'n>] = frame.alloc_slice_copy(&rows);
-        let mut blocks: blaze_own::Vec<BlockModule, &'n Frame> = blaze_own::Vec::new_in(frame);
+        let parents: &'n [Option<u32>] = self.arena.freeze_vec(parents);
+        let rows: &'n [Row<'n>] = self.arena.freeze_vec(rows);
+        let mut blocks: blaze_own::Vec<BlockModule, Alloc<'static>> = blaze_own::Vec::new_in(body_alloc);
         if let Some(ms) = modules.as_ref() {
             for (b, block) in nested.blocks.iter().enumerate() {
                 if let (Some(true), Some(module)) = (known.get(b).copied(), ms.modules.get(b).copied().flatten()) {
@@ -833,8 +960,8 @@ impl<'n> Locals<'n> {
                 }
             }
         }
-        let blocks: &'n [BlockModule] = frame.alloc_slice_copy(&blocks);
-        let scopes: &'n [super::scope_table::ScopeAt] = frame.alloc_slice_copy(&table.scopes);
+        let blocks: &'n [BlockModule] = self.arena.freeze_vec(blocks);
+        let scopes: &'n [super::scope_table::ScopeAt] = self.arena.alloc_slice_copy(&table.scopes);
         for scope in scopes.iter() {
             if let Some(m) = scope.own() {
                 self.block_owners.insert(m, at.owner);

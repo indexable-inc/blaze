@@ -152,6 +152,30 @@ pub trait ReadSink {
     fn binding(&self, module: ItemKey, ns: Namespace, name: &str) {
         self.read(TableRead::Names(NameCell::Binding { module, name: blaze_scope::cell_key::cell_key(ns, name) }));
     }
+
+    /// A read emitted from a high-frequency query path (`BodyHeadFacts`, `Tables::impls_read`,
+    /// `collect_body_reads`) where the caller's sink may skip re-offering an already-recorded
+    /// head, impl-bucket, or item key within the same body without changing the kept read list.
+    fn read_once_hint(&self, read: TableRead) {
+        self.read(read);
+    }
+
+    /// The read of a crate's `NameCell::Root { krate }`: a sink may deduplicate repeated root
+    /// offers within one body without changing the kept read list.
+    fn root(&self, krate: [u8; 8]) {
+        self.read(TableRead::Names(NameCell::Root { krate }));
+    }
+
+    /// Whether offers are currently muted (a repeated question under [`Repeats::Quiet`]).
+    fn is_muted(&self) -> bool {
+        false
+    }
+
+    /// Whether the stretch's [`StretchFront`] reads have already been bulk-seeded into this sink
+    /// via [`Recorder::seed_preplaced`], so `body_world` does not need to replay them per body.
+    fn front_seeded(&self) -> bool {
+        false
+    }
 }
 
 /// A [`ReadSink`] as the names walk's [`CellSink`]: each cell a [`TableRead::Names`], each
@@ -343,6 +367,9 @@ pub struct Recorder<'a> {
     full: Cell<bool>,
     /// A test's planted bug: reads of this cell are dropped ([`Recorder::plant_drop`]).
     dropped: Cell<Option<NameCell>>,
+    /// Whether this recorder has already been bulk-seeded with its stretch's pre-placed
+    /// `StretchFront` reads ([`Recorder::mark_front_seeded`]).
+    front_seeded: Cell<bool>,
     /// The binding reads' cell keys, each derived once ([`ReadSink::binding`]): a names lookup
     /// hashes nothing here on a repeat (per-recorder or stretch-shared via [`SharedBindingKeys`]).
     binding_keys: BindingCache<'a>,
@@ -379,6 +406,7 @@ impl<'a> Recorder<'a> {
             wholes: RefCell::new(AVec::new_in(opts.alloc)),
             full: Cell::new(false),
             dropped: Cell::new(None),
+            front_seeded: Cell::new(false),
             binding_keys,
         }
     }
@@ -536,6 +564,89 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    /// Whether offers are currently muted (a repeated question under [`Repeats::Quiet`]).
+    #[inline]
+    pub fn is_muted(&self) -> bool {
+        self.repeats.get() == Repeats::Quiet && self.asking.get().is_some_and(|a| a.repeat)
+    }
+
+    #[inline]
+    pub(super) fn in_repeat_ask(&self) -> bool {
+        self.asking.get().is_some_and(|a| a.repeat)
+    }
+
+    #[inline]
+    pub(super) fn has_plant_drop(&self) -> bool {
+        self.dropped.get().is_some()
+    }
+
+    /// Marks that this recorder has been seeded with its stretch's pre-placed `StretchFront` reads.
+    #[inline]
+    pub fn mark_front_seeded(&self) {
+        self.front_seeded.set(true);
+    }
+
+    /// Bulk-seeds pre-placed `(TableRead, Option<PlacedCell>)` entries (for example a stretch's
+    /// deduplicated `StretchFront` reads) directly into `seen`, `reads`, `recent`, and
+    /// `recent_raw`, avoiding per-body `ReadKeyer::key` placement and duplicate-offer churn
+    /// (rule 21: preserves the exact set of kept reads, `MOST_READS` cap, and `dropped` hook).
+    pub fn seed_preplaced(&self, items: &[(TableRead, Option<PlacedCell>)]) {
+        if self.is_muted() {
+            let count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+            self.memo.set(self.memo.get().saturating_add(count));
+            return;
+        }
+        let dropped = self.dropped.get();
+        let slot_idx = self.asking.get().map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
+        let mut added = 0u64;
+        for &(read, cell) in items {
+            if let (TableRead::Names(name), Some(drop_cell)) = (read, dropped)
+                && name == drop_cell
+            {
+                continue;
+            }
+            let key = match cell {
+                Some(placed) => ReadKey::Placed(placed),
+                None => ReadKey::Raw(read),
+            };
+            let recent = self.recent.get(slot_of(key));
+            if recent.is_some_and(|slot| slot.get() == Some(key)) {
+                continue;
+            }
+            let mut seen = self.seen.borrow_mut();
+            if seen.len() == MOST_READS {
+                if !seen.contains(&key) {
+                    self.full.set(true);
+                }
+                return;
+            }
+            if seen.len() == seen.capacity() {
+                self.allocating.set(Some("the distinct read key table"));
+            }
+            let fresh = seen.insert(key);
+            drop(seen);
+            if let Some(slot) = recent {
+                slot.set(Some(key));
+            }
+            if fresh {
+                added = added.saturating_add(1);
+                self.allocating.set(Some("the distinct read list"));
+                self.reads.borrow_mut().push(read);
+                self.note_coverage(read);
+            }
+            self.allocating.set(None);
+            if let Some(raw_slot) = self.recent_raw.get(slot_of(ReadKey::Raw(read))) {
+                raw_slot.set(Some(read));
+            }
+        }
+        if added > 0 {
+            self.offered.set(self.offered.get().saturating_add(added));
+            if let Some(c) = self.by_kind.get(slot_idx) {
+                c.set(c.get().saturating_add(added));
+            }
+        }
+    }
+
     fn check_bound(&self) -> Result<(), ReadsFull> {
         if self.full.get() { Err(ReadsFull { most: MOST_READS }) } else { Ok(()) }
     }
@@ -556,6 +667,14 @@ impl ReadSink for Recorder<'_> {
 
     fn asking(&self, ask: Option<blaze_typeck::Asking>) {
         self.asking.set(ask);
+    }
+
+    fn is_muted(&self) -> bool {
+        Recorder::is_muted(self)
+    }
+
+    fn front_seeded(&self) -> bool {
+        self.front_seeded.get()
     }
 }
 
@@ -1066,5 +1185,32 @@ mod tests {
         }
         assert_eq!(shared.derived(), names.len() as u64, "each (ns, name) hashed once across all 3 modules");
         assert_eq!(placements, (mods.len() * names.len()) as u32, "each distinct (module, ns, name) placed once per recorder");
+    }
+
+    /// `seed_preplaced` inserts pre-placed cells directly without duplicate offers and warms
+    /// `recent_raw` so subsequent `read_mapped` calls for the same raw read skip placement.
+    #[test]
+    fn seed_preplaced_deduplicates_and_warms_recent_raw() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let r = Recorder::new(RecorderOpts { alloc });
+        let r1 = TableRead::Names(NameCell::Lang { krate: [1; 8] });
+        let r2 = TableRead::Names(NameCell::Root { krate: [1; 8] });
+        let c1 = super::PlacedCell { kind: 1, subject: [1; 32], cell: [0x11; 16] };
+        let c2 = super::PlacedCell { kind: 1, subject: [1; 32], cell: [0x22; 16] };
+        r.seed_preplaced(&[(r1, Some(c1)), (r2, Some(c2)), (r1, Some(c1))]);
+        r.mark_front_seeded();
+        assert!(r.front_seeded());
+        let mut placements = 0u32;
+        r.read_mapped(r1, || {
+            placements += 1;
+            Ok::<_, ()>(Some(c1))
+        })
+        .expect("ok");
+        assert_eq!(placements, 0, "seeded raw read hits recent_raw without calling place");
+        let (list, tally) = r.finish_tallied().expect("within cap");
+        assert_eq!(list.len(), 2);
+        assert_eq!(tally.kept, 2);
+        assert_eq!(tally.offered, 3, "2 seeded distinct cells + 1 read_mapped offer");
+        assert_eq!(tally.filtered, 1, "read_mapped repeat filtered by recent_raw");
     }
 }

@@ -1556,22 +1556,30 @@ fn filing_of<'n, S: NamesSource<'n>>(names: S, row: &surface::ImplRow) -> Result
     Ok(Filing { key: row.impl_, filed, blanket, by_text, unread_bare, path_self })
 }
 
-/// Per-body cache for `Home::Any` trait lookups over impl tables, allocated in the body's
-/// scratch `alloc`. Probing `NoImplsOf` for `Probe::UnreadTrait` once per body and
-/// `Probe::Trait(t)` once per distinct trait avoids rescanning all linked crates and
-/// reallocating ~1,000 `BucketRead` rows on every `(trait, shape)` question.
+/// Stretch-scoped cache for `Home::Any` trait lookups over impl tables, allocated in
+/// `BucketIndex.alloc` (`HEADS_STRETCH_FRAME` under stretch reuse). Probing `NoImplsOf` for
+/// `Probe::UnreadTrait` once per stretch and `Probe::Trait(t)` once per distinct trait avoids
+/// rescanning all linked crates and reallocating ~1,000 `BucketRead` rows on every body and
+/// every `(trait, shape)` question.
 pub(super) struct TablesCache {
     alloc: Alloc<'static>,
     /// All linked crates in index order (`(crate_key, crate_index)`).
     linked_crates: AVec<'static, (CrateItemKey, usize)>,
-    /// `Probe::UnreadTrait` fact row for every linked crate, probed once per body.
+    /// First 16 bytes of each linked crate's key, aligned 1:1 with `linked_crates`, for O(K)
+    /// per-body `TableRead::Impls` replay without touching `TableSet`.
+    krate_bytes: AVec<'static, [u8; 16]>,
+    /// Bitmask of linked crates with index `< 64` (memoized once per `BucketIndex`).
+    linked_mask: u64,
+    /// `Probe::UnreadTrait` fact row for every linked crate, probed once per stretch.
     all_unread_reads: AVec<'static, BucketRead>,
     /// Per trait (keyed by checker `ItemKey`), the linked crates whose `NoImplsOf` filter may
-    /// hold the trait, plus the `Probe::Trait` fact row for every linked crate.
+    /// hold the trait, its 16-byte `Probe::Trait` cell for replay, plus the `Probe::Trait`
+    /// fact row for every linked crate.
     trait_any_filter: HashMap<ItemKey, TraitAnyFilter, Alloc<'static>>,
 }
 
 struct TraitAnyFilter {
+    probe_cell: [u8; 16],
     crates: AVec<'static, CrateItemKey>,
     indexes: AVec<'static, usize>,
     reads: AVec<'static, BucketRead>,
@@ -1605,45 +1613,189 @@ fn read_no_impls_of<'a>(tables: &'a TableSet<'_>, krate: CrateItemKey) -> Result
 }
 
 impl BucketIndex {
-    /// Initializes [`BucketIndex::tables_cache`] on the first `Home::Any` trait question:
-    /// records `NameCell::Root` once per crate (via [`BucketIndex::crate_linked`]) and
-    /// `Probe::UnreadTrait` once per linked crate.
-    fn ensure_tables_cache<'n, S: NamesSource<'n>>(&mut self, names: S, tables: &TableSet<'_>, alloc: Alloc<'static>) -> Result<(), TablesReadError> {
-        if self.tables_cache.is_some() {
-            return Ok(());
-        }
-        let n = self.crate_state.len();
-        let mut linked_crates = AVec::with_capacity_in(n, alloc);
-        for krate in 0..n {
-            if !self.crate_linked(names, krate) {
-                continue;
+    /// Replays `names.incoherent_crates()` once per body when stretch-reused.
+    fn replay_incoherent<'n, S: NamesSource<'n>>(&mut self, names: S) {
+        if let Some(replay) = self.body_replay.as_mut()
+            && !replay.incoherent_recorded
+        {
+            replay.incoherent_recorded = true;
+            if names.incoherent_crates().is_none() {
+                names.gap("which crates may write an incoherent inherent impl (the records were named no lang crates: `Records::name_lang_crates`)", None);
             }
-            let key = names.crate_key(krate).ok_or(TablesReadError::NoCrateKey { krate })?;
-            linked_crates.push((key, krate));
         }
-        let mut all_unread_reads = AVec::with_capacity_in(linked_crates.len(), alloc);
-        let probes = self.table_reads.get_or_insert_with(|| BucketReadUnion::new(alloc));
-        let unread_id = probes.id(u128::from_be_bytes(ProbeName::UNREAD.cell));
-        tables.with_any_unread(&linked_crates, |krate_ids, cached_reads| {
-            for (&(_, krate), &(_, krate_bytes)) in linked_crates.iter().zip(krate_ids.iter()) {
+    }
+
+    /// Replays `names.proc_macro(krate)` (`NameCell::Root`) once per body/crate when stretch-reused.
+    fn replay_root<'n, S: NamesSource<'n>>(&mut self, names: S, krate: usize) {
+        if self.body_replay.as_mut().is_some_and(|r| r.mark_root(krate)) {
+            let _ = names.proc_macro(krate);
+        }
+    }
+
+    /// Replays per-body `NameCell::Root` (`0..n`) and `Probe::UnreadTrait` reads associated with
+    /// [`BucketIndex::tables_cache`], at most once per body. No-op when not stretch-reused.
+    fn replay_tables_cache_reads<'n, S: NamesSource<'n>>(&mut self, names: S, work_alloc: Alloc<'static>) {
+        let n = self.crate_state.len();
+        if self.body_replay.as_ref().is_some_and(|r| !r.all_roots_recorded) {
+            for krate in 0..n {
+                self.replay_root(names, krate);
+            }
+            if let Some(r) = self.body_replay.as_mut() {
+                r.all_roots_recorded = true;
+            }
+        }
+        let need_unread = self.body_replay.as_mut().is_some_and(|r| {
+            if r.unread_recorded {
+                false
+            } else {
+                r.unread_recorded = true;
+                true
+            }
+        });
+        if need_unread
+            && let Some(cache) = self.tables_cache.as_ref()
+        {
+            let probes = self.table_reads.get_or_insert_with(|| BucketReadUnion::new(work_alloc));
+            let unread_id = probes.id(u128::from_be_bytes(ProbeName::UNREAD.cell));
+            for (&(_, krate), &krate_bytes) in cache.linked_crates.iter().zip(cache.krate_bytes.iter()) {
                 if probes.mark(krate, unread_id) {
                     names.impls_read(TableRead::Impls { krate: krate_bytes, bucket: ProbeName::UNREAD.cell });
                 }
             }
+        }
+    }
+
+    /// Replays per-body `TablesCache` and `Probe::Trait` reads for `trait_`, at most once per
+    /// body/trait. No-op when not stretch-reused.
+    fn replay_trait_any_filter_reads<'n, S: NamesSource<'n>>(&mut self, names: S, trait_: ItemKey, work_alloc: Alloc<'static>) {
+        self.replay_tables_cache_reads(names, work_alloc);
+        let need_trait = self.body_replay.as_mut().is_some_and(|r| r.any_traits_recorded.insert(trait_));
+        if !need_trait {
+            return;
+        }
+        let Some(cache) = self.tables_cache.as_ref() else { return };
+        let Some(entry) = cache.trait_any_filter.get(&trait_) else { return };
+        let probe_cell = entry.probe_cell;
+        let probes = self.table_reads.get_or_insert_with(|| BucketReadUnion::new(work_alloc));
+        let probe_id = probes.id(u128::from_be_bytes(probe_cell));
+        for (&(_, krate), &krate_bytes) in cache.linked_crates.iter().zip(cache.krate_bytes.iter()) {
+            if probes.mark(krate, probe_id) {
+                names.impls_read(TableRead::Impls { krate: krate_bytes, bucket: probe_cell });
+            }
+        }
+    }
+
+    /// Replays every `NamesSource` / `Recorder` read recorded for a previously admitted question
+    /// in O(K) with zero `TableSet` lookups, zero decoding, zero `ix.take` inserts, and zero
+    /// sorting (rule 21).
+    fn replay_cached_question<'n, S: NamesSource<'n>>(&mut self, names: S, ask: Ask, work_alloc: Alloc<'static>) {
+        if self.body_replay.is_none() {
+            return;
+        }
+        let (uses_any_filter, trait_for_filter, used_incoherent) = match ask {
+            Ask::Trait(t, shape) => match self.indexed.trait_reads.get(&(t, shape)) {
+                Some(entry) => (entry.uses_any_filter, Some(t), entry.replay.used_incoherent),
+                None => return,
+            },
+            Ask::Inherent(shape) => match self.indexed.inherent_reads.get(&shape) {
+                Some(entry) => (false, None, entry.replay.used_incoherent),
+                None => return,
+            },
+        };
+        if used_incoherent {
+            self.replay_incoherent(names);
+        }
+        if uses_any_filter
+            && let Some(t) = trait_for_filter
+        {
+            self.replay_trait_any_filter_reads(names, t, work_alloc);
+        }
+        let replay = match ask {
+            Ask::Trait(t, shape) => match self.indexed.trait_reads.get(&(t, shape)) {
+                Some(entry) => &entry.replay,
+                None => return,
+            },
+            Ask::Inherent(shape) => match self.indexed.inherent_reads.get(&shape) {
+                Some(entry) => &entry.replay,
+                None => return,
+            },
+        };
+        if let Some(body) = self.body_replay.as_mut() {
+            for &krate in replay.root_crates.iter() {
+                if body.mark_root(krate) {
+                    let _ = names.proc_macro(krate);
+                }
+            }
+        }
+        for &krate in replay.incoherent_checked_crates.iter() {
+            let _ = names.may_write_incoherent(krate);
+        }
+        if !replay.cells.is_empty() {
+            let probes = self.table_reads.get_or_insert_with(|| BucketReadUnion::new(work_alloc));
+            for &(krate_idx, krate_bytes, cell_bytes) in replay.cells.iter() {
+                let id = probes.id(u128::from_be_bytes(cell_bytes));
+                if probes.mark(krate_idx, id) {
+                    names.impls_read(TableRead::Impls { krate: krate_bytes, bucket: cell_bytes });
+                }
+            }
+        }
+    }
+
+    /// Initializes [`BucketIndex::tables_cache`] in `self.alloc` (`HEADS_STRETCH_FRAME` under
+    /// stretch reuse) on the first `Home::Any` trait question, and replays per-body
+    /// `NameCell::Root` (`0..n`) + `Probe::UnreadTrait` reads on subsequent bodies in the stretch.
+    fn ensure_tables_cache<'n, S: NamesSource<'n>>(&mut self, names: S, tables: &TableSet<'_>, alloc: Alloc<'static>) -> Result<(), TablesReadError> {
+        if self.tables_cache.is_some() {
+            self.replay_tables_cache_reads(names, alloc);
+            return Ok(());
+        }
+        let cache_alloc = self.alloc;
+        let n = self.crate_state.len();
+        let mut linked_crates = AVec::with_capacity_in(n, cache_alloc);
+        let mut linked_mask = 0u64;
+        for krate in 0..n {
+            if !self.crate_linked(names, krate) {
+                continue;
+            }
+            if krate < 64 {
+                linked_mask |= 1u64 << krate;
+            }
+            let key = names.crate_key(krate).ok_or(TablesReadError::NoCrateKey { krate })?;
+            linked_crates.push((key, krate));
+        }
+        if let Some(r) = self.body_replay.as_mut() {
+            r.all_roots_recorded = true;
+        }
+        let mut krate_bytes = AVec::with_capacity_in(linked_crates.len(), cache_alloc);
+        let mut all_unread_reads = AVec::with_capacity_in(linked_crates.len(), cache_alloc);
+        let probes = self.table_reads.get_or_insert_with(|| BucketReadUnion::new(alloc));
+        let unread_id = probes.id(u128::from_be_bytes(ProbeName::UNREAD.cell));
+        tables.with_any_unread(&linked_crates, |krate_ids, cached_reads| {
+            for (&(_, krate), &(_, bytes)) in linked_crates.iter().zip(krate_ids.iter()) {
+                krate_bytes.push(bytes);
+                if probes.mark(krate, unread_id) {
+                    names.impls_read(TableRead::Impls { krate: bytes, bucket: ProbeName::UNREAD.cell });
+                }
+            }
             all_unread_reads.extend_from_slice(cached_reads);
         })?;
+        if let Some(r) = self.body_replay.as_mut() {
+            r.unread_recorded = true;
+        }
         self.tables_cache = Some(TablesCache {
-            alloc,
+            alloc: cache_alloc,
             linked_crates,
+            krate_bytes,
+            linked_mask,
             all_unread_reads,
-            trait_any_filter: HashMap::new_in(alloc),
+            trait_any_filter: HashMap::new_in(cache_alloc),
         });
         Ok(())
     }
 
-    /// Ensures `trait_any_filter` holds `trait_`, probing `NoImplsOf::may_hold_trait(lib_trait)`
-    /// once across all linked crates (via `TableSet`'s stretch-level inverted index) and recording
-    /// `Probe::Trait(lib_trait)` into `names`.
+    /// Ensures `trait_any_filter` holds `trait_` (in `cache.alloc` = `HEADS_STRETCH_FRAME` under
+    /// stretch reuse), probing `NoImplsOf::may_hold_trait(lib_trait)` once across all linked
+    /// crates and replaying `Probe::Trait(lib_trait)` once per body/trait into `names`.
     fn ensure_trait_any_filter<'n, S: NamesSource<'n>>(
         &mut self,
         names: S,
@@ -1653,12 +1805,13 @@ impl BucketIndex {
         alloc: Alloc<'static>,
     ) -> Result<(), TablesReadError> {
         self.ensure_tables_cache(names, tables, alloc)?;
-        let Some(cache) = self.tables_cache.as_mut() else { return Ok(()) };
-        if cache.trait_any_filter.contains_key(&trait_) {
+        if self.tables_cache.as_ref().is_some_and(|c| c.trait_any_filter.contains_key(&trait_)) {
+            self.replay_trait_any_filter_reads(names, trait_, alloc);
             return Ok(());
         }
+        let Some(cache) = self.tables_cache.as_mut() else { return Ok(()) };
         let cache_alloc = cache.alloc;
-        let probes = self.table_reads.get_or_insert_with(|| BucketReadUnion::new(cache_alloc));
+        let probes = self.table_reads.get_or_insert_with(|| BucketReadUnion::new(alloc));
         let entry = tables.with_any_trait(&cache.linked_crates, lib_trait, |krate_ids, name, cached_crates, cached_indexes, cached_reads| {
             let probe_id = probes.id(u128::from_be_bytes(name.cell));
             for (&(_, krate), &(_, krate_bytes)) in cache.linked_crates.iter().zip(krate_ids.iter()) {
@@ -1672,30 +1825,50 @@ impl BucketIndex {
             indexes.extend_from_slice(cached_indexes);
             let mut reads = AVec::with_capacity_in(cached_reads.len(), cache_alloc);
             reads.extend_from_slice(cached_reads);
-            TraitAnyFilter { crates, indexes, reads }
+            TraitAnyFilter { probe_cell: name.cell, crates, indexes, reads }
         })?;
         cache.trait_any_filter.insert(trait_, entry);
+        if let Some(r) = self.body_replay.as_mut() {
+            r.any_traits_recorded.insert(trait_);
+        }
         Ok(())
     }
 
     /// Files what the question `ask` at `home` can be answered from, from the impl tables
     /// `tables` (module docs): the crates `home` admits, as [`Buckets::admit_asked`] chooses
     /// them, each asked through blaze-impls' lookups at every shape `ask`'s stands for. A
-    /// question asked before is not asked again. Returns how many rows this call filed.
+    /// question asked before is not asked again; under stretch reuse its exact `Recorder` reads
+    /// are replayed in O(K) via [`Self::replay_cached_question`]. Returns how many rows this call
+    /// filed.
     pub fn admit_tables<'n, S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, home: Homes, ask: Ask, tables: &TableSet<'_>, alloc: Alloc<'static>) -> Result<usize, AdmitError> {
         let asked = match ask {
             Ask::Trait(t, shape) => self.indexed.trait_reads.contains_key(&(t, shape)),
             Ask::Inherent(shape) => self.indexed.inherent_reads.contains_key(&shape),
         };
         if asked {
+            self.replay_cached_question(names, ask, alloc);
             return Ok(0);
         }
         let Homes { all, bare, blanket, local: _ } = home;
-        let mut reads: AVec<'static, BucketRead> = AVec::new_in(self.indexed.alloc);
+        let record_replay = self.body_replay.is_some();
+        let persistent = self.indexed.alloc;
+        // Under stretch reuse, build and deduplicate temporary lists in `alloc` (`BODY_SCRATCH`)
+        // before copying exact-sized slices into `persistent` (`HEADS_STRETCH_FRAME`) so bump
+        // vector growth wastes zero bytes in the stretch frame.
+        let mut reads: AVec<'static, BucketRead> = AVec::new_in(if record_replay { alloc } else { persistent });
+        let mut replay_cells: AVec<'static, (usize, [u8; 16], [u8; 16])> = AVec::new_in(alloc);
+        let mut replay_roots: AVec<'static, usize> = AVec::new_in(alloc);
+        let mut replay_incoherent_checked: AVec<'static, usize> = AVec::new_in(alloc);
+        let mut used_incoherent = false;
         if [all, bare, blanket].contains(&Home::Incoherent) {
+            used_incoherent = true;
             if let Some(digest) = self.indexed.incoherent {
+                self.replay_incoherent(names);
                 reads.push(BucketRead { krate: 0, bucket: INCOHERENT_FACT, answer: digest });
             } else {
+                if let Some(body) = self.body_replay.as_mut() {
+                    body.incoherent_recorded = true;
+                }
                 match names.incoherent_crates() {
                     Some((crates, digest)) => {
                         for krate in 0..self.crate_state.len() {
@@ -1721,7 +1894,7 @@ impl BucketIndex {
             Some(t) => Some(keys.library_in(names, t).ok_or(ImplQuestionError::NoLibraryKey { of: "the trait an impl question is about", key: t })?),
             None => None,
         };
-        // When `home` admits all linked crates for a trait question, share the per-body
+        // When `home` admits all linked crates for a trait question, share the stretch
         // `NoImplsOf` precheck across shapes so `candidates_in` only visits matching holders.
         let uses_any_filter = matches!((trait_, lib_trait), (Some(_), Some(_))) && [all, bare, blanket].contains(&Home::Any);
         let mut crates: AVec<'static, CrateItemKey> = AVec::new_in(alloc);
@@ -1735,19 +1908,80 @@ impl BucketIndex {
                 indexes.extend_from_slice(&entry.indexes);
             }
         } else {
-            // The crates asked, in index order: those `home` admits that the program links.
-            for krate in 0..self.crate_state.len() {
-                if !(self.admits(all, krate) || self.admits(bare, krate) || self.admits(blanket, krate)) {
-                    continue;
+            // Fast path when all homes are narrow `Home::In(..)`: at most 6 distinct crate indices,
+            // avoiding scanning all crates (48..1100) on every 1-param trait or inherent lookup.
+            let homes = [all, bare, blanket];
+            let all_narrow = homes.iter().all(|h| matches!(h, Home::In(..)));
+            if all_narrow {
+                let mut cand = [usize::MAX; 6];
+                let mut len = 0usize;
+                for h in homes {
+                    if let Home::In(a, b) = h {
+                        if let Some(slot) = cand.get_mut(len) {
+                            *slot = a;
+                            len += 1;
+                        }
+                        if let Some(b) = b
+                            && let Some(slot) = cand.get_mut(len)
+                        {
+                            *slot = b;
+                            len += 1;
+                        }
+                    }
                 }
-                if !self.crate_linked(names, krate) {
-                    continue;
+                if let Some(slice) = cand.get_mut(..len) {
+                    slice.sort_unstable();
+                    let mut prev: Option<usize> = None;
+                    for &krate in slice.iter() {
+                        if prev == Some(krate) || krate >= self.crate_state.len() {
+                            continue;
+                        }
+                        prev = Some(krate);
+                        if record_replay {
+                            replay_roots.push(krate);
+                        }
+                        let cached_mask = self.tables_cache.as_ref().map(|c| c.linked_mask);
+                        let linked = match cached_mask {
+                            Some(mask) if krate < 64 => {
+                                self.replay_root(names, krate);
+                                (mask & (1u64 << krate)) != 0
+                            }
+                            _ => self.crate_linked(names, krate),
+                        };
+                        if !linked {
+                            continue;
+                        }
+                        let key = names.crate_key(krate).ok_or(TablesReadError::NoCrateKey { krate })?;
+                        crates.push(key);
+                        indexes.push(krate);
+                    }
                 }
-                // Never skipped without a word: a crate the home admits whose tables are not asked
-                // would leave its impls out of the answer unseen.
-                let key = names.crate_key(krate).ok_or(TablesReadError::NoCrateKey { krate })?;
-                crates.push(key);
-                indexes.push(krate);
+            } else {
+                // The crates asked, in index order: those `home` admits that the program links.
+                for krate in 0..self.crate_state.len() {
+                    if !(self.admits(all, krate) || self.admits(bare, krate) || self.admits(blanket, krate)) {
+                        continue;
+                    }
+                    if record_replay {
+                        replay_roots.push(krate);
+                    }
+                    let cached_mask = self.tables_cache.as_ref().map(|c| c.linked_mask);
+                    let linked = match cached_mask {
+                        Some(mask) if krate < 64 => {
+                            self.replay_root(names, krate);
+                            (mask & (1u64 << krate)) != 0
+                        }
+                        _ => self.crate_linked(names, krate),
+                    };
+                    if !linked {
+                        continue;
+                    }
+                    // Never skipped without a word: a crate the home admits whose tables are not asked
+                    // would leave its impls out of the answer unseen.
+                    let key = names.crate_key(krate).ok_or(TablesReadError::NoCrateKey { krate })?;
+                    crates.push(key);
+                    indexes.push(krate);
+                }
             }
         }
         let mut filed = 0usize;
@@ -1766,6 +2000,7 @@ impl BucketIndex {
             let ix = RefCell::new(&mut *self);
             let lookups = Cell::new(0u32);
             let rows = RefCell::new(&mut reads);
+            let cells_log = RefCell::new(&mut replay_cells);
             let note = |holder: usize, slot: usize, read: ImplRead| {
                 let row = match read {
                     ImplRead::Filter { krate, probe, may_hold } => {
@@ -1782,8 +2017,12 @@ impl BucketIndex {
                             (probes.id(u128::from_be_bytes(name.cell)), name)
                         });
                         let krate = first16(krate.0);
+                        let krate_bytes = krate.to_be_bytes();
+                        if record_replay {
+                            cells_log.borrow_mut().push((indexes[holder], krate_bytes, name.cell));
+                        }
                         if probes.mark(indexes[holder], id) {
-                            names.impls_read(TableRead::Impls { krate: krate.to_be_bytes(), bucket: name.cell });
+                            names.impls_read(TableRead::Impls { krate: krate_bytes, bucket: name.cell });
                         }
                         BucketRead { krate, bucket: name.fact, answer: u64::from(may_hold) }
                     }
@@ -1818,6 +2057,9 @@ impl BucketIndex {
                     found_at
                 };
                 let filing = filing_of(names, &row)?;
+                if record_replay && matches!(filing.path_self, Some(PathSelf::Inherent)) {
+                    replay_incoherent_checked.push(indexes[at]);
+                }
                 ix.borrow_mut().take(names, indexes[at], filing);
                 filed += 1;
             }
@@ -1836,12 +2078,31 @@ impl BucketIndex {
         self.indexed.from_index += filed as u32;
         reads.sort_unstable();
         reads.dedup();
+        let (own, replay) = if record_replay {
+            let mut own = AVec::with_capacity_in(reads.len(), persistent);
+            own.extend_from_slice(&reads);
+            replay_cells.sort_unstable();
+            replay_cells.dedup();
+            let mut cells = AVec::with_capacity_in(replay_cells.len(), persistent);
+            cells.extend_from_slice(&replay_cells);
+            replay_roots.sort_unstable();
+            replay_roots.dedup();
+            let mut root_crates = AVec::with_capacity_in(replay_roots.len(), persistent);
+            root_crates.extend_from_slice(&replay_roots);
+            replay_incoherent_checked.sort_unstable();
+            replay_incoherent_checked.dedup();
+            let mut incoherent_checked_crates = AVec::with_capacity_in(replay_incoherent_checked.len(), persistent);
+            incoherent_checked_crates.extend_from_slice(&replay_incoherent_checked);
+            (own, asked::ImplsCellReplay { cells, root_crates, incoherent_checked_crates, used_incoherent })
+        } else {
+            (reads, asked::ImplsCellReplay::empty_in(persistent))
+        };
         match ask {
             Ask::Trait(t, shape) => {
-                self.indexed.trait_reads.insert((t, shape), asked::TraitReads { own: reads, uses_any_filter });
+                self.indexed.trait_reads.insert((t, shape), asked::TraitReads { own, uses_any_filter, replay });
             }
             Ask::Inherent(shape) => {
-                self.indexed.inherent_reads.insert(shape, reads);
+                self.indexed.inherent_reads.insert(shape, asked::InherentReads { own, replay });
             }
         }
         Ok(filed)

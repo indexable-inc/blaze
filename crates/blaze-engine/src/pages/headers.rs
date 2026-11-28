@@ -60,12 +60,24 @@ pub struct HeaderShardBuilt<'a> {
     index: usize,
     key: Key,
     bytes: SVec<'a, u8>,
+    crc: Option<u32>,
     changed: bool,
 }
 
 impl HeaderShardJob<'_, '_, '_> {
     /// Linearly merge `base` with `changes` into one header shard and compute its content key.
     pub fn run<'a>(&self, alloc: SharedAlloc<'a>) -> Result<HeaderShardBuilt<'a>, PagesError> {
+        self.run_with_crc(alloc, None::<fn(&[u8; 32], &[u8]) -> u32>)
+    }
+
+    /// [`HeaderShardJob::run`] with an optional caller-supplied record checksum function
+    /// `crc_fn(&key_bytes, &shard_bytes)` evaluated on the worker thread while `table` bytes are
+    /// hot in cache (zero extra crate dependencies in `blaze-engine`).
+    pub fn run_with_crc<'a, C: Fn(&[u8; 32], &[u8]) -> u32>(
+        &self,
+        alloc: SharedAlloc<'a>,
+        crc_fn: Option<C>,
+    ) -> Result<HeaderShardBuilt<'a>, PagesError> {
         let index = self.index;
         let page = u32::try_from(index).unwrap_or(ROOT_PAGE);
         let has_payload = shard_full(index);
@@ -156,7 +168,7 @@ impl HeaderShardJob<'_, '_, '_> {
         emit_base_run(&mut table, &mut payload, bi, base_count)?;
         let count = u32::try_from((table.len() - 9) / ENTRY).map_err(|_| PagesError::Count { page, count: u32::MAX })?;
         if count == 0 {
-            return Ok(HeaderShardBuilt { index, key: Key::default(), bytes: SVec::new_in(alloc), changed: false });
+            return Ok(HeaderShardBuilt { index, key: Key::default(), bytes: SVec::new_in(alloc), crc: None, changed: false });
         }
         if let Some(count_slot) = table.get_mut(5..9) {
             count_slot.copy_from_slice(&count.to_le_bytes());
@@ -166,8 +178,9 @@ impl HeaderShardJob<'_, '_, '_> {
         }
         let key = content_key(&table);
         let changed = key != self.old_key;
+        let crc = if changed { crc_fn.map(|f| f(&key.0.0, &table)) } else { None };
         let bytes = if changed { table } else { SVec::new_in(alloc) };
-        Ok(HeaderShardBuilt { index, key, bytes, changed })
+        Ok(HeaderShardBuilt { index, key, bytes, crc, changed })
     }
 }
 
@@ -323,72 +336,98 @@ impl HeaderPages {
         get: impl FnMut(usize) -> Result<Option<&'b IndexedHeaders<'b>>, PagesError>,
         alloc: SharedAlloc<'a>,
     ) -> Result<(Self, SVec<'a, (Key, SVec<'a, u8>)>), PagesError> {
-        Self::encode_with(kept, last, get, alloc, |jobs| {
+        let (next, puts_with_crc) = Self::encode_with(kept, last, get, alloc, |jobs| {
             let mut out = SVec::with_capacity_in(jobs.len(), alloc);
             for job in jobs {
                 out.push(job.run(alloc));
             }
             out
-        })
+        })?;
+        let mut puts = SVec::with_capacity_in(puts_with_crc.len(), alloc);
+        for (key, bytes, _) in puts_with_crc {
+            puts.push((key, bytes));
+        }
+        Ok((next, puts))
     }
 
     /// [`HeaderPages::encode`] with a caller-supplied executor for independent
-    /// [`HeaderShardJob`]s so a multi-threaded driver can merge and BLAKE3-hash changed shards in
-    /// parallel while keeping this crate sans-IO and deterministic.
+    /// [`HeaderShardJob`]s so a multi-threaded driver can merge, BLAKE3-hash, and CRC-32C-checksum
+    /// changed shards in parallel while keeping this crate sans-IO and deterministic.
     pub fn encode_with<'b, 'a, F>(
         kept: &Kept<'_>, last: Option<&HeaderPages>,
         mut get: impl FnMut(usize) -> Result<Option<&'b IndexedHeaders<'b>>, PagesError>,
         alloc: SharedAlloc<'a>,
         run_shards: F,
-    ) -> Result<(Self, SVec<'a, (Key, SVec<'a, u8>)>), PagesError>
+    ) -> Result<(Self, SVec<'a, (Key, SVec<'a, u8>, Option<u32>)>), PagesError>
     where
         F: FnOnce(&[HeaderShardJob<'_, '_, '_>]) -> SVec<'a, Result<HeaderShardBuilt<'a>, PagesError>>,
     {
         let work = kept.answer.work();
         if work.is_some() && last.is_none() { return Err(PagesError::Base { serial: kept.answer.serial }); }
-        let mut names: [SVec<'a, Name>; Self::COUNT] = core::array::from_fn(|_| Vec::new_in(alloc));
-        let mut select = |name: &Name| {
-            if let Some(index) = Self::slot(*name) { names[index].push(*name); }
-        };
-        if let Some(work) = work {
-            work.rows.keys().for_each(&mut select);
-            kept.causes.keys().for_each(&mut select);
-        } else {
-            kept.answer.rows.keys().for_each(select);
-        }
         let mut next = match (work, last) {
             (Some(_), Some(last)) => last.clone(),
             _ => Self::default(),
         };
         let mut jobs: SVec<'_, HeaderShardJob<'_, '_, '_>> = SVec::with_capacity_in(Self::COUNT, alloc);
-        for (index, mut shard_names) in names.into_iter().enumerate() {
-            if shard_names.is_empty() { continue; }
-            let old_key = last.map_or(Key::default(), |last| last.keys.get(index).copied().unwrap_or_default());
-            let base = if work.is_some() && old_key != Key::default() {
-                let page = u32::try_from(index).unwrap_or(ROOT_PAGE);
-                let base = get(index)?.ok_or(PagesError::Missing { page, key: old_key })?;
-                if base.key != old_key { return Err(PagesError::Digest { page, want: old_key, got: base.key }); }
-                if base.index != index { return Err(PagesError::Magic { page }); }
-                Some(base)
-            } else {
-                None
+        if let Some(work) = work {
+            let mut names: [SVec<'a, Name>; Self::COUNT] = core::array::from_fn(|_| Vec::new_in(alloc));
+            let mut select = |name: &Name| {
+                if let Some(index) = Self::slot(*name) { names[index].push(*name); }
             };
-            shard_names.sort_unstable();
-            shard_names.dedup();
-            let mut changes = SVec::with_capacity_in(shard_names.len(), alloc);
-            for name in shard_names {
-                match work {
-                    Some(work) => match work.rows.get(&name) {
+            work.rows.keys().for_each(&mut select);
+            kept.causes.keys().for_each(&mut select);
+            for (index, mut shard_names) in names.into_iter().enumerate() {
+                if shard_names.is_empty() { continue; }
+                let old_key = last.map_or(Key::default(), |last| last.keys.get(index).copied().unwrap_or_default());
+                let base = if old_key != Key::default() {
+                    let page = u32::try_from(index).unwrap_or(ROOT_PAGE);
+                    let base = get(index)?.ok_or(PagesError::Missing { page, key: old_key })?;
+                    if base.key != old_key { return Err(PagesError::Digest { page, want: old_key, got: base.key }); }
+                    if base.index != index { return Err(PagesError::Magic { page }); }
+                    Some(base)
+                } else {
+                    None
+                };
+                shard_names.sort_unstable();
+                shard_names.dedup();
+                let mut changes = SVec::with_capacity_in(shard_names.len(), alloc);
+                for name in shard_names {
+                    match work.rows.get(&name) {
                         Some(Some(row)) => changes.push(HeaderChange::Set { name, row, record: kept.records.get(&name).copied() }),
                         Some(None) => changes.push(HeaderChange::Remove(name)),
                         None => changes.push(HeaderChange::RecordOnly { name, record: kept.records.get(&name).copied() }),
-                    },
-                    None => if let Some(row) = kept.answer.rows.get(&name) {
-                        changes.push(HeaderChange::Set { name, row, record: kept.records.get(&name).copied() });
-                    },
+                    }
                 }
+                jobs.push(HeaderShardJob { index, old_key, base, changes });
             }
-            jobs.push(HeaderShardJob { index, old_key, base, changes });
+        } else {
+            // Cold fast path (`work.is_none()`): `kept.answer.rows` and `kept.records` are both
+            // strictly ascending `BTreeMap<Name, _>`, so one linear two-pointer walk populates
+            // every shard's `HeaderChange::Set` list already sorted and deduplicated with zero
+            // `shard_names` vecs, zero sorts, and zero B-tree point lookups (`O(N + |records|)`
+            // instead of `O(N log N)`).
+            let mut shard_changes: [SVec<'a, HeaderChange<'_>>; Self::COUNT] = core::array::from_fn(|_| Vec::new_in(alloc));
+            let mut rec_iter = kept.records.iter();
+            let mut cur_rec = rec_iter.next();
+            for (&name, row) in kept.answer.rows.iter() {
+                let Some(index) = Self::slot(name) else { continue };
+                while let Some((&rec_name, _)) = cur_rec && rec_name < name {
+                    cur_rec = rec_iter.next();
+                }
+                let record = match cur_rec {
+                    Some((&rec_name, &key)) if rec_name == name => {
+                        cur_rec = rec_iter.next();
+                        Some(key)
+                    }
+                    _ => None,
+                };
+                shard_changes[index].push(HeaderChange::Set { name, row, record });
+            }
+            for (index, changes) in shard_changes.into_iter().enumerate() {
+                if changes.is_empty() { continue; }
+                let old_key = last.map_or(Key::default(), |last| last.keys.get(index).copied().unwrap_or_default());
+                jobs.push(HeaderShardJob { index, old_key, base: None, changes });
+            }
         }
         let built = run_shards(&jobs);
         let mut puts = SVec::with_capacity_in(built.len(), alloc);
@@ -398,7 +437,7 @@ impl HeaderPages {
                 *slot = one.key;
             }
             if one.changed {
-                puts.push((one.key, one.bytes));
+                puts.push((one.key, one.bytes, one.crc));
             }
         }
         Ok((next, puts))
@@ -463,13 +502,18 @@ impl Headers {
         get: impl FnMut(usize) -> Result<Option<&'b IndexedHeaders<'b>>, PagesError>,
         alloc: SharedAlloc<'a>,
     ) -> Result<(Headers, SVec<'a, (Key, SVec<'a, u8>)>), PagesError> {
-        Self::after_with(last, kept, writer, serial, plant, get, alloc, |jobs| {
+        let (headers, puts_with_crc) = Self::after_with(last, kept, writer, serial, plant, get, alloc, |jobs| {
             let mut out = SVec::with_capacity_in(jobs.len(), alloc);
             for job in jobs {
                 out.push(job.run(alloc));
             }
             out
-        })
+        })?;
+        let mut puts = SVec::with_capacity_in(puts_with_crc.len(), alloc);
+        for (key, bytes, _) in puts_with_crc {
+            puts.push((key, bytes));
+        }
+        Ok((headers, puts))
     }
 
     /// [`Headers::after`] with a caller-supplied executor for independent [`HeaderShardJob`]s.
@@ -482,7 +526,7 @@ impl Headers {
         get: impl FnMut(usize) -> Result<Option<&'b IndexedHeaders<'b>>, PagesError>,
         alloc: SharedAlloc<'a>,
         run_shards: F,
-    ) -> Result<(Headers, SVec<'a, (Key, SVec<'a, u8>)>), PagesError>
+    ) -> Result<(Headers, SVec<'a, (Key, SVec<'a, u8>, Option<u32>)>), PagesError>
     where
         F: FnOnce(&[HeaderShardJob<'_, '_, '_>]) -> SVec<'a, Result<HeaderShardBuilt<'a>, PagesError>>,
     {
@@ -558,4 +602,142 @@ fn put_header(table: &mut SVec<'_, u8>, name: Name, header: Header, start: usize
         table.extend_from_slice(&offset.to_le_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cold_fast_path_tests {
+    use super::*;
+
+    /// Reference slow path (collect names per shard -> sort/dedup -> B-tree `rows.get`/`records.get`)
+    /// to verify bit-identical parity with the cold linear two-pointer fast path in
+    /// [`HeaderPages::encode_with`].
+    fn encode_cold_reference<'a>(
+        kept: &Kept<'_>,
+        last: Option<&HeaderPages>,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<(HeaderPages, SVec<'a, (Key, SVec<'a, u8>)>), PagesError> {
+        let mut names: [SVec<'a, Name>; HeaderPages::COUNT] = core::array::from_fn(|_| Vec::new_in(alloc));
+        for name in kept.answer.rows.keys() {
+            if let Some(index) = HeaderPages::slot(*name) {
+                names[index].push(*name);
+            }
+        }
+        let mut next = HeaderPages::default();
+        let mut puts = SVec::with_capacity_in(HeaderPages::COUNT, alloc);
+        for (index, mut shard_names) in names.into_iter().enumerate() {
+            if shard_names.is_empty() {
+                continue;
+            }
+            let old_key = last.map_or(Key::default(), |l| l.keys.get(index).copied().unwrap_or_default());
+            shard_names.sort_unstable();
+            shard_names.dedup();
+            let mut changes = SVec::with_capacity_in(shard_names.len(), alloc);
+            for name in shard_names {
+                if let Some(row) = kept.answer.rows.get(&name) {
+                    changes.push(HeaderChange::Set { name, row, record: kept.records.get(&name).copied() });
+                }
+            }
+            let built = HeaderShardJob { index, old_key, base: None, changes }.run(alloc)?;
+            next.keys[built.index] = built.key;
+            if built.changed {
+                puts.push((built.key, built.bytes));
+            }
+        }
+        Ok((next, puts))
+    }
+
+    #[test]
+    fn cold_two_pointer_header_encode_is_bit_identical_to_reference_and_supports_crc() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut kept = Kept::new_in(alloc);
+        kept.answer.serial = Gen(9);
+        let kinds = [
+            Kind::Units,
+            Kind::UnitGraph,
+            Kind::Fetch,
+            Kind::FileItems,
+            Kind::Script,
+            Kind::Signature,
+            Kind::ImplBucket,
+            Kind::CrateScope,
+            Kind::BodyCheck, // skipped by HeaderPages::slot
+            Kind::Lint,      // skipped by HeaderPages::slot
+        ];
+        for i in 0..200u32 {
+            let kind = kinds[usize::try_from(i).unwrap_or(0) % kinds.len()];
+            let file = Name::new(Kind::FileItems, ContentId::of("hdr file", &(i % 12).to_le_bytes()));
+            let name = Name::new(kind, ContentId::of("hdr task", &i.to_le_bytes()));
+            let src = ContentId::of("hdr src", &i.to_le_bytes());
+            let out = ContentId::of("hdr out", &i.to_le_bytes());
+            let cell = Cell(*ContentId::of("hdr cell", &i.to_le_bytes()).0.first_chunk::<16>().unwrap_or(&[0; 16]));
+            let mut defines = Vec::new_in(alloc);
+            defines.push((cell, out));
+            kept.answer.rows.insert(name, Row {
+                key: Key(src),
+                phase: Phase::new(Stage::Names, 0),
+                file,
+                source: src,
+                out,
+                serial: Gen(9),
+                defines,
+                reads: Vec::new_in(alloc),
+                by_cell: Vec::new_in(alloc),
+                findings: i % 4,
+                inline: i % 11 == 0,
+                failed: i % 13 == 0,
+            });
+            // Only populate records for ~2/3 of rows, plus orphan records whose rows don't exist.
+            if i % 3 != 0 {
+                kept.records.insert(name, Key(ContentId::of("hdr rec", &i.to_le_bytes())));
+            }
+        }
+        for orphan in 500..520u32 {
+            let ghost = Name::new(Kind::Signature, ContentId::of("hdr ghost", &orphan.to_le_bytes()));
+            kept.records.insert(ghost, Key(ContentId::of("hdr ghost rec", &orphan.to_le_bytes())));
+        }
+
+        let (ref_pages, ref_puts) = encode_cold_reference(&kept, None, alloc).expect("reference");
+        let (fast_pages, fast_puts) = HeaderPages::encode(&kept, None, |_| Ok(None), alloc).expect("fast");
+        assert_eq!(ref_pages, fast_pages, "HeaderPages keys must match reference");
+        assert_eq!(ref_puts.len(), fast_puts.len());
+        for ((rk, rb), (fk, fb)) in ref_puts.iter().zip(fast_puts.iter()) {
+            assert_eq!(rk, fk);
+            assert_eq!(rb.as_slice(), fb.as_slice(), "cold header shard bytes must be bit-identical");
+        }
+        // Verify every produced shard passes full structural validation (`open_whole`).
+        for (index, &key) in fast_pages.keys.iter().enumerate() {
+            if key == Key::default() {
+                continue;
+            }
+            let (_, bytes) = fast_puts.iter().find(|(k, _)| *k == key).expect("shard bytes");
+            let sealed = Sealed::hashed(key, bytes.as_slice()).expect("sealed shard");
+            let opened = IndexedHeaders::open_whole(sealed, index).expect("open_whole");
+            assert_eq!(opened.key, key);
+        }
+
+        // Verify worker-computed CRC parity and `last: Some(...)` unchanged-shard skipping.
+        let synthetic_crc = |k: &[u8; 32], bytes: &[u8]| -> u32 {
+            let mut h = u32::from_le_bytes([k[0], k[1], k[2], k[3]]) ^ u32::try_from(bytes.len()).unwrap_or(0);
+            for &b in bytes {
+                h = h.rotate_left(3).wrapping_add(u32::from(b));
+            }
+            h
+        };
+        let (with_crc_pages, with_crc_puts) = HeaderPages::encode_with(&kept, None, |_| Ok(None), alloc, |jobs| {
+            let mut out = SVec::with_capacity_in(jobs.len(), alloc);
+            for job in jobs.iter().rev() {
+                out.push(job.run_with_crc(alloc, Some(synthetic_crc)));
+            }
+            out
+        })
+        .expect("encode_with crc");
+        assert_eq!(with_crc_pages, ref_pages);
+        assert_eq!(with_crc_puts.len(), ref_puts.len());
+        for (k, bytes, crc) in &with_crc_puts {
+            assert_eq!(*crc, Some(synthetic_crc(&k.0.0, bytes.as_slice())));
+        }
+        let (unchanged_pages, unchanged_puts) = HeaderPages::encode(&kept, Some(&fast_pages), |_| Ok(None), alloc).expect("unchanged");
+        assert_eq!(unchanged_pages, fast_pages);
+        assert!(unchanged_puts.is_empty(), "cold encode with identical `last` must emit zero shard puts");
+    }
 }

@@ -85,7 +85,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task, View};
 use blaze_ids::ContentId;
-use blaze_ladder::front2::buckets::{ImplShelf, file_impl_rows_chunk, finish_impl_tables, framed, impl_tables_name, impl_tables_out, impl_tables_task};
+use blaze_ladder::front2::buckets::{ImplShelf, TableSet, file_impl_rows_chunk, finish_impl_tables, framed, impl_tables_name, impl_tables_out, impl_tables_task};
 use blaze_ladder::front2::by_origin;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::keys::{MemberKind, checker_of, member_key_of};
@@ -332,6 +332,21 @@ impl crate::front_load::OpenByNeed for HeadsScopeRecords<'_, '_, '_, '_> {
         bump: blaze_own::Bump<'s>,
     ) -> Option<Result<blaze_scope::items_record::CurrentFile<'s>, blaze_scope::items_record::ItemsRecordError>> {
         self.lazy.pack_file_items(world_at, nfiles, file, expected_surface, edition, text, verify_digest, bump)
+    }
+
+    fn pack_file_items_with_cx<'s>(
+        &'s self,
+        cx: Option<&Cx>,
+        world_at: usize,
+        nfiles: usize,
+        file: u32,
+        expected_surface: ContentId,
+        edition: blaze_surface::Edition,
+        text: &'s str,
+        verify_digest: bool,
+        bump: blaze_own::Bump<'s>,
+    ) -> Option<Result<blaze_scope::items_record::CurrentFile<'s>, blaze_scope::items_record::ItemsRecordError>> {
+        self.lazy.pack_file_items_with_cx(cx, world_at, nfiles, file, expected_surface, edition, text, verify_digest, bump)
     }
 }
 
@@ -729,11 +744,25 @@ pub(crate) struct HeadsStage {
     /// that asks (a Heads phase, or a Bodies phase through [`HeadsStage::listings`]) and kept to
     /// the request's end, for every Heads job and every Bodies stretch.
     listings: Option<Listings>,
+    /// Human-readable labels (`entry_name`) for entered `Signature` tasks, sorted by `Name` after
+    /// each phase, so `profile.txt` can name `Heads` tasks instead of raw `Name` hex subjects.
+    task_labels: std::vec::Vec<(Name, &'static str), Global>,
 }
 
 impl HeadsStage {
     pub(crate) fn new(scope_reads: crate::engine_scope_reads::ScopeReadsAs) -> HeadsStage {
-        HeadsStage { made: std::vec::Vec::new_in(Global), refused: std::vec::Vec::new_in(Global), read_back: 0, freeze: HeadUnits::Each, units: UnitCounts::default(), scope_reads, head_sources: crate::engine_heads_once::Sources::Job, once_counts: crate::engine_heads_once::OnceCounts::default(), once_put_keys: None, jobs: HeadJobs::RULE, listings: None }
+        HeadsStage { made: std::vec::Vec::new_in(Global), refused: std::vec::Vec::new_in(Global), read_back: 0, freeze: HeadUnits::Each, units: UnitCounts::default(), scope_reads, head_sources: crate::engine_heads_once::Sources::Job, once_counts: crate::engine_heads_once::OnceCounts::default(), once_put_keys: None, jobs: HeadJobs::RULE, listings: None, task_labels: std::vec::Vec::new_in(Global) }
+    }
+
+    /// Writes a human-readable label for a `Kind::Signature` task (`entry_name`, e.g. `foo::Bar`),
+    /// returning `true` when known (mirrors `BodiesStage::task_label` for `engine_check.rs`).
+    #[allow(dead_code, reason = "hook for `engine_check.rs` task label printer")]
+    pub(crate) fn task_label(&self, name: Name, into: &mut dyn core::fmt::Write) -> bool {
+        self.task_labels
+            .binary_search_by_key(&name, |(n, _)| *n)
+            .ok()
+            .and_then(|at| self.task_labels.get(at))
+            .is_some_and(|(_, label)| into.write_str(label).is_ok())
     }
 
     /// Saves the summary counts and put keys from `HeadsOnce` right before `HeadsOnce` is dropped
@@ -917,7 +946,9 @@ impl HeadsStage {
         let mut subject_entries = SubjectEntries::new(at_phase);
         let mut phase_subjects: SVec<'p, Subject> = SVec::new_in(at_phase);
         let mut loaded_prefixes: SVec<'p, [u8; 8]> = SVec::new_in(at_phase);
-        let closed_worked = self.run_items(&cx, store, read, handles, kept, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap.as_ref(), heads_lazy, once, &mut by_path, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes)?;
+        let done_before_items = buffer.done.len();
+        let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap.as_ref(), heads_lazy, once, &mut by_path, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes)?;
+        let done_after_items = buffer.done.len();
         if tasks.is_empty() {
             return Ok(());
         }
@@ -1098,18 +1129,18 @@ impl HeadsStage {
         loop {
             let next_closed = closed_iter.peek().map(|((idx, _), _)| *idx);
             let next_rem = rem_iter.peek().map(|(idx, _)| *idx);
-            let (job, (made, ns)) = match (next_closed, next_rem) {
+            let (job, (made, ns), already_shelved) = match (next_closed, next_rem) {
                 (Some(c), Some(r)) if c <= r => {
                     let Some(((_, job), result)) = closed_iter.next() else { break };
-                    (job, (result.made, result.ns))
+                    (job, (result.made, result.ns), result.shelved)
                 }
                 (Some(_), None) => {
                     let Some(((_, job), result)) = closed_iter.next() else { break };
-                    (job, (result.made, result.ns))
+                    (job, (result.made, result.ns), result.shelved)
                 }
                 (_, Some(_)) => {
                     let Some((_, (job, result))) = rem_iter.next() else { break };
-                    (job, result)
+                    (job, result, false)
                 }
                 (None, None) => break,
             };
@@ -1135,7 +1166,7 @@ impl HeadsStage {
                     continue;
                 }
             };
-            if shelf.put_framed(job.krate, &one.payload).is_err() {
+            if !already_shelved && shelf.put_framed(job.krate, &one.payload).is_err() {
                 // The request's shelf, filled this request (its cap, its order): no cell, so owed.
                 refuse(task, "its tables could not be put on the request's shelf (front2 buckets/records.rs `ImplShelf::put_framed`)", &[], buffer);
                 continue;
@@ -1199,6 +1230,54 @@ impl HeadsStage {
             self.made.push(Made { name, out: one.out, reads: record_reads, payload: one.payload });
         }
         self.made.sort_unstable_by_key(|one| one.name);
+        // Any `Signature` task whose `OnceConsts` evaluated through `TableSet::paged` recorded
+        // `Kind::ImplBucket` reads; patch those reads with digests defined by same-phase
+        // `ImplBucket` tasks (including member crates built after `run_items`) so the engine merge
+        // never triggers a spurious wave-1 re-entry.
+        if done_after_items > done_before_items && buffer.done.len() > done_after_items {
+            let mut impl_dones: Option<blaze_hash::HashMap<Name, usize, SharedAlloc<'p>>> = None;
+            let (sig_slice, impl_slice) = buffer.done.split_at_mut(done_after_items);
+            for done in sig_slice[done_before_items..].iter_mut() {
+                if done.failed || !done.reads.iter().any(|(id, _)| id.of.kind == Kind::ImplBucket) {
+                    continue;
+                }
+                let index = impl_dones.get_or_insert_with(|| {
+                    let mut m = blaze_hash::HashMap::with_capacity_in(impl_slice.len(), at_phase);
+                    for (i, d) in impl_slice.iter().enumerate() {
+                        if !d.failed && d.name.kind == Kind::ImplBucket {
+                            m.entry(d.name).or_insert(i);
+                        }
+                    }
+                    m
+                });
+                let mut changed = false;
+                for (id, digest) in done.reads.iter_mut() {
+                    if id.of.kind != Kind::ImplBucket {
+                        continue;
+                    }
+                    if let Some(&idx) = index.get(&id.of)
+                        && let Some(impl_done) = impl_slice.get(idx)
+                        && let Ok(pos) = impl_done.defines.binary_search_by_key(&id.cell, |(c, _)| *c)
+                        && let Some(&(_, new_digest)) = impl_done.defines.get(pos)
+                        && *digest != new_digest
+                    {
+                        *digest = new_digest;
+                        changed = true;
+                    }
+                }
+                if changed
+                    && let Ok(made_at) = self.made.binary_search_by_key(&done.name, |m| m.name)
+                    && let Some(made_row) = self.made.get_mut(made_at)
+                {
+                    made_row.reads.clear();
+                    for group in done.reads.chunk_by(|a, b| a.0.of == b.0.of) {
+                        if let Some((id, digest)) = group.first() {
+                            made_row.reads.push((id.of, *digest));
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1311,10 +1390,12 @@ fn steal_impl_chunks<'n>(
 /// Typed refusal returned by [`place_table_reads`].
 struct TableReadRefused(&'static str);
 
-/// Result of one closed-dep `ImplBucket` job overlapped with `HeadsSetup`/`HeadsSplit`.
+/// Result of one closed-dep `ImplBucket` job overlapped with `HeadsSetup` and shelved before
+/// `HeadsSplit` so `OnceConsts` evaluates through `TableSet::paged` without unfiled scans.
 struct ClosedWorked<'p> {
     made: Result<Result<Worked<'p>, &'static str>, work::Panicked>,
     ns: u64,
+    shelved: bool,
 }
 
 /// Converts the table reads recorded during impl filing into engine `CellId` reads and head reads.
@@ -1776,6 +1857,47 @@ pub(crate) enum HeadUnits {
     NoExpansionReads,
 }
 
+/// Top-5 slowest `Signature` tasks (`path::entry_name`, worker ns) for human-readable `Heads`
+/// profiling (rule 88). Ignored by `PartialEq` so deterministic `UnitCounts` comparisons in tests
+/// stay unaffected by wall-clock timing variance.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct SlowestHeads(pub(crate) [Option<(&'static str, u64)>; 5]);
+
+impl PartialEq for SlowestHeads {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SlowestHeads {}
+
+impl SlowestHeads {
+    fn push(&mut self, label: &'static str, ns: u64) {
+        if ns == 0 {
+            return;
+        }
+        let mut insert_at = None;
+        for (i, slot) in self.0.iter().enumerate() {
+            if slot.is_none_or(|(_, prev)| ns > prev) {
+                insert_at = Some(i);
+                break;
+            }
+        }
+        if let Some(at) = insert_at {
+            for j in (at + 1..self.0.len()).rev() {
+                self.0[j] = self.0[j - 1];
+            }
+            self.0[at] = Some((label, ns));
+        }
+    }
+
+    fn merge(&mut self, other: &SlowestHeads) {
+        for slot in other.0.iter().copied().flatten() {
+            self.push(slot.0, slot.1);
+        }
+    }
+}
+
 /// What the head tasks froze this request, by unit (the profile's "heads frozen" line, rule 53).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct UnitCounts {
@@ -1805,12 +1927,22 @@ pub(crate) struct UnitCounts {
     pub(crate) split_files: u32,
     /// The request's crate listings ([`Listings`]).
     pub(crate) listings: ListingCounts,
+    /// Top-5 slowest `Signature` tasks by worker thread time (`path::entry_name`, ns).
+    pub(crate) slowest: SlowestHeads,
 }
 
 /// The profile's lines of the head tasks' freezes by unit, their jobs and their listings.
 pub(crate) fn unit_profile(counts: &UnitCounts, into: &mut blaze_own::String<&Frame>) {
     use core::fmt::Write as _;
     let _ = writeln!(into, "heads frozen: {} for {} items in {} units ({} items held by 2+ units)", counts.frozen, counts.items, counts.units, counts.shared);
+    if counts.slowest.0.iter().any(Option::is_some) {
+        let _ = write!(into, "heads slowest:");
+        for (i, (label, ns)) in counts.slowest.0.iter().copied().flatten().enumerate() {
+            let sep = if i == 0 { " " } else { ", " };
+            let _ = write!(into, "{sep}{label} ({} ms)", ns / 1_000_000);
+        }
+        let _ = writeln!(into);
+    }
     let _ = writeln!(
         into,
         "head jobs: {} tasks in {} split jobs over {} crate jobs, {} busy (floor min(workers, tasks) = {}: {}), at most {} splits in one crate, {} files in more than one split (floor 0)",
@@ -1913,6 +2045,15 @@ const LARGE_FILE_CHUNK: usize = 32;
 const LARGE_FILE_MIN_WEIGHT: usize = 96;
 const LARGE_FILE_CHUNK_WEIGHT: usize = 48;
 
+/// Under [`HeadSplit::Rule`] with `workers > 1`, cap each work-stealing chunk's weight so an
+/// unexpectedly slow task (e.g. heavy macro/const/trait-bound freeze) cannot trap dozens of
+/// sibling tasks in a multi-second straggler split. Small files (`weight < RULE_LARGE_FILE_MIN_WEIGHT`)
+/// stay whole (zero unnecessary file splits), while heavy files cut into balanced chunks targeting
+/// [`RULE_FILE_CHUNK_WEIGHT`] and multi-file groups target at most [`RULE_MAX_SPLIT_WEIGHT`].
+const RULE_LARGE_FILE_MIN_WEIGHT: usize = 48;
+const RULE_FILE_CHUNK_WEIGHT: usize = 24;
+const RULE_MAX_SPLIT_WEIGHT: usize = 48;
+
 /// The requested number of jobs. A crate gets its share of `workers * JOBS_A_WORKER`
 /// proportionally to its share of the phase's tasks. [`file_splits`] chooses the actual cuts.
 pub(crate) fn split_count(split: HeadSplit, tasks: usize, total: usize, workers: usize) -> usize {
@@ -1993,16 +2134,24 @@ pub(crate) fn file_splits(files: &[usize], tasks: usize, requested: usize) -> im
     runs(limit)
 }
 
+#[derive(Clone, Copy)]
+struct WeightedLimits {
+    min_large: usize,
+    chunk_floor: usize,
+    cap_chunk: bool,
+}
+
 /// Greedily groups whole files by work weight within `limit`. A single oversized file whose weight
-/// reaches [`LARGE_FILE_MIN_WEIGHT`] and exceeds `target` (with `split_large` enabled and more than
-/// one task) splits along per-task weight boundaries targeting `target.max(LARGE_FILE_CHUNK_WEIGHT)`
-/// so mega-files and derive/impl-heavy files fan out across cores without straggler tails.
+/// reaches `limits.min_large` and exceeds `target` (with `split_large` enabled and more than one
+/// task) splits along per-task weight boundaries so mega-files and derive/impl-heavy files fan out
+/// across cores without straggler tails.
 fn greedy_weighted_splits<'a>(
     files: &'a [(usize, usize)],
     task_weights: &'a [usize],
     target: usize,
     limit: usize,
     split_large: bool,
+    limits: WeightedLimits,
 ) -> impl Iterator<Item = (core::ops::Range<usize>, usize)> + 'a {
     let mut files = files.iter().copied().peekable();
     let mut end = 0usize;
@@ -2026,9 +2175,9 @@ fn greedy_weighted_splits<'a>(
         let start = end;
         let (first_len, first_weight) = files.next()?;
         end = end.saturating_add(first_len);
-        if split_large && first_len > 1 && first_weight >= LARGE_FILE_MIN_WEIGHT && first_weight > target {
-            let chunk = target.max(LARGE_FILE_CHUNK_WEIGHT);
-            let pieces = first_weight.div_ceil(chunk).min(first_len).max(1);
+        if split_large && first_len > 1 && first_weight >= limits.min_large && first_weight > target {
+            let chunk = if limits.cap_chunk { limits.chunk_floor } else { target.max(limits.chunk_floor) };
+            let pieces = first_weight.div_ceil(chunk.max(1)).min(first_len).max(1);
             let budget = first_weight.div_ceil(pieces);
             let mut first_end = start.saturating_add(1).min(end);
             let mut weight = task_weights.get(start).copied().unwrap_or(1);
@@ -2060,7 +2209,8 @@ fn greedy_weighted_splits<'a>(
     })
 }
 
-/// Fill toward the weight target `ceil(total_weight / requested)` in sorted file order.
+/// Fill toward the weight target `ceil(total_weight / requested)` in sorted file order (used by
+/// explicit `HeadSplit::Jobs(n)`).
 fn weighted_file_splits<'a>(
     files: &'a [(usize, usize)],
     task_weights: &'a [usize],
@@ -2069,12 +2219,50 @@ fn weighted_file_splits<'a>(
 ) -> impl Iterator<Item = (core::ops::Range<usize>, usize)> + 'a {
     let target = total_weight.div_ceil(requested.max(1));
     let split_large = requested > 1;
-    let runs = |limit| greedy_weighted_splits(files, task_weights, target, limit, split_large);
+    let limits = WeightedLimits { min_large: LARGE_FILE_MIN_WEIGHT, chunk_floor: LARGE_FILE_CHUNK_WEIGHT, cap_chunk: false };
+    let runs = |limit| greedy_weighted_splits(files, task_weights, target, limit, split_large, limits);
     let mut limit = target;
     if files.len() > requested && runs(limit).count() > requested {
         let max_file_weight = files.iter().map(|&(_, weight)| weight).max().unwrap_or(0);
         let mut upper = target.saturating_add(max_file_weight).min(total_weight);
         let budget = requested.max(runs(upper).count());
+        while limit < upper {
+            let mid = limit + (upper - limit) / 2;
+            if runs(mid).count() <= budget {
+                upper = mid;
+            } else {
+                limit = mid + 1;
+            }
+        }
+    }
+    runs(limit)
+}
+
+/// Work-stealing chunk partitioner for [`HeadSplit::Rule`]: keeps small files whole while capping
+/// multi-file groups at [`RULE_MAX_SPLIT_WEIGHT`] and splitting heavy files
+/// (`weight >= RULE_LARGE_FILE_MIN_WEIGHT`) into balanced chunks of [`RULE_FILE_CHUNK_WEIGHT`]
+/// even when a crate's proportional `requested` share is small.
+fn rule_weighted_splits<'a>(
+    files: &'a [(usize, usize)],
+    task_weights: &'a [usize],
+    total_weight: usize,
+    requested: usize,
+    workers: usize,
+) -> impl Iterator<Item = (core::ops::Range<usize>, usize)> + 'a {
+    let effective_requested = if workers > 1 {
+        requested.max(total_weight.div_ceil(RULE_MAX_SPLIT_WEIGHT))
+    } else {
+        requested
+    };
+    let target = total_weight.div_ceil(effective_requested.max(1));
+    let split_large = workers > 1 && effective_requested > 1;
+    let limits = WeightedLimits { min_large: RULE_LARGE_FILE_MIN_WEIGHT, chunk_floor: RULE_FILE_CHUNK_WEIGHT, cap_chunk: true };
+    let runs = |limit| greedy_weighted_splits(files, task_weights, target, limit, split_large, limits);
+    let mut limit = target;
+    if files.len() > effective_requested && runs(limit).count() > effective_requested {
+        let max_file_weight = files.iter().map(|&(_, weight)| weight).max().unwrap_or(0);
+        let mut upper = target.saturating_add(max_file_weight).min(total_weight);
+        let budget = effective_requested.max(runs(upper).count());
         while limit < upper {
             let mid = limit + (upper - limit) / 2;
             if runs(mid).count() <= budget {
@@ -2264,6 +2452,15 @@ impl<'s> Owners<'s> {
         Owners { subjects, over, listings, filled: Vec::new_in(g) }
     }
 
+    /// Pre-populates `prefix`'s already-built listing (e.g. `CrateSetup::listing`) so intra-crate
+    /// head reads resolve in one `O(log H)` binary search without `place_direct_file` hashing or
+    /// `SharedMap` lookups.
+    pub(crate) fn seed_listing(&mut self, prefix: [u8; 8], listing: &'static Listing) {
+        if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
+            self.filled.insert_shift(at, (prefix, Ok(listing)));
+        }
+    }
+
     /// The physical path of a placed member's covering file. A stored file's path is
     /// package-relative, so a diagnostic must resolve it in the defining crate.
     pub(crate) fn file_path<'n, 'a>(&self, records: &'n Records<'n>, want: Want, slot: Name, alloc: Alloc<'a>) -> Option<blaze_own::AString<'a>> {
@@ -2310,6 +2507,15 @@ impl<'s> Owners<'s> {
             }
             return Some(HeadAt::Unlisted { scope, why: OVER_NOT_RECORDS });
         };
+        // Fast path: if this crate's listing is already cached in `Listings` (e.g. built during
+        // `crate_setup`), store it in `self.filled` and place via one binary search instead of
+        // running `place_direct_file` (4 BLAKE3 hashes + `ItemsRecord`/`FileItemsView` lookups).
+        if let Some(listing) = self.listings.get_cached(key, self.subjects) {
+            if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
+                self.filled.insert_shift(at, (prefix, Ok(listing)));
+            }
+            return Some(listing.place(id, scope));
+        }
         // O(1) direct placement for normal file items (`At::File(file)`): skips building or
         // reading the whole-crate `BLZLSTJ` listing on single-body edits.
         if let Some(placed) = self.place_direct_file(records, k, prefix, id) {
@@ -2789,6 +2995,16 @@ impl Listings {
     /// derive `join_key` in O(1) without re-hashing raw `items` and `names` section bytes.
     pub(crate) fn record_scope_key(&self, key: blaze_id::CrateItemKey, at: Key) {
         let _ = self.scope_keys.pin().try_insert(key, at);
+    }
+
+    /// Returns crate `key`'s listing if already cached in this request's table, with zero disk
+    /// I/O and zero crate walk. Returns `None` under [`ListingsPlant::PerAsk`].
+    fn get_cached(&self, key: blaze_id::CrateItemKey, subjects: &Subjects) -> Option<&'static Listing> {
+        if self.plant == ListingsPlant::PerAsk {
+            return None;
+        }
+        let at = ListingKey { krate: key.0.0, subjects: subjects_digest(subjects, key.prefix()).0 };
+        self.lists.pin().get(&at).copied()
     }
 
     /// The record at `key`: one this request holds, else the store's (transparently decoding a
@@ -3640,6 +3856,11 @@ struct WorkedHead<'p> {
     /// Whether an ADT's head (`Want::Adt`) of the task did not freeze: its constructors are not
     /// run ([`ctor_facts`]).
     adt_failed: bool,
+    /// Measured worker time for this head task alone (nanoseconds), accumulated across any
+    /// mid-task scratch frame reset.
+    ns: u64,
+    /// Human-readable entry label from `Listing` (`ListedHead::label::entry_name`), if non-empty.
+    label: Option<&'static str>,
 }
 
 /// The domain of a head's cell digest when it could not be frozen: of its reason, so a reader
@@ -3651,6 +3872,8 @@ struct HeadFailed<'p> {
     why: &'static str,
     reads: SVec<'p, CellId>,
     incomplete_reads: bool,
+    ns: u64,
+    label: Option<&'static str>,
 }
 
 /// The checker keys of ADT `lib`'s constructors in `names` (its unit's records; `lib` holds the
@@ -3702,6 +3925,8 @@ struct UnitsMade<'a> {
     alloc: SharedAlloc<'a>,
     /// Its share of each unit's worker time.
     ns: u64,
+    /// First non-empty entry label reported for this task (`ListedHead::label::entry_name`).
+    label: Option<&'static str>,
     /// The first unit's failure, the cells every failing unit's refusal is a function of, and
     /// whether one is owed (a panic): the task is refused whole.
     failed: Option<(&'static str, SVec<'a, CellId>, bool)>,
@@ -3716,7 +3941,7 @@ struct UnitsMade<'a> {
 
 impl<'a> UnitsMade<'a> {
     fn new(alloc: SharedAlloc<'a>) -> UnitsMade<'a> {
-        UnitsMade { alloc, ns: 0, failed: None, out: blaze_ids::Hasher::new(HEAD_UNITS_OUT_DOMAIN), reads: SVec::new_in(alloc), first: None }
+        UnitsMade { alloc, ns: 0, label: None, failed: None, out: blaze_ids::Hasher::new(HEAD_UNITS_OUT_DOMAIN), reads: SVec::new_in(alloc), first: None }
     }
 
     /// Unit `prefix`'s freeze of the task (its items carry `prefix` already, `heads_of`).
@@ -3814,6 +4039,7 @@ impl HeadsStage {
         read: &mut EngineRecords<'r>,
         handles: &Handles<'h, '_, '_, '_>,
         kept: &mut Kept,
+        shelf: &mut ImplShelf,
         tasks: &[Task],
         view: View<'_, 'a>,
         buffer: &mut Buffer<'a>,
@@ -3876,6 +4102,9 @@ impl HeadsStage {
             }
             return Ok(SVec::new_in(at_phase));
         };
+        // Populate topological crate depth ranks once so closed-dep singleflight waits strictly
+        // down the dependency DAG (deadlock-free).
+        once.set_crate_ranks(&list);
         let (packs, corrected) = match kept.lazy_trees(handles.env, graph.out, list) {
             Ok(trees) => trees,
             Err(why) => {
@@ -4349,8 +4578,8 @@ impl HeadsStage {
         let clock = handles.clock;
         let subjects = &subjects[..];
         let expansion_reads = self.freeze != HeadUnits::NoExpansionReads;
-        type Ran<'p> = Result<Result<SVec<'p, Result<WorkedHead<'p>, HeadFailed<'p>>>, &'static str>, work::Panicked>;
-        type Setup<'p> = Result<Result<CrateSetup<'p>, &'static str>, work::Panicked>;
+        type Ran<'p> = HeadSplitRan<'p>;
+        type Setup<'p> = CrateSetupRan<'p>;
         // The request's crate listings, lent to every worker as the frozen heads are.
         let head_jobs = self.jobs;
         let listings: &Listings = self.listings.get_or_insert_with(|| Listings::new(heap, head_jobs.listings, Some(snapshot_owner.clone()), handles.tool));
@@ -4431,7 +4660,40 @@ impl HeadsStage {
             // Rule 25: restore exact original `jobs` order for `setups`.
             setups_paired.sort_unstable_by_key(|(at, _)| *at);
             setups.extend(setups_paired.into_iter().map(|(_, one)| one));
+            // Join closed-dep `ImplBucket` jobs (which overlapped with `HeadsSetup` from t=0) and
+            // publish their tables onto `shelf` BEFORE `HeadsSplit` starts so `OnceConsts` runs
+            // `Buckets::admit_tables` through `TableSet::paged` instead of scanning unfiled impls.
+            let mut closed_paired: SVec<'p, (usize, ClosedWorked<'p>)> = SVec::with_capacity_in(closed_jobs.len(), at_phase);
+            for (at, handle) in running_closed.into_iter() {
+                match handle.join(cx) {
+                    Ok((made, ns, start)) => {
+                        times.job(crate::engine_times::Step::HeadsTables, start, start.saturating_add(ns));
+                        closed_paired.push((at, ClosedWorked { made, ns, shelved: false }));
+                    }
+                    Err(error) => {
+                        stopped.get_or_insert(error);
+                    }
+                }
+            }
+            // Rule 25: restore exact original `closed_jobs` order before shelving and merging rows.
+            closed_paired.sort_unstable_by_key(|(at, _)| *at);
+            closed_worked.extend(closed_paired.into_iter().map(|(_, worked)| worked));
+            scope.join(cx).map_err(CliError::Pool)?;
+            for ((_, job), result) in closed_jobs.iter().zip(closed_worked.iter_mut()) {
+                if let Ok(Ok(one)) = &result.made {
+                    if shelf.holds(job.krate) {
+                        result.shelved = true;
+                    } else if shelf.put_framed(job.krate, &one.payload).is_ok() {
+                        result.shelved = true;
+                    } else {
+                        result.made = Ok(Err("its tables could not be put on the request's shelf (front2 buckets/records.rs `ImplShelf::put_framed`)"));
+                        result.shelved = false;
+                    }
+                }
+            }
             if stopped.is_none() {
+                let split_scope = cx.scope();
+                split_scope.narrow_workers(handles.workers, Class::Foreground);
                 // Sum per-crate weights already computed in parallel inside `crate_setup`.
                 let mut total_weight = 0usize;
                 for (job, (setup, _)) in jobs.iter().zip(setups.iter()) {
@@ -4475,7 +4737,12 @@ impl HeadsStage {
                                 append(range, w);
                             }
                         }
-                        HeadSplit::Rule | HeadSplit::Jobs(_) if n == 1 => append(0..len, crate_weight),
+                        HeadSplit::Jobs(_) if n == 1 => append(0..len, crate_weight),
+                        HeadSplit::Rule if workers <= 1 || (n == 1 && crate_weight <= RULE_MAX_SPLIT_WEIGHT) => {
+                            if len > 0 {
+                                append(0..len, crate_weight);
+                            }
+                        }
                         HeadSplit::Rule | HeadSplit::Jobs(_) => {
                             file_weights.clear();
                             let mut offset = 0usize;
@@ -4485,80 +4752,101 @@ impl HeadsStage {
                                 file_weights.push((file_len, file_weight));
                                 offset += file_len;
                             }
-                            for (range, weight) in weighted_file_splits(&file_weights, weights, crate_weight, n) {
-                                append(range, weight);
+                            if matches!(head_jobs.split, HeadSplit::Rule) {
+                                for (range, weight) in rule_weighted_splits(&file_weights, weights, crate_weight, n, workers) {
+                                    append(range, weight);
+                                }
+                            } else {
+                                for (range, weight) in weighted_file_splits(&file_weights, weights, crate_weight, n) {
+                                    append(range, weight);
+                                }
                             }
                         }
                     }
                     most_splits = most_splits.max(splits.len() - before);
                 }
-                // Dispatch splits heaviest-first (LPT by work weight) so mega-crates/mega-files
-                // and derive/impl-heavy splits start immediately rather than creating a late
-                // straggler tail; `in_split_order` restores deterministic split order using each
-                // split's original `at` index.
+                // Dispatch splits heaviest-crate-first, contiguous by crate, then heaviest-split-first
+                // (crate-affinity LPT) so mega-crates start immediately and persistent workers reuse
+                // their opened crate scope and warm `SeededHeads` tables across consecutive stolen
+                // chunks. `in_split_order` restores deterministic split order using each split's `at`.
                 let mut dispatch: Vec<usize, &Frame> = Vec::with_capacity_in(splits.len(), frame);
                 dispatch.extend(0..splits.len());
                 dispatch.sort_unstable_by(|&a, &b| {
-                    let w_a = splits.get(a).map_or(0, |s| s.weight);
-                    let w_b = splits.get(b).map_or(0, |s| s.weight);
-                    w_b.cmp(&w_a).then_with(|| a.cmp(&b))
+                    let sa = splits.get(a);
+                    let sb = splits.get(b);
+                    let ja = sa.map_or(0, |s| s.job);
+                    let jb = sb.map_or(0, |s| s.job);
+                    let cw_a = usize::try_from(ja)
+                        .ok()
+                        .and_then(|i| setups.get(i))
+                        .and_then(|(s, _)| s.as_ref().ok().and_then(|r| r.as_ref().ok()))
+                        .map_or(0, |s| s.total_weight);
+                    let cw_b = usize::try_from(jb)
+                        .ok()
+                        .and_then(|i| setups.get(i))
+                        .and_then(|(s, _)| s.as_ref().ok().and_then(|r| r.as_ref().ok()))
+                        .map_or(0, |s| s.total_weight);
+                    let wa = sa.map_or(0, |s| s.weight);
+                    let wb = sb.map_or(0, |s| s.weight);
+                    cw_b.cmp(&cw_a).then_with(|| ja.cmp(&jb)).then_with(|| wb.cmp(&wa)).then_with(|| a.cmp(&b))
                 });
-                // Each split's result as it was joined, then in split order ([`in_split_order`]).
+                // Persistent work-stealing workers (one `FreezeScratch` and one `crate_frame` per
+                // worker instead of per split), then merged in split order ([`in_split_order`]).
                 arrived.reserve(splits.len());
-                let mut running_splits = Vec::with_capacity_in(splits.len(), frame);
-                let setups_ref = &setups[..];
-                for at in dispatch.into_iter() {
-                    let Some(split) = splits.get(at) else { continue };
-                    let Ok(job_idx) = usize::try_from(split.job) else { continue };
-                    let Ok(from_idx) = usize::try_from(split.from) else { continue };
-                    let Ok(to_idx) = usize::try_from(split.to) else { continue };
-                    let Some(job) = jobs.get(job_idx) else { continue };
-                    // Only a crate whose setup was made has splits (above).
-                    let Some(Ok(Ok(setup))) = setups_ref.get(job_idx).map(|(s, _)| s) else { continue };
-                    let Some(tasks) = job.tasks.get(from_idx..to_idx) else { continue };
-                    let at = u32::try_from(at).unwrap_or(u32::MAX);
-                    running_splits.push((
-                        at,
-                        scope.may_overlap("engine heads", HEADS_FRAME, move |cx: &Cx| {
-                            let began = clock.now();
-                            let on_board = OnBoard { board, clock, shows };
-                            let made = work::unwinding(|| heads_of(cx, root, fs, outlined, packs, corrected, procs, &list, job, scope_records, setup, tasks, subjects, view, expansion_reads, heap, once, listings, head_jobs.listings, on_board, snapshot, at_phase, workers));
-                            Ok::<_, Infallible>((made, clock.now().since(began).map_or(0, crate::engine_times::ns), crate::engine_times::ns(began.since_start())))
-                        }),
-                    ));
+                let worker_count = workers.min(splits.len());
+                let steal_cursor = CachePadded::new(AtomicUsize::new(0));
+                let steal_cursor_ref = &steal_cursor;
+                let worker_env = HeadsWorkerEnv {
+                    root,
+                    fs,
+                    outlined,
+                    packs,
+                    corrected,
+                    procs,
+                    list: &list,
+                    jobs: jobs.as_slice(),
+                    setups: &setups[..],
+                    splits: splits.as_slice(),
+                    dispatch: dispatch.as_slice(),
+                    scope_records,
+                    subjects,
+                    view,
+                    expansion_reads,
+                    heap,
+                    once,
+                    shelf: &*shelf,
+                    listings,
+                    plant: head_jobs.listings,
+                    on_board: OnBoard { board, clock, shows },
+                    snapshot,
+                    at_phase,
+                    max_workers: workers,
+                };
+                let mut running_workers = Vec::with_capacity_in(worker_count, frame);
+                for _ in 0..worker_count {
+                    running_workers.push(split_scope.may_overlap("engine heads", HEADS_FRAME, move |cx: &Cx| {
+                        Ok::<_, Infallible>(steal_head_splits(cx, worker_env, steal_cursor_ref))
+                    }));
                 }
-                for (at, handle) in running_splits.into_iter() {
+                for handle in running_workers.into_iter() {
                     match handle.join(cx) {
-                        Ok((made, ns, start)) => {
-                            times.job(crate::engine_times::Step::HeadsSplit, start, start.saturating_add(ns));
-                            arrived.push((at, (made, ns)));
+                        Ok(batch) => {
+                            for (at, (made, ns), start) in batch.into_iter() {
+                                times.job(crate::engine_times::Step::HeadsSplit, start, start.saturating_add(ns));
+                                arrived.push((at, (made, ns)));
+                            }
                         }
                         Err(error) => {
                             stopped.get_or_insert(error);
                         }
                     }
                 }
+                split_scope.join(cx).map_err(CliError::Pool)?;
             }
-            let mut closed_paired: SVec<'p, (usize, ClosedWorked<'p>)> = SVec::with_capacity_in(closed_jobs.len(), at_phase);
-            for (at, handle) in running_closed.into_iter() {
-                match handle.join(cx) {
-                    Ok((made, ns, start)) => {
-                        times.job(crate::engine_times::Step::HeadsTables, start, start.saturating_add(ns));
-                        closed_paired.push((at, ClosedWorked { made, ns }));
-                    }
-                    Err(error) => {
-                        stopped.get_or_insert(error);
-                    }
-                }
-            }
-            scope.join(cx).map_err(CliError::Pool)?;
             read.add_by_need(by_need_delta(lazy.counts(), lazy_before));
             if let Some(error) = stopped {
                 return Err(CliError::Pool(error));
             }
-            // Rule 25: restore exact original `closed_jobs` order before merging rows and shelf tables.
-            closed_paired.sort_unstable_by_key(|(at, _)| *at);
-            closed_worked.extend(closed_paired.into_iter().map(|(_, worked)| worked));
         }
         let worked = in_split_order(arrived, splits.len(), head_jobs.merge, at_phase).map_err(|error| CliError::Text { what: crate::engine_head_notes::leak(g, format_args!("{error}")) })?;
         // 3. Each unit's results gathered by task (units in prefix order, a unit's splits in task
@@ -4606,11 +4894,6 @@ impl HeadsStage {
                 let Some((ran, ns)) = worked.next() else { break };
                 let tasks = &job.tasks[split.from as usize..split.to as usize];
                 let each = u64::try_from(tasks.len()).unwrap_or(1).max(1);
-                for task in tasks.iter() {
-                    if let Some(i) = acc(&accs, task) {
-                        accs[i].1.ns = accs[i].1.ns.saturating_add(ns / each);
-                    }
-                }
                 let made = match ran {
                     Ok(Ok(made)) => made,
                     // The split's records not opened again (`heads_of`): as the setup's.
@@ -4619,6 +4902,7 @@ impl HeadsStage {
                         let cells: &[CellId] = if owed { &[] } else { &job.cells };
                         for task in tasks.iter() {
                             if let Some(i) = acc(&accs, task) {
+                                accs[i].1.ns = accs[i].1.ns.saturating_add(ns / each);
                                 accs[i].1.fail(why, cells, owed);
                             }
                         }
@@ -4629,6 +4913,7 @@ impl HeadsStage {
                     Err(work::Panicked) => {
                         for task in tasks.iter() {
                             if let Some(i) = acc(&accs, task) {
+                                accs[i].1.ns = accs[i].1.ns.saturating_add(ns / each);
                                 accs[i].1.fail("a run of its crate's head tasks panicked; those tasks alone failed", &[], true);
                             }
                         }
@@ -4648,6 +4933,14 @@ impl HeadsStage {
                 }
                 for (task, one) in tasks.iter().zip(made) {
                     let Some(i) = acc(&accs, task) else { continue };
+                    let (task_ns, task_label) = match &one {
+                        Ok(head) => (head.ns, head.label),
+                        Err(failed) => (failed.ns, failed.label),
+                    };
+                    accs[i].1.ns = accs[i].1.ns.saturating_add(task_ns);
+                    if accs[i].1.label.is_none() {
+                        accs[i].1.label = task_label;
+                    }
                     // The tests' observer of one unit's read list (engine_heads_once_tests.rs:
                     // which task and unit hold the longest list, under each strategy).
                     #[cfg(test)]
@@ -4674,15 +4967,35 @@ impl HeadsStage {
         let mut heads_failed: Vec<crate::engine_head_notes::Refused, &Frame> = Vec::new_in(frame);
         let mut counts = UnitCounts::default();
         let mut units: SVec<'p, [u8; 8]> = SVec::new_in(at_phase);
-        // The cells this phase's head tasks define, every unit's (a refused task defines none): a
-        // head's read of another head of this phase is recorded at today's digest (lane BH1),
-        // so the merge never sends it to a second wave for a cell it saw (blaze-engine
-        // engine.rs `readers_of`). Since heads are frozen per unit (lane RU1) a task's cells
-        // come from several jobs, so this is one table for the phase, not one a job.
-        let today = crate::engine_scope_reads::job_cells(accs.iter().map(|(task, made)| (task.planned.name, made.first.as_ref().filter(|_| made.failed.is_none()).map(|one| &one.defines[..]))));
+        // The cells this phase's head tasks define, every unit's (a refused task defines none),
+        // plus already-completed closed-dep `ImplBucket` defines so `OnceConsts` `TableRead::Impls`
+        // reads observe today's exact digests without a spurious wave-1 re-entry.
+        let today = crate::engine_scope_reads::job_cells(
+            accs.iter()
+                .map(|(task, made)| (task.planned.name, made.first.as_ref().filter(|_| made.failed.is_none()).map(|one| &one.defines[..])))
+                .chain(closed_jobs.iter().zip(closed_worked.iter()).map(|((_, job), res)| {
+                    (job.task.planned.name, res.made.as_ref().ok().and_then(|r| r.as_ref().ok()).map(|one| &one.defines[..]))
+                })),
+        );
         require_producers(&mut accs, tasks, &today, view, at_phase, g);
+        // Track top-5 slowest `Signature` tasks and keep human-readable labels for `profile.txt`.
+        let mut top_slow: [Option<(Name, Name, Option<&'static str>, u64)>; 5] = [None; 5];
         for (task, mut made) in accs.into_iter() {
             times.push(task.planned.name, made.ns);
+            if let Some(entry_name) = made.label {
+                self.task_labels.push((task.planned.name, entry_name));
+            }
+            if made.ns > 0 {
+                for i in 0..top_slow.len() {
+                    if top_slow[i].is_none_or(|(_, _, _, prev)| made.ns > prev) {
+                        for j in (i + 1..top_slow.len()).rev() {
+                            top_slow[j] = top_slow[j - 1];
+                        }
+                        top_slow[i] = Some((task.planned.name, task.planned.file, made.label, made.ns));
+                        break;
+                    }
+                }
+            }
             // One unit's failure fails the task whole: its row is refused on the union of what
             // each failing unit read (owed when one panicked).
             if let Some((why, cells, owed)) = made.failed {
@@ -4772,6 +5085,23 @@ impl HeadsStage {
             self.made.push(Made { name, out, reads: record_reads, payload });
         }
         counts.units = u32::try_from(units.len()).unwrap_or(u32::MAX);
+        for (task_name, file_name, entry_label, ns) in top_slow.into_iter().flatten() {
+            let file_path = handles
+                .outlined
+                .binary_search_by(|one| one.name.cmp(&file_name))
+                .ok()
+                .and_then(|at| handles.outlined.get(at))
+                .and_then(|one| core::str::from_utf8(&one.path).ok());
+            let label = match (file_path, entry_label) {
+                (Some(path), Some(entry)) => crate::engine_head_notes::leak(g, format_args!("{path}::{entry}")),
+                (Some(path), None) => crate::engine_head_notes::leak(g, format_args!("{path}")),
+                (None, Some(entry)) => entry,
+                (None, None) => crate::engine_head_notes::leak(g, format_args!("{task_name:?}")),
+            };
+            counts.slowest.push(label, ns);
+        }
+        let mut merged_slowest = self.units.slowest;
+        merged_slowest.merge(&counts.slowest);
         // Summed over the request's Heads phases (the units: the most one phase froze under).
         // The jobs: summed over the phases, as the freezes (the most splits: the most of any).
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -4788,7 +5118,12 @@ impl HeadsStage {
             most_splits: self.units.most_splits.max(count(most_splits)),
             split_files: self.units.split_files.saturating_add(count(split_files)),
             listings: listings.counts(),
+            slowest: merged_slowest,
         };
+        if !self.task_labels.is_empty() {
+            self.task_labels.sort_unstable_by_key(|(name, _)| *name);
+            self.task_labels.dedup_by_key(|(name, _)| *name);
+        }
         self.refused.extend(heads_failed);
         self.made.sort_unstable_by_key(|one| one.name);
         Ok(closed_worked)
@@ -5079,45 +5414,175 @@ const fn heads_scratch_caps(workers: usize) -> (usize, usize) {
     )
 }
 
-/// One run of a member crate's head tasks (`tasks`, a split of `job`'s: [`split_count`]) on a
-/// worker: its scope's records opened again in the job's frame over the crate's `setup`, each
-/// task's heads frozen (front2 tables/head.rs `head_task`) through the split's one source, so
-/// each cell's read list is its own: every names cell its freeze consulted (the recorder), and
-/// for each head its freeze read, the cell of the head task that covers it (a same-stage read:
-/// the engine enters the reader at the wave after its definer, engine.rs), or its crate's names
-/// record. A panic here fails this split's tasks alone (`run_items`).
-#[expect(clippy::too_many_arguments, reason = "a worker's edge: each argument one handle of it")]
-fn heads_of<'p>(
-    cx: &Cx,
-    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
-    fs: &bstd::fs::Fs,
-    outlined: &[Outlined<'_>],
+type HeadSplitRan<'p> = Result<Result<SVec<'p, Result<WorkedHead<'p>, HeadFailed<'p>>>, &'static str>, work::Panicked>;
+type CrateSetupRan<'p> = Result<Result<CrateSetup<'p>, &'static str>, work::Panicked>;
+
+#[derive(Clone, Copy)]
+struct HeadsWorkerEnv<'e, 'a, 'p, 'r, 'h> {
+    root: &'e bstd::fs::Dir<bstd::fs::ReadWrite>,
+    fs: &'e bstd::fs::Fs,
+    outlined: &'e [Outlined<'h>],
     packs: &'static crate::body_types::SyncLazyTrees<'static>,
     corrected: &'static [(u32, &'static str, &'static str)],
     procs: Option<&'static crate::proc_runner::ProcRunner<'static>>,
-    list: &blaze_world::crate_list::CrateList<'static>,
-    job: &ItemJob<'_, '_>,
-    scope_records: &dyn crate::front_load::OpenByNeed,
-    setup: &CrateSetup<'p>,
-    tasks: &[Task],
-    subjects: &Subjects,
-    view: View<'_, '_>,
+    list: &'e blaze_world::crate_list::CrateList<'static>,
+    jobs: &'e [ItemJob<'r, 'p>],
+    setups: &'e [(CrateSetupRan<'p>, u64)],
+    splits: &'e [SplitAt],
+    dispatch: &'e [usize],
+    scope_records: &'e dyn crate::front_load::OpenByNeed,
+    subjects: &'e Subjects,
+    view: View<'e, 'a>,
     expansion_reads: bool,
     heap: &'static blaze_own::Heap,
-    once: &crate::engine_heads_once::HeadsOnce,
-    listings: &Listings,
+    once: &'e crate::engine_heads_once::HeadsOnce,
+    shelf: &'e ImplShelf,
+    listings: &'e Listings,
     plant: ListingsPlant,
-    on_board: OnBoard<'_>,
-    snapshot: &crate::store::StoreSnapshot,
+    on_board: OnBoard<'e>,
+    snapshot: &'e crate::store::StoreSnapshot,
     at_phase: SharedAlloc<'p>,
     max_workers: usize,
-) -> Result<SVec<'p, Result<WorkedHead<'p>, HeadFailed<'p>>>, &'static str> {
-    let frame = cx.frame();
-    let g = heap.alloc();
-    let scope_crates = job.scope_crates(scope_records);
-    let head_envs = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(HeadEnvs::new(list, job.own.world_at, &job.rest, frame), frame));
-    let envs = crate::run_names::Envs { owner: crate::job_texts::EnvsByNeed::env_of(head_envs, 0), rest: Some(head_envs) };
-    let opened = open_scope_by_need(cx, root, fs, outlined, scope_crates, packs, corrected, procs, envs, frame, g, snapshot).map_err(OpenScopeRefused::message)?;
+}
+
+/// Persistent worker loop for `HeadsSplit`: steals chunks from `cursor` in crate-affinity LPT
+/// order (`env.dispatch`), holding one reusable `FreezeScratch` and one reusable `crate_frame`
+/// across the whole phase instead of reserving/opening per split. Consecutive stolen chunks of the
+/// same crate reuse the opened scope and warm `SeededHeads`/`Owners` batch while keeping per-chunk
+/// panic isolation (rule 20).
+fn steal_head_splits<'p>(
+    cx: &Cx,
+    env: HeadsWorkerEnv<'_, '_, 'p, '_, '_>,
+    cursor: &CachePadded<AtomicUsize>,
+) -> SVec<'p, (u32, (HeadSplitRan<'p>, u64), u64)> {
+    let mut out: SVec<'p, (u32, (HeadSplitRan<'p>, u64), u64)> = SVec::new_in(env.at_phase);
+    let active_workers = usize::try_from(cx.workers()).unwrap_or(env.max_workers).min(env.max_workers).max(1);
+    let (scratch_reset_at, scratch_keep) = heads_scratch_caps(active_workers);
+    let mut scratch_frame = match blaze_ladder::front2::tables::head::FreezeScratch::new(HEADS_FRAME, scratch_keep, bstd::mem::Tag::Infer) {
+        Ok(frame) => frame,
+        Err(_) => {
+            loop {
+                let slot = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&at) = env.dispatch.get(slot) else { break };
+                let now = crate::engine_times::ns(env.on_board.clock.now().since_start());
+                out.push((
+                    u32::try_from(at).unwrap_or(u32::MAX),
+                    (Ok(Err("could not reserve heads scratch frame (engine_heads.rs `heads_of`)")), 0),
+                    now,
+                ));
+            }
+            return out;
+        }
+    };
+    let mut crate_frame = match Frame::with_reserve(HEADS_FRAME, bstd::mem::Tag::Infer) {
+        Ok(frame) => frame,
+        Err(_) => {
+            loop {
+                let slot = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&at) = env.dispatch.get(slot) else { break };
+                let now = crate::engine_times::ns(env.on_board.clock.now().since_start());
+                out.push((
+                    u32::try_from(at).unwrap_or(u32::MAX),
+                    (Ok(Err("could not reserve heads crate frame (engine_heads.rs `heads_of`)")), 0),
+                    now,
+                ));
+            }
+            return out;
+        }
+    };
+
+    let mut pending_slot: Option<usize> = None;
+    loop {
+        let first_slot = match pending_slot.take() {
+            Some(slot) => slot,
+            None => {
+                let slot = cursor.fetch_add(1, Ordering::Relaxed);
+                if slot >= env.dispatch.len() {
+                    break;
+                }
+                slot
+            }
+        };
+        let Some(&first_at) = env.dispatch.get(first_slot) else { continue };
+        let Some(first_split) = env.splits.get(first_at) else { continue };
+        let Ok(job_idx) = usize::try_from(first_split.job) else { continue };
+        let Some(job) = env.jobs.get(job_idx) else { continue };
+        let Some(Ok(Ok(setup))) = env.setups.get(job_idx).map(|(s, _)| s) else { continue };
+
+        if env.on_board.board.stopping().is_some() {
+            let from_idx = usize::try_from(first_split.from).unwrap_or(0);
+            let to_idx = usize::try_from(first_split.to).unwrap_or(from_idx);
+            let tasks = job.tasks.get(from_idx..to_idx).unwrap_or(&[]);
+            let rest = tasks.iter().filter(|one| env.on_board.shows(one.planned.name, job.prefix)).count();
+            env.on_board.board.refused(Stage::Heads, u64::try_from(rest).unwrap_or(u64::MAX));
+            let now = crate::engine_times::ns(env.on_board.clock.now().since_start());
+            out.push((u32::try_from(first_at).unwrap_or(u32::MAX), (Ok(Ok(SVec::new_in(env.at_phase))), 0), now));
+            continue;
+        }
+
+        if crate_frame.used() > 0 {
+            crate_frame.reset();
+            if crate_frame.committed() > scratch_keep {
+                crate_frame.trim(scratch_keep);
+            }
+        }
+        pending_slot = heads_of(
+            cx,
+            env,
+            &crate_frame,
+            &mut scratch_frame,
+            scratch_reset_at,
+            cursor,
+            first_at,
+            job_idx,
+            job,
+            setup,
+            &mut out,
+        );
+    }
+    out
+}
+
+/// Runs `first_at` and any immediately following stolen splits of `job_idx` over one opened crate
+/// scope (`frame`) and reusable `scratch_frame`, returning the next stolen slot if it belongs to
+/// another crate. Each split's tasks execute inside `work::unwinding` so a panic fails only that
+/// split's tasks and immediately drops/resets both frames (rule 20).
+#[expect(clippy::too_many_arguments, reason = "a worker's edge: each argument one handle of it")]
+fn heads_of<'e, 'a, 'p, 'r, 'h>(
+    cx: &Cx,
+    env: HeadsWorkerEnv<'e, 'a, 'p, 'r, 'h>,
+    frame: &Frame,
+    scratch_frame: &mut blaze_ladder::front2::tables::head::FreezeScratch,
+    scratch_reset_at: usize,
+    cursor: &CachePadded<AtomicUsize>,
+    first_at: usize,
+    job_idx: usize,
+    job: &'e ItemJob<'r, 'p>,
+    setup: &'e CrateSetup<'p>,
+    out: &mut SVec<'p, (u32, (HeadSplitRan<'p>, u64), u64)>,
+) -> Option<usize> {
+    let open_began = env.on_board.clock.now();
+    let open_start = crate::engine_times::ns(open_began.since_start());
+    let g = env.heap.alloc();
+    let scope_crates = job.scope_crates(env.scope_records);
+    let opened = match work::unwinding(|| {
+        let head_envs = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(HeadEnvs::new(env.list, job.own.world_at, &job.rest, frame), frame));
+        let envs = crate::run_names::Envs { owner: crate::job_texts::EnvsByNeed::env_of(head_envs, 0), rest: Some(head_envs) };
+        open_scope_by_need(cx, env.root, env.fs, env.outlined, scope_crates, env.packs, env.corrected, env.procs, envs, frame, g, env.snapshot)
+            .map_err(OpenScopeRefused::message)
+    }) {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(why)) => {
+            let ns = env.on_board.clock.now().since(open_began).map_or(0, crate::engine_times::ns);
+            out.push((u32::try_from(first_at).unwrap_or(u32::MAX), (Ok(Err(why)), ns), open_start));
+            return None;
+        }
+        Err(work::Panicked) => {
+            let ns = env.on_board.clock.now().since(open_began).map_or(0, crate::engine_times::ns);
+            out.push((u32::try_from(first_at).unwrap_or(u32::MAX), (Err(work::Panicked), ns), open_start));
+            return None;
+        }
+    };
     let records = opened.records;
     let body_sources: Option<&dyn blaze_ladder::front2::body_host::BodySources> = Some(opened.sources);
     let CrateSetup { sized, pointers, ref lang_reads, ref pointer_reads, ref members, listing, ref index, .. } = *setup;
@@ -5129,10 +5594,48 @@ fn heads_of<'p>(
     let fa = bump.alloc();
     let unused = Recorder::new(RecorderOpts { alloc: fa });
     let base = Tables::new(TablesOpts { records, impls: None, lang_crates: lang, reads: &unused });
+    // When closed-dep impl tables were pre-shelved before `HeadsSplit`, wire a paged `TableSet`
+    // (`env.shelf` + `env.once` for on-demand member crates) into `OnceConsts` so `eval_len`
+    // avoids scanning unfiled impl headers across `core`/`alloc`/`std`/deps.
+    let all_closed_shelved = !env.shelf.is_empty()
+        && job.rest.iter().all(|one| {
+            env.list.member(one.world_at)
+                || !blaze_world::check_scope::has_check_scope(env.list, one.world_at)
+                || env.shelf.holds(one.key)
+        });
+    let const_base = all_closed_shelved.then(|| {
+        let table_set: &TableSet<'_> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
+            TableSet::paged(env.shelf, env.once, fa),
+            frame,
+        ));
+        (Tables::new(TablesOpts { records, impls: Some(table_set), lang_crates: lang, reads: &unused }), table_set)
+    });
     // Borrow the crate setup's owned lang index with zero Global allocation and zero re-scan.
     let index = index.borrow();
-    let crate_key = NamesSource::crate_key(records, 0).ok_or("its crate has no key in its own records (front2 source.rs `crate_key`)")?;
-    let over = (job.own.records.key == crate_key).then_some(&job.own.records).ok_or("its crate is not the first of the crates its records were opened over (run_names.rs `names_records`)")?;
+    let crate_key = match NamesSource::crate_key(records, 0) {
+        Some(key) => key,
+        None => {
+            let ns = env.on_board.clock.now().since(open_began).map_or(0, crate::engine_times::ns);
+            out.push((
+                u32::try_from(first_at).unwrap_or(u32::MAX),
+                (Ok(Err("its crate has no key in its own records (front2 source.rs `crate_key`)")), ns),
+                open_start,
+            ));
+            return None;
+        }
+    };
+    let over = match (job.own.records.key == crate_key).then_some(&job.own.records) {
+        Some(over) => over,
+        None => {
+            let ns = env.on_board.clock.now().since(open_began).map_or(0, crate::engine_times::ns);
+            out.push((
+                u32::try_from(first_at).unwrap_or(u32::MAX),
+                (Ok(Err("its crate is not the first of the crates its records were opened over (run_names.rs `names_records`)")), ns),
+                open_start,
+            ));
+            return None;
+        }
+    };
     let scope_name = blaze_drive::key::crate_scope_name(&crate_key);
     let labels = scope_labels(job.own, &job.rest, frame);
     let mut crate_scopes: blaze_own::Vec<crate::engine_heads_once::ScopeCrate, Alloc<'_>> =
@@ -5141,20 +5644,11 @@ fn heads_of<'p>(
         let Some(key) = NamesSource::crate_key(records, ci) else { continue };
         let scope = blaze_drive::key::crate_scope_name(&key);
         let is_member = members.binary_search(&scope).is_ok();
-        let has_cells = is_member && view.cell(&CellId { of: scope, cell: CELLS }) != blaze_drive::key::ABSENT;
+        let has_cells = is_member && env.view.cell(&CellId { of: scope, cell: CELLS }) != blaze_drive::key::ABSENT;
         crate_scopes.push(crate::engine_heads_once::ScopeCrate { prefix: key.prefix(), scope, is_member, has_cells });
     }
     crate_scopes.sort_unstable_by_key(|c| c.prefix);
-    // Reusable per-worker bump scratch frame for `SeededHeads`, `OwnedRecorder`s, and `Owners`:
-    // reset and trimmed between batches so freezing scratch never touches `Global` (rule 11).
-    let active_workers = usize::try_from(cx.workers()).unwrap_or(max_workers).min(max_workers).max(1);
-    let (scratch_reset_at, scratch_keep) = heads_scratch_caps(active_workers);
-    let mut scratch_frame = blaze_ladder::front2::tables::head::FreezeScratch::new(HEADS_FRAME, scratch_keep, bstd::mem::Tag::Infer)
-        .map_err(|_| "could not reserve heads scratch frame (engine_heads.rs `heads_of`)")?;
-    let mut done = SVec::with_capacity_in(tasks.len(), at_phase);
-    let mut total_lowered = 0u32;
-    let mut total_eval_lowered = 0u32;
-    let mut total_taken = 0u32;
+
     struct ActiveTask<'b, 'f, 'p> {
         mine: &'static [ListedHead],
         at_head: usize,
@@ -5164,31 +5658,58 @@ fn heads_of<'p>(
         failed: Option<&'static str>,
         incomplete_reads: bool,
         settled: usize,
+        elapsed_ns: u64,
         #[cfg(test)]
         own_block_reads: Vec<CellId, Alloc<'f>>,
         #[cfg(not(test))]
         _frame: core::marker::PhantomData<&'f ()>,
     }
+    enum ChunkStep {
+        Done { stop_now: bool, reset_batch: bool, reset_crate: bool },
+        YieldMidTask,
+    }
+
+    let mut total_lowered = 0u32;
+    let mut total_eval_lowered = 0u32;
+    let mut total_taken = 0u32;
+    let mut next_crate_slot: Option<usize> = None;
+    let mut cur_at = first_at;
+    let mut cur_tasks: &[Task] = {
+        let split = env.splits.get(cur_at);
+        let from_idx = split.and_then(|s| usize::try_from(s.from).ok()).unwrap_or(0);
+        let to_idx = split.and_then(|s| usize::try_from(s.to).ok()).unwrap_or(from_idx);
+        job.tasks.get(from_idx..to_idx).unwrap_or(&[])
+    };
+    let mut cur_began = open_began;
+    let mut cur_done: SVec<'p, Result<WorkedHead<'p>, HeadFailed<'p>>> = SVec::with_capacity_in(cur_tasks.len(), env.at_phase);
+    let mut cur_at_task = 0usize;
     let mut active: Option<ActiveTask<'_, '_, 'p>> = None;
-    let mut at_task = 0usize;
-    while at_task < tasks.len() {
-        let mut stop_now = false;
-        let batch_res: Result<(), &'static str> = scratch_frame.with_batch_alloc(|scratch_alloc, batch_frame| {
-            let mut owners = Owners::new(subjects, scope_crates, listings, scratch_alloc);
+    let mut keep_going = true;
+
+    while keep_going {
+        scratch_frame.with_batch_alloc(|scratch_alloc, batch_frame| {
+            let mut owners = Owners::new(env.subjects, scope_crates, env.listings, scratch_alloc);
+            if env.plant != ListingsPlant::PerAsk {
+                owners.seed_listing(job.prefix, listing);
+            }
             // ONE SOURCE A BATCH over the request's table (engine_heads_once.rs): every names read
             // by the cell it is made for, so each cell's reads are its own.
             let owned = || blaze_ladder::front2::tables::owned_reads::OwnedRecorder::new(blaze_ladder::front2::tables::owned_reads::OwnedRecorderOpts { alloc: scratch_alloc, owning: blaze_ladder::front2::tables::owned_reads::Owning::Each });
             let (freeze_names, eval_names) = (owned(), owned());
             let both = blaze_ladder::front2::tables::owned_reads::BothOwners { names: &freeze_names, evals: &eval_names };
+            let tracked = crate::engine_heads_once::TrackedOwners::new(both, env.once, env.on_board.clock, scratch_alloc);
             let shared = base.reading_into(&freeze_names);
-            let mut once_consts = crate::engine_heads_once::OnceConsts::new(base.reading_into(&eval_names), &index, bump, once, job.prefix).with_sources(body_sources);
-            let mut source = SeededHeads::new(SeededHeadsOpts { names: shared, sized, pointers, frame, scratch: scratch_alloc, alloc: scratch_alloc, consts: Some(&mut once_consts as &mut dyn ConstValues<'_>), known: Some(once), owners: Some(&both) });
+            let mut once_consts = crate::engine_heads_once::OnceConsts::new(base, &eval_names, &index, bump, env.once, job.prefix)
+                .with_sources(body_sources)
+                .with_impl_tables(const_base, records, env.shelf)
+                .with_context(opened.sources.0, &tracked, env.on_board.clock);
+            let mut source = SeededHeads::new(SeededHeadsOpts { names: shared, sized, pointers, frame, scratch: scratch_alloc, alloc: scratch_alloc, consts: Some(&mut once_consts as &mut dyn ConstValues<'_>), known: Some(env.once), owners: Some(&tracked) });
             let job_cx = crate::engine_heads_once::JobCx {
                 base,
                 shared,
-                view,
+                view: env.view,
                 records,
-                subjects,
+                subjects: env.subjects,
                 crates: labels,
                 index: &index,
                 lang_reads,
@@ -5197,7 +5718,7 @@ fn heads_of<'p>(
                 pointer_reads,
                 frame,
                 g,
-                once,
+                once: env.once,
                 names: &freeze_names,
                 evals: &eval_names,
                 engine_refusal: core::cell::Cell::new(None),
@@ -5206,256 +5727,323 @@ fn heads_of<'p>(
                 sources: body_sources,
                 texts: opened.sources.0,
             };
-            'batch: while at_task < tasks.len() {
-                let Some(task) = tasks.get(at_task) else { break };
-                let mut cur = if let Some(cur) = active.take() {
-                    cur
-                } else {
-                    let name = task.planned.name;
-                    // The workers' scheduling point (engine_status.rs): stopped, this task and the rest are
-                    // not begun; `run_items` refuses them (owed) and the driver stops before the merge.
-                    if on_board.board.stopping().is_some() {
-                        let rest = tasks.get(at_task..).unwrap_or(&[]).iter().filter(|one| on_board.shows(one.planned.name, job.prefix)).count();
-                        on_board.board.refused(Stage::Heads, u64::try_from(rest).unwrap_or(u64::MAX));
-                        stop_now = true;
-                        break;
-                    }
-                    // The crate's listing: the setup's, or under the plant one made for this task alone
-                    // (the control of engine_owners_once_tests.rs).
-                    let listing = if plant == ListingsPlant::PerAsk { listings.listing(records, over, 0, crate_key, subjects)? } else { listing };
-                    let mine = listing.of_entry(name);
-                    // Shown on the board by the one unit that shows it, labelled by its entry's name.
-                    let running = on_board.shows(name, job.prefix).then(|| {
-                        let entry_name = mine.first().map(|one| one.label.entry_name);
-                        on_board.board.show(Stage::Heads, board_label(entry_name, name), u64::try_from(frame.used()).unwrap_or(u64::MAX), on_board.board.now(on_board.clock))
-                    });
-                    let out = blaze_ids::Hasher::new(HEAD_OUT_DOMAIN);
-                    let mut worked = WorkedHead {
-                        out: ContentId([0; 32]),
-                        defines: SVec::new_in(at_phase),
-                        items: SVec::new_in(at_phase),
-                        reads: SVec::new_in(at_phase),
-                        payload: std::vec::Vec::new_in(Global),
-                        failed: SVec::new_in(at_phase),
-                        ctors: SVec::new_in(at_phase),
-                        adt_failed: false,
-                    };
-                    // When this file is held by this unit yet this entry produced no head (e.g., cut by
-                    // `#[cfg]` on itself or an enclosing inline item), read the unit's `CfgAtoms` cell so a
-                    // crate-level cfg/feature change wakes the entry without waking it on unrelated edits.
-                    if mine.is_empty() {
-                        worked.reads.push(names_read(
-                            view,
-                            CellId { of: scope_name, cell: Cell(blaze_scope::names_cells::NameCell::CfgAtoms { krate: job.prefix }.key()) },
-                        ));
-                    }
-                    // A head task whose entry body holds items owns any block impls first written there.
-                    // Its signature source intentionally ignores body tokens, so read each body's deterministic
-                    // block-module expansion cell (`NameCell::Expansion { call: block_key(crate_key, body) }`):
-                    // absent until the first block module appears, changing when one is added or edited, and
-                    // completely unaffected by sibling items added elsewhere in the crate.
-                    #[cfg(test)]
-                    let mut own_block_reads: Vec<CellId, Alloc<'_>> = Vec::new_in(fa);
-                    if mine.iter().any(|head| head.body_holds_items) {
-                        let mut containers: Vec<blaze_id::ItemKey, Alloc<'static>> = Vec::new_in(scratch_alloc);
-                        let mut pushed_any = false;
-                        let mut push_block = |body: blaze_id::ItemKey| {
-                            let call = crate::body_types::covered::block_key(crate_key, body);
-                            let id = names_read(view, CellId { of: scope_name, cell: Cell(blaze_scope::names_cells::NameCell::Expansion { call }.key()) });
-                            worked.reads.push(id);
+            let mut panicked = false;
+            'chunks: loop {
+                let step = work::unwinding(|| -> Result<ChunkStep, &'static str> {
+                    let mut chunk_reset_batch = false;
+                    let mut chunk_reset_crate = false;
+                    while cur_at_task < cur_tasks.len() {
+                        let Some(task) = cur_tasks.get(cur_at_task) else { break };
+                        let task_began = env.on_board.clock.now();
+                        let mut cur = if let Some(cur) = active.take() {
+                            cur
+                        } else {
+                            let name = task.planned.name;
+                            // The workers' scheduling point (engine_status.rs): stopped, this task and the rest are
+                            // not begun; `run_items` refuses them (owed) and the driver stops before the merge.
+                            if env.on_board.board.stopping().is_some() {
+                                let rest = cur_tasks.get(cur_at_task..).unwrap_or(&[]).iter().filter(|one| env.on_board.shows(one.planned.name, job.prefix)).count();
+                                env.on_board.board.refused(Stage::Heads, u64::try_from(rest).unwrap_or(u64::MAX));
+                                return Ok(ChunkStep::Done { stop_now: true, reset_batch: false, reset_crate: true });
+                            }
+                            // The crate's listing: the setup's, or under the plant one made for this task alone
+                            // (the control of engine_owners_once_tests.rs).
+                            let listing = if env.plant == ListingsPlant::PerAsk { env.listings.listing(records, over, 0, crate_key, env.subjects)? } else { listing };
+                            let mine = listing.of_entry(name);
+                            // Shown on the board by the one unit that shows it, labelled by its entry's name.
+                            let entry_name = mine.first().map(|one| one.label.entry_name).filter(|s| !s.is_empty());
+                            let running = env.on_board.shows(name, job.prefix).then(|| {
+                                env.on_board.board.show(Stage::Heads, board_label(entry_name, name), u64::try_from(frame.used()).unwrap_or(u64::MAX), env.on_board.board.now(env.on_board.clock))
+                            });
+                            let out_hash = blaze_ids::Hasher::new(HEAD_OUT_DOMAIN);
+                            let mut worked = WorkedHead {
+                                out: ContentId([0; 32]),
+                                defines: SVec::new_in(env.at_phase),
+                                items: SVec::new_in(env.at_phase),
+                                reads: SVec::new_in(env.at_phase),
+                                payload: std::vec::Vec::new_in(Global),
+                                failed: SVec::new_in(env.at_phase),
+                                ctors: SVec::new_in(env.at_phase),
+                                adt_failed: false,
+                                ns: 0,
+                                label: entry_name,
+                            };
+                            if mine.is_empty() {
+                                worked.reads.push(names_read(
+                                    env.view,
+                                    CellId { of: scope_name, cell: Cell(blaze_scope::names_cells::NameCell::CfgAtoms { krate: job.prefix }.key()) },
+                                ));
+                            }
                             #[cfg(test)]
-                            own_block_reads.push(id);
-                            pushed_any = true;
-                        };
-                        for head in mine.iter().filter(|head| head.body_holds_items) {
-                            match head.want {
-                                Want::Fn(lib) => push_block(lib),
-                                Want::Impl(lib) | Want::Members(lib) | Want::MemberFn(lib, _) => {
-                                    if containers.scan_for(&lib).is_none() {
-                                        containers.push(lib);
-                                        records.each_member_row(lib, &mut |m| push_block(m.key));
+                            let mut own_block_reads: Vec<CellId, Alloc<'_>> = Vec::new_in(fa);
+                            if mine.iter().any(|head| head.body_holds_items) {
+                                let mut containers: Vec<blaze_id::ItemKey, Alloc<'static>> = Vec::new_in(scratch_alloc);
+                                let mut pushed_any = false;
+                                let mut push_block = |body: blaze_id::ItemKey| {
+                                    let call = crate::body_types::covered::block_key(crate_key, body);
+                                    let id = names_read(env.view, CellId { of: scope_name, cell: Cell(blaze_scope::names_cells::NameCell::Expansion { call }.key()) });
+                                    worked.reads.push(id);
+                                    #[cfg(test)]
+                                    own_block_reads.push(id);
+                                    pushed_any = true;
+                                };
+                                for head in mine.iter().filter(|head| head.body_holds_items) {
+                                    match head.want {
+                                        Want::Fn(lib) => push_block(lib),
+                                        Want::Impl(lib) | Want::Members(lib) | Want::MemberFn(lib, _) => {
+                                            if containers.scan_for(&lib).is_none() {
+                                                containers.push(lib);
+                                                records.each_member_row(lib, &mut |m| push_block(m.key));
+                                            }
+                                        }
+                                        Want::Head(_) | Want::Adt(_) => {}
                                     }
                                 }
-                                Want::Head(_) | Want::Adt(_) => {}
+                                if !pushed_any {
+                                    let id = crate::engine_body_plan::not_held_cell(env.view, scope_name, job.prefix);
+                                    worked.reads.push(id);
+                                    #[cfg(test)]
+                                    own_block_reads.push(id);
+                                }
+                            }
+                            let mut failed: Option<&'static str> = None;
+                            // Two heads under one cell would be two values under one key (rule 21): the whole
+                            // entry is refused, the two heads named as its text names them.
+                            if let Some(two) = mine.windows(2).find(|two| two.first().zip(two.get(1)).is_some_and(|(a, b)| a.cell == b.cell))
+                                && let (Some(first), Some(second)) = (two.first(), two.get(1))
+                            {
+                                let (one, other) = (first.label, second.label);
+                                failed = Some(crate::engine_head_notes::leak(g, format_args!("two heads of its entry fall under one cell: {one} and {other}, the same kind and name (engine_heads.rs `head_cell`)")));
+                            }
+                            // Track the expansion cell even when the call has no head yet. A change that adds
+                            // its first head must rerun this entry. Freezing a head requests its text separately.
+                            for (_, call) in listing.calls_of(name).iter() {
+                                if !env.expansion_reads {
+                                    break;
+                                }
+                                worked.reads.push(names_read(env.view, CellId { of: scope_name, cell: Cell(blaze_scope::names_cells::NameCell::Expansion { call: *call }.key()) }));
+                            }
+                            let mine = if failed.is_some() { &mine[..0] } else { mine };
+                            ActiveTask {
+                                mine,
+                                at_head: 0,
+                                running,
+                                out: out_hash,
+                                worked,
+                                failed,
+                                incomplete_reads: false,
+                                settled: 0,
+                                elapsed_ns: 0,
+                                #[cfg(test)]
+                                own_block_reads,
+                                #[cfg(not(test))]
+                                _frame: core::marker::PhantomData,
+                            }
+                        };
+                        while cur.at_head < cur.mine.len() {
+                            let Some(head) = cur.mine.get(cur.at_head) else { break };
+                            let (cell, want) = (&head.cell, &head.want);
+                            cur.worked.items.push((head.item, *cell, job.prefix));
+                            // An ADT's constructors, whether its head freezes or not: a failed head's are listed
+                            // as not run ([`ctor_facts`]), never left without a row's word.
+                            if let Want::Adt(lib) = *want {
+                                ctors_of(records, lib, &mut cur.worked.ctors);
+                            }
+                            // Frozen through the worker's one source, its reads its cells' own (engine_heads_once.rs
+                            // `one_head`; a head that does not freeze is frozen again alone, as before).
+                            let unserved_before = opened.load.unserved_len();
+                            let made = crate::engine_heads_once::one_head(&job_cx, &mut source, &mut owners, *want, task, &mut |id| cur.worked.reads.push(id), &mut cur.failed);
+                            cur.incomplete_reads |= cur.failed.is_some();
+                            cur.at_head += 1;
+                            if let Some(why) = job_cx.engine_refusal.get() {
+                                cur.failed.get_or_insert(why);
+                                cur.incomplete_reads = true;
+                                chunk_reset_batch = true;
+                                break;
+                            }
+                            // Each cell once so far, whenever the list has doubled since it last was.
+                            if cur.worked.reads.len() > cur.settled.saturating_mul(2).max(SETTLE_AT) {
+                                once_each(&mut cur.worked.reads);
+                                cur.settled = cur.worked.reads.len();
+                            }
+                            let cell = *cell;
+                            // A head not frozen fails alone (module docs): its cell the digest of its reason.
+                            match made {
+                                Ok(made) => {
+                                    cur.worked.defines.push((cell, made.out));
+                                    cur.out.update(&cell.0).update(&made.out.0);
+                                    // The cell too: a body finds a member's head by it (engine_seeds.rs `StretchHeads`).
+                                    let wb = want_bytes(*want);
+                                    let entry_bytes = wb.len().saturating_add(16).saturating_add(4).saturating_add(made.bytes.len());
+                                    if cur.worked.payload.is_empty() && cur.mine.len() == 1 {
+                                        // Single-head entry (common case): reserve exact entry bytes + trailer room
+                                        // so `payload` takes one `Global` allocation instead of doubling 4-5 times.
+                                        cur.worked.payload.reserve_exact(entry_bytes.saturating_add(24));
+                                    } else {
+                                        cur.worked.payload.reserve(entry_bytes);
+                                    }
+                                    cur.worked.payload.extend_from_slice(&wb);
+                                    cur.worked.payload.extend_from_slice(&cell.0);
+                                    cur.worked.payload.extend_from_slice(&u32::try_from(made.bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
+                                    cur.worked.payload.extend_from_slice(&made.bytes);
+                                }
+                                Err(mut cause) => {
+                                    if let Some(words) = opened.load.with_first_unserved_error_since(unserved_before, |err| {
+                                        crate::engine_head_notes::leak(g, format_args!("{}; expansion read failed: {err}", cause.words))
+                                    }) {
+                                        cause.words = words;
+                                    }
+                                    let head = crate::engine_head_consts::head_label(records, *want, g);
+                                    let digest = cause.digest(HEAD_FAILED_DOMAIN);
+                                    cur.worked.defines.push((cell, digest));
+                                    cur.out.update(&cell.0).update(&digest.0);
+                                    cur.worked.failed.push((cell, head, cause));
+                                    cur.worked.adt_failed |= matches!(want, Want::Adt(_));
+                                }
+                            }
+                            // Large multi-head entries (e.g. `sol!` macro expansions with hundreds of items)
+                            // can exhaust the per-worker bump scratch frame within a single task if we wait
+                            // until the end of the task to reset. Yield mid-task so `scratch_frame` resets
+                            // and trims cleanly between heads while preserving `cur` across batches.
+                            if cur.at_head < cur.mine.len() && batch_frame.used() >= scratch_reset_at {
+                                if let Some(why) = crate::engine_heads_once::job_refusal(&freeze_names, &eval_names, g) {
+                                    cur.failed.get_or_insert(why);
+                                    cur.incomplete_reads = true;
+                                }
+                                cur.elapsed_ns = cur.elapsed_ns.saturating_add(env.on_board.clock.now().since(task_began).map_or(0, crate::engine_times::ns));
+                                active = Some(cur);
+                                return Ok(ChunkStep::YieldMidTask);
                             }
                         }
-                        if !pushed_any {
-                            let id = crate::engine_body_plan::not_held_cell(view, scope_name, job.prefix);
-                            worked.reads.push(id);
-                            #[cfg(test)]
-                            own_block_reads.push(id);
-                        }
-                    }
-                    let mut failed: Option<&'static str> = None;
-                    // Two heads under one cell would be two values under one key (rule 21): the whole
-                    // entry is refused, the two heads named as its text names them.
-                    if let Some(two) = mine.windows(2).find(|two| two.first().zip(two.get(1)).is_some_and(|(a, b)| a.cell == b.cell))
-                        && let (Some(first), Some(second)) = (two.first(), two.get(1))
-                    {
-                        let (one, other) = (first.label, second.label);
-                        failed = Some(crate::engine_head_notes::leak(g, format_args!("two heads of its entry fall under one cell: {one} and {other}, the same kind and name (engine_heads.rs `head_cell`)")));
-                    }
-                    // Track the expansion cell even when the call has no head yet. A change that adds
-                    // its first head must rerun this entry. Freezing a head requests its text separately.
-                    for (_, call) in listing.calls_of(name).iter() {
-                        if !expansion_reads {
-                            break;
-                        }
-                        worked.reads.push(names_read(view, CellId { of: scope_name, cell: Cell(blaze_scope::names_cells::NameCell::Expansion { call: *call }.key()) }));
-                    }
-                    let mine = if failed.is_some() { &mine[..0] } else { mine };
-                    ActiveTask {
-                        mine,
-                        at_head: 0,
-                        running,
-                        out,
-                        worked,
-                        failed,
-                        incomplete_reads: false,
-                        settled: 0,
-                        #[cfg(test)]
-                        own_block_reads,
-                        #[cfg(not(test))]
-                        _frame: core::marker::PhantomData,
-                    }
-                };
-                while cur.at_head < cur.mine.len() {
-                    let Some(head) = cur.mine.get(cur.at_head) else { break };
-                    let (cell, want) = (&head.cell, &head.want);
-                    cur.worked.items.push((head.item, *cell, job.prefix));
-                    // An ADT's constructors, whether its head freezes or not: a failed head's are listed
-                    // as not run ([`ctor_facts`]), never left without a row's word.
-                    if let Want::Adt(lib) = *want {
-                        ctors_of(records, lib, &mut cur.worked.ctors);
-                    }
-                    // Frozen through the split's one source, its reads its cells' own (engine_heads_once.rs
-                    // `one_head`; a head that does not freeze is frozen again alone, as before).
-                    let unserved_before = opened.load.unserved_len();
-                    let made = crate::engine_heads_once::one_head(&job_cx, &mut source, &mut owners, *want, task, &mut |id| cur.worked.reads.push(id), &mut cur.failed);
-                    cur.incomplete_reads |= cur.failed.is_some();
-                    cur.at_head += 1;
-                    if let Some(why) = job_cx.engine_refusal.get() {
-                        cur.failed.get_or_insert(why);
-                        cur.incomplete_reads = true;
-                        break;
-                    }
-                    // Each cell once so far, whenever the list has doubled since it last was.
-                    if cur.worked.reads.len() > cur.settled.saturating_mul(2).max(SETTLE_AT) {
-                        once_each(&mut cur.worked.reads);
-                        cur.settled = cur.worked.reads.len();
-                    }
-                    let cell = *cell;
-                    // A head not frozen fails alone (module docs): its cell the digest of its reason.
-                    match made {
-                        Ok(made) => {
-                            cur.worked.defines.push((cell, made.out));
-                            cur.out.update(&cell.0).update(&made.out.0);
-                            // The cell too: a body finds a member's head by it (engine_seeds.rs `StretchHeads`).
-                            let wb = want_bytes(*want);
-                            let entry_bytes = wb.len().saturating_add(16).saturating_add(4).saturating_add(made.bytes.len());
-                            if cur.worked.payload.is_empty() && cur.mine.len() == 1 {
-                                // Single-head entry (common case): reserve exact entry bytes + trailer room
-                                // so `payload` takes one `Global` allocation instead of doubling 4-5 times.
-                                cur.worked.payload.reserve_exact(entry_bytes.saturating_add(24));
-                            } else {
-                                cur.worked.payload.reserve(entry_bytes);
-                            }
-                            cur.worked.payload.extend_from_slice(&wb);
-                            cur.worked.payload.extend_from_slice(&cell.0);
-                            cur.worked.payload.extend_from_slice(&u32::try_from(made.bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
-                            cur.worked.payload.extend_from_slice(&made.bytes);
-                        }
-                        Err(mut cause) => {
-                            if let Some(words) = opened.load.with_first_unserved_error_since(unserved_before, |err| {
-                                crate::engine_head_notes::leak(g, format_args!("{}; expansion read failed: {err}", cause.words))
-                            }) {
-                                cause.words = words;
-                            }
-                            let head = crate::engine_head_consts::head_label(records, *want, g);
-                            let digest = cause.digest(HEAD_FAILED_DOMAIN);
-                            cur.worked.defines.push((cell, digest));
-                            cur.out.update(&cell.0).update(&digest.0);
-                            cur.worked.failed.push((cell, head, cause));
-                            cur.worked.adt_failed |= matches!(want, Want::Adt(_));
-                        }
-                    }
-                    // Large multi-head entries (e.g. `sol!` macro expansions with hundreds of items)
-                    // can exhaust the per-split bump scratch frame within a single task if we wait
-                    // until the end of the task to reset. Yield mid-task so `scratch_frame` resets
-                    // and trims cleanly between heads while preserving `cur` across batches.
-                    if cur.at_head < cur.mine.len() && batch_frame.used() >= scratch_reset_at {
+                        // A read offered with no owner, or past a cap, fails the task by name (rule 3).
                         if let Some(why) = crate::engine_heads_once::job_refusal(&freeze_names, &eval_names, g) {
                             cur.failed.get_or_insert(why);
                             cur.incomplete_reads = true;
+                            chunk_reset_batch = true;
                         }
-                        active = Some(cur);
-                        break 'batch;
-                    }
-                }
-                // A read offered with no owner, or past a cap, fails the task by name (rule 3).
-                if let Some(why) = crate::engine_heads_once::job_refusal(&freeze_names, &eval_names, g) {
-                    cur.failed.get_or_insert(why);
-                    cur.incomplete_reads = true;
-                }
-                if let Some((_, why)) = opened.load.refused() {
-                    cur.failed.get_or_insert(why);
-                    cur.incomplete_reads = true;
-                }
-                if let Some(why) = packs.refused() {
-                    cur.failed.get_or_insert(why);
-                    cur.incomplete_reads = true;
-                }
-                // What the phase keeps of this task until its row is written: each cell once, in a
-                // block of that size.
-                if cur.failed.is_some() {
-                    // Even a refusal before the first freeze depends on its member's names record.
-                    cur.worked.reads.push(job.cells[1]);
-                }
-                #[cfg(test)]
-                match plant {
-                    ListingsPlant::WholeItemFile => {
-                        for id in &mut cur.worked.reads {
-                            if id.of.kind == Kind::FileItems && id.cell != crate::engine_tasks::SURFACE && id.cell != crate::engine_tasks::HEADS {
-                                id.cell = WHOLE;
+                        if let Some((_, why)) = opened.load.refused() {
+                            cur.failed.get_or_insert(why);
+                            cur.incomplete_reads = true;
+                            chunk_reset_crate = true;
+                        }
+                        if let Some(why) = env.packs.refused() {
+                            cur.failed.get_or_insert(why);
+                            cur.incomplete_reads = true;
+                        }
+                        if cur.failed.is_some() {
+                            // Even a refusal before the first freeze depends on its member's names record.
+                            cur.worked.reads.push(job.cells[1]);
+                        }
+                        #[cfg(test)]
+                        match env.plant {
+                            ListingsPlant::WholeItemFile => {
+                                for id in &mut cur.worked.reads {
+                                    if id.of.kind == Kind::FileItems && id.cell != crate::engine_tasks::SURFACE && id.cell != crate::engine_tasks::HEADS {
+                                        id.cell = WHOLE;
+                                    }
+                                }
                             }
+                            ListingsPlant::DropItemText(missing) => cur.worked.reads.retain(|id| *id != missing),
+                            ListingsPlant::DropOwnNames => cur.worked.reads.retain(|id| cur.own_block_reads.scan_for(id).is_none()),
+                            _ => {}
+                        }
+                        once_each(&mut cur.worked.reads);
+                        cur.worked.reads.shrink_to_fit();
+                        env.once.read_list(&cur.worked.reads);
+                        let task_ns = cur.elapsed_ns.saturating_add(env.on_board.clock.now().since(task_began).map_or(0, crate::engine_times::ns));
+                        cur.worked.ns = task_ns;
+                        cur_done.push(match cur.failed {
+                            Some(why) => Err(HeadFailed { why, reads: cur.worked.reads, incomplete_reads: cur.incomplete_reads, ns: task_ns, label: cur.worked.label }),
+                            None => {
+                                cur.worked.out = cur.out.finish();
+                                Ok(cur.worked)
+                            }
+                        });
+                        if let Some(running) = cur.running {
+                            running.end(env.on_board.board.now(env.on_board.clock));
+                        }
+                        cur_at_task += 1;
+                        if cur_at_task < cur_tasks.len() && (chunk_reset_batch || batch_frame.used() >= scratch_reset_at) {
+                            return Ok(ChunkStep::YieldMidTask);
                         }
                     }
-                    ListingsPlant::DropItemText(missing) => cur.worked.reads.retain(|id| *id != missing),
-                    ListingsPlant::DropOwnNames => cur.worked.reads.retain(|id| cur.own_block_reads.scan_for(id).is_none()),
-                    _ => {}
-                }
-                once_each(&mut cur.worked.reads);
-                cur.worked.reads.shrink_to_fit();
-                once.read_list(&cur.worked.reads);
-                done.push(match cur.failed {
-                    Some(why) => Err(HeadFailed { why, reads: cur.worked.reads, incomplete_reads: cur.incomplete_reads }),
-                    None => {
-                        cur.worked.out = cur.out.finish();
-                        Ok(cur.worked)
-                    }
+                    Ok(ChunkStep::Done {
+                        stop_now: false,
+                        reset_batch: chunk_reset_batch || batch_frame.used() >= scratch_reset_at,
+                        reset_crate: chunk_reset_crate,
+                    })
                 });
-                if let Some(running) = cur.running {
-                    running.end(on_board.board.now(on_board.clock));
-                }
-                at_task += 1;
-                if batch_frame.used() >= scratch_reset_at {
-                    break;
+                match step {
+                    Ok(Ok(ChunkStep::YieldMidTask)) => {
+                        // Reset `scratch_frame` and resume `cur_at` on the next batch iteration.
+                        break 'chunks;
+                    }
+                    Ok(Ok(ChunkStep::Done { stop_now, reset_batch, reset_crate })) => {
+                        let chunk_ns = env.on_board.clock.now().since(cur_began).map_or(0, crate::engine_times::ns);
+                        let chunk_start = crate::engine_times::ns(cur_began.since_start());
+                        let finished = core::mem::replace(&mut cur_done, SVec::new_in(env.at_phase));
+                        out.push((u32::try_from(cur_at).unwrap_or(u32::MAX), (Ok(Ok(finished)), chunk_ns), chunk_start));
+                        if stop_now || reset_crate {
+                            keep_going = false;
+                            break 'chunks;
+                        }
+                        let claimed = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(&next_at) = env.dispatch.get(claimed) else {
+                            keep_going = false;
+                            break 'chunks;
+                        };
+                        let Some(next_split) = env.splits.get(next_at) else {
+                            keep_going = false;
+                            break 'chunks;
+                        };
+                        if usize::try_from(next_split.job).ok() != Some(job_idx) {
+                            next_crate_slot = Some(claimed);
+                            keep_going = false;
+                            break 'chunks;
+                        }
+                        cur_at = next_at;
+                        let from_idx = usize::try_from(next_split.from).unwrap_or(0);
+                        let to_idx = usize::try_from(next_split.to).unwrap_or(from_idx);
+                        cur_tasks = job.tasks.get(from_idx..to_idx).unwrap_or(&[]);
+                        cur_began = env.on_board.clock.now();
+                        cur_done = SVec::with_capacity_in(cur_tasks.len(), env.at_phase);
+                        cur_at_task = 0;
+                        if reset_batch {
+                            break 'chunks;
+                        }
+                    }
+                    Ok(Err(why)) => {
+                        active = None;
+                        cur_done.clear();
+                        let chunk_ns = env.on_board.clock.now().since(cur_began).map_or(0, crate::engine_times::ns);
+                        let chunk_start = crate::engine_times::ns(cur_began.since_start());
+                        out.push((u32::try_from(cur_at).unwrap_or(u32::MAX), (Ok(Err(why)), chunk_ns), chunk_start));
+                        keep_going = false;
+                        break 'chunks;
+                    }
+                    Err(work::Panicked) => {
+                        active = None;
+                        cur_done.clear();
+                        panicked = true;
+                        let chunk_ns = env.on_board.clock.now().since(cur_began).map_or(0, crate::engine_times::ns);
+                        let chunk_start = crate::engine_times::ns(cur_began.since_start());
+                        out.push((u32::try_from(cur_at).unwrap_or(u32::MAX), (Err(work::Panicked), chunk_ns), chunk_start));
+                        keep_going = false;
+                        break 'chunks;
+                    }
                 }
             }
-            total_lowered = total_lowered.saturating_add(source.lowered);
-            total_eval_lowered = total_eval_lowered.saturating_add(source.eval_lowered);
-            total_taken = total_taken.saturating_add(source.taken);
-            Ok(())
+            if !panicked {
+                total_lowered = total_lowered.saturating_add(source.lowered);
+                total_eval_lowered = total_eval_lowered.saturating_add(source.eval_lowered);
+                total_taken = total_taken.saturating_add(source.taken);
+            }
         });
-        batch_res?;
-        if stop_now {
-            break;
-        }
     }
     // Every lowering the source made, its constant evaluator's too (front2 head.rs
     // `Frozen::eval_lowered`): the work the stage did.
-    once.job_done(total_lowered.saturating_add(total_eval_lowered), total_taken);
-    Ok(done)
+    env.once.job_done(total_lowered.saturating_add(total_eval_lowered), total_taken);
+    next_crate_slot
 }
 
 /// The most heads one head's freeze is followed through ([`heads_of`], rule 18): past it the
@@ -5639,5 +6227,32 @@ mod nested {
         let mut siblings = blaze_own::Vec::new_in(alloc);
         by_path.for_each_sibling(&outlined, second_slot, |slot| siblings.push(slot));
         assert_eq!(siblings.as_slice(), [first_slot, second_slot]);
+    }
+
+    #[test]
+    fn rule_weighted_splits_keeps_small_files_whole_and_caps_heavy_files() {
+        // 8 small files (weight 10 each, 5 tasks each) on 8 workers: zero files split.
+        let small_files = [(5usize, 10usize); 8];
+        let small_weights = [2usize; 40];
+        let small: std::vec::Vec<_> = rule_weighted_splits(&small_files, &small_weights, 80, 32, 8).collect();
+        assert_eq!(small.len(), 8);
+        assert!(small.iter().all(|(r, _)| r.len() == 5));
+
+        // 1 heavy macro file (120 tasks, weight 3 each = 360) with low proportional `requested = 1`
+        // or `2` on 18 workers: must still split into fine work-stealing chunks (~weight 24),
+        // never a single 120-task or 60-task straggler split.
+        let heavy_files = [(120usize, 360usize)];
+        let heavy_weights = [3usize; 120];
+        for requested in [1usize, 2usize] {
+            let chunks: std::vec::Vec<_> = rule_weighted_splits(&heavy_files, &heavy_weights, 360, requested, 18).collect();
+            assert_eq!(chunks.len(), 15, "expected 15 balanced chunks of weight 24 (requested={requested}): {chunks:?}");
+            assert_eq!(chunks.iter().map(|(r, _)| r.len()).sum::<usize>(), 120);
+            assert!(chunks.iter().all(|(_, w)| *w <= RULE_FILE_CHUNK_WEIGHT));
+        }
+
+        // Single-worker run keeps the file whole.
+        let serial: std::vec::Vec<_> = rule_weighted_splits(&heavy_files, &heavy_weights, 360, 1, 1).collect();
+        assert_eq!(serial.len(), 1);
+        assert_eq!(serial[0].0, 0..120);
     }
 }

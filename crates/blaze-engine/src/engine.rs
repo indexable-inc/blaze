@@ -624,26 +624,25 @@ impl<'a> Readers<'a> {
         }
         let alloc = self.alloc;
         if self.is_empty() {
-            let mut cell_count = 0usize;
-            let mut edge_count = 0usize;
-            for (_, delta) in edits.iter() {
-                let mut added_here = 0usize;
-                for (_, added) in delta.iter() {
+            // Single-pass cold construction: decode each compact edit edge once instead of three
+            // times (count, `any`, `push_row`). On a cold build every edit is an addition, so
+            // pre-sizing `names`'s values to `edits.len()` avoids reallocating the 33-byte `Name`
+            // column.
+            let total = edits.len();
+            let est_cells = total.div_ceil(4);
+            let mut keys = Vec::with_capacity_in(est_cells, alloc);
+            let mut names = Csr::with_capacity_in(est_cells, total, alloc);
+            let mut scratch: SVec<'a, Name> = Vec::new_in(alloc);
+            for (id, delta) in edits.iter() {
+                scratch.clear();
+                for (reader, added) in delta.iter() {
                     if added {
-                        added_here = added_here.saturating_add(1);
+                        scratch.push(reader);
                     }
                 }
-                if added_here > 0 {
-                    cell_count = cell_count.saturating_add(1);
-                    edge_count = edge_count.saturating_add(added_here);
-                }
-            }
-            let mut keys = Vec::with_capacity_in(cell_count, alloc);
-            let mut names = Csr::with_capacity_in(cell_count, edge_count, alloc);
-            for (id, delta) in edits.iter() {
-                if delta.iter().any(|(_, added)| added) {
+                if !scratch.is_empty() {
                     keys.push(id);
-                    names.push_row(delta.iter().filter_map(|(reader, added)| added.then_some(reader)));
+                    names.push_slice(&scratch);
                 }
             }
             self.keys = keys;
@@ -1376,8 +1375,9 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     tasks: SVec<'a, Task>,
     /// Why each of the open phase's tasks was entered, in `tasks`' order.
     opened: SVec<'a, Cause>,
-    /// Cells moved this request.
-    moved: SSet<'a, CellId>,
+    /// Cells moved this request (flat linear-probing table: O(1) insert, zero per-node drops on
+    /// cold builds where `moved` is never iterated).
+    moved: CellTable<'a, ()>,
     entered: SVec<'a, Name>,
     /// Where the last filed batch starts in `entered`: [`Engine::merged`].
     merged_from: usize,
@@ -1396,6 +1396,14 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     /// [`EngineError::ReadAfterMerge`] (ready.rs R1). Goes at the switch, the check made
     /// unconditional.
     ready: bool,
+    /// Whether `last` held any prior rows or owed state (`serial != 0`, or non-empty owed sets).
+    /// When `false` (cold build), `last` has zero prior readers for any cell defined during this
+    /// request, enabling the cold `readers_of` and `finish` fast paths.
+    has_prior_rows: bool,
+    /// Whether any cell moved during this request observed at least one stale reader in
+    /// [`Engine::readers_of`]. When `!has_prior_rows && !had_stale_cell`, every moved cell is
+    /// already settled at `finish` with zero `Overlay::saw` or `owed_cells` churn.
+    had_stale_cell: bool,
 }
 
 impl<'a, S: Scope, L: LastAnswer> Engine<'a, S, L, Paired<'a>> {
@@ -1410,6 +1418,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// tasks whose key moved, its tasks gone (their cells move to absent), the owed tasks, and
     /// the readers of the owed cells. Its writes to the reverse index are kept in `R`.
     pub fn with_index_in(tools: Tools, last: L, edit: &Edit<'_>, scope: S, plant: Plant, alloc: SharedAlloc<'a>) -> Result<Engine<'a, S, L, R>, EngineError> {
+        let had_serial = last.serial().0 != 0;
         let serial = Gen(last.serial().0 + 1);
         let view = Overlay::new_in(last, serial, plant, alloc)?;
         let mut engine = Engine {
@@ -1431,7 +1440,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             changed_inputs: BTreeMap::new_in(alloc),
             tasks: Vec::new_in(alloc),
             opened: Vec::new_in(alloc),
-            moved: BTreeSet::new_in(alloc),
+            moved: CellTable::new_in(alloc),
             entered: Vec::new_in(alloc),
             merged_from: 0,
             causes: Vec::new_in(alloc),
@@ -1440,10 +1449,22 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             grew: BTreeSet::new_in(alloc),
             orphans: BTreeSet::new_in(alloc),
             ready: false,
+            has_prior_rows: had_serial,
+            had_stale_cell: false,
         };
         let owed_before: SVec<'a, Planned> = engine.view.owed_tasks();
+        if !owed_before.is_empty() {
+            engine.has_prior_rows = true;
+        }
+        let cells: SVec<'a, CellId> = engine.view.owed_cells();
+        if !cells.is_empty() {
+            engine.has_prior_rows = true;
+        }
         for (file, plan) in edit.files.iter() {
             let old = engine.view.take_file_members(*file)?;
+            if !old.names.is_empty() {
+                engine.has_prior_rows = true;
+            }
             let mut names: SVec<'a,Name> = Vec::with_capacity_in(plan.len(), alloc);
             for planned in plan.iter() {
                 names.push(planned.name);
@@ -1482,7 +1503,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let planned = engine.planned.get(&planned.name).copied().unwrap_or(*planned);
             engine.candidate(planned, None)?;
         }
-        let cells: SVec<'a,CellId> = engine.view.owed_cells();
         for id in cells.iter() {
             engine.readers_of(*id, None)?;
         }
@@ -1748,6 +1768,19 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         out.clear();
         let mut edits = core::mem::replace(&mut self.edits, Vec::new_in(self.alloc));
         self.index.edits_of(id, &mut edits);
+        if !self.has_prior_rows && self.plant == Plant::None {
+            for (name, added) in edits.iter() {
+                if *added {
+                    out.push(*name);
+                }
+            }
+            if out.len() > 1 {
+                out.sort_unstable();
+                out.dedup();
+            }
+            self.edits = edits;
+            return Ok(());
+        }
         let found = self.view.last_readers_into(id, out);
         let stale = self.plant == Plant::ReadersStale;
         out.retain(|name| stale || edits.binary_search_by_key(name, |edit| edit.0).map_or(true, |at| edits[at].1));
@@ -2543,6 +2576,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     fn readers_of(&mut self, id: CellId, moved_in: Option<Phase>) -> Result<(), EngineError> {
         let mut readers = core::mem::replace(&mut self.names, Vec::new_in(self.alloc));
         self.readers_into(id, &mut readers)?;
+        if !self.has_prior_rows && self.plant == Plant::None && readers.is_empty() {
+            if self.view.stale_of(&id).is_some() {
+                self.view.count_stale(id, 0);
+            }
+            self.names = readers;
+            return Ok(());
+        }
         let now = self.view.digest(&id);
         let mut found = core::mem::replace(&mut self.found, Vec::new_in(self.alloc));
         found.clear();
@@ -2577,8 +2617,15 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(EngineError::ReadAfterMerge { reader, read: id });
         }
         // The cell's stale count from this visit on (overlay.rs "Stale counts"): `finish` settles
-        // the cell when it is 0, asking no reader again.
-        self.view.count_stale(id, stale);
+        // the cell when it is 0, asking no reader again. On a cold build (`!has_prior_rows`),
+        // only track cells that actually observed a stale reader so `Overlay::put_row` does not
+        // search a 200k-entry `stale` map on every read.
+        if stale > 0 {
+            self.had_stale_cell = true;
+            self.view.count_stale(id, stale);
+        } else if self.has_prior_rows || self.plant != Plant::None || self.view.stale_of(&id).is_some() {
+            self.view.count_stale(id, 0);
+        }
         self.names = readers;
         for planned in found.iter() {
             self.candidate(*planned, moved_in.map(|phase| (phase, id)))?;
@@ -2590,7 +2637,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// A cell's digest changed (or it went): recorded, owed, and its readers made candidates.
     fn move_cell(&mut self, id: CellId, digest: Option<ContentId>, phase: Option<Phase>) -> Result<(), EngineError> {
         self.view.set_cell(id, digest);
-        self.moved.insert(id);
+        self.moved.insert(id, ());
         self.readers_of(id, phase)
     }
 
@@ -2791,33 +2838,57 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if let Some((&phase, names)) = self.pending.first_key_value() && let Some(&name) = names.first() {
             return Err(EngineError::StillPending { phase, name });
         }
-        for id in self.moved.iter() {
-            self.view.owe_cell(*id, self.serial);
-        }
-        // A cell is settled when every reader's row saw its digest: its stale count is 0. The
-        // count is exact (overlay.rs "Stale counts"): every owed cell was visited, by `new_in`
-        // (the last answer's owed cells) or by `move_cell` (this request's), a visit follows each
-        // change of the cell's digest, and every change of a reader's row since goes through
-        // `take_row` and `put_row`, which move the count; no reader is asked again here.
-        let owed = self.view.owed_cells();
-        let mut settled: SVec<'a,CellId> = Vec::new_in(self.alloc);
-        for id in owed.iter() {
-            match self.view.stale_of(id) {
-                Some(0) => settled.push(*id),
-                Some(_) => {}
-                None => return Err(EngineError::StaleCount { cell: *id }),
+        if !self.has_prior_rows && self.plant == Plant::None {
+            // Cold fast path: `last` had zero standing rows and zero prior owed cells, so no prior
+            // reader exists for any cell defined during this request. Skip inserting and removing
+            // every moved cell in `work.owed_cells`, keeping only any cell that actually observed
+            // a still-stale reader during this request.
+            let owed_count = u32::try_from(self.moved.len()).unwrap_or(u32::MAX);
+            let mut still_owed = 0u32;
+            if self.had_stale_cell {
+                for id in self.moved.keys() {
+                    if self.view.stale_of(id).is_some_and(|count| count > 0) {
+                        self.view.owe_cell(*id, self.serial);
+                        still_owed = still_owed.saturating_add(1);
+                    }
+                }
+            } else {
+                self.view.forget_owed_cells();
             }
-        }
-        let (saw_calls, compared) = self.view.take_cost();
-        self.report.settle.saw_calls += saw_calls;
-        self.report.settle.compared += compared;
-        self.report.settle.owed = u32::try_from(owed.len()).unwrap_or(u32::MAX);
-        self.report.settle.settled = u32::try_from(settled.len()).unwrap_or(u32::MAX);
-        for id in settled.iter() {
-            self.view.settle(*id);
-        }
-        if self.plant == Plant::OwedForgotten {
-            self.view.forget_owed_cells();
+            let (saw_calls, compared) = self.view.take_cost();
+            self.report.settle.saw_calls += saw_calls;
+            self.report.settle.compared += compared;
+            self.report.settle.owed = owed_count;
+            self.report.settle.settled = owed_count.saturating_sub(still_owed);
+        } else {
+            for id in self.moved.keys() {
+                self.view.owe_cell(*id, self.serial);
+            }
+            // A cell is settled when every reader's row saw its digest: its stale count is 0. The
+            // count is exact (overlay.rs "Stale counts"): every owed cell was visited, by `new_in`
+            // (the last answer's owed cells) or by `move_cell` (this request's), a visit follows each
+            // change of the cell's digest, and every change of a reader's row since goes through
+            // `take_row` and `put_row`, which move the count; no reader is asked again here.
+            let owed = self.view.owed_cells();
+            let mut settled: SVec<'a, CellId> = Vec::new_in(self.alloc);
+            for id in owed.iter() {
+                match self.view.stale_of(id) {
+                    Some(0) => settled.push(*id),
+                    Some(_) => {}
+                    None => return Err(EngineError::StaleCount { cell: *id }),
+                }
+            }
+            let (saw_calls, compared) = self.view.take_cost();
+            self.report.settle.saw_calls += saw_calls;
+            self.report.settle.compared += compared;
+            self.report.settle.owed = u32::try_from(owed.len()).unwrap_or(u32::MAX);
+            self.report.settle.settled = u32::try_from(settled.len()).unwrap_or(u32::MAX);
+            for id in settled.iter() {
+                self.view.settle(*id);
+            }
+            if self.plant == Plant::OwedForgotten {
+                self.view.forget_owed_cells();
+            }
         }
         // The owed rows held (invariant 13): each owed task whose row is under today's key. The
         // owed set is small by construction (read whole by `Overlay::new_in`): one lookup each.
@@ -2979,5 +3050,87 @@ mod readers_csr_tests {
         pairs.reverse();
         let rebuilt = Readers::from_pairs(pairs, alloc);
         assert_eq!(rebuilt, csr);
+    }
+
+    #[test]
+    fn cold_finish_fast_path_settles_with_zero_owed_cells_and_handles_same_stage_waves() {
+        let alloc = blaze_own::testing::heap().shared();
+        let tools = Tools([Tool(ContentId::of("cold finish test tool", b"v1")); key::KINDS]);
+        let file = Name::new(Kind::FileItems, ContentId::of("cold finish file", b"f0"));
+        let producer = Name::new(Kind::Signature, ContentId::of("cold finish prod", b"p0"));
+        let consumer = Name::new(Kind::BodyCheck, ContentId::of("cold finish cons", b"c0"));
+        let cell_a = Cell([7u8; 16]);
+        let digest_a = ContentId::of("cold finish digest", b"d0");
+        let plan = [
+            Planned { name: producer, phase: Phase::new(Stage::Heads, 0), source: ContentId([1; 32]), file },
+            Planned { name: consumer, phase: Phase::new(Stage::Bodies, 0), source: ContentId([2; 32]), file },
+        ];
+        let files = [(file, &plan[..])];
+        let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files }, Everything, Plant::None, alloc)
+            .expect("cold engine init");
+        assert!(!engine.has_prior_rows, "empty Answer must mark has_prior_rows = false");
+        let mut buf = [Buffer::new_in(alloc)];
+        assert_eq!(engine.next_phase().expect("heads phase"), Some(Phase::new(Stage::Heads, 0)));
+        let task_p = engine.tasks()[0];
+        let mut defines = Vec::new_in(alloc);
+        defines.push((cell_a, digest_a));
+        buf[0].push(
+            Done { name: producer, key: task_p.key, out: digest_a, defines, reads: Vec::new_in(alloc), findings: 0, failed: false },
+            Stands::ByReads,
+        );
+        engine.merge(&mut buf).expect("merge heads");
+
+        assert_eq!(engine.next_phase().expect("bodies phase"), Some(Phase::new(Stage::Bodies, 0)));
+        let task_c = engine.tasks()[0];
+        let mut reads = Vec::new_in(alloc);
+        reads.push((CellId { of: producer, cell: cell_a }, digest_a));
+        buf[0].push(
+            Done { name: consumer, key: task_c.key, out: ContentId([9; 32]), defines: Vec::new_in(alloc), reads, findings: 0, failed: false },
+            Stands::ByReads,
+        );
+        engine.merge(&mut buf).expect("merge bodies");
+        assert_eq!(engine.next_phase().expect("done"), None);
+
+        let finished = engine.finish().expect("cold finish");
+        assert!(finished.answer.owed_cells.is_empty(), "cold finish must leave 0 owed cells");
+        assert_eq!(finished.report.settle.owed, 1);
+        assert_eq!(finished.report.settle.settled, 1);
+        assert_eq!(finished.report.settle.saw_calls, 0, "cold build with producer before consumer must do 0 saw calls");
+        assert_eq!(finished.report.settle.compared, 0);
+
+        // Follow-up incremental build over the finished answer must mark `has_prior_rows = true`
+        // and settle moved cells via `CellTable::keys` without leaving stale owed cells.
+        let digest_b = ContentId::of("cold finish digest", b"d1");
+        let plan_v2 = [
+            Planned { name: producer, phase: Phase::new(Stage::Heads, 0), source: ContentId([3; 32]), file },
+            Planned { name: consumer, phase: Phase::new(Stage::Bodies, 0), source: ContentId([2; 32]), file },
+        ];
+        let files_v2 = [(file, &plan_v2[..])];
+        let mut inc = Engine::new_in(tools, finished.answer, &Edit { files: &files_v2 }, Everything, Plant::None, alloc)
+            .expect("inc engine init");
+        assert!(inc.has_prior_rows, "non-empty Answer must mark has_prior_rows = true");
+        assert_eq!(inc.next_phase().expect("inc heads"), Some(Phase::new(Stage::Heads, 0)));
+        let task_p2 = inc.tasks()[0];
+        let mut defines_v2 = Vec::new_in(alloc);
+        defines_v2.push((cell_a, digest_b));
+        buf[0].push(
+            Done { name: producer, key: task_p2.key, out: digest_b, defines: defines_v2, reads: Vec::new_in(alloc), findings: 0, failed: false },
+            Stands::ByReads,
+        );
+        inc.merge(&mut buf).expect("inc merge heads");
+        assert_eq!(inc.next_phase().expect("inc bodies"), Some(Phase::new(Stage::Bodies, 0)));
+        let task_c2 = inc.tasks()[0];
+        let mut reads_v2 = Vec::new_in(alloc);
+        reads_v2.push((CellId { of: producer, cell: cell_a }, digest_b));
+        buf[0].push(
+            Done { name: consumer, key: task_c2.key, out: ContentId([10; 32]), defines: Vec::new_in(alloc), reads: reads_v2, findings: 0, failed: false },
+            Stands::ByReads,
+        );
+        inc.merge(&mut buf).expect("inc merge bodies");
+        assert_eq!(inc.next_phase().expect("inc done"), None);
+        let inc_finished = inc.finish().expect("inc finish");
+        assert!(inc_finished.answer.owed_cells.is_empty());
+        assert_eq!(inc_finished.report.settle.owed, 1);
+        assert_eq!(inc_finished.report.settle.settled, 1);
     }
 }

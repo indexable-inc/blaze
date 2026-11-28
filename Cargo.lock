@@ -946,6 +946,7 @@ dependencies = [
  "blaze-id",
  "blaze-own",
  "blaze-sim",
+ "blaze-sort",
 ]
 
 [[package]]
@@ -1037,6 +1038,10 @@ dependencies = [
  "blaze-tokens",
  "parser",
 ]
+
+[[package]]
+name = "blaze-fixed"
+version = "0.0.0"
 
 [[package]]
 name = "blaze-flow"
@@ -1526,6 +1531,7 @@ dependencies = [
 name = "blaze-machine"
 version = "0.0.0"
 dependencies = [
+ "blaze-fixed",
  "blaze-own",
  "blaze-sim",
 ]
@@ -1661,6 +1667,7 @@ name = "blaze-own"
 version = "0.0.0"
 dependencies = [
  "blaze-check",
+ "blaze-fixed",
  "blaze-memchr",
  "blaze-sim",
 ]

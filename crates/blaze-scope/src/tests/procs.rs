@@ -109,7 +109,8 @@ fn crates() -> [CrateInput<'static>; 3] {
 fn proc_macros_are_declared_with_their_shapes_and_run_through_the_runner() {
     let crates = crates();
     let names = resolved(&crates, &FILES);
-    let g = Alloc::global();
+    let heap = blaze_own::testing::heap();
+    let g = heap.alloc();
     let at = |krate: usize, ns: Namespace, segments: &'static [&'static str]| {
         names.item_at(names.root(krate), ns, Written { kind: PathKind::Plain, segments }, g)
     };
@@ -154,7 +155,8 @@ fn proc_macros_are_declared_with_their_shapes_and_run_through_the_runner() {
 fn a_proc_macro_under_another_attribute_macro_is_declared_and_runs() {
     let crates = crates();
     let names = resolved(&crates, &FILES);
-    let g = Alloc::global();
+    let heap = blaze_own::testing::heap();
+    let g = heap.alloc();
     let at = |krate: usize, ns: Namespace, segments: &'static [&'static str]| {
         names.item_at(names.root(krate), ns, Written { kind: PathKind::Plain, segments }, g)
     };
@@ -201,7 +203,8 @@ pub struct Point;
     let implicit = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: true, entry: false };
     let crates = [input("user", "/user/lib.rs", &[("macros", 1)]), CrateInput { implicit, ..input("macros", "/macros/lib.rs", &[]) }];
     let names = resolved(&crates, &LISTED);
-    let g = Alloc::global();
+    let heap = blaze_own::testing::heap();
+    let g = heap.alloc();
     let at = |krate: usize, ns: Namespace, segments: &'static [&'static str]| {
         names.item_at(names.root(krate), ns, Written { kind: PathKind::Plain, segments }, g)
     };

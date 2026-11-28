@@ -1797,14 +1797,19 @@ fn macho_refuses_out_of_range_chained_import_index() {
 
 /// Real multi-threaded [`crate::ExportRunner`] backed by `std::thread::scope` for verifying
 /// byte-for-byte determinism across worker counts and measuring multi-core scaling.
-struct ThreadExportRunner {
+pub(crate) struct ThreadExportRunner {
     workers: usize,
+    ignore_min_chunk: bool,
     began: std::time::Instant,
 }
 
 impl ThreadExportRunner {
-    fn new(workers: usize) -> Self {
-        Self { workers: workers.max(1), began: std::time::Instant::now() }
+    pub(crate) fn new(workers: usize) -> Self {
+        Self { workers: workers.max(1), ignore_min_chunk: false, began: std::time::Instant::now() }
+    }
+
+    pub(crate) fn new_forced(workers: usize) -> Self {
+        Self { ignore_min_chunk: true, ..Self::new(workers) }
     }
 }
 
@@ -1813,7 +1818,7 @@ impl crate::ExportRunner for ThreadExportRunner {
     where
         F: Fn(usize, &mut [T]) + Sync,
     {
-        let min_chunk = min_chunk.max(1);
+        let min_chunk = if self.ignore_min_chunk { 1 } else { min_chunk.max(1) };
         if self.workers <= 1 || out.len() <= min_chunk {
             if !out.is_empty() {
                 f(0, out);

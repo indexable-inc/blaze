@@ -16,6 +16,20 @@ use super::*;
 use crate::seam::FrontEnd;
 use crate::front2::tables::recorder::TableRead;
 
+/// Normalizes a domain-separated `block_key` / `promoted_key` for `SharedLazyFront::pure_consts`.
+///
+/// `in_body_key` is a 128-bit BLAKE3 hash whose byte 8 has `LibKey::INNER` (`0x80`) set ~50% of
+/// the time; `SharedLazyFront::{get,put}_pure_const` rejects keys with `is_body_local(key)` set.
+/// Callers check `!shared::is_body_local(owner)` first, then clear that single bit so 100% of
+/// pure monomorphic `Block`/`Promoted` records of non-local owners cache across workers with 127
+/// bits of domain-separated BLAKE3 collision resistance.
+#[inline]
+fn shared_in_body_const_key(key: ItemKey) -> ItemKey {
+    let mut bytes = key.0.to_be_bytes();
+    bytes[8] &= !blaze_id::ItemKey::INNER;
+    ItemKey(u128::from_be_bytes(bytes))
+}
+
 /// All internal declarations in this program search the same graph. Keep its covering
 /// reads once, and remember each caller that read them, even on a cached binding or refusal.
 pub(super) struct InternalBindings<'n> {
@@ -237,6 +251,39 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// gap is [`LazyRefusal::Typed`] naming the body.
     pub fn check_one_typed(&mut self, key: ItemKey, records: &mut dyn super::typed::TypedRecords) -> Result<Option<(usize, Checked<'static>)>, crate::run::RunError> {
         self.check_one_by(key, super::fill::Typer::Record(records))
+    }
+
+    /// Returns `true` iff `record` contains any `DataTarget::Static(s)` relocation targeting a
+    /// foreign (`extern`) static, which relies on per-worker `self.statics.foreign` entries and
+    /// therefore must not be cached across workers in `SharedLazyFront::pure_consts`.
+    fn record_has_foreign_static<A: core::alloc::Allocator>(&self, record: &DataRecord<A>) -> bool {
+        for a in record.allocs.iter() {
+            for r in a.relocs.iter() {
+                if let blaze_build::data::DataTarget::Static(s) = r.target {
+                    if self.statics.foreign(s).is_some() {
+                        return true;
+                    }
+                    if let Some(lib) = self.front.keys.library_in(self.front.names, s)
+                        && matches!(self.front.names.extern_abi(lib), Some(Some(_)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Ensures every `DataTarget::Static(s)` target in a cached pure constant `DataRecord` is
+    /// located in `self.front.keys` on this worker before returning the record to the caller.
+    fn locate_record_statics<A: core::alloc::Allocator>(&mut self, record: &DataRecord<A>) {
+        for a in record.allocs.iter() {
+            for r in a.relocs.iter() {
+                if let blaze_build::data::DataTarget::Static(s) = r.target {
+                    let _ = self.locate(s);
+                }
+            }
+        }
     }
 
     /// `check_one` over either typer: the body made by `check_one_key_by`, then each fn it
@@ -864,12 +911,33 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// any impl row the value needs.
     fn const_at(&mut self, need: crate::front2::const_at::ConstNeed, from: tc::PTys<'_>, args: &[tc::PTy], build: crate::front2::const_at::BuildFacts<'_>) -> Result<DataRecord<Global>, crate::front2::const_at::ConstAtWhy> {
         let shared = self.shared();
-        if let crate::front2::const_at::ConstNeed::Item(item) = need
-            && args.is_empty()
-            && let Some(ref shared) = shared
-            && let Some(cached) = shared.get_pure_const(item)
-        {
-            return Ok(cached);
+        let can_share = args.is_empty() && self.store.maps.const_proofs.is_none();
+        let mut probed_shared = false;
+        if can_share && let Some(ref shared) = shared {
+            match need {
+                crate::front2::const_at::ConstNeed::Item(item) => {
+                    probed_shared = true;
+                    if let Some(cached) = shared.get_pure_const(item) {
+                        self.locate_record_statics(&cached);
+                        return Ok(cached);
+                    }
+                }
+                crate::front2::const_at::ConstNeed::Block { owner, .. }
+                | crate::front2::const_at::ConstNeed::Promoted { owner, .. }
+                    if !super::shared::is_body_local(owner) && self.spec_orig(owner).is_none() =>
+                {
+                    if let Some(h) = self.store.fns.get(&owner)
+                        && let Some((_, _, key)) = need.in_body(h.text)
+                    {
+                        probed_shared = true;
+                        if let Some(cached) = shared.get_pure_const(shared_in_body_const_key(key)) {
+                            self.locate_record_statics(&cached);
+                            return Ok(cached);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         // Locate cold constants or cold const-block/promoted owners before evaluating so
         // `self.front.keys` holds their `Origin` even when the caller was read from a cached
@@ -887,6 +955,36 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 }
             }
         }
+        let body_need = match need {
+            crate::front2::const_at::ConstNeed::Item(_) => None,
+            crate::front2::const_at::ConstNeed::Block { .. } | crate::front2::const_at::ConstNeed::Promoted { .. } => {
+                let owner = need.item();
+                let in_body = self.store.fns.get(&owner).and_then(|h| need.in_body(h.text));
+                let Some((owner, root, key)) = in_body else {
+                    return Err(crate::front2::const_at::ConstAtWhy::Eval(crate::front2::consts::ConstFail::Body { item: owner, error: BodyError::NoHead(owner) }));
+                };
+                Some((owner, root, key))
+            }
+        };
+        let share_key = if !can_share {
+            None
+        } else {
+            match body_need {
+                None => Some(need.item()),
+                Some((owner, _, key)) if !super::shared::is_body_local(owner) && self.spec_orig(owner).is_none() => {
+                    Some(shared_in_body_const_key(key))
+                }
+                Some(_) => None,
+            }
+        };
+        if !probed_shared
+            && let Some(cache_key) = share_key
+            && let Some(ref shared) = shared
+            && let Some(cached) = shared.get_pure_const(cache_key)
+        {
+            self.locate_record_statics(&cached);
+            return Ok(cached);
+        }
         let prepared = self.prepared;
         let alloc = self.store.tys.alloc();
         let mut records = Records {
@@ -898,23 +996,26 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             order: BuildOrder::AsAsked,
             consts: None,
         };
-        let made = match need {
-            crate::front2::const_at::ConstNeed::Item(item) => self.consts.value_with_args(&mut records, prepared, item, from, args, Some(build), alloc),
-            crate::front2::const_at::ConstNeed::Block { .. } | crate::front2::const_at::ConstNeed::Promoted { .. } => {
-                let owner = need.item();
-                let in_body = records.store.fns.get(&owner).and_then(|h| need.in_body(h.text));
-                let Some((owner, root, key)) = in_body else {
-                    return Err(crate::front2::const_at::ConstAtWhy::Eval(crate::front2::consts::ConstFail::Body { item: owner, error: BodyError::NoHead(owner) }));
-                };
-                self.consts.body_value(&mut records, prepared, owner, root, key, from, args, Some(build), alloc)
+        let made = match body_need {
+            None => self.consts.value_with_args(&mut records, prepared, need.item(), from, args, Some(build), alloc),
+            Some((owner, root, key)) => {
+                let prechecked = build.checked.and_then(|checked_rows| {
+                    let &row_u32 = self.rows.by_key.get(&owner)?;
+                    let row = usize::try_from(row_u32).ok()?;
+                    let checked = checked_rows.get(row)?.as_ref()?;
+                    let slot = usize::try_from((*self.rows.live.get(row)?)?).ok()?;
+                    let live = self.live.get(slot)?.as_ref()?;
+                    Some(crate::front2::consts::PrecheckedBody { owner, body: &live.made, checked })
+                });
+                self.consts.body_value_prechecked(&mut records, prepared, owner, root, key, from, args, Some(build), prechecked, alloc)
             }
         };
         let record = made.map(crate::front2::const_at::data_record).map_err(crate::front2::const_at::ConstAtWhy::Eval)?;
-        if let crate::front2::const_at::ConstNeed::Item(item) = need
-            && args.is_empty()
+        if let Some(cache_key) = share_key
             && let Some(ref shared) = shared
+            && !self.record_has_foreign_static(&record)
         {
-            shared.put_pure_const(item, &record);
+            shared.put_pure_const(cache_key, &record);
         }
         Ok(record)
     }
@@ -951,6 +1052,88 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     fn shared_front(&self) -> Option<crate::front2::program::lazy::SharedLazyFrontHandle> {
         self.shared.borrow().clone()
+    }
+
+    fn key_origin(
+        &self,
+        key: ItemKey,
+        alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Option<super::shared::SharedKeyOrigin> {
+        if self.front.keys.local_kind(key).is_some() || self.spec_orig(key).is_some() {
+            return None;
+        }
+        match self.front.keys.origin(key) {
+            Some(crate::front2::keys::Origin::Item(lib)) => {
+                if super::shared::is_body_local(key)
+                    || (lib.0.0[8] & blaze_id::ItemKey::INNER != 0)
+                    || crate::front2::keys::checker_of(*lib) != key
+                {
+                    return None;
+                }
+                Some(super::shared::SharedKeyOrigin::Item(*lib))
+            }
+            Some(crate::front2::keys::Origin::Member { container, kind, name }) => {
+                if super::shared::is_body_local(*container)
+                    || self.front.keys.local_kind(*container).is_some()
+                    || self.spec_orig(*container).is_some()
+                {
+                    return None;
+                }
+                let container_lib = self.front.keys.library_in(self.front.names, *container)?;
+                if container_lib.0.0[8] & blaze_id::ItemKey::INNER != 0 {
+                    return None;
+                }
+                let origin = super::shared::SharedKeyOrigin::member_in(container_lib, *kind, name, alloc);
+                origin.matches_key(key).then_some(origin)
+            }
+            None => {
+                if super::shared::is_body_local(key) {
+                    return None;
+                }
+                let lib = self.front.keys.library_in(self.front.names, key)?;
+                if (lib.0.0[8] & blaze_id::ItemKey::INNER != 0)
+                    || crate::front2::keys::checker_of(lib) != key
+                {
+                    return None;
+                }
+                Some(super::shared::SharedKeyOrigin::Item(lib))
+            }
+        }
+    }
+
+    fn ensure_key_origin(
+        &mut self,
+        key: ItemKey,
+        origin: &super::shared::SharedKeyOrigin,
+    ) -> bool {
+        if origin.is_body_local() || !origin.matches_key(key) {
+            return false;
+        }
+        match origin {
+            super::shared::SharedKeyOrigin::Item(lib) => {
+                if self.front.names.crate_of(*lib).is_none() {
+                    return false;
+                }
+                if self.front.names.kind_of_item(*lib).is_none()
+                    && self.front.names.variant_of(*lib).is_none()
+                    && self.front.names.member_owner(*lib).is_none()
+                {
+                    return false;
+                }
+                self.front.keys.item(*lib).is_ok()
+            }
+            super::shared::SharedKeyOrigin::Member { container, kind, name } => {
+                if self.front.names.crate_of(*container).is_none()
+                    || self.front.names.kind_of_item(*container).is_none()
+                {
+                    return false;
+                }
+                let Ok(container_ck) = self.front.keys.item(*container) else {
+                    return false;
+                };
+                self.front.keys.member(container_ck, *kind, name.as_str()).is_ok()
+            }
+        }
     }
 
     fn has_inline_for(&self, i: usize) -> bool {

@@ -91,31 +91,35 @@
 //! floor: 0 with the job sources), signatures lowered, cells found in the table, freezes made
 //! twice by a race, and constants evaluated against distinct constants.
 
+use core::cell::{Cell as LocalCell, RefCell};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
 use std::sync::OnceLock;
 
 use blaze_cas::plain::Snapshot;
+use blaze_core::lock::{Lock, Signal};
 use blaze_drive::{Key, Name};
 use blaze_engine::{CellId, Stage, Task, View};
-use blaze_id::ItemKey as LibKey;
+use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_ids::ContentId;
+use blaze_ladder::front2::buckets::{ImplShelf, ShelfSource, TableSet, check_framed, framed, impl_tables_task};
 use blaze_ladder::front2::consts::ConstFail;
 use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::index::Index;
 use blaze_ladder::front2::keys::Keys;
 use blaze_ladder::front2::source::{NamesSource, Records};
-use blaze_ladder::front2::tables::head::{CellFailure, ConstValues, FreezeError, Frozen, FrozenHead, HeadCells, HeadDone, Known, KnownHeads, NotTheirs, SeededHeads, WANT_BYTES, cell_id as head_cell_id, cell_of, head_task_with_key, want_bytes};
+use blaze_ladder::front2::tables::head::{CellFailure, ConstValues, FreezeError, FreezeScratch, Frozen, FrozenHead, HeadCells, HeadDone, Known, KnownClaim, KnownHeads, NotTheirs, SeededHeads, WANT_BYTES, cell_id as head_cell_id, cell_of, head_task_with_key, want_bytes};
 #[cfg(test)]
 use blaze_ladder::front2::tables::head::SeededHeadsOpts;
-use blaze_ladder::front2::tables::owned_reads::{OwnedRecorder, ReadOwners as _};
-#[cfg(test)]
-use blaze_ladder::front2::tables::recorder::{Recorder, RecorderOpts};
-use blaze_ladder::front2::tables::recorder::{ReadOf, TableRead};
+use blaze_ladder::front2::tables::owned_reads::{BothOwners, OwnedRecorder, ReadOwners};
+use blaze_ladder::front2::tables::recorder::{ReadOf, ReadSink, Recorder, RecorderOpts, TableRead};
 use blaze_ladder::front2::tables::seeds::MOST_CELLS;
 use blaze_ladder::front2::tables::task::cell_id;
 use blaze_ladder::front2::tables::view::Tables;
 use blaze_ladder::front2::receiver::Pointers;
+use blaze_own::pod::bytes_of_slice;
 use blaze_own::{Alloc, SharedAlloc, Vec};
+use blaze_world::crate_list::CrateGraph;
 use bstd::cx::Cx;
 use bstd::mem::Frame;
 use bstd::sync::CachePadded;
@@ -284,6 +288,180 @@ struct StoredFailedEntry {
 struct StoredCover {
     cells: SliceRef,
     members: SliceRef,
+}
+
+/// `'static` handle stored inside `HeadsOnce::const_cache`: evaluated constant bits plus the
+/// exact `TableRead`s recorded during its evaluation (replayed into each hitting unit's
+/// `eval_names` recorder so Rule 21 read lists stay 100% exact).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredConst {
+    bits: u128,
+    reads: SliceRef,
+}
+
+/// Compile-time guarantee that `SliceSlab<u128>` satisfies `framed`'s 16-byte in-place alignment
+/// (`buckets/records.rs: FRAMED_ALIGN == PAYLOAD_ALIGN == 16`) with zero `unsafe`.
+const _: () = assert!(
+    core::mem::align_of::<u128>() >= blaze_drive::record::PAYLOAD_ALIGN
+        && blaze_drive::record::PAYLOAD_ALIGN == 16
+);
+
+/// Sharding and Rule 18 bounds for rank-ordered closed-dep head singleflight.
+const FLIGHT_SHARDS: usize = 64;
+const MOST_IN_FLIGHT_PER_SHARD: usize = 256;
+const FLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Sharding and Rule 18 bounds for `OnceConsts` singleflight and on-demand member impl tables.
+const CONST_FLIGHT_SHARDS: usize = 16;
+const MOST_CONST_IN_FLIGHT_PER_SHARD: usize = 128;
+const MOST_MEMBER_IMPL_TABLES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlightHead {
+    key: [u8; WANT_BYTES],
+    token: u64,
+}
+
+struct FlightShard {
+    entries: Lock<Vec<InFlightHead, SharedAlloc<'static>>>,
+    signal: Signal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlightConst {
+    key: ([u8; 8], LibKey),
+    token: u64,
+}
+
+struct ConstFlightShard {
+    entries: Lock<Vec<InFlightConst, SharedAlloc<'static>>>,
+    signal: Signal,
+}
+
+fn shard_of_const_key(unit: [u8; 8], c: LibKey) -> u64 {
+    let mut acc = u64::from_le_bytes(unit).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for chunk in c.0.0.chunks_exact(8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        acc = (acc ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    acc ^ (acc >> 32)
+}
+
+/// RAII guard releasing a `const_flights` claim on every exit path (success, error, or panic
+/// unwind, rule 20) and waking waiting peer workers.
+struct ConstFlightGuard<'a, R: HeadRecords> {
+    once: &'a HeadsOnce<R>,
+    key: ([u8; 8], LibKey),
+    token: u64,
+}
+
+impl<R: HeadRecords> Drop for ConstFlightGuard<'_, R> {
+    fn drop(&mut self) {
+        self.once.release_const_flight(self.key, self.token);
+    }
+}
+
+/// Tees `TableRead`s into both the job's `eval_names` owner recorder (`primary`) and a per-eval
+/// `Recorder` (`local`) so `OnceConsts` caches the exact `TableRead` slice without disturbing
+/// `OwnedRecorder` cap or error handling.
+struct TeeSink<'a, 'b> {
+    primary: &'a dyn ReadSink,
+    local: &'a Recorder<'b>,
+}
+
+impl ReadSink for TeeSink<'_, '_> {
+    fn read(&self, read: TableRead) {
+        self.primary.read(read);
+        self.local.read(read);
+    }
+
+    fn binding(&self, module: LibKey, ns: blaze_surface::Namespace, name: &str) {
+        self.primary.binding(module, ns, name);
+        self.local.binding(module, ns, name);
+    }
+}
+
+/// Wraps `BothOwners` for one `SeededHeads` batch to track whether the currently freezing cell is
+/// a closed-dep cell (enabling cross-unit `closed_const_bits` hits in `OnceConsts` without losing
+/// member `TableRead`s) and to time closed-dep freezing (`dep_freeze_ns`) via the injected clock
+/// (rule 75, rule 88).
+pub(crate) struct TrackedOwners<'a> {
+    inner: BothOwners<'a, 'static>,
+    once: &'a HeadsOnce,
+    clock: &'a bstd::clock::Clock,
+    stack: RefCell<Vec<bool, Alloc<'static>>>,
+    closed_depth: LocalCell<u32>,
+    closed_started: LocalCell<Option<bstd::clock::Instant>>,
+    dep_freeze_ns: LocalCell<u64>,
+}
+
+impl<'a> TrackedOwners<'a> {
+    pub(crate) fn new(
+        inner: BothOwners<'a, 'static>,
+        once: &'a HeadsOnce,
+        clock: &'a bstd::clock::Clock,
+        alloc: Alloc<'static>,
+    ) -> TrackedOwners<'a> {
+        TrackedOwners {
+            inner,
+            once,
+            clock,
+            stack: RefCell::new(Vec::new_in(alloc)),
+            closed_depth: LocalCell::new(0),
+            closed_started: LocalCell::new(None),
+            dep_freeze_ns: LocalCell::new(0),
+        }
+    }
+
+    /// Whether the innermost cell currently being frozen is a closed-dep head (whose own
+    /// `eval_names` are never persisted because readers record its crate's `WHOLE` cell alone).
+    pub(crate) fn in_closed_dep(&self) -> bool {
+        self.stack.borrow().last().copied().unwrap_or(false)
+    }
+}
+
+impl ReadOwners for TrackedOwners<'_> {
+    fn enter(&self, owner: Want) {
+        self.inner.enter(owner);
+        let is_closed = matches!(self.once.keyed(owner), Keyed::Closed { .. });
+        if is_closed {
+            let depth = self.closed_depth.get();
+            if depth == 0 {
+                self.closed_started.set(Some(self.clock.now()));
+            }
+            self.closed_depth.set(depth.saturating_add(1));
+        }
+        self.stack.borrow_mut().push(is_closed);
+    }
+
+    fn leave(&self) {
+        self.inner.leave();
+        let was_closed = self.stack.borrow_mut().pop().unwrap_or(false);
+        if was_closed {
+            let next = self.closed_depth.get().saturating_sub(1);
+            self.closed_depth.set(next);
+            if next == 0
+                && let Some(began) = self.closed_started.take()
+            {
+                let elapsed = self.clock.now().since(began).map_or(0, crate::engine_times::ns);
+                self.dep_freeze_ns.set(self.dep_freeze_ns.get().saturating_add(elapsed));
+            }
+        }
+    }
+}
+
+impl Drop for TrackedOwners<'_> {
+    fn drop(&mut self) {
+        if let Some(began) = self.closed_started.take() {
+            let elapsed = self.clock.now().since(began).map_or(0, crate::engine_times::ns);
+            self.dep_freeze_ns.set(self.dep_freeze_ns.get().saturating_add(elapsed));
+        }
+        let ns = self.dep_freeze_ns.get();
+        if ns > 0 {
+            self.once.add_dep_freeze_ns(ns);
+        }
+    }
 }
 
 /// One cell in the request's table: its frozen bytes, their meaning and the cell's own reads,
@@ -478,6 +656,36 @@ pub(crate) struct HeadsOnce<R = CommandRecords> {
     /// Two covers of one dependency head made with other cells (a fact of the walk: never, as
     /// a cover is a function of the table's entries, which only insert).
     covers_unequal: CachePadded<AtomicU32>,
+    /// Topological crate depth ranks (`rank(u) = 1 + max_{v in deps(u)} rank(v)`), sorted by
+    /// 8-byte crate prefix. `Some(None)` denotes a cyclic crate graph (waiting disabled);
+    /// `None` (uninitialized) falls back to `0` for closed deps and `u32::MAX` for others.
+    crate_ranks: OnceLock<Option<Vec<([u8; 8], u32), SharedAlloc<'static>>>>,
+    /// 64-way sharded rank-ordered singleflight table for closed-dep heads (rule 18 bounded).
+    flights: Vec<CachePadded<FlightShard>, SharedAlloc<'static>>,
+    next_flight_token: CachePadded<AtomicU64>,
+    flight_waits: CachePadded<AtomicU32>,
+    flight_timeouts: CachePadded<AtomicU32>,
+    /// Per-unit evaluated constant cache with exact recorded `TableRead`s (rule 21).
+    const_cache: blaze_core::SharedMap<([u8; 8], LibKey), StoredConst, SharedAlloc<'static>>,
+    const_cache_count: CachePadded<AtomicUsize>,
+    const_reads_slab: SliceSlab<TableRead>,
+    /// Cross-unit evaluated bits cache for closed-dep constants, used only while freezing a
+    /// closed-dep head (whose own reads are never persisted; readers record its crate's `WHOLE`).
+    closed_const_bits: blaze_core::SharedMap<LibKey, u128, SharedAlloc<'static>>,
+    closed_const_count: CachePadded<AtomicUsize>,
+    /// 16-way sharded singleflight table for `OnceConsts` evaluations (rule 18 bounded).
+    const_flights: Vec<CachePadded<ConstFlightShard>, SharedAlloc<'static>>,
+    next_const_flight_token: CachePadded<AtomicU64>,
+    const_hits: CachePadded<AtomicU32>,
+    const_waits: CachePadded<AtomicU32>,
+    const_eval_ns: CachePadded<AtomicU64>,
+    dep_freeze_ns: CachePadded<AtomicU64>,
+    /// On-demand framed impl tables for member crates (not yet on `ImplShelf` during `HeadsSplit`),
+    /// stored 16-byte aligned in `aligned_impl_slab` so `HeadsOnce` serves as a zero-`unsafe`
+    /// `ShelfSource` for `TableSet::paged` inside `OnceConsts`.
+    member_impl_tables: blaze_core::SharedMap<CrateItemKey, SliceRef, SharedAlloc<'static>>,
+    member_impl_tables_count: CachePadded<AtomicUsize>,
+    aligned_impl_slab: SliceSlab<u128>,
 }
 
 /// What a read of a DEPENDENCY's head is, for a head task (lane H8; rule 77): the `WHOLE` cell
@@ -555,6 +763,16 @@ pub(crate) struct OnceCounts {
     /// Dependency heads put to the store, and the bytes of those whose records are committed.
     pub(crate) deps_put: u32,
     pub(crate) committed_bytes: u64,
+    /// Constant cache hits and singleflight waits (`OnceConsts`).
+    pub(crate) const_hits: u32,
+    pub(crate) const_waits: u32,
+    /// Cumulative worker thread nanoseconds spent in `OnceConsts::eval` misses and closed-dep head
+    /// freezes (rule 88).
+    pub(crate) const_eval_ns: u64,
+    pub(crate) dep_freeze_ns: u64,
+    /// Closed-dep head singleflight waits and bounded-wait timeouts (rule 18).
+    pub(crate) flight_waits: u32,
+    pub(crate) flight_timeouts: u32,
 }
 
 impl OnceCounts {
@@ -607,6 +825,20 @@ impl<R: HeadRecords> HeadsOnce<R> {
     /// [`HeadsOnce::new`] over any records (a test's model store).
     pub(crate) fn empty(heap: &'static blaze_own::Heap, plant: OncePlant, sources: Sources) -> HeadsOnce<R> {
         let shared = heap.shared();
+        let mut flights = Vec::with_capacity_in(FLIGHT_SHARDS, shared);
+        for _ in 0..FLIGHT_SHARDS {
+            flights.push(CachePadded::new(FlightShard {
+                entries: Lock::new("engine.heads closed-dep singleflight shard", Vec::new_in(shared)),
+                signal: Signal::new("engine.heads closed-dep singleflight wait"),
+            }));
+        }
+        let mut const_flights = Vec::with_capacity_in(CONST_FLIGHT_SHARDS, shared);
+        for _ in 0..CONST_FLIGHT_SHARDS {
+            const_flights.push(CachePadded::new(ConstFlightShard {
+                entries: Lock::new("engine.heads const singleflight shard", Vec::new_in(shared)),
+                signal: Signal::new("engine.heads const singleflight wait"),
+            }));
+        }
         HeadsOnce {
             deps: None,
             looked: blaze_core::SharedMap::new_in("engine.dependency heads looked up by key", shared),
@@ -646,6 +878,25 @@ impl<R: HeadRecords> HeadsOnce<R> {
             dependencies: CachePadded::new(AtomicU32::new(0)),
             bytes_held: CachePadded::new(AtomicU64::new(0)),
             covers_unequal: CachePadded::new(AtomicU32::new(0)),
+            crate_ranks: OnceLock::new(),
+            flights,
+            next_flight_token: CachePadded::new(AtomicU64::new(0)),
+            flight_waits: CachePadded::new(AtomicU32::new(0)),
+            flight_timeouts: CachePadded::new(AtomicU32::new(0)),
+            const_cache: blaze_core::SharedMap::new_in("engine.head constants cached by unit", shared),
+            const_cache_count: CachePadded::new(AtomicUsize::new(0)),
+            const_reads_slab: SliceSlab::new(shared),
+            closed_const_bits: blaze_core::SharedMap::new_in("engine.closed-dep constant bits cache", shared),
+            closed_const_count: CachePadded::new(AtomicUsize::new(0)),
+            const_flights,
+            next_const_flight_token: CachePadded::new(AtomicU64::new(0)),
+            const_hits: CachePadded::new(AtomicU32::new(0)),
+            const_waits: CachePadded::new(AtomicU32::new(0)),
+            const_eval_ns: CachePadded::new(AtomicU64::new(0)),
+            dep_freeze_ns: CachePadded::new(AtomicU64::new(0)),
+            member_impl_tables: blaze_core::SharedMap::new_in("engine.heads on-demand member impl tables", shared),
+            member_impl_tables_count: CachePadded::new(AtomicUsize::new(0)),
+            aligned_impl_slab: SliceSlab::new(shared),
         }
     }
 
@@ -890,7 +1141,247 @@ impl<R: HeadRecords> HeadsOnce<R> {
             deps_frozen: self.deps_frozen.load(Ordering::Relaxed),
             deps_put: u32::try_from(self.put_keys.len()).unwrap_or(u32::MAX),
             committed_bytes: self.committed_bytes,
+            const_hits: self.const_hits.load(Ordering::Relaxed),
+            const_waits: self.const_waits.load(Ordering::Relaxed),
+            const_eval_ns: self.const_eval_ns.load(Ordering::Relaxed),
+            dep_freeze_ns: self.dep_freeze_ns.load(Ordering::Relaxed),
+            flight_waits: self.flight_waits.load(Ordering::Relaxed),
+            flight_timeouts: self.flight_timeouts.load(Ordering::Relaxed),
         }
+    }
+
+    /// Computes topological crate depth ranks `rank(u) = 1 + max_{v in deps(u)} rank(v)` over
+    /// `list` (capped at `n` rounds, rule 18) for deadlock-free rank-ordered singleflight: a
+    /// worker only waits on an in-flight closed-dep cell whose crate rank is strictly below the
+    /// minimum rank on its active `making` stack. If a dependency cycle is detected, waiting is
+    /// disabled (`Some(None)`).
+    pub(crate) fn set_crate_ranks(&self, list: &blaze_world::crate_list::CrateList<'static>) {
+        let _ = self.crate_ranks.get_or_init(|| {
+            let n = CrateGraph::len(list);
+            let shared = self.heap.shared();
+            let mut ranks: Vec<u32, SharedAlloc<'static>> = Vec::with_capacity_in(n, shared);
+            ranks.resize(n, 0);
+            let mut converged = false;
+            for _ in 0..=n {
+                let mut changed = false;
+                for at in 0..n {
+                    let mut best = ranks[at];
+                    for dep in CrateGraph::deps(list, at) {
+                        if let Some(&dep_rank) = ranks.get(dep) {
+                            let cand = dep_rank.saturating_add(1);
+                            if cand > best {
+                                best = cand;
+                            }
+                        }
+                    }
+                    if best > ranks[at] {
+                        ranks[at] = best;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    converged = true;
+                    break;
+                }
+            }
+            if !converged {
+                return None;
+            }
+            let mut pairs: Vec<([u8; 8], u32), SharedAlloc<'static>> = Vec::with_capacity_in(n, shared);
+            for (at, &rank) in ranks.iter().enumerate() {
+                pairs.push((list.key(at).prefix(), rank));
+            }
+            pairs.sort_unstable_by_key(|(prefix, _)| *prefix);
+            pairs.dedup_by(|b, a| {
+                if a.0 == b.0 {
+                    a.1 = a.1.max(b.1);
+                    true
+                } else {
+                    false
+                }
+            });
+            Some(pairs)
+        });
+    }
+
+    /// Installs explicit `(crate_prefix, rank)` pairs for unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_ranks(&self, input: &[([u8; 8], u32)]) {
+        let _ = self.crate_ranks.get_or_init(|| {
+            let mut pairs: Vec<([u8; 8], u32), SharedAlloc<'static>> = Vec::with_capacity_in(input.len(), self.heap.shared());
+            pairs.extend_from_slice(input);
+            pairs.sort_unstable_by_key(|(prefix, _)| *prefix);
+            pairs.dedup_by_key(|(prefix, _)| *prefix);
+            Some(pairs)
+        });
+    }
+
+    /// Whether `prefix` belongs to a closed dependency crate according to `self.deps`.
+    pub(crate) fn is_closed_prefix(&self, prefix: [u8; 8]) -> bool {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&prefix);
+        matches!(self.keyed(Want::Head(LibKey(ContentId(bytes)))), Keyed::Closed { .. })
+    }
+
+    fn rank_of(&self, prefix: [u8; 8]) -> Option<u32> {
+        match self.crate_ranks.get() {
+            Some(Some(pairs)) => pairs.binary_search_by_key(&prefix, |(p, _)| *p).ok().map(|at| pairs[at].1),
+            Some(None) => None,
+            None => Some(if self.is_closed_prefix(prefix) { 0 } else { u32::MAX }),
+        }
+    }
+
+    /// Strict rank-decreasing wait predicate: returns `true` iff `rank(cell) < min_{c in
+    /// caller_stack} rank(c)` (with `min ∅ = u32::MAX`). Because every held singleflight claim is
+    /// on `caller_stack`, every wait edge strictly decreases `min_held_rank` in `ℕ`, making cycles
+    /// mathematically impossible (provably deadlock-free).
+    pub(crate) fn can_wait_for(&self, cell: Want, caller_stack: &[Want]) -> bool {
+        let Some(callee_rank) = self.rank_of(cell.key().crate_prefix()) else {
+            return false;
+        };
+        if callee_rank == u32::MAX {
+            return false;
+        }
+        let mut min_caller = u32::MAX;
+        for &caller in caller_stack {
+            let Some(r) = self.rank_of(caller.key().crate_prefix()) else {
+                return false;
+            };
+            if r < min_caller {
+                min_caller = r;
+            }
+        }
+        callee_rank < min_caller
+    }
+
+    fn look_const(&self, unit: [u8; 8], c: LibKey) -> Option<(u128, &[TableRead])> {
+        let stored = self.const_cache.pin().get(&(unit, c)).copied()?;
+        Some((stored.bits, self.const_reads_slab.get(stored.reads)))
+    }
+
+    fn look_closed_const(&self, c: LibKey) -> Option<u128> {
+        self.closed_const_bits.pin().get(&c).copied()
+    }
+
+    fn put_const(&self, unit: [u8; 8], c: LibKey, bits: u128, reads: &[TableRead], c_is_closed: bool) {
+        if c_is_closed && self.closed_const_count.load(Ordering::Relaxed) < MOST_CELLS {
+            if self.closed_const_bits.pin().try_insert(c, bits).is_ok() {
+                self.closed_const_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if self.const_cache_count.load(Ordering::Relaxed) < MOST_CELLS {
+            let hint = shard_of_const_key(unit, c);
+            if let Some(reads_ref) = self.const_reads_slab.push(hint, reads)
+                && self.const_cache.pin().try_insert((unit, c), StoredConst { bits, reads: reads_ref }).is_ok()
+            {
+                self.const_cache_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_const_hit(&self) {
+        self.const_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_const_eval_ns(&self, ns: u64) {
+        self.const_eval_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    fn add_dep_freeze_ns(&self, ns: u64) {
+        self.dep_freeze_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Acquires a singleflight slot for `flight_key` or waits for an in-flight peer (bounded by
+    /// [`FLIGHT_WAIT_TIMEOUT`], rule 18). Returns `Ok(guard)` when this caller should evaluate
+    /// (with `None` if the shard hit its cap), or `Err(())` if a peer finished and callers should
+    /// re-check the cache.
+    fn acquire_const_flight(&self, flight_key: ([u8; 8], LibKey)) -> Result<Option<ConstFlightGuard<'_, R>>, ()> {
+        let shard_idx = usize::try_from(shard_of_const_key(flight_key.0, flight_key.1)).unwrap_or(0) & (CONST_FLIGHT_SHARDS - 1);
+        let shard = &self.const_flights[shard_idx];
+        let mut guard = shard.entries.lock();
+        if let Some(in_flight) = guard.iter().find(|e| e.key == flight_key).copied() {
+            self.const_waits.fetch_add(1, Ordering::Relaxed);
+            let target_tok = in_flight.token;
+            let _timed_out = shard.signal.wait_while_for(
+                &mut guard,
+                |entries| entries.iter().any(|e| e.key == flight_key && e.token == target_tok),
+                FLIGHT_WAIT_TIMEOUT,
+            );
+            drop(guard);
+            return Err(());
+        }
+        if guard.len() >= MOST_CONST_IN_FLIGHT_PER_SHARD {
+            drop(guard);
+            return Ok(None);
+        }
+        let token = self.next_const_flight_token.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        guard.push(InFlightConst { key: flight_key, token });
+        drop(guard);
+        Ok(Some(ConstFlightGuard { once: self, key: flight_key, token }))
+    }
+
+    fn release_const_flight(&self, flight_key: ([u8; 8], LibKey), token: u64) {
+        let shard_idx = usize::try_from(shard_of_const_key(flight_key.0, flight_key.1)).unwrap_or(0) & (CONST_FLIGHT_SHARDS - 1);
+        let shard = &self.const_flights[shard_idx];
+        let mut guard = shard.entries.lock();
+        if let Some(pos) = guard.iter().position(|e| e.key == flight_key && e.token == token) {
+            guard.swap_remove(pos);
+            shard.signal.notify_all();
+        }
+    }
+
+    /// Lazily populates 16-byte aligned framed impl tables for every crate in `records` not yet on
+    /// `shelf` (e.g. member crates whose `ImplBucket` tasks run after `HeadsSplit`) so
+    /// `TableSet::paged(shelf, self, ...)` can answer `Buckets::admit_tables` inside `OnceConsts`
+    /// without hitting `NoTables` or re-parsing unfiled impls across `core`/`std`/deps.
+    pub(crate) fn ensure_member_tables<'n>(&self, records: &'n Records<'n>, shelf: &ImplShelf, alloc: Alloc<'static>) -> bool {
+        let count = NamesSource::crate_count(records);
+        for ci in 0..count {
+            let Some(krate) = NamesSource::crate_key(records, ci) else {
+                return false;
+            };
+            if shelf.holds(krate) {
+                continue;
+            }
+            if self.member_impl_tables.pin().get(&krate).is_some() {
+                continue;
+            }
+            if self.member_impl_tables_count.load(Ordering::Relaxed) >= MOST_MEMBER_IMPL_TABLES {
+                return false;
+            }
+            let mut rows = Vec::new_in(alloc);
+            if !NamesSource::each_impl_row(records, ci, &mut |row| rows.push(row)) {
+                return false;
+            }
+            let done = impl_tables_task(records, ci, &rows, alloc);
+            if done.failed.is_some() {
+                return false;
+            }
+            let Some(tables) = done.records else {
+                return false;
+            };
+            let raw = framed(&tables, alloc);
+            if !raw.len().is_multiple_of(16) {
+                return false;
+            }
+            let mut words: Vec<u128, SharedAlloc<'static>> = Vec::with_capacity_in(raw.len() / 16, self.heap.shared());
+            for chunk in raw.chunks_exact(16) {
+                let mut buf = [0u8; 16];
+                buf.copy_from_slice(chunk);
+                words.push(u128::from_ne_bytes(buf));
+            }
+            if check_framed(krate, bytes_of_slice(&words)).is_err() {
+                return false;
+            }
+            let hint = u64::from_le_bytes(krate.prefix());
+            let Some(slice_ref) = self.aligned_impl_slab.push_vec(hint, words) else {
+                return false;
+            };
+            if self.member_impl_tables.pin().try_insert(krate, slice_ref).is_ok() {
+                self.member_impl_tables_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        true
     }
 
     /// One job source's counts, when its job is done (engine_heads.rs `heads_of`).
@@ -1064,6 +1555,14 @@ fn look_up<R: HeadRecords>(
     }
 }
 
+impl<R: HeadRecords> ShelfSource for HeadsOnce<R> {
+    fn framed(&self, krate: CrateItemKey) -> Option<&[u8]> {
+        let slice_ref = self.member_impl_tables.pin().get(&krate).copied()?;
+        let words = self.aligned_impl_slab.get(slice_ref);
+        Some(bytes_of_slice(words))
+    }
+}
+
 impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
     /// A closed dependency's head found under its key, in place; else the table's entry; else
     /// the asker freezes it (and puts it, [`publish_since`]).
@@ -1080,6 +1579,103 @@ impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
             Some(_) if self.plant == OncePlant::ForgetAtPut && self.forgot.pin().contains(&want_bytes(cell)) => Known::Freeze,
             Some(entry) => Known::Bytes(entry.bytes),
             None => Known::Freeze,
+        }
+    }
+
+    /// Rank-ordered singleflight for closed-dep heads: eliminates the N-worker thundering herd on
+    /// cold dependency chains while preserving strict topological acyclicity (`rank(cell) <
+    /// min_rank(caller_stack)`). Non-closed cells take the lock-free [`Self::known`] fast path.
+    fn known_or_claim(&self, cell: Want, caller_stack: &[Want]) -> KnownClaim<'_> {
+        match self.known(cell) {
+            Known::Bytes(bytes) => return KnownClaim::Bytes(bytes),
+            Known::Refused(why) => return KnownClaim::Refused(why),
+            Known::Freeze => {}
+        }
+        if self.plant != OncePlant::Rule || !matches!(self.keyed(cell), Keyed::Closed { .. }) {
+            return KnownClaim::Freeze(None);
+        }
+        let key = want_bytes(cell);
+        let shard_idx = usize::try_from(shard_of_want(cell)).unwrap_or(0) & (FLIGHT_SHARDS - 1);
+        let shard = &self.flights[shard_idx];
+        let may_wait = self.can_wait_for(cell, caller_stack);
+        let mut waited = false;
+        loop {
+            let mut guard = shard.entries.lock();
+            match self.known(cell) {
+                Known::Bytes(bytes) => {
+                    drop(guard);
+                    return KnownClaim::Bytes(bytes);
+                }
+                Known::Refused(why) => {
+                    drop(guard);
+                    return KnownClaim::Refused(why);
+                }
+                Known::Freeze => {}
+            }
+            if let Some(in_flight) = guard.iter().find(|e| e.key == key).copied() {
+                if !may_wait || waited {
+                    drop(guard);
+                    return KnownClaim::Freeze(None);
+                }
+                waited = true;
+                self.flight_waits.fetch_add(1, Ordering::Relaxed);
+                let target_tok = in_flight.token;
+                let timed_out = shard.signal.wait_while_for(
+                    &mut guard,
+                    |entries| entries.iter().any(|e| e.key == key && e.token == target_tok),
+                    FLIGHT_WAIT_TIMEOUT,
+                );
+                drop(guard);
+                if timed_out {
+                    self.flight_timeouts.fetch_add(1, Ordering::Relaxed);
+                    return KnownClaim::Freeze(None);
+                }
+                continue;
+            }
+            if guard.len() >= MOST_IN_FLIGHT_PER_SHARD {
+                drop(guard);
+                return KnownClaim::Freeze(None);
+            }
+            let token = self.next_flight_token.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            guard.push(InFlightHead { key, token });
+            drop(guard);
+            return KnownClaim::Freeze(Some(token));
+        }
+    }
+
+    fn publish_closed(&self, want: Want, bytes: &[u8], out: ContentId) -> bool {
+        let Keyed::Closed { key, names_at, .. } = self.keyed(want) else {
+            return false;
+        };
+        let entry = Entry {
+            want,
+            member: false,
+            bytes,
+            out,
+            reads: &[],
+            heads: &[],
+            consts: &[],
+            record: Some((key, names_at)),
+        };
+        match self.put(entry) {
+            Ok(_) => {
+                self.frozen.fetch_add(1, Ordering::Relaxed);
+                self.deps_frozen.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            // Leave `publish_since` to call `put_closed` and surface the exact typed `OnceError`.
+            Err(_) => false,
+        }
+    }
+
+    fn release_claim(&self, cell: Want, token: u64) {
+        let key = want_bytes(cell);
+        let shard_idx = usize::try_from(shard_of_want(cell)).unwrap_or(0) & (FLIGHT_SHARDS - 1);
+        let shard = &self.flights[shard_idx];
+        let mut guard = shard.entries.lock();
+        if let Some(pos) = guard.iter().position(|e| e.key == key && e.token == token) {
+            guard.swap_remove(pos);
+            shard.signal.notify_all();
         }
     }
 }
@@ -1143,11 +1739,17 @@ pub(crate) fn profile(counts: &OnceCounts, into: &mut blaze_own::String<&Frame>)
     // read of such a head is one cell.
     let _ = writeln!(
         into,
-        "heads: dependency heads: found {}, frozen {} (floor: {} = 0 once a machine has run), put {} · table: bytes held {} (floor 0 after each commit; committed, still lent {}) · read list: mean {} cells, most {} (floor: a task's own cells + one a head read)",
+        "heads: dependency heads: found {}, frozen {} (floor: {} = 0 once a machine has run), put {} · singleflight waits {} (timeouts {}) · dep_freeze {} ms · constants: hits {}, waits {}, const_eval {} ms · table: bytes held {} (floor 0 after each commit; committed, still lent {}) · read list: mean {} cells, most {} (floor: a task's own cells + one a head read)",
         counts.deps_found,
         counts.deps_frozen,
         counts.deps_frozen,
         counts.deps_put,
+        counts.flight_waits,
+        counts.flight_timeouts,
+        counts.dep_freeze_ns / 1_000_000,
+        counts.const_hits,
+        counts.const_waits,
+        counts.const_eval_ns / 1_000_000,
         counts.bytes_held,
         counts.committed_bytes,
         counts.read_mean(),
@@ -1155,33 +1757,211 @@ pub(crate) fn profile(counts: &OnceCounts, into: &mut blaze_own::String<&Frame>)
     );
 }
 
-/// A job source's constant evaluator: engine_head_consts.rs `HeadConsts` with a prepared set of
-/// its own for EACH constant (that module's docs: a set shared by two cells would let the second
-/// use a definition the first read, unread), each ask counted in the table.
-pub(crate) struct OnceConsts<'r, 'n, S> {
-    names: S,
+/// A job source's constant evaluator: engine_head_consts.rs `HeadConsts` backed by concurrent
+/// singleflight + value/read caching in [`HeadsOnce`], reusable per-worker `FreezeScratch`, and
+/// optional paged [`ImplShelf`] tables (`TableSet::paged`) so `eval_len` avoids re-parsing unfiled
+/// impl headers across `core`/`alloc`/`std`/deps.
+pub(crate) struct OnceConsts<'r, 'n> {
+    base: Tables<'r, 'n>,
+    eval_sink: &'r dyn ReadSink,
+    const_base: Option<(Tables<'r, 'n>, &'n TableSet<'n>)>,
+    records: Option<&'n Records<'n>>,
+    shelf: Option<&'r ImplShelf>,
     index: &'r Index<'n>,
     bump: blaze_own::Bump<'n>,
     once: &'r HeadsOnce,
     unit: [u8; 8],
     sources: Option<&'n dyn blaze_ladder::front2::body_host::BodySources>,
+    texts: Option<&'n crate::job_texts::JobTexts<'n>>,
+    owners: Option<&'r TrackedOwners<'r>>,
+    clock: Option<&'r bstd::clock::Clock>,
+    bucket_scratch: Option<FreezeScratch>,
+    tables_checked: bool,
+    tables_ready: bool,
 }
 
-impl<'r, 'n, S> OnceConsts<'r, 'n, S> {
-    pub(crate) fn new(names: S, index: &'r Index<'n>, bump: blaze_own::Bump<'n>, once: &'r HeadsOnce, unit: [u8; 8]) -> OnceConsts<'r, 'n, S> {
-        OnceConsts { names, index, bump, once, unit, sources: None }
+impl<'r, 'n> OnceConsts<'r, 'n> {
+    pub(crate) fn new(
+        base: Tables<'r, 'n>,
+        eval_sink: &'r dyn ReadSink,
+        index: &'r Index<'n>,
+        bump: blaze_own::Bump<'n>,
+        once: &'r HeadsOnce,
+        unit: [u8; 8],
+    ) -> OnceConsts<'r, 'n> {
+        OnceConsts {
+            base,
+            eval_sink,
+            const_base: None,
+            records: None,
+            shelf: None,
+            index,
+            bump,
+            once,
+            unit,
+            sources: None,
+            texts: None,
+            owners: None,
+            clock: None,
+            bucket_scratch: None,
+            tables_checked: false,
+            tables_ready: false,
+        }
     }
 
-    pub(crate) fn with_sources(mut self, sources: Option<&'n dyn blaze_ladder::front2::body_host::BodySources>) -> OnceConsts<'r, 'n, S> {
+    pub(crate) fn with_sources(mut self, sources: Option<&'n dyn blaze_ladder::front2::body_host::BodySources>) -> OnceConsts<'r, 'n> {
         self.sources = sources;
         self
     }
+
+    pub(crate) fn with_impl_tables(
+        mut self,
+        const_base: Option<(Tables<'r, 'n>, &'n TableSet<'n>)>,
+        records: &'n Records<'n>,
+        shelf: &'r ImplShelf,
+    ) -> OnceConsts<'r, 'n> {
+        self.const_base = const_base;
+        self.records = Some(records);
+        self.shelf = Some(shelf);
+        self
+    }
+
+    pub(crate) fn with_context(
+        mut self,
+        texts: &'n crate::job_texts::JobTexts<'n>,
+        owners: &'r TrackedOwners<'r>,
+        clock: &'r bstd::clock::Clock,
+    ) -> OnceConsts<'r, 'n> {
+        self.texts = Some(texts);
+        self.owners = Some(owners);
+        self.clock = Some(clock);
+        self
+    }
+
+    fn apply_hit(&self, store: &mut Store<'n>, c: LibKey, bits: u128, reads: Option<&[TableRead]>) {
+        if let Some(reads) = reads {
+            for &read in reads {
+                self.eval_sink.read(read);
+            }
+        }
+        store.maps.const_bits.insert(c, bits);
+        if let Ok(v) = u64::try_from(bits) {
+            store.maps.const_lens.insert(c, v);
+        }
+    }
 }
 
-impl<'n, S: NamesSource<'n>> ConstValues<'n> for OnceConsts<'_, 'n, S> {
+impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
     fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
+        // Only cache pure named constants or single module-level anonymous constants with no
+        // qualified-path or inherent side-table asks, so cached `(bits, TableRead[])` is an exact
+        // pure function of `(unit, c)` (rule 21).
+        let cacheable = store.maps.qpaths.borrow().is_empty()
+            && store.maps.inherents.borrow().is_empty()
+            && {
+                let anon = store.maps.anon_asked.borrow();
+                anon.is_empty()
+                    || (anon.len() == 1
+                        && anon.first().is_some_and(|ask| {
+                            ask.need == c && ask.self_ty.is_none() && ask.body.is_none()
+                        }))
+            };
+        let in_closed_dep = self.owners.is_some_and(TrackedOwners::in_closed_dep);
+        let c_is_closed = self.once.is_closed_prefix(c.crate_prefix());
+
+        let mut flight_guard = None;
+        if cacheable {
+            let flight_key = if in_closed_dep && c_is_closed { ([0u8; 8], c) } else { (self.unit, c) };
+            let mut waited = false;
+            loop {
+                if let Some((bits, reads)) = self.once.look_const(self.unit, c) {
+                    self.once.record_const_hit();
+                    self.apply_hit(store, c, bits, Some(reads));
+                    return Ok(());
+                }
+                if in_closed_dep && c_is_closed
+                    && let Some(bits) = self.once.look_closed_const(c)
+                {
+                    self.once.record_const_hit();
+                    self.apply_hit(store, c, bits, None);
+                    return Ok(());
+                }
+                if waited {
+                    break;
+                }
+                match self.once.acquire_const_flight(flight_key) {
+                    Ok(guard) => {
+                        flight_guard = guard;
+                        break;
+                    }
+                    Err(()) => {
+                        waited = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let began = self.clock.map(|clock| clock.now());
         self.once.evaluated_one(c, self.unit);
-        HeadConsts::new(self.names, self.index, self.bump).with_sources(self.sources).eval(store, keys, c)
+
+        if !self.tables_checked {
+            self.tables_checked = true;
+            if let (Some(_), Some(records), Some(shelf)) = (self.const_base, self.records, self.shelf) {
+                self.tables_ready = self.once.ensure_member_tables(records, shelf, self.once.heap.alloc());
+            }
+        }
+        let eval_base = if self.tables_ready
+            && let Some((const_base, table_set)) = self.const_base
+        {
+            let _ = table_set.take_notes();
+            const_base
+        } else {
+            self.base
+        };
+
+        let bucket_scratch = match self.bucket_scratch.as_mut() {
+            Some(scratch) => scratch,
+            None => {
+                let scratch = FreezeScratch::new(512 << 20, 0, blaze_mem::Tag::Infer)
+                    .map_err(|_| ConstFail::Eval("could not reserve constant-evaluation buckets scratch frame".into()))?;
+                self.bucket_scratch.insert(scratch)
+            }
+        };
+
+        let data_before = self.texts.map_or(0, |t| t.data.borrow().len());
+        let (res, recorded) = if cacheable {
+            let local = Recorder::new(RecorderOpts { alloc: self.once.heap.alloc() });
+            let res = {
+                let tee = TeeSink { primary: self.eval_sink, local: &local };
+                HeadConsts::new(eval_base.reading_into(&tee), self.index, self.bump)
+                    .with_sources(self.sources)
+                    .eval_with_scratch(store, keys, c, bucket_scratch)
+            };
+            let recorded = if res.is_ok() { local.finish().ok() } else { None };
+            (res, recorded)
+        } else {
+            let res = HeadConsts::new(eval_base.reading_into(self.eval_sink), self.index, self.bump)
+                .with_sources(self.sources)
+                .eval_with_scratch(store, keys, c, bucket_scratch);
+            (res, None)
+        };
+
+        if let (Some(clock), Some(began)) = (self.clock, began) {
+            let elapsed = clock.now().since(began).map_or(0, crate::engine_times::ns);
+            self.once.add_const_eval_ns(elapsed);
+        }
+
+        let data_after = self.texts.map_or(0, |t| t.data.borrow().len());
+        if res.is_ok()
+            && data_after == data_before
+            && let Some(reads) = recorded
+            && let Some(&bits) = store.maps.const_bits.get(&c)
+        {
+            self.once.put_const(self.unit, c, bits, &reads, c_is_closed);
+        }
+        drop(flight_guard);
+        res
     }
 }
 
@@ -1846,5 +2626,310 @@ mod slab_tests {
         let _ = table.put_cover(want_b, cover_a).expect("duplicate cover");
         assert_eq!(table.covers_count.load(Ordering::Relaxed), 1);
         assert_eq!(table.covers.len(), 1);
+    }
+
+    struct EmptyHeadRecords;
+
+    impl HeadRecords for EmptyHeadRecords {
+        fn record(&self, _key: Key) -> Result<Option<&[u8]>, crate::engine_seeds::Unreadable> {
+            Ok(None)
+        }
+    }
+
+    fn make_lib_key(prefix: [u8; 8], tail: u8) -> LibKey {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&prefix);
+        bytes[31] = tail;
+        LibKey(ContentId(bytes))
+    }
+
+    fn make_crate_key(prefix: [u8; 8]) -> CrateItemKey {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&prefix);
+        CrateItemKey(ContentId(bytes))
+    }
+
+    fn make_closed_table(heap: &'static blaze_own::Heap) -> (HeadsOnce<EmptyHeadRecords>, [u8; 8], [u8; 8], [u8; 8]) {
+        let core_p = *b"core0001";
+        let dep_p = *b"dep00002";
+        let mem_p = *b"member03";
+        let shared = heap.shared();
+        let mut crates = Vec::with_capacity_in(3, shared);
+        crates.push(crate::engine_seeds::CrateAt {
+            prefix: core_p,
+            key: make_crate_key(core_p),
+            names_at: Some(Key(ContentId::of("test names core", b"core"))),
+            member: false,
+            closed: true,
+            toolchain: true,
+        });
+        crates.push(crate::engine_seeds::CrateAt {
+            prefix: dep_p,
+            key: make_crate_key(dep_p),
+            names_at: Some(Key(ContentId::of("test names dep", b"dep"))),
+            member: false,
+            closed: true,
+            toolchain: false,
+        });
+        crates.push(crate::engine_seeds::CrateAt {
+            prefix: mem_p,
+            key: make_crate_key(mem_p),
+            names_at: Some(Key(ContentId::of("test names mem", b"mem"))),
+            member: true,
+            closed: false,
+            toolchain: false,
+        });
+        crates.sort_unstable_by_key(|c| c.prefix);
+        let mut table: HeadsOnce<EmptyHeadRecords> = HeadsOnce::empty(heap, OncePlant::Rule, Sources::Job);
+        table.find_dependencies(DependencyFinder::new(EmptyHeadRecords, crates, blaze_drive::Tool(ContentId::of("test tool", b"v1"))));
+        table.set_ranks(&[(core_p, 0), (dep_p, 1), (mem_p, 2)]);
+        (table, core_p, dep_p, mem_p)
+    }
+
+    #[test]
+    fn closed_dep_singleflight_deduplicates_concurrent_freezes_and_enforces_rank_order() {
+        let heap = blaze_own::testing::heap();
+        let (table, core_p, dep_p, mem_p) = make_closed_table(heap);
+        let core_want = Want::Fn(make_lib_key(core_p, 1));
+        let dep_want = Want::Fn(make_lib_key(dep_p, 2));
+        let dep_want2 = Want::Fn(make_lib_key(dep_p, 3));
+        let mem_want = Want::Fn(make_lib_key(mem_p, 4));
+
+        // Deadlock-freedom invariant: strictly decreasing topological rank only.
+        assert!(table.can_wait_for(core_want, &[dep_want]), "dep (1) -> core (0) may wait");
+        assert!(table.can_wait_for(dep_want, &[mem_want]), "member (2) -> dep (1) may wait");
+        assert!(table.can_wait_for(core_want, &[mem_want, dep_want]), "min(2,1) > 0 may wait");
+        assert!(!table.can_wait_for(dep_want2, &[dep_want]), "same-crate equal rank must NEVER wait");
+        assert!(!table.can_wait_for(dep_want, &[core_want]), "higher rank must NEVER wait");
+        assert!(!table.can_wait_for(dep_want, &[mem_want, core_want]), "min(2,0) = 0 forbids waiting on rank 1");
+
+        // Concurrent singleflight deduplication: 8 workers ask for `dep_want` from `mem_want`.
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(41, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 8 << 20).expect("root context");
+        let scope = cx.scope();
+        scope.narrow_workers(NonZeroU32::new(8).expect("nonzero"), Class::Foreground);
+
+        let payload: &[u8] = b"BZFZ-singleflight-bytes";
+        let meaning = ContentId::of("test singleflight meaning", payload);
+        let frozen_workers = AtomicU32::new(0);
+        let table_ref = &table;
+        let frozen_ref = &frozen_workers;
+
+        const WORKERS: usize = 8;
+        let mut handles = Vec::with_capacity_in(WORKERS, cx.frame());
+        for _ in 0..WORKERS {
+            handles.push(scope.may_overlap("singleflight head worker", 64 << 10, move |_cx: &Cx| {
+                let got: Vec<u8, SharedAlloc<'static>> = match table_ref.known_or_claim(dep_want, &[mem_want]) {
+                    KnownClaim::Freeze(Some(tok)) => {
+                        frozen_ref.fetch_add(1, Ordering::Relaxed);
+                        // Brief spin so peer workers hit the in-flight slot and wait.
+                        for _ in 0..200 {
+                            core::hint::spin_loop();
+                        }
+                        assert!(table_ref.publish_closed(dep_want, payload, meaning));
+                        table_ref.release_claim(dep_want, tok);
+                        let mut out = Vec::with_capacity_in(payload.len(), heap.shared());
+                        out.extend_from_slice(payload);
+                        out
+                    }
+                    KnownClaim::Bytes(bytes) => {
+                        let mut out = Vec::with_capacity_in(bytes.len(), heap.shared());
+                        out.extend_from_slice(bytes);
+                        out
+                    }
+                    other => panic!("unexpected claim outcome under rank-ordered singleflight: {other:?}"),
+                };
+                Ok::<_, Infallible>(got)
+            }));
+        }
+        for h in handles.into_iter() {
+            let bytes = h.join(&cx).expect("join worker");
+            assert_eq!(bytes.as_slice(), payload, "every worker must observe byte-identical frozen head");
+        }
+        scope.join(&cx).expect("join scope");
+
+        assert_eq!(frozen_workers.load(Ordering::Relaxed), 1, "exactly one worker must freeze the closed-dep cell");
+        let counts = table.counts();
+        assert_eq!(counts.deps_frozen, 1);
+        assert_eq!(counts.frozen, 1);
+        assert_eq!(counts.twice, 0);
+        assert_eq!(counts.cells, 1);
+        assert_eq!(counts.flight_timeouts, 0);
+    }
+
+    #[test]
+    fn once_consts_cache_and_singleflight_deduplicate_and_replay_exact_reads() {
+        let heap = blaze_own::testing::heap();
+        let (table, core_p, _dep_p, mem_p) = make_closed_table(heap);
+        let other_unit = *b"member99";
+        let c = make_lib_key(core_p, 77);
+        let expected_reads = [
+            TableRead::Text { key: c },
+            TableRead::Signature { key: c },
+        ];
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(43, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 8 << 20).expect("root context");
+        let scope = cx.scope();
+        scope.narrow_workers(NonZeroU32::new(6).expect("nonzero"), Class::Foreground);
+
+        let eval_count = AtomicU32::new(0);
+        let table_ref = &table;
+        let eval_ref = &eval_count;
+        let reads_ref = &expected_reads;
+
+        const WORKERS: usize = 6;
+        let mut handles = Vec::with_capacity_in(WORKERS, cx.frame());
+        for _ in 0..WORKERS {
+            handles.push(scope.may_overlap("const singleflight worker", 64 << 10, move |_cx: &Cx| {
+                let mut waited = false;
+                let (bits, replayed) = loop {
+                    if let Some((bits, reads)) = table_ref.look_const(mem_p, c) {
+                        table_ref.record_const_hit();
+                        let mut copy = Vec::with_capacity_in(reads.len(), heap.shared());
+                        copy.extend_from_slice(reads);
+                        break (bits, copy);
+                    }
+                    assert!(!waited, "after singleflight wake, cached constant must be present");
+                    match table_ref.acquire_const_flight((mem_p, c)) {
+                        Ok(guard) => {
+                            eval_ref.fetch_add(1, Ordering::Relaxed);
+                            table_ref.evaluated_one(c, mem_p);
+                            for _ in 0..200 {
+                                core::hint::spin_loop();
+                            }
+                            table_ref.put_const(mem_p, c, 0x1234_5678u128, reads_ref, true);
+                            drop(guard);
+                            let mut copy = Vec::with_capacity_in(reads_ref.len(), heap.shared());
+                            copy.extend_from_slice(reads_ref);
+                            break (0x1234_5678u128, copy);
+                        }
+                        Err(()) => {
+                            waited = true;
+                        }
+                    }
+                };
+                Ok::<_, Infallible>((bits, replayed))
+            }));
+        }
+        for h in handles.into_iter() {
+            let (bits, reads) = h.join(&cx).expect("join const worker");
+            assert_eq!(bits, 0x1234_5678u128);
+            assert_eq!(reads.as_slice(), &expected_reads, "cached constant must replay exact TableReads (rule 21)");
+        }
+        scope.join(&cx).expect("join const scope");
+
+        assert_eq!(eval_count.load(Ordering::Relaxed), 1, "constant must be evaluated exactly once across concurrent workers");
+        assert_eq!(table.look_closed_const(c), Some(0x1234_5678u128), "closed-dep constant must be cached cross-unit");
+        assert!(table.look_const(other_unit, c).is_none(), "member-unit TableReads must never leak across units (rule 21)");
+        let counts = table.counts();
+        assert_eq!(counts.evaluated, 1);
+        assert_eq!(counts.consts, 1);
+        assert_eq!(counts.const_hits, u32::try_from(WORKERS - 1).expect("small"));
+    }
+
+    #[test]
+    fn panic_inside_singleflight_claim_wakes_peers_cleanly() {
+        let heap = blaze_own::testing::heap();
+        let (table, _core_p, dep_p, mem_p) = make_closed_table(heap);
+        let dep_want = Want::Fn(make_lib_key(dep_p, 9));
+        let mem_want = Want::Fn(make_lib_key(mem_p, 10));
+        let c = make_lib_key(dep_p, 11);
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(47, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 8 << 20).expect("root context");
+        let scope = cx.scope();
+        scope.narrow_workers(NonZeroU32::new(4).expect("nonzero"), Class::Foreground);
+
+        // 1. Head singleflight panic recovery via RAII guard (mirroring `ClearScratchGuard`).
+        struct HeadClaimGuard<'a>(&'a HeadsOnce<EmptyHeadRecords>, Want, u64);
+        impl Drop for HeadClaimGuard<'_> {
+            fn drop(&mut self) {
+                self.0.release_claim(self.1, self.2);
+            }
+        }
+
+        let claimed = AtomicU32::new(0);
+        let table_ref = &table;
+        let claimed_ref = &claimed;
+        let h_panic = scope.may_overlap("panicking head claimer", 64 << 10, move |_cx: &Cx| {
+            let KnownClaim::Freeze(Some(tok)) = table_ref.known_or_claim(dep_want, &[mem_want]) else {
+                panic!("first caller must acquire head claim");
+            };
+            claimed_ref.store(1, Ordering::Release);
+            let res = crate::work::unwinding(|| -> () {
+                let _guard = HeadClaimGuard(table_ref, dep_want, tok);
+                for _ in 0..200 {
+                    core::hint::spin_loop();
+                }
+                panic!("simulated panic while freezing closed-dep head");
+            });
+            assert!(res.is_err(), "panic must be caught by work::unwinding");
+            Ok::<_, Infallible>(())
+        });
+        let h_peer = scope.may_overlap("waiting head peer", 64 << 10, move |_cx: &Cx| {
+            while claimed_ref.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+            }
+            match table_ref.known_or_claim(dep_want, &[mem_want]) {
+                KnownClaim::Freeze(Some(tok)) => {
+                    assert!(table_ref.publish_closed(dep_want, b"recovered", ContentId::of("recovered", b"ok")));
+                    table_ref.release_claim(dep_want, tok);
+                }
+                KnownClaim::Freeze(None) => {
+                    assert!(table_ref.publish_closed(dep_want, b"recovered", ContentId::of("recovered", b"ok")));
+                }
+                other => panic!("peer should recover after panic unwind, got {other:?}"),
+            }
+            Ok::<_, Infallible>(())
+        });
+        h_panic.join(&cx).expect("join panicking head worker");
+        h_peer.join(&cx).expect("join waiting head peer");
+
+        // 2. Const singleflight panic recovery via `ConstFlightGuard`.
+        let const_claimed = AtomicU32::new(0);
+        let const_claimed_ref = &const_claimed;
+        let c_panic = scope.may_overlap("panicking const claimer", 64 << 10, move |_cx: &Cx| {
+            let Ok(Some(guard)) = table_ref.acquire_const_flight((mem_p, c)) else {
+                panic!("first caller must acquire const claim");
+            };
+            const_claimed_ref.store(1, Ordering::Release);
+            let res = crate::work::unwinding(|| -> () {
+                let _guard = guard;
+                for _ in 0..200 {
+                    core::hint::spin_loop();
+                }
+                panic!("simulated panic while evaluating constant");
+            });
+            assert!(res.is_err(), "panic must be caught by work::unwinding");
+            Ok::<_, Infallible>(())
+        });
+        let c_peer = scope.may_overlap("waiting const peer", 64 << 10, move |_cx: &Cx| {
+            while const_claimed_ref.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+            }
+            match table_ref.acquire_const_flight((mem_p, c)) {
+                Err(()) => {
+                    // Woke after panic unwind; claim cleanly and populate.
+                    let Ok(guard) = table_ref.acquire_const_flight((mem_p, c)) else {
+                        panic!("second claim must succeed after panic unwind");
+                    };
+                    table_ref.put_const(mem_p, c, 99, &[], true);
+                    drop(guard);
+                }
+                Ok(guard) => {
+                    table_ref.put_const(mem_p, c, 99, &[], true);
+                    drop(guard);
+                }
+            }
+            Ok::<_, Infallible>(())
+        });
+        c_panic.join(&cx).expect("join panicking const worker");
+        c_peer.join(&cx).expect("join waiting const peer");
+        scope.join(&cx).expect("join panic recovery scope");
+
+        assert_eq!(table.counts().flight_timeouts, 0, "panic unwind must wake peers immediately without timeout");
+        assert_eq!(table.look_closed_const(c), Some(99));
+        assert_eq!(table.look(dep_want).map(|e| e.bytes), Some(&b"recovered"[..]));
     }
 }

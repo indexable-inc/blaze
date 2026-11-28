@@ -39,7 +39,7 @@ use blaze_expand::{
     MacroDefinition, Place as HostPlace, PlaceOf, ProcCall, Produced, Raw, Spacing, TokenKind,
     TokenStream, expand, lex, CallKind, Inside, NestedCall, NestedKind, call_key,
 };
-use blaze_file_items::{Outline, outline};
+use blaze_file_items::{DelimToken, LitToken, Outline, TokenColumns, outline, outline_tokens};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -3309,6 +3309,51 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
             None => false,
         }
     }
+
+    fn call_textual_transparent(&self, call: ItemKey, def: ItemKey) -> bool {
+        // `KEEP_ITEM` (`CallRole::Keep`) re-lowers the already-emitted item itself with its
+        // answered after-derive attributes skipped (and `verify_textual_transparent` still checks
+        // its expansion fragment inductively); `PROC_MACRO_HARNESS` only emits `static _DECLS`.
+        if def == crate::cells::KEEP_ITEM.key || def == crate::cells::PROC_MACRO_HARNESS.key {
+            return true;
+        }
+        let src = self
+            .base
+            .tables
+            .calls
+            .get(&call)
+            .copied()
+            .or_else(|| held(self.run.tables.read(), "tables").calls.get(&call).copied());
+        let Some(src) = src else {
+            return false;
+        };
+        let mac = self
+            .base
+            .tables
+            .macros
+            .get(&def)
+            .copied()
+            .or_else(|| held(self.run.tables.read(), "tables").macros.get(&def).copied())
+            .or_else(|| self.base.macro_src(def));
+        let Some(mac) = mac else {
+            return false;
+        };
+        let cached = self.run.prepares.textual_effect(def, mac.name, mac.local_inner, mac.body);
+        if cached.bare_self_call {
+            let safe_self = (src.name == mac.name && !mac.local_inner) || (mac.local_inner && mac.export);
+            if !safe_self {
+                return false;
+            }
+        }
+        match cached.effect {
+            blaze_file_items::nested::TextualEffect::Never => true,
+            blaze_file_items::nested::TextualEffect::IfInputMay => {
+                src.kind == CallShape::FnLike
+                    && !blaze_file_items::nested::call_input_may_emit_textual(src.input)
+            }
+            blaze_file_items::nested::TextualEffect::Always => false,
+        }
+    }
 }
 
 struct FillCx<'r, 'a, 'rp, 'p, S> {
@@ -3450,6 +3495,7 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
             |_| None,
             &mut |_, _, _, _| {},
             Option::<&mut AVec<'_, Option<u32>>>::None,
+            None,
             self.alloc,
         )
         .map_err(|_| HostError { ask: HostAsk::Cfg, why: HostWhy::Refused })?;
@@ -4054,6 +4100,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     let mut roots: AVec<'_, (u32, CrateItemKey)> = AVec::new_in(alloc);
     let mut too_large = false;
     let mut words: AVec<'_, Option<u32>> = AVec::with_capacity_in(expansion.tokens.len(), alloc);
+    let mut token_rec = TokenRecorder::with_capacity_in(expansion.tokens.len(), edition, alloc);
     let rendered = render_with(
         &expansion.tokens,
         Some(here),
@@ -4068,6 +4115,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
             _ => too_large = true,
         },
         Some(&mut words),
+        Some(&mut token_rec),
         alloc,
     );
     let rendered = match rendered {
@@ -4078,10 +4126,29 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         return fail_with(ExpandNote::NestedInput { macro_name: mac.name, error: crate::nested_input::NestedInputError::TooLarge }, &mut notes, &mut last, eager_checked_cell.into_inner());
     }
 
+    let recorded_cols = token_rec.finish(rendered.as_str());
     let roots_written = roots_written_for(&roots, &expansion, here);
     let mut pre_block_items: Option<(AString<'_>, AVec<'_, crate::crate_roots::Copied>, AVec<'_, u32>)> = None;
+    let mut probed_outline: Option<Outline<'_>> = None;
     if in_call.in_block {
-        let probe = outline(rendered.as_str(), edition, alloc);
+        let probe_res = outline_recorded(rendered.as_str(), recorded_cols.as_ref(), edition, alloc);
+        debug_assert!(
+            probe_res.is_ok(),
+            "TokenRecorder produced invalid TokenColumns for `{}`: {:?}",
+            mac.name,
+            probe_res.as_ref().err()
+        );
+        let probe = match probe_res {
+            Ok(probe) => probe,
+            Err(refused) => {
+                return fail_with(
+                    ExpandNote::NotItems { macro_name: mac.name, message: tokens_refused_message(refused) },
+                    &mut notes,
+                    &mut last,
+                    eager_checked_cell.into_inner(),
+                );
+            }
+        };
         if probe.errors().first().is_some() {
             match crate::expanded_blocks::statements_as_items(rendered.as_str(), call, alloc) {
                 Ok(None) => return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true },
@@ -4094,6 +4161,8 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
                     return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true };
                 }
             }
+        } else {
+            probed_outline = Some(probe);
         }
     }
 
@@ -4157,7 +4226,30 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         let origins: Result<&'a [u8], crate::expansion_origins::OriginsError> = origin_column
             .and_then(|column| crate::expansion_origins::write_bytes(call, src.place, shape, src.name, src.implicit, &column, alloc))
             .map(|bytes| &*par_bump.alloc_slice_copy(&bytes));
-        let made: &'a ExpansionText<'a> = par_bump.alloc_val(ExpansionText::new(rendered_text, outline(rendered_text, edition, par_alloc), origins));
+        let rendered_outline = match probed_outline {
+            Some(probe) => probe.copy_in(par_alloc),
+            None => {
+                let res = outline_recorded(rendered_text, recorded_cols.as_ref(), edition, par_alloc);
+                debug_assert!(
+                    res.is_ok(),
+                    "TokenRecorder produced invalid TokenColumns for `{}`: {:?}",
+                    mac.name,
+                    res.as_ref().err()
+                );
+                match res {
+                    Ok(out) => out,
+                    Err(refused) => {
+                        return fail_with(
+                            ExpandNote::NotItems { macro_name: mac.name, message: tokens_refused_message(refused) },
+                            &mut notes,
+                            &mut last,
+                            eager_checked_cell.into_inner(),
+                        );
+                    }
+                }
+            }
+        };
+        let made: &'a ExpansionText<'a> = par_bump.alloc_val(ExpansionText::new(rendered_text, rendered_outline, origins));
         let column = match made.column {
             Ok(column) => Some(column),
             Err(lost) if roots_written > 0 => {
@@ -4376,7 +4468,7 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
         // No `here` and no mark: a predicate writes no definition's `$crate`; a refusal would
         // still be one, never read as false.
-        let text = render_with(predicate, None, |_| None, &mut |_, _, _, _| {}, Option::<&mut AVec<'_, Option<u32>>>::None, self.alloc)
+        let text = render_with(predicate, None, |_| None, &mut |_, _, _, _| {}, Option::<&mut AVec<'_, Option<u32>>>::None, None, self.alloc)
             .map_err(|_| HostError { ask: HostAsk::Cfg, why: HostWhy::Refused })?;
         Ok(self.cfg.eval(&text).unwrap_or(false))
     }
@@ -4483,6 +4575,653 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     }
 }
 
+/// Last emitted token category in [`TokenRecorder`], tracked from what was actually written
+/// into the rendered text so cross-token glue hazards (`//`, `/*`, `##`, `#"`, `123.`, `b'a'`,
+/// `r#`, `'a'`) are detected without re-lexing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastToken {
+    Ident,
+    Lifetime,
+    NumLit,
+    QuotedLit,
+    Punct(char, Spacing),
+    Delim,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrFlavor {
+    Str,
+    ByteStr,
+    CStr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharFlavor {
+    Char,
+    Byte,
+}
+
+/// Rust's `Symbol::can_be_raw` (matching `crates/parser/src/lexed_str.rs`): not empty, not `_`,
+/// and not a path segment keyword.
+#[inline]
+fn can_be_raw_ident(name: &str) -> bool {
+    !matches!(name, "" | "_" | "crate" | "self" | "Self" | "super")
+}
+
+/// ASCII identifier fast-path: guaranteed to lex as a single identifier/keyword token with zero
+/// lexer errors (`LexedStr`). Non-ASCII identifiers fall through `needs_lex` so Unicode
+/// `XID_Start`/`XID_Continue` validation matches `rustc_lexer` exactly.
+#[inline]
+fn is_valid_ascii_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether `s` (without any leading `-`) lexes cleanly as ONE `INT_NUMBER` with zero lexer errors.
+fn is_clean_int_lit(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    let mut i = 1;
+    if first == b'0' {
+        match bytes.get(1).copied() {
+            Some(base @ (b'b' | b'o' | b'x')) => {
+                i = 2;
+                let mut any = false;
+                while let Some(&b) = bytes.get(i) {
+                    match b {
+                        b'_' => {}
+                        b'0'..=b'9' => any = true,
+                        b'a'..=b'f' | b'A'..=b'F' if base == b'x' => any = true,
+                        _ => break,
+                    }
+                    i += 1;
+                }
+                if !any {
+                    return false;
+                }
+            }
+            Some(b'0'..=b'9' | b'_') => {
+                while let Some(&b) = bytes.get(i) {
+                    if b.is_ascii_digit() || b == b'_' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else {
+        while let Some(&b) = bytes.get(i) {
+            if b.is_ascii_digit() || b == b'_' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    match bytes.get(i).copied() {
+        None => true,
+        Some(b'.' | b'e' | b'E') => false,
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' => bytes
+            .get(i + 1..)
+            .is_some_and(|rest| rest.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')),
+        Some(_) => false,
+    }
+}
+
+/// Whether `s` (without any leading `-`) lexes cleanly as ONE `FLOAT_NUMBER` with zero lexer errors.
+fn is_clean_float_lit(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    if first == b'0' && matches!(bytes.get(1), Some(b'b' | b'o' | b'x')) {
+        return false;
+    }
+    let mut i = 1;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_digit() || b == b'_' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let mut has_float_part = false;
+    if bytes.get(i) == Some(&b'.') {
+        match bytes.get(i + 1).copied() {
+            None => return true,
+            Some(b) if b.is_ascii_digit() => {
+                has_float_part = true;
+                i += 1;
+                while let Some(&c) = bytes.get(i) {
+                    if c.is_ascii_digit() || c == b'_' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Some(_) => return false,
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        has_float_part = true;
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let mut any = false;
+        while let Some(&b) = bytes.get(i) {
+            if b.is_ascii_digit() {
+                any = true;
+                i += 1;
+            } else if b == b'_' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !any {
+            return false;
+        }
+    }
+    if !has_float_part {
+        return false;
+    }
+    match bytes.get(i).copied() {
+        None => true,
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' => bytes
+            .get(i + 1..)
+            .is_some_and(|rest| rest.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')),
+        Some(_) => false,
+    }
+}
+
+/// Whether `body` inside `"..."` lexes cleanly as a single string literal with zero lexer errors.
+fn is_clean_escaped_str(body: &str, flavor: StrFlavor) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if flavor == StrFlavor::ByteStr && b >= 0x80 {
+            return false;
+        }
+        if flavor == StrFlavor::CStr && b == 0 {
+            return false;
+        }
+        match b {
+            b'"' => return false,
+            b'\r' => {
+                if bytes.get(i + 1) != Some(&b'\n') {
+                    return false;
+                }
+                i += 2;
+            }
+            b'\\' => match bytes.get(i + 1).copied() {
+                Some(b'n' | b'r' | b't' | b'\\' | b'\'' | b'"') => i += 2,
+                Some(b'0') => {
+                    if flavor == StrFlavor::CStr {
+                        return false;
+                    }
+                    i += 2;
+                }
+                Some(b'\n') => i += 2,
+                Some(b'\r') if bytes.get(i + 2) == Some(&b'\n') => i += 3,
+                Some(b'x') => {
+                    let (Some(&h1), Some(&h2)) = (bytes.get(i + 2), bytes.get(i + 3)) else {
+                        return false;
+                    };
+                    if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+                        return false;
+                    }
+                    if flavor == StrFlavor::Str && h1 > b'7' {
+                        return false;
+                    }
+                    if flavor == StrFlavor::CStr && h1 == b'0' && h2 == b'0' {
+                        return false;
+                    }
+                    i += 4;
+                }
+                _ => return false,
+            },
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+/// Whether `body` inside `r#..."..."#...` lexes cleanly as a single raw string with zero lexer errors.
+fn is_clean_raw_str(body: &str, hashes: u8, flavor: StrFlavor) -> bool {
+    let bytes = body.as_bytes();
+    let n = usize::from(hashes);
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if flavor == StrFlavor::ByteStr && b >= 0x80 {
+            return false;
+        }
+        if flavor == StrFlavor::CStr && b == 0 {
+            return false;
+        }
+        if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+            return false;
+        }
+        if b == b'"'
+            && bytes
+                .get(i + 1..i + 1 + n)
+                .is_some_and(|tail| tail.iter().all(|&c| c == b'#'))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `body` inside `'...'` or `b'...'` lexes cleanly with zero lexer errors.
+fn is_clean_char_lit(body: &str, flavor: CharFlavor) -> bool {
+    match body.as_bytes() {
+        [] => false,
+        [b'\\', b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"'] => true,
+        [b'\\', b'x', h1, h2] => {
+            h1.is_ascii_hexdigit()
+                && h2.is_ascii_hexdigit()
+                && (flavor == CharFlavor::Byte || *h1 <= b'7')
+        }
+        [b'\\', ..] => false,
+        [b] if flavor == CharFlavor::Byte => {
+            *b < 0x80 && !matches!(b, b'\'' | b'\\' | b'\n' | b'\r' | b'\t')
+        }
+        _ if flavor == CharFlavor::Byte => false,
+        _ => {
+            let mut chars = body.chars();
+            chars.next().is_some_and(|c| !matches!(c, '\'' | '\\' | '\n' | '\r' | '\t'))
+                && chars.next().is_none()
+        }
+    }
+}
+
+/// Records [`TokenColumns`] in lockstep with [`render_with`] so macro expansions are outlined via
+/// [`outline_tokens`] without re-lexing (`LexedStr::new`), changing expansion outlining from
+/// O(N) re-lex + O(N) parse to O(N) direct parse over recorded columns.
+///
+/// When the token stream contains a glued boundary or token form whose rendered text lexes
+/// differently from the individual tokens (comments `//`/`/*`, `LitKind::Err`, orphan `'`,
+/// pre-2021 raw lifetimes or C-strings, invalid raw idents, guarded `#"`/`##`, etc.), `needs_lex`
+/// is set and [`TokenRecorder::finish`] returns `None` so the caller explicitly runs [`outline`].
+pub(crate) struct TokenRecorder<'a> {
+    cols: TokenColumns<'a>,
+    edition: Edition,
+    pending_quote: Option<u32>,
+    last: Option<LastToken>,
+    needs_lex: bool,
+}
+
+impl<'a> TokenRecorder<'a> {
+    pub(crate) fn with_capacity_in(cap: usize, edition: Edition, alloc: Alloc<'a>) -> Self {
+        Self {
+            cols: TokenColumns::with_capacity_in(cap, alloc),
+            edition,
+            pending_quote: None,
+            last: None,
+            needs_lex: false,
+        }
+    }
+
+    /// Finalizes recording for `rendered`: returns `Some(cols)` when the recorded tokens are
+    /// guaranteed lexer-equivalent to `LexedStr::new(edition, rendered)`, or `None` when
+    /// `rendered` must be lexed by [`outline`].
+    pub(crate) fn finish(self, rendered: &str) -> Option<TokenColumns<'a>> {
+        if self.needs_lex || self.pending_quote.is_some() {
+            return None;
+        }
+        if u32::try_from(rendered.len()).is_err() {
+            return None;
+        }
+        // Leading shebang (`#!` not followed by `[`) or frontmatter (`---`) changes lexing at byte 0.
+        if rendered.strip_prefix("#!").is_some_and(|rest| !rest.trim_ascii_start().starts_with('['))
+            || rendered.starts_with("---")
+        {
+            return None;
+        }
+        Some(self.cols)
+    }
+
+    #[inline]
+    fn at_least_2021(&self) -> bool {
+        matches!(self.edition, Edition::E2021 | Edition::E2024)
+    }
+
+    #[inline]
+    fn offsets(&mut self, start: usize, end: usize) -> Option<(u32, u32)> {
+        match (u32::try_from(start), u32::try_from(end)) {
+            (Ok(s), Ok(e)) => Some((s, e)),
+            _ => {
+                self.needs_lex = true;
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn check_space(&mut self, spaced: bool) {
+        if spaced && self.pending_quote.is_some() {
+            self.pending_quote = None;
+            self.needs_lex = true;
+        }
+    }
+
+    #[inline]
+    fn last_glues_ident_start(&self) -> bool {
+        matches!(
+            self.last,
+            Some(
+                LastToken::Ident
+                    | LastToken::Lifetime
+                    | LastToken::NumLit
+                    | LastToken::QuotedLit
+                    | LastToken::Punct('_', _)
+            )
+        )
+    }
+
+    fn record_dollar_crate(&mut self, spaced: bool, in_def: bool, start: usize, end: usize) {
+        if self.needs_lex {
+            return;
+        }
+        self.check_space(spaced);
+        if self.pending_quote.is_some() {
+            self.pending_quote = None;
+            self.needs_lex = true;
+            return;
+        }
+        if !spaced && !in_def && self.last_glues_ident_start() {
+            self.needs_lex = true;
+            return;
+        }
+        let Some((s, e)) = self.offsets(start, end) else { return };
+        if self.cols.push_dollar_crate(in_def, self.edition, s, e).is_err() {
+            self.needs_lex = true;
+            return;
+        }
+        self.last = Some(LastToken::Ident);
+    }
+
+    fn record_ident(&mut self, spaced: bool, text: &str, raw: Raw, start: usize, end: usize) {
+        if self.needs_lex {
+            return;
+        }
+        self.check_space(spaced);
+        let Some((s, e)) = self.offsets(start, end) else { return };
+        if let Some(q) = self.pending_quote.take() {
+            let valid = match raw {
+                Raw::Yes => self.at_least_2021() && can_be_raw_ident(text) && is_valid_ascii_ident(text),
+                Raw::No => {
+                    if let Some(raw_name) = text.strip_prefix("r#") {
+                        self.at_least_2021() && can_be_raw_ident(raw_name) && is_valid_ascii_ident(raw_name)
+                    } else {
+                        is_valid_ascii_ident(text)
+                    }
+                }
+            };
+            if !valid || self.cols.push_lifetime(self.edition, q, e).is_err() {
+                self.needs_lex = true;
+                return;
+            }
+            self.last = Some(LastToken::Lifetime);
+            return;
+        }
+        if !spaced && self.last_glues_ident_start() {
+            self.needs_lex = true;
+            return;
+        }
+        if raw == Raw::No
+            && let Some(body) = text.strip_prefix('\'')
+        {
+            let valid = if let Some(raw_name) = body.strip_prefix("r#") {
+                self.at_least_2021() && can_be_raw_ident(raw_name) && is_valid_ascii_ident(raw_name)
+            } else {
+                is_valid_ascii_ident(body)
+            };
+            if !valid || self.cols.push_lifetime(self.edition, s, e).is_err() {
+                self.needs_lex = true;
+                return;
+            }
+            self.last = Some(LastToken::Lifetime);
+            return;
+        }
+        let valid = match raw {
+            Raw::Yes => can_be_raw_ident(text) && is_valid_ascii_ident(text),
+            Raw::No => is_valid_ascii_ident(text),
+        };
+        if !valid || self.cols.push_ident(text, raw == Raw::Yes, self.edition, s, e).is_err() {
+            self.needs_lex = true;
+            return;
+        }
+        self.last = Some(LastToken::Ident);
+    }
+
+    fn record_punct(&mut self, spaced: bool, ch: char, spacing: Spacing, start: usize, end: usize) {
+        if self.needs_lex {
+            return;
+        }
+        self.check_space(spaced);
+        if ch == '\'' {
+            if self.pending_quote.is_some() || (!spaced && self.last_glues_ident_start()) {
+                self.pending_quote = None;
+                self.needs_lex = true;
+                return;
+            }
+            let Some((s, _)) = self.offsets(start, end) else { return };
+            self.pending_quote = Some(s);
+            return;
+        }
+        if self.pending_quote.is_some() {
+            self.pending_quote = None;
+            self.needs_lex = true;
+            return;
+        }
+        if !spaced {
+            let hazard = match (self.last, ch) {
+                (Some(LastToken::Punct('/', _)), '/' | '*') => true,
+                (Some(LastToken::Punct('#', _)), '#') => true,
+                (Some(LastToken::NumLit), '.') => true,
+                (_, '#' | '_') if self.last_glues_ident_start() => true,
+                _ => false,
+            };
+            if hazard {
+                self.needs_lex = true;
+                return;
+            }
+        }
+        let Some((s, e)) = self.offsets(start, end) else { return };
+        match self.cols.push_punct(ch, self.edition, s, e) {
+            Ok(true) => self.last = Some(LastToken::Punct(ch, spacing)),
+            Ok(false) | Err(_) => self.needs_lex = true,
+        }
+    }
+
+    fn record_delim(&mut self, spaced: bool, delim: DelimToken, open: bool, start: usize, end: usize) {
+        if self.needs_lex {
+            return;
+        }
+        self.check_space(spaced);
+        if self.pending_quote.is_some() {
+            self.pending_quote = None;
+            self.needs_lex = true;
+            return;
+        }
+        let Some((s, e)) = self.offsets(start, end) else { return };
+        if self.cols.push_delim(delim, open, self.edition, s, e).is_err() {
+            self.needs_lex = true;
+            return;
+        }
+        self.last = Some(LastToken::Delim);
+    }
+
+    fn record_lit(&mut self, spaced: bool, kind: LitKind, text: &str, suffix_len: u32, start: usize, end: usize) {
+        if self.needs_lex {
+            return;
+        }
+        self.check_space(spaced);
+        if self.pending_quote.is_some() {
+            self.pending_quote = None;
+            self.needs_lex = true;
+            return;
+        }
+        if matches!(kind, LitKind::Err) {
+            self.needs_lex = true;
+            return;
+        }
+        if matches!(kind, LitKind::CStr | LitKind::CStrRaw(_)) && !self.at_least_2021() {
+            self.needs_lex = true;
+            return;
+        }
+        if !spaced {
+            let hazard = self.last_glues_ident_start()
+                || matches!((self.last, kind), (Some(LastToken::Punct('#', _)), LitKind::Str))
+                || matches!(
+                    (self.last, kind),
+                    (Some(LastToken::Punct('.', Spacing::Joint)), LitKind::Integer | LitKind::Float)
+                );
+            if hazard {
+                self.needs_lex = true;
+                return;
+            }
+        }
+        let Some((s, e)) = self.offsets(start, end) else { return };
+        match kind {
+            LitKind::Integer => {
+                let (neg, num) = match text.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, text),
+                };
+                if !is_clean_int_lit(num) {
+                    self.needs_lex = true;
+                    return;
+                }
+                if neg {
+                    let minus_end = s.saturating_add(1);
+                    if self.cols.push_punct('-', self.edition, s, minus_end) != Ok(true)
+                        || self.cols.push_lit(LitToken::Integer, self.edition, minus_end, e).is_err()
+                    {
+                        self.needs_lex = true;
+                        return;
+                    }
+                } else if self.cols.push_lit(LitToken::Integer, self.edition, s, e).is_err() {
+                    self.needs_lex = true;
+                    return;
+                }
+                self.last = Some(LastToken::NumLit);
+            }
+            LitKind::Float => {
+                let (neg, num) = match text.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, text),
+                };
+                if !is_clean_float_lit(num) {
+                    self.needs_lex = true;
+                    return;
+                }
+                if neg {
+                    let minus_end = s.saturating_add(1);
+                    if self.cols.push_punct('-', self.edition, s, minus_end) != Ok(true)
+                        || self.cols.push_lit(LitToken::Float, self.edition, minus_end, e).is_err()
+                    {
+                        self.needs_lex = true;
+                        return;
+                    }
+                } else if self.cols.push_lit(LitToken::Float, self.edition, s, e).is_err() {
+                    self.needs_lex = true;
+                    return;
+                }
+                self.last = Some(LastToken::NumLit);
+            }
+            LitKind::Err => {
+                self.needs_lex = true;
+            }
+            LitKind::Str
+            | LitKind::ByteStr
+            | LitKind::CStr
+            | LitKind::Char
+            | LitKind::Byte
+            | LitKind::StrRaw(_)
+            | LitKind::ByteStrRaw(_)
+            | LitKind::CStrRaw(_) => {
+                let Ok(suffix_len) = usize::try_from(suffix_len) else {
+                    self.needs_lex = true;
+                    return;
+                };
+                let split = text.len().saturating_sub(suffix_len);
+                let (Some(body), Some(suffix)) = (text.get(..split), text.get(split..)) else {
+                    self.needs_lex = true;
+                    return;
+                };
+                if !suffix.is_empty() && !is_valid_ascii_ident(suffix) {
+                    self.needs_lex = true;
+                    return;
+                }
+                let (lit_tok, clean) = match kind {
+                    LitKind::Str => (LitToken::Str, is_clean_escaped_str(body, StrFlavor::Str)),
+                    LitKind::ByteStr => (LitToken::ByteStr, is_clean_escaped_str(body, StrFlavor::ByteStr)),
+                    LitKind::CStr => (LitToken::CStr, is_clean_escaped_str(body, StrFlavor::CStr)),
+                    LitKind::StrRaw(n) => (LitToken::Str, is_clean_raw_str(body, n, StrFlavor::Str)),
+                    LitKind::ByteStrRaw(n) => (LitToken::ByteStr, is_clean_raw_str(body, n, StrFlavor::ByteStr)),
+                    LitKind::CStrRaw(n) => (LitToken::CStr, is_clean_raw_str(body, n, StrFlavor::CStr)),
+                    LitKind::Char => (LitToken::Char, is_clean_char_lit(body, CharFlavor::Char)),
+                    LitKind::Byte => (LitToken::Byte, is_clean_char_lit(body, CharFlavor::Byte)),
+                    LitKind::Integer | LitKind::Float | LitKind::Err => {
+                        self.needs_lex = true;
+                        return;
+                    }
+                };
+                if !clean || self.cols.push_lit(lit_tok, self.edition, s, e).is_err() {
+                    self.needs_lex = true;
+                    return;
+                }
+                self.last = Some(LastToken::QuotedLit);
+            }
+        }
+    }
+}
+
+/// Outlines rendered expansion `text` directly from [`TokenRecorder`]'s columns when recorded
+/// (`Some`), or lexes `text` via [`outline`] when `TokenRecorder` explicitly classified the
+/// stream as `needs_lex` (`None`). Returns `Err(TokensRefused)` without falling back to
+/// `outline` if recorded columns ever fail validation (rule 3).
+#[inline]
+fn outline_recorded<'a>(
+    text: &str,
+    cols: Option<&TokenColumns<'_>>,
+    edition: Edition,
+    alloc: Alloc<'a>,
+) -> Result<Outline<'a>, blaze_file_items::TokensRefused> {
+    match cols {
+        Some(cols) => outline_tokens(text, cols, edition, alloc),
+        None => Ok(outline(text, edition, alloc)),
+    }
+}
+
+fn tokens_refused_message(refused: blaze_file_items::TokensRefused) -> &'static str {
+    match refused {
+        blaze_file_items::TokensRefused::Empty { .. } => "recorded expansion token has empty byte range",
+        blaze_file_items::TokensRefused::Overlaps { .. } => "recorded expansion token overlaps previous token",
+        blaze_file_items::TokensRefused::Word { .. } => "recorded expansion token has invalid parser word",
+        blaze_file_items::TokensRefused::NotAToken { .. } => "recorded expansion token has trivia or EOF kind",
+        blaze_file_items::TokensRefused::TextTooLong { .. } => "rendered expansion exceeds u32 byte limit",
+        blaze_file_items::TokensRefused::OutsideText { .. } => "recorded expansion token ends past rendered text",
+        blaze_file_items::TokensRefused::SplitsChar { .. } => "recorded expansion token splits UTF-8 character",
+    }
+}
+
 /// A token stream as source text: a space between tokens unless the first is glued to the
 /// next ([`blaze_expand::glued_in_text`]: joint, except an unsuffixed integer before a `.`,
 /// which would lex back as a float); a `$crate` at token `at` is written `$crate` when it sits
@@ -4517,6 +5256,9 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
     // none). The one place that knows how many words each token is written as
     // ([`crate::nested_input::InputTokens::written`]: a nested call's input indexes as written).
     mut words: Option<&mut blaze_own::Vec<Option<u32>, W>>,
+    // With `Some`, records lexer-equivalent `TokenColumns` in lockstep so the expansion is
+    // outlined via `outline_tokens` without re-lexing (`LexedStr::new`).
+    mut token_rec: Option<&mut TokenRecorder<'_>>,
     alloc: Alloc<'a>,
 ) -> Result<AString<'a>, crate::crate_roots::ForeignDollarCrate> {
     let tokens = stream.tokens();
@@ -4584,7 +5326,8 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
             at += 1;
             continue;
         }
-        if prev.is_some_and(|p| !blaze_expand::glued_in_text(p, token.kind)) {
+        let spaced = prev.is_some_and(|p| !blaze_expand::glued_in_text(p, token.kind));
+        if spaced {
             out.push(' ');
         }
         let (first, start) = (at, out.len());
@@ -4637,17 +5380,36 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
                 note_word(&mut words, Some(word));
                 own = crate_words;
                 root = crate_of(&mut out, dollar(at), in_def.is_some(), &mut def_crate_seen)?;
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_dollar_crate(spaced, in_def.is_some(), start, out.len());
+                }
             }
             TokenKind::Ident { .. } if text == "$crate" => {
                 own = crate_words;
                 root = crate_of(&mut out, dollar(at), in_def.is_some(), &mut def_crate_seen)?;
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_dollar_crate(spaced, in_def.is_some(), start, out.len());
+                }
             }
             TokenKind::Ident { raw: Raw::Yes, .. } => {
                 out.push_str("r#");
                 out.push_str(text);
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_ident(spaced, text, Raw::Yes, start, out.len());
+                }
             }
-            TokenKind::Ident { raw: Raw::No, .. } => out.push_str(text),
-            TokenKind::Punct { char, .. } => out.push(char),
+            TokenKind::Ident { raw: Raw::No, .. } => {
+                out.push_str(text);
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_ident(spaced, text, Raw::No, start, out.len());
+                }
+            }
+            TokenKind::Punct { char, spacing } => {
+                out.push(char);
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_punct(spaced, char, spacing, start, out.len());
+                }
+            }
             TokenKind::Literal { kind, suffix_len, .. } => {
                 let split = text.len().saturating_sub(suffix_len as usize);
                 let (body, suffix) = text.split_at(split);
@@ -4662,13 +5424,46 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
                     LitKind::Byte => quoted(&mut out, "b", 0, '\'', body, suffix),
                     LitKind::Integer | LitKind::Float | LitKind::Err => out.push_str(text),
                 }
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_lit(spaced, kind, text, suffix_len, start, out.len());
+                }
             }
-            TokenKind::Open(Delim::Paren) => out.push('('),
-            TokenKind::Open(Delim::Brace) => out.push('{'),
-            TokenKind::Open(Delim::Bracket) => out.push('['),
-            TokenKind::Close(Delim::Paren) => out.push(')'),
-            TokenKind::Close(Delim::Brace) => out.push('}'),
-            TokenKind::Close(Delim::Bracket) => out.push(']'),
+            TokenKind::Open(Delim::Paren) => {
+                out.push('(');
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_delim(spaced, DelimToken::Paren, true, start, out.len());
+                }
+            }
+            TokenKind::Open(Delim::Brace) => {
+                out.push('{');
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_delim(spaced, DelimToken::Brace, true, start, out.len());
+                }
+            }
+            TokenKind::Open(Delim::Bracket) => {
+                out.push('[');
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_delim(spaced, DelimToken::Bracket, true, start, out.len());
+                }
+            }
+            TokenKind::Close(Delim::Paren) => {
+                out.push(')');
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_delim(spaced, DelimToken::Paren, false, start, out.len());
+                }
+            }
+            TokenKind::Close(Delim::Brace) => {
+                out.push('}');
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_delim(spaced, DelimToken::Brace, false, start, out.len());
+                }
+            }
+            TokenKind::Close(Delim::Bracket) => {
+                out.push(']');
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.record_delim(spaced, DelimToken::Bracket, false, start, out.len());
+                }
+            }
             TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible) => {}
         }
         placed(first, start, out.len(), root);
@@ -5248,6 +6043,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let mut roots: AVec<'_, (u32, CrateItemKey)> = AVec::new_in(alloc);
     let mut too_large = false;
     let mut words: AVec<'_, Option<u32>> = AVec::with_capacity_in(expansion.tokens.len(), alloc);
+    let mut token_rec = TokenRecorder::with_capacity_in(expansion.tokens.len(), edition, alloc);
     let rendered = render_with(
         &expansion.tokens,
         Some(here),
@@ -5262,6 +6058,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             _ => too_large = true,
         },
         Some(&mut words),
+        Some(&mut token_rec),
         alloc,
     );
     let rendered = match rendered {
@@ -5275,6 +6072,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         note(ExpandNote::NestedInput { macro_name: mac.name, error: crate::nested_input::NestedInputError::TooLarge });
         return None;
     }
+    let recorded_cols = token_rec.finish(rendered.as_str());
     // How many `crate`s the text writes for another crate's `$crate`, plus any foreign
     // `local_inner_macros` marks: such a text is read only with its marks (crate::crate_roots).
     let roots_written = roots_written_for(&roots, &expansion, here);
@@ -5286,9 +6084,23 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // refuses), return without ever building `origin_column` or copying `rendered`/`Outline` into
     // `home_bump` (saves ~15% of all expansion renders & outlines on `core`).
     let mut pre_block_items: Option<(AString<'_>, AVec<'_, crate::crate_roots::Copied>, AVec<'_, u32>)> = None;
+    let mut probed_outline: Option<Outline<'_>> = None;
     if in_block {
         part(ExpandPart::Outline, mac.name, rendered.len());
-        let probe = outline(rendered.as_str(), edition, alloc);
+        let probe_res = outline_recorded(rendered.as_str(), recorded_cols.as_ref(), edition, alloc);
+        debug_assert!(
+            probe_res.is_ok(),
+            "TokenRecorder produced invalid TokenColumns for `{}`: {:?}",
+            mac.name,
+            probe_res.as_ref().err()
+        );
+        let probe = match probe_res {
+            Ok(probe) => probe,
+            Err(refused) => {
+                note(ExpandNote::NotItems { macro_name: mac.name, message: tokens_refused_message(refused) });
+                return None;
+            }
+        };
         if probe.errors().first().is_some() {
             part(ExpandPart::Lower, mac.name, rendered.len());
             match crate::expanded_blocks::statements_as_items(rendered.as_str(), call, alloc) {
@@ -5301,6 +6113,8 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                     return Some((DeclsBuilder::new_in(home), None));
                 }
             }
+        } else {
+            probed_outline = Some(probe);
         }
     }
     let input_index = match written_input.as_deref() {
@@ -5367,10 +6181,27 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             let origins: Result<&'a [u8], crate::expansion_origins::OriginsError> = origin_column
                 .and_then(|column| crate::expansion_origins::write_bytes(call, src.place, shape, src.name, src.implicit, &column, alloc))
                 .map(|bytes| &*home_bump.alloc_slice_copy(&bytes));
-            if !in_block {
-                part(ExpandPart::Outline, mac.name, rendered_text.len());
-            }
-            let made: &'a ExpansionText<'a> = home_bump.alloc_val(ExpansionText::new(rendered_text, outline(rendered_text, edition, home), origins));
+            let rendered_outline = match probed_outline {
+                Some(probe) => probe.copy_in(home),
+                None => {
+                    part(ExpandPart::Outline, mac.name, rendered_text.len());
+                    let res = outline_recorded(rendered_text, recorded_cols.as_ref(), edition, home);
+                    debug_assert!(
+                        res.is_ok(),
+                        "TokenRecorder produced invalid TokenColumns for `{}`: {:?}",
+                        mac.name,
+                        res.as_ref().err()
+                    );
+                    match res {
+                        Ok(out) => out,
+                        Err(refused) => {
+                            note(ExpandNote::NotItems { macro_name: mac.name, message: tokens_refused_message(refused) });
+                            return None;
+                        }
+                    }
+                }
+            };
+            let made: &'a ExpansionText<'a> = home_bump.alloc_val(ExpansionText::new(rendered_text, rendered_outline, origins));
             part(ExpandPart::Lower, mac.name, rendered_text.len());
             let column = match made.column {
                 Ok(column) => Some(column),

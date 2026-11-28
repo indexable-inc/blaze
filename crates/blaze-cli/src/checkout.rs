@@ -42,10 +42,6 @@ pub fn checkout<A: Allocator>(raw: Option<&str>, alloc: A) -> Result<Checkout, P
 
 #[cfg(test)]
 mod tests {
-    extern crate alloc;
-
-    use alloc::alloc::Global;
-
     use super::*;
 
     fn under(raw: &str) -> Checkout {
@@ -53,7 +49,7 @@ mod tests {
     }
 
     fn of(raw: Option<&str>) -> Result<Checkout, PathError> {
-        checkout(raw, Global)
+        checkout(raw, blaze_own::testing::heap().alloc())
     }
 
     #[test]

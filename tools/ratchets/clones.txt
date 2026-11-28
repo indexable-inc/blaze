@@ -60,7 +60,7 @@ blaze-memo	4
 blaze-memo-macros	51
 blaze-native	1
 blaze-new	7
-blaze-own	93
+blaze-own	92
 blaze-pg	2
 blaze-proc-macro	81
 blaze-producers	13

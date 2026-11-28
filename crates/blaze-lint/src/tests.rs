@@ -2787,3 +2787,172 @@ fn jit_telemetry_driven_perf_lints_rank_soa_and_hot_paths() {
     assert!(adv.iter().any(|a| a.kind == AdviceKind::SpecializeHotDivisor));
     assert!(adv.iter().any(|a| a.kind == AdviceKind::PrefetchHotGather));
 }
+
+#[test]
+fn linear_in_loop_runs_from_suggest_up_and_registers_metadata() {
+    let rule = Rule::LinearInLoop;
+    assert_eq!(rule.name(), "linear-in-loop");
+    assert_eq!(Rule::from_name("linear-in-loop"), Some(rule));
+    assert_eq!(rule.lint(), Some("linear_in_loop"));
+    assert_eq!(Rule::from_lint("linear_in_loop"), Some(rule));
+    assert_eq!(Template::LinearShiftInLoop.rule(), rule);
+    assert_eq!(Template::LinearScanInLoop.rule(), rule);
+    assert!(!rule.typed());
+    assert!(crate::pgo::is_perf_rule(rule));
+
+    // Default-on in every active adoption step (`Suggest`, `Edition`, `Strict`), off in `Rust`.
+    assert!(!Step::Rust.rules().runs(rule));
+    for step in [Step::Suggest, Step::Edition, Step::Strict] {
+        assert!(step.rules().runs(rule), "{} must run {}", step.name(), rule.name());
+        assert_eq!(step.levels().of(rule), Level::Advice);
+    }
+
+    // `#![deny(blaze::linear_in_loop)]` enables the rule even under `Step::Rust` as Error.
+    let deny = RootMarks::read("#![deny(blaze::linear_in_loop)]\nfn f() {}");
+    assert!(deny.denies(rule));
+    assert!(deny.rules(Step::Rust.rules()).runs(rule));
+    assert_eq!(deny.levels(Step::Rust.levels()).of(rule), Level::Error);
+}
+
+#[test]
+fn linear_in_loop_flags_shifts_and_scans_across_loop_kinds() {
+    let rule = Rule::LinearInLoop;
+    let only = RuleSet::only(&[rule]);
+
+    // 1. O(N) shifts in `for`, `while`, and `loop`.
+    assert_eq!(
+        found(&only, "fn f(v: &mut AVec<'_, u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", FILE),
+        [("linear-shift-in-loop", ".insert_shift")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut AVec<'_, u32>) { while !v.is_empty() { v.remove_shift(0); } }", FILE),
+        [("linear-shift-in-loop", ".remove_shift")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut AVec<'_, u32>, s: &[u32]) { loop { v.insert_slice_shift(0, s); break; } }", FILE),
+        [("linear-shift-in-loop", ".insert_slice_shift")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut Vec<u32>, xs: &[u32]) { for &x in xs { v.insert(0, x); } }", FILE),
+        [("linear-shift-in-loop", ".insert(0,")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut Vec<u32>) { while !v.is_empty() { let _ = v.remove(0); } }", FILE),
+        [("linear-shift-in-loop", ".remove(0)")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut Vec<u32>) { loop { if v.is_empty() { break; } let _ = v.remove(0usize); } }", FILE),
+        [("linear-shift-in-loop", ".remove(0usize)")]
+    );
+
+    // 2. O(N) linear iterator scans in `for`, `while` (body and condition), and `loop`.
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().any(|y| y == x); } }", FILE),
+        [("linear-scan-in-loop", ".iter().any")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().find(|y| *y == x); } }", FILE),
+        [("linear-scan-in-loop", ".iter().find")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { while cond() { let _ = ys.iter().position(|y| *y == 1); } }", FILE),
+        [("linear-scan-in-loop", ".iter().position")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { loop { let _ = ys.iter().rposition(|y| *y == 1); break; } }", FILE),
+        [("linear-scan-in-loop", ".iter().rposition")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().rev().find(|y| *y == x); } }", FILE),
+        [("linear-scan-in-loop", ".iter().rev().find")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &mut [u32]) { for x in xs { let _ = ys.iter_mut().find(|y| **y == *x); } }", FILE),
+        [("linear-scan-in-loop", ".iter_mut().find")]
+    );
+    // `while` condition executes on every iteration.
+    assert_eq!(
+        found(&only, "fn f(xs: &mut AVec<'_, u32>) { while let Some(i) = xs.iter().position(|x| *x == 0) { xs.remove_swap(i); } }", FILE),
+        [("linear-scan-in-loop", ".iter().position")]
+    );
+    // Explicit blaze-own `.scan_for(..)` inside loop.
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], seen: &AVec<'_, u32>) { for x in xs { if seen.scan_for(x).is_none() {} } }", FILE),
+        [("linear-scan-in-loop", ".scan_for")]
+    );
+    // `.contains(..)` on provably local slice/Vec/AVec inside loop.
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], haystack: &[u32]) { for x in xs { if haystack.contains(x) {} } }", FILE),
+        [("linear-scan-in-loop", ".contains")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], alloc: Alloc<'_>) { let mut seen = AVec::new_in(alloc); for &x in xs { if !seen.contains(&x) { seen.push(x); } } }", FILE),
+        [("linear-scan-in-loop", ".contains")]
+    );
+
+    // 3. Diagnostic messages explain O(N²) risk and name concrete replacements + allow hatch.
+    let alloc = blaze_own::testing::heap().alloc();
+    for (src, expected_sub) in [
+        ("fn f(v: &mut AVec<'_, u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", "O(N²)"),
+        ("fn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().find(|y| *y == x); } }", "O(N²)"),
+    ] {
+        let mut out = Findings::new_in(alloc);
+        assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
+        assert_eq!(out.list.len(), 1);
+        let mut msg = OwnString::new_in(alloc);
+        show_message(&only, src, &out, &out.list[0], &mut msg);
+        let s = msg.as_str();
+        assert!(s.contains(expected_sub), "missing O(N²) in: {s}");
+        assert!(s.contains("Map") && s.contains("Set"), "missing Map/Set suggestion in: {s}");
+        assert!(s.contains("Id`-indexed"), "missing dense Id table suggestion in: {s}");
+        assert!(s.contains("push") && s.contains("dedup"), "missing push+sort+dedup suggestion in: {s}");
+        assert!(s.contains("#[allow(blaze::linear_in_loop)]"), "missing allow hatch in: {s}");
+    }
+}
+
+#[test]
+fn linear_in_loop_true_negatives_and_allow_attributes() {
+    let rule = Rule::LinearInLoop;
+    let only = RuleSet::only(&[rule]);
+
+    none(rule, &[
+        // Outside any loop: O(N) once is fine.
+        "fn f(v: &mut AVec<'_, u32>, ys: &[u32]) { v.insert_shift(0, 1); v.remove_shift(0); v.insert(0, 1); let _ = v.remove(0); let _ = ys.iter().any(|y| *y == 1); let _ = ys.iter().find(|y| **y == 1); let _ = ys.iter().position(|y| *y == 1); let _ = ys.iter().rposition(|y| *y == 1); let _ = ys.iter().rev().find(|y| **y == 1); let _ = v.scan_for(&1); let _ = ys.contains(&1); }",
+        // `for` iterator expression runs once before the loop body.
+        "fn f(xs: &[Option<u32>]) { for x in xs.iter().find(|o| o.is_some()).into_iter() { let _ = x; } }",
+        // `impl Trait for Type` is NOT a `for` loop.
+        "impl Foo for Bar { fn f(v: &mut AVec<'_, u32>, ys: &[u32]) { v.insert_shift(0, 1); let _ = ys.iter().find(|y| **y == 1); } }",
+        // `for<'a>` HRTB lifetime binder is NOT a `for` loop.
+        "fn f<F: for<'a> Fn(&'a u32)>(v: &mut AVec<'_, u32>, ys: &[u32]) { v.insert_shift(0, 1); let _ = ys.iter().any(|y| *y == 1); }",
+        // Comptime reflection `for const` loop is unrolled at compile time.
+        "fn f(ys: &[u32]) { for const field in fields_of::<T>() { let _ = ys.iter().any(|y| *y == 1); } }",
+        // O(1) / O(log N) Map & Set lookups inside loops must NEVER fire.
+        "fn f(xs: &[u32], set: &HashSet<u32>, bset: &BTreeSet<u32>, map: &mut HashMap<u32, u32>) { for &x in xs { let _ = set.contains(&x); let _ = bset.contains(&x); let _ = map.contains_key(&x); let _ = map.get(&x); map.insert(0, x); let _ = map.remove(&0); } }",
+        // Unknown receiver / field `.contains(..)` (could be a HashSet/BitSet/Span/Range/&str) must NOT fire.
+        "fn f(xs: &[u32], s: &str, state: &State) { for x in xs { let _ = state.seen.contains(x); let _ = s.contains(\"abc\"); let _ = (0..10).contains(x); } }",
+        // Small fixed inline array literals and fixed-size array params are O(1).
+        "fn f(xs: &[u32], fixed: &[u32; 4]) { for x in xs { let _ = [1, 2, 3].iter().any(|y| y == x); let _ = fixed.contains(x); } }",
+        // O(1) collection operations inside loops.
+        "fn f(xs: &[u32], v: &mut AVec<'_, u32>, d: &mut VecDeque<u32>) { for &x in xs { v.push(x); let _ = v.pop(); let _ = v.remove_swap(0); d.push_front(x); let _ = d.pop_front(); } }",
+        // Nested `fn` inside a loop does not inherit the outer loop (`whole == split` invariant).
+        "fn f(xs: &[u32]) { for _ in xs { fn inner(ys: &[u32]) { let _ = ys.iter().find(|y| **y == 1); } inner(xs); } }",
+        // Test code is exempt.
+        "#[test]\nfn t() { let mut v = Vec::new(); for i in 0..10 { v.insert(0, i); let _ = v.iter().any(|x| *x == i); } }",
+        "#[cfg(test)]\nmod t { fn helper(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().find(|y| *y == x); } } }",
+        // `#[allow(blaze::linear_in_loop)]` on enclosing `fn`.
+        "#[allow(blaze::linear_in_loop)]\nfn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().any(|y| y == x); } }",
+        // `#[allow(blaze::linear_in_loop)]` on `for` / `while` / labeled `loop`.
+        "fn f(xs: &[u32], v: &mut AVec<'_, u32>) { #[allow(blaze::linear_in_loop)] for &x in xs { v.insert_shift(0, x); } }",
+        "fn f(xs: &[u32], v: &mut AVec<'_, u32>) { #[expect(blaze::linear_in_loop, reason = \"N <= 8\")] 'outer: loop { v.remove_shift(0); break 'outer; } }",
+        // `#[allow(blaze::linear_in_loop)]` on an `if` / `let` statement inside a loop.
+        "fn f(xs: &[u32], ys: &[u32]) { for x in xs { #[allow(blaze::linear_in_loop)] if ys.iter().any(|y| y == x) { break; } } }",
+        // Inner `#![allow(blaze::linear_in_loop)]` inside a function or at unit top.
+        "fn f(xs: &[u32], ys: &[u32]) { #![allow(blaze::linear_in_loop)] for x in xs { let _ = ys.iter().position(|y| y == x); } }",
+        "#![allow(blaze::linear_in_loop)]\nfn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().rposition(|y| y == x); } }",
+    ]);
+
+    // Statement-scoped `#[allow(blaze::linear_in_loop)]` suppresses only the annotated statement,
+    // leaving a sibling linear call in the same loop flagged.
+    let partial = "fn f(xs: &[u32], v: &mut AVec<'_, u32>) { for &x in xs { #[allow(blaze::linear_in_loop)] v.insert_shift(0, x); v.remove_shift(0); } }";
+    assert_eq!(found(&only, partial, FILE), [("linear-shift-in-loop", ".remove_shift")]);
+}

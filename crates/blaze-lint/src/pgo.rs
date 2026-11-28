@@ -190,6 +190,7 @@ pub const fn is_perf_rule(rule: Rule) -> bool {
             | Rule::BlockingOnPool
             | Rule::DoubleIndirectionArc
             | Rule::ParallelVecs
+            | Rule::LinearInLoop
     )
 }
 

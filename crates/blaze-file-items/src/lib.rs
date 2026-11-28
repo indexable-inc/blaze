@@ -280,7 +280,7 @@ pub fn outline_tokens<'a>(
     walk::rows::outline_tokens::<SideBySide, ByTokens>(text, tokens, parser_edition(edition), alloc)
 }
 
-pub use walk::rows::{TokenColumns, TokensRefused};
+pub use walk::rows::{DelimToken, LitToken, TokenColumns, TokensRefused};
 
 /// The outline of an expansion's token record (drive.md D122 rule 3), with no text: names are
 /// lexemes, every extent a `TokenRange`, every digest the record's token digest

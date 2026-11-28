@@ -40,6 +40,7 @@
 //! temporary, as before this rule. A borrow inside an inline `const { .. }` is never listed:
 //! the block is consteval's and its borrows are part of its value.
 
+use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
 
 use crate::body::Expr;
@@ -66,31 +67,101 @@ enum PromotableCallee {
 /// The most types one `Freeze`-and-no-drop decision visits.
 const MOST_TYPE_STEPS: usize = 1 << 14;
 
+/// Per-expression bit flags precomputed once for [`Machine::analyze_promotions`].
+const FLAG_HAS_DEREF: u8 = 1;
+const FLAG_HAS_CAPTURE: u8 = 1 << 1;
+
+/// Precomputed per-body indices and memoization tables for [`Machine::analyze_promotions`].
+///
+/// Replaces `O(E_promo · |defs|)` linear scans over `self.defs` / `self.captures` with `O(1)`
+/// `ExprId`-indexed lookups and memoizes `freeze_without_drop` and ADT `Drop`/`!Freeze` queries
+/// across repeated types within the body. Lang items are cached lazily so bodies with no
+/// promotion candidates record the exact same reads as before.
+struct PromoteCtx<'a> {
+    first_adjust: Vec<Option<AdjustKind>, Alloc<'a>>,
+    expr_flags: Vec<u8, Alloc<'a>>,
+    expr_def: Vec<Option<Def>, Alloc<'a>>,
+    freeze_memo: HashMap<Ty, bool, Alloc<'a>>,
+    adt_drop: HashMap<ItemKey, bool, Alloc<'a>>,
+    adt_neg_freeze: HashMap<ItemKey, bool, Alloc<'a>>,
+    freeze: Option<Option<ItemKey>>,
+    manually_drop: Option<Option<ItemKey>>,
+    drop_trait: Option<Option<ItemKey>>,
+}
+
+impl<'a> PromoteCtx<'a> {
+    fn new(expr_count: usize, alloc: Alloc<'a>) -> Self {
+        let mut first_adjust: Vec<Option<AdjustKind>, Alloc<'a>> = Vec::with_capacity_in(expr_count, alloc);
+        first_adjust.resize(expr_count, None);
+        let mut expr_flags: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(expr_count, alloc);
+        expr_flags.resize(expr_count, 0);
+        let mut expr_def: Vec<Option<Def>, Alloc<'a>> = Vec::with_capacity_in(expr_count, alloc);
+        expr_def.resize(expr_count, None);
+        PromoteCtx {
+            first_adjust,
+            expr_flags,
+            expr_def,
+            freeze_memo: HashMap::new_in(alloc),
+            adt_drop: HashMap::new_in(alloc),
+            adt_neg_freeze: HashMap::new_in(alloc),
+            freeze: None,
+            manually_drop: None,
+            drop_trait: None,
+        }
+    }
+
+    #[inline]
+    fn def_of(&self, x: ExprId) -> Option<Def> {
+        self.expr_def.get(x.ix()).copied().flatten()
+    }
+
+    #[inline]
+    fn has_deref(&self, x: ExprId) -> bool {
+        self.expr_flags.get(x.ix()).copied().unwrap_or(0) & FLAG_HAS_DEREF != 0
+    }
+
+    #[inline]
+    fn has_capture(&self, x: ExprId) -> bool {
+        self.expr_flags.get(x.ix()).copied().unwrap_or(0) & FLAG_HAS_CAPTURE != 0
+    }
+}
+
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Lists every promoted borrow of the body in `self.promoted`, sorted by expression (the
     /// module doc). Called in the end sequence after `analyze_futures`, when every type the
     /// rule reads is as resolved as the walk makes it.
     pub(crate) fn analyze_promotions(&mut self) -> Result<(), Stop> {
         self.promoted.clear();
-        let bound = self.body.exprs.len() + self.body.pats.len() + self.body.stmts.len() + 1;
-        // Each expression's first adjustment (O(exprs + adjusts)): a leading shared non-raw
-        // autoref (`AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }` with no leading
-        // derefs, e.g. `EthereumHardfork::Frontier.boxed()` or `[1, 2, 3].as_slice()`) borrows
-        // the expression's own rvalue, and is promoted by the same rule as `&operand`.
-        let mut first_adjust: Vec<Option<AdjustKind>, Alloc<'a>> = Vec::with_capacity_in(self.body.exprs.len(), self.alloc);
-        first_adjust.resize(self.body.exprs.len(), None);
-        let mut has_deref: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.body.exprs.len(), self.alloc);
-        has_deref.resize(self.body.exprs.len(), false);
+        let expr_count = self.body.exprs.len();
+        let bound = expr_count + self.body.pats.len() + self.body.stmts.len() + 1;
+        // Precompute each expression's first adjustment, deref/capture flags, and last recorded
+        // def in O(exprs + adjusts + defs + captures): a leading shared non-raw autoref
+        // (`AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }` with no leading derefs, e.g.
+        // `EthereumHardfork::Frontier.boxed()` or `[1, 2, 3].as_slice()`) borrows the expression's
+        // own rvalue, and is promoted by the same rule as `&operand`.
+        let mut ctx = PromoteCtx::new(expr_count, self.alloc);
         for (&e, &k) in self.adjust.column::<0>().iter().zip(self.adjust.column::<1>().iter()) {
-            if let Some(slot) = first_adjust.get_mut(e.ix())
+            if let Some(slot) = ctx.first_adjust.get_mut(e.ix())
                 && slot.is_none()
             {
                 *slot = Some(k);
             }
             if matches!(k, AdjustKind::Deref { .. })
-                && let Some(slot) = has_deref.get_mut(e.ix())
+                && let Some(slot) = ctx.expr_flags.get_mut(e.ix())
             {
-                *slot = true;
+                *slot |= FLAG_HAS_DEREF;
+            }
+        }
+        for &(at, def) in self.defs.iter() {
+            if let At::Expr(e) = at
+                && let Some(slot) = ctx.expr_def.get_mut(e.ix())
+            {
+                *slot = Some(def);
+            }
+        }
+        for &(c, _, _) in self.captures.iter() {
+            if let Some(slot) = ctx.expr_flags.get_mut(c.ix()) {
+                *slot |= FLAG_HAS_CAPTURE;
             }
         }
         let owned_box = self.lang(LangItem::OwnedBox)?;
@@ -111,7 +182,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if !in_const {
                 match node {
                     Expr::Ref { mutbl: Mutbl::Not, operand } => {
-                        if self.promotable_value(operand, &has_deref)? {
+                        if self.promotable_value(operand, &mut ctx)? {
                             found.push(x);
                         } else {
                             let mut inner = operand;
@@ -119,34 +190,34 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 inner = p;
                             }
                             if let Expr::Index { base, .. } = self.body.expr(inner)?
-                                && self.promotable_index_base(inner, base, &first_adjust, &has_deref)?
+                                && self.promotable_index_base(inner, base, &mut ctx)?
                             {
                                 found.push(inner);
                             }
                         }
                     }
                     Expr::Ref { mutbl: Mutbl::Mut, operand } => {
-                        if self.promotable_mut_empty_array(operand, &has_deref)? {
+                        if self.promotable_mut_empty_array(operand, &mut ctx)? {
                             found.push(x);
                         }
                     }
                     Expr::Index { base, .. } => {
                         if matches!(
-                            first_adjust.get(x.ix()).copied().flatten(),
+                            ctx.first_adjust.get(x.ix()).copied().flatten(),
                             Some(AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. })
-                        ) && self.promotable_index_base(x, base, &first_adjust, &has_deref)?
+                        ) && self.promotable_index_base(x, base, &mut ctx)?
                         {
                             found.push(x);
                         }
                     }
-                    _ => match first_adjust.get(x.ix()).copied().flatten() {
+                    _ => match ctx.first_adjust.get(x.ix()).copied().flatten() {
                         Some(AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }) => {
-                            if self.expr_ty.get(x.ix()).is_some() && self.promotable_value(x, &has_deref)? {
+                            if self.expr_ty.get(x.ix()).is_some() && self.promotable_value(x, &mut ctx)? {
                                 found.push(x);
                             }
                         }
                         Some(AdjustKind::Borrow { mutbl: Mutbl::Mut, raw: false, .. }) => {
-                            if self.promotable_mut_empty_array(x, &has_deref)? {
+                            if self.promotable_mut_empty_array(x, &mut ctx)? {
                                 found.push(x);
                             }
                         }
@@ -154,7 +225,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             if let Some(&ty) = self.expr_ty.get(x.ix()) {
                                 let t = self.ty.resolve(ty)?;
                                 let is_box = matches!(self.view(t), TyView::Adt(k, _) if owned_box == Some(k));
-                                if !is_box && self.promotable_value(x, &has_deref)? {
+                                if !is_box && self.promotable_value(x, &mut ctx)? {
                                     found.push(x);
                                 }
                             }
@@ -176,20 +247,47 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
+    fn promote_lang_items(&mut self, ctx: &mut PromoteCtx<'a>) -> Result<(Option<ItemKey>, Option<ItemKey>, Option<ItemKey>), Stop> {
+        let freeze = match ctx.freeze {
+            Some(v) => v,
+            None => {
+                let v = self.lang(LangItem::Freeze)?;
+                ctx.freeze = Some(v);
+                v
+            }
+        };
+        let manually_drop = match ctx.manually_drop {
+            Some(v) => v,
+            None => {
+                let v = self.lang(LangItem::ManuallyDrop)?;
+                ctx.manually_drop = Some(v);
+                v
+            }
+        };
+        let drop_trait = match ctx.drop_trait {
+            Some(v) => v,
+            None => {
+                let v = self.lang(LangItem::Drop)?;
+                ctx.drop_trait = Some(v);
+                v
+            }
+        };
+        Ok((freeze, manually_drop, drop_trait))
+    }
+
     /// Whether shared index `idx_expr` (`&base[idx]` or shared autoref `base[idx].m()`) has a
     /// promotable rvalue `base` whose value can live in a `'static` slot (e.g. `&[("/b", B)][..]`).
     fn promotable_index_base(
         &mut self,
         idx_expr: ExprId,
         base: ExprId,
-        first_adjust: &[Option<AdjustKind>],
-        has_deref: &[bool],
+        ctx: &mut PromoteCtx<'a>,
     ) -> Result<bool, Stop> {
         if self.index_mut.contains(&idx_expr) {
             return Ok(false);
         }
         if matches!(
-            first_adjust.get(idx_expr.ix()).copied().flatten(),
+            ctx.first_adjust.get(idx_expr.ix()).copied().flatten(),
             Some(AdjustKind::Borrow { mutbl: Mutbl::Mut, .. })
         ) {
             return Ok(false);
@@ -201,13 +299,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if matches!(self.view(bt), TyView::Ref(..) | TyView::Ptr(..) | TyView::Slice(_) | TyView::Str) {
             return Ok(false);
         }
-        self.promotable_value(base, has_deref)
+        self.promotable_value(base, ctx)
     }
 
     /// Whether `op` is a promotable zero-length array `[T; 0]` (e.g. `&mut []`, `[].iter_mut()`,
     /// `[0u8; 0].iter_mut()`). Rust's rvalue static promotion promotes `&mut` borrows only for
     /// empty arrays, which have zero size, no interior mutability, and no drop glue.
-    fn promotable_mut_empty_array(&mut self, op: ExprId, has_deref: &[bool]) -> Result<bool, Stop> {
+    fn promotable_mut_empty_array(&mut self, op: ExprId, ctx: &mut PromoteCtx<'a>) -> Result<bool, Stop> {
         let Some(&ty) = self.expr_ty.get(op.ix()) else {
             return Ok(false);
         };
@@ -219,12 +317,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !matches!(self.view(len), TyView::ConstValue { bits: 0, .. }) {
             return Ok(false);
         }
-        self.promotable_value(op, has_deref)
-    }
-
-    /// What value path or ctor `x` resolved to, if the walk recorded it.
-    fn promote_def(&self, x: ExprId) -> Option<Def> {
-        self.defs.iter().rev().find(|(at, _)| matches!(at, At::Expr(y) if *y == x)).map(|&(_, d)| d)
+        self.promotable_value(op, ctx)
     }
 
     /// Whether `op` is a promotable operand whose constructed value holds no interior mutability
@@ -232,10 +325,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `&[CrateType::Bin]` or `&None::<String>` when another variant has `Drop` or `!Freeze`,
     /// falling back to type-based [`Self::freeze_without_drop`] for opaque subexpressions such as
     /// `const` paths, `#[rustc_promotable]` calls, field projections, and unions).
-    fn promotable_value(&mut self, op: ExprId, has_deref: &[bool]) -> Result<bool, Stop> {
-        let freeze = self.lang(LangItem::Freeze)?;
-        let manually_drop = self.lang(LangItem::ManuallyDrop)?;
-        let drop_trait = self.lang(LangItem::Drop)?;
+    fn promotable_value(&mut self, op: ExprId, ctx: &mut PromoteCtx<'a>) -> Result<bool, Stop> {
+        let (freeze, manually_drop, drop_trait) = self.promote_lang_items(ctx)?;
         let bound = self.body.exprs.len() + 1;
         let mut work: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
         work.push(op);
@@ -265,13 +356,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 Expr::Paren(i) | Expr::Ref { mutbl: Mutbl::Not, operand: i } => work.push(i),
-                Expr::Path(_) => match self.promote_def(x) {
+                Expr::Path(_) => match ctx.def_of(x) {
                     Some(Def::Fn(_)) | Some(Def::Ctor { kind: CtorKind::Tuple, .. }) => {}
                     Some(Def::Const(_)) => {
                         let Some(&ty) = self.expr_ty.get(x.ix()) else {
                             return Ok(false);
                         };
-                        if !self.freeze_without_drop(ty)? {
+                        if !self.freeze_without_drop(ty, ctx)? {
                             return Ok(false);
                         }
                     }
@@ -286,8 +377,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if !matches!(self.view(t), TyView::Adt(ak, _) if ak == k) {
                             return Ok(false);
                         }
-                        if self.adt_has_explicit_drop(drop_trait, manually_drop, k)?
-                            || self.adt_has_negative_freeze(freeze_tr, k)?
+                        if self.adt_has_explicit_drop(drop_trait, manually_drop, k, ctx)?
+                            || self.adt_has_negative_freeze(freeze_tr, k, ctx)?
                         {
                             return Ok(false);
                         }
@@ -295,7 +386,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     _ => return Ok(false),
                 },
                 Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
-                    if has_deref.get(base.ix()).copied().unwrap_or(false) {
+                    if ctx.has_deref(base) {
                         return Ok(false);
                     }
                     let Some(&bt) = self.expr_ty.get(base.ix()) else {
@@ -307,7 +398,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     {
                         return Ok(false);
                     }
-                    if !self.freeze_without_drop(bt_res)? {
+                    if !self.freeze_without_drop(bt_res, ctx)? {
                         return Ok(false);
                     }
                     work.push(base);
@@ -317,7 +408,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Expr::Closure { is_async: false, .. } => {
                     // A non-capturing closure is a zero-sized `Copy + Freeze + !Drop` value:
                     // `&|x| ...` (including unsizing to `&'static dyn Fn(...)`) promotes to `'static`.
-                    if self.captures.iter().any(|&(c, _, _)| c == x) {
+                    if ctx.has_capture(x) {
                         return Ok(false);
                     }
                 }
@@ -337,18 +428,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     };
                     let inits = self.body.field_init_list(fields)?;
                     if adt.kind == AdtKind::Union {
-                        if !self.freeze_without_drop(t)? {
+                        if !self.freeze_without_drop(t, ctx)? {
                             return Ok(false);
                         }
                     } else {
-                        if self.adt_has_explicit_drop(drop_trait, manually_drop, k)?
-                            || self.adt_has_negative_freeze(freeze_tr, k)?
+                        if self.adt_has_explicit_drop(drop_trait, manually_drop, k, ctx)?
+                            || self.adt_has_negative_freeze(freeze_tr, k, ctx)?
                         {
                             return Ok(false);
                         }
                         let variant = match adt.kind {
                             AdtKind::Struct => 0u32,
-                            AdtKind::Enum => match self.promote_def(x) {
+                            AdtKind::Enum => match ctx.def_of(x) {
                                 Some(Def::Ctor { adt: ak, variant, .. }) if ak == k => variant,
                                 _ => return Ok(false),
                             },
@@ -357,7 +448,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let Some(v) = adt.variants.get(variant as usize) else {
                             return Ok(false);
                         };
-                        if inits.len() < v.fields.len as usize && !self.freeze_without_drop(t)? {
+                        if inits.len() < v.fields.len as usize && !self.freeze_without_drop(t, ctx)? {
                             return Ok(false);
                         }
                     }
@@ -366,7 +457,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 Expr::Call { callee, args } => {
-                    match self.promotable_callee(callee)? {
+                    match self.promotable_callee(callee, ctx)? {
                         PromotableCallee::TupleCtor(k) => {
                             let Some(freeze_tr) = freeze else {
                                 return Ok(false);
@@ -378,8 +469,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             if !matches!(self.view(t), TyView::Adt(ak, _) if ak == k) {
                                 return Ok(false);
                             }
-                            if self.adt_has_explicit_drop(drop_trait, manually_drop, k)?
-                                || self.adt_has_negative_freeze(freeze_tr, k)?
+                            if self.adt_has_explicit_drop(drop_trait, manually_drop, k, ctx)?
+                                || self.adt_has_negative_freeze(freeze_tr, k, ctx)?
                             {
                                 return Ok(false);
                             }
@@ -388,7 +479,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let Some(&ty) = self.expr_ty.get(x.ix()) else {
                                 return Ok(false);
                             };
-                            if !self.freeze_without_drop(ty)? {
+                            if !self.freeze_without_drop(ty, ctx)? {
                                 return Ok(false);
                             }
                         }
@@ -404,7 +495,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Whether `callee` is a path to a tuple ctor or to a fn item carrying
     /// `#[rustc_promotable]`.
-    fn promotable_callee(&mut self, callee: ExprId) -> Result<PromotableCallee, Stop> {
+    fn promotable_callee(&mut self, callee: ExprId, ctx: &PromoteCtx<'a>) -> Result<PromotableCallee, Stop> {
         let mut c = callee;
         while let Expr::Paren(i) = self.body.expr(c)? {
             c = i;
@@ -412,7 +503,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !matches!(self.body.expr(c)?, Expr::Path(_)) {
             return Ok(PromotableCallee::No);
         }
-        if let Some(Def::Ctor { adt, kind: CtorKind::Tuple, .. }) = self.promote_def(c) {
+        if let Some(Def::Ctor { adt, kind: CtorKind::Tuple, .. }) = ctx.def_of(c) {
             return Ok(PromotableCallee::TupleCtor(adt));
         }
         let t = self.ty.resolve(self.expr_ty[c.ix()])?;
@@ -433,65 +524,115 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         drop_trait: Option<ItemKey>,
         manually_drop: Option<ItemKey>,
         k: ItemKey,
+        ctx: &mut PromoteCtx<'a>,
     ) -> Result<bool, Stop> {
-        if manually_drop == Some(k) {
-            return Ok(false);
+        if let Some(&cached) = ctx.adt_drop.get(&k) {
+            return Ok(cached);
         }
-        let Some(d) = drop_trait else {
-            return Ok(false);
+        let ans = if manually_drop == Some(k) {
+            false
+        } else if let Some(d) = drop_trait {
+            let impls = self.reads.impls_of(d, Shape::Adt(k))?;
+            let mut found = false;
+            for &imp in impls {
+                let Some(h) = self.reads.impl_header(imp)? else {
+                    found = true;
+                    break;
+                };
+                if h.trait_ != Some(d) || h.polarity != ImplPolarity::Positive {
+                    continue;
+                }
+                match h.types.node(h.self_ty)? {
+                    PNode::Adt(hk, _) if hk == k => {
+                        found = true;
+                        break;
+                    }
+                    PNode::Param(_) => {
+                        found = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            found
+        } else {
+            false
         };
-        let impls = self.reads.impls_of(d, Shape::Adt(k))?;
-        for &imp in impls {
-            let Some(h) = self.reads.impl_header(imp)? else {
-                return Ok(true);
-            };
-            if h.trait_ != Some(d) || h.polarity != ImplPolarity::Positive {
-                continue;
-            }
-            match h.types.node(h.self_ty)? {
-                PNode::Adt(hk, _) if hk == k => return Ok(true),
-                PNode::Param(_) => return Ok(true),
-                _ => {}
-            }
-        }
-        Ok(false)
+        ctx.adt_drop.insert(k, ans);
+        Ok(ans)
     }
 
     /// Whether ADT `k` itself has a negative (or non-positive) `impl !Freeze` (such as
     /// `UnsafeCell<T>`). Conservatively returns `true` if a candidate impl header is unreadable.
-    fn adt_has_negative_freeze(&mut self, freeze: ItemKey, k: ItemKey) -> Result<bool, Stop> {
+    fn adt_has_negative_freeze(
+        &mut self,
+        freeze: ItemKey,
+        k: ItemKey,
+        ctx: &mut PromoteCtx<'a>,
+    ) -> Result<bool, Stop> {
+        if let Some(&cached) = ctx.adt_neg_freeze.get(&k) {
+            return Ok(cached);
+        }
         let impls = self.reads.impls_of(freeze, Shape::Adt(k))?;
+        let mut found = false;
         for &imp in impls {
             let Some(h) = self.reads.impl_header(imp)? else {
-                return Ok(true);
+                found = true;
+                break;
             };
             if h.trait_ != Some(freeze) || h.polarity == ImplPolarity::Positive {
                 continue;
             }
             match h.types.node(h.self_ty)? {
-                PNode::Adt(hk, _) if hk == k => return Ok(true),
-                PNode::Param(_) => return Ok(true),
+                PNode::Adt(hk, _) if hk == k => {
+                    found = true;
+                    break;
+                }
+                PNode::Param(_) => {
+                    found = true;
+                    break;
+                }
                 _ => {}
             }
         }
-        Ok(false)
+        ctx.adt_neg_freeze.insert(k, found);
+        Ok(found)
     }
 
     /// Whether a value of `t` holds no interior mutability and needs no drop (the module
-    /// doc). `false` for whatever this rule cannot decide.
-    fn freeze_without_drop(&mut self, t: Ty) -> Result<bool, Stop> {
-        let freeze = self.lang(LangItem::Freeze)?;
-        let manually_drop = self.lang(LangItem::ManuallyDrop)?;
-        let drop_trait = self.lang(LangItem::Drop)?;
-        let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        work.push(t);
+    /// doc). `false` for whatever this rule cannot decide. Memoized per resolved [`Ty`] across
+    /// the whole body walk via post-order completion (and ancestor invalidation on `false`,
+    /// since every composite node is a conjunction over its children).
+    fn freeze_without_drop(&mut self, t: Ty, ctx: &mut PromoteCtx<'a>) -> Result<bool, Stop> {
+        let root = self.ty.resolve(t)?;
+        if let Some(&cached) = ctx.freeze_memo.get(&root) {
+            return Ok(cached);
+        }
+        let (freeze, manually_drop, drop_trait) = self.promote_lang_items(ctx)?;
+        let mut work: Vec<(Ty, bool), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut active: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        work.push((root, false));
         let mut steps = 0usize;
-        while let Some(t) = work.pop() {
+        while let Some((node, finished)) = work.pop() {
+            if finished {
+                active.pop();
+                ctx.freeze_memo.insert(node, true);
+                continue;
+            }
+            let t = self.ty.resolve(node)?;
+            if let Some(&cached) = ctx.freeze_memo.get(&t) {
+                if !cached {
+                    for &anc in active.iter() {
+                        ctx.freeze_memo.insert(anc, false);
+                    }
+                    return Ok(false);
+                }
+                continue;
+            }
             steps += 1;
             if steps > MOST_TYPE_STEPS {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            let t = self.ty.resolve(t)?;
             match self.view(t) {
                 TyView::Bool
                 | TyView::Char
@@ -503,44 +644,76 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | TyView::FnDef(..)
                 | TyView::FnPtr(..)
                 | TyView::Ptr(..)
-                | TyView::Ref(Mutbl::Not, _) => {}
+                | TyView::Ref(Mutbl::Not, _) => {
+                    ctx.freeze_memo.insert(t, true);
+                }
                 TyView::Tuple(l) | TyView::Record(_, l) | TyView::Union(l) => {
-                    for i in 0..self.ty.list_len(l) {
-                        work.push(self.ty.list_get(l, i));
+                    let n = self.ty.list_len(l);
+                    if n == 0 {
+                        ctx.freeze_memo.insert(t, true);
+                    } else {
+                        work.push((t, true));
+                        active.push(t);
+                        for i in 0..n {
+                            work.push((self.ty.list_get(l, i), false));
+                        }
                     }
                 }
-                TyView::Array(elem, _) | TyView::Slice(elem) | TyView::Pat(elem, _) => work.push(elem),
+                TyView::Array(elem, _) | TyView::Slice(elem) | TyView::Pat(elem, _) => {
+                    work.push((t, true));
+                    active.push(t);
+                    work.push((elem, false));
+                }
                 TyView::Adt(k, args) => {
-                    let Some(freeze) = freeze else { return Ok(false) };
+                    let fail = |memo: &mut HashMap<Ty, bool, Alloc<'a>>, active: &[Ty], t: Ty| {
+                        memo.insert(t, false);
+                        for &anc in active.iter() {
+                            memo.insert(anc, false);
+                        }
+                        Ok(false)
+                    };
+                    let Some(freeze) = freeze else { return fail(&mut ctx.freeze_memo, &active, t) };
                     let one = self.mk_list(&[t])?;
                     if !self.ty.may_hold(Goal::Trait { trait_: freeze, args: one }, &mut self.reads)? {
-                        return Ok(false);
+                        return fail(&mut ctx.freeze_memo, &active, t);
                     }
                     // core/src/mem/manually_drop.rs: "`ManuallyDrop<T>` ... inhibit[s] the
                     // compiler from automatically calling `T`'s destructor".
                     if manually_drop == Some(k) {
+                        ctx.freeze_memo.insert(t, true);
                         continue;
                     }
-                    let Some(adt) = self.reads.adt(k)? else { return Ok(false) };
+                    let Some(adt) = self.reads.adt(k)? else {
+                        return fail(&mut ctx.freeze_memo, &active, t);
+                    };
                     if let Some(d) = drop_trait
                         && self.ty.may_hold(Goal::Trait { trait_: d, args: one }, &mut self.reads)?
                     {
-                        return Ok(false);
+                        return fail(&mut ctx.freeze_memo, &active, t);
                     }
                     // The Reference, "Unions": "Unions have no notion of an active field ... no
                     // drop glue"; a union's fields are `Copy` or `ManuallyDrop` (an explicit
                     // `impl Drop for MyUnion` was already rejected above).
-                    if adt.kind == AdtKind::Union {
+                    if adt.kind == AdtKind::Union || adt.fields.is_empty() {
+                        ctx.freeze_memo.insert(t, true);
                         continue;
                     }
+                    work.push((t, true));
+                    active.push(t);
                     for f in adt.fields.iter() {
                         let ft = self.lower(adt.types, f.ty, Lower::Args(args), Cause::Body)?;
-                        work.push(ft);
+                        work.push((ft, false));
                     }
                 }
                 // `&mut T`, parameters, projections, opaques, closures, futures, trait
                 // objects, variables and the error type: not decided here, so not promoted.
-                _ => return Ok(false),
+                _ => {
+                    ctx.freeze_memo.insert(t, false);
+                    for &anc in active.iter() {
+                        ctx.freeze_memo.insert(anc, false);
+                    }
+                    return Ok(false);
+                }
             }
         }
         Ok(true)

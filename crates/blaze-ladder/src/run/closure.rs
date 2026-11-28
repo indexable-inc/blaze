@@ -1,0 +1,555 @@
+#![blaze::sans_io]
+#![forbid(unsafe_code)]
+//! Unified sans-IO parallel closure scheduling, worker epoch budget policy, and shared front-end
+//! typing adapters (Rules 14, 18, 25, 30).
+//!
+//! One home shared by native AOT export walks, `--target wasm64` builds, LTO LIR collection,
+//! proc-macro self-compilation, and `build.rs` self-compilation:
+//!
+//! - [`AffinityScheduler`]: affinity-first LIFO-home + FIFO deepest-victim work stealing with
+//!   deterministic lowest-worker tie-breaking.
+//! - [`WorkerEpochBudget`] / [`EpochReset`]: bounded worker frame memory and cache reset policy.
+//! - [`SharedTyping`] / [`AlwaysCheck`]: attaches a command-scoped [`SharedLazyFrontHandle`] to
+//!   [`RecordsProgram`] and deduplicates typechecked `Checked` records across parallel workers and
+//!   epoch resets.
+
+use blaze_own::{AVec, Alloc, Vec, VecDeque};
+use blaze_typeck::{Checked, ItemKey};
+
+use crate::front2::program::lazy::SharedLazyFrontHandle;
+use crate::front2::program::lazy::typed::{BodySource, Given, KeptBodies, RunChecked, TypedGap, is_local};
+use crate::run::make_one::{RecordsProgram, Typing, TypingCounts};
+use crate::run::RunError;
+use crate::seam::FrontEnd as _;
+
+/// Sans-IO affinity-first work-stealing scheduler for parallel closure walks (Rule 14, Rule 25).
+///
+/// - **Affinity fast path (LIFO per home deque)**: sibling monomorphizations of the same `tabled`
+///   fn route to [`Self::home_of`] and pop LIFO from the back of its deque so the lowered body and
+///   worker caches stay warm in that worker's epoch.
+/// - **Zero-starvation work stealing (FIFO front-steal from deepest victim)**: whenever any worker
+///   falls below `steal_low_water` while `queued > 0`, it steals from the **front** (oldest
+///   unrelated `tabled` cluster) of the deepest non-empty queue, breaking ties deterministically by
+///   lowest worker index (Rule 25).
+pub struct AffinityScheduler<'a, J> {
+    active_workers: usize,
+    per_worker_cap: usize,
+    steal_low_water: usize,
+    worker_in_flight: AVec<'a, usize>,
+    worker_queues: AVec<'a, VecDeque<(ItemKey, J), Alloc<'a>>>,
+    in_flight: usize,
+    queued: usize,
+    steals: u64,
+    allow_steal: bool,
+}
+
+impl<'a, J> AffinityScheduler<'a, J> {
+    /// Creates a scheduler for `active_workers` (clamped to `>= 1`), with at most
+    /// `per_worker_cap` (clamped to `>= 1`) jobs in flight per worker and stealing triggered
+    /// whenever a worker has fewer than `steal_low_water` jobs in flight.
+    pub fn new_in(active_workers: usize, per_worker_cap: usize, steal_low_water: usize, alloc: Alloc<'a>) -> Self {
+        let active_workers = active_workers.max(1);
+        let per_worker_cap = per_worker_cap.max(1);
+        let steal_low_water = steal_low_water.clamp(1, per_worker_cap);
+        let mut worker_in_flight = Vec::with_capacity_in(active_workers, alloc);
+        worker_in_flight.resize(active_workers, 0);
+        let mut worker_queues = Vec::with_capacity_in(active_workers, alloc);
+        for _ in 0..active_workers {
+            worker_queues.push(VecDeque::new_in(alloc));
+        }
+        Self {
+            active_workers,
+            per_worker_cap,
+            steal_low_water,
+            worker_in_flight,
+            worker_queues,
+            in_flight: 0,
+            queued: 0,
+            steals: 0,
+            allow_steal: true,
+        }
+    }
+
+    /// Disables cross-worker work stealing (used by planted-bug control tests, Rule 23).
+    #[doc(hidden)]
+    pub fn disable_stealing_for_test(&mut self) {
+        self.allow_steal = false;
+    }
+
+    /// Deterministic home worker index for `tabled` (all monomorphizations of the same fn map to
+    /// the same home worker so warm owner caches are reused).
+    #[inline]
+    pub fn home_of(&self, tabled: ItemKey) -> usize {
+        let b = tabled.0.to_le_bytes();
+        let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        let mixed = (lo ^ hi).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        let workers = u64::try_from(self.active_workers).unwrap_or(1).max(1);
+        usize::try_from(mixed % workers).unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn active_workers(&self) -> usize {
+        self.active_workers
+    }
+
+    #[inline]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    #[inline]
+    pub fn queued(&self) -> usize {
+        self.queued
+    }
+
+    #[inline]
+    pub fn steals(&self) -> u64 {
+        self.steals
+    }
+
+    #[inline]
+    pub fn max_in_flight(&self) -> usize {
+        self.active_workers.saturating_mul(self.per_worker_cap).max(1)
+    }
+
+    /// Enqueues `job` for `tabled`, returning an immediate `(worker, job)` dispatch when either
+    /// `home` has capacity or an idle/underloaded peer can immediately steal work.
+    pub fn enqueue(&mut self, tabled: ItemKey, job: J) -> Option<(usize, J)> {
+        let home = self.home_of(tabled);
+        if self.worker_in_flight[home] == 0 {
+            self.worker_in_flight[home] = 1;
+            self.in_flight += 1;
+            return Some((home, job));
+        }
+        // Never queue a second job behind a busy worker (which may be compiling a giant function)
+        // while any peer is completely idle.
+        if self.allow_steal
+            && let Some(idle) = self.least_loaded_below(1)
+        {
+            self.worker_in_flight[idle] = 1;
+            self.in_flight += 1;
+            self.steals = self.steals.saturating_add(1);
+            return Some((idle, job));
+        }
+        let target_cap = if self.allow_steal && self.least_loaded_below(self.steal_low_water).is_some() {
+            self.steal_low_water
+        } else {
+            self.per_worker_cap
+        };
+        if self.worker_in_flight[home] < target_cap {
+            self.worker_in_flight[home] += 1;
+            self.in_flight += 1;
+            return Some((home, job));
+        }
+        self.worker_queues[home].push_back((tabled, job));
+        self.queued += 1;
+        if self.allow_steal
+            && let Some(thief) = self.least_loaded_below(self.steal_low_water)
+            && let Some(stolen) = self.next_dispatch_for(thief)
+        {
+            return Some((thief, stolen));
+        }
+        None
+    }
+
+    /// Records completion of one job on `worker`.
+    pub fn on_complete(&mut self, worker: usize) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if let Some(slot) = self.worker_in_flight.get_mut(worker) {
+            *slot = slot.saturating_sub(1);
+        }
+    }
+
+    /// Pops the next job to dispatch to `worker`: own deque LIFO first, then FIFO front-steal from
+    /// the deepest non-empty peer queue when `worker_in_flight[worker] < steal_low_water`.
+    pub fn next_dispatch_for(&mut self, worker: usize) -> Option<J> {
+        if worker >= self.active_workers || self.worker_in_flight[worker] >= self.per_worker_cap {
+            return None;
+        }
+        if let Some((_, job)) = self.worker_queues[worker].pop_back() {
+            self.queued -= 1;
+            self.worker_in_flight[worker] += 1;
+            self.in_flight += 1;
+            return Some(job);
+        }
+        if self.allow_steal && self.worker_in_flight[worker] < self.steal_low_water && self.queued > 0 {
+            let victim = self.deepest_queue()?;
+            let (_, job) = self.worker_queues[victim].pop_front()?;
+            self.queued -= 1;
+            self.worker_in_flight[worker] += 1;
+            self.in_flight += 1;
+            self.steals = self.steals.saturating_add(1);
+            return Some(job);
+        }
+        None
+    }
+
+    /// Selects the next `(worker, job)` pair to refill any starved worker (`< steal_low_water`)
+    /// or any worker with a non-empty own queue below `per_worker_cap`.
+    pub fn next_refill(&mut self) -> Option<(usize, J)> {
+        if self.queued == 0 {
+            return None;
+        }
+        if self.allow_steal
+            && let Some(starved) = self.least_loaded_below(self.steal_low_water)
+            && let Some(job) = self.next_dispatch_for(starved)
+        {
+            return Some((starved, job));
+        }
+        for w in 0..self.active_workers {
+            if !self.worker_queues[w].is_empty()
+                && self.worker_in_flight[w] < self.per_worker_cap
+                && let Some(job) = self.next_dispatch_for(w)
+            {
+                return Some((w, job));
+            }
+        }
+        None
+    }
+
+    fn least_loaded_below(&self, limit: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (w, &load) in self.worker_in_flight.iter().enumerate() {
+            if load < limit && best.is_none_or(|(_, best_load)| load < best_load) {
+                best = Some((w, load));
+                if load == 0 {
+                    break;
+                }
+            }
+        }
+        best.map(|(w, _)| w)
+    }
+
+    fn deepest_queue(&self) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (w, q) in self.worker_queues.iter().enumerate() {
+            let len = q.len();
+            if len > 0 && best.is_none_or(|(_, best_len)| len > best_len) {
+                best = Some((w, len));
+            }
+        }
+        best.map(|(w, _)| w)
+    }
+}
+
+/// Shared worker epoch memory and front-end cache reset policy (Rule 18).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WorkerEpochBudget {
+    /// Additional bump-frame headroom allowed above the first-make baseline before soft reset.
+    pub frame_headroom: usize,
+    /// Hard bump-frame byte ceiling forcing an immediate epoch reset.
+    pub frame_hard_reset_at: usize,
+    /// Committed bump-frame bytes retained across `Frame::reset()` / `Frame::trim()`.
+    pub frame_keep: usize,
+    /// Live lowered bodies in a worker's `LazyProgram` triggering a soft reset on fn switch.
+    pub soft_live_bodies: usize,
+    /// Live lowered bodies forcing an immediate hard reset.
+    pub hard_live_bodies: usize,
+    /// Interned `Store` types triggering a soft reset on fn switch.
+    pub soft_store_tys: usize,
+    /// Interned `Store` types forcing an immediate hard reset.
+    pub hard_store_tys: usize,
+}
+
+/// Action returned by [`WorkerEpochBudget::check`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EpochReset {
+    /// Continue reusing the current worker epoch.
+    Continue,
+    /// Soft threshold crossed: preserve warm bursts of sibling monomorphizations of the same
+    /// `tabled` fn, and reset as soon as the next job switches functions or the inbox is empty.
+    Soft,
+    /// Hard ceiling crossed: reset the worker frame and `LazyProgram` epoch immediately.
+    Hard,
+}
+
+impl WorkerEpochBudget {
+    /// Default epoch budget for parallel codegen / LIR closure workers (512 MiB soft headroom,
+    /// 1024 MiB hard ceiling, 64 MiB trimmed warm keep, 2048/4096 bodies, 1M/2M store types).
+    pub const EXPORT_DEFAULT: Self = Self {
+        frame_headroom: 512 << 20,
+        frame_hard_reset_at: 1024 << 20,
+        frame_keep: 64 << 20,
+        soft_live_bodies: 2048,
+        hard_live_bodies: 4096,
+        soft_store_tys: 1_048_576,
+        hard_store_tys: 2_097_152,
+    };
+
+    /// Computes the soft frame reset threshold after a worker completes its first make in an epoch.
+    #[inline]
+    pub fn first_make_reset_at(&self, frame_used: usize) -> usize {
+        frame_used.saturating_add(self.frame_headroom).min(self.frame_hard_reset_at)
+    }
+
+    /// Evaluates whether the worker should continue, soft-reset, or hard-reset its epoch.
+    #[inline]
+    pub fn check(&self, frame_used: usize, reset_at: usize, live_bodies: usize, store_tys: usize) -> EpochReset {
+        if frame_used >= self.frame_hard_reset_at
+            || live_bodies >= self.hard_live_bodies
+            || store_tys >= self.hard_store_tys
+        {
+            return EpochReset::Hard;
+        }
+        if frame_used >= reset_at
+            || live_bodies >= self.soft_live_bodies
+            || store_tys >= self.soft_store_tys
+        {
+            return EpochReset::Soft;
+        }
+        EpochReset::Continue
+    }
+}
+
+/// Unified [`Typing`] adapter shared across native AOT export, `--target wasm64`, LTO LIR,
+/// proc-macro self-compilation, and `build.rs` self-compilation (Rule 30).
+///
+/// 1. Attaches the command-scoped [`SharedLazyFrontHandle`] to the worker's [`RecordsProgram`] on
+///    every body check (zero thread-locals or ambient state).
+/// 2. Shares freshly typechecked dependency/toolchain [`Checked`] records through
+///    [`SharedLazyFront::get_typed_bytes`] / [`SharedLazyFront::put_typed_bytes`] so no body is
+///    typechecked more than once across parallel workers or worker epoch resets.
+pub struct SharedTyping<K> {
+    pub kept: K,
+    shared: SharedLazyFrontHandle,
+    alloc: Alloc<'static>,
+    counts: TypingCounts,
+}
+
+impl<K> SharedTyping<K> {
+    pub fn new(kept: K, shared: &SharedLazyFrontHandle, alloc: Alloc<'static>) -> Self {
+        Self {
+            kept,
+            shared: SharedLazyFrontHandle::clone(shared),
+            alloc,
+            counts: TypingCounts::default(),
+        }
+    }
+
+    /// The typing counts accumulated by this worker epoch.
+    #[inline]
+    pub fn counts(&self) -> TypingCounts {
+        self.counts
+    }
+
+    /// Borrow of the shared front-end cache handle attached by this adapter.
+    #[inline]
+    pub fn shared(&self) -> &SharedLazyFrontHandle {
+        &self.shared
+    }
+}
+
+impl<'n, K: KeptBodies> Typing<RecordsProgram<'n>> for SharedTyping<K> {
+    fn check_one(
+        &mut self,
+        program: &mut RecordsProgram<'n>,
+        key: ItemKey,
+    ) -> Result<Option<(usize, Checked<'static>)>, RunError> {
+        program.attach_shared(&self.shared);
+        if !is_local(key)
+            && let Some(bytes) = self.shared.get_typed_bytes(key)
+            && let Ok(checked) = blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc)
+        {
+            let made = program.check_one_typed(key, &mut Given { key, got: Some(Ok(checked)) })?;
+            if made.is_some() {
+                self.counts.read += 1;
+            }
+            return Ok(made);
+        }
+        match self.kept.source(key) {
+            Ok(BodySource::Run(kind)) => {
+                let made = program.check_one(key)?;
+                if let Some((_, ref checked)) = made {
+                    self.counts.checked[kind.index()] += 1;
+                    let mut should_persist = true;
+                    if !is_local(key)
+                        && matches!(kind, RunChecked::Dependency | RunChecked::Toolchain)
+                        && let Ok(encoded) = blaze_typeck::checked_record::encode(checked, self.alloc)
+                    {
+                        should_persist = self.shared.put_typed_bytes(key, encoded.as_slice());
+                    }
+                    if should_persist {
+                        self.kept.keep_checked(key, kind, checked);
+                    }
+                }
+                Ok(made)
+            }
+            Ok(BodySource::Read(checked)) => {
+                let made = program.check_one_typed(key, &mut Given { key, got: Some(Ok(checked)) })?;
+                if made.is_some() {
+                    self.counts.read += 1;
+                }
+                Ok(made)
+            }
+            Err(gap) => program.check_one_typed(key, &mut Given { key, got: Some(Err(gap)) }),
+        }
+    }
+
+    fn counts(&self) -> Option<TypingCounts> {
+        Some(self.counts)
+    }
+}
+
+/// [`KeptBodies`] implementation for pure-demand walks (such as proc-macro and `build.rs`
+/// self-compilation) that have no pre-walk CAS body-record table: checks each uncached body once
+/// on demand and lets [`SharedTyping`] share its encoded [`Checked`] bytes across all workers and
+/// epoch resets via [`SharedLazyFrontHandle`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct AlwaysCheck;
+
+impl KeptBodies for AlwaysCheck {
+    fn source(&mut self, key: ItemKey) -> Result<BodySource, TypedGap> {
+        if is_local(key) {
+            Ok(BodySource::Run(RunChecked::Local))
+        } else {
+            Ok(BodySource::Run(RunChecked::Dependency))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::heap;
+
+    #[test]
+    fn affinity_scheduler_routes_siblings_lifo_and_steals_fifo_deterministically() {
+        let alloc = heap().alloc();
+        let mut sched = AffinityScheduler::<u32>::new_in(4, 3, 2, alloc);
+        assert_eq!(sched.active_workers(), 4);
+        assert_eq!(sched.max_in_flight(), 12);
+
+        // Pick a key and find its deterministic home worker.
+        let key_a = ItemKey(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let home_a = sched.home_of(key_a);
+
+        // First enqueue goes straight to `home_a` (it is idle).
+        assert_eq!(sched.enqueue(key_a, 10), Some((home_a, 10)));
+        assert_eq!(sched.in_flight(), 1);
+        assert_eq!(sched.steals(), 0);
+
+        // Next 3 enqueues steal onto the remaining 3 completely idle peers deterministically
+        // in ascending worker index order (never starving an idle worker behind a busy home).
+        let mut idle_expected: AVec<'_, usize> = Vec::new_in(alloc);
+        for w in 0..4 {
+            if w != home_a {
+                idle_expected.push(w);
+            }
+        }
+        for (i, &w) in idle_expected.iter().enumerate() {
+            let job = 20 + u32::try_from(i).unwrap_or(0);
+            assert_eq!(sched.enqueue(key_a, job), Some((w, job)));
+        }
+        assert_eq!(sched.in_flight(), 4);
+        assert_eq!(sched.steals(), 3);
+
+        // Now every worker has 1 in flight (< steal_low_water = 2). Enqueue another job for
+        // `key_a`: home has 1 < target_cap (2), so it stays on `home_a` with no steal!
+        assert_eq!(sched.enqueue(key_a, 30), Some((home_a, 30)));
+        assert_eq!(sched.in_flight(), 5);
+        assert_eq!(sched.steals(), 3);
+
+        // Enqueue 3 more for `key_a`: home is at target_cap (2), so each queues on home and is
+        // immediately stolen onto the least-loaded peer (< steal_low_water = 2) in lowest-worker order.
+        for (i, &w) in idle_expected.iter().enumerate() {
+            let job = 40 + u32::try_from(i).unwrap_or(0);
+            assert_eq!(sched.enqueue(key_a, job), Some((w, job)));
+        }
+        assert_eq!(sched.in_flight(), 8);
+        assert_eq!(sched.queued(), 0);
+
+        // Now every worker has 2 in flight (== steal_low_water). Next job for `key_a` goes to
+        // `home_a` (reaching per_worker_cap = 3), then subsequent jobs queue on `home_a`.
+        assert_eq!(sched.enqueue(key_a, 50), Some((home_a, 50)));
+        assert_eq!(sched.enqueue(key_a, 60), None);
+        assert_eq!(sched.enqueue(key_a, 61), None);
+        assert_eq!(sched.enqueue(key_a, 62), None);
+        assert_eq!(sched.queued(), 3);
+
+        // Home completes one job -> pops LIFO (62, the newest sibling) from its own deque.
+        sched.on_complete(home_a);
+        assert_eq!(sched.next_dispatch_for(home_a), Some(62));
+        assert_eq!(sched.queued(), 2);
+
+        // Another worker drops below steal_low_water (2 -> 1) -> steals FIFO (60, the oldest)
+        // from `home_a` (the deepest queue).
+        let peer = idle_expected[0];
+        sched.on_complete(peer);
+        assert_eq!(sched.next_dispatch_for(peer), Some(60));
+        assert_eq!(sched.queued(), 1);
+
+        // Remaining job 61 refills on `next_refill`.
+        sched.on_complete(home_a);
+        assert_eq!(sched.next_refill(), Some((home_a, 61)));
+        assert_eq!(sched.queued(), 0);
+        assert_eq!(sched.next_refill(), None);
+    }
+
+    #[test]
+    fn affinity_scheduler_planted_control_no_steal_keeps_home_only() {
+        let alloc = heap().alloc();
+        let mut sched = AffinityScheduler::<u32>::new_in(4, 2, 1, alloc);
+        sched.disable_stealing_for_test();
+        let key = ItemKey(0xDEAD_BEEF);
+        let home = sched.home_of(key);
+
+        assert_eq!(sched.enqueue(key, 1), Some((home, 1)));
+        assert_eq!(sched.enqueue(key, 2), Some((home, 2)));
+        assert_eq!(sched.enqueue(key, 3), None);
+        assert_eq!(sched.steals(), 0);
+        // Idle peer cannot steal when stealing is disabled (Rule 23 control).
+        let peer = (home + 1) % 4;
+        assert_eq!(sched.next_dispatch_for(peer), None);
+        assert_eq!(sched.queued(), 1);
+    }
+
+    #[test]
+    fn affinity_scheduler_clamps_zero_inputs_safely() {
+        let alloc = heap().alloc();
+        let mut sched = AffinityScheduler::<u32>::new_in(0, 0, 0, alloc);
+        assert_eq!(sched.active_workers(), 1);
+        assert_eq!(sched.max_in_flight(), 1);
+        assert_eq!(sched.enqueue(ItemKey(7), 99), Some((0, 99)));
+        assert_eq!(sched.enqueue(ItemKey(8), 100), None);
+        sched.on_complete(0);
+        assert_eq!(sched.next_refill(), Some((0, 100)));
+    }
+
+    #[test]
+    fn worker_epoch_budget_transitions_and_caps() {
+        let b = WorkerEpochBudget::EXPORT_DEFAULT;
+
+        // First-make reset_at adds headroom and saturates at frame_hard_reset_at.
+        assert_eq!(b.first_make_reset_at(10 << 20), (10 << 20) + b.frame_headroom);
+        assert_eq!(b.first_make_reset_at(900 << 20), b.frame_hard_reset_at);
+        assert_eq!(b.first_make_reset_at(usize::MAX), b.frame_hard_reset_at);
+
+        let reset_at = b.first_make_reset_at(16 << 20);
+        assert_eq!(b.check(16 << 20, reset_at, 10, 100), EpochReset::Continue);
+
+        // Soft triggers on each dimension independently.
+        assert_eq!(b.check(reset_at, reset_at, 10, 100), EpochReset::Soft);
+        assert_eq!(b.check(16 << 20, reset_at, b.soft_live_bodies, 100), EpochReset::Soft);
+        assert_eq!(b.check(16 << 20, reset_at, 10, b.soft_store_tys), EpochReset::Soft);
+
+        // Hard overrides soft on every dimension independently.
+        assert_eq!(b.check(b.frame_hard_reset_at, reset_at, 0, 0), EpochReset::Hard);
+        assert_eq!(b.check(0, reset_at, b.hard_live_bodies, 0), EpochReset::Hard);
+        assert_eq!(b.check(0, reset_at, 0, b.hard_store_tys), EpochReset::Hard);
+    }
+
+    #[test]
+    fn always_check_classifies_local_and_non_local_keys() {
+        let mut ac = AlwaysCheck;
+        let non_local = ItemKey(0x0000_0001_0000_0000_0000_0000_0000_0042);
+        assert!(!is_local(non_local));
+        assert!(matches!(ac.source(non_local), Ok(BodySource::Run(RunChecked::Dependency))));
+
+        let mut bytes = non_local.0.to_be_bytes();
+        bytes[8] |= blaze_id::ItemKey::INNER;
+        let local = ItemKey(u128::from_be_bytes(bytes));
+        assert!(is_local(local));
+        assert!(matches!(ac.source(local), Ok(BodySource::Run(RunChecked::Local))));
+    }
+}

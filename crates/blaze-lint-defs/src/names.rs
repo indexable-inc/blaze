@@ -313,6 +313,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::raw_sync",
             "blaze::anon_tuple_return",
             "blaze::parallel_vecs",
+            "blaze::linear_in_loop",
         ],
     ),
     // The cross-configuration reachability lints (docs/v2/plan/design/conditions.md), also in

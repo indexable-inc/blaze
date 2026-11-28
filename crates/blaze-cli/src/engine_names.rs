@@ -44,12 +44,15 @@ const RULE: &str = "engine_names.rs";
 struct NamePlan {
     depth: u16,
     has_readers: bool,
+    /// True if this crate is a proc-macro crate or transitively depends on one.
+    uses_proc_macro: bool,
     /// Bottom-up critical-path priority: `est_weight[u] + max_{v in dependents[u]} prio[v]`.
     prio: u32,
 }
 
 /// Precomputed crate dependency DAG for `Stage::Names`: longest-path wave depths, bottom-up
-/// critical-path priorities, forward/reverse CSR adjacency, and topological order.
+/// critical-path priorities, transitive proc-macro usage, forward/reverse CSR adjacency, and
+/// topological order.
 pub(crate) struct NamesDag<'f> {
     entries: Vec<NamePlan, &'f Frame>,
     /// Direct dependencies of crate `at` (deduplicated, sorted by crate index).
@@ -80,15 +83,20 @@ impl<'f> NamesDag<'f> {
     pub(crate) fn prio(&self, at: usize) -> u32 {
         self.entries.get(at).map_or(0, |entry| entry.prio)
     }
+
+    pub(crate) fn uses_proc_macro(&self, at: usize) -> bool {
+        self.entries.get(at).is_some_and(|entry| entry.uses_proc_macro)
+    }
 }
 
 /// Builds the crate DAG in `O(V + E)`: forward/reverse CSR adjacency, Kahn topological order,
-/// longest-path wave depths, and bottom-up critical-path priorities. Returns `Err(stuck_crate)`
-/// if the graph contains a cycle (rule 18).
+/// longest-path wave depths, transitive proc-macro usage, and bottom-up critical-path priorities.
+/// Returns `Err(stuck_crate)` if the graph contains a cycle (rule 18).
 pub(crate) fn build_names_dag<'a, I>(
     count: usize,
     allowed: impl Fn(usize) -> bool,
     edges_of_crate: impl Fn(usize) -> I,
+    is_proc_macro: impl Fn(usize) -> bool,
     frame: &'a Frame,
 ) -> Result<NamesDag<'a>, usize>
 where
@@ -158,15 +166,22 @@ where
         dependents.push_slice(flat.get(start..end).unwrap_or(&[]));
     }
 
-    // Kahn topological sort + longest-path depth relaxation in O(V + E).
+    // Kahn topological sort + longest-path depth relaxation + transitive proc-macro usage in O(V + E).
     let mut rem = in_deg;
     let mut topo: Vec<u32, &'a Frame> = Vec::with_capacity_in(count, frame);
-    let mut entries: Vec<NamePlan, &'a Frame> = Vec::from_elem_in(NamePlan { depth: 0, has_readers: false, prio: 0 }, count, frame);
+    let mut entries: Vec<NamePlan, &'a Frame> = Vec::from_elem_in(
+        NamePlan { depth: 0, has_readers: false, uses_proc_macro: false, prio: 0 },
+        count,
+        frame,
+    );
     for g in 0..count {
-        if !dependents.row(g).unwrap_or(&[]).is_empty()
-            && let Some(entry) = entries.get_mut(g)
-        {
-            entry.has_readers = true;
+        if let Some(entry) = entries.get_mut(g) {
+            if !dependents.row(g).unwrap_or(&[]).is_empty() {
+                entry.has_readers = true;
+            }
+            if is_proc_macro(g) {
+                entry.uses_proc_macro = true;
+            }
         }
         if rem.get(g).copied().unwrap_or(0) == 0
             && let Ok(g_u32) = u32::try_from(g)
@@ -178,11 +193,14 @@ where
     while let Some(&u_u32) = topo.get(head) {
         head = head.saturating_add(1);
         let Ok(u) = usize::try_from(u_u32) else { continue };
-        let next_depth = entries.get(u).map_or(0, |e| e.depth).saturating_add(1);
+        let (next_depth, u_uses_proc_macro) = entries
+            .get(u)
+            .map_or((1, false), |e| (e.depth.saturating_add(1), e.uses_proc_macro));
         for &v_u32 in dependents.row(u).unwrap_or(&[]) {
             let Ok(v) = usize::try_from(v_u32) else { continue };
             if let Some(ev) = entries.get_mut(v) {
                 ev.depth = ev.depth.max(next_depth);
+                ev.uses_proc_macro |= u_uses_proc_macro;
             }
             if let Some(left) = rem.get_mut(v) {
                 *left = left.saturating_sub(1);
@@ -629,7 +647,10 @@ impl<'f> NamesStage<'f> {
             let edges = || edges_listed(list, index);
             let settled = if expanded {
                 edges().all(|g| walk.ready[g] == (walk.generation, true))
-            } else if names.script_of(index).is_some_and(&mut *pending) || edges().any(|g| pending(self.crate_names[g])) {
+            } else if names.script_of(index).is_some_and(&mut *pending)
+                || macro_module_of(list, index).is_some_and(&mut *pending)
+                || edges().any(|g| pending(self.crate_names[g]))
+            {
                 false
             } else {
                 walk.post.push((index, true));
@@ -652,6 +673,7 @@ impl<'f> NamesStage<'f> {
             count,
             |at| scoped.is_none_or(|s| s.allows(at)),
             |at| edges_listed(list, at),
+            |at| blaze_world::crate_list::CrateGraph::proc_macro(list, at),
             *self.crate_names.allocator(),
         )
         .map_err(|stuck| EngineCheckError::Cycle { krate: blaze_drive::key::crate_scope_name(&list.key(stuck)) })?;
@@ -691,6 +713,7 @@ impl<'f> NamesStage<'f> {
             .map_err(|_| CliError::Text { what: "a names phase's frame could not be reserved" })?;
         let erased = blaze_own::Erased::new(&own);
         let wave = erased.handle();
+        let dag = self.plan.get();
         let names = self.names.as_ref().ok_or(CliError::Text { what: "the names world is gone (engine_names.rs `run_phase`)" })?;
         // A names task runs: the world is made now if no task made it yet (one a request, under
         // the span "names: make the world (needed by a names task)"); a world that cannot be
@@ -699,7 +722,7 @@ impl<'f> NamesStage<'f> {
             Ok(made) => made,
             Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
         };
-        let runner = Self::runner(&cx, names, made, handles, frame);
+        let mut runner_cache: Option<Result<Option<&'static crate::proc_runner::ProcRunner<'static>>, &'f str>> = None;
         let world = made.world();
         let crates = world.crates.as_slice();
         let all = world.sysroot;
@@ -749,8 +772,13 @@ impl<'f> NamesStage<'f> {
                         clock.names_entered(name, crates[at].input.name);
                         clock.names_admitted(name, crates[at].input.name)
                     });
+                    let runner = if dag.is_none_or(|dag| dag.uses_proc_macro(at)) {
+                        *runner_cache.get_or_insert_with(|| Self::runner(&cx, names, made, handles, frame))
+                    } else {
+                        Ok(None)
+                    };
                     let script = names.script_of(at).map(|script| lookup(&self.made, name, script, failed_out)).transpose()?;
-                    let macro_module = macro_module_input(&self.made, names.list(), at, failed_out);
+                    let macro_module = macro_module_input(&self.made, names.list(), at, name, failed_out)?;
                     let gate = match (runner, world.refusal(at), script, macro_module) {
                         (Err(words), _, _, _) => Err(Blocked::Runner(words)),
                         (_, Some(why), _, _) => Err(Blocked::Shelf(why)),
@@ -1699,9 +1727,13 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             Ok(made) => made,
             Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
         };
-        let runner = NamesStage::runner(cx, names, made, handles, frame);
         let world = made.world();
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
+        let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {
+            NamesStage::runner(cx, names, made, handles, frame)
+        } else {
+            Ok(None)
+        };
         let columns = *self.columns.get_or_insert_with(|| WorldColumns {
             crates: self.frame.alloc_slice_copy(&world.crates),
             packs: match made.lazy_trees() {
@@ -1714,7 +1746,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         #[cfg(test)]
         if let Some(clock) = crate::engine_scripts::runner_clock() { clock.names_entered(name, krate); }
         let script = names.script_of(at).map(|script| lookup(&stage.made, name, script, stage.failed_out)).transpose()?;
-        let macro_module = macro_module_input(&stage.made, names.list(), at, stage.failed_out);
+        let macro_module = macro_module_input(&stage.made, names.list(), at, name, stage.failed_out)?;
         let refused = |what| Why::Refused { what, rule: crate::names::RULE };
         let mut gate = match (runner, world.refusal(at), script, macro_module) {
             (Err(words), _, _, _) => Err((refused("the proc-macro runner could not be made"), Some(blaze_own::String::from_str_in(words, alloc)))),
@@ -1737,6 +1769,9 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             self.edges.push((name, stage.crate_names[g]));
         }
         if let Some((input, _)) = script {
+            self.edges.push((name, input.name));
+        }
+        if let Some((input, _)) = macro_module {
             self.edges.push((name, input.name));
         }
         let commits = store.commits();
@@ -2021,25 +2056,31 @@ fn lookup(made: &[(Name, Option<(Key, ContentId)>)], task: Name, name: Name, fai
     Ok((Input { name, at, out }, value.is_none()))
 }
 
+/// The `Kind::MacroModule` producer task for non-toolchain proc-macro crate `at`, or `None`.
+pub(crate) fn macro_module_of(
+    list: &blaze_world::crate_list::CrateList<'_>,
+    at: usize,
+) -> Option<Name> {
+    use blaze_world::crate_list::CrateGraph as _;
+    (!list.toolchain(at) && list.proc_macro(at)).then(|| {
+        Name::new(Kind::MacroModule, crate::macros::subject_of(list.package(at), list.version(at)))
+    })
+}
+
 /// Returns the settled `Kind::MacroModule` input for proc-macro crate `at`, paired with whether
 /// that `MacroModule` task failed (`absent = true`, recorded as `ABSENT` so a subsequent module
 /// compile success wakes this `CrateScope`, rule 21).
+///
+/// Refuses a prematurely admitted proc-macro crate whose `MacroModule` has not yet been marked in
+/// `made` with `EngineCheckError::Unseen` (rules 3 and 21).
 fn macro_module_input(
     made: &[(Name, Option<(Key, ContentId)>)],
     list: &blaze_world::crate_list::CrateList<'_>,
     at: usize,
+    task: Name,
     failed_out: ContentId,
-) -> Option<(Input, bool)> {
-    use blaze_world::crate_list::CrateGraph as _;
-    if !list.proc_macro(at) {
-        return None;
-    }
-    let mm = Name::new(Kind::MacroModule, crate::macros::subject_of(list.package(at), list.version(at)));
-    let idx = made.binary_search_by_key(&mm, |(n, _)| *n).ok()?;
-    Some(match made.get(idx)?.1 {
-        Some((key, out)) => (Input { name: mm, at: key, out }, false),
-        None => (Input { name: mm, at: Key::default(), out: failed_out }, true),
-    })
+) -> Result<Option<(Input, bool)>, EngineCheckError> {
+    macro_module_of(list, at).map(|mm| lookup(made, task, mm, failed_out)).transpose()
 }
 
 fn input_cell(input: Input, absent: bool) -> (CellId, ContentId) {
@@ -2918,7 +2959,7 @@ pub(crate) mod schedule_test {
             &[],
         ];
         let frame = Frame::with_reserve(1 << 20, Tag::Nameres).expect("dag test frame");
-        let dag = build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), &frame).expect("acyclic dag");
+        let dag = build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), |_| false, &frame).expect("acyclic dag");
 
         // Wave depths match longest path from roots.
         assert_eq!(dag.entries[0].depth, 0);
@@ -2972,7 +3013,22 @@ pub(crate) mod schedule_test {
 
         // Cycle detection returns Err.
         let cyclic: [&[usize]; 2] = [&[1], &[0]];
-        assert!(build_names_dag(cyclic.len(), |_| true, |at| cyclic[at].iter().copied(), &frame).is_err());
+        assert!(build_names_dag(cyclic.len(), |_| true, |at| cyclic[at].iter().copied(), |_| false, &frame).is_err());
+    }
+
+    #[test]
+    fn names_dag_uses_proc_macro_propagates_transitively_to_dependents_only() {
+        // 0: core, 1: memchr (depends on 0), 2: pm (proc-macro, depends on 0),
+        // 3: mid (depends on 0, 2), 4: app (depends on 3), 5: free (depends on 0, 1).
+        let edges: [&[usize]; 6] = [&[], &[0], &[0], &[0, 2], &[3], &[0, 1]];
+        let frame = Frame::with_reserve(1 << 20, Tag::Nameres).expect("dag test frame");
+        let dag = build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), |at| at == 2, &frame).expect("acyclic dag");
+        assert!(!dag.uses_proc_macro(0), "core does not use proc macros");
+        assert!(!dag.uses_proc_macro(1), "memchr does not use proc macros");
+        assert!(dag.uses_proc_macro(2), "proc-macro crate uses proc macros");
+        assert!(dag.uses_proc_macro(3), "direct dependent uses proc macros");
+        assert!(dag.uses_proc_macro(4), "transitive dependent uses proc macros");
+        assert!(!dag.uses_proc_macro(5), "proc-macro-free crate never pays proc runner init");
     }
 
     #[test]
@@ -3449,28 +3505,41 @@ mod proc_macro_reads_tests {
         let bytes = encode_test_list(heap.alloc());
         let list = blaze_world::crate_list::CrateList::open(&bytes).expect("valid test CrateList");
         let mm = Name::new(Kind::MacroModule, crate::macros::subject_of("askama_macros", "0.15.6"));
+        let task = Name::new(Kind::CrateScope, ContentId([0x11; 32]));
         let failed_out = work::failed_out();
+
+        assert_eq!(macro_module_of(&list, 0), Some(mm), "proc-macro crate maps to its MacroModule");
+        assert_eq!(macro_module_of(&list, 1), None, "non-proc-macro crate has no MacroModule");
 
         // Non-proc-macro crate never binds a MacroModule read.
         let out_a = ContentId([0xaa; 32]);
         let out_b = ContentId([0xbb; 32]);
         let made_a = [(mm, Some((Key::default(), out_a)))];
-        assert!(macro_module_input(&made_a, &list, 1, failed_out).is_none(), "non-proc-macro crate has no MacroModule input");
+        assert!(macro_module_input(&made_a, &list, 1, task, failed_out).expect("non-proc-macro").is_none(), "non-proc-macro crate has no MacroModule input");
+
+        // Unmarked MacroModule refuses premature admission with EngineCheckError::Unseen.
+        assert!(
+            matches!(
+                macro_module_input(&[], &list, 0, task, failed_out),
+                Err(EngineCheckError::Unseen { task: t, read: r }) if t == task && r == mm
+            ),
+            "unsettled MacroModule must be refused as Unseen"
+        );
 
         // Proc-macro crate binds its MacroModule digest; a different module digest moves the cell read.
-        let (in_a, absent_a) = macro_module_input(&made_a, &list, 0, failed_out).expect("succeeded MacroModule");
+        let (in_a, absent_a) = macro_module_input(&made_a, &list, 0, task, failed_out).expect("settled").expect("succeeded MacroModule");
         assert!(!absent_a);
         assert_eq!(input_cell(in_a, absent_a), (CellId { of: mm, cell: WHOLE }, out_a));
 
         let made_b = [(mm, Some((Key::default(), out_b)))];
-        let (in_b, absent_b) = macro_module_input(&made_b, &list, 0, failed_out).expect("changed MacroModule");
+        let (in_b, absent_b) = macro_module_input(&made_b, &list, 0, task, failed_out).expect("settled").expect("changed MacroModule");
         assert!(!absent_b);
         assert_eq!(input_cell(in_b, absent_b), (CellId { of: mm, cell: WHOLE }, out_b));
         assert_ne!(input_cell(in_a, absent_a), input_cell(in_b, absent_b), "different MacroModule digests must invalidate CrateScope");
 
         // Failed MacroModule binds ABSENT so a subsequent compile success wakes CrateScope.
         let made_failed = [(mm, None)];
-        let (in_fail, absent_fail) = macro_module_input(&made_failed, &list, 0, failed_out).expect("failed MacroModule");
+        let (in_fail, absent_fail) = macro_module_input(&made_failed, &list, 0, task, failed_out).expect("settled").expect("failed MacroModule");
         assert!(absent_fail);
         assert_eq!(in_fail.out, failed_out);
         assert_eq!(input_cell(in_fail, absent_fail), (CellId { of: mm, cell: WHOLE }, blaze_drive::key::ABSENT));

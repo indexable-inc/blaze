@@ -436,7 +436,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
 /// and performs **zero `deallocate` calls**.
 pub struct FrameVec<'id, T, I: LenIdx = u32> {
     raw: RawParts<T, I>,
-    _brand: Brand<'id>,
+    _brand: PhantomData<Brand<'id>>,
 }
 
 /// 12-byte (align 4) bump-arena vector (`u16` len/cap, up to `65,535` elements).
@@ -457,7 +457,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     /// Creates an empty `FrameVec` with zero allocations (needs no arena handle).
     #[inline]
     pub const fn new() -> Self {
-        Self { raw: RawParts::new(), _brand: Brand::PHANTOM }
+        Self { raw: RawParts::new(), _brand: PhantomData }
     }
 
     /// Creates an empty `FrameVec` with room for at least `capacity` elements in `arena`.
@@ -885,7 +885,7 @@ impl<T: Hash, I: LenIdx> Hash for FrameVec<'_, T, I> {
 #[blaze::linear]
 pub struct UnmanagedVec<'id, T, I: LenIdx = u32> {
     raw: RawParts<T, I>,
-    _brand: Brand<'id>,
+    _brand: PhantomData<Brand<'id>>,
 }
 
 /// 12-byte (align 4) linear unmanaged vector (`u16` len/cap, up to `65,535` elements).
@@ -907,7 +907,7 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
     /// Creates an empty `UnmanagedVec` with zero allocations (needs no allocator handle).
     #[inline]
     pub const fn new() -> Self {
-        Self { raw: RawParts::new(), _brand: Brand::PHANTOM }
+        Self { raw: RawParts::new(), _brand: PhantomData }
     }
 
     /// Creates an empty `UnmanagedVec` with room for at least `capacity` elements in `alloc`.

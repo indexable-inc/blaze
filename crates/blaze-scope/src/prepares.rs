@@ -3,12 +3,27 @@
 //! found before any work. The one home for item-position expansions (resolve.rs) and for the
 //! calls in function bodies (blaze-lower's `scoped`).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use blaze_expand::{Call, ExpandCx, ExpandError, Expanded, MacroDefinition, Prepared, expand, expand_prepared, prepare};
+use blaze_file_items::nested::TextualEffect;
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use blaze_own::{Alloc, Bump};
+
+/// Cached static textual-transparency classification for one macro definition.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CachedTextualEffect {
+    pub effect: TextualEffect,
+    /// `true` when the definition makes an unqualified `<self>!` self-call at item position
+    /// (sound to skip only when invoked by its exact unaliased single-segment name, or under
+    /// `#[macro_export(local_inner_macros)]`).
+    pub bare_self_call: bool,
+}
+
+fn lock_or_panic<'a, T>(mutex: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poisoned| panic!("the {what} lock was poisoned by a panic while held: {poisoned}"))
+}
 
 /// Each declarative definition a call named, prepared once, by the key of its defining item:
 /// its definition does not depend on the call's shape or site, so the key covers every input
@@ -22,6 +37,9 @@ pub struct Prepares<'d> {
     /// Per definition, by the same key: whether its text may write an item
     /// ([`Prepares::may_declare`]). A property of the definition alone (rule 65).
     declares: Mutex<HashMap<ItemKey, bool, Alloc<'d>>>,
+    /// Per definition, by the same key: conservative static classification of whether expanding
+    /// the definition can add textual-scope entries ([`Prepares::textual_effect`]).
+    textual_effects: Mutex<HashMap<ItemKey, CachedTextualEffect, Alloc<'d>>>,
 }
 
 /// One definition as an expansion takes it: compiled once, or as written (its rules do not
@@ -57,7 +75,53 @@ impl<'d> Prepares<'d> {
     /// and every user borrows it for that long).
     pub fn new_in(alloc: Bump<'d>) -> &'d Prepares<'d> {
         let a = alloc.alloc();
-        alloc.alloc_val(Prepares { alloc, by_item: Mutex::new(HashMap::new_in(a)), declares: Mutex::new(HashMap::new_in(a)) })
+        alloc.alloc_val(Prepares {
+            alloc,
+            by_item: Mutex::new(HashMap::new_in(a)),
+            declares: Mutex::new(HashMap::new_in(a)),
+            textual_effects: Mutex::new(HashMap::new_in(a)),
+        })
+    }
+
+    /// Conservative static classification of whether expanding macro definition `item` (with
+    /// name `name`, `local_inner` flag, and `body`) can emit a textual-scope entry
+    /// (`macro_rules!`, `#[macro_use] mod`, or non-transparent item-position macro call).
+    /// Cached once per definition `ItemKey` across crates (rule 21).
+    pub fn textual_effect(&self, item: ItemKey, name: &str, local_inner: bool, body: crate::task::MacroBody<'_>) -> CachedTextualEffect {
+        if let Some(known) = self.textual_effects_held().get(&item).copied() {
+            return known;
+        }
+        let answer = match body {
+            crate::task::MacroBody::Rules(rules) => {
+                let (effect, bare_self_call) = blaze_file_items::nested::textual_effect_rules_for(name, rules, local_inner);
+                CachedTextualEffect { effect, bare_self_call }
+            }
+            crate::task::MacroBody::Macro2 { params, body } => {
+                let (effect, bare_self_call) = blaze_file_items::nested::textual_effect_macro2_for(name, params, body);
+                CachedTextualEffect { effect, bare_self_call }
+            }
+            crate::task::MacroBody::BuiltinFn(builtin) => {
+                let effect = if blaze_file_items::nested::is_non_textual_builtin(builtin) {
+                    TextualEffect::Never
+                } else {
+                    TextualEffect::Always
+                };
+                CachedTextualEffect { effect, bare_self_call: false }
+            }
+            crate::task::MacroBody::BuiltinDerive { .. } => CachedTextualEffect {
+                effect: TextualEffect::Never,
+                bare_self_call: false,
+            },
+            crate::task::MacroBody::BuiltinOther(_) | crate::task::MacroBody::Proc { .. } => CachedTextualEffect {
+                effect: TextualEffect::Always,
+                bare_self_call: false,
+            },
+        };
+        *self.textual_effects_held().entry(item).or_insert(answer)
+    }
+
+    fn textual_effects_held(&self) -> MutexGuard<'_, HashMap<ItemKey, CachedTextualEffect, Alloc<'d>>> {
+        lock_or_panic(&self.textual_effects, "macro definitions' textual-effect")
     }
 
     /// Whether the definition kept under `item`, whose text `text` is (a `macro_rules!`'s
@@ -74,8 +138,8 @@ impl<'d> Prepares<'d> {
         *self.declares_held().entry(item).or_insert(answer)
     }
 
-    fn declares_held(&self) -> std::sync::MutexGuard<'_, HashMap<ItemKey, bool, Alloc<'d>>> {
-        self.declares.lock().unwrap_or_else(|poisoned| panic!("the macro definitions' may-declare lock was poisoned by a panic while held: {poisoned}"))
+    fn declares_held(&self) -> MutexGuard<'_, HashMap<ItemKey, bool, Alloc<'d>>> {
+        lock_or_panic(&self.declares, "macro definitions' may-declare")
     }
 
     /// The allocator the definitions are kept in.
@@ -113,7 +177,7 @@ impl<'d> Prepares<'d> {
         *self.held().entry(item).or_insert(kept)
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<ItemKey, Kept<'d>, Alloc<'d>>> {
-        self.by_item.lock().unwrap_or_else(|poisoned| panic!("the prepared macro definitions' lock was poisoned by a panic while held: {poisoned}"))
+    fn held(&self) -> MutexGuard<'_, HashMap<ItemKey, Kept<'d>, Alloc<'d>>> {
+        lock_or_panic(&self.by_item, "prepared macro definitions'")
     }
 }

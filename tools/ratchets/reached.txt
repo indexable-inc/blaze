@@ -44,6 +44,7 @@ crates/blaze-expand	0	crates/blaze-format,crates/blaze-id,crates/blaze-ids,crate
 crates/blaze-export	0	crates/blaze-code,crates/blaze-hash,crates/blaze-ids,crates/blaze-lir,crates/blaze-native,crates/blaze-own,crates/blaze-sha256,crates/blaze-tier
 crates/blaze-fetch	0	crates/blaze-data,crates/blaze-deflate,crates/blaze-ed25519,crates/blaze-format,crates/blaze-git-fetch,crates/blaze-ids,crates/blaze-json,crates/blaze-lex,crates/blaze-machine,crates/blaze-manifest,crates/blaze-own,crates/blaze-semver,crates/blaze-sha256,crates/blaze-tar,crates/blaze-text,crates/blaze-unicode,crates/blaze-zstd
 crates/blaze-file-items	0	crates/blaze-blake3,crates/blaze-hash,crates/blaze-ids,crates/blaze-lex,crates/blaze-mem,crates/blaze-memchr,crates/blaze-own,crates/blaze-surface,crates/blaze-tokens,crates/parser
+crates/blaze-fixed	0	-
 crates/blaze-flow	0	crates/blaze-own
 crates/blaze-flow-lower	0	crates/blaze-borrow,crates/blaze-flow,crates/blaze-own,crates/blaze-typeck
 crates/blaze-format	0	crates/blaze-format-core,crates/blaze-ids,crates/blaze-own
@@ -73,14 +74,14 @@ crates/blaze-lex	0	crates/blaze-int,crates/blaze-memchr,crates/blaze-unicode
 crates/blaze-lint	0	crates/blaze-blake3,crates/blaze-lex,crates/blaze-memchr,crates/blaze-own,crates/blaze-phf,crates/blaze-surface,crates/blaze-text
 crates/blaze-lir	0	crates/blaze-format,crates/blaze-hash,crates/blaze-ids,crates/blaze-own
 crates/blaze-lower	0	crates/blaze-expand,crates/blaze-file-items,crates/blaze-format-core,crates/blaze-hash,crates/blaze-ids,crates/blaze-own,crates/blaze-scope,crates/blaze-surface,crates/blaze-typeck,crates/parser
-crates/blaze-machine	0	-
+crates/blaze-machine	0	crates/blaze-fixed
 crates/blaze-manifest	3	crates/blaze-cond,crates/blaze-core,crates/blaze-data,crates/blaze-glob,crates/blaze-hash,crates/blaze-ids,crates/blaze-own,crates/blaze-pins,crates/blaze-resolve,crates/blaze-semver,crates/blaze-source,crates/blaze-toml,crates/edition,crates/stdx
 crates/blaze-math	0	crates/blaze-own
 crates/blaze-mem	1	crates/blaze-check,crates/blaze-meter,crates/blaze-own,crates/blaze-reclaim,crates/blaze-swiss,crates/blaze-sys
 crates/blaze-memchr	0	crates/blaze-int
 crates/blaze-meter	0	crates/blaze-sys
 crates/blaze-native	0	crates/blaze-code,crates/blaze-hash,crates/blaze-own
-crates/blaze-own	0	crates/blaze-check,crates/blaze-memchr
+crates/blaze-own	0	crates/blaze-check,crates/blaze-fixed,crates/blaze-memchr
 crates/blaze-phf	0	-
 crates/blaze-pins	0	-
 crates/blaze-proc-macro	3	crates/blaze-apple-sdk,crates/blaze-base-tools,crates/blaze-build-script,crates/blaze-core,crates/blaze-expand,crates/blaze-fetch,crates/blaze-format,crates/blaze-id,crates/blaze-ids,crates/blaze-manifest,crates/blaze-mem,crates/blaze-own,crates/blaze-pins,crates/blaze-record,crates/blaze-roots,crates/blaze-sha256,crates/blaze-spawn,crates/blaze-std,crates/blaze-unit-graph,crates/blaze-wasi
