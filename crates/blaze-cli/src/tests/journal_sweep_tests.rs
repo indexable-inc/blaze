@@ -30,6 +30,21 @@ use bstd::mem::Tag;
 use super::*;
 use crate::sweep::Rows;
 
+/// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum TestIgnore {
+    /// An error put in the words of the case's `Broke::Harness`.
+    OracleWords,
+}
+
+impl bstd::error::Why for TestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            TestIgnore::OracleWords => "oracle-words: blaze-sim's `Broke` holds words by design (a case's failure is printed with its tape, never matched); the error is in them",
+        }
+    }
+}
+
 /// Every file the model may hold.
 const FILES: [&str; 12] = [
     "a/x.rs",
@@ -177,7 +192,11 @@ enum Answer {
 fn case(tape: &Tape, plant: JournalPlant) -> Result<(), Broke> {
     let frame = frame();
     let bytes = table(&ROWS, &frame);
-    let (leaves, _) = Leaves::of(&bytes).map_err(|error| Broke::Harness(std::format!("the leaf table: {error}")))?;
+    let (leaves, _) = Leaves::of(&bytes).map_err(|error| {
+        let words = std::format!("the leaf table: {error}");
+        bstd::error::ignored(error, TestIgnore::OracleWords);
+        Broke::Harness(words)
+    })?;
     // The checkout before.
     let mut before = Tree::default();
     for file in FILES {
