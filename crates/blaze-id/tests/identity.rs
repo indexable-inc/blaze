@@ -96,7 +96,7 @@ fn agrees(ops: &[Op], plant: Plant) -> Result<(), Broke> {
             Op::Insert(at, value) => {
                 let gave = table.insert(key(at), value);
                 let had = match model.place(key(at)) {
-                    Some(place) => Some(std::mem::replace(&mut model.0[place].1, value)),
+                    Some(place) => Some(core::mem::replace(&mut model.0[place].1, value)),
                     None => {
                         model.0.push((key(at), value));
                         None
