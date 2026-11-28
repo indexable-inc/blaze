@@ -816,12 +816,19 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn macro_body_of(self, module: ItemKey, written: Written<'_, &str>) -> Result<Option<MacroBody<'n>>, PathError> {
-        let found = self.item_at(module, Namespace::Macros, written, Alloc::global())?;
+        // The walk's scratch is a task frame of its own, given back when the path is found.
+        let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            self.item_at(module, Namespace::Macros, written, scratch.handle())
+        })?;
         Ok(found.macro_src.map(|s| s.body))
     }
 
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
-        let found = self.item_at(module, Namespace::Macros, written, Alloc::global())?;
+        let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            self.item_at(module, Namespace::Macros, written, scratch.handle())
+        })?;
         let owner: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(found.krate);
         Ok(MacroAt { krate: found.krate, def: found.def, src: found.macro_src, crate_key: owner.key, proc_key: owner.proc_key, edition: owner.edition })
     }
@@ -845,12 +852,16 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             return false;
         }
         // The texts table has no order of its own: sorted here, so both sources give one order.
-        let mut rows: AVec<'static, (ItemKey, ItemKey)> = AVec::new_in(Alloc::global());
-        rows.extend(self.items(krate).map(|(key, module, _)| (key, module)));
-        rows.sort_unstable_by_key(|&(key, _)| key);
-        for &(key, module) in rows.iter() {
-            each(key, module);
-        }
+        // The sorted copy is a task frame's, given back when every row is handed out.
+        blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            let mut rows: AVec<'_, (ItemKey, ItemKey)> = AVec::new_in(scratch.handle());
+            rows.extend(self.items(krate).map(|(key, module, _)| (key, module)));
+            rows.sort_unstable_by_key(|&(key, _)| key);
+            for &(key, module) in rows.iter() {
+                each(key, module);
+            }
+        });
         true
     }
 
