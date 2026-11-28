@@ -1803,7 +1803,7 @@ mod tests {
         let sub = dir.join("subdir");
         fs::create_dir(&sub).expect("create subdir");
         let cwd = dir.to_str().expect("utf8 cwd");
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
 
         // Missing file without -f fails.
         let op_missing = FsOp::Rm {
@@ -1857,7 +1857,7 @@ mod tests {
         let file = dir.join("gone.txt");
         fs::write(&file, b"bye").expect("write test file");
         let cwd = dir.to_str().expect("utf8 cwd");
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
 
         let op = FsOp::Rm {
             path: AString::from_str_in("gone.txt", alloc),
@@ -1915,7 +1915,7 @@ mod tests {
         run_real_git(&["commit", "-m", "initial commit"]);
         fs::write(dir.join("dirty.txt"), "untracked\n").unwrap();
 
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let cwd = dir.to_str().unwrap();
         let path_val = std::env::var("PATH").unwrap_or_default();
         let env_pairs = [("PATH", path_val.as_str())];
@@ -2087,7 +2087,7 @@ mod tests {
 
     #[test]
     fn external_exit_code_is_the_outcome() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let path_val = std::env::var("PATH").unwrap_or_default();
         let env_pairs = [("PATH", path_val.as_str())];
         let state = EngineState::new("/", &env_pairs, alloc);

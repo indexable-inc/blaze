@@ -1841,7 +1841,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn live_sample_snapshot_populates_real_host_telemetry() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let s1 = sample_snapshot(alloc);
         let s2 = sample_snapshot(alloc);
 

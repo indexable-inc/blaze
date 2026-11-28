@@ -579,12 +579,11 @@ impl BlockStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::Alloc;
     use blaze_vt::terminal::{Opts as VtOpts, Terminal};
 
     #[test]
     fn clear_active_branch_preserves_pinned_live_blocks() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[], alloc);
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
         let mut store = BlockStore::new(state.fork());

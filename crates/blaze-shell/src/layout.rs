@@ -10971,7 +10971,7 @@ mod tests {
                 leaf: leaf.to_owned(),
             },
         };
-        let alloc = blaze_own::Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         assert_eq!(
             git_status_tree_rows(&entries, alloc).as_slice(),
             [
