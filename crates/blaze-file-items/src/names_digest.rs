@@ -412,15 +412,15 @@ mod tests {
         let param_before = "#[test(foo)]\nfn p() { let x = 1; }\n";
         let param_after = "#[test(foo)]\nfn p() { let x = 2; }\n";
         assert_ne!(
-            crate::outline(param_before, Edition::E2024, alloc).surface(),
-            crate::outline(param_after, Edition::E2024, alloc).surface(),
+            outline(param_before, alloc).surface(),
+            outline(param_after, alloc).surface(),
             "#[test(args)] must hash the whole item into Outline::surface()"
         );
         let struct_before = "#[test]\nstruct S { a: u8 }\n";
         let struct_after = "#[test]\nstruct S { a: u16 }\n";
         assert_ne!(
-            crate::outline(struct_before, Edition::E2024, alloc).surface(),
-            crate::outline(struct_after, Edition::E2024, alloc).surface(),
+            outline(struct_before, alloc).surface(),
+            outline(struct_after, alloc).surface(),
             "#[test] on non-fn item must hash the whole item into Outline::surface()"
         );
     }
@@ -438,8 +438,8 @@ mod tests {
         let qual_before = "#[test]\nfn q() { std::assert_eq!(1, 1); }\n";
         let qual_after = "#[test]\nfn q() { std::assert_eq!(1, 2); }\n";
         assert_ne!(
-            crate::outline(qual_before, Edition::E2024, alloc).surface(),
-            crate::outline(qual_after, Edition::E2024, alloc).surface(),
+            outline(qual_before, alloc).surface(),
+            outline(qual_after, alloc).surface(),
             "path-qualified std::assert_eq! must hash whole into Outline::surface()"
         );
 
@@ -447,8 +447,8 @@ mod tests {
         let custom_before = "fn c() { my_macro!(1); }\n";
         let custom_after = "fn c() { my_macro!(2); }\n";
         assert_ne!(
-            crate::outline(custom_before, Edition::E2024, alloc).surface(),
-            crate::outline(custom_after, Edition::E2024, alloc).surface(),
+            outline(custom_before, alloc).surface(),
+            outline(custom_after, alloc).surface(),
             "unknown macro call must hash whole into Outline::surface()"
         );
 
@@ -456,8 +456,8 @@ mod tests {
         let arg_item_before = "fn a() { assert_eq!({ struct S; 1 }, 1); }\n";
         let arg_item_after = "fn a() { assert_eq!({ struct S; 2 }, 1); }\n";
         assert_ne!(
-            crate::outline(arg_item_before, Edition::E2024, alloc).surface(),
-            crate::outline(arg_item_after, Edition::E2024, alloc).surface(),
+            outline(arg_item_before, alloc).surface(),
+            outline(arg_item_after, alloc).surface(),
             "nested item inside std macro arg must hash whole into Outline::surface()"
         );
     }
