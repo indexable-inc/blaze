@@ -847,6 +847,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-blake3",
  "blaze-int",
+ "blaze-mem",
  "blaze-own",
  "blaze-sim",
  "blaze-std",

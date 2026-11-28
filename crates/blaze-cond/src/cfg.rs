@@ -4,10 +4,14 @@
 //! An atom the space does not hold is constant false, as Rust treats an unset cfg; [`lower`]
 //! hands back each such atom's [`VarKey`], because a record that folded one read it (its
 //! absence) and must list it (conditions.md, "Absent atoms").
+//!
+//! One reader of the grammar ([`read`]) feeds a [`Sink`]: the postfix ops in the task's arena
+//! ([`parse`]), or a value with no allocation at all ([`holds`], [`lone_atom`]), so a caller that
+//! only asks whether a predicate holds over a list of atoms needs no arena.
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, planted::Planted};
+use blaze_own::{Arena, FixedVec, FrameVec, planted::Planted};
 
 use crate::bdd::{Cond, PlantedBdd};
 use crate::error::{CondError, ParseError};
@@ -28,15 +32,16 @@ pub enum Op<'s> {
     Any(u32),
 }
 
-/// A cfg predicate in postfix, borrowing its atoms' text.
+/// A cfg predicate in postfix, borrowing its atoms' text; the ops are finished, in the arena.
+#[derive(Clone, Copy, Debug)]
 pub struct Expr<'s, 'a> {
-    pub ops: AVec<'a, Op<'s>>,
+    pub ops: &'a [Op<'s>],
 }
 
 /// The deepest nesting [`parse`] takes (rule 18).
 pub const MOST_DEPTH: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fun {
     All,
     Any,
@@ -116,20 +121,40 @@ impl<'s> Lexer<'s> {
     }
 }
 
-fn push_op<'s>(ops: &mut AVec<'_, Op<'s>>, op: Op<'s>) -> Result<(), ParseError> {
-    ops.try_push(op).map_err(|r| ParseError::Alloc(r.why))
+/// What [`read`] makes of a predicate as it reads it. Each completed predicate is a `Value`;
+/// an `all`/`any`/`not` folds its operands' values into one, in order, and is closed over them.
+trait Sink<'s> {
+    type Value: Copy;
+    /// What `fun` holds before its first operand.
+    fn start(&self, fun: Fun) -> Self::Value;
+    /// `true` or `false`.
+    fn constant(&mut self, value: bool) -> Result<Self::Value, ParseError>;
+    /// `name` or `name = "value"`.
+    fn atom(&mut self, atom: Atom<'s>) -> Result<Self::Value, ParseError>;
+    /// `acc` with one more operand of `fun`.
+    fn fold(&self, fun: Fun, acc: Self::Value, operand: Self::Value) -> Self::Value;
+    /// `fun` closed over its `count` operands, folded into `acc`.
+    fn close(&mut self, fun: Fun, acc: Self::Value, count: u32) -> Result<Self::Value, ParseError>;
 }
 
-/// Parses one predicate at the start of `text` and returns it with the byte offset after it,
-/// so `cfg_attr(pred, attrs)` can take its first argument.
-pub fn parse_prefix<'s, 'a>(text: &'s str, alloc: Alloc<'a>) -> Result<(Expr<'s, 'a>, usize), ParseError> {
-    let mut ops = AVec::new_in(alloc);
-    let mut open: AVec<'a, (Fun, u32, usize)> = AVec::new_in(alloc);
+/// An `all`/`any`/`not` still open: where it starts, its operands so far and their fold.
+#[derive(Clone, Copy)]
+struct Opened<V> {
+    fun: Fun,
+    count: u32,
+    at: usize,
+    acc: V,
+}
+
+/// Reads one predicate at the start of `text` into `sink`: its value and the byte offset after
+/// it. The one reader of the grammar; its open functions are a fixed stack of [`MOST_DEPTH`].
+fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S) -> Result<(S::Value, usize), ParseError> {
+    let mut open: FixedVec<Opened<S::Value>, MOST_DEPTH> = FixedVec::new();
     let mut lexer = Lexer { text, at: 0 };
     loop {
         // A predicate.
         let (tok, at) = lexer.next();
-        match tok {
+        let mut value = match tok {
             Tok::Ident(name) => match lexer.peek() {
                 Tok::Open => {
                     lexer.next();
@@ -142,16 +167,17 @@ pub fn parse_prefix<'s, 'a>(text: &'s str, alloc: Alloc<'a>) -> Result<(Expr<'s,
                     if open.len() >= MOST_DEPTH {
                         return Err(ParseError::TooDeep { at });
                     }
-                    open.try_push((fun, 0, at)).map_err(|r| ParseError::Alloc(r.why))?;
                     // `all()` and `any()`: closed at once.
                     if lexer.peek() == Tok::Close {
                         if fun == Fun::Not {
                             return Err(ParseError::NotArity { at });
                         }
                         lexer.next();
-                        open.pop();
-                        push_op(&mut ops, if fun == Fun::All { Op::All(0) } else { Op::Any(0) })?;
+                        let empty = sink.start(fun);
+                        sink.close(fun, empty, 0)?
                     } else {
+                        let opened = Opened { fun, count: 0, at, acc: sink.start(fun) };
+                        open.push(opened).map_err(|_| ParseError::TooDeep { at })?;
                         continue;
                     }
                 }
@@ -161,25 +187,24 @@ pub fn parse_prefix<'s, 'a>(text: &'s str, alloc: Alloc<'a>) -> Result<(Expr<'s,
                     let Tok::Str(value) = value else {
                         return Err(if value == Tok::End { ParseError::End { at: vat } } else { ParseError::Unexpected { at: vat } });
                     };
-                    push_op(&mut ops, Op::Atom(Atom::pair(name, value)))?;
+                    sink.atom(Atom::pair(name, value))?
                 }
-                _ => push_op(
-                    &mut ops,
-                    match name {
-                        "true" => Op::True,
-                        "false" => Op::False,
-                        _ => Op::Atom(Atom::flag(name)),
-                    },
-                )?,
+                _ => match name {
+                    "true" => sink.constant(true)?,
+                    "false" => sink.constant(false)?,
+                    _ => sink.atom(Atom::flag(name))?,
+                },
             },
             Tok::End => return Err(ParseError::End { at }),
             _ => return Err(ParseError::Unexpected { at }),
-        }
-        // After a complete predicate: close what it completes.
+        };
+        // After a complete predicate: fold it into the function it is an operand of, and close
+        // what it completes.
         loop {
-            let Some(top) = open.last_mut() else { return Ok((Expr { ops }, lexer.at)) };
-            top.1 += 1;
-            let (fun, count, fat) = *top;
+            let Some(top) = open.last_mut() else { return Ok((value, lexer.at)) };
+            top.count += 1;
+            top.acc = sink.fold(top.fun, top.acc, value);
+            let Opened { fun, count, at: fat, acc } = *top;
             let (tok, at) = lexer.next();
             let close = match tok {
                 Tok::Comma => {
@@ -201,95 +226,178 @@ pub fn parse_prefix<'s, 'a>(text: &'s str, alloc: Alloc<'a>) -> Result<(Expr<'s,
                 break;
             }
             open.pop();
-            push_op(
-                &mut ops,
-                match fun {
-                    Fun::All => Op::All(count),
-                    Fun::Any => Op::Any(count),
-                    Fun::Not if count == 1 => Op::Not,
-                    Fun::Not => return Err(ParseError::NotArity { at: fat }),
-                },
-            )?;
+            if fun == Fun::Not && count != 1 {
+                return Err(ParseError::NotArity { at: fat });
+            }
+            value = sink.close(fun, acc, count)?;
         }
     }
 }
 
-impl<'s> Expr<'s, '_> {
-    /// Whether the predicate holds where `has` says which atoms are set: the one evaluation of
-    /// a predicate over a plain list of atoms (a target's `--print cfg`, a config's
-    /// `target.'cfg(..)'` table matched against it), where [`lower`] is the one over a space.
-    pub fn holds(&self, has: impl Fn(Atom<'s>) -> bool, alloc: Alloc<'_>) -> bool {
-        let mut stack: AVec<'_, bool> = blaze_own::Vec::new_in(alloc);
-        for op in self.ops.iter() {
-            let value = match *op {
-                Op::True => true,
-                Op::False => false,
-                Op::Atom(atom) => has(atom),
-                Op::Not => !stack.pop().unwrap_or(false),
-                Op::All(n) => {
-                    let mut all = true;
-                    for _ in 0..n {
-                        all &= stack.pop().unwrap_or(true);
-                    }
-                    all
-                }
-                Op::Any(n) => {
-                    let mut any = false;
-                    for _ in 0..n {
-                        any |= stack.pop().unwrap_or(false);
-                    }
-                    any
-                }
-            };
-            stack.push(value);
-        }
-        stack.pop().unwrap_or(false)
-    }
-
-    /// The one atom this predicate is, when it is a lone `name` or `name = "value"` (a rustc
-    /// `--cfg` spec); `None` for `true`, `false` or any `all`/`any`/`not`.
-    pub fn lone_atom(&self) -> Option<Atom<'s>> {
-        match self.ops.as_slice() {
-            [Op::Atom(atom)] => Some(*atom),
-            _ => None,
-        }
-    }
-}
-
-/// Parses a whole predicate: nothing but space may follow it.
-pub fn parse<'s, 'a>(text: &'s str, alloc: Alloc<'a>) -> Result<Expr<'s, 'a>, ParseError> {
-    let (expr, end) = parse_prefix(text, alloc)?;
+/// [`read`] of a whole predicate: nothing but space may follow it.
+fn read_whole<'s, S: Sink<'s>>(text: &'s str, sink: &mut S) -> Result<S::Value, ParseError> {
+    let (value, end) = read(text, sink)?;
     let mut lexer = Lexer { text, at: end };
     match lexer.next() {
-        (Tok::End, _) => Ok(expr),
+        (Tok::End, _) => Ok(value),
         (_, at) => Err(ParseError::Unexpected { at }),
     }
+}
+
+/// The postfix ops, pushed into the arena as they are read. Holds the arena for the one
+/// [`parse`] it serves (UNMANAGED-RULES section 3's one-call adapter).
+struct Postfix<'s, 'a> {
+    arena: Arena<'a>,
+    ops: FrameVec<'a, Op<'s>>,
+}
+
+impl<'s> Postfix<'s, '_> {
+    fn push(&mut self, op: Op<'s>) -> Result<(), ParseError> {
+        self.ops.try_push(&self.arena, op).map_err(|refused| ParseError::Alloc(refused.why))
+    }
+}
+
+impl<'s> Sink<'s> for Postfix<'s, '_> {
+    type Value = ();
+
+    fn start(&self, _: Fun) {}
+
+    fn constant(&mut self, value: bool) -> Result<(), ParseError> {
+        self.push(if value { Op::True } else { Op::False })
+    }
+
+    fn atom(&mut self, atom: Atom<'s>) -> Result<(), ParseError> {
+        self.push(Op::Atom(atom))
+    }
+
+    fn fold(&self, _: Fun, _: (), _: ()) {}
+
+    fn close(&mut self, fun: Fun, _: (), count: u32) -> Result<(), ParseError> {
+        self.push(match fun {
+            Fun::All => Op::All(count),
+            Fun::Any => Op::Any(count),
+            Fun::Not => Op::Not,
+        })
+    }
+}
+
+/// The predicate's value where `has` says which atoms are set.
+struct Holds<F>(F);
+
+impl<'s, F: Fn(Atom<'s>) -> bool> Sink<'s> for Holds<F> {
+    type Value = bool;
+
+    /// `all()` is true and `any()` false; `not`'s one operand replaces what it starts with.
+    fn start(&self, fun: Fun) -> bool {
+        fun == Fun::All
+    }
+
+    fn constant(&mut self, value: bool) -> Result<bool, ParseError> {
+        Ok(value)
+    }
+
+    fn atom(&mut self, atom: Atom<'s>) -> Result<bool, ParseError> {
+        Ok((self.0)(atom))
+    }
+
+    fn fold(&self, fun: Fun, acc: bool, operand: bool) -> bool {
+        match fun {
+            Fun::All => acc && operand,
+            Fun::Any => acc || operand,
+            Fun::Not => operand,
+        }
+    }
+
+    fn close(&mut self, fun: Fun, acc: bool, _: u32) -> Result<bool, ParseError> {
+        Ok(match fun {
+            Fun::Not => !acc,
+            Fun::All | Fun::Any => acc,
+        })
+    }
+}
+
+/// The one atom a predicate is, if it is one: every function and constant is `None`.
+struct Lone;
+
+impl<'s> Sink<'s> for Lone {
+    type Value = Option<Atom<'s>>;
+
+    fn start(&self, _: Fun) -> Option<Atom<'s>> {
+        None
+    }
+
+    fn constant(&mut self, _: bool) -> Result<Option<Atom<'s>>, ParseError> {
+        Ok(None)
+    }
+
+    fn atom(&mut self, atom: Atom<'s>) -> Result<Option<Atom<'s>>, ParseError> {
+        Ok(Some(atom))
+    }
+
+    fn fold(&self, _: Fun, _: Option<Atom<'s>>, _: Option<Atom<'s>>) -> Option<Atom<'s>> {
+        None
+    }
+
+    fn close(&mut self, _: Fun, _: Option<Atom<'s>>, _: u32) -> Result<Option<Atom<'s>>, ParseError> {
+        Ok(None)
+    }
+}
+
+/// Parses one predicate at the start of `text` into `arena` and returns it with the byte offset
+/// after it, so `cfg_attr(pred, attrs)` can take its first argument.
+pub fn parse_prefix<'s, 'a>(arena: Arena<'a>, text: &'s str) -> Result<(Expr<'s, 'a>, usize), ParseError> {
+    let mut postfix = Postfix { arena, ops: FrameVec::new() };
+    let ((), end) = read(text, &mut postfix)?;
+    Ok((Expr { ops: postfix.ops.into_slice() }, end))
+}
+
+/// Parses a whole predicate into `arena`: nothing but space may follow it.
+pub fn parse<'s, 'a>(arena: Arena<'a>, text: &'s str) -> Result<Expr<'s, 'a>, ParseError> {
+    let mut postfix = Postfix { arena, ops: FrameVec::new() };
+    read_whole(text, &mut postfix)?;
+    Ok(Expr { ops: postfix.ops.into_slice() })
+}
+
+/// Whether the whole predicate `text` holds where `has` says which atoms are set, read in one
+/// pass with no allocation: the one evaluation of a predicate over a plain list of atoms (a
+/// target's `--print cfg`, a config's `target.'cfg(..)'` table matched against it), where
+/// [`lower`] is the one over a space. A predicate that does not parse is the error naming where.
+pub fn holds<'s>(text: &'s str, has: impl Fn(Atom<'s>) -> bool) -> Result<bool, ParseError> {
+    read_whole(text, &mut Holds(has))
+}
+
+/// The one atom the whole predicate `text` is, when it is a lone `name` or `name = "value"` (a
+/// rustc `--cfg` spec); `None` for `true`, `false` or any `all`/`any`/`not`. No allocation.
+pub fn lone_atom(text: &str) -> Result<Option<Atom<'_>>, ParseError> {
+    read_whole(text, &mut Lone)
 }
 
 /// `expr`'s condition over `space`, in `bdd`, for a crate of `package` (whose `feature = "x"`
 /// atoms are its features). Each atom the space does not hold is false, and its key is pushed
 /// to `absent`.
-pub fn lower(
+pub fn lower<'a>(
+    arena: Arena<'a>,
     expr: &Expr<'_, '_>,
     space: &Space<'_>,
     package: &str,
-    bdd: &mut PlantedBdd<'_, impl Planted<CondPlant>>,
-    absent: &mut AVec<'_, VarKey>,
+    bdd: &mut PlantedBdd<'a, impl Planted<CondPlant>>,
+    absent: &mut FrameVec<'a, VarKey>,
 ) -> Result<Cond, CondError> {
-    let mut stack: AVec<'_, Cond> = AVec::new_in(bdd.alloc());
+    // The stack never holds more than the ops: sized once, it never grows.
+    let mut stack: FrameVec<'a, Cond> = FrameVec::try_with_capacity_in(&arena, expr.ops.len())?;
+    let push = |stack: &mut FrameVec<'a, Cond>, c| stack.try_push(&arena, c).map_err(|r| CondError::Alloc(r.why));
     for (at, op) in expr.ops.iter().enumerate() {
-        let push = |stack: &mut AVec<'_, Cond>, c| stack.try_push(c).map_err(|r| CondError::Alloc(r.why));
         match *op {
             Op::True => push(&mut stack, Cond::TRUE)?,
             Op::False => push(&mut stack, Cond::FALSE)?,
             Op::Atom(atom) => match space.atom(package, atom) {
                 Some(var) => {
-                    let c = bdd.var(var)?;
+                    let c = bdd.var(arena, var)?;
                     push(&mut stack, c)?;
                 }
                 None => {
                     let key = absent_key(package, atom);
-                    absent.try_push(key).map_err(|r| CondError::Alloc(r.why))?;
+                    absent.try_push(&arena, key).map_err(|r| CondError::Alloc(r.why))?;
                     push(&mut stack, Cond::FALSE)?;
                 }
             },
@@ -306,7 +414,7 @@ pub fn lower(
                 let mut acc = if all { Cond::TRUE } else { Cond::FALSE };
                 for _ in 0..n {
                     let Some(c) = stack.pop() else { return Err(CondError::MalformedExpr { at }) };
-                    acc = if all { bdd.and(acc, c)? } else { bdd.or(acc, c)? };
+                    acc = if all { bdd.and(arena, acc, c)? } else { bdd.or(arena, acc, c)? };
                 }
                 push(&mut stack, acc)?;
             }

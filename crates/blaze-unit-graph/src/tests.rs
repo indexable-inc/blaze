@@ -1046,7 +1046,7 @@ fn resolver_defaults() {
 #[test]
 fn cfg_predicates() {
     let m = mac();
-    let holds = |p: &str| m.holds(&Platform::parse(p, a()), a());
+    let holds = |p: &str| m.holds(&Platform::parse(p, a()));
     assert_eq!(holds("cfg(unix)"), Ok(true));
     assert_eq!(holds("cfg(all(unix, not(windows)))"), Ok(true));
     assert_eq!(holds("cfg(any(windows, target_os = \"linux\"))"), Ok(false));

@@ -221,7 +221,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 None => (true, true),
                 Some(platform) => {
                     let on = |desc: &TargetDesc<'_>| {
-                        desc.holds(platform, self.alloc).map_err(|error| UnitError::Platform {
+                        desc.holds(platform).map_err(|error| UnitError::Platform {
                             package: package.name.clone(),
                             platform: match platform {
                                 crate::input::Platform::Triple(t) | crate::input::Platform::Cfg(t) => t.clone(),
