@@ -90,6 +90,21 @@ use crate::run_names::Crate;
 use crate::store::StoreSnapshot;
 use crate::work;
 
+/// Why engine_bodies.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The error's words are written into the refusal said or returned for it.
+    SaidInRefusal,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the member's refusal (its bodies' notes) or of the error returned; nothing goes on as if it had not failed",
+        }
+    }
+}
+
 /// Where the rule that refuses a body on this path is.
 const RULE: &str = "engine_bodies.rs";
 
@@ -5528,8 +5543,10 @@ impl<'f> BodiesStage<'f> {
         let mut members_out = MembersOut::new(out_header, prior_members, g);
         let mut groups: Vec<Group<'f, 'r>, Global> = Vec::new_in(Global);
         let mut took: Vec<Took<'f>, blaze_own::Alloc<'static>> = Vec::new_in(g);
-        // The first list that could not grow: the stage's typed stop (rule 3).
-        let mut grown: Result<(), EngineCheckError> = Ok(());
+        // The first list that could not grow: the stage's typed stop (rule 3), returned once the
+        // file's items are walked. Kept as its plain facts ([`crate::engine_check::Grew`]): as a
+        // `Result<(), EngineCheckError>` each early exit of the members' loop dropped it.
+        let mut grown: Option<crate::engine_check::Grew> = None;
         // Each member unit's word on each file its module tree reaches, and the units in the
         // crate list's order (engine_body_plan.rs: who checks each body is decided from these).
         let mut member_files: Vec<FileClaim<'f>, Global> = Vec::new_in(Global);
@@ -5823,6 +5840,7 @@ impl<'f> BodiesStage<'f> {
                     Err(error) => {
                         let cause = ScopeRefusal::Records { krate, at: member, error };
                         refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
                         if again.is_none() {
                             members_out.member(&rec::Member { at: place, unit: unit_val, state: rec::MemberState::Refused(rec::RefusedWhy::Unstood), not_held: reach });
                         }
@@ -5838,6 +5856,7 @@ impl<'f> BodiesStage<'f> {
                     }
                     Err(cause) => {
                         refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
                         if again.is_none() {
                             members_out.member(&rec::Member { at: place, unit: unit_val, state: rec::MemberState::Refused(rec::RefusedWhy::Unstood), not_held: reach });
                         }
@@ -5932,7 +5951,17 @@ impl<'f> BodiesStage<'f> {
                     crate::engine_member_rows::row_key(&crate::engine_member_rows::RowKey { unit: own_name, names: own, files: &file_heads, tool: handles.tool })
                 }
             };
-            let probed = snapshot.get(row_key).map(|got| got.map(|bytes| crate::engine_member_rows::open(bytes, g)));
+            // The committed snapshot's own refusal: a fault of the machine's store, named with the
+            // member, never read as absent (rule 3); returned here, before the member's scope is
+            // made, so no snapshot error is held past this line (each later exit dropped it).
+            let probed = match snapshot.get(row_key) {
+                Ok(got) => got.map(|bytes| crate::engine_member_rows::open(bytes, g)),
+                Err(why) => {
+                    let what = crate::engine_head_notes::leak(g, format_args!("`{}`: its member listing row {row_key} does not read from the store's snapshot: {why:?} (engine_member_rows.rs)", list.root(member)));
+                    bstd::error::ignored(why, Ignore::SaidInRefusal);
+                    return Err(CliError::Text { what });
+                }
+            };
             tally.parts.files_ns = tally.parts.files_ns.saturating_add(lap(handles.clock, &mut member_mark));
             // Standing member on the ready driver with no `CrateScope` entered this request and no
             // planted unreadable crate: its scope stood whole in the members record, so defer both
@@ -5954,7 +5983,7 @@ impl<'f> BodiesStage<'f> {
             // scope is opened: no body of it runs, and its row is the stored one.
             let needs_scope = !O::BY_NEED
                 || !owed_files.is_empty()
-                || !matches!(probed, Ok(Some(Ok(_))))
+                || !matches!(probed, Some(Ok(_)))
                 || (!defer_scope_inputs && !scope_inputs_whole(names, &list, member, &own_records, g));
             tally.scopes_needed = tally.scopes_needed.saturating_add(u32::from(needs_scope));
             if needs_scope && whole_scope.is_none() {
@@ -5966,6 +5995,7 @@ impl<'f> BodiesStage<'f> {
                         // As the oracle arm refuses it: before any claim or head subject of it.
                         heads.truncate(heads_at);
                         refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
                         if again.is_none() {
                             members_out.member(&rec::Member { at: place, unit: unit_val, state: rec::MemberState::Refused(rec::RefusedWhy::Unstood), not_held: reach });
                         }
@@ -6070,12 +6100,7 @@ impl<'f> BodiesStage<'f> {
             // refused member lists nothing and says no uncovered body, as before.
             let stored = match refused {
                 Some(_) => None,
-                None => match probed {
-                    Ok(stored) => stored,
-                    // The committed snapshot's own refusal: a fault of the machine's store, named
-                    // with the member, never read as absent (rule 3).
-                    Err(why) => return Err(CliError::Text { what: crate::engine_head_notes::leak(g, format_args!("`{}`: its member listing row {row_key} does not read from the store's snapshot: {why:?} (engine_member_rows.rs)", list.root(member))) }),
-                },
+                None => probed,
             };
             // Opened only when a body of the member is owed, or its row is not in the store:
             // a member none of whose files is owed is READ, never listed (rule 77).
@@ -6503,8 +6528,10 @@ impl<'f> BodiesStage<'f> {
                         }
                     }
                     let called: &'f [blaze_typeck::ItemKey] = called.leak_static();
-                    if grown.is_ok() {
-                        grown = EngineCheckError::push(&mut took, Took { name, label, item: found, place, unit, costs, asked: called }, "the bodies found in their crates' records (engine_bodies.rs `groups`)");
+                    if grown.is_none()
+                        && let Err(grew) = EngineCheckError::push(&mut took, Took { name, label, item: found, place, unit, costs, asked: called }, "the bodies found in their crates' records (engine_bodies.rs `groups`)")
+                    {
+                        grown = Some(grew);
                     }
                 };
                 let file_outline = usize::try_from(outline_at).ok().and_then(|idx| handles.outlined.get(idx));
@@ -6723,7 +6750,9 @@ impl<'f> BodiesStage<'f> {
                     }
                     _ => false,
                 };
-                core::mem::replace(&mut grown, Ok(()))?;
+                if let Some(grew) = grown.take() {
+                    return Err(EngineCheckError::from(grew).into());
+                }
                 if !read && let Some(last) = member_files.last_mut() {
                     // The file's text as it is now, through its crate's records (front2
                     // project_records.rs `with_outline`: `file_now`, the crate's edition): a

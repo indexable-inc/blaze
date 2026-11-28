@@ -234,11 +234,26 @@ impl From<crate::engine_phase_mem::PhaseMemError> for CliError {
     }
 }
 
+/// A list that could not grow ([`EngineCheckError::push`]): its words and its length, plain, so a
+/// caller that keeps the refusal across a loop to return it after (engine_bodies.rs `groups`)
+/// holds no must-handle error on the loop's other exits; `?` makes it [`EngineCheckError::Grow`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Grew {
+    pub(crate) what: &'static str,
+    pub(crate) had: usize,
+}
+
+impl From<Grew> for EngineCheckError {
+    fn from(Grew { what, had }: Grew) -> EngineCheckError {
+        EngineCheckError::Grow { what, had }
+    }
+}
+
 impl EngineCheckError {
-    /// `value` pushed onto `list` (`what`), or the typed refusal naming the list and its length.
-    pub(crate) fn push<T, A: core::alloc::Allocator>(list: &mut Vec<T, A>, value: T, what: &'static str) -> Result<(), EngineCheckError> {
+    /// `value` pushed onto `list` (`what`), or the refusal naming the list and its length.
+    pub(crate) fn push<T, A: core::alloc::Allocator>(list: &mut Vec<T, A>, value: T, what: &'static str) -> Result<(), Grew> {
         let had = list.len();
-        list.try_push(value).map_err(|_| EngineCheckError::Grow { what, had })
+        list.try_push(value).map_err(|_| Grew { what, had })
     }
 }
 
