@@ -5,8 +5,11 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-# bstd's edition: `std` names bstd (crates/blaze-std); the library stays `#![no_std]` on core and
-# blaze-own, and its tests take Rust's `alloc` for their own collections.
+# The blaze edition: `std` is bstd, given by the toolchain with no dependency line
+# (toolchain.md section 4: a line naming `bstd`/`blaze-std` is Cli rule 9's error). The library
+# stays `#![no_std]` on core and blaze-own; its tests take Rust's `alloc` for their own
+# collections; the examples are bstd programs (`std::main`; output, clock, arguments, folder and
+# heap are grants; `run` times its files on the pool with `par::reduce`).
 edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
@@ -16,9 +19,6 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-# bstd, the `std` of the blaze edition. The examples are bstd programs: output, clock,
-# arguments, folder and heap are grants; `run` times its files on the pool with `par::reduce`.
-blaze-std.workspace = true
 # `tokenize`: an item's own bytes to rustc_lexer's tokens, the one lex every rule shares.
 blaze-lex.workspace = true
 # `AVec` and `Alloc`: the findings' columns and the pass's scratch, in the caller's allocator.

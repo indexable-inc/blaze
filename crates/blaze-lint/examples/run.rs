@@ -17,7 +17,7 @@ use blaze_hash::{HashMap, HashSet};
 use blaze_lint::{Findings, Rule, RuleSet, Scope, Span, TestBits, Unit, Variants, lex_floor, lint_in};
 use blaze_own::{AString, AVec, Alloc, BTreeMap, CollectIn, SharedAlloc, format_in, format_into, vec_in};
 use blaze_surface::{Edition, ItemDetail, ItemIndex};
-use bstd::{
+use std::{
     Cx,
     args::Args,
     clock::{Clock, Instant},
@@ -263,7 +263,7 @@ impl core::fmt::Display for Ms {
     }
 }
 
-#[bstd::main(root = dir("."))]
+#[std::main(root = dir("."))]
 fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWrite>) -> Result<(), Error> {
     let alloc = heap.alloc();
     let shared = heap.shared();

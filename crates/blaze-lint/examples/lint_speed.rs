@@ -18,7 +18,7 @@ use blaze_file_items::outline;
 use blaze_lint::{Findings, Rule, RuleSet, Scope, TestBits, Units, lex_floor};
 use blaze_own::{AVec, format_in};
 use blaze_surface::Edition;
-use bstd::{
+use std::{
     Cx,
     args::Args,
     clock::{Clock, Instant},
@@ -34,7 +34,7 @@ fn seconds_since(clock: &Clock, from: Instant) -> f64 {
     clock.now().since(from).expect("the monotonic clock does not go back").as_secs_f64()
 }
 
-#[bstd::main(src = dir("."))]
+#[std::main(src = dir("."))]
 fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOnly>) -> Result<(), Error> {
     let Some(path) = args.get(1) else {
         return Err(Error::new("lint_speed: give a .rs file, and how many times to lint it (default 100)"));
