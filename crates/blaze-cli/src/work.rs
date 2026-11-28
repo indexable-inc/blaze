@@ -484,6 +484,15 @@ pub(crate) fn payload<'f>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, int
     Ok(Read { bytes, payload })
 }
 
+/// [`payload`] of an input read for the crate `krate`: its refusal names the crate beside the
+/// input ([`CliError::CrateInput`]), so "the input Script(..) could not be read" says whose.
+pub(crate) fn crate_payload<'f>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, krate: &'static str, into: &'f Frame) -> Result<Read<'f>, CliError> {
+    payload(cx, store, input, into).map_err(|error| match error {
+        CliError::Input { name, why } => CliError::CrateInput { krate, name, why },
+        other => other,
+    })
+}
+
 /// Why an input's record could not be read ([`CliError::Input`]).
 #[derive(Debug)]
 pub enum InputWhy {

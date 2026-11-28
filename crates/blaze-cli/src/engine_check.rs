@@ -149,6 +149,10 @@ pub enum EngineCheckError {
     /// A task needed the names world and it could not be made from the graph's record the
     /// crate list was read with (names.rs `made_or_make`).
     NamesWorld(crate::names::WorldRefused),
+    /// A build-script module lookup's source could not be made: its lock closure's files
+    /// digest was not kept, or its package has no lock entry (names.rs `script_module_source`,
+    /// units.rs `script_closure_digests`).
+    ScriptClosure(crate::names::ScriptClosure),
     /// A block of the last lines record could not be split or searched where the tail carries
     /// its entries (engine_lines.rs `keep_split`, `has_told`): checked at its decode, so a bug.
     Lines(crate::engine_lines::LinesError),
@@ -302,6 +306,7 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::ReadyHost { task, what } => write!(f, "{task:?}: {what} (engine_ready_check.rs)"),
             EngineCheckError::ReadyKinds(error) => write!(f, "the ready path's kinds: {error} (engine_ready_check.rs `drive_edit`)"),
             EngineCheckError::NamesWorld(why) => write!(f, "{why}"),
+            EngineCheckError::ScriptClosure(why) => write!(f, "{why}"),
             EngineCheckError::Lines(why) => write!(f, "{why} (engine_check.rs `lines_of`, `ready_setup`)"),
             EngineCheckError::Unoutlined(why) => write!(f, "{why}"),
         }
@@ -1759,7 +1764,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
     }
     for subject in world.script_module_subjects() {
         let name = crate::script_modules::name(subject);
-        module_sources.insert(name, crate::script_modules::part_source(graph_pub.source, subject));
+        module_sources.insert(name, world.script_module_source(graph_pub.source, subject).map_err(EngineCheckError::ScriptClosure)?);
     }
     let mut given_answers: SMap<'_, Name, blaze_ids::ContentId> = SMap::new_in(alloc);
     let mut changed_slots: SSet<'_, Name> = SSet::new_in(alloc);
@@ -4534,6 +4539,25 @@ fn checking<'f, 's: 'f>(
                         ));
                     }
                 }
+            }
+            // The build scripts' module lookups likewise (rule 21): the files the checkout path
+            // packages of each script's lock closure hold are the lookup's input and no fact of
+            // the graph, so they key the lookup's source (names.rs `script_module_source`),
+            // never the crate list sealed under the graph's key. Kept on the names before the
+            // scripts are planned; a module with no digest is refused there, typed.
+            if let (Some(lockfile), Some(members), Some(world)) = (
+                laid_here.lock.as_ref(),
+                crate::names::member_dirs(Some(&laid_here)),
+                discovered.names.as_ref(),
+            ) {
+                let standing = (discovered.cause == crate::engine_units::UnitsCause::ReadBack)
+                    .then_some(followed_kept.as_ref())
+                    .flatten();
+                let digests = crate::units::script_closure_digests(
+                    cx, root, &stamps, world.script_module_packages(), lockfile.lock, members, standing, &mut rows, frame, heap.alloc(),
+                )?
+                .map_err(EngineCheckError::ScriptClosure)?;
+                world.keep_script_closures(digests).map_err(EngineCheckError::ScriptClosure)?;
             }
             phases.mark_cx(cx, discovered.cause.phase(), frame);
             let kept = Kept { slots: &today_slots, answer: &start, records: &records, stored: stored.as_ref(), tools: &tools, read: core::sync::atomic::AtomicU32::new(0) };

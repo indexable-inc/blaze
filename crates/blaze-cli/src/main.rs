@@ -259,6 +259,9 @@ pub enum CliError {
     JournalHelper(journal_helper::HelperError),
     /// A settled input a task needed could not be read (work.rs, `payload`).
     Input { name: blaze_drive::Name, why: work::InputWhy },
+    /// A settled input read for the crate `krate` (its build script's run, say) could not be
+    /// read (work.rs `crate_payload`): the crate named beside the input (rule 19).
+    CrateInput { krate: &'static str, name: blaze_drive::Name, why: work::InputWhy },
     /// The toolchain's shelf, which gives the target's cfg to the dependency graph (graph.rs),
     /// could not be reached.
     Shelf(toolchain::ShelfError),
@@ -370,6 +373,7 @@ impl fmt::Display for CliError {
             CliError::Gc(error) => write!(f, "{error}"),
             CliError::JournalHelper(error) => write!(f, "{error}"),
             CliError::Input { name, why } => write!(f, "the input {name} a task needed could not be read: {why}"),
+            CliError::CrateInput { krate, name, why } => write!(f, "the input {name} the crate `{krate}` needed could not be read: {why}"),
             CliError::Shelf(error) => write!(f, "{error}"),
             CliError::Toolchain(error) => write!(f, "the pinned toolchain: {error}"),
             CliError::Panicked { command } => write!(f, "blaze {command} panicked (its message is above); what it had done is in .blaze/v2/profile.txt"),

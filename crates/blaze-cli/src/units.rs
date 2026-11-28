@@ -487,6 +487,93 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
     rows: &mut Rows<'_>,
     frame: &'f Frame,
 ) -> Result<Vec<(ContentId, ContentId), &'f Frame>, CliError> {
+    let roots = proc_macros.map(|(package, version)| ClosureRoot { subject: crate::macros::subject_of(package, version), package, version, own: OwnDir::In });
+    let walked = closure_digests(cx, root, stamps, roots, lock, checkout_dirs, standing_followed, rows, frame)?;
+    let mut digests: Vec<(ContentId, ContentId), &'f Frame> = Vec::with_capacity_in(walked.len(), frame);
+    digests.extend(walked.iter().map(|one| (one.subject, one.digest)));
+    Ok(digests)
+}
+
+/// The lock-closure files digest of each build-script module (`modules`: subject, the script's
+/// package and version), as [`emit_proc_macro_lock_files`] digests a proc macro's: every checkout
+/// path package the script's package reaches in `Cargo.lock`, ITS OWN DIRECTORY LEFT OUT (its
+/// build script's files are in the units source, units.rs `lay`, and its library's files are no
+/// input of its build script; blaze-proc-macro script_unit.rs `script_deps_digest` leaves the
+/// root out too), read as post-graph rows. The content a module lookup compiles from that the
+/// graph's key does not cover: folded into the lookup's source (names.rs
+/// `script_module_source`), never into the crate list (rule 21). A package with no lock entry is
+/// the typed refusal [`crate::names::ScriptClosure::NoLockEntry`] (rule 3: no empty closure in
+/// its place). Sorted by subject, in `heap` (the names' own).
+#[expect(clippy::too_many_arguments, reason = "post-graph sweep handles, the modules, lock, checkout dirs, standing rows and the names' heap")]
+pub(crate) fn script_closure_digests<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    stamps: &impl Stamps,
+    modules: impl Iterator<Item = (ContentId, &'static str, &'static str)>,
+    lock: &blaze_manifest::lock::Lock<'_>,
+    checkout_dirs: &[crate::graph::CheckoutDir],
+    standing_followed: Option<&crate::sweep::Followed<'_>>,
+    rows: &mut Rows<'_>,
+    frame: &'f Frame,
+    heap: Alloc<'static>,
+) -> Result<Result<blaze_own::Vec<(ContentId, ContentId), Alloc<'static>>, crate::names::ScriptClosure>, CliError> {
+    let roots = modules.map(|(subject, package, version)| ClosureRoot { subject, package, version, own: OwnDir::Out });
+    let walked = closure_digests(cx, root, stamps, roots, lock, checkout_dirs, standing_followed, rows, frame)?;
+    let mut digests = blaze_own::Vec::with_capacity_in(walked.len(), heap);
+    for one in walked.iter() {
+        if !one.locked {
+            return Ok(Err(crate::names::ScriptClosure::NoLockEntry { package: one.package, version: one.version }));
+        }
+        digests.push((one.subject, one.digest));
+    }
+    Ok(Ok(digests))
+}
+
+/// One root of a lock walk ([`closure_digests`]): the module's subject and its package.
+#[derive(Clone, Copy)]
+struct ClosureRoot<'a> {
+    subject: ContentId,
+    package: &'a str,
+    version: &'a str,
+    own: OwnDir,
+}
+
+/// Whether a walk's root package's own directory is in its closure: a proc macro's is (its
+/// crate's files are what the module compiles), a build script's is not (its script's files are
+/// in the units source and its library is no input of it).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnDir {
+    In,
+    Out,
+}
+
+/// What one walk found: its root, whether the lock holds its package (`false`: no closure was
+/// walked, and `digest` is of no directory), and the digest of its closure's rows.
+struct Walked<'a> {
+    subject: ContentId,
+    package: &'a str,
+    version: &'a str,
+    locked: bool,
+    digest: ContentId,
+}
+
+/// The one lock walk of [`emit_proc_macro_lock_files`] and [`script_closure_digests`] (rule 30):
+/// for each root (first of a subject), the checkout path packages it reaches in `lock`; each such
+/// directory's rows read once (copied from `standing_followed` when it stood), tagged
+/// [`sweep::POST_GRAPH_MACRO`]; each root's digest of its directories' `MacroFiles` rows.
+/// Sorted by subject.
+#[expect(clippy::too_many_arguments, reason = "post-graph sweep handles, the roots, lock, checkout dirs and standing rows")]
+fn closure_digests<'a, 'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    stamps: &impl Stamps,
+    roots: impl Iterator<Item = ClosureRoot<'a>>,
+    lock: &blaze_manifest::lock::Lock<'_>,
+    checkout_dirs: &[crate::graph::CheckoutDir],
+    standing_followed: Option<&crate::sweep::Followed<'_>>,
+    rows: &mut Rows<'_>,
+    frame: &'f Frame,
+) -> Result<Vec<Walked<'a>, &'f Frame>, CliError> {
     let pkg_count = lock.packages.len();
     let mut dir_of_lock: Vec<Option<&str>, &Frame> = Vec::with_capacity_in(pkg_count, frame);
     dir_of_lock.resize(pkg_count, None);
@@ -502,9 +589,9 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
     let mut ver_buf = blaze_own::String::new_in(frame);
     let mut seen_subjects: blaze_own::BTreeSet<ContentId, &Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut needed_dirs: blaze_own::BTreeSet<&str, &Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut per_macro: Vec<(ContentId, Vec<&str, &Frame>), &Frame> = Vec::new_in(frame);
-    for (pkg_name, pkg_version) in proc_macros {
-        let subject = crate::macros::subject_of(pkg_name, pkg_version);
+    let mut per_macro: Vec<(ClosureRoot<'a>, bool, Vec<&str, &Frame>), &Frame> = Vec::new_in(frame);
+    for one in roots {
+        let ClosureRoot { subject, package: pkg_name, version: pkg_version, own } = one;
         if !seen_subjects.insert(subject) {
             continue;
         }
@@ -528,7 +615,8 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
                 lock_stack.push(root_id);
             }
             while let Some(id) = lock_stack.pop() {
-                if let Some(Some(dir)) = dir_of_lock.get(id.index()) {
+                let kept = own == OwnDir::In || id != root_id;
+                if kept && let Some(Some(dir)) = dir_of_lock.get(id.index()) {
                     closure_dirs.push(dir);
                     needed_dirs.insert(dir);
                 }
@@ -546,7 +634,7 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
             closure_dirs.sort_unstable();
             closure_dirs.dedup();
         }
-        per_macro.push((subject, closure_dirs));
+        per_macro.push((one, found.is_some(), closure_dirs));
     }
     let mut missing_dirs: Vec<&str, &Frame> = Vec::new_in(frame);
     for &dir in needed_dirs.iter() {
@@ -562,11 +650,11 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
         }
     }
     let present = crate::macro_files::present_macro_files(rows, frame);
-    let mut digests: Vec<(ContentId, ContentId), &'f Frame> = Vec::with_capacity_in(per_macro.len(), frame);
-    for (subject, closure_dirs) in per_macro.iter() {
-        digests.push((*subject, crate::macro_files::closure_digest(&present, closure_dirs)));
+    let mut digests: Vec<Walked<'a>, &'f Frame> = Vec::with_capacity_in(per_macro.len(), frame);
+    for (one, locked, closure_dirs) in per_macro.iter() {
+        digests.push(Walked { subject: one.subject, package: one.package, version: one.version, locked: *locked, digest: crate::macro_files::closure_digest(&present, closure_dirs) });
     }
-    digests.sort_unstable_by_key(|(subject, _)| *subject);
+    digests.sort_unstable_by_key(|one| one.subject);
     Ok(digests)
 }
 

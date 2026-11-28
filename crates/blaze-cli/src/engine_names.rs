@@ -767,7 +767,7 @@ impl<'f> NamesStage<'f> {
                     };
                     let script_bytes = match (gate.is_ok(), script) {
                         (true, Some((input, _))) => {
-                            let read = work::payload(&cx, store, &input, &own)?;
+                            let read = work::crate_payload(&cx, store, &input, blaze_world::crate_list::CrateGraph::name(names.list(), at), &own)?;
                             Some((input, own.alloc(read).payload()))
                         }
                         _ => None,

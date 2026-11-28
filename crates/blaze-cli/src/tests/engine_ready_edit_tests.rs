@@ -384,11 +384,120 @@ fn a_list_that_differs_from_its_world_is_refused_when_the_world_is_made() {
     PLAN_PLANT.with(|cell| cell.set(PlanPlant::Built));
     assert!(matches!(body_edit, Ok(true)), "a body edit on the planted list stands and makes no world, so it is not refused: {body_edit:?}");
     match added {
-        Err(CliError::EngineCheck(engine_check::EngineCheckError::NamesWorld(WorldRefused { why: WorldWhy::ListDiffers { differences }, .. }))) => {
-            assert!(differences > 0, "the refusal counts the facts that differ");
+        Err(CliError::EngineCheck(engine_check::EngineCheckError::NamesWorld(WorldRefused { why: WorldWhy::ListDiffers(differs), .. }))) => {
+            assert!(differs.differences > 0, "the refusal counts the facts that differ");
+            // The first differing fact is named: the flipped `PUBLIC` flag of the first member
+            // row, by its crate and both values (rule 19).
+            let said = differs.first.as_str();
+            assert!(said.starts_with("crate `"), "the first difference names its crate: {said}");
+            assert!(said.contains("the list ") && said.contains("the world "), "the first difference gives both values: {said}");
         }
         Err(other) => panic!("CONTROL: a list differing from its world: expected the typed refusal `ListDiffers`, got {other:?}"),
         Ok(_) => panic!("CONTROL: a list differing from its world was planned from and its world made without a refusal"),
+    }
+}
+
+/// A workspace whose build script's package has a build dependency's files the graph's key does
+/// not cover: `pkg` has a build script (the double [`SCRIPT_READ_RUNNER`] runs it) and depends on
+/// the member `dep`; `app` calls `pkg`. An edit of `dep/src/lib.rs` moves no layout row (no
+/// script, manifest or proc macro is `dep`'s), so the graph stands; it moves the files of `pkg`'s
+/// lock closure, which its module's lookup is compiled from. Checked cold under `plant`.
+fn closure_world(seed: u64, plant: crate::engine_units::PlanPlant) -> Io {
+    use crate::engine_units::{PLAN_PLANT, PlanPlant};
+    let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
+    write(&io, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"pkg\", \"app\"]\nresolver = \"2\"\n");
+    write(&io, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write(&io, "dep/src/lib.rs", "pub fn d() -> u8 {\n    1\n}\n");
+    write(&io, "pkg/Cargo.toml", "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n");
+    write(&io, "pkg/build.rs", "fn main() {}\n");
+    write(&io, "pkg/src/lib.rs", "pub fn f() -> u8 {\n    dep::d()\n}\n");
+    write(&io, "pkg/data/in.txt", "one\n");
+    write(&io, "app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\npkg = { path = \"../pkg\" }\n");
+    write(&io, "app/src/lib.rs", "pub fn g() -> u8 {\n    pkg::f()\n}\n");
+    PLAN_PLANT.with(|cell| cell.set(plant));
+    let (_, cold) = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || engine_opts(&io, opts(&io, 2, true)));
+    PLAN_PLANT.with(|cell| cell.set(PlanPlant::Built));
+    assert!(cold.stored.is_some(), "the cold request stored an answer");
+    io
+}
+
+/// `dep`'s library given one more item: its names task runs, so the request makes the world.
+fn edit_dep(io: &Io) {
+    write(io, "dep/src/lib.rs", "pub fn d() -> u8 {\n    1\n}\n\npub fn e() -> u8 {\n    2\n}\n");
+}
+
+/// BUG 2 REDUCED (rule 21; names.rs `made_or_make`, script_modules.rs `subject`): a world, then
+/// an edit under a build script's dependency, then the same request: served, not refused. The
+/// graph stands (no layout row moved), its crate list is read back, and the names task of `dep`
+/// makes the world by need, which must answer every fact as the list does: the module subject is
+/// the graph's facts alone, so it does. The closure's files move the lookup's SOURCE: the
+/// scripts stage enters again (the module's lookup, then the run that reads it).
+///
+/// THE CONTROL: the old subject (names.rs `SubjectPlant::WithFiles`, subject 4, the build
+/// dependencies' files digest in it) is refused by `ListDiffers` on the same edit, naming the
+/// crate whose module differs: the fact moved under one graph key.
+#[test]
+fn a_build_dependency_edit_under_a_standing_graph_is_served_not_refused() {
+    use crate::engine_units::PlanPlant;
+    use crate::names::{SUBJECT_PLANT, SubjectPlant, WorldRefused, WorldWhy};
+    let io = closure_world(131, PlanPlant::Built);
+    edit_dep(&io);
+    let served = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&io, Some(Driver::Phases)))
+        .unwrap_or_else(|error| panic!("an edit under a build script's dependency must be served: {error}"));
+    assert!(served.plan.stood, "no layout row moved: the graph stands, so the world is made by need from its list");
+    assert!(served.stages[blaze_engine::Stage::Names.index()].entered >= 1, "`dep`'s names task ran, so the world was made by need");
+    assert!(served.stages[blaze_engine::Stage::Scripts.index()].entered >= 1, "the closure's files moved the module lookup's source: the scripts stage entered again");
+    // THE CONTROL: the old subject, files in it, from the cold request on.
+    SUBJECT_PLANT.with(|cell| cell.set(SubjectPlant::WithFiles));
+    let io = closure_world(131, PlanPlant::Built);
+    edit_dep(&io);
+    let planted = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&io, Some(Driver::Phases)));
+    SUBJECT_PLANT.with(|cell| cell.set(SubjectPlant::Built));
+    match planted {
+        Err(CliError::EngineCheck(engine_check::EngineCheckError::NamesWorld(WorldRefused { why: WorldWhy::ListDiffers(differs), .. }))) => {
+            let said = differs.first.as_str();
+            assert!(said.contains("crate `pkg`") && said.contains("module"), "the refusal names the crate whose build-script module moved: {said}");
+        }
+        Err(other) => panic!("CONTROL: the old subject under a dependency edit: expected `ListDiffers`, got {other}"),
+        Ok(_) => panic!("CONTROL: the old subject under a dependency edit was served: the test does not reach the fact"),
+    }
+}
+
+/// BUG 1 REDUCED (rule 21; engine_units.rs `discover`, the graph's record sealed with the crate
+/// list): two requests over one store whose graph is made, not read back, under one key (the
+/// plant `PlanPlant::Discover` drops the sweep's proof, as a request whose answer did not stand
+/// does), an edit of a build script's dependency between them: one key, so one record, and the
+/// store takes the second put as the first's. The edit moves no input the graph's key covers,
+/// and the record holds nothing else.
+///
+/// THE CONTROL: the old subject (`SubjectPlant::WithFiles`) seals another list under the one key:
+/// the second request is refused (two values under one key).
+#[test]
+fn a_graph_made_twice_under_one_key_is_one_record() {
+    use crate::engine_units::{PLAN_PLANT, PlanPlant};
+    use crate::names::{SUBJECT_PLANT, SubjectPlant};
+    let again = |io: &Io| {
+        PLAN_PLANT.with(|cell| cell.set(PlanPlant::Discover));
+        let checked = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(io, Some(Driver::Phases)));
+        PLAN_PLANT.with(|cell| cell.set(PlanPlant::Built));
+        checked
+    };
+    let io = closure_world(132, PlanPlant::Discover);
+    edit_dep(&io);
+    let made = again(&io).unwrap_or_else(|error| panic!("the graph made again under its key must be the one record: {error}"));
+    assert!(!made.plan.stood, "the plant drops the proof: the graph was made, not read back");
+    // THE CONTROL: the old subject puts another record under the key.
+    SUBJECT_PLANT.with(|cell| cell.set(SubjectPlant::WithFiles));
+    let io = closure_world(132, PlanPlant::Discover);
+    edit_dep(&io);
+    let planted = again(&io);
+    SUBJECT_PLANT.with(|cell| cell.set(SubjectPlant::Built));
+    match planted {
+        Err(error) => {
+            let said = std::format!("{error}");
+            assert!(said.contains("two values under one key"), "CONTROL: expected the two-values refusal, got: {said}");
+        }
+        Ok(_) => panic!("CONTROL: the old subject sealed two lists under one graph key and was not refused: the test does not reach the record"),
     }
 }
 

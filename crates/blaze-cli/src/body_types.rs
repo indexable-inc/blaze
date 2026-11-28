@@ -984,7 +984,7 @@ pub(crate) fn owner_env_by<'j>(
             let Some(handed) = handed(script) else {
                 return Ok(Err("a body's owner's build-script run, asked for, is not among its inputs"));
             };
-            let payload = crate::work::payload(cx, store, &handed, jobs)?;
+            let payload = crate::work::crate_payload(cx, store, &handed, blaze_world::crate_list::CrateGraph::name(list, at), jobs)?;
             read = Some((handed.name, handed.out));
             let bytes: &'j [u8] = jobs.alloc_slice_copy(payload.payload());
             Some(bytes)

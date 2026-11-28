@@ -914,7 +914,8 @@ impl<'f> ScriptsStage<'f> {
                 continue;
             }
             let name = crate::script_modules::name(subject);
-            planned.push(Planned { name, phase: Phase::new(Stage::Scripts, 0), source: crate::script_modules::part_source(graph.source, subject), file: name });
+            let source = names.script_module_source(graph.source, subject).map_err(EngineCheckError::ScriptClosure)?;
+            planned.push(Planned { name, phase: Phase::new(Stage::Scripts, 0), source, file: name });
             self.reads.push((name, reads_only(&[])));
         }
         // The runs: each one's unit, side, package and the `Script` runs its `links` closure
