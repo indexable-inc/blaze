@@ -2060,7 +2060,7 @@ fn name_about<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, spell: &Spelling<'
     let Some(lib) = r.keys.library_in(r.names, adt) else {
         return format!("about {unspelled:?} (a name the body does not spell, in {} which is no library item)", item_shown(r, adt));
     };
-    match super::spell::spell_in_item(r.names, lib, n) {
+    match super::spell::spell_in_item(r.names, lib, n, r.store.work_alloc()) {
         Ok(text) => format!("about `{text}`"),
         Err(why) => format!("about {unspelled:?} (a name neither the body nor {}'s head spells: {why:?})", item_shown(r, adt)),
     }
