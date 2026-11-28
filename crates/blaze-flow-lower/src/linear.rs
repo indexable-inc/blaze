@@ -175,6 +175,9 @@ pub enum LinearKind {
     InAsyncBlock,
     /// Read from a `const` or `static` (a copy of a marked value).
     FromConst,
+    /// A marked type that is `Copy` (linear.md "Copy"): every read of it makes a second value
+    /// that must be ended, where no move is, so "ended once" means nothing for it.
+    CopyMarked,
 }
 
 /// One finding, at an item-relative range.
@@ -424,18 +427,68 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
     }
 }
 
-/// The check of one body: the owner's flow (or an `async fn`'s root block's), then the flow of
-/// each closure that names a marked value (rule 8, the module doc); a marked value named inside
-/// a nested async block or an `async` closure is refused by kind. `show`: each flow checked
-/// writes its rows there, and its bits after each statement ([`Pass::show_rows`]).
+/// A body lowered for the check ([`prepare_linear`]): each flow it checks (the owner's, then
+/// each closure's that names a marked value) and the gate's findings.
+struct Prepared<'b, 'c, F: Facts, A: Allocator + Copy> {
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    facts: &'b F,
+    flows: Vec<Checkable<'b, 'c, F, A>, A>,
+    /// The gate's findings (`InAsyncBlock`, `FromConst`).
+    gate: Vec<LinearFinding, A>,
+    /// Per closure of the body, by ordinal, each by-value capture's type ([`Types::caps`]).
+    caps: Vec<(u32, PTy), A>,
+}
+
+/// One flow of a [`Prepared`] body.
+struct Checkable<'b, 'c, F: Facts, A: Allocator + Copy> {
+    lower: blaze_own::Box<crate::Lower<'b, 'c, F, A, crate::one_call::Production>, A>,
+    flow: Flow<A>,
+    hooks: Hooks<A>,
+    /// `None`: the owner's; `Some((e, kind))`: closure `e`'s, of the kind the type check
+    /// settled.
+    of: Option<(ExprId, ClosureKind)>,
+}
+
+/// What [`prepare_linear`] made.
+enum Prepare<P> {
+    /// No type of the body holds a marked value: nothing to check, nothing lowered.
+    NoLinear,
+    Ready(P),
+}
+
+/// The check of one body: [`prepare_linear`] (the gate, then each flow lowered), then
+/// [`check_prepared`] (each flow checked to its end). `lin` answers for every ADT the body's
+/// types reach, behind references included (front2 borrow_linear.rs gathers them): a place row
+/// the lowering made, an auto-deref copy `*r` into an owned temporary among them, has a type
+/// whose ADTs are in owned or pointee positions of an expression's or pattern's type. One
+/// asked past that is [`NotChecked::Fact`], never an answer. `show`: each flow checked writes
+/// its rows there, and its bits after each statement ([`Pass::show_rows`]).
 pub fn check_linear<A: Allocator + Copy, F: Facts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     facts: &F,
     lin: &dyn LinearFacts,
-    mut show: Option<&mut dyn core::fmt::Write>,
+    show: Option<&mut dyn core::fmt::Write>,
     alloc: A,
 ) -> Result<LinearOutcome<A>, NotChecked> {
+    match prepare_linear(body, ck, facts, lin, alloc)? {
+        Prepare::NoLinear => Ok(LinearOutcome::NoLinear),
+        Prepare::Ready(p) => check_prepared(p, lin, show, alloc),
+    }
+}
+
+/// The first half of the check of one body: the gate over its expression and pattern types,
+/// then the owner's flow (or an `async fn`'s root block's) and the flow of each closure that
+/// names a marked value (rule 8, the module doc) lowered with their tables kept. A marked value
+/// named inside a nested async block or an `async` closure is the gate's finding by kind.
+fn prepare_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    facts: &'b F,
+    lin: &dyn LinearFacts,
+    alloc: A,
+) -> Result<Prepare<Prepared<'b, 'c, F, A>>, NotChecked> {
     // Each closure's by-value captures, by ordinal: what its type holds in the owner.
     let closures = ck.closures.column::<0>();
     let mut caps: Vec<(u32, PTy), A> = Vec::new_in(alloc);
@@ -537,7 +590,7 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
         return Err(TY_BOUND);
     }
     if !any {
-        return Ok(LinearOutcome::NoLinear);
+        return Ok(Prepare::NoLinear);
     }
     // The body lowered again, its tables kept (the same lowering the borrow check ran); an
     // `async fn`'s root block as borrows.rs lowers it (coroutine.rs `lower_async`).
@@ -557,11 +610,9 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
     let Some(hooks) = l.lin.take() else {
         return Err(NotChecked::Bound { what: "the lowering's linearity tables (not kept)", limit: 0 });
     };
-    // A `#[blaze::consumes]` owner's parameters are not linear in it.
-    let args_live = !lin.owner_consumes();
-    check_flow(&flow, &hooks, &*l, &mut types, args_live, &mut out, show.as_deref_mut(), None, alloc)?;
-    // Each closure that names a marked value, as its own flow (rule 8). Its arguments (the
-    // captures it owns, then its parameters) are live on entry, whatever the owner is.
+    let mut flows: Vec<Checkable<'b, 'c, F, A>, A> = Vec::new_in(alloc);
+    flows.push(Checkable { lower: l, flow, hooks, of: None });
+    // Each closure that names a marked value, lowered as its own flow (rule 8).
     for j in 0..nested.len() {
         let (lo, hi, ce, is_async) = nested[j];
         if is_async || !wanted[j] {
@@ -574,26 +625,92 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
         let malformed = NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, ce) });
         let Some(row) = closures.iter().position(|&c| c == ce) else { return Err(malformed) };
         let Some(&kind) = ck.closures.column::<1>().get(row) else { return Err(malformed) };
-        // An `Fn`/`FnMut` closure's by-value capture: its body reaches it through `&self` and
-        // cannot move it out (E0507), so only the closure value's drop ends it.
-        if kind != ClosureKind::FnOnce {
-            for f in ck.env_fields_by::<blaze_typeck::Places>(ce) {
-                if f.how != CaptureKind::ByValue {
-                    continue;
-                }
-                let Some(t) = f.place_ty(ck) else { return Err(malformed) };
-                types.here = MetAt::Range { lo, hi };
-                let bits = types.holds(t);
-                if bits != 0 {
-                    out.push(LinearFinding { lo, hi, kind: LinearKind::HeldByFnClosure, must_handle: bits & L == 0 });
-                }
-            }
-        }
         let (mut cl, cflow) = crate::closure::lower_closure_linear(body, ck, ce, facts, alloc).map_err(NotChecked::Lowering)?;
         let Some(ch) = cl.lin.take() else {
             return Err(NotChecked::Bound { what: "the closure lowering's linearity tables (not kept)", limit: 0 });
         };
-        check_flow(&cflow, &ch, &*cl, &mut types, true, &mut out, show.as_deref_mut(), Some(ce), alloc)?;
+        flows.push(Checkable { lower: cl, flow: cflow, hooks: ch, of: Some((ce, kind)) });
+    }
+    if let Some(why) = types.unread_refusal() {
+        return Err(why);
+    }
+    if types.bound {
+        return Err(TY_BOUND);
+    }
+    let caps = types.caps;
+    Ok(Prepare::Ready(Prepared { body, ck, facts, flows, gate: out, caps }))
+}
+
+/// The second half of the check of one body ([`prepare_linear`] made `p`): each flow checked to
+/// its end, its arguments live on entry (a closure's always; the owner's unless it is
+/// `#[blaze::consumes]`). Also:
+/// - an `Fn`/`FnMut` closure's by-value marked capture: [`LinearKind::HeldByFnClosure`];
+/// - an expression or pattern of a marked type that is `Copy` ([`LinearKind::CopyMarked`]),
+///   once per type, at its first one.
+fn check_prepared<F: Facts, A: Allocator + Copy>(
+    p: Prepared<'_, '_, F, A>,
+    lin: &dyn LinearFacts,
+    mut show: Option<&mut dyn core::fmt::Write>,
+    alloc: A,
+) -> Result<LinearOutcome<A>, NotChecked> {
+    let (body, ck) = (p.body, p.ck);
+    let mut types = Types {
+        tys: ck.types.view(),
+        lin,
+        memo: Vec::new_in(alloc),
+        unread: None,
+        here: MetAt::Range { lo: 0, hi: 0 },
+        bound: false,
+        owner: body.owner,
+        caps: p.caps,
+    };
+    let mut out = p.gate;
+    // A marked type that is `Copy`: a copy is a second value that must be ended, made where no
+    // move is (linear.md "Copy"), so no flow can hold it to one end.
+    let mut copied: Vec<ItemKey, A> = Vec::new_in(alloc);
+    let sites = ck.expr_ty.iter().zip(body.expr_ranges.iter()).chain(ck.pat_ty.iter().zip(body.pat_ranges.iter()));
+    for (&t, r) in sites {
+        let Ok(PNode::Adt(k, _)) = types.tys.node(t) else { continue };
+        if copied.contains(&k) {
+            continue;
+        }
+        types.here = MetAt::Range { lo: r.start, hi: r.end };
+        let own = types.own(t);
+        if own != 0 && p.facts.adt(k).is_some_and(|a| a.copy) {
+            copied.push(k);
+            out.push(LinearFinding { lo: r.start, hi: r.end, kind: LinearKind::CopyMarked, must_handle: own & L == 0 });
+        }
+    }
+    for c in p.flows.iter() {
+        let args_live = match c.of {
+            // A `#[blaze::consumes]` owner's parameters are not linear in it.
+            None => !lin.owner_consumes(),
+            // A closure's arguments (the captures it owns, then its parameters) are live on
+            // entry, whatever the owner is.
+            Some((ce, kind)) => {
+                // An `Fn`/`FnMut` closure's by-value capture: its body reaches it through `&self`
+                // and cannot move it out (E0507), so only the closure value's drop ends it.
+                if kind != ClosureKind::FnOnce {
+                    let r = body.expr_ranges.get(ce.ix()).copied().unwrap_or_default();
+                    for f in ck.env_fields_by::<blaze_typeck::Places>(ce) {
+                        if f.how != CaptureKind::ByValue {
+                            continue;
+                        }
+                        let Some(t) = f.place_ty(ck) else {
+                            return Err(NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, ce) }));
+                        };
+                        types.here = MetAt::Range { lo: r.start, hi: r.end };
+                        let bits = types.holds(t);
+                        if bits != 0 {
+                            out.push(LinearFinding { lo: r.start, hi: r.end, kind: LinearKind::HeldByFnClosure, must_handle: bits & L == 0 });
+                        }
+                    }
+                }
+                true
+            }
+        };
+        let of = c.of.map(|(e, _)| e);
+        check_flow(&c.flow, &c.hooks, &*c.lower, &mut types, args_live, &mut out, show.as_deref_mut(), of, alloc)?;
     }
     if let Some(why) = types.unread_refusal() {
         return Err(why);
@@ -1114,11 +1231,28 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             }
             Some(Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Path(_)) => {
                 let Some((adt, v, list)) = self.ctor_fields(p) else { return };
-                if !self.types.adt(adt).is_some_and(|a| a.is_enum) {
+                let Some(a) = self.types.adt(adt) else { return };
+                if a.boxed {
                     return;
                 }
-                if list.iter().all(|&(_, sp)| irrefutable(body, sp)) {
-                    out.push(EdgeFact::Not { at: on, v });
+                let mut refutable = list.iter().filter(|&&(_, sp)| !irrefutable(body, sp));
+                match (refutable.next(), refutable.next()) {
+                    // `V(..)` failed: the row is not `V`.
+                    (None, _) => {
+                        if a.is_enum {
+                            out.push(EdgeFact::Not { at: on, v });
+                        }
+                    }
+                    // `V(.., p, ..)` with one refutable field failed: if the row is `V`, that
+                    // field did not match `p` (facts under `V`'s `Downcast` row hold of nothing
+                    // when the row is another variant, whose rows hold nothing).
+                    (Some(&(f, sp)), None) => {
+                        let base = if a.is_enum { self.child(on, Proj::Downcast(v)) } else { Some(on) };
+                        if let Some(c) = base.and_then(|b| self.child(b, Proj::Field(f))) {
+                            self.not_facts(c, sp, depth + 1, out);
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}

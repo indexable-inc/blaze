@@ -33,7 +33,12 @@
 //!   `marked_generic` (accepted): their own test, red until blaze-lower keeps a generic
 //!   parameter's attributes (`#[blaze::linear] T`); today a marked value moved into any call is
 //!   taken as consumed.
-//! - ADTs behind references (not gathered, so not asked): `field_behind_ref`,
+//! - `Copy`: `copy_marked` (`CopyMarked`) / `moved_marked` (accepted).
+//! - fall-through arms: `fall_through_narrowed` (accepted) / `fall_through_holds` (`linear`),
+//!   `fall_through_error` (`must_handle`).
+//! - a copy out from behind a reference: `copied_from_behind_ref`, `copied_owned` (accepted) /
+//!   `copied_from_behind_ref_dropped` (a finding, checked to the end).
+//! - ADTs behind references (made where they can be, never asked by a row behind one): `field_behind_ref`,
 //!   `tuple_field_behind_ref`, `field_behind_two_refs`, `library_adt_behind_ref`,
 //!   `write_behind_ref` (accepted) / `field_owned` (control, owned) /
 //!   `field_behind_ref_dropped`, `error_written_behind_ref` (findings, checked to the end);
@@ -411,10 +416,114 @@ fn error_written_behind_ref(slot: &mut Option<E>) {
     *slot = Some(E::NotFound);
 }
 
+#[blaze::must_handle]
+pub enum CopyErr {
+    A,
+}
+
+impl Clone for CopyErr {
+    fn clone(&self) -> CopyErr {
+        *self
+    }
+}
+
+impl Copy for CopyErr {}
+
+fn copy_marked() -> Result<(), CopyErr> {
+    return Err(CopyErr::A);
+}
+
+fn moved_marked() -> Result<(), E> {
+    return Err(E::NotFound);
+}
+
+#[blaze::linear]
+pub struct Claim {
+    id: u32,
+}
+
+impl Claim {
+    #[blaze::consumes]
+    pub fn publish(self) {
+        let Claim { id: _ } = self;
+    }
+}
+
+pub enum Claimed {
+    Done { value: u8 },
+    Mine(Claim),
+    Idle,
+}
+
+fn claim() -> Result<Claimed, u8> {
+    Ok(Claimed::Idle)
+}
+
+fn fall_through_narrowed() -> Option<u8> {
+    match claim() {
+        Ok(Claimed::Done { value }) => Some(value),
+        Ok(Claimed::Mine(c)) => {
+            c.publish();
+            None
+        }
+        _ => None,
+    }
+}
+
+fn fall_through_holds() -> Option<u8> {
+    match claim() {
+        Ok(Claimed::Done { value }) => Some(value),
+        _ => None,
+    }
+}
+
+fn fall_through_error(r: Result<u8, E>) -> u8 {
+    match r {
+        Err(E::NotFound) => 0,
+        Ok(n) => n,
+        _ => 1,
+    }
+}
+
+pub enum Rk<'m> {
+    A(&'m [u8]),
+    B(u32),
+}
+
+impl Clone for Rk<'_> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl Copy for Rk<'_> {}
+
+impl Rk<'_> {
+    fn n(self) -> usize {
+        0
+    }
+}
+
+fn copied_from_behind_ref(r: &Rk<'_>) -> Result<usize, E> {
+    let v = f()?;
+    Ok(r.n() + v as usize)
+}
+
+fn copied_owned(r: Rk<'_>) -> Result<usize, E> {
+    let v = f()?;
+    Ok(r.n() + v as usize)
+}
+
+fn copied_from_behind_ref_dropped(r: &Rk<'_>) -> usize {
+    let _ = f();
+    r.n()
+}
+
 fn main() {}
 "#;
 
-type Verdict = (Vec<&'static str>, Option<BorrowRefused>);
+/// Each finding's code, the refusal, and each finding's text.
+type Verdict = (Vec<&'static str>, Option<BorrowRefused>, Vec<&'static str>);
 
 fn verdicts(names_wanted: &[&str]) -> Vec<(String, Verdict)> {
     let heap = blaze_own::testing::heap();
@@ -444,7 +553,8 @@ fn verdicts(names_wanted: &[&str]) -> Vec<(String, Verdict)> {
         assert!(types.is_clean(), "{name}'s types: {types:?}");
         let codes: Vec<&'static str> = borrows.findings.iter().map(|d| d.code).collect();
         std::println!("{name}: codes {codes:?}, refused {:?}", borrows.refused.as_ref().map(|r| std::format!("{r}")));
-        out.push((name.to_owned(), (codes, borrows.refused)));
+        let texts: Vec<&'static str> = borrows.findings.iter().map(|d| d.text).collect();
+        out.push((name.to_owned(), (codes, borrows.refused, texts)));
     }
     out
 }
@@ -454,7 +564,7 @@ fn of<'r>(rows: &'r [(String, Verdict)], n: &str) -> &'r Verdict {
 }
 
 fn accepted(rows: &[(String, Verdict)], n: &str) {
-    let (codes, refused) = of(rows, n);
+    let (codes, refused, _) = of(rows, n);
     assert!(
         !codes.contains(&"linear") && !codes.contains(&"must_handle") && refused.is_none(),
         "ACCEPTED `{n}`: no linearity finding and checked to its end: {codes:?} {refused:?}"
@@ -462,8 +572,15 @@ fn accepted(rows: &[(String, Verdict)], n: &str) {
 }
 
 fn refused_by(rows: &[(String, Verdict)], n: &str, code: &str) {
-    let (codes, refused) = of(rows, n);
+    let (codes, refused, _) = of(rows, n);
     assert!(codes.contains(&code), "REFUSED `{n}`: a `{code}` finding: {codes:?} {refused:?}");
+}
+
+/// A finding whose text says `says`, and checked to its end.
+fn found_saying(rows: &[(String, Verdict)], n: &str, says: &str) {
+    let (codes, refused, texts) = of(rows, n);
+    assert!(texts.iter().any(|t| t.contains(says)), "`{n}`: a finding saying {says:?}: {codes:?} {texts:?}");
+    assert!(refused.is_none(), "`{n}`: checked to its end, not refused: {refused:?}");
 }
 
 #[test]
@@ -560,18 +677,20 @@ fn a_split_temporary_holds_only_what_its_rows_do() {
 #[test]
 fn a_program_with_no_mark_is_unchanged() {
     let rows = verdicts(&["plain"]);
-    let (codes, refused) = of(&rows, "plain");
+    let (codes, refused, _) = of(&rows, "plain");
     assert!(codes.is_empty() && refused.is_none(), "`plain`: no finding, not refused: {codes:?} {refused:?}");
 }
 
 /// An ADT reached only behind a reference (`*s` of `s.n` with `s: &Store`, `*k` of `k.0`, two
-/// derefs `h.store.n`, core's `Option` behind `&Option<u32>`) is not gathered by the summaries
-/// (owned positions only) and must not be asked: before linear.rs `Pass::is_struct` returned
+/// derefs `h.store.n`, core's `Option` behind `&Option<u32>`) is made by the summaries where it
+/// can be, but a row behind a reference must not ask it (one that cannot be made has no
+/// answer): before linear.rs `Pass::is_struct` returned
 /// `false` for a row behind a reference, laying out the masks of `*s`'s field rows asked
 /// `Store`, and every such body naming a marked type was "borrows not checked:
 /// [Unmade/NoRow] .. an ADT the linearity check reads" (250 bodies of blaze's own tree,
-/// check-13). Removing the `if self.deref[p.index()]` guard turns the accepted ones into
-/// `LinearUngathered` refusals naming `linear::Store` / `linear::Id`. Controls:
+/// check-13). Since 2026-11-28 `Store` and `Id` are made behind the reference too (D3), so the
+/// `if self.deref[p.index()]` guard's control is a pointee the store cannot make (with the guard
+/// removed, a `LinearUngathered` refusal naming it). Controls:
 /// `field_owned` (the same body with `Store` owned: gathered, accepted before and after);
 /// `field_behind_ref_dropped` (the shape still checked to its end: its dropped error is a
 /// finding); `error_written_behind_ref` (a write behind a reference still asks its pointee,
@@ -593,7 +712,7 @@ fn adts_behind_references_are_not_asked() {
     }
     for n in ["field_behind_ref_dropped", "error_written_behind_ref"] {
         refused_by(&rows, n, "must_handle");
-        let (_, refused) = of(&rows, n);
+        let (_, refused, _) = of(&rows, n);
         assert!(refused.is_none(), "`{n}`: checked to its end, not refused: {refused:?}");
     }
 }
@@ -614,6 +733,46 @@ fn an_ungathered_adt_is_named_by_path() {
     let row = BorrowRefused::LinearUngathered { adt: blaze_typeck::ItemKey(7), path, at: MetAt::Row { local: 4 } };
     assert!(format!("{row}").contains("met laying out the rows of local 4"), "{row}");
     assert_eq!(row.range(), None);
+}
+
+/// D1: a marked type that is `Copy` is its own finding (`CopyMarked`), at its first expression:
+/// `Err(CopyErr::A)` copies, so the moved-from temporary is a second error. Control:
+/// `moved_marked` (the same with the non-`Copy` `E`: the value moves into the `Err`, accepted).
+/// Removing `impl Copy for CopyErr {}` makes `copy_marked` accepted.
+#[test]
+fn a_copy_marked_type_is_refused() {
+    let rows = verdicts(&["copy_marked", "moved_marked"]);
+    found_saying(&rows, "copy_marked", "type is `Copy`");
+    accepted(&rows, "moved_marked");
+}
+
+/// D2: a failed arm `V(.., p, ..)` with one refutable field proves, under `V`, that the field is
+/// not `p` (linear.rs `Pass::not_facts`), so the fall-through `_` holds only the variants no
+/// arm above named: `fall_through_narrowed` (`Claimed::Mine`'s linear `Claim` handled in its
+/// arm, the rest hold nothing) accepted / CONTROLS `fall_through_holds` (`Mine` reaches `_`: a
+/// `linear` finding) and `fall_through_error` (a must-handle error reaching `_` is still
+/// dropped there: `_` proves no variant of an error handled, only that it is not the ones above).
+#[test]
+fn a_fall_through_arm_holds_only_what_is_left() {
+    let rows = verdicts(&["fall_through_narrowed", "fall_through_holds", "fall_through_error"]);
+    accepted(&rows, "fall_through_narrowed");
+    refused_by(&rows, "fall_through_holds", "linear");
+    refused_by(&rows, "fall_through_error", "must_handle");
+}
+
+/// D3: `r.n()` with `n(self)` copies `*r` (a `Copy` ADT reached only behind `&`) into an owned
+/// temporary, whose row asks `Rk`: borrow_linear.rs `summaries` makes the ADTs behind
+/// references too (they refuse nothing until asked). `copied_from_behind_ref` accepted (was
+/// `LinearUngathered` naming `linear::Rk`; removing the "behind a reference" pass of
+/// `summaries` brings that back) / CONTROLS `copied_owned` (owned: gathered before and after)
+/// and `copied_from_behind_ref_dropped` (the same shape still checked to its end: its dropped
+/// error is a finding, not a refusal).
+#[test]
+fn a_copy_out_from_behind_a_reference_is_gathered() {
+    let rows = verdicts(&["copied_from_behind_ref", "copied_owned", "copied_from_behind_ref_dropped"]);
+    accepted(&rows, "copied_from_behind_ref");
+    accepted(&rows, "copied_owned");
+    found_saying(&rows, "copied_from_behind_ref_dropped", "a must-handle error is dropped here");
 }
 
 #[test]

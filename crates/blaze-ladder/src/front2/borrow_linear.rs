@@ -26,10 +26,15 @@
 //! unmarked (rule 4: a program with no mark builds as before; the hole is a mark hidden behind
 //! an ADT the store cannot make).
 //!
-//! **Asked past the gathering.** The check asks only about ADTs in owned positions of the
-//! body's types and of the gathered ADTs' fields (a row behind a reference, `*self` of
-//! `self.field`, is not asked: linear.rs `Pass::is_struct`). One it asks about that was not
-//! gathered is [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
+//! **Behind references.** Once the owned ADTs carry a mark, the ADTs reached only behind a
+//! reference or a pointer (of the body's types and the gathered ADTs' fields) are made too, where
+//! they can be: a row behind a reference is never asked (`*self` of `self.field`: linear.rs
+//! `Pass::is_struct`), but the lowering copies a `Copy` value out from behind one into an owned
+//! temporary (`r.n()` with `n(self)`, the auto-deref copy `*r`), and that row asks its type.
+//! One whose head cannot be made has no answer and refuses nothing until it is asked.
+//!
+//! **Asked past the gathering.** One the check asks about that has no answer is
+//! [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
 
 use blaze_flow_lower::linear::{Callee, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts, LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear};
 use blaze_own::{AVec, Alloc};
@@ -125,8 +130,9 @@ impl LinearFacts for Summaries<'_> {
     }
 }
 
-/// The ADT keys `t` names in owned positions, pushed onto `out` once each.
-fn adts_in(tys: tc::PTys<'_>, t: tc::PTy, stack: &mut AVec<'_, tc::PTy>, out: &mut AVec<'_, tc::ItemKey>, steps: &mut usize) -> Result<(), ()> {
+/// The ADT keys `t` names in owned positions (`through`: behind references and pointers too),
+/// pushed onto `out` once each.
+fn adts_in(tys: tc::PTys<'_>, t: tc::PTy, through: bool, stack: &mut AVec<'_, tc::PTy>, out: &mut AVec<'_, tc::ItemKey>, steps: &mut usize) -> Result<(), ()> {
     stack.clear();
     stack.push(t);
     while let Some(t) = stack.pop() {
@@ -143,6 +149,7 @@ fn adts_in(tys: tc::PTys<'_>, t: tc::PTy, stack: &mut AVec<'_, tc::PTy>, out: &m
             }
             Ok(tc::PNode::Tuple(l) | tc::PNode::Record(_, l)) => stack.extend_from_slice(tys.list(l).map_err(|_| ())?),
             Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => stack.push(e),
+            Ok(tc::PNode::Ref(_, e) | tc::PNode::Ptr(_, e)) if through => stack.push(e),
             Ok(_) => {}
             Err(_) => return Err(()),
         }
@@ -164,7 +171,8 @@ fn ty_holds(s: &Summaries<'_>, tys: tc::PTys<'_>, t: tc::PTy, depth: u32, unknow
         }
         Ok(tc::PNode::Param(_)) => *unknown = true,
         Ok(tc::PNode::Adt(k, args)) => {
-            let Some(n) = s.node(k) else {
+            // Not reached, or its head not made: no answer, never "holds nothing".
+            let Some(n) = s.node(k).filter(|n| n.variants.is_some()) else {
                 *unknown = true;
                 return h;
             };
@@ -202,8 +210,10 @@ fn holds_digest(h: &mut StableHasher, x: Holds) {
     h.u64(x.args_m);
 }
 
-/// The summaries of every ADT the body reaches and its callees' kinds. `Err`: a fact not read
-/// (the body is not checked). `Ok(None)`: the body names no marked type at all.
+/// The summaries of every ADT the body reaches and its callees' kinds: the ADTs of its
+/// expression and pattern types, made and summarised. `Err`: a fact not read (the body is not
+/// checked). `Ok(None)`: the body names no marked type at all (its reads filed). The check's
+/// place rows add theirs later ([`check_body`], `Prepared::cover`).
 fn summaries<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'n>,
@@ -211,166 +221,270 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     langs: BorrowLangs,
     reads: &mut AVec<'a, Read>,
     alloc: Alloc<'a>,
-) -> Result<Option<Summaries<'a>>, FactUnread> {
-    let mut keys: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-    let mut stack: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-    let mut steps = 0usize;
-    let walk_bound = FactUnread::Bound { item: body.owner, what: "the linearity check's walk of the body's types", most: MOST_STEPS as u32 };
-    {
-        let tys = done.types.view();
-        for &t in done.expr_ty.iter().chain(done.pat_ty.iter()) {
-            adts_in(tys, t, &mut stack, &mut keys, &mut steps).map_err(|()| walk_bound)?;
-        }
-    }
-    let mut s = Summaries {
-        nodes: AVec::new_in(alloc),
-        index: AVec::new_in(alloc),
-        variants: AVec::new_in(alloc),
-        fields: AVec::new_in(alloc),
-        callees: AVec::new_in(alloc),
-        consumes: false,
+) -> Result<Option<Gather<'a>>, FactUnread> {
+    let mut g = Gather {
+        s: Summaries {
+            nodes: AVec::new_in(alloc),
+            index: AVec::new_in(alloc),
+            variants: AVec::new_in(alloc),
+            fields: AVec::new_in(alloc),
+            callees: AVec::new_in(alloc),
+            consumes: false,
+        },
+        keys: AVec::new_in(alloc),
+        stack: AVec::new_in(alloc),
+        steps: 0,
+        cursor: 0,
+        any_mark: false,
+        unmade: None,
+        soft_from: usize::MAX,
+        owner: body.owner,
     };
-    let mut unmade: Option<FactUnread> = None;
-    let mut any_mark = false;
-    let mut cursor = 0usize;
-    while let Some(&key) = keys.get(cursor) {
-        cursor += 1;
-        if keys.len() > MOST_ADTS {
-            return Err(FactUnread::Bound { item: body.owner, what: "the ADTs the linearity check reaches", most: MOST_ADTS as u32 });
-        }
-        if !r.store.adts.contains_key(&key) {
-            let made = match r.keys.library_in(r.names, key) {
-                Some(lib) => super::ensure_fact(r, key, Want::Adt(lib), "an ADT the linearity check reaches"),
-                None => Err(FactUnread::Unmade { item: key, why: AdtUnmade::NoLibraryKey, what: "an ADT the linearity check reaches" }),
-            };
-            if let Err(why) = made {
-                if unmade.is_none() {
-                    unmade = Some(why);
-                }
-                s.nodes.push(Node { key, adt: unmarked(), variants: None, inert: true });
-                continue;
-            }
-        }
-        let Some(row) = r.store.adts.get(&key) else {
-            if unmade.is_none() {
-                unmade = Some(FactUnread::Unmade { item: key, why: AdtUnmade::NoRow, what: "an ADT the linearity check reaches" });
-            }
-            s.nodes.push(Node { key, adt: unmarked(), variants: None, inert: true });
-            continue;
-        };
-        let marks = row.linear;
-        let mark = if marks.linear() {
-            Mark::Linear
-        } else if marks.must_handle() {
-            Mark::MustHandle
-        } else {
-            Mark::None
-        };
-        any_mark |= mark != Mark::None || marks.holds();
-        let boxed = langs.owned_box == Some(key);
-        let inert = row.kind == tc::AdtKind::Union || langs.manually_drop == Some(key) || langs.phantom_data == Some(key);
-        let is_enum = row.kind == tc::AdtKind::Enum;
-        let start = s.variants.len() as u32;
-        let field_start = s.fields.len() as u32;
-        for v in row.variants.iter() {
-            let Some(fs) = row.fields.get(v.fields.range()) else {
-                return Err(FactUnread::Malformed { item: key, what: "a variant's fields, past the ADT's field rows (the linearity summaries)" });
-            };
-            s.variants.push((s.fields.len() as u32, fs.len() as u32));
-            for f in fs {
-                s.fields.push((f.ty, Holds::default()));
-            }
-        }
-        let variants = (start, row.variants.len() as u32);
-        let holds = if boxed { Holds { fixed: 0, args: 1, args_m: 1 } } else { Holds::default() };
-        let adt = LinearAdt { mark, holds, is_enum, variants: variants.1, boxed, holder: marks.holds() };
-        s.nodes.push(Node { key, adt, variants: Some(variants), inert });
-        if inert || boxed {
-            // `Box`'s argument is reached through the body's own types; its fields are not.
-            continue;
-        }
-        let tys = r.store.tys.view();
-        for i in field_start..s.fields.len() as u32 {
-            let t = s.fields[i as usize].0;
-            adts_in(tys, t, &mut stack, &mut keys, &mut steps).map_err(|()| walk_bound)?;
-        }
+    // Each distinct type once: the walk's step bound counts types, not their uses.
+    let mut seen: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+    seen.extend(done.expr_ty.iter().chain(done.pat_ty.iter()).copied());
+    seen.sort_unstable();
+    seen.dedup();
+    let tys = done.types.view();
+    for &t in seen.iter() {
+        g.reach(tys, t)?;
     }
-    if !any_mark {
+    g.make(r, langs)?;
+    if !g.any_mark {
         // Read all the same: a mark added to any reached ADT changes its answer (rule 21).
-        file_reads(&s, reads);
+        file_reads(&g.s, reads);
         return Ok(None);
     }
-    if let Some(why) = unmade {
+    if let Some(why) = g.unmade.take() {
         return Err(why);
     }
-    for (i, n) in s.nodes.iter().enumerate() {
-        s.index.push((n.key, i as u32));
-    }
-    s.index.sort_unstable_by_key(|&(k, _)| k);
-    // The least fixed point: every summary starts holding nothing, and each round adds what
-    // its fields hold under the last round's summaries.
-    let tys = r.store.tys.view();
-    let mut unknown = false;
-    let mut rounds = 0usize;
-    loop {
-        rounds += 1;
-        if rounds > MOST_ROUNDS {
-            return Err(FactUnread::Bound { item: body.owner, what: "the rounds of the linearity summaries' fixed point", most: MOST_ROUNDS as u32 });
-        }
-        let mut changed = false;
-        for i in 0..s.nodes.len() {
-            let n = &s.nodes[i];
-            let Some((vs, vn)) = n.variants else { continue };
-            if n.inert || n.adt.boxed {
-                continue;
-            }
-            let is_struct = !n.adt.is_enum;
-            let mut whole = if n.adt.holder { Holds::ALL_ARGS } else { Holds::default() };
-            for v in vs..vs + vn {
-                let (fs, fnn) = s.variants[v as usize];
-                for f in fs..fs + fnn {
-                    let t = s.fields[f as usize].0;
-                    let mut h = ty_holds(&s, tys, t, 0, &mut unknown);
-                    if is_struct {
-                        h = h.without_must_handle();
-                    }
-                    let old = s.fields[f as usize].1;
-                    let new = old.union(h);
-                    if new != old {
-                        s.fields[f as usize].1 = new;
-                        changed = true;
-                    }
-                    whole = whole.union(new);
-                }
-            }
-            let old = s.nodes[i].adt.holds;
-            let new = old.union(whole);
-            if new != old {
-                s.nodes[i].adt.holds = new;
-                changed = true;
-            }
-        }
-        if !changed {
+    // Then the ADTs reached only behind a reference or a pointer (`R` of `r: &R`), each made
+    // where it can be: the lowering copies one out into an owned temporary (`r.n()` with
+    // `n(self)` and `R: Copy`), and that row asks it. One whose head cannot be made, or past
+    // the bounds, has no answer: asked, it is `LinearUngathered` by name; never asked (a row
+    // behind a reference is not), it refuses nothing (it costs its making and its read row).
+    g.soft_from = g.keys.len();
+    let mut within = true;
+    for &t in seen.iter() {
+        if g.reach_through(tys, t).is_err() {
+            within = false;
             break;
         }
     }
-    if unknown {
-        return Err(FactUnread::Bound { item: body.owner, what: "a field type the linearity summaries could not read (a parameter past 64, a node, or nesting past 64)", most: 64 });
+    let store_tys = r.store.tys.view();
+    for i in 0..g.s.fields.len() {
+        if !within {
+            break;
+        }
+        let t = g.s.fields[i].0;
+        within = g.reach_through(store_tys, t).is_ok();
     }
-    file_reads(&s, reads);
-    s.consumes = r.store.fns.get(&body.owner).is_some_and(|f| f.qualifiers.consumes());
+    g.make(r, langs)?;
+    g.solve(r.store.tys.view())?;
+    file_reads(&g.s, reads);
+    g.s.consumes = r.store.fns.get(&body.owner).is_some_and(|f| f.qualifiers.consumes());
     let ok_variant = r.index.lang("Ok").map(checker_of);
     for &k in done.callees.column::<1>().iter() {
-        if s.callees.iter().any(|&(x, _)| x == k) {
+        if g.s.callees.iter().any(|&(x, _)| x == k) {
             continue;
         }
         let c = callee_kind(r, langs, ok_variant, k)?;
         if c != Callee::Plain {
-            s.callees.push((k, c));
+            g.s.callees.push((k, c));
         }
     }
-    s.callees.sort_unstable_by_key(|&(k, _)| k);
-    Ok(Some(s))
+    g.s.callees.sort_unstable_by_key(|&(k, _)| k);
+    Ok(Some(g))
+}
+
+/// One body's gathering: the ADTs reached so far (in owned positions), each made once and
+/// summarised, and the walk's state. Grown by [`Gather::reach`] then [`Gather::make`], solved
+/// by [`Gather::solve`]; its summaries answer the check ([`LinearFacts`]).
+struct Gather<'a> {
+    s: Summaries<'a>,
+    /// Every ADT reached, in order; `keys[i]` is `s.nodes[i]` once made.
+    keys: AVec<'a, tc::ItemKey>,
+    stack: AVec<'a, tc::PTy>,
+    steps: usize,
+    /// The first key not yet made.
+    cursor: usize,
+    /// A made ADT carries a mark (`#[blaze::holds]` included).
+    any_mark: bool,
+    /// The first reached ADT whose head was not made (an owned one's: those are asked).
+    unmade: Option<FactUnread>,
+    /// The keys from here on were reached only behind a reference or a pointer: made where
+    /// they can be, no answer where not (`summaries`); `usize::MAX` while none is.
+    soft_from: usize,
+    owner: tc::ItemKey,
+}
+
+impl<'a> Gather<'a> {
+    /// The ADTs in owned positions of `t` (a type of `tys`) reached.
+    fn reach(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), FactUnread> {
+        let owner = self.owner;
+        adts_in(tys, t, false, &mut self.stack, &mut self.keys, &mut self.steps)
+            .map_err(|()| FactUnread::Bound { item: owner, what: "the linearity check's walk of the body's types", most: MOST_STEPS as u32 })
+    }
+
+    /// The ADTs anywhere in `t`, behind references and pointers too, reached. `Err`: the walk's
+    /// bound (the ADTs it did not reach have no answer).
+    fn reach_through(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), ()> {
+        adts_in(tys, t, true, &mut self.stack, &mut self.keys, &mut self.steps)
+    }
+
+    /// Each reached ADT not yet made, made and summarised, its fields' ADTs reached in turn. An
+    /// owned one whose head cannot be made is a node with no answer, the first one kept in
+    /// `unmade`; one past `soft_from` is a node with no answer and nothing more, and past the
+    /// bounds the rest are not made (no answer either).
+    fn make<'n, S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, langs: BorrowLangs) -> Result<(), FactUnread> {
+        while let Some(&key) = self.keys.get(self.cursor) {
+            let soft = self.cursor >= self.soft_from;
+            self.cursor += 1;
+            if self.keys.len() > MOST_ADTS {
+                if soft {
+                    self.keys.truncate(self.cursor - 1);
+                    break;
+                }
+                return Err(FactUnread::Bound { item: self.owner, what: "the ADTs the linearity check reaches", most: MOST_ADTS as u32 });
+            }
+            if !r.store.adts.contains_key(&key) {
+                let made = match r.keys.library_in(r.names, key) {
+                    Some(lib) => super::ensure_fact(r, key, Want::Adt(lib), "an ADT the linearity check reaches"),
+                    None => Err(FactUnread::Unmade { item: key, why: AdtUnmade::NoLibraryKey, what: "an ADT the linearity check reaches" }),
+                };
+                if let Err(why) = made {
+                    if !soft && self.unmade.is_none() {
+                        self.unmade = Some(why);
+                    }
+                    self.s.nodes.push(Node { key, adt: unmarked(), variants: None, inert: true });
+                    continue;
+                }
+            }
+            let Some(row) = r.store.adts.get(&key) else {
+                if !soft && self.unmade.is_none() {
+                    self.unmade = Some(FactUnread::Unmade { item: key, why: AdtUnmade::NoRow, what: "an ADT the linearity check reaches" });
+                }
+                self.s.nodes.push(Node { key, adt: unmarked(), variants: None, inert: true });
+                continue;
+            };
+            let s = &mut self.s;
+            let marks = row.linear;
+            let mark = if marks.linear() {
+                Mark::Linear
+            } else if marks.must_handle() {
+                Mark::MustHandle
+            } else {
+                Mark::None
+            };
+            self.any_mark |= mark != Mark::None || marks.holds();
+            let boxed = langs.owned_box == Some(key);
+            let inert = row.kind == tc::AdtKind::Union || langs.manually_drop == Some(key) || langs.phantom_data == Some(key);
+            let is_enum = row.kind == tc::AdtKind::Enum;
+            let start = s.variants.len() as u32;
+            let field_start = s.fields.len() as u32;
+            for v in row.variants.iter() {
+                let Some(fs) = row.fields.get(v.fields.range()) else {
+                    return Err(FactUnread::Malformed { item: key, what: "a variant's fields, past the ADT's field rows (the linearity summaries)" });
+                };
+                s.variants.push((s.fields.len() as u32, fs.len() as u32));
+                for f in fs {
+                    s.fields.push((f.ty, Holds::default()));
+                }
+            }
+            let variants = (start, row.variants.len() as u32);
+            let holds = if boxed { Holds { fixed: 0, args: 1, args_m: 1 } } else { Holds::default() };
+            let adt = LinearAdt { mark, holds, is_enum, variants: variants.1, boxed, holder: marks.holds() };
+            s.nodes.push(Node { key, adt, variants: Some(variants), inert });
+            if inert || boxed {
+                // `Box`'s argument is reached through the body's own types; its fields are not.
+                continue;
+            }
+            let tys = r.store.tys.view();
+            for i in field_start..self.s.fields.len() as u32 {
+                let t = self.s.fields[i as usize].0;
+                if !soft {
+                    self.reach(tys, t)?;
+                } else if self.reach_through(tys, t).is_err() {
+                    // Past the walk's bound: the ADTs not reached have no answer.
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The index over every node made, then the least fixed point: every new summary starts
+    /// holding nothing, and each round adds what its fields hold under the last round's
+    /// summaries (a node solved before holds the same: its fields reach only nodes made with
+    /// it). `tys`: the store's table, where the fields' types are.
+    fn solve(&mut self, tys: tc::PTys<'_>) -> Result<(), FactUnread> {
+        let s = &mut self.s;
+        s.index.clear();
+        for (i, n) in s.nodes.iter().enumerate() {
+            s.index.push((n.key, i as u32));
+        }
+        s.index.sort_unstable_by_key(|&(k, _)| k);
+        let mut unknown = false;
+        let mut rounds = 0usize;
+        loop {
+            rounds += 1;
+            if rounds > MOST_ROUNDS {
+                return Err(FactUnread::Bound { item: self.owner, what: "the rounds of the linearity summaries' fixed point", most: MOST_ROUNDS as u32 });
+            }
+            let mut changed = false;
+            for i in 0..s.nodes.len() {
+                let n = &s.nodes[i];
+                let Some((vs, vn)) = n.variants else { continue };
+                if n.inert || n.adt.boxed {
+                    continue;
+                }
+                let is_struct = !n.adt.is_enum;
+                let mut whole = if n.adt.holder { Holds::ALL_ARGS } else { Holds::default() };
+                // A field of this node not read: the body's refusal for an owned node; for one
+                // reached only behind a reference, the node has no answer (asked, it is
+                // `LinearUngathered`), and the nodes that hold it lose theirs next round.
+                let mut here_unknown = false;
+                for v in vs..vs + vn {
+                    let (fs, fnn) = s.variants[v as usize];
+                    for f in fs..fs + fnn {
+                        let t = s.fields[f as usize].0;
+                        let mut h = ty_holds(s, tys, t, 0, &mut here_unknown);
+                        if is_struct {
+                            h = h.without_must_handle();
+                        }
+                        let old = s.fields[f as usize].1;
+                        let new = old.union(h);
+                        if new != old {
+                            s.fields[f as usize].1 = new;
+                            changed = true;
+                        }
+                        whole = whole.union(new);
+                    }
+                }
+                if here_unknown {
+                    if i >= self.soft_from {
+                        s.nodes[i].variants = None;
+                        changed = true;
+                        continue;
+                    }
+                    unknown = true;
+                }
+                let old = s.nodes[i].adt.holds;
+                let new = old.union(whole);
+                if new != old {
+                    s.nodes[i].adt.holds = new;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if unknown {
+            return Err(FactUnread::Bound { item: self.owner, what: "a field type the linearity summaries could not read (a parameter past 64, a node, or nesting past 64)", most: 64 });
+        }
+        Ok(())
+    }
 }
 
 /// One `BorrowAdt` read per reached ADT, detail [`LINEAR_DETAIL`]: its summary's digest, or no
@@ -480,6 +594,9 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
         (LinearKind::Discarded, _) => {
             "a must-handle error is dropped by a `Result` method that discards the `Err` (`ok`, `unwrap_or`, `unwrap_or_default`, `map_or`, `or`, `and`, or `unwrap_or_else`/`map_or_else` given no closure expression); propagate it or match it by variant"
         }
+        (LinearKind::CopyMarked, _) => {
+            "a linear or must-handle type is `Copy`: each read of it makes a second value, where nothing is moved, so no check can hold it to being ended once (`return Err(E::A)` leaves a copy behind); remove `Copy` (and a derived `Clone`, if nothing needs it) from the type's definition (linear.md \"Copy\")"
+        }
         (LinearKind::HeldByFnClosure, _) => {
             "a linear or must-handle value is captured by value into an `Fn`/`FnMut` closure: its body reaches the value through `&self` and cannot consume it, so the closure's drop drops it; move it in an `FnOnce` closure that consumes it, or capture it by reference (linear.md rule 8)"
         }
@@ -515,7 +632,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         return;
     }
     let s = match summaries(r, body, done, langs, reads, alloc) {
-        Ok(Some(s)) => s,
+        Ok(Some(g)) => g.s,
         Ok(None) => return,
         Err(why) => {
             if verdict.refused.is_none() {
@@ -551,8 +668,9 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
             None
         }
         Err(NotChecked::Lowering(refusal)) => Some(BorrowRefused::Lower(refusal)),
-        // Not a head the store failed to make (`summaries` refuses those before the check):
-        // an ADT asked past what was gathered, named by its path and where it was met.
+        // An ADT asked past what was gathered, or reached only behind a reference and not made
+        // (`summaries` refuses an owned one before the check), named by its path and where it
+        // was met.
         Err(NotChecked::Fact { adt, at }) => {
             use core::fmt::Write;
             let mut path = Words::EMPTY;

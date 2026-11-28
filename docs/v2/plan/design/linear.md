@@ -257,6 +257,16 @@ read list. The fixture `crates/blaze-real/extensions/a_linear.rs` expects a refu
      an `async` closure, is refused by kind (`InAsyncBlock`), a closure inside one included:
      the block's own flow, which made the closure's captures, is not checked.
 
+9. **Copy.** A `#[blaze::linear]` or `#[blaze::must_handle]` type must not be `Copy`. A copy is a
+   second value made where nothing moves (`return Err(E::A)` leaves the temporary it copied
+   from), so "ended exactly once" has no meaning for it. The type is refused, not its copies
+   tracked: tracking would make every read of the value a new obligation, which is no rule a
+   reader can follow. Built (2026-11-28, uncompiled) per body: the first expression or pattern
+   of such a type in a checked body is a `CopyMarked` finding, and the derived `clone`'s body
+   is one of them. The end design refuses it once at the definition (heads.rs, where the marks
+   are read; not built); no marked type in blaze's tree is `Copy` today (blaze-cas `ImageError`
+   lost its `Copy` on 2026-11-28).
+
 ## Design choice and prior art
 
 Admission is opt-in per parameter (`<#[blaze::linear] T>`), the `?Drop` / `~Copyable` shape. Every
@@ -309,7 +319,10 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
 
 - **Gate.** A body whose expression and pattern types reach no marked ADT through owned
   positions (fields, variants, tuple and array elements, `Box`) is not lowered again: cost one
-  type walk plus one `ensure_fact` per reached ADT.
+  type walk plus one `ensure_fact` per reached ADT. Past the gate, the ADTs reached only behind
+  a reference or a pointer are made too where they can be (a `Copy` value copied out of `*r`
+  into an owned temporary asks its type; one that cannot be made has no answer and refuses
+  only when asked, as `LinearUngathered`; 2026-11-28).
 - **Built.** A forward may-hold dataflow over place rows (own bits and a "rest" for unrowed
   parts): scope end, temporaries, overwrite (`Overwritten`), partial-move remains, `?` and every
   other early exit are drop points (rule 1); a move consumes (rule 2); `mem::forget`,
@@ -318,7 +331,12 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   is lowered as the borrow check lowers it and checked like any body, a linear value live at a
   `Suspend` refused and the cancel edge followed holding nothing (rule 5; 2026-11-28); a switch
   edge narrows by its whole pattern (nested variants, or-patterns, tuples, `x @ P`; a failed
-  unguarded arm rules its variant out at the element row of a tuple too); `#[blaze::consumes]` on the owner leaves its parameters untracked;
+  unguarded arm rules its variant out at the element row of a tuple too, and inside a variant:
+  a failed `V(.., p, ..)` whose other subpatterns are irrefutable proves, under `V`, that the
+  field is not `p`, so a fall-through `_` after `Ok(A{..})` and `Ok(B(c))` holds only the
+  other variants' parts (2026-11-28). A must-handle error reaching `_` is still a finding: a
+  ruled-out variant clears that variant's rows, never the error itself); `#[blaze::consumes]`
+  on the owner leaves its parameters untracked;
   `#[blaze::holds]` types hold every argument.
 - **Not built, stricter.** Rule 6 abandonment: `?` with a live value is an error (bstd `Task`,
   `ReadWrite`, and every guarded type alike). Rule 7: a linear type's own non-consuming methods
