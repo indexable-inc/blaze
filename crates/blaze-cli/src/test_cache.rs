@@ -2817,16 +2817,21 @@ mod tests {
         let mut closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
 
-        assert!(matches!(read_verified(&lent, id, cert, cert, &mut closed, &mut ws), Ok(None)), "no pointer is a miss");
+        // Matched by variant with the rest bound (as plain_place_tests.rs does): `matches!`'s `_` arm drops a
+        // must-handle `LentError` unread.
+        match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
+            Ok(None) => {}
+            other => panic!("no pointer is a miss: {:?}", other.map(|read| read.is_some())),
+        }
 
         let junk: &[u8] = b"not a BZTV record";
         let junk_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, junk));
         let _put = bstd::test::expect_ok(lent.put(&junk_key, Namespace::LOCAL, TestIndex::TAG, junk));
         let _pointed = bstd::test::expect_ok(lent.point(TestIndex::TAG, &verified_ptr_key(id), &junk_key));
-        assert!(
-            matches!(read_verified(&lent, id, cert, cert, &mut closed, &mut ws), Err(CacheError::Corrupt(_))),
-            "a record that does not decode must be refused, not read as nothing verified",
-        );
+        match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
+            Err(CacheError::Corrupt(_)) => {}
+            other => panic!("a record that does not decode must be refused, not read as nothing verified: {:?}", other.map(|read| read.is_some())),
+        }
 
         let mut good = Vec::new_in(alloc);
         encode_verified(cert, cert, &[([1; 32], [2; 32])], &[], &mut good);
