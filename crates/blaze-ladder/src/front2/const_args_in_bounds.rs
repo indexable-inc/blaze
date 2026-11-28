@@ -24,7 +24,7 @@ use blaze_lower::{View, form as lf};
 use blaze_surface::Range;
 use blaze_typeck::{Name, PTy, PortableTys};
 
-use super::preds::{SegArgs, lifetime_args, segment_args};
+use super::preds::{SegArgs, lifetime_args, seg_args_in, segment_args};
 use super::types::{Bounded, Builder, Env, Heads, Why};
 
 /// What the trait a bound names declares of its const parameters, and how a constant written
@@ -57,8 +57,8 @@ pub(super) fn angle_args<'t>(
     r: Range,
     mut declared: Option<Declared<'_, 't>>,
     make: &mut dyn FnMut(&mut PortableTys<'t>, lf::TypeId) -> Result<PTy, Why>,
-) -> Result<SegArgs, Why> {
-    let (mut given, mut binds, mut nested) = <SegArgs as Default>::default();
+) -> Result<SegArgs<'t>, Why> {
+    let (mut given, mut binds, mut nested) = seg_args_in(tys.alloc());
     // The argument's position among the trait's parameters after `Self`.
     let mut index = 0u32;
     for &n in v.rows(seg.args)? {
@@ -126,7 +126,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
     /// [`segment_args`] for the forms with no const argument (`Fn(A) -> B`, no arguments), else
     /// [`angle_args`] with the target's const parameters, each constant made by
     /// [`Builder::const_term`].
-    pub(super) fn bound_segment_args(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, target: Bounded, seg: &lf::Segment, r: Range) -> Result<SegArgs, Why> {
+    pub(super) fn bound_segment_args<'t>(&self, tys: &mut PortableTys<'t>, env: &Env<'_>, v: &View<'_>, target: Bounded, seg: &lf::Segment, r: Range) -> Result<SegArgs<'t>, Why> {
         if seg.return_notation || seg.parenthesized || !seg.has_args {
             return segment_args(tys, v, seg, r, &mut |tys, t| self.ty(tys, env, v, t));
         }
