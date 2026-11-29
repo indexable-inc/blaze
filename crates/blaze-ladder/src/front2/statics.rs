@@ -110,37 +110,16 @@ pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bod
             refused.push((k, format!("more than {MOST_STATICS} statics reached (the work list's bound)").into_boxed_str()));
             break;
         }
-        if let Err(err) = ensure_static_head(r, k) {
-            let mut msg = blaze_own::String::new_in(r.store.work_alloc());
-            match err {
-                StaticHeadError::Want(e) => {
-                    let _ = core::fmt::write(&mut msg, format_args!("{e}"));
-                }
-                StaticHeadError::Ensure(want, super::program::WantError::Const { key: c, error: e }) => {
-                    let _ = core::fmt::write(&mut msg, format_args!("static head asked {want:?}: the constant {c:x} its head names: {e:?}"));
-                }
-                StaticHeadError::Ensure(want, super::program::WantError::Head(e)) => {
-                    let shown = super::item_shown::head_error_shown(r.names, &e);
-                    let _ = core::fmt::write(&mut msg, format_args!("static head asked {want:?}: {shown}"));
-                }
-            }
-            refused.push((k, msg.as_str().into()));
-            continue;
-        }
-        match super::program::foreign_static_symbol(r.names, &*r.keys, &*r.store, k) {
-            Ok(Some(symbol)) => {
-                match foreign_kind(r, k) {
-                    Ok(kind) => {
-                        kinds.push((k, kind));
-                        foreign.push((k, symbol));
-                    }
-                    Err(why) => refused.push((k, why)),
-                }
+        let mut out = blaze_own::String::new_in(lists);
+        match foreign_static_of(r, k, &mut out) {
+            Ok(Some(kind)) => {
+                kinds.push((k, kind));
+                foreign.push((k, out.as_str().into()));
                 continue;
             }
             Ok(None) => {}
-            Err(why) => {
-                refused.push((k, why));
+            Err(()) => {
+                refused.push((k, out.as_str().into()));
                 continue;
             }
         }
@@ -170,6 +149,49 @@ pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bod
 enum StaticHeadError {
     Want(super::fill::FillError),
     Ensure(super::heads::Want, super::program::WantError),
+}
+
+/// The ONE home for deciding whether static `k` is declared in an `extern` block (module-level
+/// or inside a body; shared by [`static_values`], `LazyProgram::make_static_value`, and
+/// `LazyProgram::ensure_foreign_static`). Ensures `k`'s head is filed first:
+/// - `Ok(Some(kind))`: `k` is a foreign static; its C symbol is written into `out` (never
+///   evaluated as a Rust constant body).
+/// - `Ok(None)`: `k` is a Rust static (`out` untouched).
+/// - `Err(())`: `k`'s head or attributes were refused; the refusal words are written into `out`.
+pub(crate) fn foreign_static_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: ItemKey, out: &mut blaze_own::String<Alloc<'a>>) -> Result<Option<StaticItem>, ()> {
+    out.clear();
+    if let Err(err) = ensure_static_head(r, k) {
+        match err {
+            StaticHeadError::Want(e) => {
+                let _ = core::fmt::write(out, format_args!("{e}"));
+            }
+            StaticHeadError::Ensure(want, super::program::WantError::Const { key: c, error: e }) => {
+                let _ = core::fmt::write(out, format_args!("static head asked {want:?}: the constant {c:x} its head names: {e:?}"));
+            }
+            StaticHeadError::Ensure(want, super::program::WantError::Head(e)) => {
+                let shown = super::item_shown::head_error_shown(r.names, &e);
+                let _ = core::fmt::write(out, format_args!("static head asked {want:?}: {shown}"));
+            }
+        }
+        return Err(());
+    }
+    match super::program::foreign_static_symbol(r.names, &*r.keys, &*r.store, k) {
+        Ok(Some(symbol)) => match foreign_kind(r, k) {
+            Ok(kind) => {
+                out.push_str(&symbol);
+                Ok(Some(kind))
+            }
+            Err(why) => {
+                out.push_str(&why);
+                Err(())
+            }
+        },
+        Ok(None) => Ok(None),
+        Err(why) => {
+            out.push_str(&why);
+            Err(())
+        }
+    }
 }
 
 /// Ensures static `k`'s head is filed in `r.store.fns` and `r.store.statics` (including for
@@ -250,6 +272,7 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
     let v = sig.view();
     let mut thread_local = false;
     let mut extern_weak = false;
+    let mut weak = false;
     let text = |r| v.text_at(r).map_err(|e| refuse(format!("{e:?}")));
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
         let a = v.attr(n).map_err(|e| refuse(format!("{e:?}")))?;
@@ -257,15 +280,22 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
         if path == "thread_local" {
             thread_local = true;
         } else if path == "linkage" {
-            // Every value read, none taken as absent (program.rs `linkage_of`): `external` is
-            // what the static already is, `extern_weak` is a foreign static's (refused on a
-            // Rust static by `one_static`), the rest are refused.
-            match super::program::linkage_of(text(a.args)?).map_err(|refused| refuse(format!("{refused}")))? {
+            // Every value read, none taken as absent (program.rs `linkage_of_for`): `external` is
+            // what the static already is, `extern_weak` is a foreign static's (refused on a Rust
+            // static by `one_static`), `weak` is carried only on `target_arch = "wasm64"` for
+            // non-thread-local statics (closed-world wasm64 linker resolves strong over weak), and
+            // the rest are refused.
+            let is_wasm64 = super::program::is_wasm64_target(atoms);
+            match super::program::linkage_of_for(a.meta, text(a.args)?, is_wasm64).map_err(|refused| refuse(format!("{refused}")))? {
                 super::program::Linkage::ExternWeak => extern_weak = true,
+                super::program::Linkage::Weak => weak = true,
                 super::program::Linkage::External => {}
                 value => return Err(refuse(format!("{}", super::program::LinkageRefused::Unsupported { value }))),
             }
         }
+    }
+    if thread_local && weak {
+        return Err(refuse(format!("{}", super::program::LinkageRefused::Unsupported { value: super::program::Linkage::Weak })));
     }
     Ok((thread_local, extern_weak, single_threaded_wasm))
 }

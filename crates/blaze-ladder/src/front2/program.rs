@@ -1837,20 +1837,36 @@ impl Linkage {
         }
     }
 
-    /// Whether blaze's code and link model carries this linkage, so an item that writes it is
-    /// built as Rust builds it. blaze-code's records carry two bindings: a strong external
-    /// definition (every fn and static blaze makes) and a weak UNDEFINED reference
-    /// (`Space::WeakOutside`, null when nothing defines it). `external` is the first (what an
-    /// item without the attribute already is: visible by its symbol); `extern_weak` the second
-    /// (a foreign static's only; the item forms refuse it elsewhere). The seven others bind a
-    /// DEFINITION weakly, once per program, locally or not at all (`weak`, `weak_odr`,
-    /// `linkonce`, `linkonce_odr`, `common`, `internal`, `available_externally`): no record
-    /// carries that (blaze-export writes every definition `STB_GLOBAL`/`N_EXT`), so building one
-    /// would be a different program (a `weak` definition that must lose to a strong one would
-    /// clash or win instead).
+    /// Whether blaze's code and link model carries this linkage on native targets, so an item
+    /// that writes it is built as Rust builds it. blaze-code's records carry two bindings: a
+    /// strong external definition (every fn and static blaze makes) and a weak UNDEFINED
+    /// reference (`Space::WeakOutside`, null when nothing defines it). `external` is the first
+    /// (what an item without the attribute already is: visible by its symbol); `extern_weak`
+    /// the second (a foreign static's only; the item forms refuse it elsewhere). The seven
+    /// others bind a DEFINITION weakly, once per program, locally or not at all (`weak`,
+    /// `weak_odr`, `linkonce`, `linkonce_odr`, `common`, `internal`, `available_externally`):
+    /// no native record carries that (blaze-export writes every definition `STB_GLOBAL`/`N_EXT`),
+    /// so building one on native would be a different program (a `weak` definition that must
+    /// lose to a strong one would clash or win instead).
     pub const fn carried(self) -> bool {
         matches!(self, Linkage::External | Linkage::ExternWeak)
     }
+
+    /// Whether blaze carries this linkage on the given target: native and `wasm32` targets carry
+    /// [`Self::carried`]; only the closed-world `wasm64` (`memory64`) backend
+    /// (`target_arch = "wasm64"`, `run/wasm64.rs`) also carries `Linkage::Weak`, resolving any
+    /// strong definition over a weak one for both C-symbol and direct Rust calls (covering
+    /// `compiler_builtins`'s `#[linkage = "weak"]` math/soft-float wrappers and `std`'s
+    /// `cabi_realloc`) with no external ELF/Mach-O symbol table to clash against.
+    pub const fn carried_for(self, is_wasm64: bool) -> bool {
+        self.carried() || (is_wasm64 && matches!(self, Linkage::Weak))
+    }
+}
+
+/// Whether `atoms` targets the closed-world `wasm64` (`memory64`) backend (`target_arch = "wasm64"`),
+/// excluding `wasm32` targets whose weak linkage is not carried.
+pub(crate) fn is_wasm64_target(atoms: &[(&str, Option<&str>)]) -> bool {
+    atoms.iter().any(|&(name, value)| name == "target_arch" && value == Some("wasm64"))
 }
 
 /// Why a `#[linkage]` attribute is refused: never read as absent (rule 3).
@@ -1879,29 +1895,50 @@ impl core::fmt::Display for LinkageRefused {
     }
 }
 
-/// Reads a `#[linkage]` attribute's arguments (`args`: the text after the path, `= "weak"`)
-/// into a value blaze builds as Rust does, or refuses it: an unknown or malformed value, or one
-/// blaze's records cannot carry ([`Linkage::carried`]).
-pub fn linkage_of(args: &str) -> Result<Linkage, LinkageRefused> {
-    let malformed = || LinkageRefused::Malformed { written: Box::from(args) };
-    let lit = args.trim().strip_prefix('=').ok_or_else(malformed)?.trim();
-    // A plain string, or a raw one (`r"weak"`, `r#"weak"#`); a value with escapes is no linkage
-    // name, so it is Unknown below once unquoted, never stripped of its backslashes.
-    let quoted = match lit.strip_prefix('r') {
-        Some(raw) => {
-            let opened = raw.trim_start_matches('#');
-            let hashes = raw.len() - opened.len();
-            let body_len = opened.len().checked_sub(hashes).ok_or_else(malformed)?;
-            if !opened.as_bytes()[body_len..].iter().all(|&b| b == b'#') {
-                return Err(malformed());
-            }
-            &opened[..body_len]
-        }
-        None => lit,
+/// Parses a `#[linkage]` attribute's lowering (`meta` and `args`, where `blaze_lower` stores
+/// `AttrMeta::KeyValue` with `args` already stripped of the leading `=`) into one of the nine
+/// [`Linkage`] values Rust reads, or refuses an unknown or malformed attribute.
+pub fn parse_linkage(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage, LinkageRefused> {
+    if meta != blaze_lower::AttrMeta::KeyValue {
+        return Err(LinkageRefused::Malformed { written: args.into() });
+    }
+    let lit = args.trim();
+    let malformed = || LinkageRefused::Malformed { written: format!(" = {lit}").into_boxed_str() };
+    let match_name = |decoded: &str| {
+        Linkage::ALL
+            .into_iter()
+            .find(|l| l.written() == decoded)
+            .ok_or_else(|| LinkageRefused::Unknown { written: decoded.into() })
     };
-    let inner = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or_else(malformed)?;
-    let value = Linkage::ALL.into_iter().find(|l| l.written() == inner).ok_or_else(|| LinkageRefused::Unknown { written: Box::from(inner) })?;
-    if value.carried() { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
+    // Fast zero-allocation path for plain unescaped string literals (`"external"`, `"weak"`, ..).
+    if let Some(inner) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && !inner.contains('\\')
+        && !inner.contains('"')
+    {
+        return match_name(inner);
+    }
+    // Raw strings (`r#"weak"#`) and escaped string literals (`"\x77eak"`, `"\u{65}xtern_weak"`):
+    // decoded through `blaze_expand::attr_literal`, the single attribute-literal reader (Rule 30).
+    let Ok(frame) = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer) else {
+        return Err(malformed());
+    };
+    let erased = blaze_own::Erased::new(&frame);
+    let decoded = blaze_expand::attr_literal(lit, blaze_surface::Edition::E2021, erased.bump()).map_err(|_| malformed())?;
+    match_name(decoded)
+}
+
+/// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does on
+/// native targets, or refuses it: an unknown or malformed value, or one blaze's records cannot
+/// carry ([`Linkage::carried`]).
+pub fn linkage_of(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage, LinkageRefused> {
+    linkage_of_for(meta, args, false)
+}
+
+/// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does for
+/// the crate's target (`is_wasm64`: `target_arch = "wasm64"`), or refuses it by name.
+pub(crate) fn linkage_of_for(meta: blaze_lower::AttrMeta, args: &str, is_wasm64: bool) -> Result<Linkage, LinkageRefused> {
+    let value = parse_linkage(meta, args)?;
+    if value.carried_for(is_wasm64) { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
 }
 
 /// The identifier a signature's lowering declares, `r#` dropped: the symbol `#[no_mangle]`
@@ -1959,13 +1996,15 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "cold" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::COLD,
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
             // Every value read, none taken as absent: `external` is what the fn already is,
-            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), the
-            // rest are refused here ([`Linkage::carried`]).
+            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), `weak`
+            // is carried only on `target_arch = "wasm64"` (closed-world wasm64 linker resolves
+            // strong over weak), and the rest are refused here ([`Linkage::carried_for`]).
             "linkage" => {
+                let is_wasm64 = is_wasm64_target(atoms);
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
-                match linkage_of(t).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
+                match linkage_of_for(a.meta, t, is_wasm64).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
                     Linkage::ExternWeak => out.extern_weak = true,
-                    Linkage::External => {}
+                    Linkage::External | Linkage::Weak => {}
                     other => return Err(Front2Refusal::Linkage { item: path.into(), refused: LinkageRefused::Unsupported { value: other } }),
                 }
             }
