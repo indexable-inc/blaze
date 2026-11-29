@@ -1004,3 +1004,178 @@ fn transparent_niche_scalar_abi_links_cleanly_through_poly_canon_and_wasm64() {
     assert!(checked.memory64);
     assert!(checked.has_start_export);
 }
+
+fn fixture_with_cfg(text: &str, extra_cfg: &'static [(&'static str, Option<&'static str>)]) -> Fixture {
+    let a = alloc();
+    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");
+    let files = vec![(String::from(ROOT), String::from(text))];
+    let user = UserCrate {
+        name: "wasm64_e2e",
+        dir: DIR,
+        root: ROOT,
+        files: &files,
+        edition,
+        panic: blaze_build::Panic::Unwind,
+    };
+    let tc = Toolchain::none(a);
+    let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+    let mut crates = inputs.crates();
+    let cfg_storage: Vec<Vec<(&str, Option<&str>)>> = crates
+        .iter()
+        .map(|c| {
+            let mut merged = c.cfg.to_vec();
+            merged.extend_from_slice(extra_cfg);
+            merged
+        })
+        .collect();
+    for (c, merged) in crates.iter_mut().zip(cfg_storage.iter()) {
+        c.cfg = merged.as_slice();
+    }
+    let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
+    let crate_names: &'static [&'static str] =
+        Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
+    let names = inputs
+        .resolve(&crates, blaze_own::testing::bump())
+        .unwrap_or_else(|e| panic!("resolve: {e}"));
+    let mut kept = Kept::default();
+    for c in names.crates().iter() {
+        kept.names.push(aligned(
+            &names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("names record: {e:?}")),
+            blaze_own::testing::bump(),
+        ));
+        kept.items.push(aligned(
+            &items_record::encode_with(c, &names, a)
+                .unwrap_or_else(|e| panic!("items record: {e:?}")),
+            blaze_own::testing::bump(),
+        ));
+        kept.files
+            .push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
+        kept.expansions.push(
+            c.expansions
+                .iter()
+                .filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text))))
+                .collect(),
+        );
+        kept.origins.push(
+            c.expansions
+                .iter()
+                .filter_map(|(call, e)| {
+                    e.made.as_ref().map(|m| (*call, made_origins(*call, &m.origins)))
+                })
+                .collect(),
+        );
+    }
+    Fixture { kept, keys, crate_names }
+}
+
+const WASM64_WEAK_LINKAGE_PROGRAM: &str = r#"#![feature(no_core, lang_items, linkage)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+impl Copy for i32 {}
+impl Copy for f64 {}
+
+mod builtins_round {
+    #[unsafe(no_mangle)]
+    #[cfg_attr(not(any(all(windows, target_env = "gnu"), target_os = "cygwin")), linkage = "weak")]
+    pub extern "C" fn round(x: f64) -> f64 {
+        x
+    }
+}
+
+mod weak_provider {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    pub extern "C" fn overridable() -> i32 {
+        1
+    }
+}
+
+mod strong_provider {
+    #[unsafe(no_mangle)]
+    pub extern "C" fn overridable() -> i32 {
+        42
+    }
+}
+
+unsafe extern "C" {
+    fn round(x: f64) -> f64;
+    fn overridable() -> i32;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn main() -> i32 {
+    unsafe {
+        let r = round(3.0);
+        overridable() + (r as i32)
+    }
+}
+"#;
+
+/// Regression for `compiler_builtins`'s `#[linkage = "weak"]` math/soft-float wrappers (e.g.
+/// `round`) on `wasm64-blaze-wasip1`: closed-world wasm64 linking resolves a weak fallback when
+/// no strong definition exists and lets a strong definition override a weak one.
+#[test]
+fn weak_definition_resolves_fallback_and_yields_to_strong_on_wasm64() {
+    static WASM_CFG: [(&str, Option<&str>); 3] = [
+        ("target_family", Some("wasm")),
+        ("target_os", Some("wasi")),
+        ("target_env", Some("")),
+    ];
+    let f = fixture_with_cfg(WASM64_WEAK_LINKAGE_PROGRAM, &WASM_CFG);
+    let entry = item_named(&f, ItemKind::Function, "main");
+    let b = builder();
+    let mut store = MemoryStore::new_in(alloc());
+    let mut walk_maker = Maker::new(reader(&f), Some(entry), &b, alloc());
+    let (walk, _) = walk_records(
+        entry,
+        &EveryItem,
+        &mut store,
+        &b,
+        &producer(),
+        &mut walk_maker,
+        alloc(),
+    )
+    .unwrap_or_else(|e| panic!("walk_records failed for wasm64 weak linkage: {e}"));
+    let main_sym = walk.symbol(0);
+    let opts = Wasm64BuildOpts {
+        module_name: "wasm64_weak_linkage",
+        start_symbol: Some(main_sym),
+        exports: &[(main_sym, "main")],
+        export_globals: &[],
+        include_blaze_host_v1: false,
+        opts: Wasm64Opts::DEFAULT,
+    };
+    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
+        reader(&f),
+        Some(entry),
+        MakerStart::ByRule,
+        SecondCheck,
+        &b,
+        None,
+        alloc(),
+    );
+    let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
+    let built = compile_walk_to_wasm64(
+        &walk,
+        |_| Some(TestGrant),
+        &mut wasm_maker,
+        &opts,
+        default_wasm64_import,
+        &mut wasm,
+        alloc(),
+    )
+    .unwrap_or_else(|e| panic!("compile_walk_to_wasm64 failed for wasm64 weak linkage: {e}"));
+    assert_eq!(built.import_count, 0, "weak `round` and strong `overridable` must both resolve internally");
+    assert!(built.func_count >= 3, "expected main, round, and overridable, got {}", built.func_count);
+    let checked = check_wasm64(wasm.as_slice())
+        .unwrap_or_else(|e| panic!("check_wasm64 rejected wasm64 weak linkage module: {e}"));
+    assert!(checked.memory64);
+    assert_eq!(checked.import_count, 0);
+}

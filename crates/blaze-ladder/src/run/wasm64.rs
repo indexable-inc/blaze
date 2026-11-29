@@ -285,6 +285,10 @@ struct RustCExport<'a> {
     krate: usize,
     item: ItemKey,
     is_static: bool,
+    /// `#[linkage = "weak"]`: yields to any strong definition of the same symbol in the closed
+    /// wasm64 program (e.g. `compiler_builtins`'s math/soft-float fallbacks and `std`'s
+    /// `cabi_realloc`).
+    weak: bool,
 }
 
 fn unquote_attr_string(raw: &str) -> Option<&str> {
@@ -346,7 +350,7 @@ fn collect_rust_c_exports<'a, 'n>(
                                 let path = path.trim();
                                 if path == "linkage"
                                     && let Ok(args_text) = v.text_at(a.args)
-                                    && unquote_attr_string(args_text) == Some("extern_weak")
+                                    && crate::front2::program::parse_linkage(a.meta, args_text) == Ok(crate::front2::program::Linkage::ExternWeak)
                                 {
                                     weak = true;
                                 } else if path == "link_name"
@@ -383,6 +387,7 @@ fn collect_rust_c_exports<'a, 'n>(
             let Ok(attrs) = v.rows(v.list(head::ATTRS)) else { continue };
             let mut no_mangle = false;
             let mut export_name: Option<&str> = None;
+            let mut weak = false;
             for &n in attrs {
                 let Ok(a) = v.attr(n) else { continue };
                 let Ok(path) = v.text_at(a.path) else { continue };
@@ -394,6 +399,11 @@ fn collect_rust_c_exports<'a, 'n>(
                     && let Some(val) = unquote_attr_string(args_text)
                 {
                     export_name = Some(val);
+                } else if path == "linkage"
+                    && let Ok(args_text) = v.text_at(a.args)
+                    && crate::front2::program::parse_linkage(a.meta, args_text) == Ok(crate::front2::program::Linkage::Weak)
+                {
+                    weak = true;
                 }
             }
             let sym_name = match (export_name, no_mangle) {
@@ -407,7 +417,7 @@ fn collect_rust_c_exports<'a, 'n>(
             let is_static = matches!(records.kind_of_item(lib_key), Some(ItemKind::Static));
             let mut owned = blaze_own::String::with_capacity_in(sym_name.len(), alloc);
             owned.push_str(sym_name);
-            exports.push(RustCExport { name: owned, krate, item: checker_of(lib_key), is_static });
+            exports.push(RustCExport { name: owned, krate, item: checker_of(lib_key), is_static, weak });
         }
     }
     exports.sort_unstable_by(|a, b| {
@@ -415,6 +425,7 @@ fn collect_rust_c_exports<'a, 'n>(
             .as_str()
             .cmp(b.name.as_str())
             .then_with(|| a.is_static.cmp(&b.is_static))
+            .then_with(|| a.weak.cmp(&b.weak))
             .then_with(|| a.krate.cmp(&b.krate))
             .then_with(|| a.item.0.cmp(&b.item.0))
     });

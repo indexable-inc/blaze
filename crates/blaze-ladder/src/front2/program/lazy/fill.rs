@@ -1173,48 +1173,88 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     }
 
 
-    /// Make static `item`'s value and kind available for its run record (code_records.rs
-    /// `statics`): the one this program made when a body named it, or evaluated now, alone
-    /// (statics.rs `one_static`; the statics its value points at are the walk's own rows, each
-    /// asked by its record, never here). A refusal names the static.
+    fn static_refusal(&self, item: ItemKey, why: &str) -> LazyRefusal {
+        let static_ = self.static_shown(item);
+        let function = (&*static_).into();
+        LazyRefusal::Row { function, refusal: Box::new(Front2Refusal::Static { static_, why: why.into() }) }
+    }
+
+    /// Make static `item`'s value (or C symbol, when an `extern` block declares it) and kind
+    /// available for its run record (code_records.rs `statics`) and cached-record verification
+    /// (make_one.rs `verify_today`): foreign statics record their C symbol and kind via the shared
+    /// `statics::foreign_static_of` without evaluating a constant body; Rust statics evaluate via
+    /// `statics::one_static`. A refusal names the static.
     pub fn make_static_value(&mut self, item: ItemKey) -> Result<blaze_build::StaticItem, LazyRefusal> {
         if let Some(kind) = self.statics.kind(item) {
-            Ok(kind)
-        } else {
-            let shared = self.shared();
-            if let Some(ref shared) = shared
-                && let Some((record, kind)) = shared.get_pure_static(item)
-            {
-                if let Err(at) = self.statics.values.binary_search_by_key(&item, |(x, _)| *x) {
-                    self.statics.values.insert(at, (item, record));
-                }
-                if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
-                    self.statics.kinds.insert(at, (item, kind));
-                }
-                return Ok(kind);
-            }
-            // Locate the static first so body-local statics (e.g. `static X: OnceLock<..>`
-            // inside a cached function whose enclosing body was not lowered in this run) are
-            // registered in `self.front.keys` before `one_static` evaluates them.
-            self.locate(item)?;
-            let made = {
-                let mut r = self.records(true);
-                crate::front2::statics::one_static(&mut r, item)
-            };
-            let (record, kind) = made.map_err(|why| {
-                let static_ = self.static_shown(item);
-                LazyRefusal::Row { function: static_.clone(), refusal: Box::new(Front2Refusal::Static { static_, why }) }
-            })?;
-            if let Some(ref shared) = shared {
-                shared.put_pure_static(item, &record, kind);
-            }
+            return Ok(kind);
+        }
+        let shared = self.shared();
+        if let Some(ref shared) = shared
+            && let Some((record, kind)) = shared.get_pure_static(item)
+        {
             if let Err(at) = self.statics.values.binary_search_by_key(&item, |(x, _)| *x) {
                 self.statics.values.insert(at, (item, record));
             }
             if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
                 self.statics.kinds.insert(at, (item, kind));
             }
-            Ok(kind)
+            return Ok(kind);
+        }
+        // Locate the static first so body-local statics (both Rust `static X: OnceLock<..>`
+        // and in-body foreign `extern "C" { static mut environ; }` inside a cached function
+        // whose enclosing body was not lowered in this run) are registered in `self.front.keys`
+        // and `self.store.locals` before `foreign_static_of` / `one_static` inspects them.
+        self.locate(item)?;
+        if let Some(kind) = self.ensure_foreign_static_located(item)? {
+            return Ok(kind);
+        }
+        let made = {
+            let mut r = self.records(true);
+            crate::front2::statics::one_static(&mut r, item)
+        };
+        let (record, kind) = made.map_err(|why| self.static_refusal(item, &why))?;
+        if let Some(ref shared) = shared {
+            shared.put_pure_static(item, &record, kind);
+        }
+        if let Err(at) = self.statics.values.binary_search_by_key(&item, |(x, _)| *x) {
+            self.statics.values.insert(at, (item, record));
+        }
+        if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
+            self.statics.kinds.insert(at, (item, kind));
+        }
+        Ok(kind)
+    }
+
+    /// Ensures static `item`'s foreign C symbol and kind are filed in `self.statics` when an
+    /// `extern` block declares it, without evaluating a Rust static's initializer (used by
+    /// `make_one.rs::static_over` for `DataTarget::Static` relocations on fresh workers).
+    pub fn ensure_foreign_static(&mut self, item: ItemKey) -> Result<(), LazyRefusal> {
+        if self.statics.kind(item).is_some() {
+            return Ok(());
+        }
+        self.locate(item)?;
+        self.ensure_foreign_static_located(item)?;
+        Ok(())
+    }
+
+    fn ensure_foreign_static_located(&mut self, item: ItemKey) -> Result<Option<blaze_build::StaticItem>, LazyRefusal> {
+        let mut out = blaze_own::String::new_in(self.alloc);
+        let found = {
+            let mut r = self.records(true);
+            crate::front2::statics::foreign_static_of(&mut r, item, &mut out)
+        };
+        match found {
+            Ok(Some(kind)) => {
+                if let Err(at) = self.statics.foreign.binary_search_by_key(&item, |(x, _)| *x) {
+                    self.statics.foreign.insert(at, (item, out.as_str().into()));
+                }
+                if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
+                    self.statics.kinds.insert(at, (item, kind));
+                }
+                Ok(Some(kind))
+            }
+            Ok(None) => Ok(None),
+            Err(()) => Err(self.static_refusal(item, out.as_str())),
         }
     }
 

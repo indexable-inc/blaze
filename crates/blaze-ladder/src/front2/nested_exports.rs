@@ -524,7 +524,9 @@ impl<'a, 'c> Walker<'a, 'c> {
                 }
                 NestedKind::ExternBlock => {
                     // Its fns and statics are rows of this block (locals.rs `Locals::keep`):
-                    // counted for the ordinals; a foreign item is never an export.
+                    // counted for the ordinals and indexed by `walk_every` (`self.every`) so cold
+                    // `locate_local` finds body-local foreign statics/fns (e.g. `std`'s in-body
+                    // `extern "C" { static mut environ; }`); a foreign item is never an export.
                     let decls = match super::foreign_locals::declared(item_text, self.reading.edition, &mut CrateCfg::with_version(self.reading.atoms, self.reading.cfg_version), alloc) {
                         Ok((_, decls)) => decls,
                         Err(r) => {
@@ -532,12 +534,22 @@ impl<'a, 'c> Walker<'a, 'c> {
                             return Err(NestedRefusal::Foreign { path, why: r.form() });
                         }
                     };
+                    let after_call = nested.calls.iter().any(|c| !c.expr && (c.block, c.range.start) < (item.block, item.range.start));
                     for d in decls.iter() {
                         let kind = match d.kind {
                             ForeignKind::Fn => LocalKind::Fn,
                             ForeignKind::Static => LocalKind::Static,
                         };
+                        let ordinal = u32::try_from(rows.iter().filter(|r| r.0 == kind && r.1 == d.name).count()).map_err(|_| NestedRefusal::Alloc)?;
                         rows.try_push((kind, d.name)).map_err(|_| NestedRefusal::Alloc)?;
+                        if self.every {
+                            let key = match parent {
+                                Ok(_) if after_call => Err(Unkeyed::AfterCall),
+                                Ok((crate_key, body)) => Ok(local_key(crate_key, body, kind.tag(), d.name, ordinal)),
+                                Err(u) => Err(u),
+                            };
+                            self.out.locals.try_push(NestedLocal { name: d.name, kind, key, within: at }).map_err(|_| NestedRefusal::Alloc)?;
+                        }
                     }
                 }
                 // In `walk_every` too, only for exports: a member of a container written in a

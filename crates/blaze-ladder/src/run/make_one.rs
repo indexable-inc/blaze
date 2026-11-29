@@ -2368,6 +2368,7 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
             | ReadKind::ObjectTrait
             | ReadKind::OpaqueHidden
             | ReadKind::Static
+            | ReadKind::ForeignStatic
             | ReadKind::Const
             | ReadKind::ConstBlock
             | ReadKind::Promoted => {}
@@ -2430,7 +2431,7 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                 }
                 continue;
             }
-            ReadKind::Static => {
+            ReadKind::Static | ReadKind::ForeignStatic => {
                 if unless_gone(program.make_static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e))))?.is_none() {
                     return Ok(stale);
                 }
@@ -4849,6 +4850,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         let kind = program.make_static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
         let mut vtable_keys: AVec<'_, blaze_build::vtable::VtableKey> = blaze_own::Vec::new_in(fn_alloc);
         let mut fn_keys: AVec<'_, blaze_build::InstanceKey> = blaze_own::Vec::new_in(fn_alloc);
+        let mut static_keys: AVec<'_, ItemKey> = blaze_own::Vec::new_in(fn_alloc);
         {
             let value = program.static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
             for a in value.allocs.iter() {
@@ -4859,6 +4861,9 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                         }
                         blaze_build::data::DataTarget::Fn(key) if fn_keys.scan_for(&key).is_none() => {
                             fn_keys.push(key);
+                        }
+                        blaze_build::data::DataTarget::Static(key) if static_keys.scan_for(&key).is_none() => {
+                            static_keys.push(key);
                         }
                         _ => {}
                     }
@@ -4873,6 +4878,13 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                 && program.fn_index(instance.item).is_none()
             {
                 program.head_row(instance.item)?;
+            }
+        }
+        // Ensure foreign (`extern`) static targets referenced by this static's initializer are
+        // filed on fresh workers so they emit as outside symbols rather than missing Rust statics.
+        for key in static_keys {
+            if program.static_item(key).is_none() {
+                program.ensure_foreign_static(key).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
             }
         }
         if vtable_keys.is_empty() {
