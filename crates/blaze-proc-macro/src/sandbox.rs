@@ -1041,7 +1041,7 @@ impl System for Sandbox {
         })
     }
 
-    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<&[u8]> {
+    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
         // A link is followed by the host, inside the workspace, never shown.
         Ok(Err(Errno::INVAL))
     }

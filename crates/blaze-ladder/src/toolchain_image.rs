@@ -238,10 +238,10 @@ impl<'id> ToolchainImageBuilder<'id> {
 
         let prev_payload_len = self.payloads.len();
         self.payloads
-            .try_extend_from_slice(payload, alloc)
+            .try_extend_from_slice(alloc, payload)
             .map_err(ToolchainImageError::Alloc)?;
         let staged = StagedEntry { kind, key, content_id, payload_start, payload_len };
-        if let Err(refused) = self.entries.try_push(staged, alloc) {
+        if let Err(refused) = self.entries.try_push(alloc, staged) {
             self.payloads.truncate(prev_payload_len);
             return Err(ToolchainImageError::Alloc(refused.why));
         }
@@ -264,12 +264,12 @@ impl<'id> ToolchainImageBuilder<'id> {
         let count_usize = self.entries.len();
 
         // Build deterministic sorted permutation of staged entries without mutating `self`.
-        let order_vec: UnmanagedVec<'id, u32> = UnmanagedVec::try_with_capacity_in(count_usize, alloc)
+        let order_vec: UnmanagedVec<'id, u32> = UnmanagedVec::try_with_capacity_in(alloc, count_usize)
             .map_err(ToolchainImageError::Alloc)?;
         let mut order = DropGuard::new(order_vec, |v| v.free(alloc));
         for idx in 0..entry_count {
             order
-                .try_push(idx, alloc)
+                .try_push(alloc, idx)
                 .map_err(|r| ToolchainImageError::Alloc(r.why))?;
         }
         let staged = self.entries.as_slice();
@@ -317,24 +317,24 @@ impl<'id> ToolchainImageBuilder<'id> {
             .and_then(|n| n.checked_add(CHECKSUM_LEN))
             .ok_or(ToolchainImageError::SizeOverflow { what: "image total length" })?;
 
-        let out_vec = UnmanagedVec::try_with_capacity_in(total_len, alloc)
+        let out_vec = UnmanagedVec::try_with_capacity_in(alloc, total_len)
             .map_err(ToolchainImageError::Alloc)?;
         let mut out = DropGuard::new(out_vec, |v| v.free(alloc));
 
         // 1. Header (32 bytes, 8-byte aligned).
-        out.try_extend_from_slice(&TOOLCHAIN_IMAGE_MAGIC, alloc)
+        out.try_extend_from_slice(alloc, &TOOLCHAIN_IMAGE_MAGIC)
             .map_err(ToolchainImageError::Alloc)?;
-        out.try_extend_from_slice(&TOOLCHAIN_IMAGE_VERSION.to_le_bytes(), alloc)
+        out.try_extend_from_slice(alloc, &TOOLCHAIN_IMAGE_VERSION.to_le_bytes())
             .map_err(ToolchainImageError::Alloc)?;
-        out.try_extend_from_slice(&entry_count.to_le_bytes(), alloc)
+        out.try_extend_from_slice(alloc, &entry_count.to_le_bytes())
             .map_err(ToolchainImageError::Alloc)?;
-        out.try_extend_from_slice(&HEADER_LEN_U32.to_le_bytes(), alloc)
+        out.try_extend_from_slice(alloc, &HEADER_LEN_U32.to_le_bytes())
             .map_err(ToolchainImageError::Alloc)?;
-        out.try_extend_from_slice(&payload_offset_u32.to_le_bytes(), alloc)
+        out.try_extend_from_slice(alloc, &payload_offset_u32.to_le_bytes())
             .map_err(ToolchainImageError::Alloc)?;
-        out.try_extend_from_slice(&payload_len_u32.to_le_bytes(), alloc)
+        out.try_extend_from_slice(alloc, &payload_len_u32.to_le_bytes())
             .map_err(ToolchainImageError::Alloc)?;
-        out.try_extend_from_slice(&0u32.to_le_bytes(), alloc)
+        out.try_extend_from_slice(alloc, &0u32.to_le_bytes())
             .map_err(ToolchainImageError::Alloc)?;
 
         // 2. Sorted 64-byte directory rows.
@@ -346,17 +346,17 @@ impl<'id> ToolchainImageBuilder<'id> {
             let entry = staged
                 .get(idx_usize)
                 .ok_or(ToolchainImageError::InvalidLayout { what: "staged entry index" })?;
-            out.try_push(entry.kind.to_byte(), alloc)
+            out.try_push(alloc, entry.kind.to_byte())
                 .map_err(|r| ToolchainImageError::Alloc(r.why))?;
-            out.try_extend_from_slice(&zero_pad_7, alloc)
+            out.try_extend_from_slice(alloc, &zero_pad_7)
                 .map_err(ToolchainImageError::Alloc)?;
-            out.try_extend_from_slice(&entry.key.0.to_le_bytes(), alloc)
+            out.try_extend_from_slice(alloc, &entry.key.0.to_le_bytes())
                 .map_err(ToolchainImageError::Alloc)?;
-            out.try_extend_from_slice(&entry.content_id.0, alloc)
+            out.try_extend_from_slice(alloc, &entry.content_id.0)
                 .map_err(ToolchainImageError::Alloc)?;
-            out.try_extend_from_slice(&running_offset.to_le_bytes(), alloc)
+            out.try_extend_from_slice(alloc, &running_offset.to_le_bytes())
                 .map_err(ToolchainImageError::Alloc)?;
-            out.try_extend_from_slice(&entry.payload_len.to_le_bytes(), alloc)
+            out.try_extend_from_slice(alloc, &entry.payload_len.to_le_bytes())
                 .map_err(ToolchainImageError::Alloc)?;
             running_offset = running_offset
                 .checked_add(entry.payload_len)
@@ -381,7 +381,7 @@ impl<'id> ToolchainImageBuilder<'id> {
             let bytes = staged_payloads
                 .get(start..end)
                 .ok_or(ToolchainImageError::InvalidLayout { what: "staged payload slice" })?;
-            out.try_extend_from_slice(bytes, alloc)
+            out.try_extend_from_slice(alloc, bytes)
                 .map_err(ToolchainImageError::Alloc)?;
         }
 
@@ -392,11 +392,11 @@ impl<'id> ToolchainImageBuilder<'id> {
         let pad_slice = pad_zeros
             .get(..pad_usize)
             .ok_or(ToolchainImageError::InvalidLayout { what: "padding length" })?;
-        out.try_extend_from_slice(pad_slice, alloc)
+        out.try_extend_from_slice(alloc, pad_slice)
             .map_err(ToolchainImageError::Alloc)?;
 
         let checksum = ContentId::of(TOOLCHAIN_IMAGE_CHECKSUM_DOMAIN, out.as_slice());
-        out.try_extend_from_slice(&checksum.0, alloc)
+        out.try_extend_from_slice(alloc, &checksum.0)
             .map_err(ToolchainImageError::Alloc)?;
 
         Ok(DropGuard::dismiss(out))

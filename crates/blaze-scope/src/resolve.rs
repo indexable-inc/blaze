@@ -2300,11 +2300,11 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     Ok(BodySolved {
         scopes,
         made_outside,
-        made: held(made.into_inner(), "made modules"),
+        made: made.into_inner(),
         outermost,
-        tables: held(tables.into_inner(), "tables"),
-        expansions: held(expansions.into_inner(), "expansions"),
-        notes: held(notes.into_inner(), "notes"),
+        tables: tables.into_inner(),
+        expansions: expansions.into_inner(),
+        notes: notes.into_inner(),
         reads: BodyReads { modules, enums, macros, deps },
     })
 }
@@ -2432,11 +2432,11 @@ struct RecordEnumNames<'r, 'a, 'rp, 'p> {
 
 impl<'a> crate::cells::EnumNames<&'a str> for RecordEnumNames<'_, 'a, '_, '_> {
     fn holds(&self, of: ItemKey) -> bool {
-        held(self.run.tables.read(), "tables").enums.contains_key(&of) || self.names.variants(of).is_some()
+        self.run.tables.read().enums.contains_key(&of) || self.names.variants(of).is_some()
     }
 
     fn variant(&self, of: ItemKey, ns: Namespace, name: &'a str) -> crate::cells::DepAnswer {
-        if let Some(v) = held(self.run.tables.read(), "tables").enums.get(&of) {
+        if let Some(v) = self.run.tables.read().enums.get(&of) {
             return match variant_answer(v.iter().copied(), ns, name) {
                 NameAnswer::Found { def, vis, .. } => crate::cells::DepAnswer::Found(def, vis),
                 NameAnswer::Absent => crate::cells::DepAnswer::NotFound,
@@ -2658,11 +2658,11 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         let mark = |_: crate::task::Stage| {};
         let part = |_: ExpandPart, _: &str, _: usize| {};
         let seen = |_: ItemKey, _: &str| {};
-        let scratch = |_: &mut dyn FnMut(Alloc<'_>)| crate::task::Scratch::Kept;
+        let scratch = |_: &mut dyn FnMut(Arena<'_>)| crate::task::Scratch::Kept;
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
         make_blocks(&base, &run, core::slice::from_ref(&body_src), writer, alloc, None);
         let mut outermost: AVec<'a, ItemKey> = AVec::new_in(alloc);
-        outermost.extend(held(run.block_places.lock(), "block places").iter().filter(|&(_, &p)| p == body_src.place).map(|(&k, _)| k));
+        outermost.extend(run.block_places.lock().iter().filter(|&(_, &p)| p == body_src.place).map(|(&k, _)| k));
         outermost.sort_unstable();
         let mut cuts: AVec<'a, (ItemKey, u32)> = AVec::new_in(alloc);
         if let Some(len) = row.cut {
@@ -2670,10 +2670,10 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         }
         let made = |out: &mut AVec<'a, ItemKey>| {
             out.extend_from_slice(&chain_made);
-            out.extend(held(run.made.read(), "made modules").keys().copied());
+            out.extend(run.made.read().keys().copied());
         };
-        let own = |k: ItemKey| held(run.made.read(), "made modules").contains_key(&k);
-        let places = |m: ItemKey| held(run.block_places.lock(), "block places").get(&m).copied();
+        let own = |k: ItemKey| run.made.read().contains_key(&k);
+        let places = |m: ItemKey| run.block_places.lock().get(&m).copied();
         let expand = |call: ItemKey, def: Def| {
             if prefix(def.key) == krate_key.prefix()
                 && let Some(src) = base_tables.macros.get(&def.key)
@@ -2690,9 +2690,9 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
             chain.extend(up.iter().rev().copied().take_while(|k| !made_before.contains_key(k)));
         }
         let prelude: &[ItemKey] = crate_root.head.prelude.and_then(|p| host.names.chain(p)).unwrap_or(&[]);
-        let solved = crate::task::Scratch::run(hook, alloc, |work: Alloc<'_>| {
+        let solved = crate::task::Scratch::run(hook, Arena::of(bump), |work: Arena<'_>| {
             let btree = crate::cells::BodyTree { made: &made, members: &own, places: &places, cuts: &cuts, chain: &chain[..], prelude, whole_tree };
-            crate::cells::solve_body_in(&cx.facts, &built, &enums, &finished, root_module, btree, &expand, work, alloc)
+            crate::cells::solve_body_in(&cx.facts, &built, &enums, &finished, root_module, btree, &expand, work.alloc(), alloc)
         })
         .map_err(|error| BodySolveError::Cells { body: at, error })?;
         (solved.scopes, solved.made_outside, outermost, finished.read(), enums.read())
@@ -3779,7 +3779,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
             .calls
             .get(&call)
             .copied()
-            .or_else(|| held(self.run.tables.read(), "tables").calls.get(&call).copied());
+            .or_else(|| self.run.tables.read().calls.get(&call).copied());
         let Some(src) = src else {
             return false;
         };
@@ -3789,7 +3789,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
             .macros
             .get(&def)
             .copied()
-            .or_else(|| held(self.run.tables.read(), "tables").macros.get(&def).copied())
+            .or_else(|| self.run.tables.read().macros.get(&def).copied())
             .or_else(|| self.base.macro_src(def));
         let Some(mac) = mac else {
             return false;

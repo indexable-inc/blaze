@@ -187,7 +187,7 @@ pub fn main<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, heap: 
     let unix_s = || now_s + start.elapsed().as_secs();
     let clock = Clock { since_start: &since_start, unix_s: &unix_s };
     let (alloc, shared) = (heap.alloc(), heap.shared());
-    let connect: Connect<'_, '_, 'a> = &mut |settings| {
+    let connect: Connect<'_, '_, 'a> = &mut |settings: &Settings<'a>| {
         let bucket = HttpBucket::new(settings, env, clock, shared, alloc)?;
         Ok(Box::new_in(bucket, alloc) as Box<dyn Bucket<'a> + '_, Alloc<'a>>)
     };

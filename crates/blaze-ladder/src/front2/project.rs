@@ -1082,7 +1082,7 @@ struct CachedEffectBody<'a> {
     body: blaze_body::Body<Alloc<'a>>,
     /// Owned portable type table for callee bodies (`None` for closures inside the root body,
     /// which reuse the root `Checked`'s table directly).
-    tys: Option<blaze_typeck::PortableTys<Alloc<'static>>>,
+    tys: Option<blaze_typeck::PortableTys<'static>>,
 }
 
 struct ProjectEffectProvider<'p, 'r, 'n, 'a, S: NamesSource<'n>> {
@@ -1378,13 +1378,18 @@ fn adt_discr_for(row: &super::heads::AdtRow, variant: usize) -> blaze_body_lower
     Discr { int, bits: val.cast_unsigned() & mask }
 }
 
+enum EffectLowerError {
+    TypeTable(blaze_typeck::CheckError),
+    Lower(blaze_body_lower::LowerError),
+}
+
 fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'n>,
     done: &blaze_typeck::Checked<'_>,
     closure: Option<blaze_typeck::ExprId>,
     alloc: Alloc<'a>,
-) -> Result<blaze_body::Body<Alloc<'a>>, blaze_body_lower::LowerError> {
+) -> Result<blaze_body::Body<Alloc<'a>>, EffectLowerError> {
     use blaze_typeck::{ExprId, PatId};
     let langs = super::borrows::BorrowLangs::of(r.index);
     let facts = super::borrows::gather_facts(r, body.owner, done, langs, alloc);
@@ -1397,7 +1402,7 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     let mut ints: AVec<'a, (ExprId, u128)> = AVec::new_in(alloc);
     let mut floats: AVec<'a, (ExprId, u128)> = AVec::new_in(alloc);
     let mut chars: AVec<'a, (ExprId, u32)> = AVec::new_in(alloc);
-    let mut owned_strs: AVec<'a, (ExprId, AVec<'a, u8>)> = AVec::new_in(alloc);
+    let mut owned_strs: AVec<'a, (ExprId, std::vec::Vec<u8, Alloc<'a>>)> = AVec::new_in(alloc);
     for (e, x) in t.exprs.iter().enumerate() {
         let blaze_typeck::Expr::Lit(lit) = x else { continue };
         let id = ExprId(e as u32);
@@ -1431,7 +1436,7 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
 
     let mut int_pats: AVec<'a, (PatId, u128)> = AVec::new_in(alloc);
     let mut float_pats: AVec<'a, (PatId, u128)> = AVec::new_in(alloc);
-    let mut owned_str_pats: AVec<'a, (PatId, AVec<'a, u8>)> = AVec::new_in(alloc);
+    let mut owned_str_pats: AVec<'a, (PatId, std::vec::Vec<u8, Alloc<'a>>)> = AVec::new_in(alloc);
     for (p, x) in t.pats.iter().enumerate() {
         let (blaze_typeck::Pat::Lit(lit) | blaze_typeck::Pat::NegLit(lit)) = x else { continue };
         let id = PatId(p as u32);
@@ -1476,7 +1481,7 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     }
     for &def in done.pat_defs.column::<1>().iter().chain(done.expr_defs.column::<1>().iter()) {
         match def {
-            blaze_typeck::Def::Adt(adt) | blaze_typeck::Def::Ctor(adt, _) => enum_adts.push(adt),
+            blaze_typeck::Def::Adt(adt) | blaze_typeck::Def::Ctor { adt, .. } => enum_adts.push(adt),
             _ => {}
         }
     }
@@ -1536,11 +1541,13 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
         pointer_bits: 64,
     };
     let keep = super::tables::task::KeepFacts { flow: &read_by, values };
-    let view = body.typeck.view(body.tys.view(&r.store.tys));
+    let body_tys = body.tys.view(&r.store.tys).map_err(EffectLowerError::TypeTable)?;
+    let view = body.typeck.view(body_tys);
     match closure {
         None => blaze_body_lower::lower(&view, done, &keep, alloc),
         Some(expr) => blaze_body_lower::lower_closure(&view, done, &keep, expr, alloc),
     }
+    .map_err(EffectLowerError::Lower)
 }
 
 fn ensure_effect_item<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, key: blaze_typeck::ItemKey) {
@@ -1601,7 +1608,20 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
                 inputs: &head.inputs,
                 input_tys: r.store.tys.view(),
             };
-            let body_view = body.typeck.view(body.tys.view(&r.store.tys));
+            let body_tys = match body.tys.view(&r.store.tys) {
+                Ok(t) => t,
+                Err(err) => {
+                    diagnostics.push(BodyDiagnostic {
+                        code: EFFECT_CODE,
+                        text: blaze_own::format_in!(alloc, "effect check could not read body type table: {err}"),
+                        start: 0,
+                        end: 0,
+                        notes: AVec::new_in(alloc),
+                    });
+                    return;
+                }
+            };
+            let body_view = body.typeck.view(body_tys);
             let provider = ProjectEffectProvider {
                 r: &*r,
                 unsafe_cell,
@@ -1679,12 +1699,22 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
                             });
                             return;
                         }
-                        Err(err) => {
+                        Err(EffectLowerError::Lower(err)) => {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
                                 text: blaze_own::format_in!(alloc, "effect check could not lower body ({:?})", err.construct),
                                 start: err.range.start,
                                 end: err.range.end,
+                                notes: AVec::new_in(alloc),
+                            });
+                            return;
+                        }
+                        Err(EffectLowerError::TypeTable(err)) => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: blaze_own::format_in!(alloc, "effect check could not read body type table: {err}"),
+                                start: 0,
+                                end: 0,
                                 notes: AVec::new_in(alloc),
                             });
                             return;
@@ -1700,12 +1730,22 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
                         Some(Ok(ir)) if blaze_body::verify(&ir).is_ok() => {
                             cached_bodies.insert(inst, CachedEffectBody { body: ir, tys: None });
                         }
-                        Some(Err(err)) => {
+                        Some(Err(EffectLowerError::Lower(err))) => {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
                                 text: blaze_own::format_in!(alloc, "effect check could not lower closure ({:?})", err.construct),
                                 start: err.range.start,
                                 end: err.range.end,
+                                notes: AVec::new_in(alloc),
+                            });
+                            return;
+                        }
+                        Some(Err(EffectLowerError::TypeTable(err))) => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: blaze_own::format_in!(alloc, "effect check could not read closure type table: {err}"),
+                                start: 0,
+                                end: 0,
                                 notes: AVec::new_in(alloc),
                             });
                             return;
@@ -1734,7 +1774,8 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
                 };
                 let materialized = target.and_then(|t| {
                     let callee_body = lower_made(r, prepared, t).ok()?;
-                    let spell = Spelling::of(&callee_body.lowered.view());
+                    let callee_view = callee_body.lowered.view();
+                    let spell = Spelling::of(&callee_view).ok()?;
                     let scope = callee_body.scope(&spell);
                     let callee_done = super::check::check_body(r, &callee_body, &scope).ok()?;
                     if !callee_done.diags.is_empty() {

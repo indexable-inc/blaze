@@ -845,31 +845,42 @@ enum IterKind<'a> {
     NotIterable(&'static str),
 }
 
-/// Extracts the concrete field list of `ty` (peeling one `&` / `&mut` if present).
-fn extract_fields<'n, 'a, S: NamesSource<'n>>(
-    r: &mut Records<'_, 'n, S>,
+/// Intermediate step of [`extract_fields`]: either resolved without mutating `Records`, or an ADT
+/// whose definition must be ensured/inspected via `&mut Records` after dropping any `PTys` view
+/// borrowing `&r.store.tys`.
+enum FieldStep<'a> {
+    Done(IterKind<'a>),
+    Adt { ref_mutbl: Option<tc::Mutbl>, inner: PTy, adt_key: tc::ItemKey },
+}
+
+/// Resolves non-ADT field metadata using only a shared `&Records` borrow so callers holding a
+/// `PTys` view over `&r.store.tys` can drop that view before calling [`extract_adt_fields`].
+fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
     tys: PTys<'_>,
     ty: PTy,
     body_spell: &Spelling<'_>,
     alloc: Alloc<'a>,
-) -> IterKind<'a> {
+) -> FieldStep<'a> {
     let (ref_mutbl, inner) = match tys.get(ty) {
         Some(PNode::Ref(mutbl, inner)) => (Some(*mutbl), *inner),
         Some(_) => (None, ty),
-        None => return IterKind::NotIterable("iterable expression has no resolved type"),
+        None => return FieldStep::Done(IterKind::NotIterable("iterable expression has no resolved type")),
     };
     let Some(node) = tys.get(inner) else {
-        return IterKind::NotIterable("iterable expression has no resolved inner type");
+        return FieldStep::Done(IterKind::NotIterable("iterable expression has no resolved inner type"));
     };
     match *node {
-        PNode::Param(_) => IterKind::Generic,
+        PNode::Param(_) => FieldStep::Done(IterKind::Generic),
         PNode::Record(schema, _) => {
             let names = match tys.record_names(schema) {
                 Some(n) => n,
                 None => match r.store.tys.view().record_names(schema) {
                     Some(n) => n,
                     None => {
-                        return IterKind::NotIterable("structural record schema has no field names");
+                        return FieldStep::Done(IterKind::NotIterable(
+                            "structural record schema has no field names",
+                        ));
                     }
                 },
             };
@@ -880,7 +891,9 @@ fn extract_fields<'n, 'a, S: NamesSource<'n>>(
                     None => match body_spell.get(nm) {
                         Ok(t) => t,
                         Err(_) => {
-                            return IterKind::NotIterable("structural record field name is unspelled");
+                            return FieldStep::Done(IterKind::NotIterable(
+                                "structural record field name is unspelled",
+                            ));
                         }
                     },
                 };
@@ -890,7 +903,7 @@ fn extract_fields<'n, 'a, S: NamesSource<'n>>(
                 access.push_str(text);
                 fields.push(FieldSpec { name, access });
             }
-            IterKind::Concrete { shape: AggShape::Record(schema), ref_mutbl, fields }
+            FieldStep::Done(IterKind::Concrete { shape: AggShape::Record(schema), ref_mutbl, fields })
         }
         PNode::Tuple(elems) => {
             let count = usize::try_from(elems.len).unwrap_or(0);
@@ -902,89 +915,114 @@ fn extract_fields<'n, 'a, S: NamesSource<'n>>(
                 let _ = write!(access, "{idx}");
                 fields.push(FieldSpec { name, access });
             }
-            IterKind::Concrete { shape: AggShape::Tuple(count), ref_mutbl, fields }
+            FieldStep::Done(IterKind::Concrete { shape: AggShape::Tuple(count), ref_mutbl, fields })
         }
-        PNode::Adt(adt_key, _) => {
-            if !r.store.adts.contains_key(&adt_key) {
-                if let Some(lib) = r.keys.library_in(r.names, adt_key) {
-                    if r.store.ensure(r.names, r.keys, Want::Adt(lib)).is_err() {
-                        return IterKind::NotIterable("struct definition could not be loaded");
-                    }
-                }
-            }
-            let Some(adt) = r.store.adts.get(&adt_key) else {
-                return IterKind::NotIterable("struct definition is not available");
-            };
-            if adt.kind == tc::AdtKind::Enum {
-                return match extract_enum_variants(r, adt_key, alloc) {
-                    Ok(variants) => IterKind::Enum { adt: adt_key, inner_ty: inner, variants },
-                    Err(why) => IterKind::NotIterable(why.message()),
-                };
-            }
-            if adt.kind != tc::AdtKind::Struct {
-                return IterKind::NotIterable("inline for supports records, tuples, structs, and enums (not unions)");
-            }
-            let Some(variant) = adt.variants.first() else {
-                return IterKind::Concrete {
-                    shape: AggShape::Struct(adt_key),
-                    ref_mutbl,
-                    fields: OwnVec::new_in(alloc),
-                };
-            };
-            let Some(adt_fields) = adt.fields.get(variant.fields.range()) else {
-                return IterKind::NotIterable("struct field range is out of bounds");
-            };
-            match variant.ctor {
-                tc::CtorKind::Unit => IterKind::Concrete {
-                    shape: AggShape::Struct(adt_key),
-                    ref_mutbl,
-                    fields: OwnVec::new_in(alloc),
-                },
-                tc::CtorKind::Tuple => {
-                    let mut fields: AVec<'a, FieldSpec<'a>> =
-                        OwnVec::with_capacity_in(adt_fields.len(), alloc);
-                    for idx in 0..adt_fields.len() {
-                        let mut name = OwnString::new_in(alloc);
-                        let _ = write!(name, "{idx}");
-                        let mut access = OwnString::new_in(alloc);
-                        let _ = write!(access, "{idx}");
-                        fields.push(FieldSpec { name, access });
-                    }
-                    IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
-                }
-                tc::CtorKind::Braces => {
-                    let Some(lib) = r.keys.library_in(r.names, adt_key) else {
-                        return IterKind::NotIterable("named struct has no library key for field spellings");
-                    };
-                    let Some(it) = r.names.text_of(lib) else {
-                        return IterKind::NotIterable("named struct has no source text");
-                    };
-                    let Ok(low) = super::heads::lower_alloc(r.names, lib, it.text, r.store.work_alloc()) else {
-                        return IterKind::NotIterable("named struct head did not lower");
-                    };
-                    let head_view = low.view();
-                    let Ok(head_spell) = Spelling::of(&head_view) else {
-                        return IterKind::NotIterable("named struct field names could not be spelled");
-                    };
-                    let mut fields: AVec<'a, FieldSpec<'a>> =
-                        OwnVec::with_capacity_in(adt_fields.len(), alloc);
-                    for f in adt_fields {
-                        let Ok(text) = head_spell.get(f.name) else {
-                            return IterKind::NotIterable("named struct field name is unspelled");
-                        };
-                        let mut name = OwnString::with_capacity_in(text.len(), alloc);
-                        name.push_str(text);
-                        let mut access = OwnString::with_capacity_in(text.len(), alloc);
-                        access.push_str(text);
-                        fields.push(FieldSpec { name, access });
-                    }
-                    IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
-                }
-            }
-        }
-        _ => IterKind::NotIterable(
+        PNode::Adt(adt_key, _) => FieldStep::Adt { ref_mutbl, inner, adt_key },
+        _ => FieldStep::Done(IterKind::NotIterable(
             "inline for requires a structural record, tuple, struct, or enum (or a reference to one)",
-        ),
+        )),
+    }
+}
+
+/// Finishes [`extract_fields_step`] for an ADT, ensuring its head in `r` if needed.
+fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    ref_mutbl: Option<tc::Mutbl>,
+    inner: PTy,
+    adt_key: tc::ItemKey,
+    alloc: Alloc<'a>,
+) -> IterKind<'a> {
+    if !r.store.adts.contains_key(&adt_key) {
+        if let Some(lib) = r.keys.library_in(r.names, adt_key) {
+            if r.store.ensure(r.names, r.keys, Want::Adt(lib)).is_err() {
+                return IterKind::NotIterable("struct definition could not be loaded");
+            }
+        }
+    }
+    let Some(adt) = r.store.adts.get(&adt_key) else {
+        return IterKind::NotIterable("struct definition is not available");
+    };
+    if adt.kind == tc::AdtKind::Enum {
+        return match extract_enum_variants(r, adt_key, alloc) {
+            Ok(variants) => IterKind::Enum { adt: adt_key, inner_ty: inner, variants },
+            Err(why) => IterKind::NotIterable(why.message()),
+        };
+    }
+    if adt.kind != tc::AdtKind::Struct {
+        return IterKind::NotIterable("inline for supports records, tuples, structs, and enums (not unions)");
+    }
+    let Some(variant) = adt.variants.first() else {
+        return IterKind::Concrete {
+            shape: AggShape::Struct(adt_key),
+            ref_mutbl,
+            fields: OwnVec::new_in(alloc),
+        };
+    };
+    let Some(adt_fields) = adt.fields.get(variant.fields.range()) else {
+        return IterKind::NotIterable("struct field range is out of bounds");
+    };
+    match variant.ctor {
+        tc::CtorKind::Unit => IterKind::Concrete {
+            shape: AggShape::Struct(adt_key),
+            ref_mutbl,
+            fields: OwnVec::new_in(alloc),
+        },
+        tc::CtorKind::Tuple => {
+            let mut fields: AVec<'a, FieldSpec<'a>> =
+                OwnVec::with_capacity_in(adt_fields.len(), alloc);
+            for idx in 0..adt_fields.len() {
+                let mut name = OwnString::new_in(alloc);
+                let _ = write!(name, "{idx}");
+                let mut access = OwnString::new_in(alloc);
+                let _ = write!(access, "{idx}");
+                fields.push(FieldSpec { name, access });
+            }
+            IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
+        }
+        tc::CtorKind::Braces => {
+            let Some(lib) = r.keys.library_in(r.names, adt_key) else {
+                return IterKind::NotIterable("named struct has no library key for field spellings");
+            };
+            let Some(it) = r.names.text_of(lib) else {
+                return IterKind::NotIterable("named struct has no source text");
+            };
+            let Ok(low) = super::heads::lower_alloc(r.names, lib, it.text, r.store.work_alloc()) else {
+                return IterKind::NotIterable("named struct head did not lower");
+            };
+            let head_view = low.view();
+            let Ok(head_spell) = Spelling::of(&head_view) else {
+                return IterKind::NotIterable("named struct field names could not be spelled");
+            };
+            let mut fields: AVec<'a, FieldSpec<'a>> =
+                OwnVec::with_capacity_in(adt_fields.len(), alloc);
+            for f in adt_fields {
+                let Ok(text) = head_spell.get(f.name) else {
+                    return IterKind::NotIterable("named struct field name is unspelled");
+                };
+                let mut name = OwnString::with_capacity_in(text.len(), alloc);
+                name.push_str(text);
+                let mut access = OwnString::with_capacity_in(text.len(), alloc);
+                access.push_str(text);
+                fields.push(FieldSpec { name, access });
+            }
+            IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
+        }
+    }
+}
+
+/// Extracts the concrete field list of `ty` (peeling one `&` / `&mut` if present).
+fn extract_fields<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    tys: PTys<'_>,
+    ty: PTy,
+    body_spell: &Spelling<'_>,
+    alloc: Alloc<'a>,
+) -> IterKind<'a> {
+    match extract_fields_step(r, tys, ty, body_spell, alloc) {
+        FieldStep::Done(res) => res,
+        FieldStep::Adt { ref_mutbl, inner, adt_key } => {
+            extract_adt_fields(r, ref_mutbl, inner, adt_key, alloc)
+        }
     }
 }
 
@@ -2124,7 +2162,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                             why: "fields::<T>() requires a struct, tuple, or record type (not a reference)",
                         });
                     }
-                    let field_res = {
+                    let field_step = {
                         let view = body.lowered.view();
                         let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
                             owner: body.owner,
@@ -2134,7 +2172,13 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                         let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
                             CheckFail::Check { owner: body.owner, error }
                         })?;
-                        extract_fields(r, body_tys, ty, &spell, alloc)
+                        extract_fields_step(r, body_tys, ty, &spell, alloc)
+                    };
+                    let field_res = match field_step {
+                        FieldStep::Done(res) => res,
+                        FieldStep::Adt { ref_mutbl, inner, adt_key } => {
+                            extract_adt_fields(r, ref_mutbl, inner, adt_key, alloc)
+                        }
                     };
                     match field_res {
                         IterKind::Generic => {

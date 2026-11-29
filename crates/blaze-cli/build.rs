@@ -195,7 +195,7 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         );
         append_const(&mut stage_generated, &doc, row_const_name(row), &mixed);
     }
-    let _ = writeln!(stage_generated, "#[cfg(test)] pub(crate) const CODE_BUILDER_TARGET_ENV: &str = {env_name:?};");
+    let _ = writeln!(stage_generated, "#[cfg(test)] pub(crate) const CODE_BUILDER_TARGET_ENV: &str = \"{env_name}\";");
     write_if_changed("stage_producers.rs", stage_generated.as_bytes())?;
 
     // 2. `PACK_FILE_ITEMS_SOURCE`: dedicated pack `FileItems` closure (`blaze-file-items` +

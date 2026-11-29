@@ -1657,7 +1657,7 @@ impl<'n> Consts<'n> {
             let has_lits = self.index.as_ref().is_some_and(|ix| ix.prechecked_lits.contains_key(&owner));
             if !has_lits {
                 let view = pre.body.lowered.view();
-                let lits = LitTable::of(&view, &pre.body.typeck, owner)?;
+                let lits = LitTable::of(&view, &pre.body.typeck, owner, r.store.tys.alloc())?;
                 let text = pre.body.expanded_text.or_else(|| owner_text(r, owner))
                     .ok_or(ConstFail::Body { item: owner, error: BodyError::NoHead(owner) })?;
                 let hash = hash_text(text);

@@ -66,7 +66,7 @@ fn try_push_linear<'a, 'id, T, A: Allocator>(
 where
     T: DropWith<&'a BrandedAlloc<'id, A>>,
 {
-    match vec.try_push(value, alloc) {
+    match vec.try_push(alloc, value) {
         Ok(()) => Ok(()),
         Err(refused) => {
             refused.value.drop_with(alloc);
@@ -79,8 +79,8 @@ fn try_clone_slice<'id, T: Copy, A: Allocator>(
     slice: &[T],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, T>, AllocFailure> {
-    let mut out = UnmanagedVec::try_with_capacity_in(slice.len(), alloc)?;
-    if let Err(err) = out.try_extend_from_slice(slice, alloc) {
+    let mut out = UnmanagedVec::try_with_capacity_in(alloc, slice.len())?;
+    if let Err(err) = out.try_extend_from_slice(alloc, slice) {
         out.free(alloc);
         return Err(err);
     }
@@ -103,7 +103,7 @@ fn insert_shift<'id, T, A: Allocator>(
     value: T,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), Refused<T>> {
-    vec.try_push(value, alloc)?;
+    vec.try_push(alloc, value)?;
     if let Some(tail) = vec.as_mut_slice().get_mut(index..) {
         tail.rotate_right(1);
     }
@@ -208,7 +208,7 @@ impl<'id> MemBlobStore<'id> {
         if offset_u32.checked_add(len_u32).is_none() {
             return Err(TransportError::LengthOverflow);
         }
-        if let Err(err) = self.data.try_extend_from_slice(bytes, alloc) {
+        if let Err(err) = self.data.try_extend_from_slice(alloc, bytes) {
             return Err(TransportError::Alloc(err));
         }
         if let Err(refused) =
@@ -779,7 +779,7 @@ impl ComputeSessionDriver {
                         return Err(DriverError::MissingBlob { peer_id, slice_id, digest });
                     };
                     blob_scratch.clear();
-                    if let Err(err) = blob_scratch.try_extend_from_slice(raw_blob, alloc) {
+                    if let Err(err) = blob_scratch.try_extend_from_slice(alloc, raw_blob) {
                         return Err(DriverError::Alloc(err));
                     }
                     let chunk_bytes = core::mem::replace(blob_scratch, UnmanagedVec::new());
@@ -1389,7 +1389,7 @@ where
                         if peer.cas.contains_blob(&digest) {
                             continue;
                         }
-                        if let Err(refused) = missing.try_push(digest, alloc) {
+                        if let Err(refused) = missing.try_push(alloc, digest) {
                             return Err(TransportError::Alloc(refused.why));
                         }
                     }
@@ -1466,7 +1466,7 @@ where
                     UnmanagedVec::new(),
                     |v: UnmanagedVec<'id, TaskResultRecord<'id>>| drop_vec_with(v, alloc),
                 );
-                if let Err(err) = records_guard.try_reserve(task_count, alloc) {
+                if let Err(err) = records_guard.try_reserve(alloc, task_count) {
                     return Err(TransportError::Alloc(err));
                 }
 
@@ -1494,7 +1494,7 @@ where
                         SimByzantineMode::CorruptOutputBytes => {
                             if let Some(first) = output_bytes.get_mut(0) {
                                 *first ^= 0xFF;
-                            } else if let Err(refused) = output_bytes.try_push(0xFF, alloc) {
+                            } else if let Err(refused) = output_bytes.try_push(alloc, 0xFF) {
                                 output_bytes.free(alloc);
                                 return Err(TransportError::Alloc(refused.why));
                             }
@@ -1745,7 +1745,7 @@ where
         let Some(item) = self.in_flight.get(pos) else {
             return Ok(None);
         };
-        if let Err(err) = out_buf.try_extend_from_slice(item.bytes.as_slice(), alloc) {
+        if let Err(err) = out_buf.try_extend_from_slice(alloc, item.bytes.as_slice()) {
             return Err(TransportError::Alloc(err));
         }
         let Some(delivered) = remove_shift(&mut self.in_flight, pos) else {
@@ -1980,7 +1980,7 @@ mod tests {
                 make_task_spec(TaskKind::Bzir01, 450, b1, policy),
             ];
             let mut wave1 = UnmanagedVec::new();
-            assert_eq!(wave1.try_reserve(wave1_specs.len(), &alloc), Ok(()));
+            assert_eq!(wave1.try_reserve(&alloc, wave1_specs.len()), Ok(()));
             let wave1_req: [&[Digest]; 6] = [
                 &[b0, b3],
                 &[b0, b2],
@@ -1990,7 +1990,7 @@ mod tests {
                 &[b0, b1, b2],
             ];
             for (spec, req) in wave1_specs.iter().zip(wave1_req.iter()) {
-                let push_res = wave1.try_push(build_submission(*spec, req, &alloc), &alloc);
+                let push_res = wave1.try_push(&alloc, build_submission(*spec, req, &alloc));
                 assert!(push_res.is_ok());
             }
 
@@ -2033,10 +2033,10 @@ mod tests {
                 make_task_spec(TaskKind::SotaScc, 800, b3, policy2),
             ];
             let mut wave2 = UnmanagedVec::new();
-            assert_eq!(wave2.try_reserve(wave2_specs.len(), &alloc), Ok(()));
+            assert_eq!(wave2.try_reserve(&alloc, wave2_specs.len()), Ok(()));
             let wave2_req: [&[Digest]; 3] = [&[b0, b1], &[b1, b2], &[b0, b3]];
             for (spec, req) in wave2_specs.iter().zip(wave2_req.iter()) {
-                let push_res = wave2.try_push(build_submission(*spec, req, &alloc), &alloc);
+                let push_res = wave2.try_push(&alloc, build_submission(*spec, req, &alloc));
                 assert!(push_res.is_ok());
             }
 
@@ -2186,7 +2186,7 @@ mod tests {
 
                 let spec = make_task_spec(TaskKind::SotaScc, 1_000, b0, policy);
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(build_submission(spec, &[b0], &alloc), &alloc).is_ok());
+                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2342,8 +2342,8 @@ mod tests {
                 let t1 = make_task_spec(TaskKind::Bzir01, 900, b0, policy);
                 let t2 = make_task_spec(TaskKind::Bodies, 700, b1, policy);
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(build_submission(t1, &[b0], &alloc), &alloc).is_ok());
-                assert!(tasks.try_push(build_submission(t2, &[b1], &alloc), &alloc).is_ok());
+                assert!(tasks.try_push(&alloc, build_submission(t1, &[b0], &alloc)).is_ok());
+                assert!(tasks.try_push(&alloc, build_submission(t2, &[b1], &alloc)).is_ok());
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2474,7 +2474,7 @@ mod tests {
                 );
 
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(build_submission(spec, &[b0], &alloc), &alloc).is_ok());
+                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2563,7 +2563,7 @@ mod tests {
                 }
 
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(build_submission(spec, &[b0], &alloc), &alloc).is_ok());
+                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2677,7 +2677,7 @@ mod tests {
                 );
 
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(build_submission(spec, &[b0], &alloc), &alloc).is_ok());
+                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
 
                 let res = driver.run_wave_in(
                     &mut cluster,
@@ -2755,7 +2755,7 @@ mod tests {
                 );
 
                 let mut tasks = UnmanagedVec::new();
-                assert!(tasks.try_push(build_submission(spec, &[b0], &alloc), &alloc).is_ok());
+                assert!(tasks.try_push(&alloc, build_submission(spec, &[b0], &alloc)).is_ok());
 
                 let res = driver.run_wave_in(
                     &mut cluster,

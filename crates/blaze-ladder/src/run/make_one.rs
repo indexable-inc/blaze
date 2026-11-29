@@ -6009,7 +6009,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         let function = program.function(i);
         if program.ctor_of(tabled).is_some()
             || Some(tabled) == program.fn_lang(FnLang::DropInPlace)
-            || matches!(function.kind, crate::front::FnKind::Foreign)
+            || matches!(function.kind, FnKind::Foreign)
         {
             return None;
         }

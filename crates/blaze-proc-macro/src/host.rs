@@ -515,7 +515,7 @@ impl Runtime {
             }
         }
         drop(file);
-        let found = crate::module::hex(&hasher.finish());
+        let found = blaze_hex::Hex(&hasher.finish()).to_string();
         if found != module.wasm_sha256 {
             return Err(RuntimeError::Wasm(crate::module::ModuleError::Digest {
                 key: module.key.clone(),

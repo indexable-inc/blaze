@@ -237,7 +237,7 @@ impl ScriptRuntime {
         let failed = |why: String| ScriptError { package: package.to_owned(), why: ScriptWhy::Load(why) };
         reject_wasm_magic(package, bytes)?;
         let sha256 = blaze_sha256::digest(bytes);
-        let hex_digest = crate::module::hex(&sha256);
+        let hex_digest = blaze_hex::Hex(&sha256);
         let key = sha256_hex(format!("{hex_digest}\n{}\n", self.code_id).as_bytes());
         let root = self.store.join("build-script/native");
         let dir = root.join(&key);
@@ -333,8 +333,8 @@ impl ScriptRuntime {
     }
 
     /// Runs native build script `loaded` confined under `bstd::procs::hermetic` via
-    /// [`crate::native_bridge::run_native_build_script`], parsing its `cargo:` directives and
-    /// `OUT_DIR` files into [`ScriptRun`].
+    /// `run_native_build_script`, parsing its `cargo:` directives and `OUT_DIR` files into
+    /// [`ScriptRun`].
     pub fn run<'a>(&self, loaded: &LoadedScript, script: Arc<Script>, env: &Env<'_>, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
         let base = self.base(loaded, &script, env, alloc);
         self.fresh(loaded, script, base, alloc)
@@ -415,7 +415,7 @@ impl ScriptRuntime {
         let env_refs: Vec<(&str, &str)> = env_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let extra_refs: Vec<&Path> = extra_reads.iter().map(PathBuf::as_path).collect();
 
-        let ran = crate::native_bridge::run_native_build_script(
+        let ran = run_native_build_script(
             &loaded.program,
             &canon_manifest,
             &canon_out,
@@ -423,7 +423,7 @@ impl ScriptRuntime {
             &env_refs,
             DIRECT_RUN_DEADLINE,
         )
-        .map_err(|err| named(ScriptWhy::Trapped { why: err.to_string(), stderr: String::new() }))?;
+        .map_err(|why| named(ScriptWhy::Trapped { why, stderr: String::new() }))?;
 
         if ran.exit_code != 0 {
             let code = u32::try_from(ran.exit_code).unwrap_or(1);
@@ -453,6 +453,247 @@ impl ScriptRuntime {
         }
         Ok(ScriptRun { outputs, base, reads: Vec::new(), fuel: 0, peak_memory: 0, spawns: 0 })
     }
+}
+
+/// Parsed output of running a native host build-script binary under `bstd::procs::hermetic`.
+struct NativeScriptOutput {
+    exit_code: i32,
+    #[cfg(test)]
+    cfgs: Vec<String>,
+    #[cfg(test)]
+    rustc_envs: Vec<(String, String)>,
+    output_files: Vec<String>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs a native host build-script binary directly through Blaze's cross-platform hermetic
+/// sandbox (`bstd::procs::hermetic`: macOS Seatbelt / Linux Landlock + seccomp) with
+/// deterministic clock (`SOURCE_DATE_EPOCH=0`) and explicit read/output roots.
+fn run_native_build_script(
+    binary: &Path,
+    manifest_dir: &Path,
+    out_dir: &Path,
+    extra_read_dirs: &[&Path],
+    env_vars: &[(&str, &str)],
+    deadline_dur: Duration,
+) -> Result<NativeScriptOutput, String> {
+    use blaze_core::wait::Deadline;
+    use blaze_own::{AVec, Vec as OVec};
+    use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};
+    use bstd::{
+        mem::TASK_FRAME,
+        procs::{
+            Exit,
+            hermetic::{
+                Budget, Capture, ClockSpec, Hermetic, HermeticCapOpts, HermeticOpts, HermeticSpec,
+                HermeticStreams, Level, Program, ReportSpec,
+            },
+        },
+    };
+
+    fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let canon_bin = fs::canonicalize(binary).map_err(|e| format!("{}: {e}", binary.display()))?;
+    let canon_manifest = fs::canonicalize(manifest_dir).map_err(|e| format!("{}: {e}", manifest_dir.display()))?;
+    let canon_out = fs::canonicalize(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let bin_str = canon_bin.to_str().ok_or_else(|| "non-UTF-8 binary path".to_owned())?;
+    let manifest_str = canon_manifest.to_str().ok_or_else(|| "non-UTF-8 manifest_dir path".to_owned())?;
+    let out_str = canon_out.to_str().ok_or_else(|| "non-UTF-8 out_dir path".to_owned())?;
+
+    let mut canon_extra = Vec::with_capacity(extra_read_dirs.len() + 1);
+    for dir in extra_read_dirs {
+        let c = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let s = c.to_str().ok_or_else(|| "non-UTF-8 extra read dir".to_owned())?.to_owned();
+        canon_extra.push(s);
+    }
+
+    let bin_bytes = fs::read(&canon_bin).map_err(|e| format!("{}: {e}", canon_bin.display()))?;
+    let bin_digest = Digest(bstd::digest::blake3(&bin_bytes));
+
+    let mut env: Vec<(&str, &str)> = Vec::with_capacity(env_vars.len() + 4);
+    env.push(("CARGO_MANIFEST_DIR", manifest_str));
+    env.push(("OUT_DIR", out_str));
+    env.push(("SOURCE_DATE_EPOCH", "0"));
+    env.push(("TMPDIR", out_str));
+    for &(k, v) in env_vars {
+        env.push((k, v));
+    }
+    env.sort_by(|a, b| a.0.cmp(b.0));
+    let mut dedup_env: Vec<(&str, &str)> = Vec::with_capacity(env.len());
+    for pair in env {
+        match dedup_env.last_mut() {
+            Some(last) if last.0 == pair.0 => *last = pair,
+            _ => dedup_env.push(pair),
+        }
+    }
+
+    let mut helper_paths: Vec<String> = Vec::new();
+    let push_helper = |list: &mut Vec<String>, path: String| {
+        if !list.iter().any(|existing| existing == &path) {
+            list.push(path);
+        }
+    };
+    let mut needs_sh = bin_bytes.starts_with(b"#!");
+    if let Some(&(_, rustc_val)) = dedup_env.iter().find(|&&(k, _)| k == "RUSTC")
+        && rustc_val.starts_with('/')
+        && let Ok(canon_rustc) = fs::canonicalize(rustc_val)
+        && canon_rustc.is_file()
+        && let Some(canon_rustc_str) = canon_rustc.to_str()
+    {
+        let under_root = canon_extra.iter().any(|dir| {
+            canon_rustc_str.starts_with(dir.as_str())
+                && canon_rustc_str.as_bytes().get(dir.len()) == Some(&b'/')
+        }) || (canon_rustc_str.starts_with(manifest_str)
+            && canon_rustc_str.as_bytes().get(manifest_str.len()) == Some(&b'/'));
+        if under_root {
+            push_helper(&mut helper_paths, canon_rustc_str.to_owned());
+            if let Ok(rustc_bytes) = fs::read(&canon_rustc)
+                && rustc_bytes.starts_with(b"#!")
+            {
+                needs_sh = true;
+            }
+        }
+    }
+    if needs_sh {
+        if Path::new("/bin/sh").exists() {
+            push_helper(&mut helper_paths, "/bin/sh".to_owned());
+            if let Ok(real_sh) = fs::canonicalize("/bin/sh")
+                && let Some(s) = real_sh.to_str()
+            {
+                push_helper(&mut helper_paths, s.to_owned());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for shell in ["/bin/bash", "/bin/dash", "/bin/zsh"] {
+                if Path::new(shell).exists() {
+                    push_helper(&mut helper_paths, shell.to_owned());
+                }
+            }
+            if let Ok(selected) = fs::canonicalize("/private/var/select/sh")
+                && selected.is_file()
+                && let Some(s) = selected.to_str()
+            {
+                push_helper(&mut helper_paths, s.to_owned());
+            }
+            if Path::new("/private/var/select").is_dir() {
+                let sel = "/private/var/select".to_owned();
+                if !canon_extra.contains(&sel) {
+                    canon_extra.push(sel);
+                }
+            }
+        }
+    }
+    let helper_refs: Vec<&str> = helper_paths.iter().map(String::as_str).collect();
+
+    let (world, _) = crate::record::native_world(&canon_out)
+        .map_err(|e| format!("open hermetic world: {e}"))?;
+    let spawner = world
+        .need_host()
+        .and_then(|h| h.spawner())
+        .map_err(|e| format!("missing host spawner: {}", e.capability))?;
+    let clock = world
+        .need_clock()
+        .map_err(|e| format!("missing clock: {}", e.capability))?;
+    let deadline = Deadline::after(clock.now().since_start(), deadline_dur);
+    let cx = world
+        .cx(deadline_dur.saturating_add(Duration::from_secs(60)), TASK_FRAME)
+        .map_err(|_| "hermetic world stopped".to_owned())?;
+    let alloc = Alloc::global();
+
+    let tree = RootKind::Tree { tree: bin_digest };
+    let mut roots: AVec<'_, Root<'_>> = OVec::new_in(alloc);
+    let mut spellings: Vec<&str> = Vec::new();
+    roots.push(Root { name: "manifest_dir", kind: tree });
+    spellings.push(manifest_str);
+    for extra in &canon_extra {
+        if !spellings.contains(&extra.as_str()) && extra.as_str() != out_str {
+            roots.push(Root { name: "extra_read", kind: tree });
+            spellings.push(extra.as_str());
+        }
+    }
+    let output_id = RootId(roots.len() as u8);
+    roots.push(Root { name: "OUT_DIR", kind: RootKind::Output });
+    spellings.push(out_str);
+
+    let mut mounts: AVec<'_, Mount<'_>> = OVec::new_in(alloc);
+    for (idx, spelling) in spellings.iter().enumerate() {
+        mounts.push(Mount { spelling: spelling.as_bytes(), root: RootId(idx as u8) });
+    }
+    let roots = Roots::new(&roots).map_err(|e| format!("hermetic roots error: {e:?}"))?;
+
+    let clock_spec = match dedup_env.iter().find(|(name, _)| *name == "SOURCE_DATE_EPOCH") {
+        Some((_, value)) => value
+            .parse::<u64>()
+            .map_or(ClockSpec::NeverAsks, |unix_secs| ClockSpec::Fixed { unix_secs }),
+        None => ClockSpec::NeverAsks,
+    };
+
+    let spec = HermeticSpec::new(HermeticOpts {
+        program: Program::Stored { name: bin_str, digest: bin_digest, path: bin_str },
+        args: &[],
+        env: &dedup_env,
+        roots,
+        mounts: &mounts,
+        cwd: manifest_str,
+        helpers: &helper_refs,
+        helper_folders: &[],
+        channels: &[],
+        clock: clock_spec,
+        seed: 0,
+        budget: Budget { cpu: deadline_dur.saturating_mul(16), memory: 16 << 30, steps: None },
+        deadline,
+        streams: HermeticStreams {
+            stdout: Capture::Keep { most: 16 << 20 },
+            stderr: Capture::Keep { most: 4 << 20 },
+        },
+        level: Level::Inputs,
+        report: ReportSpec::WholeRoots,
+    })
+    .map_err(|e| format!("hermetic spec refused: {:?}", e.fault))?;
+
+    let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock });
+    let files = crate::native_script::OutDir { root: output_id, folder: out_str, package_root: None };
+    let ran = hermetic
+        .run(&cx, &spec, &files, alloc)
+        .map_err(|e| format!("hermetic run failed: {:?}", e.fault))?;
+
+    let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
+    let exit_code = match ran.exit {
+        Exit::Exited(code) => code,
+        Exit::Signaled(sig) => -(sig as i32),
+    };
+    let output_files: Vec<String> = ran.outputs.entries().map(|o| o.path.as_str().to_owned()).collect();
+
+    #[cfg(test)]
+    let (cfgs, rustc_envs) = {
+        let mut cfgs = Vec::new();
+        let mut rustc_envs = Vec::new();
+        for line in stdout.lines() {
+            let rest = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:"));
+            let Some(directive) = rest else { continue };
+            if let Some(v) = directive.strip_prefix("rustc-cfg=") {
+                cfgs.push(v.to_owned());
+            } else if let Some(v) = directive.strip_prefix("rustc-env=")
+                && let Some((k, val)) = v.split_once('=')
+            {
+                rustc_envs.push((k.to_owned(), val.to_owned()));
+            }
+        }
+        (cfgs, rustc_envs)
+    };
+
+    Ok(NativeScriptOutput {
+        exit_code,
+        #[cfg(test)]
+        cfgs,
+        #[cfg(test)]
+        rustc_envs,
+        output_files,
+        stdout,
+        stderr,
+    })
 }
 
 /// Quotes `text` as a single-quoted POSIX shell literal (every character literal; `'` becomes `'\''`).
@@ -992,9 +1233,8 @@ mod pinned_rustc_tests {
     use blaze_build_script::key::{CMode, RunLimits};
     use blaze_ids::ContentId;
 
-    use super::{ScriptRuntime, TempDirGuard};
+    use super::{ScriptRuntime, TempDirGuard, run_native_build_script};
     use crate::{
-        native_bridge::run_native_build_script,
         script_sandbox::{Script, ScriptRoot, Tree, dep_mount::DepViews},
         spawn_route::SpawnSetting,
     };
