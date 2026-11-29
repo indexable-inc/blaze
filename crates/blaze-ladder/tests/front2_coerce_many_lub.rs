@@ -1,6 +1,8 @@
 //! End-to-end front2 checks for `CoerceMany` when expected is an unconstrained outer type
 //! variable (e.g. `with_label_values(&[&s, "lit"])` where `fn with_labels<V: AsRef<str>>(&[V])`),
-//! alongside concrete-expected and incompatible-element negative controls.
+//! alongside concrete-expected and incompatible-element negative controls; the hint a later
+//! source takes from the merged type (arrays, `break`); and unsizing of an unresolved source
+//! toward a `dyn` (`faces_dyn`, rules/coerce.rs).
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
@@ -120,6 +122,21 @@ fn pos_break_tuple_unsize(c: bool) {
     });
 }
 
+// harness-native-render media/shader.rs: `Arc<?T>` to an `Arc` whose argument is a SIZED type that
+// only reaches a `dyn` deep inside: `?T` is that type (no unsizing is possible), so `Arc<?T>:
+// Default` is decided. Before rules/coerce.rs `faces_dyn`: E0283 on `Arc<?T>: Default`.
+fn pos_default_into_sized_wrapper_of_dyn() {
+    let _built: std::sync::Arc<std::sync::Mutex<Option<Box<dyn Tr>>>> = std::sync::Arc::default();
+}
+
+fn takes_display(_d: &dyn core::fmt::Display) {}
+
+// What #2835 was for, kept: `&?E` (`?E` = `<?F as FromStr>::Err`, unresolved inside the closure)
+// to `&dyn Display` is an unsizing deferred until `?F = u32`, not `?E = dyn Display`.
+fn pos_parse_map_err_to_dyn(s: &str) -> Result<u32, ()> {
+    s.parse().map_err(|e| takes_display(&e))
+}
+
 // Controls that stay errors: the hint never makes incompatible tuples agree.
 fn neg_tuple_int_kinds() {
     let _xs = [(1u8, "a"), (2u16, "b")];
@@ -186,6 +203,8 @@ fn coerce_many_unconstrained_expected_positive_and_negative_controls() {
         ("pos_tuple_deref_and_empty", none),
         ("pos_tuple_annotated", none),
         ("pos_break_tuple_unsize", none),
+        ("pos_default_into_sized_wrapper_of_dyn", none),
+        ("pos_parse_map_err_to_dyn", none),
         ("neg_tuple_int_kinds", &["E0308"][..]),
         ("neg_tuple_arity", &["E0308"][..]),
         ("neg_tuple_array_lengths", &["E0308"][..]),
