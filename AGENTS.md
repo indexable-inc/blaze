@@ -24,10 +24,10 @@ execution at the hardware's floor.
   would contest or a change of direction that cannot be undone. Choose the design that is best in
   the long run, as if time were unlimited, even when it is unlike anything you have seen. When
   comparing options, show each one's relative effort as a unitless bar (`[████████░░]`).
-- **Before work:** Before any Rust or Cargo work, read `.agents/skills/must_read_blaze/SKILL.md`.
-  Append to `agents/feature-requests.md` each missing feature and each mistake a stricter check
-  would have caught. Run tasks in subagents by default, so the coordinator stays free to take new
-  ones. If a sandbox blocks a command or tool, stop, ask the user for full permissions, and wait.
+- **Before work:** Read `.agents/skills/must_read_blaze/SKILL.md` before Rust/Cargo work. Log
+  missing features and stricter-check wins in `agents/feature-requests.md`. Use subagents by default
+  so the coordinator stays free. Stop and ask for full permissions if a sandbox blocks a tool. Play
+  `afplay /System/Library/Sounds/Glass.aiff` right after responding.
 - **Docs & skills:** [docs/contributing.md](docs/contributing.md), [docs/README.md](docs/README.md)
   and `.agents/skills/`. Load the matching skill before work in its domain, and `authoring-prompts`
   before editing a rule, skill or brief.
