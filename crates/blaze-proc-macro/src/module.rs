@@ -18,7 +18,6 @@
 //! `<store>/proc-macro/compiled/<code key>` and its `.seal`, keyed by the wasm's digest and the
 //! runtime ([`COMPILED_DIR`]; `host.rs`, "Compiled records").
 
-use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::{fs::{self, File, read, read_dir}, io::{Error as IoError, ErrorKind, Read, Write as _}, path::{Path, PathBuf}, process};
@@ -1004,6 +1003,9 @@ pub enum ModuleError {
     Digest { key: String, held: String, found: String },
     /// A line of `macros` that is not one.
     Macros { key: String, line: String },
+    /// A concurrent publish race found an existing record under `key` whose contents differ from
+    /// the payload being published.
+    Conflict { key: blaze_own::String<blaze_own::SharedAlloc<'static>>, file: &'static str },
 }
 
 impl core::fmt::Display for ModuleError {
@@ -1018,6 +1020,9 @@ impl core::fmt::Display for ModuleError {
                 write!(f, "module {key}: its wasm-sha256 says {held}, its module.wasm is {found}")
             }
             ModuleError::Macros { key, line } => write!(f, "module {key}: `macros` has the line {line:?}, which lists no macro"),
+            ModuleError::Conflict { key, file } => {
+                write!(f, "module {}: concurrent publish conflict on `{file}`", key.as_str())
+            }
         }
     }
 }
@@ -1193,8 +1198,6 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
     })
 }
 
-static WRITE_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PublishPlant {
     None,
@@ -1206,6 +1209,8 @@ enum PublishPlant {
     SkipRaceLoserParentSync,
     #[cfg(test)]
     SkipCreatedParentSync,
+    #[cfg(test)]
+    SkipConflictCheck,
 }
 
 trait PublishFs {
@@ -1299,14 +1304,26 @@ fn verify_published_dir(
     fs_ops: &dyn PublishFs,
     final_dir: &Path,
     key: &str,
+    expected: &PublishPayload<'_>,
+    check_conflict: bool,
+    shared: blaze_own::SharedAlloc<'static>,
 ) -> Result<(), ModuleError> {
-    let shared = blaze_own::SharedAlloc::global();
     let mut buf = blaze_own::Vec::new_in(shared);
-    for required in ["identity", "macros", "decls"] {
+    for (required, want) in [
+        ("identity", expected.identity),
+        ("macros", expected.macros),
+        ("decls", expected.decls_line),
+    ] {
         let path = final_dir.join(required);
         fs_ops
             .read_file(&path, &mut buf)
             .map_err(|error| ModuleError::Io { path, error })?;
+        if check_conflict && buf.as_slice() != want {
+            return Err(ModuleError::Conflict {
+                key: blaze_own::String::from_str_in(key, shared),
+                file: required,
+            });
+        }
     }
     let digest_path = final_dir.join(BIN_SHA256_FILENAME);
     fs_ops
@@ -1322,6 +1339,12 @@ fn verify_published_dir(
     }
     let mut held = blaze_own::String::new_in(shared);
     held.push_str(held_str);
+    if check_conflict && buf.as_slice() != expected.digest_line {
+        return Err(ModuleError::Conflict {
+            key: blaze_own::String::from_str_in(key, shared),
+            file: BIN_SHA256_FILENAME,
+        });
+    }
 
     let bin_path = final_dir.join(NATIVE_BIN_FILENAME);
     if !fs_ops.is_executable(&bin_path) {
@@ -1342,6 +1365,12 @@ fn verify_published_dir(
             found,
         });
     }
+    if check_conflict && buf.as_slice() != expected.bin_bytes {
+        return Err(ModuleError::Conflict {
+            key: blaze_own::String::from_str_in(key, shared),
+            file: NATIVE_BIN_FILENAME,
+        });
+    }
     Ok(())
 }
 
@@ -1360,8 +1389,9 @@ fn ensure_dir_durable(
     fs_ops: &mut impl PublishFs,
     dir: &Path,
     sync_created_parents: bool,
+    shared: blaze_own::SharedAlloc<'static>,
 ) -> Result<(), ModuleError> {
-    let mut missing = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
+    let mut missing = blaze_own::Vec::new_in(shared);
     for anc in dir.ancestors() {
         if anc.as_os_str().is_empty() || fs_ops.exists_dir(anc) {
             break;
@@ -1395,6 +1425,7 @@ fn publish_native_bin_dir(
     key: &str,
     payload: &PublishPayload<'_>,
     plant: PublishPlant,
+    shared: blaze_own::SharedAlloc<'static>,
 ) -> Result<(), ModuleError> {
     #[cfg(not(test))]
     let _ = plant;
@@ -1402,7 +1433,7 @@ fn publish_native_bin_dir(
     let sync_created_parents = plant != PublishPlant::SkipCreatedParentSync;
     #[cfg(not(test))]
     let sync_created_parents = true;
-    ensure_dir_durable(fs_ops, modules_dir, sync_created_parents)?;
+    ensure_dir_durable(fs_ops, modules_dir, sync_created_parents, shared)?;
     let _ = fs_ops.remove_dir_all(stage);
     fs_ops.create_dir(stage).map_err(|error| ModuleError::Io {
         path: stage.to_path_buf(),
@@ -1476,7 +1507,11 @@ fn publish_native_bin_dir(
                     error: sync_err,
                 })?;
             }
-            verify_published_dir(fs_ops, final_dir, key)?;
+            #[cfg(test)]
+            let check_conflict = plant != PublishPlant::SkipConflictCheck;
+            #[cfg(not(test))]
+            let check_conflict = true;
+            verify_published_dir(fs_ops, final_dir, key, payload, check_conflict, shared)?;
         }
     }
     Ok(())
@@ -1501,12 +1536,13 @@ pub fn write_native_bin_module(
     let identity_text = native_identity(id, target, alloc);
     let key = native_module_key(id, target, alloc);
     let modules_dir = store.join("proc-macro/modules");
-    let seq = WRITE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = process::id();
     let mut stage_name = blaze_own::String::new_in(shared);
+    // Live stack frame address is unique across all concurrent threads in this process.
+    let frame_nonce = core::ptr::from_ref(&modules_dir) as usize;
     let _ = core::fmt::Write::write_fmt(
         &mut stage_name,
-        format_args!(".tmp-{}-{pid}-{seq}", key.as_str()),
+        format_args!(".tmp-{}-{pid}-{frame_nonce:x}", key.as_str()),
     );
     let stage = modules_dir.join(stage_name.as_str());
     let final_dir = modules_dir.join(key.as_str());
@@ -1550,7 +1586,16 @@ pub fn write_native_bin_module(
     };
 
     let mut os_fs = OsPublishFs;
-    publish_native_bin_dir(&mut os_fs, &modules_dir, &stage, &final_dir, key.as_str(), &payload, PublishPlant::None)?;
+    publish_native_bin_dir(
+        &mut os_fs,
+        &modules_dir,
+        &stage,
+        &final_dir,
+        key.as_str(),
+        &payload,
+        PublishPlant::None,
+        shared,
+    )?;
     read_module_by_key(store, key.as_str().into(), id.name, id.version)
 }
 
@@ -2012,11 +2057,12 @@ mod header_tests {
             Ok(())
         };
 
+        let shared = blaze_own::SharedAlloc::global();
         let run_matrix = |plant: PublishPlant| -> Result<(), String> {
             // 1. Clean publish on a fresh store (only `/store` exists) must succeed and satisfy
             //    full ancestor + file reachability oracle with must_exist=true.
             let mut clean = SimCrashFs::new(&store_root, None, None, true);
-            publish_native_bin_dir(&mut clean, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant)
+            publish_native_bin_dir(&mut clean, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant, shared)
                 .map_err(|e| format!("clean publish failed: {e}"))?;
             check_durable_oracle(&clean.durable, true)?;
             let total_ops = clean.op_count;
@@ -2024,14 +2070,14 @@ mod header_tests {
             // 2. Inject I/O error at EVERY op index 0..total_ops.
             for fail_at in 0..total_ops {
                 let mut fs_sim = SimCrashFs::new(&store_root, Some(fail_at), None, true);
-                let _ = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant);
+                let _ = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant, shared);
                 check_durable_oracle(&fs_sim.durable, false)?;
             }
 
             // 3. Inject power-loss crash at EVERY op index 0..=total_ops.
             for crash_at in 0..=total_ops {
                 let mut fs_sim = SimCrashFs::new(&store_root, None, Some(crash_at), true);
-                let res = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant);
+                let res = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant, shared);
                 check_durable_oracle(&fs_sim.durable, res.is_ok())?;
             }
 
@@ -2040,7 +2086,7 @@ mod header_tests {
             //    Writer B runs and hits `DirectoryNotEmpty`, then power loss occurs immediately
             //    after Writer B returns Ok!
             let mut race_fs = SimCrashFs::new(&store_root, None, None, true);
-            ensure_dir_durable(&mut race_fs, &modules_dir, true).expect("mkdir modules");
+            ensure_dir_durable(&mut race_fs, &modules_dir, true, shared).expect("mkdir modules");
             race_fs.create_dir(&stage).expect("mkdir stage A");
             race_fs.write_and_sync_file(&stage.join("identity"), payload.identity, false).expect("id");
             race_fs.write_and_sync_file(&stage.join("macros"), payload.macros, false).expect("macros");
@@ -2051,24 +2097,86 @@ mod header_tests {
             race_fs.rename(&stage, &final_dir).expect("writer A rename");
             // Writer A paused BEFORE `sync_dir(modules_dir)` -> `durable` does NOT have `final_dir` yet!
             assert!(!race_fs.durable.dirs.contains(&final_dir));
-            publish_native_bin_dir(&mut race_fs, &modules_dir, &stage_b, &final_dir, "key-native-1", &payload, plant)
+            publish_native_bin_dir(&mut race_fs, &modules_dir, &stage_b, &final_dir, "key-native-1", &payload, plant, shared)
                 .map_err(|e| format!("writer B race-loser failed: {e}"))?;
             // Immediate crash after Writer B returned Ok -> `final_dir` MUST be durable!
             check_durable_oracle(&race_fs.durable, true)?;
 
+            // 5. Conflicting-winner races: Writer A published a complete, self-consistent,
+            //    synced record under the same key, differing in `identity`, `macros`, `decls`, or
+            //    `native.bin` + `bin-sha256`. Writer B MUST fail with `ModuleError::Conflict`
+            //    naming the conflicting file instead of silently adopting the winner!
+            let alt_bin = b"\x7fELF-different-native-bin";
+            let alt_digest = format!("{}\n", sha256_hex(alt_bin));
+            let conflict_cases: [(&'static str, PublishPayload<'_>); 4] = [
+                (
+                    "identity",
+                    PublishPayload { identity: b"id-conflict\n", ..payload },
+                ),
+                (
+                    "macros",
+                    PublishPayload { macros: b"0 bang different_macro\n", ..payload },
+                ),
+                (
+                    "decls",
+                    PublishPayload { decls_line: b"__other_decls__\n", ..payload },
+                ),
+                (
+                    BIN_SHA256_FILENAME,
+                    PublishPayload {
+                        bin_bytes: alt_bin,
+                        digest_line: alt_digest.as_bytes(),
+                        ..payload
+                    },
+                ),
+            ];
+            for (expected_file, winner_payload) in conflict_cases {
+                let mut c_fs = SimCrashFs::new(&store_root, None, None, true);
+                publish_native_bin_dir(
+                    &mut c_fs,
+                    &modules_dir,
+                    &stage,
+                    &final_dir,
+                    "key-native-1",
+                    &winner_payload,
+                    PublishPlant::None,
+                    shared,
+                )
+                .map_err(|e| format!("winner publish for {expected_file} failed: {e}"))?;
+                let res = publish_native_bin_dir(
+                    &mut c_fs,
+                    &modules_dir,
+                    &stage_b,
+                    &final_dir,
+                    "key-native-1",
+                    &payload,
+                    plant,
+                    shared,
+                );
+                match res {
+                    Err(ModuleError::Conflict { file, .. }) if file == expected_file => {}
+                    other => {
+                        return Err(format!(
+                            "conflicting race on `{expected_file}` expected ModuleError::Conflict, got {other:?}"
+                        ));
+                    }
+                }
+            }
+
             Ok(())
         };
 
-        // Clean implementation passes every failure, crash, fresh-store, and 2-writer race point.
+        // Clean implementation passes every failure, crash, fresh-store, identical-race, and
+        // conflicting-race point.
         run_matrix(PublishPlant::None).expect("clean publish DST must pass");
 
         // Race-loser MUST fail closed when an existing `final_dir` is incomplete/corrupt (missing `macros`).
         let mut corrupt_fs = SimCrashFs::new(&store_root, None, None, true);
-        ensure_dir_durable(&mut corrupt_fs, &final_dir, true).expect("mkdir final");
+        ensure_dir_durable(&mut corrupt_fs, &final_dir, true, shared).expect("mkdir final");
         corrupt_fs.write_and_sync_file(&final_dir.join(BIN_SHA256_FILENAME), payload.digest_line, false).expect("sha");
         corrupt_fs.write_and_sync_file(&final_dir.join(NATIVE_BIN_FILENAME), payload.bin_bytes, true).expect("bin");
         assert!(
-            publish_native_bin_dir(&mut corrupt_fs, &modules_dir, &stage_b, &final_dir, "key-native-1", &payload, PublishPlant::None).is_err(),
+            publish_native_bin_dir(&mut corrupt_fs, &modules_dir, &stage_b, &final_dir, "key-native-1", &payload, PublishPlant::None, shared).is_err(),
             "race-loser must reject incomplete pre-existing final_dir missing identity/macros/decls"
         );
 
@@ -2094,6 +2202,12 @@ mod header_tests {
         assert!(
             run_matrix(PublishPlant::SkipCreatedParentSync).is_err(),
             "DST must catch PublishPlant::SkipCreatedParentSync"
+        );
+
+        // Planted-bug control 5: skipping conflict check on race-loser MUST fail the conflict oracle.
+        assert!(
+            run_matrix(PublishPlant::SkipConflictCheck).is_err(),
+            "DST must catch PublishPlant::SkipConflictCheck"
         );
     }
 

@@ -675,7 +675,27 @@ impl<'r> ProcMacros<'r> {
                     }
                     let base_dir = native_manifest_stage_root(&module.compiled);
                     let seq = self.stage_seq.fetch_add(1, Ordering::Relaxed);
+                    let has_safe_files = listed.iter().any(|(name, bytes)| {
+                        !matches!(bytes, crate::sandbox::ListedBytes::Submodule(_)) && safe_rel_path(name)
+                    });
                     listed_dir = materialize_listed_in(&base_dir, &package.files, seq, alloc);
+                    if has_safe_files && listed_dir.is_none() {
+                        let expand_err = ExpandError {
+                            krate: macro_crate.label.as_str().into(),
+                            name: export.name.as_str().into(),
+                            error: CallError::Failed(
+                                "failed to materialize package files for native proc-macro".into(),
+                            ),
+                        };
+                        let refused = RunRefused {
+                            host: expand_err.error.host_error(),
+                            call: Some(CallError::Failed(
+                                "failed to materialize package files for native proc-macro".into(),
+                            )),
+                        };
+                        self.report(Finding::Call { base, error: expand_err });
+                        return Err(refused);
+                    }
                     if let crate::sandbox::Files::Repo { root, .. } = &package.files {
                         let seen = root.seen().to_string();
                         let rel = seen.strip_prefix("/repo").unwrap_or("").trim_start_matches('/');

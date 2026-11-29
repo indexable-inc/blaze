@@ -9,11 +9,14 @@
 
 #![expect(
     clippy::disallowed_types,
-    reason = "a std Mutex guards the warm worker pool across expansion threads, matching hook.rs and host.rs"
+    reason = "a std Mutex and Condvar bound concurrent one-shot worker slots across expansion threads, matching hook.rs and host.rs"
 )]
 
-use core::{fmt, time::Duration};
-use std::{path::Path, sync::Mutex, time::Instant};
+use core::{fmt, sync::atomic::AtomicUsize, time::Duration};
+use std::{
+    path::Path,
+    sync::{Condvar, Mutex},
+};
 
 use blaze_core::{
     linked::channel::{Channel, ChannelError, Message as ChanMessage, PREFIX},
@@ -38,7 +41,10 @@ use crate::{
         ChildMsg, HostMsg, MAGIC, MAX_DISPATCHES, MAX_FRAME_BYTES, PROTO_VERSION, ProtoError,
         decode_child_body, encode_host_frame, validate_hello,
     },
-    sandbox::{Files, Package, Sandbox, SnapshotOutcome, snapshot_disk_tree},
+    sandbox::{
+        Files, MaterializedCheck, Package, Sandbox, SnapshotOutcome, SnapshotThreads,
+        snapshot_disk_tree, verify_materialized_listed_tree,
+    },
     server::{Outcome, ProduceError, Server, ServerError, Tracked},
 };
 
@@ -48,14 +54,11 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default per-expansion wall-clock timeout.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Default maximum warm idle workers kept per `(bin_path, bin_sha256, roots_digest)` key.
-pub const DEFAULT_MAX_IDLE_PER_KEY: usize = 4;
+/// Default maximum concurrent one-shot confined workers executing simultaneously.
+pub const DEFAULT_MAX_WORKERS: usize = 16;
 
-/// Default maximum warm idle workers kept across all keys combined.
-pub const DEFAULT_MAX_TOTAL_IDLE: usize = 16;
-
-/// Default process-lifetime CPU limit (`RLIMIT_CPU`) for a persistent pooled worker.
-pub const DEFAULT_WORKER_CPU_BUDGET: Duration = Duration::from_secs(3600);
+/// Default process-lifetime CPU limit (`RLIMIT_CPU`) for a one-shot confined worker.
+pub const DEFAULT_WORKER_CPU_BUDGET: Duration = Duration::from_secs(300);
 
 /// Default process-lifetime virtual address space limit (`RLIMIT_AS`, 8 GiB) for multi-threaded
 /// workers (e.g. `tokio`/`mio` running local offline tasks).
@@ -73,16 +76,12 @@ pub const MAX_GRANTED_SNAPSHOT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// marking the expansion uncacheable (rule 18: bounded memory and I/O).
 pub const MAX_GRANTED_SNAPSHOT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Maximum retained capacity of `inbox`/`outbox` on an idle pooled worker; buffers that grew past
-/// this threshold during a large expansion are released before returning the worker to the pool.
-pub const IDLE_BUFFER_CAP_LIMIT: usize = 64 * 1024;
-
 /// Sentinel [`ReadKind::ProcMacro`] subject attached to [`Produced::reads`] whenever a confined
 /// `native.bin` expansion is uncacheable (snapshot cap exceeded, FIFO/special file, symlink
-/// escape, mid-expansion file mutation, or tampered materialized directory). Because
-/// `blaze-expand`'s `Reads::askable()` rejects any `ReadKind::ProcMacro` read and `answer_now`
-/// rejects this subject as unknown, neither `blaze-expand`/`blaze-scope` nor `ProcMacros` can
-/// ever persist or reuse an uncacheable expansion (rule 21).
+/// escape, or mid-expansion workspace file mutation). Because `blaze-expand`'s `Reads::askable()`
+/// rejects any `ReadKind::ProcMacro` read and `answer_now` rejects this subject as unknown,
+/// neither `blaze-expand`/`blaze-scope` nor `ProcMacros` can ever persist or reuse an uncacheable
+/// expansion (rule 21).
 pub const UNCACHEABLE_SUBJECT: &str = "uncacheable:native-bin";
 
 /// Output of one Tier-2 `native.bin` expansion, together with whether its granted-tree read
@@ -99,8 +98,7 @@ pub struct NativeBinConfig {
     pub call_timeout: Duration,
     pub max_frame_bytes: u32,
     pub max_dispatches: u64,
-    pub max_idle_per_key: usize,
-    pub max_total_idle: usize,
+    pub max_workers: usize,
     pub worker_budget: Budget,
     pub snapshot_max_entries: usize,
     pub snapshot_max_file_bytes: u64,
@@ -113,8 +111,7 @@ impl NativeBinConfig {
         call_timeout: DEFAULT_CALL_TIMEOUT,
         max_frame_bytes: MAX_FRAME_BYTES,
         max_dispatches: MAX_DISPATCHES,
-        max_idle_per_key: DEFAULT_MAX_IDLE_PER_KEY,
-        max_total_idle: DEFAULT_MAX_TOTAL_IDLE,
+        max_workers: DEFAULT_MAX_WORKERS,
         worker_budget: Budget {
             cpu: DEFAULT_WORKER_CPU_BUDGET,
             memory: DEFAULT_WORKER_MEMORY_BUDGET,
@@ -191,30 +188,18 @@ impl ServedTransport {
     fn check_budget(&self) -> Result<(), TransportError> {
         match check_served_budget(self.served.id(), self.budget) {
             Ok(_) => Ok(()),
-            Err(Fault::Stopped(Stop::Budget(Over::Cpu { used, most }))) => {
-                let mut msg = OwnString::new_in(SharedAlloc::global());
-                let _ = fmt::Write::write_fmt(
-                    &mut msg,
-                    format_args!("native proc-macro exceeded CPU budget ({used:?} > {most:?})"),
-                );
-                Err(TransportError::Budget(ProcLimit::Fuel, msg))
-            }
-            Err(Fault::Stopped(Stop::Budget(Over::Memory { used, most }))) => {
-                let mut msg = OwnString::new_in(SharedAlloc::global());
-                let _ = fmt::Write::write_fmt(
-                    &mut msg,
-                    format_args!("native proc-macro exceeded memory budget ({used} > {most} bytes)"),
-                );
-                Err(TransportError::Budget(ProcLimit::Memory, msg))
-            }
-            Err(other) => {
-                let mut msg = OwnString::new_in(SharedAlloc::global());
-                let _ = fmt::Write::write_fmt(
-                    &mut msg,
-                    format_args!("native proc-macro budget check failed: {other:?}"),
-                );
-                Err(TransportError::Budget(ProcLimit::Fuel, msg))
-            }
+            Err(Fault::Stopped(Stop::Budget(Over::Cpu { used, most }))) => Err(TransportError::Budget(
+                ProcLimit::Fuel,
+                fmt_err(format_args!("native proc-macro exceeded CPU budget ({used:?} > {most:?})")),
+            )),
+            Err(Fault::Stopped(Stop::Budget(Over::Memory { used, most }))) => Err(TransportError::Budget(
+                ProcLimit::Memory,
+                fmt_err(format_args!("native proc-macro exceeded memory budget ({used} > {most} bytes)")),
+            )),
+            Err(other) => Err(TransportError::Budget(
+                ProcLimit::Fuel,
+                fmt_err(format_args!("native proc-macro budget check failed: {other:?}")),
+            )),
         }
     }
 }
@@ -320,8 +305,12 @@ impl<C: Clock> NativeBinTransport for ChannelTransport<C> {
     }
 }
 
+fn native_shared_alloc() -> SharedAlloc<'static> {
+    SharedAlloc::global()
+}
+
 fn fmt_err(args: fmt::Arguments<'_>) -> OwnString<SharedAlloc<'static>> {
-    let mut out = OwnString::new_in(SharedAlloc::global());
+    let mut out = OwnString::new_in(native_shared_alloc());
     let _ = fmt::Write::write_fmt(&mut out, args);
     out
 }
@@ -447,50 +436,42 @@ fn contains_host_path(produced: &Produced<'_>, paths: NativePaths<'_>) -> bool {
     false
 }
 
-/// Host driver for a single persistent confined Tier-2 native proc-macro worker over a
-/// [`NativeBinTransport`].
+/// Host driver for a single one-shot confined Tier-2 native proc-macro worker over a
+/// [`NativeBinTransport`]. Each worker executes at most one expansion and is then terminated and
+/// reaped so process globals (`static AtomicUsize`, `OnceLock`, thread-locals) can never leak
+/// state across expansions (rule 25).
 pub struct NativeBinServer<T: NativeBinTransport> {
     transport: T,
     inbox: OwnVec<u8, SharedAlloc<'static>>,
     outbox: OwnVec<u8, SharedAlloc<'static>>,
     handshook: bool,
+    used: bool,
+    snapshot_threads: Option<SnapshotThreads>,
     config: NativeBinConfig,
 }
 
 impl<T: NativeBinTransport> NativeBinServer<T> {
     pub fn new(transport: T, config: NativeBinConfig) -> Self {
-        let shared = SharedAlloc::global();
+        let shared = native_shared_alloc();
         Self {
             transport,
             inbox: OwnVec::new_in(shared),
             outbox: OwnVec::new_in(shared),
             handshook: false,
+            used: false,
+            snapshot_threads: None,
             config,
         }
+    }
+
+    fn with_snapshot_threads(mut self, threads: SnapshotThreads) -> Self {
+        self.snapshot_threads = Some(threads);
+        self
     }
 
     /// Consumes the server and returns its underlying transport (for testing).
     pub fn into_transport(self) -> T {
         self.transport
-    }
-
-    /// Releases oversized `inbox`/`outbox` buffers before returning this worker to an idle pool so
-    /// a single large expansion never pins multi-megabyte allocations on idle pooled workers.
-    pub fn trim_idle_buffers(&mut self) {
-        let shared = SharedAlloc::global();
-        self.inbox.clear();
-        if self.inbox.capacity() > IDLE_BUFFER_CAP_LIMIT {
-            self.inbox = OwnVec::new_in(shared);
-        }
-        self.outbox.clear();
-        if self.outbox.capacity() > IDLE_BUFFER_CAP_LIMIT {
-            self.outbox = OwnVec::new_in(shared);
-        }
-    }
-
-    #[cfg(test)]
-    fn buffer_capacities(&self) -> (usize, usize) {
-        (self.inbox.capacity(), self.outbox.capacity())
     }
 
     /// Sends a best-effort `Shutdown` frame and synchronously kills & reaps the worker.
@@ -613,6 +594,16 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
         scratch: Alloc<'static>,
         alloc: Alloc<'a>,
     ) -> Result<NativeBinExpand<'a>, CallError> {
+        if self.used {
+            return Err(CallError::Refused(
+                fmt_err(format_args!(
+                    "native proc-macro worker is one-shot and cannot be reused across expansions (rule 25)"
+                ))
+                .as_str()
+                .into(),
+            ));
+        }
+        self.used = true;
         if !self.handshook {
             self.handshake(alloc)?;
         }
@@ -622,10 +613,14 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
         let deadline = Deadline::after(self.transport.now(), self.config.call_timeout);
 
         let cfg = self.config;
-        let snapshot_deadline = Instant::now().checked_add(cfg.call_timeout);
-        let take_disk_snapshot = |sb: &Sandbox| -> SnapshotOutcome {
+        let snapshot_threads_owned = self.snapshot_threads.as_ref().map(blaze_own::Share::share);
+        let snapshot_threads = snapshot_threads_owned.as_ref();
+        let is_listed_tree = !granted_rel_roots.is_empty()
+            && matches!(sandbox.package().files, Files::Listed(_) | Files::Repo { .. })
+            && paths.workspace_root.or(paths.manifest_dir).is_some();
+        let take_disk_snapshot = |sb: &Sandbox, timeout: Duration| -> SnapshotOutcome {
             if granted_rel_roots.is_empty() {
-                return SnapshotOutcome::Complete(OwnVec::new_in(SharedAlloc::global()));
+                return SnapshotOutcome::Complete(OwnVec::new_in(native_shared_alloc()));
             }
             // For `Files::Listed` / `Files::Repo`, snapshot the ACTUAL materialized directory on
             // disk that the confined worker reads (never just the in-memory listing bytes).
@@ -638,7 +633,8 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
                     cfg.snapshot_max_entries,
                     cfg.snapshot_max_file_bytes,
                     cfg.snapshot_max_total_bytes,
-                    snapshot_deadline,
+                    Some(timeout),
+                    snapshot_threads,
                 );
             }
             sb.snapshot_granted_roots(
@@ -646,7 +642,8 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
                 cfg.snapshot_max_entries,
                 cfg.snapshot_max_file_bytes,
                 cfg.snapshot_max_total_bytes,
-                snapshot_deadline,
+                Some(timeout),
+                snapshot_threads,
             )
         };
         let snapshot_timeout_err = || CallError::Limit {
@@ -657,31 +654,82 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
         };
 
         // Snapshot all granted read-only roots BEFORE running the worker (bounded by entry count,
-        // per-file bytes, total bytes, and wall-clock deadline). For `Files::Listed`, also verify
-        // the materialized on-disk tree matches the expected in-memory listing so tampering or
-        // corruption in the materialized dir can never produce a cached entry.
-        let pre_snapshot = match take_disk_snapshot(&sandbox) {
-            SnapshotOutcome::TimedOut => return Err(snapshot_timeout_err()),
-            SnapshotOutcome::Uncacheable => None,
-            SnapshotOutcome::Complete(pre) => {
-                if !granted_rel_roots.is_empty()
-                    && matches!(sandbox.package().files, Files::Listed(_) | Files::Repo { .. })
-                    && paths.workspace_root.or(paths.manifest_dir).is_some()
-                {
-                    match sandbox.snapshot_granted_roots(
-                        granted_rel_roots,
-                        self.config.snapshot_max_entries,
-                        self.config.snapshot_max_file_bytes,
-                        self.config.snapshot_max_total_bytes,
-                        snapshot_deadline,
-                    ) {
-                        SnapshotOutcome::TimedOut => return Err(snapshot_timeout_err()),
-                        SnapshotOutcome::Complete(expected) if expected == pre => Some(pre),
-                        SnapshotOutcome::Complete(_) | SnapshotOutcome::Uncacheable => None,
+        // per-file bytes, total bytes, and wall-clock deadline). For `Files::Listed` / `Files::Repo`,
+        // verify the materialized on-disk tree matches the immutable in-memory listing BEFORE
+        // sending `Expand`, refusing immediately on any mismatch so the worker can never execute
+        // against tampered or stale on-disk files.
+        let pre_timeout = deadline.left(self.transport.now());
+        let pre_snapshot = if is_listed_tree {
+            let expected_outcome = sandbox.snapshot_granted_roots(
+                granted_rel_roots,
+                cfg.snapshot_max_entries,
+                cfg.snapshot_max_file_bytes,
+                cfg.snapshot_max_total_bytes,
+                Some(pre_timeout),
+                snapshot_threads,
+            );
+            let disk_outcome = take_disk_snapshot(&sandbox, deadline.left(self.transport.now()));
+            match (expected_outcome, disk_outcome) {
+                (SnapshotOutcome::TimedOut, _) | (_, SnapshotOutcome::TimedOut) => {
+                    return Err(snapshot_timeout_err());
+                }
+                (SnapshotOutcome::Complete(expected), SnapshotOutcome::Complete(pre)) => {
+                    if pre != expected {
+                        return Err(CallError::Refused(
+                            fmt_err(format_args!(
+                                "materialized package directory does not match expected package files; refusing native proc-macro execution"
+                            ))
+                            .as_str()
+                            .into(),
+                        ));
                     }
-                } else {
                     Some(pre)
                 }
+                (SnapshotOutcome::Complete(_), SnapshotOutcome::Uncacheable)
+                | (SnapshotOutcome::Uncacheable, SnapshotOutcome::Complete(_)) => {
+                    return Err(CallError::Refused(
+                        fmt_err(format_args!(
+                            "materialized package directory failed integrity check against expected package files; refusing native proc-macro execution"
+                        ))
+                        .as_str()
+                        .into(),
+                    ));
+                }
+                (SnapshotOutcome::Uncacheable, SnapshotOutcome::Uncacheable) => {
+                    let Some(disk_dir) = paths.workspace_root.or(paths.manifest_dir) else {
+                        return Err(CallError::Refused(
+                            fmt_err(format_args!(
+                                "materialized package directory missing for listed package; refusing native proc-macro execution"
+                            ))
+                            .as_str()
+                            .into(),
+                        ));
+                    };
+                    match verify_materialized_listed_tree(
+                        Path::new(disk_dir),
+                        &sandbox.package().files,
+                        Some(deadline.left(self.transport.now())),
+                        snapshot_threads,
+                    ) {
+                        MaterializedCheck::Matched => None,
+                        MaterializedCheck::TimedOut => return Err(snapshot_timeout_err()),
+                        MaterializedCheck::Mismatch => {
+                            return Err(CallError::Refused(
+                                fmt_err(format_args!(
+                                    "materialized package directory does not match expected package files; refusing native proc-macro execution"
+                                ))
+                                .as_str()
+                                .into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            match take_disk_snapshot(&sandbox, pre_timeout) {
+                SnapshotOutcome::TimedOut => return Err(snapshot_timeout_err()),
+                SnapshotOutcome::Uncacheable => None,
+                SnapshotOutcome::Complete(pre) => Some(pre),
             }
         };
 
@@ -789,17 +837,52 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
 
         // Re-snapshot every granted read-only root AFTER the worker finishes and require an exact
         // match with `pre_snapshot` before attaching the reads and marking the expansion cacheable
-        // (rule 21: any mid-expansion edit, add, delete, or symlink retarget forces `cacheable = false`).
+        // (rule 21: any mid-expansion edit, add, delete, or symlink retarget forces `cacheable = false`;
+        // for immutable materialized listed/repo packages, mid-expansion mutation refuses output).
+        let post_timeout = deadline.left(self.transport.now());
         let cacheable = if let Some(pre) = pre_snapshot {
-            match take_disk_snapshot(&sandbox) {
+            match take_disk_snapshot(&sandbox, post_timeout) {
                 SnapshotOutcome::TimedOut => return Err(snapshot_timeout_err()),
                 SnapshotOutcome::Complete(post) if post == pre => {
                     sandbox.record_reads(pre);
                     true
                 }
-                SnapshotOutcome::Complete(_) | SnapshotOutcome::Uncacheable => false,
+                SnapshotOutcome::Complete(_) | SnapshotOutcome::Uncacheable => {
+                    if is_listed_tree {
+                        return Err(CallError::Refused(
+                            fmt_err(format_args!(
+                                "materialized package directory mutated during native proc-macro execution; refusing output"
+                            ))
+                            .as_str()
+                            .into(),
+                        ));
+                    }
+                    false
+                }
             }
         } else {
+            if is_listed_tree
+                && let Some(disk_dir) = paths.workspace_root.or(paths.manifest_dir)
+            {
+                match verify_materialized_listed_tree(
+                    Path::new(disk_dir),
+                    &sandbox.package().files,
+                    Some(post_timeout),
+                    snapshot_threads,
+                ) {
+                    MaterializedCheck::Matched => {}
+                    MaterializedCheck::TimedOut => return Err(snapshot_timeout_err()),
+                    MaterializedCheck::Mismatch => {
+                        return Err(CallError::Refused(
+                            fmt_err(format_args!(
+                                "materialized package directory mutated during native proc-macro execution; refusing output"
+                            ))
+                            .as_str()
+                            .into(),
+                        ));
+                    }
+                }
+            }
             false
         };
 
@@ -850,77 +933,77 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PoolPlant {
     None,
-    /// Control 1: ignores `max_idle_per_key` and `max_total_idle` bounds.
-    DropCapEviction,
-    /// Control 2: returns unhealthy/errored workers back into the idle pool.
-    KeepErroredWorker,
+    /// Control 1: ignores `max_workers` concurrency bound when issuing slots.
+    DropConcurrencyCap,
+    /// Control 2: reuses a previously retired worker ID across expansions (violating one-shot
+    /// process isolation under rule 25).
+    ReuseRetiredWorker,
 }
 
-/// Sans-IO coordinator for bounded idle worker pooling across keys.
-pub struct PoolCore<K, W> {
-    max_idle_per_key: usize,
-    max_total_idle: usize,
-    idle: OwnVec<(K, W), SharedAlloc<'static>>,
+/// One-shot concurrency slot checked out from [`PoolCore`]. Each slot carries a strictly unique
+/// monotonic `worker_id` proving no worker process is ever reused across expansions (rule 25).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WorkerSlot {
+    pub worker_id: u64,
+}
+
+/// Sans-IO bounded concurrency coordinator for one-shot confined Tier-2 workers.
+///
+/// Bounds concurrent live workers to `max_workers` while guaranteeing every expansion runs in a
+/// fresh, unique one-shot worker process (never pooled or reused across expansions so mutable
+/// process globals such as `static AtomicUsize`, `OnceLock`, or thread-locals can never leak
+/// state between identically keyed calls, rule 25).
+pub struct PoolCore {
+    max_workers: usize,
+    active: usize,
+    next_worker_id: u64,
+    retired_ids: OwnVec<u64, SharedAlloc<'static>>,
     plant: PoolPlant,
 }
 
-impl<K: PartialEq, W> PoolCore<K, W> {
-    pub fn new(max_idle_per_key: usize, max_total_idle: usize, plant: PoolPlant) -> Self {
+impl PoolCore {
+    pub fn new(max_workers: usize, plant: PoolPlant) -> Self {
         Self {
-            max_idle_per_key: max_idle_per_key.max(1),
-            max_total_idle: max_total_idle.max(1),
-            idle: OwnVec::new_in(SharedAlloc::global()),
+            max_workers: max_workers.max(1),
+            active: 0,
+            next_worker_id: 1,
+            retired_ids: OwnVec::new_in(native_shared_alloc()),
             plant,
         }
     }
 
-    pub fn idle_len(&self) -> usize {
-        self.idle.len()
+    pub fn max_workers(&self) -> usize {
+        self.max_workers
     }
 
-    pub fn idle_for_key(&self, key: &K) -> usize {
-        self.idle.iter().filter(|(k, _)| k == key).count()
+    pub fn active(&self) -> usize {
+        self.active
     }
 
-    /// Acquires the most recently used idle worker matching `key`, if one is warm.
-    pub fn acquire(&mut self, key: &K) -> Option<W> {
-        let pos = self.idle.iter().rposition(|(k, _)| k == key)?;
-        let (_, worker) = self.idle.remove_shift(pos);
-        Some(worker)
-    }
-
-    /// Releases `worker` back to the pool. Returns `Some(evicted)` when either `worker` itself is
-    /// unhealthy or pool caps require evicting an older idle worker — the caller MUST synchronously
-    /// shut down and reap any returned worker outside the pool lock.
-    pub fn release(&mut self, key: K, worker: W, healthy: bool) -> Option<W> {
-        if !healthy && self.plant != PoolPlant::KeepErroredWorker {
-            return Some(worker);
+    /// Attempts to check out a concurrency slot for a fresh one-shot worker. Returns `None` when
+    /// `active >= max_workers`.
+    pub fn try_acquire(&mut self) -> Option<WorkerSlot> {
+        if self.plant != PoolPlant::DropConcurrencyCap && self.active >= self.max_workers {
+            return None;
         }
-        if self.plant != PoolPlant::DropCapEviction {
-            if self.idle_for_key(&key) >= self.max_idle_per_key
-                && let Some(pos) = self.idle.iter().position(|(k, _)| k == &key)
-            {
-                let (_, evicted) = self.idle.remove_shift(pos);
-                self.idle.push((key, worker));
-                return Some(evicted);
-            }
-            if self.idle.len() >= self.max_total_idle && !self.idle.is_empty() {
-                let (_, evicted) = self.idle.remove_shift(0);
-                self.idle.push((key, worker));
-                return Some(evicted);
-            }
+        self.active += 1;
+        if self.plant == PoolPlant::ReuseRetiredWorker
+            && let Some(reused) = self.retired_ids.pop()
+        {
+            return Some(WorkerSlot { worker_id: reused });
         }
-        self.idle.push((key, worker));
-        None
+        let worker_id = self.next_worker_id;
+        self.next_worker_id = self.next_worker_id.saturating_add(1);
+        Some(WorkerSlot { worker_id })
     }
 
-    /// Drains all idle workers for shutdown and synchronous reaping.
-    pub fn drain_all(&mut self) -> OwnVec<W, SharedAlloc<'static>> {
-        let mut out = OwnVec::with_capacity_in(self.idle.len(), SharedAlloc::global());
-        for (_, worker) in self.idle.drain(..) {
-            out.push(worker);
+    /// Releases a concurrency slot after the one-shot worker has been synchronously killed and
+    /// reaped.
+    pub fn release(&mut self, slot: WorkerSlot) {
+        self.active = self.active.saturating_sub(1);
+        if self.plant == PoolPlant::ReuseRetiredWorker {
+            self.retired_ids.push(slot.worker_id);
         }
-        out
     }
 }
 
@@ -936,36 +1019,31 @@ pub fn confined_roots_digest(sorted_unique_roots: &[&str]) -> [u8; 32] {
     hasher.finish()
 }
 
-#[derive(PartialEq, Eq, Debug)]
-struct WorkerKey {
-    bin_path: OwnString<SharedAlloc<'static>>,
-    bin_sha256: OwnString<SharedAlloc<'static>>,
-    cwd: OwnString<SharedAlloc<'static>>,
-    roots_digest: [u8; 32],
+struct SlotGuard<'a> {
+    pool: &'a NativeBinPool,
+    slot: Option<WorkerSlot>,
 }
 
-impl WorkerKey {
-    fn new(bin_path: &str, bin_sha256: &str, cwd: &str, roots_digest: [u8; 32]) -> Self {
-        let shared = SharedAlloc::global();
-        Self {
-            bin_path: OwnString::from_str_in(bin_path, shared),
-            bin_sha256: OwnString::from_str_in(bin_sha256, shared),
-            cwd: OwnString::from_str_in(cwd, shared),
-            roots_digest,
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            crate::host::lock(&self.pool.core).release(slot);
+            self.pool.slot_ready.notify_one();
         }
     }
 }
 
-/// Shared pool of warm confined Tier-2 `native.bin` proc-macro workers keyed by
-/// `(bin_path, bin_sha256, confined_roots_digest)`.
+/// Bounded concurrency runner for one-shot confined Tier-2 `native.bin` proc-macro workers.
 ///
-/// Spawning and RPC expansion run outside the pool mutex so concurrent expansions never serialize
-/// on each other. Every evicted, errored, or dropped worker is synchronously killed and reaped so
-/// zero zombie processes leak.
+/// Enforces at most `config.max_workers` live worker processes concurrently while spawning a
+/// fresh confined process per expansion and unconditionally killing & reaping it after that single
+/// expansion completes (zero cross-expansion global/TLS state leakage under rule 25, zero zombies).
 pub struct NativeBinPool {
     config: NativeBinConfig,
     world: PublishOnce<Io>,
-    core: Mutex<PoolCore<WorkerKey, NativeBinServer<ServedTransport>>>,
+    core: Mutex<PoolCore>,
+    slot_ready: Condvar,
+    snapshot_threads: SnapshotThreads,
 }
 
 impl NativeBinPool {
@@ -973,16 +1051,39 @@ impl NativeBinPool {
         Self {
             config,
             world: PublishOnce::new(),
-            core: Mutex::new(PoolCore::new(
-                config.max_idle_per_key,
-                config.max_total_idle,
-                PoolPlant::None,
-            )),
+            core: Mutex::new(PoolCore::new(config.max_workers, PoolPlant::None)),
+            slot_ready: Condvar::new(),
+            snapshot_threads: blaze_own::Arc::new_in(AtomicUsize::new(0), native_shared_alloc()),
         }
     }
 
     pub fn standard() -> Self {
         Self::new(NativeBinConfig::STANDARD)
+    }
+
+    fn acquire_slot(&self, timeout: Duration) -> Result<SlotGuard<'_>, CallError> {
+        let mut guard = crate::host::lock(&self.core);
+        if let Some(slot) = guard.try_acquire() {
+            return Ok(SlotGuard { pool: self, slot: Some(slot) });
+        }
+        let (mut guard, _) = match self
+            .slot_ready
+            .wait_timeout_while(guard, timeout, |core| core.active() >= core.max_workers())
+        {
+            Ok(pair) => pair,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(slot) = guard.try_acquire() {
+            return Ok(SlotGuard { pool: self, slot: Some(slot) });
+        }
+        Err(CallError::Limit {
+            limit: ProcLimit::Fuel,
+            why: fmt_err(format_args!(
+                "timed out waiting for confined native proc-macro worker slot"
+            ))
+            .as_str()
+            .into(),
+        })
     }
 
     fn world(&self) -> Result<&Io, CallError> {
@@ -1021,9 +1122,6 @@ impl NativeBinPool {
             ))
             .into()
         })?;
-        // Use the worker's full process lifetime budget on `Cx` because `bstd::procs::Served`
-        // caps every subsequent channel op by the `Cx` deadline; individual handshake and expand
-        // RPCs enforce their own tighter per-call deadlines.
         let cx = io.cx(self.config.worker_budget.cpu, TASK_FRAME).map_err(|err| {
             err_text(format_args!(
                 "failed to open task context for Tier-2 proc macro: {err}"
@@ -1042,9 +1140,6 @@ impl NativeBinPool {
                 stderr: Output::Null,
             },
             own_group: false,
-            // Pooled workers are shared across threads; `ParentDeath::Channel` exits cleanly when
-            // `CHILD_FD` closes (parent exit or drop) without `PR_SET_PDEATHSIG` killing a worker
-            // when a rayon thread exits.
             parent_death: ParentDeath::Channel,
         };
         let started = start_served_read_only(
@@ -1064,7 +1159,8 @@ impl NativeBinPool {
         let mut server = NativeBinServer::new(
             ServedTransport::new(started.child, self.config.worker_budget),
             self.config,
-        );
+        )
+        .with_snapshot_threads(blaze_own::Share::share(&self.snapshot_threads));
         if let Err(err) = server.handshake(alloc) {
             server.shutdown();
             return Err(err);
@@ -1072,13 +1168,14 @@ impl NativeBinPool {
         Ok(server)
     }
 
-    /// Expands `export` using a warm confined worker matching `(bin_path, bin_sha256, cwd, read_roots)`,
-    /// spawning one lazily on cache miss and evicting/reaping it cleanly on error.
+    /// Expands `export` inside a fresh one-shot confined worker bounded by `config.max_workers`
+    /// concurrent slots, and unconditionally kills & reaps the worker before returning so no
+    /// process state can ever leak between expansions (rule 25).
     #[expect(clippy::too_many_arguments, reason = "explicit binary, roots, call, sandbox, limits, paths, granted roots, and allocators")]
     pub fn expand<'a>(
         &self,
         bin_path: &Path,
-        bin_sha256: &str,
+        _bin_sha256: &str,
         read_roots: &[&str],
         granted_rel_roots: &[&Path],
         export: &Exported,
@@ -1109,15 +1206,9 @@ impl NativeBinPool {
             .or(paths.workspace_root)
             .or_else(|| sorted_roots.first().copied())
             .unwrap_or("/");
-        let roots_digest = confined_roots_digest(sorted_roots.as_slice());
-        let key = WorkerKey::new(bin_str, bin_sha256, cwd, roots_digest);
 
-        let maybe_worker = crate::host::lock(&self.core).acquire(&key);
-        let mut worker = match maybe_worker {
-            Some(w) => w,
-            None => self.spawn_worker(bin_str, sorted_roots.as_slice(), cwd, alloc)?,
-        };
-
+        let _slot = self.acquire_slot(self.config.call_timeout)?;
+        let mut worker = self.spawn_worker(bin_str, sorted_roots.as_slice(), cwd, alloc)?;
         let result = worker.expand(
             export,
             call,
@@ -1129,29 +1220,10 @@ impl NativeBinPool {
             scratch,
             alloc,
         );
-        match result {
-            Ok(produced) => {
-                worker.trim_idle_buffers();
-                let evicted = crate::host::lock(&self.core).release(key, worker, true);
-                if let Some(old) = evicted {
-                    old.shutdown();
-                }
-                Ok(produced)
-            }
-            Err(err) => {
-                worker.shutdown();
-                Err(err)
-            }
-        }
-    }
-}
-
-impl Drop for NativeBinPool {
-    fn drop(&mut self) {
-        let workers = crate::host::lock(&self.core).drain_all();
-        for worker in workers {
-            worker.shutdown();
-        }
+        // Always retire, kill, and reap the worker after a single expansion: never reuse a
+        // process across expansions so globals/OnceLocks/TLS cannot leak state (rule 25).
+        worker.shutdown();
+        result
     }
 }
 
@@ -1246,12 +1318,15 @@ mod tests {
     }
 
     #[test]
-    fn loopback_full_expansion_env_cwd_tracking_and_panic_reuse() {
+    fn loopback_full_expansion_env_cwd_tracking_and_one_shot_isolation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
+        let saw_second_expand = Arc::new(AtomicBool::new(false));
+        let saw_second_expand_peer = Arc::clone(&saw_second_expand);
 
         let (mut server, handle) = run_loopback_peer(
-            |mut fd| {
+            move |mut fd| {
                 let mut buf = Vec::new();
                 // 1. Handshake
                 let body = read_host_frame(&mut fd, &mut buf).expect("hello");
@@ -1326,23 +1401,14 @@ mod tests {
                 ww.handle(out_handle);
                 write_child_msg(&mut fd, &ChildMsg::Output { bytes: &out_bytes });
 
-                // 3. Second Expand on SAME persistent worker: returns Panic, keeping worker alive!
-                let body = read_host_frame(&mut fd, &mut buf).expect("expand 2");
-                assert!(matches!(decode_host_body(&body), Ok(HostMsg::Expand { index: 3, .. })));
-                write_child_msg(&mut fd, &ChildMsg::Panic { message: "boom inside sqlx" });
-
-                // 4. Third Expand on SAME persistent worker after panic: succeeds cleanly!
-                let body = read_host_frame(&mut fd, &mut buf).expect("expand 3");
-                assert!(matches!(decode_host_body(&body), Ok(HostMsg::Expand { index: 3, .. })));
-                let mut empty_out = Vec::new();
-                let mut ww = WireWriter { out: &mut empty_out };
-                ww.ok(true);
-                ww.some(false);
-                write_child_msg(&mut fd, &ChildMsg::Output { bytes: &empty_out });
-
-                // 5. Shutdown
-                let body = read_host_frame(&mut fd, &mut buf).expect("shutdown");
-                assert_eq!(decode_host_body(&body), Ok(HostMsg::Shutdown));
+                // 3. Next frame MUST be Shutdown — never a second Expand on the same worker!
+                if let Some(body) = read_host_frame(&mut fd, &mut buf) {
+                    match decode_host_body(&body) {
+                        Ok(HostMsg::Shutdown) => {}
+                        Ok(HostMsg::Expand { .. }) => saw_second_expand_peer.store(true, Ordering::SeqCst),
+                        other => panic!("unexpected frame after first expand: {other:?}"),
+                    }
+                }
             },
             NativeBinConfig::STANDARD,
         );
@@ -1394,10 +1460,42 @@ mod tests {
         }
         assert!(saw_env_sqlx && saw_env_manifest && saw_file_q, "expected env + tracked file reads");
 
-        // Expansion 2: macro panic becomes ProcDiagnostic, worker stays alive!
-        let prod2 = server
+        // Attempting a second expansion on the SAME `NativeBinServer` MUST be refused (one-shot)!
+        let reuse_err = match server.expand(
+            &export,
+            &call,
+            Edition::E2021,
+            Sandbox::new(Arc::clone(&pkg)),
+            Limits::STANDARD,
+            paths,
+            &root_slice,
+            heap.alloc(),
+            alloc,
+        ) {
+            Ok(_) => panic!("reusing a NativeBinServer across expansions must be refused"),
+            Err(err) => err,
+        };
+        assert!(matches!(reuse_err, CallError::Refused(ref msg) if msg.contains("one-shot")));
+        server.shutdown();
+        handle.join().expect("peer thread");
+        assert!(!saw_second_expand.load(Ordering::SeqCst), "worker must never receive a second Expand");
+
+        // Separate fresh one-shot worker: macro panic becomes ProcDiagnostic cleanly!
+        let (mut panic_srv, panic_h) = run_loopback_peer(
+            |mut fd| {
+                let mut buf = Vec::new();
+                let _ = read_host_frame(&mut fd, &mut buf);
+                write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
+                let body = read_host_frame(&mut fd, &mut buf).expect("expand panic");
+                assert!(matches!(decode_host_body(&body), Ok(HostMsg::Expand { index: 3, .. })));
+                write_child_msg(&mut fd, &ChildMsg::Panic { message: "boom inside sqlx" });
+                let _ = read_host_frame(&mut fd, &mut buf);
+            },
+            NativeBinConfig::STANDARD,
+        );
+        let prod2 = panic_srv
             .expand(&export, &call, Edition::E2021, Sandbox::new(Arc::clone(&pkg)), Limits::STANDARD, paths, &root_slice, heap.alloc(), alloc)
-            .expect("expand 2 panic")
+            .expect("expand panic")
             .produced;
         assert_eq!(prod2.diagnostics.len(), 1);
         assert!(matches!(prod2.diagnostics[0], ProcDiagnostic::Panicked { .. }));
@@ -1406,17 +1504,54 @@ mod tests {
                 .expect("utf8 diag text")
                 .contains("boom inside sqlx")
         );
+        panic_srv.shutdown();
+        panic_h.join().expect("panic peer");
 
-        // Expansion 3: worker reused cleanly after panic!
-        let prod3 = server
-            .expand(&export, &call, Edition::E2021, Sandbox::new(pkg), Limits::STANDARD, paths, &root_slice, heap.alloc(), alloc)
-            .expect("expand 3 after panic")
-            .produced;
-        assert!(prod3.diagnostics.is_empty());
-        assert!(prod3.tokens.tokens().is_empty());
+        // Two fresh one-shot workers executing the same stateful macro each start with counter = 0
+        // and emit identical tokens (zero cross-expansion state leakage!).
+        let run_stateful_oneshot = || -> Vec<String> {
+            let (mut srv, h) = run_loopback_peer(
+                |mut fd| {
+                    let mut local_counter = 0u64;
+                    let mut buf = Vec::new();
+                    let _ = read_host_frame(&mut fd, &mut buf);
+                    write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
+                    let _ = read_host_frame(&mut fd, &mut buf);
+                    local_counter += 1;
+                    let code = format!("const N: u64 = {local_counter};");
+                    let mut ts_req = vec![Method::TsFromStr as u8];
+                    WireWriter { out: &mut ts_req }.str(&code);
+                    write_child_msg(&mut fd, &ChildMsg::Dispatch { bytes: &ts_req });
+                    let rep = read_host_frame(&mut fd, &mut buf).expect("reply");
+                    let HostMsg::Reply { bytes: rep_bytes } = decode_host_body(&rep).expect("reply") else {
+                        panic!("expected Reply");
+                    };
+                    let mut wr = WireReader::new(rep_bytes);
+                    assert_eq!(wr.u8().expect("ok"), 0);
+                    assert!(wr.some().expect("some"));
+                    let out_handle = wr.handle().expect("handle");
+                    let mut out_bytes = Vec::new();
+                    let mut ww = WireWriter { out: &mut out_bytes };
+                    ww.ok(true);
+                    ww.some(true);
+                    ww.handle(out_handle);
+                    write_child_msg(&mut fd, &ChildMsg::Output { bytes: &out_bytes });
+                    let _ = read_host_frame(&mut fd, &mut buf);
+                },
+                NativeBinConfig::STANDARD,
+            );
+            let exp = srv
+                .expand(&export, &call, Edition::E2021, Sandbox::new(Arc::clone(&pkg)), Limits::STANDARD, paths, &root_slice, heap.alloc(), alloc)
+                .expect("stateful expand");
+            let toks: Vec<String> = (0..exp.produced.tokens.tokens().len())
+                .map(|i| exp.produced.tokens.text_at(i).to_owned())
+                .collect();
+            srv.shutdown();
+            h.join().expect("join");
+            toks
+        };
+        assert_eq!(run_stateful_oneshot(), run_stateful_oneshot(), "one-shot workers must produce identical tokens with zero cross-call state leakage");
 
-        server.shutdown();
-        handle.join().expect("peer thread");
         let _ = std::fs::remove_dir_all(&mat_dir);
     }
 
@@ -1569,19 +1704,14 @@ mod tests {
 
     /// Deterministic Simulation Test (AGENTS.md rule 43) for `PoolCore` with an oracle and two
     /// planted-bug controls proving:
-    /// - idle counts never exceed `max_idle_per_key` or `max_total_idle`,
-    /// - unhealthy/errored workers are NEVER retained in the pool or re-acquired,
-    /// - every spawned worker is accounted for and zero workers leak on `drain_all()`.
+    /// - active concurrency NEVER exceeds `max_workers`,
+    /// - NO worker ID is EVER reused across expansions (strict one-shot isolation, rule 25),
+    /// - every checked-out slot is cleanly accounted for and released back to `active == 0`.
     fn run_pool_dst(seed: u64, plant: PoolPlant) -> Result<(), String> {
-        #[derive(Debug)]
-        struct FakeWorker {
-            id: u64,
-            poisoned: bool,
-        }
+        use std::collections::BTreeSet;
 
-        let max_per_key = 2usize;
-        let max_total = 4usize;
-        let mut pool: PoolCore<u8, FakeWorker> = PoolCore::new(max_per_key, max_total, plant);
+        let max_workers = 4usize;
+        let mut pool = PoolCore::new(max_workers, plant);
         let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
         let mut next = || {
             rng ^= rng << 13;
@@ -1590,85 +1720,61 @@ mod tests {
             rng
         };
 
-        let mut next_id = 1u64;
+        let mut seen_ids: BTreeSet<u64> = BTreeSet::new();
         let mut spawned = 0usize;
-        let mut reaped = 0usize;
-        let mut checked_out: Vec<(u8, FakeWorker)> = Vec::new();
+        let mut retired = 0usize;
+        let mut active_slots: Vec<WorkerSlot> = Vec::new();
 
         for step in 0..400usize {
             let op = next() % 10;
-            if op < 5 || checked_out.is_empty() {
-                // Acquire or spawn for a key in 0..4
-                let key = (next() % 4) as u8;
-                let worker = match pool.acquire(&key) {
-                    Some(w) => {
-                        if w.poisoned {
-                            return Err(format!("step {step}: acquired poisoned worker {}", w.id));
-                        }
-                        w
+            if op < 6 || active_slots.is_empty() {
+                if let Some(slot) = pool.try_acquire() {
+                    if !seen_ids.insert(slot.worker_id) {
+                        return Err(format!(
+                            "step {step}: worker ID {} reused across expansions (violates one-shot isolation)",
+                            slot.worker_id
+                        ));
                     }
-                    None => {
-                        let id = next_id;
-                        next_id += 1;
-                        spawned += 1;
-                        FakeWorker { id, poisoned: false }
-                    }
-                };
-                checked_out.push((key, worker));
+                    spawned += 1;
+                    active_slots.push(slot);
+                }
             } else {
-                // Release a random checked-out worker, healthy 70% of the time
-                let idx = (next() as usize) % checked_out.len();
-                let (key, mut worker) = checked_out.swap_remove(idx);
-                let healthy = (next() % 10) < 7;
-                if !healthy {
-                    worker.poisoned = true;
-                }
-                if let Some(evicted) = pool.release(key, worker, healthy) {
-                    drop(evicted);
-                    reaped += 1;
-                }
+                let idx = (next() as usize) % active_slots.len();
+                let slot = active_slots.swap_remove(idx);
+                pool.release(slot);
+                retired += 1;
             }
 
-            // Oracle invariants after every step
-            if pool.idle_len() > max_total {
+            if pool.active() > max_workers {
                 return Err(format!(
-                    "step {step}: idle_len {} exceeded max_total {max_total}",
-                    pool.idle_len()
+                    "step {step}: active {} exceeded max_workers {max_workers}",
+                    pool.active()
                 ));
             }
-            for k in 0..4u8 {
-                if pool.idle_for_key(&k) > max_per_key {
-                    return Err(format!(
-                        "step {step}: idle_for_key({k}) {} exceeded max_per_key {max_per_key}",
-                        pool.idle_for_key(&k)
-                    ));
-                }
-            }
-            if spawned != reaped + checked_out.len() + pool.idle_len() {
+            if pool.active() != active_slots.len() {
                 return Err(format!(
-                    "step {step}: worker accounting mismatch: spawned={spawned}, reaped={reaped}, out={}, idle={}",
-                    checked_out.len(),
-                    pool.idle_len()
+                    "step {step}: active count mismatch: pool={} tracked={}",
+                    pool.active(),
+                    active_slots.len()
+                ));
+            }
+            if spawned != retired + active_slots.len() {
+                return Err(format!(
+                    "step {step}: accounting mismatch: spawned={spawned}, retired={retired}, active={}",
+                    active_slots.len()
                 ));
             }
         }
 
-        // Shutdown: release remaining checked-out workers as unhealthy and drain all idle workers.
-        for (key, mut w) in checked_out.drain(..) {
-            w.poisoned = true;
-            if let Some(evicted) = pool.release(key, w, false) {
-                drop(evicted);
-                reaped += 1;
-            }
+        for slot in active_slots.drain(..) {
+            pool.release(slot);
+            retired += 1;
         }
-        let drained = pool.drain_all();
-        reaped += drained.len();
-        drop(drained);
-        if pool.idle_len() != 0 {
-            return Err("pool not empty after drain_all".to_owned());
+        if pool.active() != 0 {
+            return Err(format!("pool still has {} active slots after releasing all", pool.active()));
         }
-        if reaped != spawned {
-            return Err(format!("leaked workers: spawned={spawned}, reaped={reaped}"));
+        if retired != spawned {
+            return Err(format!("leaked slots: spawned={spawned}, retired={retired}"));
         }
         Ok(())
     }
@@ -1678,12 +1784,12 @@ mod tests {
         for seed in 1..=32u64 {
             run_pool_dst(seed, PoolPlant::None).unwrap_or_else(|e| panic!("seed {seed} failed: {e}"));
         }
-        // Control 1: DropCapEviction must fail the cap oracle.
-        let cap_caught = (1..=16u64).any(|seed| run_pool_dst(seed, PoolPlant::DropCapEviction).is_err());
-        assert!(cap_caught, "DST oracle must catch PoolPlant::DropCapEviction");
-        // Control 2: KeepErroredWorker must fail the poisoned-worker oracle.
-        let poison_caught = (1..=16u64).any(|seed| run_pool_dst(seed, PoolPlant::KeepErroredWorker).is_err());
-        assert!(poison_caught, "DST oracle must catch PoolPlant::KeepErroredWorker");
+        // Control 1: DropConcurrencyCap must fail the concurrency bound oracle.
+        let cap_caught = (1..=16u64).any(|seed| run_pool_dst(seed, PoolPlant::DropConcurrencyCap).is_err());
+        assert!(cap_caught, "DST oracle must catch PoolPlant::DropConcurrencyCap");
+        // Control 2: ReuseRetiredWorker must fail the one-shot uniqueness oracle.
+        let reuse_caught = (1..=16u64).any(|seed| run_pool_dst(seed, PoolPlant::ReuseRetiredWorker).is_err());
+        assert!(reuse_caught, "DST oracle must catch PoolPlant::ReuseRetiredWorker");
     }
 
     #[test]
@@ -2116,56 +2222,34 @@ mod tests {
     }
 
     #[test]
-    fn trim_idle_buffers_drops_oversized_capacity() {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
-        let big_env = "x".repeat(IDLE_BUFFER_CAP_LIMIT * 2);
-        let pkg = make_test_package(&[("BIG_ENV", big_env.as_str())], &[]);
-        let export = Exported { index: 0, kind: ProcKind::FnLike, name: "big".to_owned(), helpers: Vec::new() };
-        let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
+    fn native_bin_pool_slot_semaphore_bounds_concurrency_and_times_out_when_saturated() {
+        let cfg = NativeBinConfig {
+            max_workers: 2,
+            ..NativeBinConfig::STANDARD
+        };
+        let pool = NativeBinPool::new(cfg);
+        let s1 = pool.acquire_slot(Duration::from_millis(200)).expect("slot 1");
+        let s2 = pool.acquire_slot(Duration::from_millis(200)).expect("slot 2");
+        let id1 = s1.slot.expect("id1").worker_id;
+        let id2 = s2.slot.expect("id2").worker_id;
+        assert_ne!(id1, id2, "every slot must get a unique worker_id");
 
-        let (mut srv, h) = run_loopback_peer(
-            |mut fd| {
-                let mut buf = Vec::new();
-                let _ = read_host_frame(&mut fd, &mut buf);
-                write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
-                let _ = read_host_frame(&mut fd, &mut buf);
-                // Request BIG_ENV so host `outbox` grows past IDLE_BUFFER_CAP_LIMIT.
-                write_child_msg(&mut fd, &ChildMsg::EnvVar { name: "BIG_ENV" });
-                let _ = read_host_frame(&mut fd, &mut buf);
-                // Return a large panic message (> IDLE_BUFFER_CAP_LIMIT) so `inbox` also grows past cap.
-                let big_msg = "p".repeat(IDLE_BUFFER_CAP_LIMIT * 2);
-                write_child_msg(&mut fd, &ChildMsg::Panic { message: &big_msg });
-                let _ = read_host_frame(&mut fd, &mut buf);
-            },
-            NativeBinConfig::STANDARD,
-        );
-        let exp = srv
-            .expand(
-                &export,
-                &call,
-                Edition::E2021,
-                Sandbox::new(pkg),
-                Limits::STANDARD,
-                NativePaths::default(),
-                &[],
-                heap.alloc(),
-                alloc,
-            )
-            .expect("expand");
-        assert!(!exp.produced.diagnostics.is_empty(), "expected panic diagnostic");
-        let (in_before, out_before) = srv.buffer_capacities();
-        assert!(in_before > IDLE_BUFFER_CAP_LIMIT, "inbox should have grown past limit: {in_before}");
-        assert!(out_before > IDLE_BUFFER_CAP_LIMIT, "outbox should have grown past limit: {out_before}");
+        // 3rd concurrent acquire must time out promptly when max_workers=2 is saturated.
+        let err = match pool.acquire_slot(Duration::from_millis(40)) {
+            Ok(_) => panic!("saturated pool must time out"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, CallError::Limit { limit: ProcLimit::Fuel, .. }));
 
-        srv.trim_idle_buffers();
-        let (in_after, out_after) = srv.buffer_capacities();
-        assert!(in_after <= IDLE_BUFFER_CAP_LIMIT, "inbox capacity must shrink: {in_after}");
-        assert!(out_after <= IDLE_BUFFER_CAP_LIMIT, "outbox capacity must shrink: {out_after}");
-
-        srv.shutdown();
-        h.join().expect("join");
+        // Dropping s1 releases its slot; next acquire succeeds with a brand-new worker_id (never id1!).
+        drop(s1);
+        let s3 = pool.acquire_slot(Duration::from_millis(200)).expect("slot 3");
+        let id3 = s3.slot.expect("id3").worker_id;
+        assert_ne!(id3, id1, "retired worker ID must never be reused");
+        assert_ne!(id3, id2, "live worker ID must never be reused");
+        drop(s2);
+        drop(s3);
+        assert_eq!(crate::host::lock(&pool.core).active(), 0);
     }
 
     #[cfg(unix)]
@@ -2334,14 +2418,60 @@ mod tests {
         srv.shutdown();
         h.join().expect("join");
 
-        // 2. Tamper with a file inside the materialized dir BEFORE expansion -> cacheable=false!
+        // 2. Tamper with a file inside the materialized dir BEFORE expansion -> MUST be refused
+        //    BEFORE sending `Expand` so the worker NEVER executes against tampered files!
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let worker_saw_expand = Arc::new(AtomicBool::new(false));
+        let worker_saw_expand_peer = Arc::clone(&worker_saw_expand);
         std::fs::write(mat_dir.join("data.txt"), b"TAMPERED").expect("tamper");
         let (mut srv2, h2) = run_loopback_peer(
-            |mut fd| {
+            move |mut fd| {
+                let mut buf = Vec::new();
+                let _ = read_host_frame(&mut fd, &mut buf);
+                write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
+                while let Some(body) = read_host_frame(&mut fd, &mut buf) {
+                    if matches!(decode_host_body(&body), Ok(HostMsg::Expand { .. })) {
+                        worker_saw_expand_peer.store(true, Ordering::SeqCst);
+                    }
+                }
+            },
+            NativeBinConfig::STANDARD,
+        );
+        let err = match srv2.expand(
+            &export,
+            &call,
+            Edition::E2021,
+            Sandbox::new(Arc::clone(&pkg)),
+            Limits::STANDARD,
+            NativePaths { manifest_dir: Some(mat_str), workspace_root: None },
+            &[Path::new("")],
+            heap.alloc(),
+            alloc,
+        ) {
+            Ok(_) => panic!("tampered materialized dir MUST be refused before execution"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, CallError::Refused(ref msg) if msg.contains("materialized package directory")),
+            "expected CallError::Refused for tampered materialized dir, got {err:?}"
+        );
+        srv2.shutdown();
+        h2.join().expect("join");
+        assert!(
+            !worker_saw_expand.load(Ordering::SeqCst),
+            "worker MUST NEVER receive HostMsg::Expand when materialized dir is tampered pre-call"
+        );
+
+        // 3. Restore clean file, then tamper MID-expansion -> post-check MUST also refuse output!
+        std::fs::write(mat_dir.join("data.txt"), b"v1").expect("restore");
+        let tamper_path = mat_dir.join("data.txt");
+        let (mut srv3, h3) = run_loopback_peer(
+            move |mut fd| {
                 let mut buf = Vec::new();
                 let _ = read_host_frame(&mut fd, &mut buf);
                 write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
                 let _ = read_host_frame(&mut fd, &mut buf);
+                std::fs::write(&tamper_path, b"MID-TAMPERED").expect("mid-tamper");
                 let mut out_bytes = Vec::new();
                 let mut ww = WireWriter { out: &mut out_bytes };
                 ww.ok(true);
@@ -2351,23 +2481,26 @@ mod tests {
             },
             NativeBinConfig::STANDARD,
         );
-        let tampered = srv2
-            .expand(
-                &export,
-                &call,
-                Edition::E2021,
-                Sandbox::new(Arc::clone(&pkg)),
-                Limits::STANDARD,
-                NativePaths { manifest_dir: Some(mat_str), workspace_root: None },
-                &[Path::new("")],
-                heap.alloc(),
-                alloc,
-            )
-            .expect("tampered expand still returns output");
-        assert!(!tampered.cacheable, "tampered materialized dir MUST set cacheable=false");
-        assert!(tampered.produced.reads.askable().is_err(), "tampered expansion must not be askable/persistable");
-        srv2.shutdown();
-        h2.join().expect("join");
+        let mid_err = match srv3.expand(
+            &export,
+            &call,
+            Edition::E2021,
+            Sandbox::new(Arc::clone(&pkg)),
+            Limits::STANDARD,
+            NativePaths { manifest_dir: Some(mat_str), workspace_root: None },
+            &[Path::new("")],
+            heap.alloc(),
+            alloc,
+        ) {
+            Ok(_) => panic!("mid-call mutation of materialized listed dir MUST refuse output"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(mid_err, CallError::Refused(ref msg) if msg.contains("mutated during")),
+            "expected CallError::Refused for mid-call tampering, got {mid_err:?}"
+        );
+        srv3.shutdown();
+        h3.join().expect("join");
 
         let _ = std::fs::remove_dir_all(&mat_dir);
     }

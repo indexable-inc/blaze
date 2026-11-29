@@ -14,7 +14,8 @@
 //!   tree (by `..` or a link) stops the run with [`ProcLimit::Paths`], naming the path.
 //! - Standard output and error are dropped.
 
-use std::{ffi::{OsStr, OsString}, fs, io::{ErrorKind, Read as _}, os::unix::{ffi::OsStrExt, fs::OpenOptionsExt as _}, path::{Component, Path, PathBuf}, time::Instant};
+use core::{sync::atomic::{AtomicUsize, Ordering}, time::Duration};
+use std::{ffi::{OsStr, OsString}, fs, io::{ErrorKind, Read as IoRead}, os::unix::{ffi::OsStrExt, fs::OpenOptionsExt as _}, path::{Component, Path, PathBuf}, sync::mpsc, thread};
 
 use blaze_expand::ProcLimit;
 use blaze_ids::ContentId;
@@ -382,19 +383,152 @@ pub(crate) enum SnapshotOutcome {
     TimedOut,
 }
 
+/// Result of verifying an on-disk materialized directory against an immutable `Files::Listed` or
+/// `Files::Repo` tree.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MaterializedCheck {
+    Matched,
+    Mismatch,
+    TimedOut,
+}
+
+/// Shared in-flight helper-thread counter owned by the caller (e.g. `NativeBinPool`) to bound
+/// detached snapshot threads without a process-global mutable static.
+pub(crate) type SnapshotThreads = blaze_own::Arc<AtomicUsize, blaze_own::SharedAlloc<'static>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SnapshotDeadlineError {
+    TimedOut,
+    Disconnected,
+}
+
+const MAX_INFLIGHT_SNAPSHOT_THREADS: usize = 16;
+
+fn sandbox_shared_alloc() -> blaze_own::SharedAlloc<'static> {
+    blaze_own::SharedAlloc::global()
+}
+
+struct SnapshotSlotGuard(Option<SnapshotThreads>);
+
+impl Drop for SnapshotSlotGuard {
+    fn drop(&mut self) {
+        if let Some(ref counter) = self.0 {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn acquire_snapshot_thread_slot(threads: Option<SnapshotThreads>) -> Option<SnapshotSlotGuard> {
+    let Some(counter) = threads else {
+        return Some(SnapshotSlotGuard(None));
+    };
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_INFLIGHT_SNAPSHOT_THREADS {
+            return None;
+        }
+        match counter.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(SnapshotSlotGuard(Some(counter))),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn is_cancelled(cancel: Option<&bstd::sync::Flag>) -> bool {
+    cancel.is_some_and(bstd::sync::Flag::is_set)
+}
+
+/// Runs a potentially blocking filesystem snapshot walk on a bounded helper thread and enforces
+/// `timeout` via `recv_timeout`, guaranteeing prompt `TimedOut` even if an underlying kernel
+/// `open`/`stat`/`read_dir`/`read` syscall stalls on FUSE or NFS.
+fn run_with_snapshot_timeout<T: Send + 'static>(
+    timeout: Duration,
+    threads: Option<SnapshotThreads>,
+    work: impl FnOnce(blaze_own::Arc<bstd::sync::Flag, blaze_own::SharedAlloc<'static>>) -> T
+        + Send
+        + 'static,
+) -> Result<T, SnapshotDeadlineError> {
+    if timeout.is_zero() {
+        return Err(SnapshotDeadlineError::TimedOut);
+    }
+    let Some(slot) = acquire_snapshot_thread_slot(threads) else {
+        return Err(SnapshotDeadlineError::TimedOut);
+    };
+    let cancel = blaze_own::Arc::new_in(bstd::sync::Flag::new(), sandbox_shared_alloc());
+    let worker_cancel = blaze_own::Share::share(&cancel);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = thread::Builder::new()
+        .name("blaze-pm-snapshot".into())
+        .spawn(move || {
+            let _slot = slot;
+            let result = work(worker_cancel);
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        return Err(SnapshotDeadlineError::TimedOut);
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(val) => Ok(val),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.set();
+            Err(SnapshotDeadlineError::TimedOut)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(SnapshotDeadlineError::Disconnected),
+    }
+}
+
+fn stream_reader_digest(
+    reader: &mut impl IoRead,
+    max_file_bytes: u64,
+    remaining_total_bytes: &mut u64,
+    cancel: Option<&bstd::sync::Flag>,
+) -> Result<StreamDigest, ()> {
+    let mut hasher = blaze_ids::Hasher::of(&READ_DOMAIN);
+    let mut buf = [0u8; 16 * 1024];
+    let mut file_read: u64 = 0;
+    loop {
+        if is_cancelled(cancel) {
+            return Ok(StreamDigest::TimedOut);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(StreamDigest::Exceeded),
+            Err(_) => return Err(()),
+        };
+        let n_u64 = u64::try_from(n).map_err(|_| ())?;
+        file_read = file_read.saturating_add(n_u64);
+        if file_read > max_file_bytes || file_read > *remaining_total_bytes {
+            return Ok(StreamDigest::Exceeded);
+        }
+        if let Some(chunk) = buf.get(..n) {
+            hasher.update(chunk);
+        }
+    }
+    *remaining_total_bytes = remaining_total_bytes.saturating_sub(file_read);
+    Ok(StreamDigest::Digest(hasher.finish()))
+}
+
 impl Files {
     /// Streams a file's bytes into the same domain-separated BLAKE3 hasher as [`digest`] using a
     /// fixed 16 KiB stack buffer, enforcing per-file (`max_file_bytes`), cumulative
-    /// (`remaining_total_bytes`), and wall-clock (`deadline`) bounds without blocking on FIFOs or
+    /// (`remaining_total_bytes`), and cancellation (`cancel`) bounds without blocking on FIFOs or
     /// loading oversized files into memory.
     fn stream_digest(
         &self,
         rel: &Path,
         max_file_bytes: u64,
         remaining_total_bytes: &mut u64,
-        deadline: Option<Instant>,
+        cancel: Option<&bstd::sync::Flag>,
     ) -> Result<StreamDigest, ()> {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if is_cancelled(cancel) {
             return Ok(StreamDigest::TimedOut);
         }
         match self {
@@ -436,31 +570,7 @@ impl Files {
                 if meta_len > max_file_bytes || meta_len > *remaining_total_bytes {
                     return Ok(StreamDigest::Exceeded);
                 }
-                let mut hasher = blaze_ids::Hasher::of(&READ_DOMAIN);
-                let mut buf = [0u8; 16 * 1024];
-                let mut file_read: u64 = 0;
-                loop {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        return Ok(StreamDigest::TimedOut);
-                    }
-                    let n = match file.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(StreamDigest::Exceeded),
-                        Err(_) => return Err(()),
-                    };
-                    let n_u64 = u64::try_from(n).map_err(|_| ())?;
-                    file_read = file_read.saturating_add(n_u64);
-                    if file_read > max_file_bytes || file_read > *remaining_total_bytes {
-                        return Ok(StreamDigest::Exceeded);
-                    }
-                    if let Some(chunk) = buf.get(..n) {
-                        hasher.update(chunk);
-                    }
-                }
-                *remaining_total_bytes = remaining_total_bytes.saturating_sub(file_read);
-                Ok(StreamDigest::Digest(hasher.finish()))
+                stream_reader_digest(&mut file, max_file_bytes, remaining_total_bytes, cancel)
             }
             Files::Listed(files) | Files::Repo { files, .. } => {
                 let Some(rel) = rel.to_str() else {
@@ -515,16 +625,82 @@ impl Files {
 
     /// Deterministically snapshots every directory listing (`dir:<rel>`), regular file
     /// (`file:<rel>`), and symlink (`lstat:<rel>`, `link:<rel>`, plus followed target) beneath
-    /// `rel_roots` under entry, byte, and wall-clock `deadline` bounds.
+    /// `rel_roots` under entry, byte, and wall-clock `timeout` bounds.
+    ///
+    /// For on-disk trees (`Files::Folder` and `Files::Member`) with a `timeout`, the entire walk
+    /// executes on a bounded helper thread guarded by `recv_timeout`, so stalled FUSE/NFS kernel
+    /// syscalls can never hang the caller past `timeout`.
     pub(crate) fn snapshot_granted_roots(
         &self,
         rel_roots: &[&Path],
         max_entries: usize,
         max_file_bytes: u64,
         max_total_bytes: u64,
-        deadline: Option<Instant>,
+        timeout: Option<Duration>,
+        threads: Option<&SnapshotThreads>,
     ) -> SnapshotOutcome {
-        let shared = blaze_own::SharedAlloc::global();
+        let Some(t) = timeout else {
+            return self.snapshot_granted_roots_sync(
+                rel_roots,
+                max_entries,
+                max_file_bytes,
+                max_total_bytes,
+                None,
+            );
+        };
+        if t.is_zero() {
+            return SnapshotOutcome::TimedOut;
+        }
+        let owned_files = match self {
+            Files::Folder(root) => Files::Folder(root.to_path_buf()),
+            Files::Member { workspace, root } => Files::Member {
+                workspace: workspace.to_path_buf(),
+                root: blaze_own::Share::share(root),
+            },
+            Files::Listed(_) | Files::Repo { .. } => {
+                return self.snapshot_granted_roots_sync(
+                    rel_roots,
+                    max_entries,
+                    max_file_bytes,
+                    max_total_bytes,
+                    None,
+                );
+            }
+        };
+        let shared = sandbox_shared_alloc();
+        let mut owned_roots = blaze_own::Vec::with_capacity_in(rel_roots.len(), shared);
+        for &r in rel_roots {
+            owned_roots.push(r.to_path_buf());
+        }
+        let shared_threads = threads.map(blaze_own::Share::share);
+        match run_with_snapshot_timeout(t, shared_threads, move |cancel| {
+            let mut refs = blaze_own::Vec::with_capacity_in(owned_roots.len(), shared);
+            for p in owned_roots.iter() {
+                refs.push(p.as_path());
+            }
+            owned_files.snapshot_granted_roots_sync(
+                refs.as_slice(),
+                max_entries,
+                max_file_bytes,
+                max_total_bytes,
+                Some(&cancel),
+            )
+        }) {
+            Ok(outcome) => outcome,
+            Err(SnapshotDeadlineError::TimedOut) => SnapshotOutcome::TimedOut,
+            Err(SnapshotDeadlineError::Disconnected) => SnapshotOutcome::Uncacheable,
+        }
+    }
+
+    fn snapshot_granted_roots_sync(
+        &self,
+        rel_roots: &[&Path],
+        max_entries: usize,
+        max_file_bytes: u64,
+        max_total_bytes: u64,
+        cancel: Option<&bstd::sync::Flag>,
+    ) -> SnapshotOutcome {
+        let shared = sandbox_shared_alloc();
         let mut out = blaze_own::Vec::new_in(shared);
         let mut stack = blaze_own::Vec::new_in(shared);
         let mut visited: usize = 0;
@@ -539,7 +715,7 @@ impl Files {
         };
 
         for &rel_root in rel_roots {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if is_cancelled(cancel) {
                 return SnapshotOutcome::TimedOut;
             }
             match self.find(rel_root, false) {
@@ -547,7 +723,7 @@ impl Files {
                     stack.push(rel_root.to_path_buf());
                 }
                 Ok(Some(Found::File(_))) => {
-                    match self.stream_digest(rel_root, max_file_bytes, &mut remaining_bytes, deadline) {
+                    match self.stream_digest(rel_root, max_file_bytes, &mut remaining_bytes, cancel) {
                         Ok(StreamDigest::Digest(id)) => push_read(&mut out, Sandbox::subject("file", rel_root), Some(id)),
                         Ok(StreamDigest::Absent) => push_read(&mut out, Sandbox::subject("file", rel_root), None),
                         Ok(StreamDigest::Exceeded) | Err(()) => return SnapshotOutcome::Uncacheable,
@@ -563,7 +739,7 @@ impl Files {
         }
 
         while let Some(dir_rel) = stack.pop() {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if is_cancelled(cancel) {
                 return SnapshotOutcome::TimedOut;
             }
             let Ok((canon, entries)) = self.listing(&dir_rel) else {
@@ -572,7 +748,7 @@ impl Files {
             let list_digest = listing_digest(&canon, &entries);
             push_read(&mut out, Sandbox::subject("dir", &dir_rel), Some(list_digest));
             for (name_bytes, filetype) in entries {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
+                if is_cancelled(cancel) {
                     return SnapshotOutcome::TimedOut;
                 }
                 visited = visited.saturating_add(1);
@@ -587,7 +763,7 @@ impl Files {
                 match filetype {
                     Filetype::Directory => stack.push(child_rel),
                     Filetype::RegularFile => {
-                        match self.stream_digest(&child_rel, max_file_bytes, &mut remaining_bytes, deadline) {
+                        match self.stream_digest(&child_rel, max_file_bytes, &mut remaining_bytes, cancel) {
                             Ok(StreamDigest::Digest(id)) => {
                                 push_read(&mut out, Sandbox::subject("file", &child_rel), Some(id));
                             }
@@ -622,7 +798,7 @@ impl Files {
                                     &child_rel,
                                     max_file_bytes,
                                     &mut remaining_bytes,
-                                    deadline,
+                                    cancel,
                                 ) {
                                     Ok(StreamDigest::Digest(id)) => {
                                         push_read(&mut out, Sandbox::subject("file", &child_rel), Some(id));
@@ -667,15 +843,128 @@ pub(crate) fn snapshot_disk_tree(
     max_entries: usize,
     max_file_bytes: u64,
     max_total_bytes: u64,
-    deadline: Option<Instant>,
+    timeout: Option<Duration>,
+    threads: Option<&SnapshotThreads>,
 ) -> SnapshotOutcome {
     Files::Folder(disk_root.to_path_buf()).snapshot_granted_roots(
         rel_roots,
         max_entries,
         max_file_bytes,
         max_total_bytes,
-        deadline,
+        timeout,
+        threads,
     )
+}
+
+/// Verifies that every file on disk under `disk_root` matches the immutable `Files::Listed` or
+/// `Files::Repo` listing byte-for-byte (with zero extra files, missing files, symlinks, or special
+/// files), bounded by `timeout`. Used when a listed package exceeds snapshot entry/byte caps so
+/// tampered materialized directories are still refused before execution.
+#[cfg(feature = "runtime")]
+pub(crate) fn verify_materialized_listed_tree(
+    disk_root: &Path,
+    files: &Files,
+    timeout: Option<Duration>,
+    threads: Option<&SnapshotThreads>,
+) -> MaterializedCheck {
+    if timeout.is_some_and(|t| t.is_zero()) {
+        return MaterializedCheck::TimedOut;
+    }
+    let (Files::Listed(list) | Files::Repo { files: list, .. }) = files else {
+        return MaterializedCheck::Mismatch;
+    };
+    let shared = sandbox_shared_alloc();
+    let mut expected = blaze_own::Vec::with_capacity_in(list.len(), shared);
+    for (name, bytes) in list.iter() {
+        if matches!(bytes, ListedBytes::Submodule(_)) {
+            return MaterializedCheck::Mismatch;
+        }
+        expected.push((blaze_own::String::from_str_in(name, shared), digest(bytes.as_slice())));
+    }
+    expected.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+
+    let root_owned = disk_root.to_path_buf();
+    let verify_sync = move |cancel: Option<&bstd::sync::Flag>| -> MaterializedCheck {
+        let mut stack = blaze_own::Vec::new_in(shared);
+        stack.push(PathBuf::new());
+        let mut found = blaze_own::Vec::with_capacity_in(expected.len(), shared);
+        while let Some(rel_dir) = stack.pop() {
+            if is_cancelled(cancel) {
+                return MaterializedCheck::TimedOut;
+            }
+            let abs_dir = if rel_dir.as_os_str().is_empty() {
+                root_owned.to_path_buf()
+            } else {
+                root_owned.join(&rel_dir)
+            };
+            let Ok(read_dir) = fs::read_dir(&abs_dir) else {
+                return MaterializedCheck::Mismatch;
+            };
+            for entry in read_dir {
+                if is_cancelled(cancel) {
+                    return MaterializedCheck::TimedOut;
+                }
+                let Ok(entry) = entry else {
+                    return MaterializedCheck::Mismatch;
+                };
+                let Ok(ft) = entry.file_type() else {
+                    return MaterializedCheck::Mismatch;
+                };
+                let child_rel = if rel_dir.as_os_str().is_empty() {
+                    PathBuf::from(entry.file_name())
+                } else {
+                    rel_dir.join(entry.file_name())
+                };
+                if ft.is_dir() {
+                    stack.push(child_rel);
+                } else if ft.is_file() {
+                    let Some(rel_str) = child_rel.to_str() else {
+                        return MaterializedCheck::Mismatch;
+                    };
+                    let mut opts = fs::OpenOptions::new();
+                    opts.read(true);
+                    #[cfg(unix)]
+                    opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+                    let Ok(mut file) = opts.open(entry.path()) else {
+                        return MaterializedCheck::Mismatch;
+                    };
+                    let Ok(meta) = file.metadata() else {
+                        return MaterializedCheck::Mismatch;
+                    };
+                    if !meta.file_type().is_file() {
+                        return MaterializedCheck::Mismatch;
+                    }
+                    let mut rem = u64::MAX;
+                    match stream_reader_digest(&mut file, u64::MAX, &mut rem, cancel) {
+                        Ok(StreamDigest::Digest(id)) => {
+                            found.push((blaze_own::String::from_str_in(rel_str, shared), id));
+                        }
+                        Ok(StreamDigest::TimedOut) => return MaterializedCheck::TimedOut,
+                        _ => return MaterializedCheck::Mismatch,
+                    }
+                } else {
+                    return MaterializedCheck::Mismatch;
+                }
+            }
+        }
+        found.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        if found == expected {
+            MaterializedCheck::Matched
+        } else {
+            MaterializedCheck::Mismatch
+        }
+    };
+
+    if let Some(t) = timeout {
+        let shared_threads = threads.map(blaze_own::Share::share);
+        match run_with_snapshot_timeout(t, shared_threads, move |cancel| verify_sync(Some(&cancel))) {
+            Ok(res) => res,
+            Err(SnapshotDeadlineError::TimedOut) => MaterializedCheck::TimedOut,
+            Err(SnapshotDeadlineError::Disconnected) => MaterializedCheck::Mismatch,
+        }
+    } else {
+        verify_sync(None)
+    }
 }
 
 /// A folder's entries, sorted by name.
@@ -918,14 +1207,16 @@ impl Sandbox {
         max_entries: usize,
         max_file_bytes: u64,
         max_total_bytes: u64,
-        deadline: Option<Instant>,
+        timeout: Option<Duration>,
+        threads: Option<&SnapshotThreads>,
     ) -> SnapshotOutcome {
         self.package.files.snapshot_granted_roots(
             rel_roots,
             max_entries,
             max_file_bytes,
             max_total_bytes,
-            deadline,
+            timeout,
+            threads,
         )
     }
 
@@ -2502,5 +2793,62 @@ mod dir_fd_tests {
         let st_out = sb_a.path_stat(fd_a, b"abs_escape", false).expect("not stopped").expect("lstat abs_escape");
         assert_eq!(st_out.filetype, Filetype::SymbolicLink);
         assert_eq!(st_out.size, 0, "out-of-tree absolute symlink must not leak host path length");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_kernel_pipe_read_times_out_promptly_under_snapshot_deadline() {
+        use std::os::fd::FromRawFd as _;
+        use std::thread;
+        use std::time::{Duration, Instant};
+        use super::{
+            AtomicUsize, Ordering, SnapshotDeadlineError, run_with_snapshot_timeout,
+            sandbox_shared_alloc, stream_reader_digest,
+        };
+
+        // Create a real blocking OS pipe (NO O_NONBLOCK!) whose write end stays open so
+        // `read()` inside `stream_reader_digest` blocks in the kernel just like a stalled FUSE/NFS read.
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is a valid 2-int buffer passed to POSIX `pipe(2)`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe failed");
+        // SAFETY: `pipe(2)` returned two owned open file descriptors.
+        let mut read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        // SAFETY: `pipe(2)` returned two owned open file descriptors.
+        let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+
+        let counter = blaze_own::Arc::new_in(AtomicUsize::new(0), sandbox_shared_alloc());
+        let start = Instant::now();
+        let res = run_with_snapshot_timeout(
+            Duration::from_millis(80),
+            Some(blaze_own::Share::share(&counter)),
+            move |cancel| {
+                let mut rem = 64 * 1024u64;
+                stream_reader_digest(&mut read_end, 64 * 1024, &mut rem, Some(&cancel))
+            },
+        );
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            res.err(),
+            Some(SnapshotDeadlineError::TimedOut),
+            "blocking kernel read must time out promptly under snapshot timeout"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(60) && elapsed < Duration::from_millis(500),
+            "expected prompt timeout around 80ms (not hang), elapsed={elapsed:?}"
+        );
+
+        // Closing the write end unblocks the helper thread's `read()` immediately so it exits
+        // and releases its snapshot thread slot cleanly.
+        drop(write_end);
+        let wait_limit = Instant::now() + Duration::from_secs(2);
+        while counter.load(Ordering::Acquire) > 0 && Instant::now() < wait_limit {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "unblocked helper thread must release its snapshot slot"
+        );
     }
 }
