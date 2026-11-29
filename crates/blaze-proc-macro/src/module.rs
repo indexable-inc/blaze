@@ -949,6 +949,15 @@ pub const NATIVE_BIN_FILENAME: &str = "native.bin";
 /// Filename holding the SHA-256 hex digest of [`NATIVE_BIN_FILENAME`] in a module record.
 pub const BIN_SHA256_FILENAME: &str = "bin-sha256";
 
+/// Maximum accepted size of a Tier-2 standalone native proc-macro executable (`native.bin`),
+/// enforced during streaming SHA-256 verification and `memfd` sealing so a corrupt, sparse, or
+/// concurrently growing file can never cause unbounded memory allocation or I/O (rule 18).
+pub const MAX_NATIVE_BIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum accepted size of a module record text metadata file (`identity`, `macros`, `decls`,
+/// `bin-sha256`, `wasm-sha256`) (rule 18).
+pub const MAX_MODULE_META_BYTES: u64 = 4 * 1024 * 1024;
+
 /// A store's folder of compiled module code, under the store (host.rs, "Compiled records").
 pub const COMPILED_DIR: &str = "proc-macro/compiled";
 
@@ -958,8 +967,13 @@ impl ModuleRecord {
         self.macros.iter().find(|it| it.kind == kind && it.name == name)
     }
 
-    /// Verifies `native.bin` against [`Self::wasm_sha256`] and returns its path.
+    /// Verifies `native.bin` incrementally against [`Self::wasm_sha256`] within
+    /// [`MAX_NATIVE_BIN_BYTES`] and returns its path.
     pub fn verify_native_bin(&self) -> Result<&Path, ModuleError> {
+        self.verify_native_bin_with_limit(MAX_NATIVE_BIN_BYTES)
+    }
+
+    fn verify_native_bin_with_limit(&self, max_bin_bytes: u64) -> Result<&Path, ModuleError> {
         let Some(ref path) = self.native_bin else {
             return Err(ModuleError::Missing {
                 name: self.name.as_str().into(),
@@ -967,13 +981,13 @@ impl ModuleRecord {
                 key: self.key.as_str().into(),
             });
         };
-        let bytes = read(path).map_err(|error| ModuleError::Io { path: path.to_path_buf(), error })?;
-        let found = sha256_hex(&bytes);
-        if !is_valid_sha256_hex(self.wasm_sha256.as_str()) || found != self.wasm_sha256 {
+        let found_buf = hash_file_bounded(path, max_bin_bytes)?;
+        let found_str = core::str::from_utf8(&found_buf).unwrap_or("");
+        if !is_valid_sha256_hex(self.wasm_sha256.as_str()) || found_str != self.wasm_sha256 {
             return Err(ModuleError::Digest {
                 key: self.key.as_str().into(),
                 held: self.wasm_sha256.as_str().into(),
-                found,
+                found: found_str.into(),
             });
         }
         Ok(path.as_path())
@@ -999,6 +1013,8 @@ pub enum ModuleError {
     Missing { name: String, version: String, key: String },
     /// A file of the record could not be read.
     Io { path: PathBuf, error: std::io::Error },
+    /// A file of the record exceeded its size limit while streaming or verifying (rule 18).
+    TooLarge { path: PathBuf, limit: u64 },
     /// The record's wasm is not the bytes its digest names.
     Digest { key: String, held: String, found: String },
     /// A line of `macros` that is not one.
@@ -1016,6 +1032,9 @@ impl core::fmt::Display for ModuleError {
                 "{name} {version}: no compiled module in the store or the cache (module key {key}); build it with scripts/src/bin/proc_macro_modules.rs (D52)"
             ),
             ModuleError::Io { path, error } => write!(f, "{}: {error}", path.display()),
+            ModuleError::TooLarge { path, limit } => {
+                write!(f, "{}: file exceeds maximum allowed size of {limit} bytes", path.display())
+            }
             ModuleError::Digest { key, held, found } => {
                 write!(f, "module {key}: its wasm-sha256 says {held}, its module.wasm is {found}")
             }
@@ -1033,27 +1052,103 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-/// Verifies `bin-sha256` (strict 64-char lowercase hex) and hashes `native.bin` against it before
-/// declaring any Tier-2 native module present or readable (rule 74 / trust).
+fn digest_to_hex_buf(digest: &[u8; 32]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (&byte, pair) in digest.iter().zip(out.chunks_exact_mut(2)) {
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        if let (Some(&h), Some(&l), [dst_hi, dst_lo]) = (HEX.get(hi), HEX.get(lo), pair) {
+            *dst_hi = h;
+            *dst_lo = l;
+        }
+    }
+    out
+}
+
+/// Streams `path` in fixed 64 KiB stack chunks into `on_chunk`, failing closed with
+/// [`ModuleError::TooLarge`] as soon as total read bytes exceed `max_bytes` (even on sparse or
+/// concurrently growing files, with zero heap allocation).
+fn stream_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<(), ModuleError> {
+    let mut file = File::open(path).map_err(|error| ModuleError::Io { path: path.to_path_buf(), error })?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ModuleError::Io { path: path.to_path_buf(), error }),
+        };
+        let step = u64::try_from(n).unwrap_or(u64::MAX);
+        total = total.checked_add(step).unwrap_or(u64::MAX);
+        if total > max_bytes {
+            return Err(ModuleError::TooLarge { path: path.to_path_buf(), limit: max_bytes });
+        }
+        if let Some(chunk) = buf.get(..n) {
+            on_chunk(chunk);
+        }
+    }
+    Ok(())
+}
+
+/// Streams `path` in 64 KiB chunks into a SHA-256 hasher bounded by `max_bytes`, returning the
+/// lowercase hex digest in a stack `[u8; 64]` buffer (zero heap allocation).
+fn hash_file_bounded(path: &Path, max_bytes: u64) -> Result<[u8; 64], ModuleError> {
+    let mut hasher = blaze_sha256::Sha256::new();
+    stream_file_bounded(path, max_bytes, &mut |chunk| {
+        hasher.update(chunk);
+    })?;
+    Ok(digest_to_hex_buf(&hasher.finish()))
+}
+
+/// Reads `path` into `out` bounded by `max_bytes`, refusing immediately with
+/// [`ModuleError::TooLarge`] before allocating past `max_bytes`.
+fn read_file_bounded_into<A: core::alloc::Allocator>(
+    path: &Path,
+    max_bytes: u64,
+    out: &mut blaze_own::Vec<u8, A>,
+) -> Result<(), ModuleError> {
+    out.clear();
+    stream_file_bounded(path, max_bytes, &mut |chunk| out.extend_from_slice(chunk))
+}
+
+/// Verifies `bin-sha256` (strict 64-char lowercase hex) and hashes `native.bin` incrementally
+/// within `max_bin_bytes` before declaring any Tier-2 native module present or readable (rule 74 /
+/// rule 18).
+fn verify_native_bin_in_dir_with_limit<'a>(
+    dir: &Path,
+    key: &str,
+    max_bin_bytes: u64,
+    alloc: blaze_own::Alloc<'a>,
+) -> Result<blaze_own::AString<'a>, ModuleError> {
+    let digest_path = dir.join(BIN_SHA256_FILENAME);
+    let mut raw = blaze_own::Vec::new_in(alloc);
+    read_file_bounded_into(&digest_path, MAX_MODULE_META_BYTES, &mut raw)?;
+    let held_str = core::str::from_utf8(raw.as_slice()).map(str::trim).unwrap_or("");
+    let bin_path = dir.join(NATIVE_BIN_FILENAME);
+    let found_buf = hash_file_bounded(&bin_path, max_bin_bytes)?;
+    let found_str = core::str::from_utf8(&found_buf).unwrap_or("");
+    if !is_valid_sha256_hex(held_str) || found_str != held_str {
+        return Err(ModuleError::Digest {
+            key: key.into(),
+            held: held_str.into(),
+            found: found_str.into(),
+        });
+    }
+    Ok(blaze_own::AString::from_str_in(held_str, alloc))
+}
+
 fn verify_native_bin_in_dir<'a>(
     dir: &Path,
     key: &str,
     alloc: blaze_own::Alloc<'a>,
 ) -> Result<blaze_own::AString<'a>, ModuleError> {
-    let digest_path = dir.join(BIN_SHA256_FILENAME);
-    let raw = read(&digest_path).map_err(|error| ModuleError::Io { path: digest_path, error })?;
-    let held_str = core::str::from_utf8(&raw).map(str::trim).unwrap_or("");
-    let bin_path = dir.join(NATIVE_BIN_FILENAME);
-    let bin_bytes = read(&bin_path).map_err(|error| ModuleError::Io { path: bin_path, error })?;
-    let found = sha256_hex(&bin_bytes);
-    if !is_valid_sha256_hex(held_str) || found != held_str {
-        return Err(ModuleError::Digest {
-            key: key.into(),
-            held: held_str.into(),
-            found,
-        });
-    }
-    Ok(blaze_own::AString::from_str_in(held_str, alloc))
+    verify_native_bin_in_dir_with_limit(dir, key, MAX_NATIVE_BIN_BYTES, alloc)
 }
 
 /// Looks up a Tier-2 `native.bin` module for `id` under its host-target-keyed directory
@@ -1103,17 +1198,21 @@ pub fn read_native_module(
 /// host-target-keyed directory ([`NativeTarget::host`], verifying `native.bin`'s SHA-256 before
 /// declaring it present), else `module.wasm` under `module_key(id)`.
 pub fn find_module(store: &Path, id: &CrateId<'_>) -> Result<(String, String), ModuleError> {
-    match find_native_module(store, id, NativeTarget::host(), blaze_own::Alloc::global()) {
+    let alloc = blaze_own::Alloc::global();
+    match find_native_module(store, id, NativeTarget::host(), alloc) {
         Ok((key, digest)) => return Ok((key.as_str().into(), digest.as_str().into())),
         Err(ModuleError::Missing { .. }) => {}
         Err(err) => return Err(err),
     }
     let key = module_key(id);
     let path = store.join("proc-macro/modules").join(&key).join("wasm-sha256");
-    match std::fs::read(&path) {
-        Ok(held) => Ok((key, String::from_utf8_lossy(&held).trim().to_owned())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ModuleError::Missing { name: id.name.to_owned(), version: id.version.to_owned(), key }),
-        Err(error) => Err(ModuleError::Io { path, error }),
+    let mut held = blaze_own::Vec::new_in(alloc);
+    match read_file_bounded_into(&path, MAX_MODULE_META_BYTES, &mut held) {
+        Ok(()) => Ok((key, String::from_utf8_lossy(held.as_slice()).trim().to_owned())),
+        Err(ModuleError::Io { error, .. }) if error.kind() == ErrorKind::NotFound => {
+            Err(ModuleError::Missing { name: id.name.to_owned(), version: id.version.to_owned(), key })
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1148,13 +1247,15 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
     if !is_native_bin && !dir.join("wasm-sha256").exists() {
         return Err(ModuleError::Missing { name: name.to_owned(), version: version.to_owned(), key });
     }
-    let read = |file: &str| -> Result<Vec<u8>, ModuleError> {
+    let alloc = blaze_own::Alloc::global();
+    let text = |file: &str| -> Result<String, ModuleError> {
         let path = dir.join(file);
-        std::fs::read(&path).map_err(|error| ModuleError::Io { path, error })
+        let mut raw = blaze_own::Vec::new_in(alloc);
+        read_file_bounded_into(&path, MAX_MODULE_META_BYTES, &mut raw)?;
+        Ok(String::from_utf8_lossy(raw.as_slice()).into_owned())
     };
-    let text = |file: &str| -> Result<String, ModuleError> { Ok(String::from_utf8_lossy(&read(file)?).into_owned()) };
     let held = if is_native_bin {
-        let verified = verify_native_bin_in_dir(&dir, key.as_str(), blaze_own::Alloc::global())?;
+        let verified = verify_native_bin_in_dir(&dir, key.as_str(), alloc)?;
         verified.as_str().into()
     } else {
         text("wasm-sha256")?.trim().to_owned()
@@ -1175,13 +1276,11 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
         macros.push(Exported { index, kind, name: macro_name, helpers });
     }
     let decls = if is_native_bin {
-        dir.join("decls")
-            .is_file()
-            .then(|| text("decls").ok())
-            .flatten()
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
+        if dir.join("decls").is_file() {
+            text("decls")?.trim().to_owned()
+        } else {
+            Default::default()
+        }
     } else {
         text("decls")?.trim().to_owned()
     };
@@ -1223,8 +1322,15 @@ trait PublishFs {
     fn read_file(
         &self,
         path: &Path,
+        max_bytes: u64,
         out: &mut blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
-    ) -> Result<(), IoError>;
+    ) -> Result<(), ModuleError>;
+    fn stream_file(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+        on_chunk: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), ModuleError>;
     fn is_executable(&self, path: &Path) -> bool;
 }
 
@@ -1267,23 +1373,19 @@ impl PublishFs for OsPublishFs {
     fn read_file(
         &self,
         path: &Path,
+        max_bytes: u64,
         out: &mut blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
-    ) -> Result<(), IoError> {
-        let mut file = File::open(path)?;
-        out.clear();
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            let n = match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            };
-            if let Some(chunk) = buf.get(..n) {
-                out.extend_from_slice(chunk);
-            }
-        }
-        Ok(())
+    ) -> Result<(), ModuleError> {
+        read_file_bounded_into(path, max_bytes, out)
+    }
+
+    fn stream_file(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+        on_chunk: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), ModuleError> {
+        stream_file_bounded(path, max_bytes, on_chunk)
     }
 
     fn is_executable(&self, path: &Path) -> bool {
@@ -1308,6 +1410,18 @@ fn verify_published_dir(
     check_conflict: bool,
     shared: blaze_own::SharedAlloc<'static>,
 ) -> Result<(), ModuleError> {
+    verify_published_dir_with_limit(fs_ops, final_dir, key, expected, check_conflict, MAX_NATIVE_BIN_BYTES, shared)
+}
+
+fn verify_published_dir_with_limit(
+    fs_ops: &dyn PublishFs,
+    final_dir: &Path,
+    key: &str,
+    expected: &PublishPayload<'_>,
+    check_conflict: bool,
+    max_bin_bytes: u64,
+    shared: blaze_own::SharedAlloc<'static>,
+) -> Result<(), ModuleError> {
     let mut buf = blaze_own::Vec::new_in(shared);
     for (required, want) in [
         ("identity", expected.identity),
@@ -1315,9 +1429,7 @@ fn verify_published_dir(
         ("decls", expected.decls_line),
     ] {
         let path = final_dir.join(required);
-        fs_ops
-            .read_file(&path, &mut buf)
-            .map_err(|error| ModuleError::Io { path, error })?;
+        fs_ops.read_file(&path, MAX_MODULE_META_BYTES, &mut buf)?;
         if check_conflict && buf.as_slice() != want {
             return Err(ModuleError::Conflict {
                 key: blaze_own::String::from_str_in(key, shared),
@@ -1326,9 +1438,7 @@ fn verify_published_dir(
         }
     }
     let digest_path = final_dir.join(BIN_SHA256_FILENAME);
-    fs_ops
-        .read_file(&digest_path, &mut buf)
-        .map_err(|error| ModuleError::Io { path: digest_path, error })?;
+    fs_ops.read_file(&digest_path, MAX_MODULE_META_BYTES, &mut buf)?;
     let held_str = core::str::from_utf8(buf.as_slice()).unwrap_or("").trim();
     if !is_valid_sha256_hex(held_str) {
         return Err(ModuleError::Digest {
@@ -1354,18 +1464,30 @@ fn verify_published_dir(
             found: "native.bin missing or not executable".into(),
         });
     }
-    fs_ops
-        .read_file(&bin_path, &mut buf)
-        .map_err(|error| ModuleError::Io { path: bin_path, error })?;
-    let found = sha256_hex(buf.as_slice());
-    if found.as_str() != held.as_str() {
+    let mut hasher = blaze_sha256::Sha256::new();
+    let mut offset = 0usize;
+    let mut matches_expected = true;
+    fs_ops.stream_file(&bin_path, max_bin_bytes, &mut |chunk| {
+        hasher.update(chunk);
+        if check_conflict && matches_expected {
+            let end = offset.saturating_add(chunk.len());
+            match expected.bin_bytes.get(offset..end) {
+                Some(slice) if slice == chunk => {}
+                _ => matches_expected = false,
+            }
+            offset = end;
+        }
+    })?;
+    let found_buf = digest_to_hex_buf(&hasher.finish());
+    let found_str = core::str::from_utf8(&found_buf).unwrap_or("");
+    if found_str != held.as_str() {
         return Err(ModuleError::Digest {
             key: key.into(),
             held: held.as_str().into(),
-            found,
+            found: found_str.into(),
         });
     }
-    if check_conflict && buf.as_slice() != expected.bin_bytes {
+    if check_conflict && (!matches_expected || offset != expected.bin_bytes.len()) {
         return Err(ModuleError::Conflict {
             key: blaze_own::String::from_str_in(key, shared),
             file: NATIVE_BIN_FILENAME,
@@ -1546,6 +1668,12 @@ pub fn write_native_bin_module(
     );
     let stage = modules_dir.join(stage_name.as_str());
     let final_dir = modules_dir.join(key.as_str());
+    if u64::try_from(bin_bytes.len()).unwrap_or(u64::MAX) > MAX_NATIVE_BIN_BYTES {
+        return Err(ModuleError::TooLarge {
+            path: final_dir.join(NATIVE_BIN_FILENAME),
+            limit: MAX_NATIVE_BIN_BYTES,
+        });
+    }
 
     let digest = sha256_hex(bin_bytes);
     let mut digest_line = blaze_own::String::new_in(shared);
@@ -1764,6 +1892,85 @@ mod header_tests {
         assert!(matches!(find_module(&store, &id), Err(ModuleError::Digest { .. })));
         fs::write(rec.dir.join(BIN_SHA256_FILENAME), b"not-64-hex\n").expect("short digest");
         assert!(matches!(find_module(&store, &id), Err(ModuleError::Digest { .. })));
+
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn oversized_native_bin_and_metadata_are_rejected_without_unbounded_reads() {
+        use std::{env, fs, process};
+        let store = env::temp_dir().join(format!("blaze-pm-oversized-native-bin-{}", process::id()));
+        let _ = fs::remove_dir_all(&store);
+        let id = CrateId {
+            name: "oversized_macros",
+            version: "0.1.0",
+            source: Source::Registry { checksum: "1234" },
+            deps: "deps-oversized",
+            features: &[],
+        };
+        let host_target = NativeTarget::host();
+        let exports = vec![Exported { index: 0, kind: ProcKind::FnLike, name: "m".to_owned(), helpers: Vec::new() }];
+        let bin_bytes = b"\x7fELF-small-initial-bin";
+        let rec = write_native_bin_module(&store, &id, host_target, bin_bytes, &exports, "")
+            .expect("publish initial");
+
+        // Replace `native.bin` with a sparse 128 KiB file and verify with an explicit 4 KiB cap:
+        // every verification path must fail immediately with `ModuleError::TooLarge` without
+        // reading or buffering past the cap.
+        let bin_path = rec.native_bin.as_ref().expect("native_bin");
+        let sparse = File::create(bin_path).expect("create sparse native.bin");
+        sparse.set_len(128 * 1024).expect("set_len 128 KiB");
+        drop(sparse);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(bin_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let alloc = blaze_own::testing::heap().alloc();
+        let small_cap = 4 * 1024;
+        assert!(matches!(
+            rec.verify_native_bin_with_limit(small_cap),
+            Err(ModuleError::TooLarge { limit, .. }) if limit == small_cap
+        ));
+        assert!(matches!(
+            verify_native_bin_in_dir_with_limit(&rec.dir, rec.key.as_str(), small_cap, alloc),
+            Err(ModuleError::TooLarge { limit, .. }) if limit == small_cap
+        ));
+        let digest_line = fs::read(rec.dir.join(BIN_SHA256_FILENAME)).expect("digest");
+        let identity_bytes = fs::read(rec.dir.join("identity")).expect("identity");
+        let macros_bytes = fs::read(rec.dir.join("macros")).expect("macros");
+        let decls_bytes = fs::read(rec.dir.join("decls")).expect("decls");
+        let payload = PublishPayload {
+            identity: &identity_bytes,
+            digest_line: &digest_line,
+            macros: &macros_bytes,
+            decls_line: &decls_bytes,
+            bin_bytes,
+        };
+        let os_fs = OsPublishFs;
+        assert!(matches!(
+            verify_published_dir_with_limit(
+                &os_fs,
+                &rec.dir,
+                rec.key.as_str(),
+                &payload,
+                true,
+                small_cap,
+                blaze_own::SharedAlloc::global(),
+            ),
+            Err(ModuleError::TooLarge { limit, .. }) if limit == small_cap
+        ));
+
+        // Restore valid binary, then bloat `macros` metadata past `MAX_MODULE_META_BYTES` (4 MiB)
+        // using a sparse file: `read_module` must reject with `ModuleError::TooLarge`.
+        fs::write(bin_path, bin_bytes).expect("restore bin");
+        let sparse_meta = File::create(rec.dir.join("macros")).expect("create sparse macros");
+        sparse_meta.set_len(MAX_MODULE_META_BYTES + 4096).expect("set_len > 4 MiB");
+        drop(sparse_meta);
+        assert!(matches!(
+            read_module(&store, &id),
+            Err(ModuleError::TooLarge { limit, .. }) if limit == MAX_MODULE_META_BYTES
+        ));
 
         let _ = fs::remove_dir_all(&store);
     }
@@ -1991,13 +2198,39 @@ mod header_tests {
             fn read_file(
                 &self,
                 path: &Path,
+                max_bytes: u64,
                 out: &mut blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
-            ) -> Result<(), IoError> {
+            ) -> Result<(), ModuleError> {
                 let Some(file) = self.volatile.files.get(path) else {
-                    return Err(IoError::new(ErrorKind::NotFound, "not found"));
+                    return Err(ModuleError::Io {
+                        path: path.to_path_buf(),
+                        error: IoError::new(ErrorKind::NotFound, "not found"),
+                    });
                 };
+                if u64::try_from(file.bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+                    return Err(ModuleError::TooLarge { path: path.to_path_buf(), limit: max_bytes });
+                }
                 out.clear();
                 out.extend_from_slice(&file.bytes);
+                Ok(())
+            }
+
+            fn stream_file(
+                &self,
+                path: &Path,
+                max_bytes: u64,
+                on_chunk: &mut dyn FnMut(&[u8]),
+            ) -> Result<(), ModuleError> {
+                let Some(file) = self.volatile.files.get(path) else {
+                    return Err(ModuleError::Io {
+                        path: path.to_path_buf(),
+                        error: IoError::new(ErrorKind::NotFound, "not found"),
+                    });
+                };
+                if u64::try_from(file.bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+                    return Err(ModuleError::TooLarge { path: path.to_path_buf(), limit: max_bytes });
+                }
+                on_chunk(&file.bytes);
                 Ok(())
             }
 

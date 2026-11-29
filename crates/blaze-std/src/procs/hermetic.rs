@@ -407,17 +407,34 @@ pub(super) fn fs_err_to_fault(call: &'static str, err: crate::fs::FsError) -> Fa
     }
 }
 
+/// Default maximum size in bytes accepted by [`VerifiedExec::open_and_seal`] (256 MiB, rule 18).
+#[cfg(target_os = "linux")]
+pub const DEFAULT_MAX_VERIFIED_EXEC_BYTES: u64 = 256 * 1024 * 1024;
+
 #[cfg(target_os = "linux")]
 impl VerifiedExec {
     /// Streams `rel` beneath `dir` through `bstd::fs` (`blaze-core`'s deadline-aware, cancellable
     /// async driver — never raw blocking `pread`) into an executable `memfd` (selecting `MFD_EXEC`
     /// via `probe_memfd_exec`, or refusing explicitly under `vm.memfd_noexec=2`) while feeding
-    /// those exact bytes into `on_chunk`, and permanently seals the `memfd`
-    /// (`SEAL | SHRINK | GROW | WRITE`) before returning.
+    /// those exact bytes into `on_chunk`, bounded by [`DEFAULT_MAX_VERIFIED_EXEC_BYTES`], and
+    /// permanently seals the `memfd` (`SEAL | SHRINK | GROW | WRITE`) before returning.
     pub fn open_and_seal<P: crate::fs::Rights>(
         cx: &Cx,
         dir: &crate::fs::Dir<P>,
         rel: &crate::path::Path,
+        on_chunk: impl FnMut(&[u8]),
+    ) -> Result<VerifiedExec, VerifiedExecError> {
+        Self::open_and_seal_bounded(cx, dir, rel, DEFAULT_MAX_VERIFIED_EXEC_BYTES, on_chunk)
+    }
+
+    /// Like [`Self::open_and_seal`], enforcing an explicit maximum byte count `max_bytes` while
+    /// streaming so sparse, corrupt, or concurrently growing executables fail closed with
+    /// [`VerifiedExecError::TooLarge`] without writing past `max_bytes` into anonymous RAM.
+    pub fn open_and_seal_bounded<P: crate::fs::Rights>(
+        cx: &Cx,
+        dir: &crate::fs::Dir<P>,
+        rel: &crate::path::Path,
+        max_bytes: u64,
         mut on_chunk: impl FnMut(&[u8]),
     ) -> Result<VerifiedExec, VerifiedExecError> {
         let _ = remaining_for_cx(cx).map_err(VerifiedExecError::Stopped)?;
@@ -456,6 +473,13 @@ impl VerifiedExec {
             let Some(chunk) = chunk_buf.get(..n) else {
                 break;
             };
+            let step = u64::try_from(n).map_err(|_| VerifiedExecError::BadPath)?;
+            let next_offset = offset
+                .checked_add(step)
+                .ok_or(VerifiedExecError::TooLarge { limit: max_bytes })?;
+            if next_offset > max_bytes {
+                return Err(VerifiedExecError::TooLarge { limit: max_bytes });
+            }
             on_chunk(chunk);
             let mut written = 0usize;
             while written < chunk.len() {
@@ -470,8 +494,7 @@ impl VerifiedExec {
                 }
                 written += w;
             }
-            let step = u64::try_from(n).map_err(|_| VerifiedExecError::BadPath)?;
-            offset = offset.checked_add(step).ok_or(VerifiedExecError::BadPath)?;
+            offset = next_offset;
         }
         let seals = blaze_sys::posix::io::Seals::WRITE
             .with(blaze_sys::posix::io::Seals::SHRINK)
@@ -517,6 +540,7 @@ pub enum VerifiedExecError {
     BadPath,
     NotRegular,
     NotFound,
+    TooLarge { limit: u64 },
     ExecMemfdDenied(blaze_sys::Errno),
     Stopped(crate::Stopped),
     Os { call: &'static str, errno: blaze_sys::Errno },
@@ -541,6 +565,9 @@ impl core::fmt::Display for VerifiedExecError {
             VerifiedExecError::BadPath => f.write_str("invalid executable path"),
             VerifiedExecError::NotRegular => f.write_str("executable path is not a regular file"),
             VerifiedExecError::NotFound => f.write_str("executable file not found"),
+            VerifiedExecError::TooLarge { limit } => {
+                write!(f, "executable file exceeds maximum allowed size of {limit} bytes")
+            }
             VerifiedExecError::ExecMemfdDenied(errno) => write!(
                 f,
                 "kernel/namespace forbids executable memfd (vm.memfd_noexec=2 or seccomp, errno {})",

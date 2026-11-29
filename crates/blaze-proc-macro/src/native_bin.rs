@@ -510,6 +510,25 @@ fn verify_and_seal_native_bin(
     expected_sha256: &str,
     alloc: Alloc<'_>,
 ) -> Result<VerifiedExec, CallError> {
+    verify_and_seal_native_bin_with_limit(
+        root_dir,
+        cx,
+        bin_path,
+        expected_sha256,
+        crate::module::MAX_NATIVE_BIN_BYTES,
+        alloc,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn verify_and_seal_native_bin_with_limit(
+    root_dir: &Dir<ReadWrite>,
+    cx: &bstd::cx::Cx,
+    bin_path: &Path,
+    expected_sha256: &str,
+    max_bin_bytes: u64,
+    alloc: Alloc<'_>,
+) -> Result<VerifiedExec, CallError> {
     if !is_valid_sha256_hex(expected_sha256) {
         return Err(CallError::Refused(
             fmt_err(format_args!(
@@ -539,14 +558,22 @@ fn verify_and_seal_native_bin(
         )
     })?;
     let mut hasher = blaze_sha256::Sha256::new();
-    let verified = VerifiedExec::open_and_seal(cx, root_dir, &rel, |chunk| {
+    let verified = VerifiedExec::open_and_seal_bounded(cx, root_dir, &rel, max_bin_bytes, |chunk| {
         hasher.update(chunk);
     })
-    .map_err(|err| {
-        err_text(format_args!(
-            "failed to open and seal native proc-macro binary `{bin_str}`: {err:?}"
+    .map_err(|err| match err {
+        bstd::procs::hermetic::VerifiedExecError::TooLarge { limit } => CallError::Refused(
+            fmt_err(format_args!(
+                "native proc-macro binary `{bin_str}` exceeded maximum allowed size of {limit} bytes"
+            ))
+            .as_str()
+            .into(),
+        ),
+        bstd::procs::hermetic::VerifiedExecError::Stopped(_) => call_timeout_err(),
+        other => err_text(format_args!(
+            "failed to open and seal native proc-macro binary `{bin_str}`: {other:?}"
         ))
-        .into()
+        .into(),
     })?;
     let found_hex = blaze_hex::encode_in(&hasher.finish(), alloc);
     if found_hex.as_str() != expected_sha256 {
@@ -560,6 +587,15 @@ fn verify_and_seal_native_bin(
         ));
     }
     Ok(verified)
+}
+
+fn call_timeout_err() -> CallError {
+    CallError::Limit {
+        limit: ProcLimit::Fuel,
+        why: fmt_err(format_args!("native proc-macro call timed out"))
+            .as_str()
+            .into(),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -821,10 +857,17 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
 
     /// Performs the versioned `Hello` / `HelloAck` handshake with the worker.
     pub fn handshake(&mut self, alloc: Alloc<'_>) -> Result<(), CallError> {
+        let deadline = Deadline::after(self.transport.now(), self.config.handshake_timeout);
+        self.handshake_by(deadline, alloc)
+    }
+
+    fn handshake_by(&mut self, deadline: Deadline, alloc: Alloc<'_>) -> Result<(), CallError> {
         if self.handshook {
             return Ok(());
         }
-        let deadline = Deadline::after(self.transport.now(), self.config.handshake_timeout);
+        if deadline.passed(self.transport.now()) {
+            return Err(call_timeout_err());
+        }
         self.send_msg(&HostMsg::Hello { magic: MAGIC, version: PROTO_VERSION }, deadline)?;
         let mut body = OwnVec::new_in(alloc);
         self.recv_next_body(deadline, &mut body)?;
@@ -867,12 +910,13 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
             paths,
             granted_rel_roots,
             None,
+            None,
             scratch,
             alloc,
         )
     }
 
-    #[expect(clippy::too_many_arguments, reason = "explicit host inputs, sandbox, limits, paths, granted roots, optional pre-snapshot, and allocators")]
+    #[expect(clippy::too_many_arguments, reason = "explicit host inputs, sandbox, limits, paths, granted roots, optional pre-snapshot, optional shared deadline, and allocators")]
     fn expand_with_pre<'a>(
         &mut self,
         export: &Exported,
@@ -883,6 +927,7 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
         paths: NativePaths<'_>,
         granted_rel_roots: &[&Path],
         pre_given: Option<PreSnapshot>,
+        call_deadline: Option<Deadline>,
         scratch: Alloc<'static>,
         alloc: Alloc<'a>,
     ) -> Result<NativeBinExpand<'a>, CallError> {
@@ -896,13 +941,16 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
             ));
         }
         self.used = true;
+        let deadline =
+            call_deadline.unwrap_or_else(|| Deadline::after(self.transport.now(), self.config.call_timeout));
         if !self.handshook {
-            self.handshake(alloc)?;
+            let hs_deadline =
+                Deadline::after(self.transport.now(), self.config.handshake_timeout).min(deadline);
+            self.handshake_by(hs_deadline, alloc)?;
         }
         let mut run_input = Default::default();
         let mut server = Server::new(edition, limits.server, call, scratch, &mut run_input)
             .map_err(server_err_to_call_error)?;
-        let deadline = Deadline::after(self.transport.now(), self.config.call_timeout);
 
         let cfg = self.config;
         let snapshot_threads_owned = self.snapshot_threads.as_ref().map(SnapshotThreads::share);
@@ -912,18 +960,25 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
             Some(pre) => pre,
             None => {
                 let clock = TransportClock(&self.transport);
+                let pre_left = deadline.left(clock.now());
+                if pre_left.is_zero() {
+                    return Err(call_timeout_err());
+                }
                 prepare_pre_snapshot(
                     &sandbox,
                     paths,
                     granted_rel_roots,
                     cfg,
-                    deadline.left(clock.now()),
+                    pre_left,
                     snapshot_threads,
                     &clock,
                 )?
             }
         };
 
+        if deadline.passed(self.transport.now()) {
+            return Err(call_timeout_err());
+        }
         self.send_msg(
             &HostMsg::Expand { index: export.index, kind: export.kind, input: &run_input },
             deadline,
@@ -1262,29 +1317,32 @@ impl NativeBinPool {
         Self::new(NativeBinConfig::STANDARD)
     }
 
-    fn acquire_slot(&self, timeout: Duration) -> Result<SlotGuard<'_>, CallError> {
+    fn acquire_slot(&self, deadline: Deadline, clock: &dyn Clock) -> Result<SlotGuard<'_>, CallError> {
         let mut guard = crate::host::lock(&self.core);
-        if let Some(slot) = guard.try_acquire() {
-            return Ok(SlotGuard { pool: self, slot: Some(slot) });
+        loop {
+            if let Some(slot) = guard.try_acquire() {
+                return Ok(SlotGuard { pool: self, slot: Some(slot) });
+            }
+            let left = deadline.left(clock.now());
+            if left.is_zero() {
+                return Err(CallError::Limit {
+                    limit: ProcLimit::Fuel,
+                    why: fmt_err(format_args!(
+                        "timed out waiting for confined native proc-macro worker slot"
+                    ))
+                    .as_str()
+                    .into(),
+                });
+            }
+            let (next_guard, _) = match self
+                .slot_ready
+                .wait_timeout_while(guard, left, |core| core.active() >= core.max_workers())
+            {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
         }
-        let (mut guard, _) = match self
-            .slot_ready
-            .wait_timeout_while(guard, timeout, |core| core.active() >= core.max_workers())
-        {
-            Ok(pair) => pair,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(slot) = guard.try_acquire() {
-            return Ok(SlotGuard { pool: self, slot: Some(slot) });
-        }
-        Err(CallError::Limit {
-            limit: ProcLimit::Fuel,
-            why: fmt_err(format_args!(
-                "timed out waiting for confined native proc-macro worker slot"
-            ))
-            .as_str()
-            .into(),
-        })
     }
 
     fn world(&self) -> Result<&(Io, Dir<ReadWrite>), CallError> {
@@ -1303,6 +1361,7 @@ impl NativeBinPool {
         })
     }
 
+    #[expect(clippy::too_many_arguments, reason = "explicit binary, digest, roots, cwd, shared deadline, clock, and allocator")]
     fn spawn_worker(
         &self,
         bin_path: &Path,
@@ -1310,8 +1369,14 @@ impl NativeBinPool {
         bin_sha256: &str,
         sorted_roots: &[&str],
         cwd: &str,
+        call_deadline: Deadline,
+        clock: &dyn Clock,
         alloc: Alloc<'_>,
     ) -> Result<NativeBinServer<ServedTransport>, CallError> {
+        let remaining = call_deadline.left(clock.now());
+        if remaining.is_zero() {
+            return Err(call_timeout_err());
+        }
         let (io, root_dir) = self.world()?;
         let host = io.need_host().map_err(|err| {
             err_text(format_args!(
@@ -1325,7 +1390,7 @@ impl NativeBinPool {
             ))
             .into()
         })?;
-        let cx = io.cx(self.config.worker_budget.cpu, TASK_FRAME).map_err(|err| {
+        let cx = io.cx(remaining.min(self.config.worker_budget.cpu), TASK_FRAME).map_err(|err| {
             err_text(format_args!(
                 "failed to open task context for Tier-2 proc macro: {err}"
             ))
@@ -1375,7 +1440,9 @@ impl NativeBinPool {
 
         let mut server = NativeBinServer::new(transport, self.config)
             .with_snapshot_threads(self.snapshot_threads.share());
-        if let Err(err) = server.handshake(alloc) {
+        let hs_deadline =
+            Deadline::after(server.transport.now(), self.config.handshake_timeout).min(call_deadline);
+        if let Err(err) = server.handshake_by(hs_deadline, alloc) {
             server.shutdown();
             return Err(err);
         }
@@ -1385,7 +1452,8 @@ impl NativeBinPool {
     /// Expands `export` inside a fresh one-shot confined worker bounded by `config.max_workers`
     /// concurrent slots, snapshotting & verifying granted trees strictly BEFORE spawning the
     /// worker, binding execution to `bin_sha256` (kernel-sealed `memfd` + `execveat` on Linux),
-    /// and unconditionally killing & reaping the worker before returning (rule 25).
+    /// carrying a single `call_deadline` across slot wait, pre-snapshot, spawn/handshake, and
+    /// expansion, and unconditionally killing & reaping the worker before returning (rule 25).
     #[expect(clippy::too_many_arguments, reason = "explicit binary, roots, call, sandbox, limits, paths, granted roots, and allocators")]
     pub fn expand<'a>(
         &self,
@@ -1431,10 +1499,9 @@ impl NativeBinPool {
             .or_else(|| sorted_roots.first().copied())
             .unwrap_or("/");
 
-        let _slot = self.acquire_slot(self.config.call_timeout)?;
-
-        // Initialize the host clock eagerly before pre-snapshot so snapshot-slot waiting time is
-        // ALWAYS subtracted from the walk deadline, even on the very first call to `NativeBinPool`.
+        // Initialize the host clock eagerly and establish ONE shared `call_deadline` BEFORE
+        // worker-slot acquisition so slot-wait time, pre-snapshot, worker spawn/handshake, and
+        // expansion/post-snapshot all share a single `config.call_timeout` budget.
         let (io, _) = self.world()?;
         let io_clock = BstdClock(io.clock().ok_or_else(|| {
             err_text(format_args!(
@@ -1442,6 +1509,14 @@ impl NativeBinPool {
             ))
             .into()
         })?);
+        let call_deadline = Deadline::after(io_clock.now(), self.config.call_timeout);
+
+        let _slot = self.acquire_slot(call_deadline, &io_clock)?;
+
+        let pre_left = call_deadline.left(io_clock.now());
+        if pre_left.is_zero() {
+            return Err(call_timeout_err());
+        }
 
         // Snapshot granted trees and verify any materialized listed/repo directory strictly BEFORE
         // spawning the worker so no untrusted executable or its static initializers can ever run
@@ -1451,7 +1526,7 @@ impl NativeBinPool {
             paths,
             granted_rel_roots,
             self.config,
-            self.config.call_timeout,
+            pre_left,
             Some(&self.snapshot_threads),
             &io_clock,
         )?;
@@ -1462,6 +1537,8 @@ impl NativeBinPool {
             bin_sha256,
             sorted_roots.as_slice(),
             cwd,
+            call_deadline,
+            &io_clock,
             alloc,
         )?;
         let result = worker.expand_with_pre(
@@ -1473,6 +1550,7 @@ impl NativeBinPool {
             paths,
             granted_rel_roots,
             Some(pre),
+            Some(call_deadline),
             scratch,
             alloc,
         );
@@ -2503,14 +2581,15 @@ mod tests {
             ..NativeBinConfig::STANDARD
         };
         let pool = NativeBinPool::new(cfg);
-        let s1 = pool.acquire_slot(Duration::from_millis(200)).expect("slot 1");
-        let s2 = pool.acquire_slot(Duration::from_millis(200)).expect("slot 2");
+        let clock = TestClock::new();
+        let s1 = pool.acquire_slot(Deadline::after(clock.now(), Duration::from_millis(200)), &clock).expect("slot 1");
+        let s2 = pool.acquire_slot(Deadline::after(clock.now(), Duration::from_millis(200)), &clock).expect("slot 2");
         let id1 = s1.slot.expect("id1").worker_id;
         let id2 = s2.slot.expect("id2").worker_id;
         assert_ne!(id1, id2, "every slot must get a unique worker_id");
 
         // 3rd concurrent acquire must time out promptly when max_workers=2 is saturated.
-        let err = match pool.acquire_slot(Duration::from_millis(40)) {
+        let err = match pool.acquire_slot(Deadline::after(clock.now(), Duration::from_millis(40)), &clock) {
             Ok(_) => panic!("saturated pool must time out"),
             Err(e) => e,
         };
@@ -2518,7 +2597,7 @@ mod tests {
 
         // Dropping s1 releases its slot; next acquire succeeds with a brand-new worker_id (never id1!).
         drop(s1);
-        let s3 = pool.acquire_slot(Duration::from_millis(200)).expect("slot 3");
+        let s3 = pool.acquire_slot(Deadline::after(clock.now(), Duration::from_millis(200)), &clock).expect("slot 3");
         let id3 = s3.slot.expect("id3").worker_id;
         assert_ne!(id3, id1, "retired worker ID must never be reused");
         assert_ne!(id3, id2, "live worker ID must never be reused");
@@ -2611,12 +2690,14 @@ mod tests {
         let (mut srv, h) = run_loopback_peer(
             |mut fd| {
                 let mut buf = Vec::new();
-                let _ = read_host_frame(&mut fd, &mut buf);
-                write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
-                let _ = read_host_frame(&mut fd, &mut buf);
+                if read_host_frame(&mut fd, &mut buf).is_some() {
+                    let _ = try_write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
+                    let _ = read_host_frame(&mut fd, &mut buf);
+                }
             },
             cfg,
         );
+        srv.handshake(alloc).expect("handshake");
         let dir_str = dir.to_str().expect("utf8");
         let err = match srv.expand(
             &export,
@@ -2939,6 +3020,174 @@ mod tests {
                 panic!("sealed /bin/sh timed out");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Time spent waiting to acquire a worker slot in `NativeBinPool` must be subtracted from the
+    /// single `call_timeout` budget carried across slot acquisition, pre-snapshot, spawn/handshake,
+    /// and expansion — total wall time is bounded by one `call_timeout`, never `2T` or `3T`.
+    #[test]
+    fn worker_slot_wait_is_subtracted_from_single_call_deadline() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let call_timeout = Duration::from_millis(180);
+        let cfg = NativeBinConfig {
+            max_workers: 1,
+            call_timeout,
+            handshake_timeout: call_timeout,
+            ..NativeBinConfig::STANDARD
+        };
+        let pool = Arc::new(NativeBinPool::new(cfg));
+
+        // Hold the sole worker slot for 100 ms; with a single 180 ms call_deadline created BEFORE
+        // `acquire_slot`, only ~80 ms remain for the loopback worker's expansion. A worker that
+        // stalls 140 ms must time out at ~180 ms total (NOT 100 + 180 = 280 ms!).
+        let clock = TestClock::new();
+        let call_deadline = Deadline::after(clock.now(), call_timeout);
+        let started = std::time::Instant::now();
+
+        let holder_pool = Arc::clone(&pool);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = thread::spawn(move || {
+            let h_clock = TestClock::new();
+            let _slot = holder_pool
+                .acquire_slot(Deadline::after(h_clock.now(), Duration::from_secs(2)), &h_clock)
+                .expect("holder acquires sole slot");
+            tx.send(()).expect("signal acquired");
+            thread::sleep(Duration::from_millis(100));
+        });
+        rx.recv().expect("holder holds slot");
+
+        let _slot = pool
+            .acquire_slot(call_deadline, &clock)
+            .expect("caller acquires slot after 100 ms wait");
+        let after_slot = started.elapsed();
+        assert!(after_slot >= Duration::from_millis(85), "expected slot wait >= 85ms, got {after_slot:?}");
+
+        let (parent, child_end) = channel::pair().expect("socketpair");
+        let child_file = std::fs::File::from(child_end.into_fd());
+        let peer = thread::spawn(move || {
+            let mut fd = child_file;
+            let mut buf = Vec::new();
+            let _ = read_host_frame(&mut fd, &mut buf);
+            let _ = try_write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
+            let _ = read_host_frame(&mut fd, &mut buf);
+            // Stall 140 ms (> ~80 ms remaining in shared deadline, < 180 ms fresh call_timeout).
+            thread::sleep(Duration::from_millis(140));
+            let _ = try_write_child_msg(&mut fd, &ChildMsg::Panic { message: "too late" });
+        });
+        let mut server = NativeBinServer::new(ChannelTransport::new(parent, clock), cfg);
+        let pkg = make_test_package(&[], &[]);
+        let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
+        let input = lex("", Edition::E2021, alloc).expect("lex");
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
+        let err = match server.expand_with_pre(
+            &export,
+            &call,
+            Edition::E2021,
+            Sandbox::new(Arc::clone(&pkg)),
+            Limits::STANDARD,
+            NativePaths::default(),
+            &[],
+            None,
+            Some(call_deadline),
+            heap.alloc(),
+            alloc,
+        ) {
+            Ok(_) => panic!("expected shared call_deadline timeout after slot wait"),
+            Err(err) => err,
+        };
+        let total = started.elapsed();
+        server.shutdown();
+        drop(_slot);
+        holder.join().expect("holder join");
+        peer.join().expect("peer join");
+        assert!(
+            matches!(err, CallError::Limit { limit: ProcLimit::Fuel, .. }),
+            "expected Fuel timeout from shared deadline, got {err:?}"
+        );
+        assert!(
+            total < Duration::from_millis(250),
+            "slot wait was NOT subtracted from call_deadline: total={total:?} (expected ~180ms, not ~280ms)"
+        );
+
+        // Also exercise `NativeBinPool::expand` directly: hold the sole slot longer than
+        // `call_timeout` (180 ms) and confirm `pool.expand` bounds the wait to one `call_timeout`.
+        let holder_pool2 = Arc::clone(&pool);
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let holder2 = thread::spawn(move || {
+            let h_clock = TestClock::new();
+            let _slot = holder_pool2
+                .acquire_slot(Deadline::after(h_clock.now(), Duration::from_secs(2)), &h_clock)
+                .expect("holder2 acquires sole slot");
+            tx2.send(()).expect("signal holder2");
+            thread::sleep(Duration::from_millis(260));
+        });
+        rx2.recv().expect("holder2 holds slot");
+        let t2 = std::time::Instant::now();
+        let good_sha = "0".repeat(64);
+        let pool_err = match pool.expand(
+            Path::new("/nonexistent-native-bin"),
+            &good_sha,
+            &[],
+            &[],
+            &export,
+            &call,
+            Edition::E2021,
+            Sandbox::new(pkg),
+            Limits::STANDARD,
+            NativePaths::default(),
+            heap.alloc(),
+            alloc,
+        ) {
+            Ok(_) => panic!("expected pool.expand slot timeout"),
+            Err(err) => err,
+        };
+        let elapsed2 = t2.elapsed();
+        holder2.join().expect("holder2 join");
+        assert!(
+            matches!(pool_err, CallError::Limit { limit: ProcLimit::Fuel, .. }),
+            "expected Fuel timeout from pool.expand, got {pool_err:?}"
+        );
+        assert!(
+            elapsed2 < Duration::from_millis(250),
+            "pool.expand exceeded single call_timeout: {elapsed2:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_and_seal_refuses_oversized_native_bin_without_allocating_past_cap() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let dir = std::env::temp_dir().join(format!("blaze-native-bin-oversized-seal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let bin_path = dir.join("native.bin");
+        let sparse = std::fs::File::create(&bin_path).expect("create sparse");
+        sparse.set_len(256 * 1024).expect("set_len 256 KiB");
+        drop(sparse);
+
+        let pool = NativeBinPool::standard();
+        let (io, root_dir) = pool.world().expect("pool world");
+        let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("cx");
+        let dummy_sha = "0".repeat(64);
+        let small_cap = 64 * 1024;
+        let err = match verify_and_seal_native_bin_with_limit(
+            root_dir,
+            &cx,
+            &bin_path,
+            &dummy_sha,
+            small_cap,
+            alloc,
+        ) {
+            Ok(_) => panic!("oversized sparse native.bin must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, CallError::Refused(ref msg) if msg.contains("maximum allowed size")),
+            "expected Refused size-limit error, got {err:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
