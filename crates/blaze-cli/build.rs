@@ -66,7 +66,10 @@ fn cargo_directive(args: core::fmt::Arguments<'_>) {
 
 fn main() -> ExitCode {
     #[expect(clippy::disallowed_methods, reason = "cargo hands a build script its target only as `CARGO_CFG_TARGET_OS`")]
-    let os = std::env::var("CARGO_CFG_TARGET_OS").expect("cargo sets CARGO_CFG_TARGET_OS for every build script");
+    let Ok(os) = std::env::var("CARGO_CFG_TARGET_OS") else {
+        eprintln!("blaze-cli build.rs: cargo must set CARGO_CFG_TARGET_OS");
+        return ExitCode::FAILURE;
+    };
     if os == "macos" {
         cargo_directive(format_args!("rustc-link-arg-bins=-Wl,-dead_strip_dylibs"));
     }
@@ -90,11 +93,11 @@ fn main() -> ExitCode {
 
 fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
     #[expect(clippy::disallowed_methods, reason = "cargo hands a build script its manifest/out dirs and cfg via env")]
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").map_err(|e| format!("CARGO_MANIFEST_DIR: {e}"))?;
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| String::from("missing or non-UTF-8 CARGO_MANIFEST_DIR"))?;
     #[expect(clippy::disallowed_methods, reason = "cargo hands a build script its out dir via env")]
-    let out_dir = std::env::var("OUT_DIR").map_err(|e| format!("OUT_DIR: {e}"))?;
+    let out_dir = std::env::var("OUT_DIR").map_err(|_| String::from("missing or non-UTF-8 OUT_DIR"))?;
     #[expect(clippy::disallowed_methods, reason = "cargo hands a build script its target arch via env")]
-    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").map_err(|e| format!("CARGO_CFG_TARGET_ARCH: {e}"))?;
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").map_err(|_| String::from("missing or non-UTF-8 CARGO_CFG_TARGET_ARCH"))?;
     #[expect(clippy::disallowed_methods, reason = "cargo hands a build script its target env via env")]
     let env_name = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     #[expect(clippy::disallowed_methods, reason = "cargo sets CARGO_CFG_DEBUG_ASSERTIONS when debug assertions are on")]
