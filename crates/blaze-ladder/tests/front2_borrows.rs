@@ -1699,6 +1699,88 @@ fn dyn_expect_deferred_closure_alias_called_err(
     r.push(Box::new(move |link| link.downcast()));
 }
 
+// Round 12 regressions:
+// 1. Nested `fn(...)` pointers inside `TypeOutlives` (`Tok<'a, Vec<fn(&'a u8)>>`, `Tok<'static, Vec<fn(&u8)>>`, `Tok<'static, Vec<fn(&'short u8)>>`).
+fn copy_nested_vec_fn_ptr_same_lt_ok<'a>(p: VecOutlivesTok<'a, Vec<fn(&'a u8)>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_nested_vec_fn_ptr_hrtb_ok(p: VecOutlivesTok<'static, Vec<fn(&u8)>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_nested_vec_fn_ptr_short_err<'short>(p: VecOutlivesTok<'static, Vec<fn(&'short u8)>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+// 2. Wide shallow 18-element tuple inside nested `TypeOutlives` (`depth = 2`, > 16 nodes).
+type Wide18<'a> = (
+    &'a u8, &'a u8, &'a u8, &'a u8, &'a u8, &'a u8,
+    &'a u8, &'a u8, &'a u8, &'a u8, &'a u8, &'a u8,
+    &'a u8, &'a u8, &'a u8, &'a u8, &'a u8, &'a u8,
+);
+
+fn copy_nested_vec_wide_tuple_ok<'a>(p: VecOutlivesTok<'a, Vec<Wide18<'a>>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+// 3. Composite `TypeOutlives` clauses (`where Vec<T>: 'a`).
+struct CompOutlivesTok<'a, A>(PhantomData<&'a ()>, PhantomData<A>);
+impl<'a, T> Copy for CompOutlivesTok<'a, Vec<T>> where Vec<T>: 'a {}
+impl<'a, T> Clone for CompOutlivesTok<'a, Vec<T>>
+where
+    Vec<T>: 'a,
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+fn copy_composite_vec_outlives_ok<'a>(p: CompOutlivesTok<'a, Vec<&'a u8>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_composite_vec_outlives_short_err<'short>(p: CompOutlivesTok<'static, Vec<&'short u8>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+// 4. Tuple-rest `(.., t)` pattern in a guarded match preserves field origins for conditional `Copy`.
+fn check_tok_ref<'a, T>(_t: &OutlivesToken<'a, T>) -> bool {
+    true
+}
+
+fn copy_outlives_match_guard_tuple_rest_ok<'a, T: 'a>(pair: (u8, u8, OutlivesToken<'a, T>)) {
+    match pair {
+        (.., t) if check_tok_ref(&t) => {
+            let a = t;
+            let b = t;
+            let _ = (a, b, pair);
+        }
+        _ => {}
+    }
+}
+
+fn copy_outlives_match_guard_tuple_rest_err<'short>(pair: (u8, u8, OutlivesToken<'static, &'short u8>)) {
+    match pair {
+        (.., t) if check_tok_ref(&t) => {
+            let _ = (t, pair);
+        }
+        _ => {}
+    }
+}
+
 fn main() {}
 "#;
 
@@ -1769,6 +1851,11 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "copy_constrained_vec_self_owner_ok",
         "copy_nested_vec_type_outlives_ok",
         "copy_nested_vec_type_outlives_param_ok",
+        "copy_nested_vec_fn_ptr_same_lt_ok",
+        "copy_nested_vec_fn_ptr_hrtb_ok",
+        "copy_nested_vec_wide_tuple_ok",
+        "copy_composite_vec_outlives_ok",
+        "copy_outlives_match_guard_tuple_rest_ok",
         "copy_outlives_static_scalar_ok",
         "copy_outlives_static_ref_ok",
         "copy_outlives_free_fn_bound_ok",
@@ -1884,6 +1971,9 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "copy_constrained_vec_self_mismatch_err",
         "copy_nested_vec_type_outlives_short_err",
         "copy_nested_vec_type_outlives_param_missing_err",
+        "copy_nested_vec_fn_ptr_short_err",
+        "copy_composite_vec_outlives_short_err",
+        "copy_outlives_match_guard_tuple_rest_err",
         "copy_outlives_fn_ptr_free_short_err",
         "copy_outlives_fn_ptr_short_in_closure_err",
         "copy_outlives_fn_ptr_param_err",

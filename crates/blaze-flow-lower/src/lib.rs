@@ -598,6 +598,9 @@ pub trait Facts {
 pub enum CopyOutlives {
     /// ADT lifetime slot `long` must outlive ADT lifetime slot `short`.
     Region { long: u32, short: u32 },
+    /// ADT lifetime slot `long` inside a `fn(...)` pointer must outlive ADT lifetime slot `short`
+    /// unless `long` is a higher-ranked late-bound `fn`-pointer origin (`is_fn_ptr_late_origin`).
+    FnPtrRegion { long: u32, short: u32 },
     /// Every origin and type parameter inside ADT type argument `arg` must outlive ADT lifetime
     /// slot `region`.
     Arg { arg: u32, region: u32 },
@@ -4175,6 +4178,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         return Ok(false);
                     };
                     if !self.origin_outlives_known(ol, os) {
+                        return Ok(false);
+                    }
+                }
+                CopyOutlives::FnPtrRegion { long, short } => {
+                    let (Some(ol), Some(os)) = (region_orig(self, long), region_orig(self, short)) else {
+                        return Ok(false);
+                    };
+                    if !self.is_fn_ptr_late_origin(ol) && !self.origin_outlives_known(ol, os) {
                         return Ok(false);
                     }
                 }
@@ -8204,7 +8215,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 let st = self.universal(Region::Static);
                                 for &ob in obs {
                                     match ob {
-                                        CopyOutlives::Region { .. } => {}
+                                        CopyOutlives::Region { .. } | CopyOutlives::FnPtrRegion { .. } => {}
                                         CopyOutlives::Arg { arg, .. } => {
                                             let Ok(arg_ix) = usize::try_from(arg) else {
                                                 return Ok(false);
@@ -12254,20 +12265,20 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         stack.push((alt, dup));
                     }
                 }
-                Pat::Tuple { elems, .. } => {
+                Pat::Tuple { elems, rest } => {
                     let es = self.body.pat_lists.get(elems.range()).unwrap_or(&[]);
                     let mut pushed = false;
                     if let Some((ty, origs)) = &state
                         && let Some((base_ty, drop)) = peel_refs(self, *ty, origs)?
                         && let PNode::Tuple(tl) = self.node(base_ty, e)?
                         && let Ok(tys) = self.list(tl, e)
-                        && tys.len() == es.len()
-                        && let Some(rest) = origs.get(drop..)
+                        && ((rest.is_some() && es.len() <= tys.len()) || (rest.is_none() && es.len() == tys.len()))
+                        && let Some(parent_origs) = origs.get(drop..)
                     {
+                        let mut field_spans: Vec<(usize, usize), A> = Vec::with_capacity_in(tys.len(), self.alloc);
                         let mut off = 0usize;
                         let mut ok = true;
-                        let mut entries: Vec<(PatId, TyD, Vec<Origin, A>), A> = Vec::with_capacity_in(es.len(), self.alloc);
-                        for (&sp, &el_ty) in es.iter().zip(tys.iter()) {
+                        for &el_ty in tys {
                             let Ok(n) = usize::try_from(self.npos(el_ty, e)?) else {
                                 ok = false;
                                 break;
@@ -12276,20 +12287,38 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 ok = false;
                                 break;
                             };
-                            let Some(sl) = rest.get(off..end) else {
+                            if end > parent_origs.len() {
                                 ok = false;
                                 break;
-                            };
-                            let mut v: Vec<Origin, A> = Vec::with_capacity_in(n, self.alloc);
-                            v.extend_from_slice(sl);
-                            entries.push((sp, TyD::of(el_ty), v));
+                            }
+                            field_spans.push((off, end));
                             off = end;
                         }
                         if ok {
-                            for (sp, ety, ev) in entries {
-                                stack.push((sp, Some((ety, ev))));
+                            let mut entries: Vec<(PatId, TyD, Vec<Origin, A>), A> = Vec::with_capacity_in(es.len(), self.alloc);
+                            for (j, &sp) in es.iter().enumerate() {
+                                let Ok(fi) = usize::try_from(field_index(j, es.len(), tys.len(), rest)) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let (Some(&el_ty), Some(&(start, end))) = (tys.get(fi), field_spans.get(fi)) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Some(sl) = parent_origs.get(start..end) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let mut v: Vec<Origin, A> = Vec::with_capacity_in(sl.len(), self.alloc);
+                                v.extend_from_slice(sl);
+                                entries.push((sp, TyD::of(el_ty), v));
                             }
-                            pushed = true;
+                            if ok {
+                                for (sp, ety, ev) in entries {
+                                    stack.push((sp, Some((ety, ev))));
+                                }
+                                pushed = true;
+                            }
                         }
                     }
                     if !pushed {

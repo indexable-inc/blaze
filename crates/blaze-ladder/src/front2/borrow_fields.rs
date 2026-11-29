@@ -2970,7 +2970,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Array(inner, _) | tc::PNode::Pat(inner, _) => {
                 self.concrete_npos(r, langs, inner, depth + 1, budget)
             }
-            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
+            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) | tc::PNode::FnPtr(l, _) => {
                 let elems = self.copy_own_list(l)?;
                 let mut n = 0u32;
                 for &el in elems.iter() {
@@ -3410,6 +3410,13 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         budget: &mut u32,
     ) -> Truth<'a> {
         // Snapshot instantiated clauses from `r.store.preds` before recursively querying `r`.
+        /// Region slot written inside a composite `TypeOutlives` predicate's pattern type.
+        #[derive(Clone, Copy)]
+        enum OutlivesSlot {
+            Static,
+            Slot(u32),
+            Late,
+        }
         enum InstClause<'a> {
             Trait(tc::ItemKey, AVec<'a, tc::PTy>, Option<AVec<'a, Region>>),
             /// Trait clause on a top-level `Copy` impl whose region column mentions impl lifetime
@@ -3422,9 +3429,11 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             /// concrete origin base of its `Self` type in the outer ADT.
             ProjMapped(tc::ItemKey, tc::Name, AVec<'a, tc::PTy>, tc::PTy, AVec<'a, Option<u32>>, tc::PTy, Option<u32>),
             TypeOutlives(tc::PTy, Option<blaze_flow_lower::CopyOutlives>),
-            /// `T: 'r` where `T` is a nested impl type parameter discovered recursively by
-            /// `map_self_col_slots` at concrete origin range `base..base + npos` in the outer ADT.
-            TypeOutlivesNested(tc::PTy, u32, u32, u32),
+            /// `pat_ty: region` where `pat_ty` is a nested impl type parameter (e.g. `T: 'a` for
+            /// `Tok<'a, Vec<T>>`) or composite predicate type (e.g. `Vec<T>: 'a`, `(&'b T, U): 'a`),
+            /// paired with its instantiated concrete `inst_ty`, mapped written clause region column,
+            /// and concrete target region index (`u32::MAX` for `'static`).
+            TypeOutlivesComposite(tc::PTy, tc::PTy, AVec<'a, OutlivesSlot>, u32),
             RegionOutlives(blaze_flow_lower::CopyOutlives),
             OutlivesUnproven,
             Unknown,
@@ -3595,7 +3604,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                             continue;
                         }
                         let mut copy_ob: Option<blaze_flow_lower::CopyOutlives> = None;
-                        let mut nested_ob: Option<(u32, u32, u32)> = None;
+                        let mut composite_ob: Option<(AVec<'a, OutlivesSlot>, u32)> = None;
                         if let Some((req_opt, param_of, lt_map, adt_lts)) = &adt_req {
                             let mapped_reg = match region {
                                 Region::Static => Some(Region::Static),
@@ -3607,15 +3616,18 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                                 Region::Param(j) => j < *adt_lts,
                                 Region::Late { .. } => false,
                             };
-                            if let (Ok(tc::PNode::Param(p)), Some(ar)) = (stys.node(ty), mapped_reg) {
+                            if let Some(ar) = mapped_reg {
                                 let r_idx = match ar {
                                     Region::Static => Some(u32::MAX),
                                     Region::Param(k) => Some(k),
                                     Region::Late { .. } => None,
                                 };
-                                if let Some(j) = param_of.iter().position(|&q| q == Some(p))
+                                let mut handled_bare = false;
+                                if let Ok(tc::PNode::Param(p)) = stys.node(ty)
+                                    && let Some(j) = param_of.iter().position(|&q| q == Some(p))
                                     && let Ok(j32) = u32::try_from(j)
                                 {
+                                    handled_bare = true;
                                     if in_adt_lts(ar)
                                         && req_opt.is_some_and(|req| {
                                             param_of.iter().enumerate().any(|(ix, &q)| {
@@ -3631,19 +3643,42 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                                     {
                                         copy_ob = Some(blaze_flow_lower::CopyOutlives::Arg { arg: j32, region: ri });
                                     }
-                                } else if can_emit_copy_ob
+                                }
+                                if !handled_bare
+                                    && can_emit_copy_ob
                                     && let Some(ri) = r_idx
-                                    && let Ok(pi) = usize::try_from(p)
-                                    && let Some((base, npos)) = param_slot_base.get(pi).copied().flatten()
+                                    && let Some(nth32) = u32::try_from(nth).ok()
+                                    && let Some(cv) = imp_cregs.and_then(|cls| cls.iter().find(|cv| cv.nth == nth32))
                                 {
-                                    nested_ob = Some((base, npos, ri));
+                                    let sl = cv.col.as_slice();
+                                    let mut mapped_col: AVec<'a, OutlivesSlot> = AVec::with_capacity_in(sl.len(), self.alloc);
+                                    let mut all_mapped = true;
+                                    for &reg in sl {
+                                        match reg {
+                                            Region::Static => mapped_col.push(OutlivesSlot::Static),
+                                            Region::Param(p) => {
+                                                if let Some(slot) =
+                                                    usize::try_from(p).ok().and_then(|pi| lt_map.get(pi).copied().flatten())
+                                                {
+                                                    mapped_col.push(OutlivesSlot::Slot(slot));
+                                                } else {
+                                                    all_mapped = false;
+                                                    break;
+                                                }
+                                            }
+                                            Region::Late { .. } => mapped_col.push(OutlivesSlot::Late),
+                                        }
+                                    }
+                                    if all_mapped {
+                                        composite_ob = Some((mapped_col, ri));
+                                    }
                                 }
                             }
                         }
                         match self.copy_from_table(stys, ty, Some(subst), 0, budget) {
                             Some(inst_ty) => {
-                                if let Some((base, npos, ri)) = nested_ob {
-                                    clauses.push(InstClause::TypeOutlivesNested(inst_ty, base, npos, ri));
+                                if let Some((mapped_col, ri)) = composite_ob {
+                                    clauses.push(InstClause::TypeOutlivesComposite(ty, inst_ty, mapped_col, ri));
                                 } else {
                                     clauses.push(InstClause::TypeOutlives(inst_ty, copy_ob));
                                 }
@@ -3811,7 +3846,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                             let mut steps = 0u32;
                             while let Some(cur) = stack.pop() {
                                 steps += 1;
-                                if steps > MOST_INST_NORM_DEPTH {
+                                if steps > MOST_DROP_NODES {
                                     found = true;
                                     break;
                                 }
@@ -3904,11 +3939,206 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                         }
                     }
                 }
-                InstClause::TypeOutlivesNested(inst_ty, base, npos, region) => {
+                InstClause::TypeOutlivesComposite(pat_ty, inst_ty, mapped_col, region) => {
                     if !self.is_trivially_static(r, langs, *inst_ty, 0, budget) {
-                        let mut nested_obs: AVec<'a, blaze_flow_lower::CopyOutlives> = AVec::new_in(self.alloc);
-                        if self.collect_nested_outlives(r, langs, *inst_ty, *base, *npos, *region, &mut nested_obs, budget) {
-                            for &ob in nested_obs.iter() {
+                        let mut comp_obs: AVec<'a, blaze_flow_lower::CopyOutlives> = AVec::new_in(self.alloc);
+                        let mut pat_cursor = 0usize;
+                        let mut stack: AVec<'a, (tc::PTy, tc::PTy, u32, bool)> = AVec::new_in(self.alloc);
+                        stack.push((*pat_ty, *inst_ty, 0, false));
+                        let mut comp_ok = true;
+                        let mut steps = 0u32;
+                        while let Some((pcur, icur, depth, in_fn_ptr)) = stack.pop() {
+                            steps += 1;
+                            if depth > MOST_INST_NORM_DEPTH || steps > MOST_DROP_NODES || *budget == 0 {
+                                comp_ok = false;
+                                break;
+                            }
+                            *budget -= 1;
+                            let Ok(pnode) = r.store.tys.view().node(pcur) else {
+                                comp_ok = false;
+                                break;
+                            };
+                            let Ok(inode) = self.tys.view().node(icur) else {
+                                comp_ok = false;
+                                break;
+                            };
+                            match (pnode, inode) {
+                                (tc::PNode::Param(p), _) => {
+                                    let Some((base, npos)) =
+                                        usize::try_from(p).ok().and_then(|pi| param_slot_base.get(pi).copied().flatten())
+                                    else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    if !self.collect_nested_outlives(
+                                        r,
+                                        langs,
+                                        icur,
+                                        base,
+                                        npos,
+                                        *region,
+                                        in_fn_ptr,
+                                        depth,
+                                        &mut comp_obs,
+                                        budget,
+                                    ) {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                }
+                                (
+                                    tc::PNode::Bool
+                                    | tc::PNode::Char
+                                    | tc::PNode::Int(_)
+                                    | tc::PNode::Uint(_)
+                                    | tc::PNode::Float(_)
+                                    | tc::PNode::Str
+                                    | tc::PNode::Never
+                                    | tc::PNode::ConstValue { .. }
+                                    | tc::PNode::ConstParam(_)
+                                    | tc::PNode::Foreign(_),
+                                    _,
+                                ) => {}
+                                (tc::PNode::Ref(_, pi), tc::PNode::Ref(_, ci)) => {
+                                    let Some(&slot) = mapped_col.get(pat_cursor) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    pat_cursor += 1;
+                                    match slot {
+                                        OutlivesSlot::Static => {}
+                                        OutlivesSlot::Late if in_fn_ptr => {}
+                                        OutlivesSlot::Late => {
+                                            comp_ok = false;
+                                            break;
+                                        }
+                                        OutlivesSlot::Slot(s) => {
+                                            if s != *region {
+                                                let ob = if in_fn_ptr {
+                                                    blaze_flow_lower::CopyOutlives::FnPtrRegion { long: s, short: *region }
+                                                } else {
+                                                    blaze_flow_lower::CopyOutlives::Region { long: s, short: *region }
+                                                };
+                                                if comp_obs.scan_for(&ob).is_none() {
+                                                    comp_obs.push(ob);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    stack.push((pi, ci, depth + 1, in_fn_ptr));
+                                }
+                                (tc::PNode::Ptr(_, pi), tc::PNode::Ptr(_, ci))
+                                | (tc::PNode::Slice(pi), tc::PNode::Slice(ci))
+                                | (tc::PNode::Array(pi, _), tc::PNode::Array(ci, _))
+                                | (tc::PNode::Pat(pi, _), tc::PNode::Pat(ci, _)) => {
+                                    stack.push((pi, ci, depth + 1, in_fn_ptr));
+                                }
+                                (tc::PNode::Tuple(pl), tc::PNode::Tuple(cl))
+                                | (tc::PNode::Record(_, pl), tc::PNode::Record(_, cl))
+                                | (tc::PNode::Union(pl), tc::PNode::Union(cl)) => {
+                                    let Ok(ps) = r.store.tys.view().list(pl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    let mut pat_elems: AVec<'a, tc::PTy> = AVec::with_capacity_in(ps.len(), self.alloc);
+                                    pat_elems.extend_from_slice(ps);
+                                    let Some(inst_elems) = self.copy_own_list(cl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    if pat_elems.len() != inst_elems.len() {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                    for (&pe, &ie) in pat_elems.iter().zip(inst_elems.iter()).rev() {
+                                        stack.push((pe, ie, depth + 1, in_fn_ptr));
+                                    }
+                                }
+                                (tc::PNode::FnPtr(pl, _), tc::PNode::FnPtr(cl, _)) => {
+                                    let Ok(ps) = r.store.tys.view().list(pl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    let mut pat_elems: AVec<'a, tc::PTy> = AVec::with_capacity_in(ps.len(), self.alloc);
+                                    pat_elems.extend_from_slice(ps);
+                                    let Some(inst_elems) = self.copy_own_list(cl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    if pat_elems.len() != inst_elems.len() {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                    for (&pe, &ie) in pat_elems.iter().zip(inst_elems.iter()).rev() {
+                                        stack.push((pe, ie, depth + 1, true));
+                                    }
+                                }
+                                (tc::PNode::Adt(padt, pl), tc::PNode::Adt(cadt, cl)) if padt == cadt => {
+                                    let info = self.adt_info(r, langs, padt);
+                                    if !info.made {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                    let Some(lts) = r.store.adts.get(&padt).map(|row| row.lifetimes) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    for _ in 0..lts {
+                                        let Some(&slot) = mapped_col.get(pat_cursor) else {
+                                            comp_ok = false;
+                                            break;
+                                        };
+                                        pat_cursor += 1;
+                                        match slot {
+                                            OutlivesSlot::Static => {}
+                                            OutlivesSlot::Late if in_fn_ptr => {}
+                                            OutlivesSlot::Late => {
+                                                comp_ok = false;
+                                                break;
+                                            }
+                                            OutlivesSlot::Slot(s) => {
+                                                if s != *region {
+                                                    let ob = if in_fn_ptr {
+                                                        blaze_flow_lower::CopyOutlives::FnPtrRegion { long: s, short: *region }
+                                                    } else {
+                                                        blaze_flow_lower::CopyOutlives::Region { long: s, short: *region }
+                                                    };
+                                                    if comp_obs.scan_for(&ob).is_none() {
+                                                        comp_obs.push(ob);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !comp_ok {
+                                        break;
+                                    }
+                                    let Ok(ps) = r.store.tys.view().list(pl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    let mut pat_args: AVec<'a, tc::PTy> = AVec::with_capacity_in(ps.len(), self.alloc);
+                                    pat_args.extend_from_slice(ps);
+                                    let Some(inst_args) = self.copy_own_list(cl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    if pat_args.len() != inst_args.len() {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                    for (&pa, &ia) in pat_args.iter().zip(inst_args.iter()).rev() {
+                                        stack.push((pa, ia, depth + 1, in_fn_ptr));
+                                    }
+                                }
+                                _ => {
+                                    comp_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if comp_ok && pat_cursor == mapped_col.len() {
+                            for &ob in comp_obs.iter() {
                                 if extra_outlives.scan_for(&ob).is_none() {
                                     extra_outlives.push(ob);
                                 }
@@ -4283,11 +4513,13 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         }
     }
 
-    /// Emits exact `CopyOutlives::Region` (for concrete lifetime slots `base..base + npos`) and
-    /// `CopyOutlives::Param` (for enclosing owner type parameters) obligations proving `ty: region`
-    /// for a nested impl type parameter discovered by `map_self_col_slots`. Returns `false` if
-    /// `ty` contains an unsupported node (e.g. `Alias`, `Opaque`, `FnPtr`, `Dynamic`) or slot
-    /// count mismatch so callers stay conservatively `OutlivesUnproven`.
+    /// Emits exact `CopyOutlives::Region` / `CopyOutlives::FnPtrRegion` (for concrete lifetime
+    /// slots `base..base + npos`) and `CopyOutlives::Param` (for enclosing owner type parameters)
+    /// obligations proving `ty: region` for a nested impl type parameter discovered by
+    /// `map_self_col_slots`. Bounded by recursion `depth <= MOST_INST_NORM_DEPTH` and total
+    /// visited nodes `<= MOST_DROP_NODES` (so wide shallow tuples succeed cleanly). Returns
+    /// `false` on unsupported nodes (`Alias`, `Opaque`, `Dynamic`, etc.) or slot-count mismatch
+    /// so callers stay conservatively `OutlivesUnproven`.
     #[allow(clippy::too_many_arguments)]
     fn collect_nested_outlives<'n, S: NamesSource<'n>>(
         &mut self,
@@ -4297,16 +4529,18 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         base: u32,
         npos: u32,
         region: u32,
+        start_in_fn_ptr: bool,
+        start_depth: u32,
         out: &mut AVec<'a, blaze_flow_lower::CopyOutlives>,
         budget: &mut u32,
     ) -> bool {
         let mut cur_slot = base;
-        let mut stack: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
-        stack.push(ty);
+        let mut stack: AVec<'a, (tc::PTy, u32, bool)> = AVec::new_in(self.alloc);
+        stack.push((ty, start_depth, start_in_fn_ptr));
         let mut steps = 0u32;
-        while let Some(cur) = stack.pop() {
+        while let Some((cur, depth, in_fn_ptr)) = stack.pop() {
             steps += 1;
-            if steps > MOST_INST_NORM_DEPTH || *budget == 0 {
+            if depth > MOST_INST_NORM_DEPTH || steps > MOST_DROP_NODES || *budget == 0 {
                 return false;
             }
             *budget -= 1;
@@ -4332,22 +4566,32 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 }
                 tc::PNode::Ref(_, inner) => {
                     if cur_slot != region {
-                        let ob = blaze_flow_lower::CopyOutlives::Region { long: cur_slot, short: region };
+                        let ob = if in_fn_ptr {
+                            blaze_flow_lower::CopyOutlives::FnPtrRegion { long: cur_slot, short: region }
+                        } else {
+                            blaze_flow_lower::CopyOutlives::Region { long: cur_slot, short: region }
+                        };
                         if out.scan_for(&ob).is_none() {
                             out.push(ob);
                         }
                     }
                     let Some(next) = cur_slot.checked_add(1) else { return false };
                     cur_slot = next;
-                    stack.push(inner);
+                    stack.push((inner, depth + 1, in_fn_ptr));
                 }
                 tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Array(inner, _) | tc::PNode::Pat(inner, _) => {
-                    stack.push(inner);
+                    stack.push((inner, depth + 1, in_fn_ptr));
                 }
                 tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
                     let Some(elems) = self.copy_own_list(l) else { return false };
                     for &el in elems.iter().rev() {
-                        stack.push(el);
+                        stack.push((el, depth + 1, in_fn_ptr));
+                    }
+                }
+                tc::PNode::FnPtr(l, _) => {
+                    let Some(elems) = self.copy_own_list(l) else { return false };
+                    for &el in elems.iter().rev() {
+                        stack.push((el, depth + 1, true));
                     }
                 }
                 tc::PNode::Adt(adt, l) => {
@@ -4360,7 +4604,11 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                     };
                     for _ in 0..lts {
                         if cur_slot != region {
-                            let ob = blaze_flow_lower::CopyOutlives::Region { long: cur_slot, short: region };
+                            let ob = if in_fn_ptr {
+                                blaze_flow_lower::CopyOutlives::FnPtrRegion { long: cur_slot, short: region }
+                            } else {
+                                blaze_flow_lower::CopyOutlives::Region { long: cur_slot, short: region }
+                            };
                             if out.scan_for(&ob).is_none() {
                                 out.push(ob);
                             }
@@ -4370,7 +4618,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                     }
                     let Some(args) = self.copy_own_list(l) else { return false };
                     for &a in args.iter().rev() {
-                        stack.push(a);
+                        stack.push((a, depth + 1, in_fn_ptr));
                     }
                 }
                 _ => return false,
