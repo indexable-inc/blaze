@@ -306,13 +306,25 @@ struct ForeignStaticInfo<'a> {
     weak: bool,
 }
 
+struct CollectedRustExports<'a> {
+    exports: AVec<'a, RustCExport<'a>>,
+    foreign_statics: AVec<'a, ForeignStaticInfo<'a>>,
+    /// Sorted `(weak_item, prevailing_item)` pairs for `#[linkage = "weak"]` fns superseded by
+    /// another definition of the same C symbol (typically a strong export), so direct Rust calls
+    /// and fn-pointer references to the weak item also route to the prevailing definition.
+    weak_fn_overrides: AVec<'a, (ItemKey, ItemKey)>,
+    /// Sorted `(weak_item, prevailing_item)` pairs for `#[linkage = "weak"]` statics superseded by
+    /// another definition of the same C symbol.
+    weak_static_overrides: AVec<'a, (ItemKey, ItemKey)>,
+}
+
 /// Scans all crates in `records` for Rust-defined `#[no_mangle]` / `#[export_name = "..."]`
 /// functions and statics so `extern "C"` calls/statics inside the program (such as `std` calling
 /// `wasi_rt`) resolve internally without external linkers or `wasi-libc`.
 fn collect_rust_c_exports<'a, 'n>(
     records: &'n Records<'n>,
     alloc: Alloc<'a>,
-) -> (AVec<'a, RustCExport<'a>>, AVec<'a, ForeignStaticInfo<'a>>) {
+) -> CollectedRustExports<'a> {
     let mut exports: AVec<'a, RustCExport<'a>> = Vec::new_in(alloc);
     let mut foreign_statics: AVec<'a, ForeignStaticInfo<'a>> = Vec::new_in(alloc);
     let crate_count = records.crate_count();
@@ -429,8 +441,37 @@ fn collect_rust_c_exports<'a, 'n>(
             .then_with(|| a.krate.cmp(&b.krate))
             .then_with(|| a.item.0.cmp(&b.item.0))
     });
+    let mut weak_fn_overrides: AVec<'a, (ItemKey, ItemKey)> = Vec::new_in(alloc);
+    let mut weak_static_overrides: AVec<'a, (ItemKey, ItemKey)> = Vec::new_in(alloc);
+    let mut rest = exports.as_slice();
+    while let Some((first, tail)) = rest.split_first() {
+        let same_count = tail
+            .iter()
+            .take_while(|e| e.name.as_str() == first.name.as_str() && e.is_static == first.is_static)
+            .count();
+        let (dups, next) = tail.split_at(same_count);
+        for entry in dups {
+            if entry.weak && entry.item != first.item {
+                if first.is_static {
+                    weak_static_overrides.push((entry.item, first.item));
+                } else {
+                    weak_fn_overrides.push((entry.item, first.item));
+                }
+            }
+        }
+        rest = next;
+    }
+    weak_fn_overrides.sort_unstable_by_key(|&(weak_item, _)| weak_item);
+    weak_fn_overrides.dedup_by_key(|&mut (weak_item, _)| weak_item);
+    weak_static_overrides.sort_unstable_by_key(|&(weak_item, _)| weak_item);
+    weak_static_overrides.dedup_by_key(|&mut (weak_item, _)| weak_item);
     exports.dedup_by(|a, b| a.name.as_str() == b.name.as_str() && a.is_static == b.is_static);
-    (exports, foreign_statics)
+    CollectedRustExports { exports, foreign_statics, weak_fn_overrides, weak_static_overrides }
+}
+
+fn find_weak_override(overrides: &[(ItemKey, ItemKey)], item: ItemKey) -> Option<ItemKey> {
+    let idx = overrides.binary_search_by_key(&item, |&(k, _)| k).ok()?;
+    overrides.get(idx).map(|&(_, winner)| winner)
 }
 
 fn find_rust_c_export<'a>(
@@ -1028,7 +1069,12 @@ where
 {
     // 0. Discover Rust-defined `#[no_mangle]` / `#[export_name]` fns and statics across all
     //    crates (e.g., `wasi_rt`, `compiler_builtins`, `panic_abort`, user crates).
-    let (rust_exports, foreign_statics) = collect_rust_c_exports(maker.names.records, alloc);
+    let CollectedRustExports {
+        exports: rust_exports,
+        foreign_statics,
+        weak_fn_overrides,
+        weak_static_overrides,
+    } = collect_rust_c_exports(maker.names.records, alloc);
 
     // If the program has a Rust-defined `_start` (e.g. `wasi_rt::_start`) and the caller asked
     // for a `start_symbol` without explicitly exporting `_start`, root `wasi_rt::_start` so WASI
@@ -1057,6 +1103,7 @@ where
     //    callees and foreign statics on demand.
     let mut funcs: AVec<'a, OwnedFunc<'a>> = Vec::new_in(alloc);
     let mut func_by_sym: AVec<'a, ([u8; 32], u32)> = Vec::new_in(alloc);
+    let mut weak_fn_aliases: AVec<'a, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
     let mut static_datums: AVec<'a, OwnedDatum<'a>> = Vec::new_in(alloc);
     let mut foreign_static_alias: AVec<'a, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
     let mut entry_buf: AVec<'a, u8> = Vec::new_in(alloc);
@@ -1068,6 +1115,47 @@ where
         let tabled = queue[head_idx].tabled;
         let symbol = queue[head_idx].symbol;
         head_idx += 1;
+
+        // Route any direct Rust call, fn-pointer, or static reference targeting an overridden
+        // `#[linkage = "weak"]` item to its prevailing definition (e.g. a strong `#[no_mangle]`
+        // export of the same C symbol name).
+        if kind == RowKind::Instance
+            && let Some(winner_item) = find_weak_override(weak_fn_overrides.as_slice(), tabled)
+            && encode_no_args_name(tabled, alloc)?.0 == symbol
+        {
+            let (winner_sym, winner_name) = encode_no_args_name(winner_item, alloc)?;
+            if !weak_fn_aliases.iter().any(|&(from, _)| from == symbol.0) {
+                weak_fn_aliases.push((symbol.0, winner_sym.0));
+            }
+            enqueue_unique(
+                &mut queue,
+                &mut seen_syms,
+                RowKind::Instance,
+                winner_item,
+                winner_sym,
+                winner_name.as_slice(),
+                alloc,
+            );
+            continue;
+        }
+        if kind == RowKind::Static
+            && let Some(winner_item) = find_weak_override(weak_static_overrides.as_slice(), tabled)
+        {
+            let winner_sym = static_symbol(winner_item);
+            if !foreign_static_alias.iter().any(|&(from, _)| from == symbol.0) {
+                foreign_static_alias.push((symbol.0, winner_sym.0));
+            }
+            enqueue_unique(
+                &mut queue,
+                &mut seen_syms,
+                RowKind::Static,
+                winner_item,
+                winner_sym,
+                &[],
+                alloc,
+            );
+            continue;
+        }
 
         let Some(grant) = grant_of(tabled) else {
             return Err(Wasm64BuildError::NotRunnable { symbol: symbol.0, tabled });
@@ -1338,6 +1426,16 @@ where
         }
     }
     func_by_sym.sort_unstable();
+    if !weak_fn_aliases.is_empty() {
+        for &(weak_sym, winner_sym) in weak_fn_aliases.iter() {
+            if find_place_by_sym(func_by_sym.as_slice(), weak_sym).is_none()
+                && let Some(place) = find_place_by_sym(func_by_sym.as_slice(), winner_sym)
+            {
+                func_by_sym.push((weak_sym, place));
+            }
+        }
+        func_by_sym.sort_unstable();
+    }
 
     // Sort static/TLS/vtable datums by symbol so `static_place` is deterministic and binary-searchable.
     static_datums.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
@@ -1542,12 +1640,16 @@ where
                                 ));
                             }
                         } else {
-                            let sym = static_symbol(item);
-                            let Some(st_place) = find_static_place(static_datums.as_slice(), sym.0)
+                            let raw_sym = static_symbol(item).0;
+                            let target_sym = foreign_static_alias
+                                .iter()
+                                .find(|&&(from, _)| from == raw_sym)
+                                .map_or(raw_sym, |&(_, to)| to);
+                            let Some(st_place) = find_static_place(static_datums.as_slice(), target_sym)
                             else {
                                 return Err(Wasm64BuildError::UnresolvedSymbol {
                                     space: "static",
-                                    symbol: sym.0,
+                                    symbol: target_sym,
                                 });
                             };
                             (rec.kind, st_place)

@@ -281,9 +281,10 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
         } else if path == "linkage" {
             // Every value read, none taken as absent (program.rs `linkage_of_for`): `external` is
             // what the static already is, `extern_weak` is a foreign static's (refused on a Rust
-            // static by `one_static`), `weak` is carried on `target_family = "wasm"` (closed-world
-            // wasm64 linker resolves strong over weak), and the rest are refused.
-            match super::program::linkage_of_for(a.meta, text(a.args)?, is_wasm).map_err(|refused| refuse(format!("{refused}")))? {
+            // static by `one_static`), `weak` is carried only on `target_arch = "wasm64"`
+            // (closed-world wasm64 linker resolves strong over weak), and the rest are refused.
+            let is_wasm64 = super::program::is_wasm64_target(atoms);
+            match super::program::linkage_of_for(a.meta, text(a.args)?, is_wasm64).map_err(|refused| refuse(format!("{refused}")))? {
                 super::program::Linkage::ExternWeak => extern_weak = true,
                 super::program::Linkage::External | super::program::Linkage::Weak => {}
                 value => return Err(refuse(format!("{}", super::program::LinkageRefused::Unsupported { value }))),

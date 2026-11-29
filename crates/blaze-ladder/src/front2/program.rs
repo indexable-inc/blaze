@@ -1852,14 +1852,21 @@ impl Linkage {
         matches!(self, Linkage::External | Linkage::ExternWeak)
     }
 
-    /// Whether blaze carries this linkage on the given target family: native targets carry
-    /// [`Self::carried`]; `target_family = "wasm"` (`run/wasm64.rs` closed-world linker) also
-    /// carries `Linkage::Weak`, resolving any strong definition over a weak one (covering
+    /// Whether blaze carries this linkage on the given target: native and `wasm32` targets carry
+    /// [`Self::carried`]; only the closed-world `wasm64` (`memory64`) backend
+    /// (`target_arch = "wasm64"`, `run/wasm64.rs`) also carries `Linkage::Weak`, resolving any
+    /// strong definition over a weak one for both C-symbol and direct Rust calls (covering
     /// `compiler_builtins`'s `#[linkage = "weak"]` math/soft-float wrappers and `std`'s
     /// `cabi_realloc`) with no external ELF/Mach-O symbol table to clash against.
-    pub const fn carried_for(self, is_wasm: bool) -> bool {
-        self.carried() || (is_wasm && matches!(self, Linkage::Weak))
+    pub const fn carried_for(self, is_wasm64: bool) -> bool {
+        self.carried() || (is_wasm64 && matches!(self, Linkage::Weak))
     }
+}
+
+/// Whether `atoms` targets the closed-world `wasm64` (`memory64`) backend (`target_arch = "wasm64"`),
+/// excluding `wasm32` targets whose weak linkage is not carried.
+pub(crate) fn is_wasm64_target(atoms: &[(&str, Option<&str>)]) -> bool {
+    atoms.iter().any(|&(name, value)| name == "target_arch" && value == Some("wasm64"))
 }
 
 /// Why a `#[linkage]` attribute is refused: never read as absent (rule 3).
@@ -1926,10 +1933,10 @@ pub fn linkage_of(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage, Li
 }
 
 /// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does for
-/// the crate's target (`is_wasm`: `target_family = "wasm"`), or refuses it by name.
-pub(crate) fn linkage_of_for(meta: blaze_lower::AttrMeta, args: &str, is_wasm: bool) -> Result<Linkage, LinkageRefused> {
+/// the crate's target (`is_wasm64`: `target_arch = "wasm64"`), or refuses it by name.
+pub(crate) fn linkage_of_for(meta: blaze_lower::AttrMeta, args: &str, is_wasm64: bool) -> Result<Linkage, LinkageRefused> {
     let value = parse_linkage(meta, args)?;
-    if value.carried_for(is_wasm) { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
+    if value.carried_for(is_wasm64) { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
 }
 
 /// The identifier a signature's lowering declares, `r#` dropped: the symbol `#[no_mangle]`
@@ -1988,12 +1995,12 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
             // Every value read, none taken as absent: `external` is what the fn already is,
             // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), `weak`
-            // is carried on `target_family = "wasm"` (closed-world wasm64 linker resolves strong
-            // over weak), and the rest are refused here ([`Linkage::carried_for`]).
+            // is carried only on `target_arch = "wasm64"` (closed-world wasm64 linker resolves
+            // strong over weak), and the rest are refused here ([`Linkage::carried_for`]).
             "linkage" => {
-                let is_wasm = atoms.iter().any(|&(name, value)| name == "target_family" && value == Some("wasm"));
+                let is_wasm64 = is_wasm64_target(atoms);
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
-                match linkage_of_for(a.meta, t, is_wasm).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
+                match linkage_of_for(a.meta, t, is_wasm64).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
                     Linkage::ExternWeak => out.extern_weak = true,
                     Linkage::External | Linkage::Weak => {}
                     other => return Err(Front2Refusal::Linkage { item: path.into(), refused: LinkageRefused::Unsupported { value: other } }),

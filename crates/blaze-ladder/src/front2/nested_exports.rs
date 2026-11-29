@@ -527,8 +527,15 @@ impl<'a, 'c> Walker<'a, 'c> {
                     // counted for the ordinals and indexed by `walk_every` (`self.every`) so cold
                     // `locate_local` finds body-local foreign statics/fns (e.g. `std`'s in-body
                     // `extern "C" { static mut environ; }`); a foreign item is never an export.
+                    // `foreign_locals::declared` evaluates the extern block's own outer `#[cfg]` /
+                    // `#[cfg_attr]` attributes before inspecting its children, returning an empty
+                    // list for cfg-disabled blocks.
                     let decls = match super::foreign_locals::declared(item_text, self.reading.edition, &mut CrateCfg::with_version(self.reading.atoms, self.reading.cfg_version), alloc) {
                         Ok((_, decls)) => decls,
+                        // Mirror `locals.rs::Locals::keep`: a macro call inside an extern block
+                        // in a written block module (e.g. ring's `prefixed_extern!`) expands into
+                        // that block module's own items under library keys, never local rows.
+                        Err(super::foreign_locals::Refused::MacroCall) if in_written => continue,
                         Err(r) => {
                             let path = self.out.path(at, "extern", alloc)?;
                             return Err(NestedRefusal::Foreign { path, why: r.form() });
@@ -747,5 +754,65 @@ mod tests {
         let path = walked.path(deep.within, deep.name, alloc).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(path.as_str(), "outer::level::deep");
         assert!(walked.exports.iter().all(|e| e.key == Err(Unkeyed::NoLibrary) || e.key == Err(Unkeyed::InContainer)));
+    }
+
+    #[test]
+    fn cfg_disabled_in_body_extern_block_is_skipped_by_walk_every() {
+        let text = "fn outer() {\n\
+                    \x20   #[cfg(false)] extern \"C\" { type Opaque; }\n\
+                    \x20   #[cfg(windows)] extern \"C\" { type WinOpaque; }\n\
+                    \x20   #[cfg_attr(all(), cfg(false))] extern \"C\" { my_macro!(); }\n\
+                    \x20   #[cfg(unix)] extern \"C\" { #[cfg(unix)] fn active_unix_fn(); #[cfg(windows)] type WinOnlyOpaque; }\n\
+                    \x20   static LIVE: i32 = 1;\n\
+                    }\n";
+        let crate_key = CrateItemKey(blaze_id::ContentId::of("nested_exports test crate", b"cfg_extern"));
+        let fn_key = LibKey(blaze_id::ContentId::of("nested_exports test fn", b"outer"));
+        let top = Top { text, name: "outer", library: Some((crate_key, fn_key)) };
+        let alloc = blaze_own::testing::heap().alloc();
+        let walked = walk_every(top, None, Reading { edition: Edition::E2024, atoms: MAC, cfg_version: false, alloc })
+            .unwrap_or_else(|e| panic!("cfg-disabled extern blocks must be skipped: {e}"));
+        let names: std::vec::Vec<&str> = walked.locals.iter().map(|l| l.name).collect();
+        assert_eq!(names, ["active_unix_fn", "LIVE"]);
+        assert!(walked.locals.iter().all(|l| l.key.is_ok()));
+    }
+
+    #[test]
+    fn macro_call_in_written_block_extern_is_skipped_by_walk_every() {
+        let crate_key = CrateItemKey(blaze_id::ContentId::of("nested_exports test crate", b"macro_extern"));
+        let fn_key = LibKey(blaze_id::ContentId::of("nested_exports test fn", b"outer"));
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Written block (`struct Helper;` makes the block a module in `block_modules`): a macro
+        // call inside `extern "C"` expands into that module's items, so `walk_every` skips it
+        // cleanly (mirroring `locals.rs::Locals::keep`) and still indexes sibling local items.
+        let written_text = "fn outer() {\n\
+                            \x20   struct Helper;\n\
+                            \x20   extern \"C\" { prefixed_item! { fn c_fn(); } }\n\
+                            \x20   static LIVE: i32 = 1;\n\
+                            }\n";
+        let walked = walk_every(
+            Top { text: written_text, name: "outer", library: Some((crate_key, fn_key)) },
+            None,
+            Reading { edition: Edition::E2021, atoms: MAC, cfg_version: false, alloc },
+        )
+        .unwrap_or_else(|e| panic!("written-block extern macro must be skipped cleanly: {e}"));
+        let names: std::vec::Vec<&str> = walked.locals.iter().map(|l| l.name).collect();
+        assert_eq!(names, ["LIVE"]);
+        assert!(walked.locals[0].key.is_ok());
+
+        // Control: in an unwritten block (no module-making item or statement macro call), a macro
+        // call inside `extern "C"` is still honestly refused.
+        let unwritten_text = "fn outer() {\n\
+                              \x20   extern \"C\" { prefixed_item! { fn c_fn(); } }\n\
+                              \x20   static LIVE: i32 = 1;\n\
+                              }\n";
+        let err = walk_every(
+            Top { text: unwritten_text, name: "outer", library: Some((crate_key, fn_key)) },
+            None,
+            Reading { edition: Edition::E2021, atoms: MAC, cfg_version: false, alloc },
+        )
+        .err()
+        .expect("unwritten-block extern macro must still be refused");
+        assert!(matches!(err, NestedRefusal::Foreign { .. }), "expected NestedRefusal::Foreign, got {err:?}");
     }
 }

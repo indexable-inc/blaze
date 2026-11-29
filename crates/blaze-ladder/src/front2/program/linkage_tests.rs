@@ -195,28 +195,43 @@ fn a_fn_s_linkage_is_read_by_symbols_of() {
 }
 
 #[test]
-fn wasm_target_honours_compiler_builtins_weak_linkage_and_refuses_other_definition_linkages() {
-    static WASM_CFG: [(&str, Option<&str>); 3] = [
+fn wasm64_honours_compiler_builtins_weak_linkage_while_wasm32_and_other_linkages_are_refused() {
+    static WASM64_CFG: [(&str, Option<&str>); 4] = [
         ("target_family", Some("wasm")),
+        ("target_arch", Some("wasm64")),
         ("target_os", Some("wasi")),
-        ("target_env", Some("")),
+        ("target_env", Some("p1")),
     ];
-    let names = solved_with_cfg(
-        "#[unsafe(no_mangle)]\n\
-         #[cfg_attr(not(any(all(windows, target_env = \"gnu\"), target_os = \"cygwin\")), linkage = \"weak\")]\n\
-         pub extern \"C\" fn round(x: f64) -> f64 { x }\n\
-         #[linkage = \"linkonce_odr\"] pub fn once_def() {}\n",
-        &WASM_CFG,
-    );
-    let round = symbols(names, "round").unwrap_or_else(|e| panic!("wasm round: {e:?}"));
+    static WASM32_CFG: [(&str, Option<&str>); 4] = [
+        ("target_family", Some("wasm")),
+        ("target_arch", Some("wasm32")),
+        ("target_os", Some("wasi")),
+        ("target_env", Some("p1")),
+    ];
+    let src = "#[unsafe(no_mangle)]\n\
+               #[cfg_attr(not(any(all(windows, target_env = \"gnu\"), target_os = \"cygwin\")), linkage = \"weak\")]\n\
+               pub extern \"C\" fn round(x: f64) -> f64 { x }\n\
+               #[linkage = \"linkonce_odr\"] pub fn once_def() {}\n";
+    let names64 = solved_with_cfg(src, &WASM64_CFG);
+    let round = symbols(names64, "round").unwrap_or_else(|e| panic!("wasm64 round: {e:?}"));
     assert_eq!(round.export.as_deref(), Some("round"));
     assert!(!round.extern_weak);
-    match symbols(names, "once_def") {
+    match symbols(names64, "once_def") {
         Err(Front2Refusal::Linkage { item, refused: LinkageRefused::Unsupported { value: Linkage::LinkOnceOdr } }) => {
             assert_eq!(&*item, "once_def");
         }
-        Err(other) => panic!("wasm `once_def` expected Unsupported(LinkOnceOdr), got {other:?}"),
-        Ok(_) => panic!("wasm `once_def` expected Unsupported(LinkOnceOdr), got Ok"),
+        Err(other) => panic!("wasm64 `once_def` expected Unsupported(LinkOnceOdr), got {other:?}"),
+        Ok(_) => panic!("wasm64 `once_def` expected Unsupported(LinkOnceOdr), got Ok"),
     }
-    std::println!("linkage: wasm target honours #[linkage = \"weak\"] on compiler_builtins::round and refuses linkonce_odr");
+    // Control: `wasm32-wasip1` has `target_family = "wasm"` but does NOT use the memory64 backend,
+    // so `#[linkage = "weak"]` must still be refused honestly there.
+    let names32 = solved_with_cfg(src, &WASM32_CFG);
+    match symbols(names32, "round") {
+        Err(Front2Refusal::Linkage { item, refused: LinkageRefused::Unsupported { value: Linkage::Weak } }) => {
+            assert_eq!(&*item, "round");
+        }
+        Err(other) => panic!("wasm32 `round` expected Unsupported(Weak), got {other:?}"),
+        Ok(_) => panic!("wasm32 `round` must refuse #[linkage = \"weak\"]"),
+    }
+    std::println!("linkage: wasm64 honours #[linkage = \"weak\"] on compiler_builtins::round; wasm32 and linkonce_odr are refused");
 }

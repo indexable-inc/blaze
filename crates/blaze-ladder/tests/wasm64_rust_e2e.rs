@@ -1087,48 +1087,80 @@ mod builtins_round {
     pub extern "C" fn round(x: f64) -> f64 {
         x
     }
+
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    pub extern "C" fn weak_only_fallback() -> i32 {
+        0x2222_3333
+    }
 }
 
 mod weak_provider {
     #[unsafe(no_mangle)]
     #[linkage = "weak"]
     pub extern "C" fn overridable() -> i32 {
-        1
+        0x1111_2222
     }
 }
 
 mod strong_provider {
     #[unsafe(no_mangle)]
     pub extern "C" fn overridable() -> i32 {
-        42
+        0x3333_4444
     }
 }
 
 unsafe extern "C" {
     fn round(x: f64) -> f64;
+    fn weak_only_fallback() -> i32;
     fn overridable() -> i32;
 }
+
+static OVERRIDABLE_FP: extern "C" fn() -> i32 = weak_provider::overridable;
 
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn main() -> i32 {
     unsafe {
         let r = round(3.0);
-        overridable() + (r as i32)
+        let fallback = weak_only_fallback();
+        let via_extern = overridable();
+        // Direct Rust path call AND fn-pointer call to the weak item must also execute
+        // `strong_provider::overridable` (0x3333_4444), never the weak body (0x1111_2222).
+        let via_rust_path = weak_provider::overridable();
+        let via_fp = OVERRIDABLE_FP();
+        fallback + via_extern + via_rust_path + via_fp + (r as i32)
     }
 }
 "#;
 
+fn encode_i32_const_wasm(mut v: i32) -> Vec<u8> {
+    let mut out = vec![0x41]; // Wasm `i32.const` opcode
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+        if done {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+    out
+}
+
 /// Regression for `compiler_builtins`'s `#[linkage = "weak"]` math/soft-float wrappers (e.g.
 /// `round`) on `wasm64-blaze-wasip1`: closed-world wasm64 linking resolves a weak fallback when
-/// no strong definition exists and lets a strong definition override a weak one.
+/// no strong definition exists, and redirects BOTH `extern "C"` calls AND direct Rust path /
+/// fn-pointer references targeting a weak `#[no_mangle]` item to the prevailing strong definition.
 #[test]
 fn weak_definition_resolves_fallback_and_yields_to_strong_on_wasm64() {
-    static WASM_CFG: [(&str, Option<&str>); 3] = [
+    static WASM64_CFG: [(&str, Option<&str>); 4] = [
         ("target_family", Some("wasm")),
+        ("target_arch", Some("wasm64")),
         ("target_os", Some("wasi")),
-        ("target_env", Some("")),
+        ("target_env", Some("p1")),
     ];
-    let f = fixture_with_cfg(WASM64_WEAK_LINKAGE_PROGRAM, &WASM_CFG);
+    let f = fixture_with_cfg(WASM64_WEAK_LINKAGE_PROGRAM, &WASM64_CFG);
     let entry = item_named(&f, ItemKind::Function, "main");
     let b = builder();
     let mut store = MemoryStore::new_in(alloc());
@@ -1172,10 +1204,26 @@ fn weak_definition_resolves_fallback_and_yields_to_strong_on_wasm64() {
         alloc(),
     )
     .unwrap_or_else(|e| panic!("compile_walk_to_wasm64 failed for wasm64 weak linkage: {e}"));
-    assert_eq!(built.import_count, 0, "weak `round` and strong `overridable` must both resolve internally");
-    assert!(built.func_count >= 3, "expected main, round, and overridable, got {}", built.func_count);
+    assert_eq!(built.import_count, 0, "weak `round`/`weak_only_fallback` and strong `overridable` must all resolve internally");
+    assert!(built.func_count >= 4, "expected main, round, weak_only_fallback, and strong overridable, got {}", built.func_count);
     let checked = check_wasm64(wasm.as_slice())
         .unwrap_or_else(|e| panic!("check_wasm64 rejected wasm64 weak linkage module: {e}"));
     assert!(checked.memory64);
     assert_eq!(checked.import_count, 0);
+
+    let strong_const = encode_i32_const_wasm(0x3333_4444);
+    let weak_overridden_const = encode_i32_const_wasm(0x1111_2222);
+    let weak_fallback_const = encode_i32_const_wasm(0x2222_3333);
+    assert!(
+        wasm.as_slice().windows(strong_const.len()).any(|w| w == strong_const.as_slice()),
+        "prevailing strong_provider::overridable body (0x3333_4444) must be emitted",
+    );
+    assert!(
+        wasm.as_slice().windows(weak_fallback_const.len()).any(|w| w == weak_fallback_const.as_slice()),
+        "unoverridden weak_only_fallback body (0x2222_3333) must be emitted",
+    );
+    assert!(
+        !wasm.as_slice().windows(weak_overridden_const.len()).any(|w| w == weak_overridden_const.as_slice()),
+        "overridden weak_provider::overridable body (0x1111_2222) must be superseded for both C and direct Rust calls",
+    );
 }
