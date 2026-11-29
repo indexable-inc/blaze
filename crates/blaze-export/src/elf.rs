@@ -86,7 +86,7 @@ const DF_STATIC_TLS: u64 = 0x10;
 /// `DF_1_NOW | DF_1_PIE`.
 const DF_1: u64 = 0x1 | 0x0800_0000;
 /// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
-const DYN_COUNT: u64 = 14;
+const DYN_COUNT: u64 = 15;
 
 pub(crate) const R_AARCH64_ABS64: u64 = 257;
 pub(crate) const R_AARCH64_GLOB_DAT: u64 = 1025;
@@ -100,6 +100,7 @@ const STB_WEAK: u8 = 2;
 const STT_NOTYPE: u8 = 0;
 
 pub(crate) const LIBC: &str = "libc.so.6";
+pub(crate) const LIBM: &str = "libm.so.6";
 const ID_DOMAIN: &str = "blaze-export elf build id 1";
 
 /// The layout plan an ELF file with no native image needs: the dynamic section heads the const region.
@@ -281,6 +282,9 @@ pub fn write_native_par<'a, R: ExportRunner>(
     let needed_libc = u32_of(dynstr.len(), "DT_STRTAB offset")?;
     dynstr.extend_from_slice(LIBC.as_bytes());
     dynstr.push(0);
+    let needed_libm = u32_of(dynstr.len(), "DT_STRTAB offset")?;
+    dynstr.extend_from_slice(LIBM.as_bytes());
+    dynstr.push(0);
     let mut extra_needed: AVec<'_, u32> = Vec::new_in(alloc);
     if let Some(m) = native {
         for lib in m.libraries.iter() {
@@ -444,8 +448,9 @@ pub fn write_native_par<'a, R: ExportRunner>(
     }
 
     // Dynamic section entries (written into the reserved head of `laid.konst`).
-    let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(16 + extra_needed.len(), alloc);
+    let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(17 + extra_needed.len(), alloc);
     dyn_entries.push((DT_NEEDED, u64::from(needed_libc)));
+    dyn_entries.push((DT_NEEDED, u64::from(needed_libm)));
     for &at in extra_needed.iter() {
         dyn_entries.push((DT_NEEDED, u64::from(at)));
     }
