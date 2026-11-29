@@ -32,6 +32,7 @@ use blaze_core::Driver;
 use blaze_drive::{Key as DriveKey, Kind as DriveKind, Name as DriveName};
 use blaze_engine::pages::{self as engine_pages, PagesError, Sealed as PageSealed, VerifiedPage};
 use blaze_engine::task_table::TaskTable;
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::{Kind as _, ReservedTag, TagReach, TestIndex, TestPostings, TestRun, reach_of};
 use blaze_own::{AString, AVec, Alloc, SharedAlloc, String as OwnString, Vec as OwnVec};
@@ -823,7 +824,8 @@ pub(crate) fn walk_toolchain<'l, D: Driver>(lent: &'l Lent<D, StoreAlloc>, toolc
     if reach_of(indexes.tag) != TagReach::Indexes {
         return Err(PublishedError::NotIndexed { root, key: at });
     }
-    let mut seen: blaze_own::HashSet<[u8; 32], StoreAlloc> = blaze_own::HashSet::new_in(*lent.alloc());
+    let mut seen: Set<[u8; 32], FixedState, StoreAlloc> =
+        Set::new(SetOpts { hasher: FixedState, alloc: *lent.alloc(), capacity: None });
     for index in indexes.bytes.chunks_exact(32).map(key_of) {
         let Some(keys) = lent.get(&index).map_err(store)? else { return Err(PublishedError::Gone { root, key: index }) };
         if reach_of(keys.tag) != TagReach::IndexKeys {

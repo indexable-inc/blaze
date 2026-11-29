@@ -355,7 +355,7 @@ pub(crate) fn check_stage1_unsafe_policy(
                     Path::new(inner)
                         .ok()
                         .and_then(|p| root.read_all(cx, &p, &mut file_buf).ok())
-                        .and_then(|()| core::str::from_utf8(file_buf.as_slice()).ok())
+                        .and_then(|_| core::str::from_utf8(file_buf.as_slice()).ok())
                 } else {
                     packs
                         .tree(cx, cx.frame(), tree_id)

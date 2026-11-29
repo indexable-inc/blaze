@@ -513,7 +513,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 let fresh_head = lazy.head().map_err(OwnError::Parent)?;
                 if fresh_head.line.form != EntryForm::Comptime {
                     // Collect unchanged workspace functions from the prior start list that hit CAS.
-                    let mut all_syms: Vec<blaze_launch::wire::Symbol, _> = Vec::new_in(alloc);
+                    let mut all_syms: Vec<WireSymbol, _> = Vec::new_in(alloc);
                     all_syms.extend(symbols.iter());
                     let mut closed_placed: Vec<([u8; 32], crate::run_ids::Runnable), _> =
                         Vec::with_capacity_in(closed_groups.len(), alloc);
@@ -1382,14 +1382,10 @@ const BLZLIR02_MAGIC: &[u8; 8] = b"BLZLIR02";
 /// so `TRUSTED_BUILDER` publishes `Namespace::PUBLIC` SOTA records usable on every machine of the
 /// target OS/ISA without SIGILL, while developer machines still hit them via [`load_sota_cas_for_machine`].
 pub(crate) fn portable_sota_machine(isa: Isa) -> ExportLtoMachine {
-    use blaze_tier::{Arch, Machine, Os as TierOs};
-    let os = match isa.os {
-        Os::MacOs => TierOs::MacOs,
-        Os::Linux => TierOs::Linux,
-    };
-    let features = (if isa.lse { Machine::LSE } else { 0 })
-        | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
-    Machine { arch: Arch::Arm64, os, features }
+    let mut machine = export_machine(isa);
+    machine.features = (if isa.lse { ExportLtoMachine::LSE } else { 0 })
+        | (if isa.os == Os::MacOs { ExportLtoMachine::DOTPROD | ExportLtoMachine::CRC32 } else { 0 });
+    machine
 }
 
 /// Wraps a [`Front`] to:
@@ -1572,8 +1568,7 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         let map = self.loaded_sota_records.borrow();
         if let Some(&bytes) = map.get(&record.0) {
             into.clear();
-            into.extend_from_slice(bytes);
-            return true;
+            return into.try_extend(bytes).is_ok();
         }
         false
     }
@@ -2668,7 +2663,7 @@ mod tests {
         assert_eq!(pr, pub_ptr);
         assert_eq!(lent.get(&pub_ptr).expect("get public").expect("present").namespace, Namespace::PUBLIC);
         // Simulate an M4 host with extra feature bits hitting the portable PUBLIC record:
-        let m4_features = portable_features | blaze_tier::Machine::SME | blaze_tier::Machine::SME2;
+        let m4_features = portable_features | ExportLtoMachine::SME | ExportLtoMachine::SME2;
         let (hp, hr, hbytes) = load_sota_cas_for_machine(&lent, [0x66u8; 32], [0x77u8; 32], mac_isa, m4_features)
             .expect("load portable")
             .expect("portable hit");

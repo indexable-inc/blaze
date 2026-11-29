@@ -7141,6 +7141,7 @@ fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
         // records run on every arm64 Mac/Linux machine without SIGILL.
         lto_opts.machine = crate::own_process::portable_sota_machine(isa);
     }
+    let lto_machine_features = lto_opts.machine.features;
     lto_opts.pgo_bytes = persisted_pgo.as_deref();
     let lto_runner = CliLtoRunner { cx, workers };
     let lto_progress = CliLtoProgress::new(
@@ -7283,7 +7284,7 @@ fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                         walk.symbol(row).0,
                         base_key.0.0,
                         isa,
-                        lto_opts.machine.features,
+                        lto_machine_features,
                     );
                     if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
                         lent.commit().map_err(|why| {
@@ -7309,7 +7310,7 @@ fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                         walk.symbol(body.row).0,
                         base_key.0.0,
                         isa,
-                        lto_opts.machine.features,
+                        lto_machine_features,
                     );
                     if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
                         lent.commit().map_err(|why| {
@@ -8988,7 +8989,7 @@ fn ensure_output_parent_dir(cx: &Cx, fs: &Fs, output_path: &str, heap: &'static 
                     cur.push_str(comp);
                     let p = Path::new(cur.as_str()).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
                     match fs.root().make_dir(cx, &p, Durable::No) {
-                        Ok(()) => {}
+                        Ok(_) => {}
                         Err(err) if err.kind == FsKind::Exists => {}
                         Err(err) => return Err(box_err(ExportCliError::WriteOutput(err), heap)),
                     }

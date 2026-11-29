@@ -891,11 +891,11 @@ impl Par for CompilePar {
         Serial.map(n, f, out);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
         let mut frame = self.call_frame.borrow_mut();
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         frame.trim(COMPILE_CALL_SCRATCH_KEEP);
         Scratch::Reset
@@ -2444,9 +2444,12 @@ fn compile_unit_to_native(
         .then(|| blaze_proc_macro::record::DirStore::new(&store.join("proc-macro/expansions")));
     let mut pm_hook = match (&pm_runtime, &pm_dir_store) {
         (Some(rt), Some(ds)) => Some(blaze_proc_macro::hook::ProcMacros::new(
-            rt,
-            ds,
-            blaze_proc_macro::host::Limits::STANDARD,
+            blaze_proc_macro::hook::ProcMacrosOpts {
+                runtime: rt,
+                store: ds,
+                limits: blaze_proc_macro::host::Limits::STANDARD,
+                comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+            },
         )),
         _ => None,
     };
@@ -3230,7 +3233,7 @@ fn compile_unit_in<'a>(
                         if let Some(fresh) = fresh_sysroot.get(&krate) {
                             (aligned(&fresh.names, bump), aligned(&fresh.items, bump))
                         } else {
-                            let nr = names_record::encode(c, scope_alloc)
+                            let nr = names_record::encode(scope_erased.arena(), c)
                                 .map_err(|e| std::format!("names_record encode for `{}`: {e:?}", c.name))?;
                             let ir = items_record::encode(c, scope_alloc)
                                 .map_err(|e| std::format!("items_record encode for `{}`: {e:?}", c.name))?;
@@ -4232,6 +4235,7 @@ fn emit_native_from_records<'a, 'p>(
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
         producer: Some(MODULE_PRODUCER),
     };

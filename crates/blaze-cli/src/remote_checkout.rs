@@ -220,7 +220,7 @@ pub(crate) fn prepare_inner<'f>(
 
     // Drive `RemoteResolveMachine` with lazy HTTPS setup: a pinned-SHA CAS hit never touches TLS
     // or spawns the HTTP driver thread.
-    let mut http = HttpClient::new(cert_file, cert_dir, alloc);
+    let mut http = HttpClient::new(cert_file, cert_dir, heap);
     let mut machine = RemoteResolveMachine::new(spec, alloc);
     let mut effect = machine.start().map_err(|resolve_err| RemoteCheckoutError::Resolve {
         raw: owned_str(raw, alloc),
@@ -812,17 +812,21 @@ struct HttpClient<'a> {
     cert_dir: Option<&'a str>,
     alloc: Alloc<'static>,
     #[cfg(feature = "fetch")]
+    shared: blaze_own::SharedAlloc<'static>,
+    #[cfg(feature = "fetch")]
     handle: Option<blaze_http::driver::Handle>,
     #[cfg(feature = "fetch")]
     next_key: u64,
 }
 
 impl<'a> HttpClient<'a> {
-    fn new(cert_file: Option<&'a str>, cert_dir: Option<&'a str>, alloc: Alloc<'static>) -> Self {
+    fn new(cert_file: Option<&'a str>, cert_dir: Option<&'a str>, heap: &'static blaze_own::Heap) -> Self {
         Self {
             cert_file,
             cert_dir,
-            alloc,
+            alloc: heap.alloc(),
+            #[cfg(feature = "fetch")]
+            shared: heap.shared(),
             #[cfg(feature = "fetch")]
             handle: None,
             #[cfg(feature = "fetch")]
@@ -837,11 +841,16 @@ impl<'a> HttpClient<'a> {
                 cert_file: self.cert_file.map(std::ffi::OsStr::new),
                 cert_dir: self.cert_dir.map(std::ffi::OsStr::new),
             };
-            let tls = blaze_http::roots::system(places).map_err(|tls_err| RemoteCheckoutError::Http {
+            let tls = blaze_http::roots::system(places, self.alloc).map_err(|tls_err| RemoteCheckoutError::Http {
                 url: owned_str(url, self.alloc),
                 why: format_owned(format_args!("HTTPS TLS roots setup failed: {tls_err}"), self.alloc),
             })?;
-            let config = blaze_http::Config::new(tls, USER_AGENT, Duration::from_secs(60));
+            let config = blaze_http::Config::new(blaze_http::ConfigOpts {
+                tls,
+                user_agent: USER_AGENT,
+                timeout: Duration::from_secs(60),
+                alloc: self.shared,
+            });
             let client = blaze_http::Client::new(config);
             let handle = blaze_http::driver::Handle::spawn(client, 4).map_err(|io_err| {
                 RemoteCheckoutError::Http {
@@ -872,21 +881,26 @@ impl<'a> HttpClient<'a> {
         let within = Duration::from_nanos(FetchLimits::REAL.ask_ns);
         let key = self.next_key;
         self.next_key = self.next_key.wrapping_add(1);
+        let shared = self.shared;
 
         let handle = self.ensure_handle(url)?;
-        let (to, answers) = blaze_core::chan::unbounded::<(u64, Fetched)>();
+        let (to, answers) = blaze_core::chan::unbounded::<(u64, Fetched<'static>)>();
+        let mut req_headers = blaze_own::Vec::with_capacity_in(headers.len(), shared);
+        for (k, v) in headers {
+            req_headers.push((
+                blaze_own::String::from_str_in(k, shared),
+                blaze_own::String::from_str_in(v, shared),
+            ));
+        }
         let request = Request {
             method: match method {
                 HttpMethod::Get => blaze_http::Method::Get,
                 HttpMethod::Post => blaze_http::Method::Post,
             },
-            url: std::string::String::from(url),
+            url: blaze_own::String::from_str_in(url, shared),
             range: None,
-            headers: headers
-                .iter()
-                .map(|(k, v)| (std::string::String::from(*k), std::string::String::from(*v)))
-                .collect(),
-            body: body.to_vec(),
+            headers: req_headers,
+            body: blaze_own::Vec::from_slice_in(body, shared),
             gzip: false,
             most: max_bytes,
             https_only: true,

@@ -4421,8 +4421,15 @@ impl<'a> Needs<'a> {
                         // the next list's group: those data, every static named, the row
                         // (start_list.rs version 4; run.md, "Statics in the run").
                         self.publish(slot, record, Stands::Answered { named, data }, out)?;
+                        // Copy `named` into `self.group_named` so the mutable borrow on `resolve`
+                        // ends before calling `resolve.last_start_list_record()`.
+                        self.group_named.clear();
+                        self.group_named.extend_from_slice(named);
                         let list_record = resolve.last_start_list_record().unwrap_or(record);
-                        self.first_answer(Row { symbol, key, record: list_record }, named).map(|()| true)
+                        let named_buf = core::mem::replace(&mut self.group_named, Vec::new_in(self.alloc));
+                        let res = self.first_answer(Row { symbol, key, record: list_record }, named_buf.as_slice());
+                        self.group_named = named_buf;
+                        res.map(|()| true)
                     }
                 }
             }

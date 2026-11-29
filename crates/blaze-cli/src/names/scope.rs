@@ -1007,7 +1007,7 @@ fn resolve_single_pass(
                     (None, Some(full)) => std::format!("crate `{crate_name}`: resolving its names, its task frame is full (names/scope.rs `SCOPE_FRAME`): {full}"),
                     (None, None) => std::format!("crate `{crate_name}`: resolving its names panicked (its message is above) with {used} of its frame's {} bytes committed", frame.reserved()),
                 };
-                return Resolution::Panicked { used: used as u64, words };
+                return SinglePass::Done(Resolution::Panicked { used: used as u64, words });
             }
         };
         (done, par.seen.into_inner())

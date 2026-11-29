@@ -8608,7 +8608,9 @@ fn ready_setup<'f, 'h, 'a>(
                     }
                     if known.is_none() {
                         match slot_str(want.slot, Some(want.name), "ready_setup") {
-                            Ok(slot) => sweep::opened(slot, probed, &mut rows),
+                            Ok(slot) => {
+                                sweep::opened(slot, probed, &mut rows);
+                            }
                             Err(error) => keep_first(&mut stopped, error.into()),
                         }
                     }
@@ -9247,7 +9249,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
     let mut pre_heads: SVec<'r, crate::engine_ready_check::PreHead<'r>> = SVec::new_in(alloc);
     let mut ran_heads: SSet<'r, Name> = SSet::new_in(alloc);
     let initial_woken_len = woken.len();
-    let names_missing: std::sync::OnceLock<Name> = std::sync::OnceLock::new();
+    let names_missing: bstd::sync::PublishOnce<Name> = bstd::sync::PublishOnce::new();
     let names_stood = crate::engine_names::Stood { pages: stored, missing: &names_missing };
     let names_inputs = names_stage.map(|stage| crate::engine_names::NamesInputs::stood(stage, names_stood));
     let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
@@ -9497,7 +9499,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
         owed.extend(entering_tasks.iter().map(|task| task.planned.file).filter(|file| file.kind == Kind::FileItems));
         owed.sort_unstable();
         owed.dedup();
-        let names_missing2: std::sync::OnceLock<Name> = std::sync::OnceLock::new();
+        let names_missing2: bstd::sync::PublishOnce<Name> = bstd::sync::PublishOnce::new();
         let inputs2 = crate::engine_names::NamesInputs::stood(stage, crate::engine_names::Stood { pages: stored, missing: &names_missing2 });
         let closed = bodies.ready_reads(cx, &mut *store, graph_in, inputs2, scoped, body_tool, &moved, outlined, ready_plant, frame, g)?;
         if let Some(&name) = names_missing2.get() {
@@ -10946,7 +10948,7 @@ fn plan<'h, 'm>(
                                     let outline_source = want.outline_source(source, probed.0);
                                     out.push(StandingOut::Absent(Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(made) }, probed));
                                 }
-                                Err(_) => out.push(StandingOut::Err(StandingErr::NotUtf8)),
+                                Err(why) => out.push(StandingOut::Err(StandingErr::NotUtf8 { name: want.name, valid: why.valid_up_to(), len: want.slot.len() })),
                             }
                             continue;
                         }
