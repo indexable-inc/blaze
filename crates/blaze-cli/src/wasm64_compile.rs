@@ -3746,10 +3746,13 @@ fn emit_wasm64_from_records<'n>(
                 Some(crate::run_parent::command_make_watch()),
                 heap_alloc,
             );
-            // Register the injected proc-macro shim crate as an export-override crate so
-            // `export_shim` binds `libc::getenv` to `blaze_wasm64_pm_shim::getenv` (->
-            // `blaze_proc_macro_64::env_var`) instead of `wasi_rt::rt::env::getenv` (whose
-            // `ENV` is uninitialized in reactor modules that enter via `_initialize`).
+            // The shim crate as an export-override crate. Since af306fc38c the shim defines no
+            // `getenv` (see the environment note above), so its precedence wins no symbol any
+            // declaration names (its strong exports are `_initialize`,
+            // `blaze_proc_macro_alloc`, `blaze_proc_macro_expand`); what this call still does is
+            // add the shim to `export_roots` (blaze-ladder front2/program/lazy/mod.rs), so the
+            // shim's link closure (the macro crate and its dependencies) is searched when a
+            // declaration is bound, beside the lang crates' closure.
             maker.set_export_override_crates(&[shim_crate]);
             let exports = [
                 (init_sym, "_initialize"),
