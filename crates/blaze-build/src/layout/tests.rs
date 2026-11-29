@@ -1118,3 +1118,31 @@ fn unsizable_generic_tail_preserves_prefix_offsets_when_instantiated_with_high_a
     assert_eq!(ls.field_offset(outer_sized, 0), ls.field_offset(outer_unsized, 0));
     assert_eq!(ls.field_offset(outer_sized, 1), ls.field_offset(outer_unsized, 1));
 }
+
+/// `S0<T> { a: u8, t: T }`, `Sk<T> { a: u8, t: S(k-1)<T> }`: a struct whose last field nests
+/// `n` structs by their last fields. `ty_may_unsize` follows the tails to decide whether the
+/// last field may be unsized; past its bound (`MOST_UNSIZE_TAILS`, 16) the refusal is the
+/// bound by name, `Refusal::UnsizeTailsPast { limit: 16 }`, never `Unsupported` (a bound is not
+/// a form blaze lacks, rule 18). A four-deep nest is laid out. Mapping the `budget == 0` exit
+/// back to `Refusal::Unsupported` makes the first assertion fail.
+#[test]
+fn a_struct_tail_nest_past_the_bound_is_refused_by_the_bound() {
+    fn nest(w: &mut World, n: usize) -> ItemKey {
+        let mut s = w.strukt(1, &[F::Leaf(U8), F::P(0)], ReprAttrs::RUST);
+        for _ in 0..n {
+            s = w.strukt(1, &[F::Leaf(U8), F::AdtP(s, 0)], ReprAttrs::RUST);
+        }
+        s
+    }
+    let mut w = World::default();
+    let deep = nest(&mut w, 20);
+    let shallow = nest(&mut w, 4);
+    let mut g = G::new();
+    let mut ls = Layouts::new_in(Global);
+    let u64_ty = g.n(U64);
+    let t = g.adt(deep, &[u64_ty]);
+    let error = lay(&w, &mut g, &mut ls, t).unwrap_err();
+    assert!(matches!(error.why, Refusal::UnsizeTailsPast { limit: 16 }), "{error}");
+    let t = g.adt(shallow, &[u64_ty]);
+    lay(&w, &mut g, &mut ls, t).unwrap_or_else(|e| panic!("a four-deep tail nest is laid out: {e}"));
+}

@@ -21,6 +21,8 @@ blaze-own.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
+# The vectors' keys, signatures and digests, written as hex.
+blaze-hex.workspace = true
 # A second Ed25519, test-only, never in the normal graph: it signs random messages under random
 # keys so the differential test can hold this crate's verdicts to it (`tests/ring.rs`).
 ring.workspace = true

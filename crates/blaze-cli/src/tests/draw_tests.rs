@@ -95,4 +95,8 @@ fn a_finding_is_not_drawn_in_text_it_was_not_listed_in() {
     shown.listed.push(listed(fix::text_id(b"fn g() {}\n")));
     let refused = print::file_findings(&cx, &root, Some("src/lib.rs"), 1..2, &mut shown, &mut scratch, &out).expect_err("other text");
     assert_eq!(refused.to_string(), "`src/lib.rs` was written while blaze drew its findings: their places are the old text's; run the command again");
+    match refused {
+        crate::CliError::Draw(print::DrawError::Changed { .. }) => {}
+        other => panic!("refused otherwise than by the file's change: {other}"),
+    }
 }

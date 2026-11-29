@@ -22,8 +22,10 @@ doctest = false
 # `ContentId`, `CrateItemKey`, `ItemKey`, `Portable`: what a record names a crate, a module
 # and a definition's content by.
 blaze-id.workspace = true
-# `Writer`, `Slice`, `open_as`, `leb`: the expansion's stored record (its columns, read back).
+# `Writer`, `Slice`, `open_as`: the expansion's stored record (its columns, read back).
 blaze-format.workspace = true
+# LEB128, the record's and the kept set's column numbers: the one home.
+blaze-leb128.workspace = true
 # The schema's words (`Edition`, `CallShape`, `Range`, `MacroKind` and the builtin and proc
 # macro names) and the `MacroDef` record a `MacroDefinition` is written to and read from.
 blaze-surface.workspace = true
@@ -47,8 +49,10 @@ blaze-pins.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
-# `Alloc::global()`: the tests' handle.
-blaze-own = { workspace = true, features = ["std", "testing"] }
+# The rules examples' baseline digests: 64-bit FNV-1a of each expansion's rendering.
+blaze-hash.workspace = true
+# `blaze_own::testing::heap().alloc()`: the tests' root allocator.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

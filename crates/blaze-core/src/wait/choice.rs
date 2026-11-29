@@ -62,7 +62,7 @@ impl fmt::Display for MarkRefused {
     }
 }
 
-impl std::error::Error for MarkRefused {}
+impl core::error::Error for MarkRefused {}
 
 /// Chooses this process's driver from its environment: [`Waits::Direct`] where the sandbox
 /// launcher marked it ([`SANDBOXED`] is `1`), [`Waits::Ring`] where the variable is not set.

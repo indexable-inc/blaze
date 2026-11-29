@@ -16,7 +16,7 @@ use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::program::Front2Program;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 use blaze_ladder::seam::FrontEnd;
 use blaze_lir::Op;
 use blaze_lir::coroutine::Saved;
@@ -308,7 +308,7 @@ impl Adts for ProgramAdts<'_, '_> {
 #[test]
 fn real_rust_defer_executes_lifo_on_normal_break_and_early_return() {
     let files = [SourceFile { path: "src/main.rs", text: DEFER_PROGRAM }];
-    let got = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
+    let got = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared())
         .map_err(|e| format!("{e}").replace('\n', " "));
     assert_eq!(got, Ok(77), "real Rust defer program must execute all LIFO traces and return 77");
 }

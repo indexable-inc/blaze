@@ -29,7 +29,7 @@ use blaze_core::SharedSet;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::front2::source::{Load, LoadedExpansion};
 use blaze_own::{AVec, Alloc, Bump, SharedAlloc, Vec};
-use blaze_scope::items_record::{CurrentFile, ItemsRecordError, VerifiedItems};
+use blaze_scope::items_record::{CurrentFile, ItemsRecordError, OpenRefusal, StoreRefusal, VerifiedItems};
 use blaze_scope::names_record::{NamesRecordError, Verified, VerifiedModules};
 use blaze_scope::package_path::PackagePath;
 use blaze_scope::resolve::SourceTexts;
@@ -43,6 +43,23 @@ use crate::CliError;
 use crate::names::expansion_texts::ExpansionTexts;
 use crate::names::sections::{self, SectionsError};
 use crate::store::{Store, StoreSnapshot};
+
+/// Why front_load.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A crate's by-need open failed: its slot keeps the failure's words, one `&'static str`
+    /// handed to every asker of that crate (a `OnceLock` shared by the workers, so each later
+    /// ask gets the same refusal); the error is formatted into them and ended.
+    SaidInSlot,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInSlot => "said-in-slot: a crate's by-need open failed; its shared slot keeps the failure's words, returned to every asker of the crate, so nothing reads it as opened",
+        }
+    }
+}
 
 /// One crate's names and items sections, read from its `CrateScope` record, each 16-aligned.
 #[derive(Clone, Copy, Debug)]
@@ -329,12 +346,14 @@ pub(crate) fn open_pack_file_items<'n>(
             return Err(ItemsRecordError::FileItemsUnavailable {
                 file,
                 what: "cached pack FileItems record is a shape record without payload (front_load.rs)",
+                why: OpenRefusal::Found,
             });
         }
         Err(_) => {
             return Err(ItemsRecordError::FileItemsUnavailable {
                 file,
                 what: "cached pack FileItems record bytes are malformed (front_load.rs)",
+                why: OpenRefusal::Found,
             });
         }
     };
@@ -342,6 +361,7 @@ pub(crate) fn open_pack_file_items<'n>(
         return Err(ItemsRecordError::FileItemsUnavailable {
             file,
             what: "cached pack FileItems record source digest disagrees with file text (front_load.rs)",
+            why: OpenRefusal::Found,
         });
     }
     let fi = blaze_surface::FileItemsView::read(view.payload)
@@ -350,6 +370,7 @@ pub(crate) fn open_pack_file_items<'n>(
         return Err(ItemsRecordError::FileItemsUnavailable {
             file,
             what: "cached pack FileItems view digest disagrees with file text (front_load.rs)",
+            why: OpenRefusal::Found,
         });
     }
     if view.out != expected_surface {
@@ -362,14 +383,47 @@ pub(crate) fn open_pack_file_items<'n>(
     Ok((view.out, fi))
 }
 
+/// The store snapshot's refusal of the read of a `FileItems` record at `key`, as blaze-scope's
+/// plain [`OpenRefusal`]: each variant of the store's error (and of its owner's, for `Lent`)
+/// named, none read as absent, so the store's reason reaches the message.
+pub(crate) fn store_refusal(key: Key, error: blaze_cas::plain::SnapshotError) -> OpenRefusal {
+    use blaze_cas::plain::{LentError, SnapshotError};
+    let why = match error {
+        SnapshotError::Lent { doing, why } => StoreRefusal::Lent {
+            doing,
+            lent: match why {
+                LentError::Store { .. } => "the plain store stopped",
+                LentError::TwoValues { .. } => "two values under one key",
+                LentError::Arena { .. } => "the arena's allocator refused a record",
+                LentError::ArenaReserve { .. } => "the shared arena could not take more",
+                LentError::NotWritable { .. } => "a namespace this store does not write",
+                LentError::PointerTag { .. } => "a pointer met where a record was asked",
+                LentError::PointsAtNothing { .. } => "a pointer to a target the store does not hold",
+                LentError::TargetGone { .. } => "a pointer whose target the store let go",
+                LentError::TargetTag { .. } => "a pointer whose target has another tag",
+                LentError::PointerForm { .. } => "a pointer record whose payload is not one key",
+            },
+        },
+        SnapshotError::NotWhole { generation } => StoreRefusal::NotWhole { generation },
+        SnapshotError::TooManySegments { generation, segments, most } => StoreRefusal::TooManySegments { generation, segments, most },
+        SnapshotError::Alloc { segments } => StoreRefusal::Alloc { segments },
+        SnapshotError::PointerTag { key: _ } => StoreRefusal::PointerTag,
+        SnapshotError::Unpublished { key: _ } => StoreRefusal::Unpublished,
+    };
+    OpenRefusal::StoreRead { key: key.0, why }
+}
+
 /// One immutable pack file's cached `FileItems` entry: either a zero-copy CAS snapshot hit
-/// (no heap buffer copied) or an in-memory 16-aligned buffer built on a CAS miss.
-enum CachedPackFileItems {
+/// (no heap buffer copied) or an in-memory 16-aligned buffer built on a CAS miss. A snapshot hit
+/// keeps the view [`open_pack_file_items`] checked, borrowed from the request's snapshot (`'r`):
+/// a later ask neither reads the snapshot again nor re-checks the record (rule 74), so it has no
+/// snapshot refusal to answer.
+enum CachedPackFileItems<'r> {
     Snapshot {
         edition: u8,
-        key: Key,
         text_digest: ContentId,
         surface: ContentId,
+        view: blaze_surface::FileItemsView<'r>,
     },
     Owned {
         edition: u8,
@@ -382,7 +436,7 @@ enum CachedPackFileItems {
     },
 }
 
-impl CachedPackFileItems {
+impl CachedPackFileItems<'_> {
     fn edition(&self) -> u8 {
         match self {
             CachedPackFileItems::Snapshot { edition, .. } | CachedPackFileItems::Owned { edition, .. } => *edition,
@@ -395,34 +449,20 @@ impl CachedPackFileItems {
         }
     }
 
-    fn surface(&self) -> ContentId {
+    /// The cached entry as `file`'s [`CurrentFile`], refused with `FileItemsSurfaceConflict` when
+    /// its surface is not `expected_surface` (the one check of a cached hit's surface, rule 74:
+    /// the snapshot view's bytes were checked once, when the entry was kept).
+    fn open<'s>(&'s self, file: u32, text: &'s str, expected_surface: ContentId) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
         match self {
-            CachedPackFileItems::Snapshot { surface, .. } | CachedPackFileItems::Owned { surface, .. } => *surface,
-        }
-    }
-
-    fn open<'s>(&'s self, snapshot: &'s StoreSnapshot, file: u32, text: &'s str, expected_surface: ContentId) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
-        match self {
-            CachedPackFileItems::Snapshot { key, text_digest, .. } => {
-                let bytes = match snapshot.get(*key) {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => {
-                        return Some(Err(ItemsRecordError::FileItemsUnavailable {
-                            file,
-                            what: "cached pack FileItems record disappeared from committed snapshot (front_load.rs)",
-                        }));
-                    }
-                    Err(_) => {
-                        return Some(Err(ItemsRecordError::FileItemsUnavailable {
-                            file,
-                            what: "reading cached pack FileItems record from committed snapshot failed (front_load.rs)",
-                        }));
-                    }
-                };
-                match open_pack_file_items(bytes, file, *text_digest, expected_surface) {
-                    Ok((surface, view)) => Some(Ok(CurrentFile { text, surface, view })),
-                    Err(err) => Some(Err(err)),
+            CachedPackFileItems::Snapshot { surface, view, .. } => {
+                if *surface != expected_surface {
+                    return Some(Err(ItemsRecordError::FileItemsSurfaceConflict {
+                        file,
+                        expected: expected_surface,
+                        found: *surface,
+                    }));
                 }
+                Some(Ok(CurrentFile { text, surface: *surface, view: *view }))
             }
             CachedPackFileItems::Owned { surface, buf, offset, len, .. } => {
                 if *surface != expected_surface {
@@ -461,7 +501,7 @@ pub(crate) struct ScopeRecords<'r> {
     /// Shared per-`(world_at, file)` `FileItems` outline cache across all workers and epochs,
     /// covering both packed dependency/toolchain crates and checkout crates when planned file
     /// outlines are absent (e.g. `blaze build` / `blaze test` codegen workers). Allocated lazily.
-    file_caches: OnceLock<blaze_own::Vec<OnceLock<blaze_own::Vec<OnceLock<CachedPackFileItems>, blaze_own::SharedAlloc<'static>>>, blaze_own::SharedAlloc<'static>>>,
+    file_caches: OnceLock<blaze_own::Vec<OnceLock<blaze_own::Vec<OnceLock<CachedPackFileItems<'r>>, blaze_own::SharedAlloc<'static>>>, blaze_own::SharedAlloc<'static>>>,
     /// Hot counters isolated onto separate 128-byte cache lines ([`CachePadded`], rule 86) so
     /// 128 workers opening scope crates never false-share `asks`/`opened`/`bytes` with `slots`.
     asks: CachePadded<core::sync::atomic::AtomicU64>,
@@ -528,31 +568,27 @@ impl<'r> ScopeRecords<'r> {
             if verify_digest && entry.text_digest() != ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()) {
                 return None;
             }
-            if entry.surface() != expected_surface {
-                return Some(Err(ItemsRecordError::FileItemsSurfaceConflict {
-                    file,
-                    expected: expected_surface,
-                    found: entry.surface(),
-                }));
-            }
-            return entry.open(self.snapshot, file, text, expected_surface);
+            return entry.open(file, text, expected_surface);
         }
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
         let key = pack_file_items_key(edition, digest);
-        match self.snapshot.get(key) {
+        // Borrowed for the request (`'r`), so the checked view can be kept in the cell.
+        let snapshot: &'r StoreSnapshot = self.snapshot;
+        match snapshot.get(key) {
             Ok(Some(bytes)) => {
                 let (surface, view) = match open_pack_file_items(bytes, file, digest, expected_surface) {
                     Ok(opened) => opened,
                     Err(err) => return Some(Err(err)),
                 };
-                let _ = cell.set(CachedPackFileItems::Snapshot { edition: edition.byte(), key, text_digest: digest, surface });
+                let _ = cell.set(CachedPackFileItems::Snapshot { edition: edition.byte(), text_digest: digest, surface, view });
                 return Some(Ok(CurrentFile { text, surface, view }));
             }
             Ok(None) => {}
-            Err(_) => {
+            Err(error) => {
                 return Some(Err(ItemsRecordError::FileItemsUnavailable {
                     file,
                     what: "reading cached pack FileItems record from committed snapshot failed (front_load.rs)",
+                    why: store_refusal(key, error),
                 }));
             }
         }
@@ -593,6 +629,7 @@ impl<'r> ScopeRecords<'r> {
                 return Err(ItemsRecordError::FileItemsUnavailable {
                     file,
                     what: "cached pack FileItems buffer bounds overflowed (front_load.rs)",
+                    why: OpenRefusal::Found,
                 });
             };
             dst.copy_from_slice(&encoded);
@@ -609,6 +646,7 @@ impl<'r> ScopeRecords<'r> {
             return Some(Err(ItemsRecordError::FileItemsUnavailable {
                 file,
                 what: "cached pack FileItems slice bounds invalid (front_load.rs)",
+                why: OpenRefusal::Found,
             }));
         };
         if let Err(why) = blaze_surface::FileItemsView::read(check_slice) {
@@ -622,7 +660,7 @@ impl<'r> ScopeRecords<'r> {
         if verify_digest && entry.text_digest() != digest {
             return None;
         }
-        entry.open(self.snapshot, file, text, expected_surface)
+        entry.open(file, text, expected_surface)
     }
 
     /// What it did so far.
@@ -651,7 +689,11 @@ impl<'r> ScopeRecords<'r> {
                 let module_cache = records.names_proof.new_module_cache(self.heap.shared());
                 OpenedCrate { records, module_cache }
             })
-            .map_err(|why| crate::engine_head_notes::leak(self.heap.alloc(), format_args!("{why}")))
+            .map_err(|why| {
+                let said = crate::engine_head_notes::leak(self.heap.alloc(), format_args!("{why}"));
+                bstd::error::ignored(why, Ignore::SaidInSlot);
+                said
+            })
         });
         opened
             .as_ref()
@@ -663,7 +705,7 @@ impl<'r> ScopeRecords<'r> {
     fn read(&self, one: &Unopened, counts: &mut crate::engine_records::ReadCounts) -> Result<CrateRecords<'r>, ByNeedError> {
         let name = one.input.name;
         let bytes = self.snapshot.get(one.input.at).map_err(|error| ByNeedError::Snapshot { name, at: one.input.at, error })?;
-        let bytes = bytes.ok_or(ByNeedError::Read(LoadError::NotInStore { name, at: one.input.at }.into()))?;
+        let bytes = bytes.ok_or_else(|| ByNeedError::Read(LoadError::NotInStore { name, at: one.input.at }.into()))?;
         let record = blaze_cas::plain::Aligned16::new(bytes).map_err(|why| ByNeedError::Read(crate::engine_records::ReadError::NotInPlace { name, why: blaze_cas::plain::NotInPlace::Misaligned(why) }))?;
         crate::engine_records::open_record::<crate::engine_records::InPlace>(name, record, one.key, counts, self.heap.alloc()).map_err(ByNeedError::Read)
     }
@@ -972,14 +1014,15 @@ impl<'n> StoreLoad<'n> {
 
     /// `answer` for the call `call` of crate `krate`: `Some` served, else filed unserved.
     fn served<T>(&self, krate: usize, call: ItemKey, answer: Result<Option<T>, ExpansionReadError>) -> Option<T> {
-        let (served, why) = match answer {
-            Ok(value) => (value, None),
-            Err(error) => (None, Some(error)),
+        // Each arm moves its refusal where it goes: a refused read is filed with its cause, never
+        // held past a test that the pass cannot read as "no error here".
+        let why = match answer {
+            Ok(Some(value)) => return Some(value),
+            Ok(None) => None,
+            Err(error) => Some(error),
         };
-        if served.is_none() {
-            self.unserved.borrow_mut().push(Unserved { krate, call, why });
-        }
-        served
+        self.unserved.borrow_mut().push(Unserved { krate, call, why });
+        None
     }
 
     /// The ONE store read of `call`'s expansion record: its text and both origin parts, each
@@ -1063,18 +1106,18 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             .or_else(|| mod_slot().filter(|o| o.edition == edition.byte()))
             .or(literal)
             .or_else(mod_slot)
-            .ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the checkout path has no planned file outline" })?;
+            .ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the checkout path has no planned file outline", why: OpenRefusal::Found })?;
         if one.edition != edition.byte() {
-            return Err(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has a different edition" });
+            return Err(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has a different edition", why: OpenRefusal::Found });
         }
-        let record = one.made.as_ref().map_err(|_| ItemsRecordError::FileItemsUnavailable { file: index, what: "the outline task failed" })?;
+        let record = one.made.as_ref().map_err(|_| ItemsRecordError::FileItemsUnavailable { file: index, what: "the outline task failed", why: OpenRefusal::Found })?;
         let physical = crate::signature::SignatureFile::new(real.as_bytes());
         let expected = blaze_ids::Hasher::new(crate::work::FILE_SURFACE_PHYSICAL_DOMAIN).id(&physical.subject()).id(&surface).finish();
-        let found = crate::engine_tasks::surface_of(record).ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has no surface" })?;
+        let found = crate::engine_tasks::surface_of(record).ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has no surface", why: OpenRefusal::Found })?;
         let Some(key) = self.crates.key(krate) else { return Ok(None) };
         let stale = |saw, found| ItemsRecordError::Stale { krate: key, file: Some(index), call: None, saw, found };
         if found != expected { return Err(stale(expected, found)); }
-        let payload = record.payload_bytes().map_err(|_| ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline payload is unavailable" })?;
+        let payload = record.payload_bytes().map_err(|released| ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline payload is unavailable", why: OpenRefusal::Released { bytes: released.bytes } })?;
         let view = blaze_surface::FileItemsView::read(payload).map_err(|why| ItemsRecordError::FileItemsRead { file: index, why })?;
         let digest = self.digests.and_then(|d| d.checkout_digest(real)).unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
         if view.file() != digest { return Err(stale(view.file(), digest)); }
@@ -1182,7 +1225,7 @@ mod tests {
         let mut out = std::vec::Vec::new();
         for c in names.crates().iter() {
             let e = blaze_scope::crate_scope::error_record(c.key, c.name, c.edition, g).unwrap_or_else(|e| panic!("exports record of `{}`: {e:?}", c.name));
-            let n = blaze_scope::names_record::encode(c, g).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name));
+            let n = blaze_scope::names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name));
             let i = blaze_scope::items_record::encode(c, g).unwrap_or_else(|e| panic!("items record of `{}`: {e:?}", c.name));
             let split = blaze_scope::expansion_records::write(c, g).unwrap_or_else(|e| panic!("expansions of `{}`: {e}", c.name));
             out.push(sections::write(0, [&e[..], &[], &n[..], &i[..], &[], &split.directory[..], &[], &[]]));
@@ -1327,8 +1370,14 @@ mod tests {
             let laid: &'static [u8] = blaze_scope::resolve::aligned(&whole, blaze_own::testing::bump());
             let record = Aligned16::new(laid).unwrap_or_else(|e| panic!("the laid record: {e}"));
             // Both routes open the same directory without reading the records it names.
-            let read = open_record::<InPlace>(name, record, *key, &mut in_place, g).unwrap_or_else(|e| panic!("in place: {e}"));
-            let copied = open_record::<Copying>(name, record, *key, &mut copying, g).unwrap_or_else(|e| panic!("copying: {e}"));
+            let read = match open_record::<InPlace>(name, record, *key, &mut in_place, g) {
+                Ok(opened) => opened,
+                Err(e) => panic!("in place: {e}"),
+            };
+            let copied = match open_record::<Copying>(name, record, *key, &mut copying, g) {
+                Ok(opened) => opened,
+                Err(e) => panic!("copying: {e}"),
+            };
             assert_eq!((read.names, read.items), (copied.names, copied.items), "the two routes read other bytes");
             assert_eq!(read.expansions.len(), copied.expansions.len(), "the two routes' directories hold other rows");
             let inside = laid.as_ptr_range();

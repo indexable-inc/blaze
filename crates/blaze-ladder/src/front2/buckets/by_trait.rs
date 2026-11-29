@@ -10,8 +10,8 @@ use super::BucketIndex;
 
 impl BucketIndex {
     /// How many `(trait, shape)` buckets are filed: an index a caller builds from
-    /// [`Buckets::each_trait_bucket`] is whole while this is unchanged (over [`Buckets::new`]
-    /// every impl is filed when the buckets are made; over [`Buckets::lazy`] a question's
+    /// [`Buckets::each_trait_bucket`] is whole while this is unchanged (over [`Buckets::new_in`]
+    /// every impl is filed when the buckets are made; over [`Buckets::lazy_in`] a question's
     /// [`Buckets::admit`] files more, which is why the caller compares).
     pub(crate) fn trait_buckets(&self) -> usize {
         self.by_shape.len()

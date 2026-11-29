@@ -22,7 +22,7 @@ use crate::script::{ScriptError, ScriptWhy};
 use crate::script_sandbox::{Refusal, Script, ScriptSandbox, SpawnRefusal, Tree};
 use crate::spawn_records::Recorded;
 use crate::spawn_route::{
-    Decoded, PinnedTool, ProbeCwd, Route, SpawnSetting, child_env, classify_probe_cwd, guest_dir_under_rel, hex,
+    Decoded, PinnedTool, ProbeCwd, Route, SpawnSetting, child_env, classify_probe_cwd, guest_dir_under_rel,
     program_found, route,
 };
 
@@ -343,7 +343,7 @@ fn a_model_executor_answers_and_its_files_land_in_out_dir() {
     }
     assert!(sandbox.stdout.windows(26).any(|w| w == b"cargo:rustc-cfg=from_child"), "the child's inherited stdout is the script's");
     let Some(key) = *model.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) else { panic!("the model was not asked") };
-    let subject = format!("spawn:{}", hex(&key.0));
+    let subject = format!("spawn:{}", blaze_hex::Hex(&key.0));
     assert!(sandbox.reads.iter().any(|read: &Read| read.subject == subject && read.digest.is_some()), "the read list holds {subject}: {:?}", sandbox.reads);
 }
 
@@ -381,7 +381,7 @@ impl Files for NoFiles {
 /// Rule 77: the second spawn of one request is the record's, the executor asked once.
 #[test]
 fn recorded_answers_a_second_time_without_the_inner_executor() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let store = std::env::temp_dir().join(format!("blaze-spawn-records-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&store);
     std::fs::create_dir_all(&store).expect("a temporary folder");
@@ -633,7 +633,7 @@ fn spawn_probe_accepts_out_dir_subdir_and_refuses_escapes() {
     let clang_pin = blaze_build_script::toolchain::clang_pin(blaze_pins::CLANG_JSON, host).expect("linux x64 clang pin");
     let shared = blaze_own::testing::heap().shared();
     let answerer: OwnArc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> = OwnArc::new_in(StubProbeAnswerer, shared);
-    let records: OwnArc<dyn CProbeStore, SharedAlloc<'static>> = OwnArc::new_in(MemCProbeStore::default(), shared);
+    let records: OwnArc<dyn CProbeStore, SharedAlloc<'static>> = OwnArc::new_in(MemCProbeStore::new_in(shared), shared);
     let c_probes = CProbeSetting::Ready(CScriptProbes {
         answerer,
         #[cfg(target_os = "linux")]

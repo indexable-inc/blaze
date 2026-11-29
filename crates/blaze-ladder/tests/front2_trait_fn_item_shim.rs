@@ -21,7 +21,7 @@
 #![feature(allocator_api)]
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::NewFront;
 
 const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
 
@@ -90,7 +90,7 @@ fn own(x: &u8) -> u8 {
 fn run(main: &str) -> String {
     let text = format!("{PRELUDE}\n{main}\n");
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+    match blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => format!("{e}"),
         Ok(status) => format!("ran to status {status}"),
     }

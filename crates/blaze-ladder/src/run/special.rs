@@ -38,7 +38,6 @@
 //! `RecordRun::ender`) makes the getter and the ender through [`make_special`]: one copy.
 
 use core::fmt;
-use std::alloc::Global;
 
 use blaze_code::record::Symbol;
 use blaze_emit::Isa;
@@ -135,7 +134,7 @@ impl fmt::Display for EntryLine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.form.word())?;
         f.write_str(":")?;
-        self.symbol.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.symbol.0), f)
     }
 }
 
@@ -361,7 +360,9 @@ fn roots_with<'n, 'a, S: NamesSource<'n>>(
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<Roots<'a>, RootsError> {
-    let start = start_of(names, alloc).map_err(RootsError::Start)?;
+    // The entry rule reads the names through its lists (`start_of` takes `Alloc<'n>`): the
+    // tables' allocator, which outlives them; `alloc` is the roots' own, of no tie to `'n`.
+    let start = start_of(names, tables).map_err(RootsError::Start)?;
     // The `sized` trait is the implied bound of a head's own type parameters; `main` declares
     // none (`rust_start` refuses one that does), so its head needs no lookup of it.
     let mut store = Store::new(None, frame, tables);
@@ -423,7 +424,7 @@ impl<'a> RootTable<'a> {
     /// The roots of a Rust start: `lang_start::<T>` (row 0) and `main` (row 1), `T` from
     /// `main`'s head, lowered in `store`; the shim's symbol.
     fn rust<'n, S: NamesSource<'n>>(&mut self, names: S, lang_start: blaze_id::ItemKey, main: blaze_id::ItemKey, store: &mut Store<'n>) -> Result<Symbol, RootsError> {
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(store.tys.alloc());
         let start = rust_start(names, lang_start, main, store, &mut keys).map_err(RootsError::Start)?;
         let args = store.tys.intern_list(&[start.returns]).map_err(RootsError::Types)?;
         let lang_start = self.push("`lang_start::<T>`", checker_of(start.lang_start), args, store.tys.view())?;
@@ -543,7 +544,7 @@ fn shim_parts(shim: &Shim<'_>) -> KeyParts {
 /// The shim's entry: blaze-build's `start::c_main_shim` built at [`PTR_BITS`], its two calls
 /// named by the callees' symbols, declaring both callees (so the walk reaches them from it).
 fn make_shim_entry<'a>(shim: &Shim<'_>, isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
-    let mut b = blaze_lir::Builder::<Global, blaze_lir::Full>::new_in(PTR_BITS, Global);
+    let mut b = blaze_lir::Builder::<Alloc<'a>, blaze_lir::Full>::new_in(PTR_BITS, alloc);
     let lang_start = b.reference(RefKind::Func, LANG_START_PLACE);
     let main = b.reference(RefKind::Func, MAIN_PLACE);
     blaze_build::start::c_main_shim(&mut b, lang_start, main).map_err(CodeRecordError::Shim)?;

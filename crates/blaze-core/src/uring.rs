@@ -371,10 +371,10 @@ const _: () = assert!(size_of::<FileIndexRange>() == 16);
 const _: () = assert!(size_of::<ProvidedBuf>() == 16);
 
 const _: () = assert!(size_of::<linux::Statx>() == 256);
-const _: () = assert!(std::mem::offset_of!(linux::Statx, mode) == 28);
-const _: () = assert!(std::mem::offset_of!(linux::Statx, ino) == 32);
-const _: () = assert!(std::mem::offset_of!(linux::Statx, ctime) == 96);
-const _: () = assert!(std::mem::offset_of!(linux::Statx, mtime) == 112);
+const _: () = assert!(core::mem::offset_of!(linux::Statx, mode) == 28);
+const _: () = assert!(core::mem::offset_of!(linux::Statx, ino) == 32);
+const _: () = assert!(core::mem::offset_of!(linux::Statx, ctime) == 96);
+const _: () = assert!(core::mem::offset_of!(linux::Statx, mtime) == 112);
 
 /// A name's stamp where its `statx` failed with `-res`: gone where nothing is there, unknown
 /// otherwise, as [`crate::fs::stamps`] has it.
@@ -645,7 +645,7 @@ impl Provided {
         // `buffers`, which the kernel wrote for this completion and does not touch again until
         // `give(bid)`, which needs `&mut self` and so cannot run while the slice borrows
         // `self`; if not, the slice aliases a kernel write.
-        unsafe { std::slice::from_raw_parts(at, len.min(RECV_BUFFER)) }
+        unsafe { core::slice::from_raw_parts(at, len.min(RECV_BUFFER)) }
     }
 
     /// Buffer `bid` the kernel's again once [`Provided::publish`] next runs: its entry written
@@ -1531,7 +1531,7 @@ impl Job {
             if self.claims.finish() {
                 // SAFETY: every chunk is finished and ordered before this (`Claims::finish`),
                 // and no thread writes or reads `out` after: every claim is taken.
-                let out = std::mem::take(unsafe { &mut *self.out.get() });
+                let out = core::mem::take(unsafe { &mut *self.out.get() });
                 let done = match dir {
                     Ok(_) => Done::Stamped(out),
                     // alloc: the error of a sweep that failed.
@@ -1713,7 +1713,7 @@ fn stamper(
 fn stamp_names(
     root: RawFd,
     names: &Names,
-    range: std::ops::Range<usize>,
+    range: core::ops::Range<usize>,
     parent: &mut Vec<u8>,
     mut put: impl FnMut(usize, Stamp),
 ) {
@@ -2474,7 +2474,7 @@ impl Uring {
     /// held again. Then each grow the walker is done with is merged ([`Uring::merge`]).
     fn put_in_place(&mut self) {
         if !self.grown.is_empty() {
-            let mut grown = std::mem::take(&mut self.grown);
+            let mut grown = core::mem::take(&mut self.grown);
             for it in grown.drain(..) {
                 self.merge(it);
             }
@@ -2483,7 +2483,7 @@ impl Uring {
         if self.started.is_empty() {
             return;
         }
-        let mut started = std::mem::take(&mut self.started);
+        let mut started = core::mem::take(&mut self.started);
         for Started { tag, tree } in started.drain(..) {
             let Some(mut start) = self.starting.remove(&tag) else {
                 unreachable!("the start of {tag:?}, which no watch is starting")
@@ -2508,7 +2508,7 @@ impl Uring {
         if self.held.is_empty() {
             return;
         }
-        let mut held = std::mem::take(&mut self.held);
+        let mut held = core::mem::take(&mut self.held);
         // Counted in flight as they were held; `submit` counts each again.
         self.in_flight -= held.len();
         self.submit(&mut held);
@@ -2617,7 +2617,7 @@ fn gone(conn: Conn) -> io::Error {
 /// again, so nothing else reads its descriptor: what is still queued on it is told first. While
 /// a grow of the watch is out or directories wait for one ([`crate::watch::Tree::pending`]),
 /// what it will find came before the flushes, so they wait for its merge ([`Uring::merge`]).
-fn flushed<A: std::alloc::Allocator + std::alloc::AllocatorNightly, B: std::alloc::Allocator>(
+fn flushed<A: core::alloc::Allocator + std::alloc::AllocatorNightly, B: core::alloc::Allocator>(
     ready: &mut Vec<Completion, B>,
     watch: Tag,
     tree: &mut crate::watch::Tree,
@@ -3178,7 +3178,7 @@ mod tests {
         let map = anonymous(4096).unwrap();
         let last: *mut u32 = map.at(4092);
         assert_eq!(last.addr() - map.at.addr(), 4092);
-        let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| map.at::<u32>(4093)));
+        let past = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| map.at::<u32>(4093)));
         assert!(past.is_err(), "a u32 at 4093 of 4096 bytes was handed out");
     }
     #[test]
@@ -3533,7 +3533,7 @@ mod tests {
     }
 
     impl Confine for Fake {
-        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, String> {
+        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, crate::ConfineError> {
             assert!(scratch.is_dir(), "{}", scratch.display());
             Ok(Confined {
                 program: "/bin/sh".into(),
@@ -3543,7 +3543,7 @@ mod tests {
             })
         }
 
-        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
             assert!(scratch.is_dir(), "{}", scratch.display());
             Ok(fake_trace())
         }
@@ -3794,7 +3794,7 @@ mod tests {
     ///   wildcard (`in_pcbbind`, `wild = 1`), which counts the connected socket, so its port is
     ///   never handed out. A socket bound and never listening would not do here: xnu finds it,
     ///   sees `TCPS_CLOSED` and drops the SYN with no reset, so the connect hangs to its timeout.
-    fn held_refusing_port() -> (std::net::SocketAddr, (std::net::TcpListener, std::net::TcpStream)) {
+    fn held_refusing_port() -> (core::net::SocketAddr, (std::net::TcpListener, std::net::TcpStream)) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let to = listener.local_addr().unwrap();
         // A loopback connect to a listener completes in the kernel at once; the bound says so.
@@ -4560,7 +4560,7 @@ mod tests {
         for _ in 0..3 {
             let began = Instant::now();
             for at in 0..names.len() {
-                std::hint::black_box(statx_at(dir.as_raw_fd(), names.with_nul(at)));
+                core::hint::black_box(statx_at(dir.as_raw_fd(), names.with_nul(at)));
             }
             one = one.min(began.elapsed());
         }
@@ -5144,13 +5144,13 @@ mod tests {
                 sending.extend_from_slice(b"ping");
                 effects.push(Effect::Send {
                     conn: client,
-                    bytes: std::mem::take(&mut sending),
+                    bytes: core::mem::take(&mut sending),
                     tag: Tag(10 + 2 * round),
                 });
                 effects.push(Effect::Recv {
                     conn: server,
                     most: 64,
-                    into: std::mem::take(&mut receiving),
+                    into: core::mem::take(&mut receiving),
                     tag: Tag(11 + 2 * round),
                 });
                 ring.submit(&mut effects);
@@ -5162,10 +5162,10 @@ mod tests {
                         match &mut it.done {
                             Done::Sent(bytes) => {
                                 sent = true;
-                                sending = std::mem::take(bytes);
+                                sending = core::mem::take(bytes);
                             }
                             Done::Read(bytes) if bytes.len() < 4 => {
-                                let into = std::mem::take(bytes);
+                                let into = core::mem::take(bytes);
                                 effects.push(Effect::Recv {
                                     conn: server,
                                     most: 64,
@@ -5175,7 +5175,7 @@ mod tests {
                             }
                             Done::Read(bytes) => {
                                 read = true;
-                                receiving = std::mem::take(bytes);
+                                receiving = core::mem::take(bytes);
                             }
                             _ => {}
                         }
@@ -5231,7 +5231,7 @@ mod tests {
     /// thread's, so they pass.
     mod path_calls {
         use blaze_sys::linux::{self, nr};
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use core::sync::atomic::{AtomicU64, Ordering};
 
         static TRAPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -5663,11 +5663,11 @@ mod tests {
         // Nothing is sent, so the receive stays in flight through the poll.
         ring.submit(&mut vec![Effect::Recv { conn: server, most: 64, into: Vec::new(), tag: Tag(3) }]);
         let (process, me) = (getpid(), gettid());
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
         let storm = std::thread::spawn({
             let stop = stop.clone();
             move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                while !stop.load(core::sync::atomic::Ordering::Relaxed) {
                     let _ = tgkill(process, me, signal as u32);
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -5677,7 +5677,7 @@ mod tests {
         let mut out = Vec::new();
         ring.poll(&mut out, Deadline::after(ring.now(), Duration::from_millis(50)));
         let took = started.elapsed();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop.store(true, core::sync::atomic::Ordering::Relaxed);
         storm.join().unwrap();
         assert!(out.is_empty(), "nothing was sent, and the poll ended with {out:?}");
         assert!(took < Duration::from_secs(2), "a 50 ms poll under signals every 5 ms took {took:?}");

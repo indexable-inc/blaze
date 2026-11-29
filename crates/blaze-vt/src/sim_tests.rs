@@ -8,9 +8,9 @@
 //! row cut to the new width.
 
 use core::fmt;
-use std::collections::BTreeMap;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec as StdVec;
 
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
@@ -131,7 +131,7 @@ fn style_refs<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> Result<(), Broken<VtB
         }
     }
     if s.styles.live() != named.len() {
-        return Err(Broken::Harness(std::format!(
+        return Err(Broken::Harness(alloc::format!(
             "{} styles live but {} named: a style leaked",
             s.styles.live(),
             named.len()
@@ -173,7 +173,7 @@ fn against_the_model(tape: &Tape, plant: impl Planted<VtPlant>) -> Result<(), Br
     let rows = tape.int_in(2..=7u16, "rows");
     let ops = tape.vec(0..=40, "ops", |t| Op::draw(t, cols, rows));
     let mut t = Terminal::new_planted(opts(cols, rows), heap(), plant)
-        .map_err(|e| Broken::Harness(std::format!("the test heap refused: {e:?}")))?;
+        .map_err(|e| Broken::Harness(alloc::format!("the test heap refused: {e:?}")))?;
     let mut m = Model::new(cols.into(), rows.into());
     let mut bytes = StdVec::new();
     for (i, op) in ops.iter().enumerate() {

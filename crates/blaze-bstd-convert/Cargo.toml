@@ -28,5 +28,9 @@ blaze-json.workspace = true
 # Explicit-allocator containers used by blaze-toml / blaze-json / blaze-data.
 blaze-own = { workspace = true, features = ["std"] }
 
+[dev-dependencies]
+# `testing::heap()`: a test's root allocator (D102), in place of `Alloc::global()`.
+blaze-own = { workspace = true, features = ["testing"] }
+
 [lints]
 workspace = true

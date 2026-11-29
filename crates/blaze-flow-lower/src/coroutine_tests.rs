@@ -185,8 +185,8 @@ fn world(read_laid: bool) -> (Fx, Items, Decls) {
 }
 
 fn checked(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId) -> Checked<'static> {
-    let mut cx = InferCtx::new_in(Alloc::global());
-    match blaze_typeck::check(&b.view(owner, root), fx, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+    match blaze_typeck::check(&b.view(owner, root), fx, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
         Ok(Outcome::Done(c)) => {
             assert!(c.diags.is_empty(), "the fixture type-checks clean: {:?}", c.diags);
             c
@@ -246,8 +246,8 @@ fn lowered(k: &Case) -> LoweredAsync<Alloc<'static>> {
 /// The interior's elements, under `plant`.
 fn interior_of(k: &Case, plant: InteriorPlant) -> vec::Vec<PTy> {
     let l = lowered(k);
-    let mut out = k.c.types.fork_in(Alloc::global()).expect("fork");
-    let t = interior_planted(&l, &k.c, k.block, &mut out, plant, Alloc::global()).expect("interior");
+    let mut out = k.c.types.fork_in(blaze_own::testing::heap().alloc()).expect("fork");
+    let t = interior_planted(&l, &k.c, k.block, &mut out, plant, blaze_own::testing::heap().alloc()).expect("interior");
     match out.view().node(t) {
         Ok(PNode::Tuple(list)) => out.view().list(list).expect("list").to_vec(),
         other => panic!("the interior is a tuple, got {other:?}"),
@@ -316,7 +316,7 @@ fn live_across(b: &mut Bb) -> ExprId {
 fn a_borrow_held_across_an_await_is_accepted() {
     let k = case(borrow_across);
     let l = lowered(&k);
-    let rec = check(&l.flow, Alloc::global()).expect("bounded");
+    let rec = check(&l.flow, blaze_own::testing::heap().alloc()).expect("bounded");
     let mut found: vec::Vec<String> = vec::Vec::new();
     for m in rec.moves.iter() {
         found.push(format!("move {:?} at {:?}", m.kind, m.at));

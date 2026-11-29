@@ -215,17 +215,6 @@ struct Forest<'s> {
     done: AVec<'s, u32>,
 }
 
-/// FNV-1a over `bytes`: the content table's hash. Fixed, seedless: it decides only where a node
-/// is looked for, never what is written.
-fn bytes_hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 /// The memo's hash of a ground type's index.
 fn ty_hash(t: PTy) -> u64 {
     u64::from(t.0).wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -368,8 +357,10 @@ impl<'s> Forest<'s> {
                 let (start, len) = rows[row];
                 &written[start as usize..(start + len) as usize]
             };
-            room(by_bytes, rows.len(), |row| bytes_hash(at(row)));
-            probe(by_bytes, bytes_hash(node.as_slice()), |row| at(row) == node.as_slice())
+            // FNV-1a: fixed and seedless, it decides only where a node is looked for, never
+            // what is written.
+            room(by_bytes, rows.len(), |row| blaze_hash::fnv1a_64(at(row)));
+            probe(by_bytes, blaze_hash::fnv1a_64(node.as_slice()), |row| at(row) == node.as_slice())
         };
         match found {
             Ok(row) => Ok(row as u32),

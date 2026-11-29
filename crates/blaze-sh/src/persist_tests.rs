@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! Refinement simulation tests (`blaze-sim`) for persistent CoW `PMap` and `PVec` (rules 43 & 53).
 //!
 //! Runs random sequences of inserts, updates, removes, pushes, pops, sets, and O(1) forks

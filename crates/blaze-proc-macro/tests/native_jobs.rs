@@ -82,7 +82,7 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
     let alloc = blaze_own::testing::heap().alloc();
     let root = std::env::temp_dir().join(format!("blaze-jobs-{}-{name}", std::process::id()));
     _ = std::fs::remove_dir_all(&root);
-    for dir in ["package", "out", "shelf", "sdk", "work", "files"] {
+    for dir in ["package", "out", "shelf", "sdk/include", "work", "files"] {
         std::fs::create_dir_all(root.join(dir)).expect("a test folder");
     }
     let root = root.canonicalize().expect("the folder's real path");
@@ -141,7 +141,7 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
     // The file the script left is a stored file of the record: its bytes are in the file area
     // under its digest's lowercase hex.
     let stored = ran.outputs.stored_file("jobs").expect("the script's OUT_DIR/jobs");
-    let name: std::string::String = stored.sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+    let name = blaze_hex::Hex(&stored.sha256);
     let said = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}")).expect("the stored file in the area")).into_owned();
     let served = server.map(|server| {
         let fifo = server.fifo().to_owned();
@@ -333,6 +333,9 @@ fn cert_scenario<'a>(
             laid_folders: &[],
             shim: None,
             pins: None,
+            host: "",
+            table: &blaze_build_script::probe::Table::EMPTY,
+            metadata: None,
             ran: &ran,
             asked: &asked,
         },
@@ -356,7 +359,7 @@ fn confined_certification_proves_exact_reads_and_catches_liars() {
         "ws/crates/other",
         "work",
         "shelf",
-        "sdk",
+        "sdk/include",
         "files",
     ] {
         assert!(fs::create_dir_all(root_path.join(dir)).is_ok());

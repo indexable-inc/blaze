@@ -1,7 +1,7 @@
 //! A record's bytes: deterministic CBOR that reads back as the record it was, and refuses
 //! what is not one; and a record placed: each kind of fixup against each kind of place.
 
-use blaze_protocol::cbor;
+use crate::tests::deterministic;
 use blaze_sim::{Config, Tape};
 
 use crate::place::{Bound, place, place_static, pool};
@@ -169,7 +169,7 @@ fn record_reads_back(tape: &Tape) {
     let record = owned.record(&lists);
     let mut bytes = Vec::new();
     record.encode(&mut bytes);
-    if let Err(why) = cbor::check(&bytes) {
+    if let Err(why) = deterministic(&bytes) {
         panic!("{owned:?} is not deterministic CBOR: {why}");
     }
     assert_eq!(Record::decode(&bytes), Ok(record), "{owned:?}");

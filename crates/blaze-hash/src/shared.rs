@@ -38,7 +38,9 @@ use crate::{Equivalent, KeyHash};
 
 /// Keys a batch of [`Pinned::get_many_into`] prefetches before it probes: two dependent
 /// misses a key (its slot, its boxed entry), so deeper than the owning map's pipeline.
-/// Chosen by blaze-hashcons' `examples/batch_cost.rs`.
+/// Chosen by blaze-hashcons' `examples/batch_cost.rs`, deleted in 3f8c137bff with the
+/// `HashCons` half it also measured (its `SharedMap` half went through blaze-core, which this
+/// crate is below); the tree before that commit holds it, to rerun for a change of this value.
 pub const SHARED_BATCH: usize = 32;
 
 #[cfg(test)]

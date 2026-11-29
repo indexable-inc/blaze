@@ -19,7 +19,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, constant_of, each, filled, owners},
+    dce::{Item, NONE, constant_of, each, filled, for_each_use, owners},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -341,11 +341,12 @@ pub fn summarize_escape<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Escape
             // Everything else (Return, Call, CallIndirect, Invoke, TailCall, PtrAddr, Expose,
             // FromExposed, Resume, Suspend, TargetIntrinsic, Asm, AsmBr, Scatter, Gather, vector
             // packing of pointers, etc.) conservatively escapes every value operand it reads.
+            // Edge arguments too: Phase 1 follows only `jump`/`br`/`switch` arguments into their
+            // parameters, so should another op ever pass block arguments, a pointer passed there
+            // reaches a parameter nobody taints: it escapes here instead of unseen.
             _ => {
-                each(&view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        param_escapes |= at_u64(&taint, to_idx(v));
-                    }
+                for_each_use(&view, inst, |v| {
+                    param_escapes |= at_u64(&taint, to_idx(v));
                 });
             }
         }
@@ -847,16 +848,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                 });
             }
             _ => {
-                each(&view, inst, |item| match item {
-                    Item::Value(v) => mark_escaped(v, &origin, &mut escaped),
-                    Item::Edge(edge) => {
-                        if let Some((start, count)) = edge.args {
-                            for k in 0..count {
-                                mark_escaped(at_u32(view.extra, start + k), &origin, &mut escaped);
-                            }
-                        }
-                    }
-                });
+                for_each_use(&view, inst, |v| mark_escaped(v, &origin, &mut escaped));
             }
         }
     }

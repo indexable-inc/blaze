@@ -31,7 +31,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled},
+    dce::{Item, NONE, each, filled, for_each_operand_use, for_each_use},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -88,6 +88,32 @@ pub struct ModuloSchedStats {
     pub loads_hoisted: u32,
     pub res_mii: u32,
     pub rec_mii: u32,
+    /// Functions left as they were because some use comes before its definition in layout
+    /// order ([`NotPipelined::UseBeforeDefInLayout`]); 0 or 1.
+    pub declined_use_before_def: u32,
+}
+
+/// Why [`swing_modulo_schedule`] left a whole function as it was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotPipelined {
+    /// An instruction uses a value laid out after it. LIR asks only that a definition dominate
+    /// its uses, so a block may be laid out before the block that dominates it; the rewrite
+    /// copies blocks in layout order through one value map, and such a use would be copied
+    /// before its definition has a new number (an unset operand the verifier refuses, which
+    /// fails the build).
+    UseBeforeDefInLayout,
+}
+
+/// The first reason the rewrite cannot copy `view`, if there is one.
+fn not_pipelined(view: &View<'_>) -> Option<NotPipelined> {
+    let mut later = false;
+    for inst in 0..view.len() {
+        for_each_use(view, inst, |v| later |= to_idx(v) >= inst);
+        if later {
+            return Some(NotPipelined::UseBeforeDefInLayout);
+        }
+    }
+    None
 }
 
 /// Output of [`swing_modulo_schedule`].
@@ -480,19 +506,13 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
     };
 
     count_inv(bound);
+    // Stage insts lie in `body_start..body_end`, which excludes the terminator: they carry no
+    // edges, so their operands are every value they read.
     for &inst in stage0_insts {
-        each(view, to_idx(inst), |item| {
-            if let Item::Value(v) = item {
-                count_inv(v);
-            }
-        });
+        for_each_operand_use(view, to_idx(inst), &mut count_inv);
     }
     for &inst in stage1_insts {
-        each(view, to_idx(inst), |item| {
-            if let Item::Value(v) = item {
-                count_inv(v);
-            }
-        });
+        for_each_operand_use(view, to_idx(inst), &mut count_inv);
     }
 
     // Kernel header parameters: loop-carried params (`i`, `acc...`) + prefetched `val_i...`.
@@ -534,9 +554,10 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
             }
         }
         for (pos, &inst) in insts.iter().enumerate() {
-            each(view, to_idx(inst), |item| {
-                if let Item::Value(v) = item
-                    && let Some(def_pos) = insts.iter().position(|&d| d == v)
+            // Intra-stage temporaries: `insts` holds no terminator (no edge args); uses on the
+            // back edge are the `extra_live_roots` above.
+            for_each_operand_use(view, to_idx(inst), |v| {
+                if let Some(def_pos) = insts.iter().position(|&d| d == v)
                     && pos > at(&last_use, def_pos)
                 {
                     set_at(&mut last_use, def_pos, pos);
@@ -928,12 +949,12 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 }
             }
             // Verify all loop-invariant operands come from blocks strictly before `header`.
-            each(view, inst, |item| {
-                if let Item::Value(v) = item {
-                    let vb = at(&inst_block, to_idx(v));
-                    if !is_loop_blk(vb) && vb >= header {
-                        body_ok = false;
-                    }
+            // `inst` is a body non-terminator (no edge args); the loop's edge args are
+            // `pre_args`, `back_args` and `exit_args`, checked on their own.
+            for_each_operand_use(view, inst, |v| {
+                let vb = at(&inst_block, to_idx(v));
+                if !is_loop_blk(vb) && vb >= header {
+                    body_ok = false;
                 }
             });
             if !body_ok {
@@ -974,12 +995,11 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 }
             } else if is_pure_addr_op(op) && inst != to_idx(iv_next_inst) && inst != ci {
                 let mut ok = true;
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        let vi = to_idx(v);
-                        if is_loop_blk(at(&inst_block, vi)) && v != iv_inst && !at(&is_pure_iv_addr, vi) {
-                            ok = false;
-                        }
+                // Pattern match on this address op's own inputs (a non-terminator: no edges).
+                for_each_operand_use(view, inst, |v| {
+                    let vi = to_idx(v);
+                    if is_loop_blk(at(&inst_block, vi)) && v != iv_inst && !at(&is_pure_iv_addr, vi) {
+                        ok = false;
                     }
                 });
                 if ok {
@@ -1002,12 +1022,11 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             if !at(&in_stage0, inst) {
                 continue;
             }
-            each(view, inst, |item| {
-                if let Item::Value(v) = item {
-                    let vi = to_idx(v);
-                    if vi >= body_start && vi < body_end {
-                        set_at(&mut in_stage0, vi, true);
-                    }
+            // Backward data slice inside the body: `inst` is a non-terminator (no edge args).
+            for_each_operand_use(view, inst, |v| {
+                let vi = to_idx(v);
+                if vi >= body_start && vi < body_end {
+                    set_at(&mut in_stage0, vi, true);
                 }
             });
         }
@@ -1023,37 +1042,37 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 continue;
             }
             for inst in view.block(Block(b_u32)) {
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        let vi = to_idx(v);
-                        if !is_loop_blk(at(&inst_block, vi)) {
-                            return;
-                        }
-                        match shape {
-                            LoopShape::HeaderBody { .. } => {
-                                if vi >= h_params.start
-                                    && vi < h_params.end
-                                    && exit_sole_pred_is_header
-                                    && exit_block > header
-                                {
-                                    let pos = vi - h_params.start;
-                                    if promoted_header_params.scan_for(&pos).is_none() {
-                                        promoted_header_params.push(pos);
-                                    }
-                                } else {
-                                    bad_escape = true;
+                // Whole-use escape question: a loop value passed as a block argument by an
+                // outside block's `jump`/`br`/`switch` escapes too.
+                for_each_use(view, inst, |v| {
+                    let vi = to_idx(v);
+                    if !is_loop_blk(at(&inst_block, vi)) {
+                        return;
+                    }
+                    match shape {
+                        LoopShape::HeaderBody { .. } => {
+                            if vi >= h_params.start
+                                && vi < h_params.end
+                                && exit_sole_pred_is_header
+                                && exit_block > header
+                            {
+                                let pos = vi - h_params.start;
+                                if promoted_header_params.scan_for(&pos).is_none() {
+                                    promoted_header_params.push(pos);
                                 }
+                            } else {
+                                bad_escape = true;
                             }
-                            LoopShape::SingleBlock { .. } => {
-                                if exit_sole_pred_is_header && exit_block > header && vi != ci {
-                                    if vi >= body_start && vi < body_end && !at(&is_stage0_load, vi) && v != iv_next_inst {
-                                        if single_escaped_stage1.scan_for(&v).is_none() {
-                                            single_escaped_stage1.push(v);
-                                        }
+                        }
+                        LoopShape::SingleBlock { .. } => {
+                            if exit_sole_pred_is_header && exit_block > header && vi != ci {
+                                if vi >= body_start && vi < body_end && !at(&is_stage0_load, vi) && v != iv_next_inst {
+                                    if single_escaped_stage1.scan_for(&v).is_none() {
+                                        single_escaped_stage1.push(v);
                                     }
-                                } else {
-                                    bad_escape = true;
                                 }
+                            } else {
+                                bad_escape = true;
                             }
                         }
                     }
@@ -1114,16 +1133,12 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             if !at(&in_stage1, inst) {
                 continue;
             }
-            each(view, inst, |item| {
-                if let Item::Value(v) = item {
-                    let vi = to_idx(v);
-                    if vi >= body_start
-                        && vi < body_end
-                        && !at(&is_stage0_load, vi)
-                        && vi != to_idx(iv_next_inst)
-                    {
-                        set_at(&mut in_stage1, vi, true);
-                    }
+            // Backward data slice inside the body: `inst` is a non-terminator (no edge args);
+            // the back-edge and exit args are the Stage-1 roots seeded above.
+            for_each_operand_use(view, inst, |v| {
+                let vi = to_idx(v);
+                if vi >= body_start && vi < body_end && !at(&is_stage0_load, vi) && vi != to_idx(iv_next_inst) {
+                    set_at(&mut in_stage1, vi, true);
                 }
             });
         }
@@ -1154,14 +1169,13 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         for &s1 in &stage1_insts {
             let si = to_idx(s1);
             let mut best = NONE;
-            each(view, si, |item| {
-                if let Item::Value(v) = item {
-                    let d = at(&from_load_lat, to_idx(v));
-                    if d != NONE {
-                        let cand = d.saturating_add(m5_op_latency(view.op(si)));
-                        if best == NONE || cand > best {
-                            best = cand;
-                        }
+            // Latency along data operands of a body non-terminator (no edge args).
+            for_each_operand_use(view, si, |v| {
+                let d = at(&from_load_lat, to_idx(v));
+                if d != NONE {
+                    let cand = d.saturating_add(m5_op_latency(view.op(si)));
+                    if best == NONE || cand > best {
+                        best = cand;
                     }
                 }
             });
@@ -1225,22 +1239,22 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             }
             for inst in body_start..body_end {
                 let mut best = NONE;
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        if v == p_inst {
-                            let cand = m5_op_latency(view.op(inst));
-                            if best == NONE || cand > best {
-                                best = cand;
-                            }
-                        } else {
-                            let vi = to_idx(v);
-                            if vi >= body_start && vi < body_end {
-                                let prev = at(&dist, vi);
-                                if prev != NONE {
-                                    let cand = prev.saturating_add(m5_op_latency(view.op(inst)));
-                                    if best == NONE || cand > best {
-                                        best = cand;
-                                    }
+                // Intra-iteration latency path over data operands of a body non-terminator (no
+                // edge args); the back-edge arg closing the recurrence is `back_args[pos]`.
+                for_each_operand_use(view, inst, |v| {
+                    if v == p_inst {
+                        let cand = m5_op_latency(view.op(inst));
+                        if best == NONE || cand > best {
+                            best = cand;
+                        }
+                    } else {
+                        let vi = to_idx(v);
+                        if vi >= body_start && vi < body_end {
+                            let prev = at(&dist, vi);
+                            if prev != NONE {
+                                let cand = prev.saturating_add(m5_op_latency(view.op(inst)));
+                                if best == NONE || cand > best {
+                                    best = cand;
                                 }
                             }
                         }
@@ -1847,6 +1861,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
         loads_hoisted: to_u32(plan.stage0_loads.len()),
         res_mii: plan.res_mii,
         rec_mii: plan.rec_mii,
+        declined_use_before_def: 0,
     };
     Ok(Some((func, stats)))
 }
@@ -1862,6 +1877,13 @@ pub fn swing_modulo_schedule<A: Allocator + Copy>(
     let mut cur = view.to_func_in(alloc);
     let mut stats = ModuloSchedStats::default();
     for _ in 0..MAX_PIPELINED_LOOPS {
+        match not_pipelined(&cur.view()) {
+            Some(NotPipelined::UseBeforeDefInLayout) => {
+                stats.declined_use_before_def = 1;
+                break;
+            }
+            None => {}
+        }
         let Some((next, one)) = pipeline_one_loop(cur.view(), opts, alloc)? else {
             break;
         };

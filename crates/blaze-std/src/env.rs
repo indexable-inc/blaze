@@ -7,9 +7,12 @@
 //! [`crate::var!`] as the crate compiles.
 
 use alloc::{borrow::ToOwned, string::String, sync::Arc};
-use core::fmt;
+use core::{alloc::Allocator, fmt};
 
-use crate::Plant;
+use blaze_own::{NotRooted, OsStr, RootedPath};
+use blaze_text::{Put, Show, Writes as _};
+
+use crate::{Plant, Stopped};
 
 /// An environment variable's name: not empty, with no `=` and no NUL.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] // clone: a refcount, no allocation
@@ -148,6 +151,33 @@ impl fmt::Display for NotAllowed {
 
 impl core::error::Error for NotAllowed {}
 
+/// The variable [`Env::temp_dir`] reads.
+const TMPDIR: &str = "TMPDIR";
+
+/// Why [`Env::temp_dir`] gave no folder.
+#[derive(Clone, Copy)] // copy: a borrow of the value, or nothing
+pub enum TempDirError<'a> {
+    /// The `Env` was narrowed away from `TMPDIR` ([`Env::only`]); whether it is set is not said.
+    NotAllowed,
+    /// `TMPDIR` is set to a path that does not start at the root: the value, borrowed.
+    NotRooted(NotRooted<'a>),
+}
+
+/// `bstd::env temp_dir: ...`, naming `TMPDIR` and, for a relative value, the value (lossy).
+impl Show for TempDirError<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("bstd::env temp_dir: ");
+        match self {
+            TempDirError::NotAllowed => {
+                out.str("this Env was narrowed to other variables (Env::only) and may not read TMPDIR");
+            }
+            TempDirError::NotRooted(refused) => {
+                out.str("TMPDIR is set, and its ").show(refused);
+            }
+        }
+    }
+}
+
 /// A world's environment: what an [`Env`] reads. A native world's is a view over the
 /// process's start block, where the kernel left it, scanned when a variable is asked for and
 /// never sorted or copied (std.md, "What a program pays for at start"); a run spec's or a
@@ -199,6 +229,30 @@ impl Vars {
     #[blaze::nonblocking]
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.each().find(|(it, _)| *it == name).map(|(_, value)| value)
+    }
+
+    /// The first value of the variable whose name is the bytes `name`, as the host spells it:
+    /// a native world's is read from the start block whatever its bytes (a value that is not
+    /// UTF-8 is found here, where [`Vars::get`] reads it as unset); a given world's is its text.
+    /// A scan, no allocation.
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub(crate) fn get_os(&self, name: &[u8]) -> Option<&OsStr> {
+        self.each_os().find(|(it, _)| it.as_bytes() == name).map(|(_, value)| value)
+    }
+
+    /// Each variable as the host spells it, in the world's order: a native world's every
+    /// `NAME=value` entry of the start block (an entry with no `=` is no variable and is
+    /// skipped), a given world's text.
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn each_os(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
+        let (process, given, owned) = match &self.0 {
+            Source::Process(entries) => (Some(entries.iter().filter_map(|entry| OsStr::from_bytes(entry.to_bytes()).split_once(b'='))), None, None),
+            Source::Given(vars) => (None, Some(vars.iter().map(|(name, value)| (OsStr::from_text(name), OsStr::from_text(value)))), None),
+            Source::Owned(vars) => (None, None, Some(vars.iter().map(|(name, value)| (OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str()))))),
+        };
+        process.into_iter().flatten().chain(given.into_iter().flatten()).chain(owned.into_iter().flatten())
     }
 
     /// Each variable, in the world's order.
@@ -278,7 +332,79 @@ impl Env {
     }
 
     fn may_read_str(&self, name: &str) -> bool {
-        self.allowed.as_deref().is_none_or(|allowed| allowed.iter().any(|it| it.as_str() == name))
+        self.may_read_bytes(name.as_bytes())
+    }
+
+    /// Whether this may read the variable whose name is the bytes `name`: a name that is not
+    /// UTF-8 is never a [`VarName`], so only an unnarrowed `Env` reads one.
+    fn may_read_bytes(&self, name: &[u8]) -> bool {
+        self.allowed.as_deref().is_none_or(|allowed| allowed.iter().any(|it| it.as_str().as_bytes() == name))
+    }
+
+    /// The variable `name` as the host spells it (std's `var_os`): its bytes whatever they
+    /// are, `None` when it is not set, [`NotAllowed`] when this may not read it. Where
+    /// [`Env::get`] reads a value that is not UTF-8 as unset, this finds it. A scan of the
+    /// world's environment, no allocation; the refusal clones the name (a refcount).
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn get_os(&self, name: &VarName) -> Result<Option<&OsStr>, NotAllowed> {
+        if !self.may_read(name) {
+            // clone: an error's name of its variable, a refcount.
+            return Err(NotAllowed { name: name.clone() });
+        }
+        Ok(self.vars.get_os(name.as_str().as_bytes()))
+    }
+
+    /// Each variable this may read that is set, as the host spells it, in the world's order
+    /// (std's `vars_os`). No allocation.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn each_os(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
+        self.vars.each_os().filter(|(name, _)| self.may_read_bytes(name.as_bytes()))
+    }
+
+    /// The variables this may read, as pairs in `alloc`, for code below bstd that takes a
+    /// [`blaze_own::EnvView`] (`EnvView { vars: &pairs }`): what this `Env` allows, never one
+    /// more, borrowed from the world (no name or value is copied). Cost: one scan to count, one
+    /// allocation of that many pairs, one scan to fill. An allocator that refuses is
+    /// [`Stopped::OutOfMemory`] naming `bstd::env pairs_in` and the bytes asked; nothing is
+    /// read from the process here, the world's environment was read when it was made.
+    #[blaze::nonblocking]
+    pub fn pairs_in<A: Allocator>(&self, alloc: A) -> Result<blaze_own::Vec<(&OsStr, &OsStr), A>, Stopped> {
+        let count = self.each_os().count();
+        let mut pairs = blaze_own::Vec::new_in(alloc);
+        if pairs.try_reserve_exact(count).is_err() {
+            return Err(Stopped::OutOfMemory { arena: "bstd::env pairs_in", asked: count.saturating_mul(size_of::<(&OsStr, &OsStr)>()) });
+        }
+        for pair in self.each_os() {
+            // Reserved above: the push grows nothing.
+            pairs.push(pair);
+        }
+        Ok(pairs)
+    }
+
+    /// The folder for temporary files the environment names (std's `temp_dir`): the value of
+    /// `TMPDIR`, which must start at the root. `None` when `TMPDIR` is not set: std then picks
+    /// `/tmp` for its caller, and here the caller says what it takes instead, at the call
+    /// (`.unwrap_or(..)`), so no folder is chosen silently. A scan of the environment, no
+    /// allocation. Refused: [`TempDirError::NotAllowed`] when this `Env` was narrowed away from
+    /// `TMPDIR`, [`TempDirError::NotRooted`] (naming the value) when it is set to a relative
+    /// path. A temporary folder of a program's own is made beneath a `Dir` it holds
+    /// ([`crate::fs::Dir::temp_dir`]), not here.
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn temp_dir(&self) -> Result<Option<&RootedPath>, TempDirError<'_>> {
+        if !self.may_read_str(TMPDIR) {
+            return Err(TempDirError::NotAllowed);
+        }
+        match self.vars.get_os(TMPDIR.as_bytes()) {
+            None => Ok(None),
+            Some(value) => match RootedPath::new(blaze_own::HostPath::from_os_str(value)) {
+                Ok(rooted) => Ok(Some(rooted)),
+                Err(refused) => Err(TempDirError::NotRooted(refused)),
+            },
+        }
     }
 
     /// Only the variables of `names` this may read already: never one more.
@@ -309,5 +435,67 @@ impl fmt::Debug for Env {
             None => f.write_str("Env(all)"),
             Some(allowed) => write!(f, "Env(only {allowed:?})"),
         }
+    }
+}
+
+/// The host-spelled reads ([`Env::get_os`], [`Env::each_os`], [`Env::pairs_in`]) and
+/// [`Env::temp_dir`] on a simulated world's environment: known answers, a narrowing that
+/// refuses, and the pairs handed down as a `blaze_own::EnvView` answering as the `Env` does.
+#[cfg(test)]
+mod tests {
+    use std::{borrow::ToOwned, vec::Vec};
+
+    use blaze_own::{EnvView, OsStr};
+
+    use super::{Env, TempDirError, VarName};
+    use crate::io::{Io, Limits, SimWorld};
+
+    fn env_of(vars: &[(&str, &str)]) -> Env {
+        let mut world = SimWorld::new(7, Limits::USUAL);
+        world.env = vars.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+        match Io::simulated(world).need_env() {
+            Ok(env) => env,
+            Err(_) => panic!("Io::simulated offers env"),
+        }
+    }
+
+    fn name(raw: &str) -> VarName {
+        match VarName::new(raw) {
+            Ok(name) => name,
+            Err(_) => panic!("a test's variable name"),
+        }
+    }
+
+    #[test]
+    fn os_reads_answer_as_text_reads_and_refuse_as_they_do() {
+        let env = env_of(&[("HOME", "/home/b"), ("LANG", "C")]);
+        assert_eq!(env.get_os(&name("HOME")).ok().flatten().map(OsStr::as_bytes), Some(&b"/home/b"[..]));
+        assert!(matches!(env.get_os(&name("UNSET")), Ok(None)));
+        let narrowed = env.only(&[name("LANG")]);
+        assert!(narrowed.get_os(&name("HOME")).is_err(), "a variable narrowed away is refused, not unset");
+        let seen: Vec<&[u8]> = narrowed.each_os().map(|(name, _)| name.as_bytes()).collect();
+        assert_eq!(seen, [&b"LANG"[..]]);
+    }
+
+    #[test]
+    fn pairs_hand_down_exactly_what_the_env_allows() {
+        let env = env_of(&[("HOME", "/home/b"), ("TOKEN", "secret"), ("LANG", "C")]).only(&[name("HOME"), name("LANG")]);
+        let pairs = match env.pairs_in(blaze_own::testing::heap().alloc()) {
+            Ok(pairs) => pairs,
+            Err(_) => panic!("the test heap has room for three pairs"),
+        };
+        let view = EnvView { vars: pairs.as_slice() };
+        assert_eq!(view.get_str(OsStr::from_text("HOME")).ok().flatten(), Some("/home/b"));
+        assert!(view.get(OsStr::from_text("TOKEN")).is_none(), "a narrowed-away variable is not handed down");
+        assert_eq!(pairs.len(), 2);
+    }
+
+    #[test]
+    fn temp_dir_is_tmpdir_rooted_or_said_why_not() {
+        let set = env_of(&[("TMPDIR", "/var/tmp/x")]);
+        assert_eq!(set.temp_dir().ok().flatten().map(|it| it.as_bytes()), Some(&b"/var/tmp/x"[..]));
+        assert!(matches!(env_of(&[]).temp_dir(), Ok(None)), "unset is said, not replaced by /tmp");
+        assert!(matches!(env_of(&[("TMPDIR", "tmp")]).temp_dir(), Err(TempDirError::NotRooted(_))));
+        assert!(matches!(set.only(&[name("HOME")]).temp_dir(), Err(TempDirError::NotAllowed)));
     }
 }

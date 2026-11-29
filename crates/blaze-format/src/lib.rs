@@ -3,9 +3,10 @@
 //!
 //! The format itself (records, their views, [`Writer`], [`record!`]) is blaze-format-core's,
 //! on `core` alone so a `#![no_std]` crate defines and reads records; this crate re-exports all
-//! of it at the paths it always had, and adds what needs `std`: the [`cursor`], [`hex`] and
-//! [`leb`] codecs, and the span side table ([`Spans`]). It brings no third-party package. See
-//! blaze-format-core's crate docs for the format.
+//! of it at the paths it always had, and adds what needs `std`: the [`cursor`] codec and the
+//! span side table ([`Spans`]). LEB128 is blaze-leb128's and hex blaze-hex's, the one homes
+//! ([`hex`] keeps one decode for blaze-cas's plain store until it is ported). It brings no
+//! third-party package. See blaze-format-core's crate docs for the format.
 //!
 //! Spans are never in a record that is hashed: they sit in a side table ([`Spans`]), and a
 //! record names one by [`SpanRef`].
@@ -13,13 +14,10 @@
 //! # `core` only, and the `std` feature
 //!
 //! The crate is `#![no_std]`. What it writes it writes into a buffer in the caller's allocator
-//! (`blaze_own::Vec<u8, A>`: [`Writer`]`<`[`Own`]`<A>>`, `leb::write_u64_in`, `hex::encode_in`,
-//! [`cursor::Put`] on `blaze_own::Vec`), and [`Persist`] takes its writer explicitly. The `std`
-//! feature, on by default until every caller is ported (D170), keeps the deprecated forms on
-//! the global heap: [`Spans`] with `SpansRef::to_spans`, `Aligned`,
-//! `Writer::on_the_global_heap_until_ported`, `hex::encode`/`encode_into`,
-//! `leb::write_u64`/`write_i64`, `Put` for `std`'s `Vec<u8>` and `From<cursor::Error>` for
-//! `String`.
+//! (`blaze_own::Vec<u8, A>`: [`Writer`]`<`[`Own`]`<A>>`, [`cursor::Put`] on `blaze_own::Vec`),
+//! and [`Persist`] takes its writer explicitly. The `std` feature, on by default until every
+//! caller is ported (D170), keeps the deprecated forms on the global heap: `Aligned`,
+//! `Writer::on_the_global_heap_until_ported` and `Put` for `std`'s `Vec<u8>`. [`Spans`] holds its spans in the caller's allocator.
 // Tests use std's collections and printing; the crate itself sees `std` only under its feature.
 #![cfg_attr(not(test), no_std)]
 #![feature(register_tool, custom_inner_attributes)]
@@ -32,9 +30,8 @@ extern crate std;
 
 pub mod cursor;
 pub mod hex;
-pub mod leb;
 
-#[cfg(feature = "std")]
+use core::alloc::Allocator;
 use core::mem::offset_of;
 
 use blaze_ids::ContentId;
@@ -62,23 +59,32 @@ record! {
     }
 }
 
-/// The span side table of one anchor: what a [`SpanRef`] of that anchor indexes.
-///
-/// DEPRECATED (the `std` feature): its spans are on the global heap. To remove: its writers hold
-/// a `blaze_own::Vec<RelSpan, A>` and write a [`SpansRoot`] themselves (bstd move); reading needs
-/// none of it ([`SpansRef`]).
-#[cfg(feature = "std")]
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Spans {
+/// The span side table of one anchor: what a [`SpanRef`] of that anchor indexes. Its spans are
+/// in the caller's allocator `A`; it is a [`Persist`] when `A` may cross threads
+/// (`blaze_own::SharedAlloc`). Reading needs none of it ([`SpansRef`]).
+pub struct Spans<A: Allocator> {
     pub anchor: ContentId,
-    pub spans: std::vec::Vec<RelSpan>,
+    pub spans: blaze_own::Vec<RelSpan, A>,
 }
 
-#[cfg(feature = "std")]
-impl Spans {
-    pub fn new(anchor: ContentId) -> Spans {
-        // alloc: `Vec::new` allocates nothing until a span is pushed
-        Spans { anchor, spans: std::vec::Vec::new() }
+impl<A: Allocator> PartialEq for Spans<A> {
+    fn eq(&self, other: &Spans<A>) -> bool {
+        self.anchor == other.anchor && self.spans.as_slice() == other.spans.as_slice()
+    }
+}
+
+impl<A: Allocator> Eq for Spans<A> {}
+
+impl<A: Allocator> core::fmt::Debug for Spans<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Spans").field("anchor", &self.anchor).field("spans", &self.spans.as_slice()).finish()
+    }
+}
+
+impl<A: Allocator> Spans<A> {
+    /// An empty table of `anchor`'s spans in `alloc` (nothing allocated until a span is pushed).
+    pub fn new_in(anchor: ContentId, alloc: A) -> Spans<A> {
+        Spans { anchor, spans: blaze_own::Vec::new_in(alloc) }
     }
 
     /// Adds a span `len` bytes long, `start` bytes from the anchor's start.
@@ -112,15 +118,15 @@ impl SpansRef<'_> {
         }
     }
 
-    /// DEPRECATED (the `std` feature): an owned copy on the global heap, asked for by name.
-    #[cfg(feature = "std")]
-    pub fn to_spans(&self) -> Spans {
-        // alloc: an owned copy, asked for by name
-        Spans { anchor: self.anchor, spans: self.spans.to_vec() }
+    /// An owned copy in `alloc`, asked for by name.
+    pub fn to_spans_in<A: Allocator>(&self, alloc: A) -> Spans<A> {
+        let mut spans = blaze_own::Vec::with_capacity_in(self.spans.len(), alloc);
+        spans.extend_from_slice(self.spans);
+        Spans { anchor: self.anchor, spans }
     }
 }
 
-/// The schema a [`Spans`] buffer is written under: the same with or without the `std` feature.
+/// The schema a [`Spans`] buffer is written under, whatever its allocator.
 pub const SPANS_SCHEMA: SchemaHash =
     schema_of(&[Part::Str("Spans"), Part::U64(1), Part::Schema(SpansRoot::SCHEMA)]);
 
@@ -130,13 +136,12 @@ pub fn read_spans(buffer: &[u8]) -> Result<SpansRef<'_>, FormatError> {
     Ok(SpansRef { anchor: root.anchor, spans: root.spans.follow(buffer)? })
 }
 
-#[cfg(feature = "std")]
-impl Persist for Spans {
+impl<A: Allocator + Send + Sync + 'static> Persist for Spans<A> {
     const SCHEMA: SchemaHash = SPANS_SCHEMA;
     type Ref<'a> = SpansRef<'a>;
 
     fn write<P: WriterIn>(&self, out: &mut Writer<P>) -> u64 {
-        let spans = out.push_slice(&self.spans);
+        let spans = out.push_slice(self.spans.as_slice());
         let at = out.next::<SpansRoot>();
         let field = at + offset_of!(SpansRoot, spans) as u64;
         let root = SpansRoot {

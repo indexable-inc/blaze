@@ -18,10 +18,10 @@ use crate::{FixedState, Map, hash_map::Entry};
 /// A hash that puts every key in one of two home groups and gives them all one tag: groups
 /// fill, a probe walks past many slots, and removals from full groups leave DEAD slots.
 #[derive(Clone, Copy, Default)]
-struct Clustered;
+pub(crate) struct Clustered;
 
 #[derive(Default)]
-struct ClusteredHasher(u64);
+pub(crate) struct ClusteredHasher(u64);
 
 impl Hasher for ClusteredHasher {
     fn write(&mut self, bytes: &[u8]) {

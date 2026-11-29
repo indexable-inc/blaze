@@ -4,7 +4,7 @@
 //! items, items that pass every stage, and each cause by the items it refuses first and by
 //! every place it occurs, with one example location.
 //!
-//! The stages, in order, each the one `blaze run` uses (crates/blaze-ladder/src/front.rs):
+//! The stages, in order, each the one `blaze run` uses (crates/blaze-ladder/src/front_words.rs):
 //! 1. outline: blaze-file-items' outline of the file (a syntax error refuses the file's items);
 //! 2. signature: blaze-lower's `lower_signature` of the item's text, clean (nothing unhandled,
 //!    no diagnostic);

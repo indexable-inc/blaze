@@ -1,7 +1,7 @@
 //! The core: each WASI call's arguments read from and its answer written to a guest's memory, at
 //! the guest's pointer width, with the [`System`] asked in between. Pure functions over a slice
 //! of the guest's memory and a system handed in: no Wasmtime, no `std`, no allocation, no read of
-//! anything but what it is handed. The driver ([`crate::link`], [`crate::seed::link`])
+//! anything but what it is handed. The driver ([`crate::link`])
 //! takes each guest call to one function here in a straight line.
 //!
 //! A refusal of this crate's own is a [`Fault`] (an address or a size the guest passed that is

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::ops::Range;
+use core::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::ast;
@@ -30,15 +30,14 @@ pub(crate) type SourceFile = Vec<FileRecord>;
 pub(crate) type FileRecord = (FileName, String);
 
 impl<'b, T: Write + 'b> Session<'b, T> {
+    /// Formats `input`. `required_version` is checked by the caller: `Session::format` for a
+    /// session's input; a snippet (`format_snippet`) runs inside such a call, with a config
+    /// cloned from the one already checked.
     pub(crate) fn format_input_inner(
         &mut self,
         input: Input,
         is_macro_def: bool,
     ) -> Result<FormatReport, ErrorKind> {
-        if !self.config.version_meets_requirement() {
-            return Err(ErrorKind::VersionMismatch);
-        }
-
         crate::span::create_session_if_not_set_then(self.config.edition().into(), |_| {
             if self.config.disable_all_formatting() {
                 // When the input is from stdin, echo back the input.

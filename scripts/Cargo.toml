@@ -16,8 +16,16 @@ repository.workspace = true
 blaze-data.workspace = true
 blaze-toml.workspace = true
 blaze-script.workspace = true
+# `discarded`: the per-crate count of blaze-lint's discarded-error findings.
+blaze-lint.workspace = true
 # The workspace's one SHA-256, with no dependencies: `smoke` names the binary it ran by its hash.
 blaze-sha256.workspace = true
+# FNV-1a's one home: `lint_table`'s digest of its written file, `dups`'s window hashes.
+blaze-hash.workspace = true
+# Hex, its one home: digests named in hex, a git source's commit, `%XX` and `\xNN` escapes.
+blaze-hex.workspace = true
+# proc_macro_modules: a module's export section, read with LEB128's one home.
+blaze-leb128.workspace = true
 # `proc_macro_modules`: a git source's files, read from the fetch store's verified pack.
 blaze-fetch.workspace = true
 blaze-git-fetch.workspace = true
@@ -28,7 +36,6 @@ blaze-own = { workspace = true, features = ["std"] }
 # A plain `fn main`'s one frame (memory from the OS), handed down in place of a heap from nowhere.
 blaze-mem.workspace = true
 blaze-lex.workspace = true
-serde_json = { workspace = true, features = ["preserve_order"] }
 # toolchain_cut: the toolchain record it writes and the reader it checks against; the sysroot's
 # units (blaze-unit-graph), the layouts and lockfiles it resolves (blaze-manifest), and editions.
 blaze-toolchain.workspace = true

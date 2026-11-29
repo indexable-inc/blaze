@@ -3,13 +3,11 @@
 //! This module contains types and functions to support formatting specific macros.
 
 use stdx::iter::IterExt;
-use std::{fmt, str};
-
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json as json;
+use std::alloc::Global;
+use core::{fmt, str};
 
 /// Defines the name of a macro.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct MacroName(String);
 
 impl MacroName {
@@ -31,20 +29,10 @@ impl From<MacroName> for String {
 }
 
 /// Defines a selector to match against a macro.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum MacroSelector {
     Name(MacroName),
     All,
-}
-
-impl<'de> Deserialize<'de> for MacroSelector {
-    fn deserialize<D>(de: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(de)?;
-        std::str::FromStr::from_str(&s).map_err(serde::de::Error::custom)
-    }
 }
 
 impl fmt::Display for MacroSelector {
@@ -57,7 +45,7 @@ impl fmt::Display for MacroSelector {
 }
 
 impl str::FromStr for MacroSelector {
-    type Err = std::convert::Infallible;
+    type Err = core::convert::Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
@@ -68,7 +56,7 @@ impl str::FromStr for MacroSelector {
 }
 
 /// A set of macro selectors.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MacroSelectors(pub Vec<MacroSelector>);
 
 impl fmt::Display for MacroSelectors {
@@ -77,9 +65,11 @@ impl fmt::Display for MacroSelectors {
     }
 }
 
+/// Why an override's text is no list of macro selectors: not JSON, or JSON that is not a list
+/// of strings (the path in it named).
 #[derive(Debug)]
 pub enum MacroSelectorsError {
-    Json(json::Error),
+    Json(blaze_json::FromJsonError<Global>),
 }
 
 impl fmt::Display for MacroSelectorsError {
@@ -97,13 +87,42 @@ impl str::FromStr for MacroSelectors {
     type Err = MacroSelectorsError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let raw: Vec<&str> = json::from_str(s).map_err(MacroSelectorsError::Json)?;
+        // The crate's allocator is still the global one (config/mod.rs reads rustfmt.toml in
+        // it too); `FromStr` has no allocator to take.
+        let raw: Vec<String> =
+            blaze_json::from_slice_in(s.as_bytes(), blaze_json::Limits::SHIPPED, Global)
+                .map_err(MacroSelectorsError::Json)?;
         Ok(Self(
-            raw.into_iter()
+            raw.iter()
                 .map(|raw| {
-                    MacroSelector::from_str(raw).expect("MacroSelector from_str is infallible")
+                    let Ok(selector) = MacroSelector::from_str(raw);
+                    selector
                 })
                 .collect(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectors_read_from_a_json_list_of_names() {
+        let read: MacroSelectors = r#"["*", "lazy_static"]"#.parse().unwrap();
+        assert_eq!(
+            read,
+            MacroSelectors(vec![
+                MacroSelector::All,
+                MacroSelector::Name(MacroName::new("lazy_static".to_owned())),
+            ])
+        );
+    }
+
+    /// The strict read refuses a list item that is not a string, naming its path.
+    #[test]
+    fn a_selector_that_is_not_a_string_is_refused_at_its_path() {
+        let refused = r#"["a", 1]"#.parse::<MacroSelectors>().unwrap_err().to_string();
+        assert_eq!(refused, "[1]: expected text, found integer");
     }
 }

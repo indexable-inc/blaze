@@ -3,7 +3,7 @@
 #![expect(unreachable_pub)] // avoid editing
 #![expect(clippy::useless_format)] // avoid editing
 
-type Span = std::ops::Range<usize>;
+type Span = core::ops::Range<usize>;
 
 /// blaze: the part of winnow's `LocatingSlice<&str>` that cargo's code reads, so that winnow is
 /// no dependency: the text not yet taken, and where it starts in the whole.
@@ -339,13 +339,13 @@ impl FrontmatterError {
     }
 }
 
-impl std::fmt::Display for FrontmatterError {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for FrontmatterError {
+    fn fmt(&self, fmt: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.message.fmt(fmt)
     }
 }
 
-impl std::error::Error for FrontmatterError {}
+impl core::error::Error for FrontmatterError {}
 
 #[cfg(test)]
 mod tests {

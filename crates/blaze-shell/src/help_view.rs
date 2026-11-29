@@ -552,7 +552,7 @@ mod tests {
             "grow, mark and tweak your common history",
             "   reset      Set `HEAD` or the index to a known state",
         ];
-        let doc = parse_help_doc_in("git --help", &sample, Alloc::global()).expect("git --help");
+        let doc = parse_help_doc_in("git --help", &sample, blaze_own::testing::heap().alloc()).expect("git --help");
         let mut scene = Scene::new();
         let h = layout_help_doc(&mut scene, &doc, 16.0, 20.0, 820.0, 100.0, CellMetrics::default(), 0);
         assert!(h > 180.0);

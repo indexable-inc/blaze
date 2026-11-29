@@ -2,7 +2,7 @@
 //! and long name, parsed GNU style with free arguments anywhere, and the same usage text, so
 //! `cli.rs` reads as upstream does.
 
-use std::fmt;
+use core::fmt;
 
 #[derive(Clone, Copy, PartialEq)]
 enum HasArg {
@@ -50,7 +50,7 @@ impl fmt::Display for Fail {
     }
 }
 
-impl std::error::Error for Fail {}
+impl core::error::Error for Fail {}
 
 enum Val {
     Given,
@@ -268,7 +268,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut line = String::new();
     for word in text.split_whitespace() {
         if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
-            lines.push(std::mem::take(&mut line));
+            lines.push(core::mem::take(&mut line));
         }
         if !line.is_empty() {
             line.push(' ');

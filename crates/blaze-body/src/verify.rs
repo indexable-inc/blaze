@@ -28,10 +28,10 @@ use core::alloc::Allocator;
 use blaze_typeck::{PNode, PTys};
 
 use crate::body::{
-    AsmArch, AsmOpKind, AsmOpRow, AsmPiece, AsmRegKind, AsmRow, BadRow, Block, BlockKind, BlockRow,
-    Body, BodyRef, BorrowKind, Callee, CalleeId, Const, ConstDecl, ConstKind, Edge, List, Local,
-    LocalDecl, LocalKind, Loan, LoanRow, Mutbl, NONE, Operand, Ops, Origin, PTy, Place, PlaceRow,
-    Proj, Span, Stmt, StmtKind, StmtRow, Subset, Table, TyError, TyListRef, Unwind, Value,
+    AsmOpRow, AsmPiece, AsmRow, BadRow, Block, BlockKind, BlockRow, Body, BodyRef, Callee,
+    CalleeId, Const, ConstDecl, ConstKind, Edge, List, Local, LocalDecl, LocalKind, Loan, LoanRow,
+    NONE, Operand, Ops, Origin, PTy, Place, PlaceRow, Proj, Stmt, StmtKind, StmtRow, Subset,
+    Table, TyError, TyListRef, Unwind, Value,
 };
 use crate::code::ty_children;
 
@@ -113,6 +113,21 @@ pub struct Verified<'b> {
     body: BodyRef<'b>,
 }
 
+/// The invariant every reader of a [`Verified`] body stands on, by name.
+pub const VERIFIED_ROWS: &str = "verified-rows: every row of a verified body decodes and every id it hands out is in its table";
+
+/// A row read from a verified body. A [`BadRow`] here is no answer to default: [`verify`]
+/// decoded every row, so it is an id that is no row of this body (one from another body, or
+/// made by the caller), the caller's bug. It fails the job naming the row
+/// ([`VERIFIED_ROWS`]; rule 20), never a default row a pass would read as the body's.
+#[track_caller]
+fn held<T>(read: Result<T, BadRow>) -> T {
+    match read {
+        Ok(row) => row,
+        Err(bad) => panic!("invariant {VERIFIED_ROWS}: {bad:?} did not read (blaze-body verify.rs)"),
+    }
+}
+
 impl<'b> Verified<'b> {
     /// The body this proof is of.
     pub fn body(&self) -> BodyRef<'b> {
@@ -130,13 +145,15 @@ impl<'b> Verified<'b> {
     }
 
     /// Local `l`'s type, kind and mutability.
+    #[track_caller]
     pub fn local(&self, l: Local) -> LocalDecl {
-        self.body.local(l).unwrap_or(LocalDecl { ty: PTy(NONE), kind: LocalKind::Return, mutbl: Mutbl::Not })
+        held(self.body.local(l))
     }
 
     /// The place that is local `l` itself.
+    #[track_caller]
     pub fn local_place(&self, l: Local) -> Place {
-        self.body.local_place(l).unwrap_or(Place(NONE))
+        held(self.body.local_place(l))
     }
 
     /// How many places (each distinct place once, a parent before its children).
@@ -145,10 +162,9 @@ impl<'b> Verified<'b> {
     }
 
     /// Place `p`'s row: its local, parent, projection, depth and drop-type mark.
+    #[track_caller]
     pub fn place(&self, p: Place) -> PlaceRow {
-        self.body
-            .place(p)
-            .unwrap_or(PlaceRow { local: Local(NONE), parent: None, proj: None, depth: 0, of_drop_type: false })
+        held(self.body.place(p))
     }
 
     /// How many constants.
@@ -157,21 +173,25 @@ impl<'b> Verified<'b> {
     }
 
     /// Constant `c`'s kind and type.
+    #[track_caller]
     pub fn konst(&self, c: Const) -> ConstDecl {
-        self.body.konst(c).unwrap_or(ConstDecl { kind: ConstKind::Scalar { bits: 0 }, ty: PTy(NONE) })
+        held(self.body.konst(c))
     }
 
-    /// The bytes of a string or byte-string constant; `None` for a constant of another kind.
+    /// The bytes of a string or byte-string constant; `None` for a constant of another kind
+    /// (verify checked every byte constant's range).
+    #[track_caller]
     pub fn bytes(&self, c: Const) -> Option<&'b [u8]> {
         match self.konst(c).kind {
-            ConstKind::Bytes { .. } => self.body.bytes(c).ok(),
+            ConstKind::Bytes { .. } => Some(held(self.body.bytes(c))),
             _ => None,
         }
     }
 
     /// Callee `f`: what call `f`'s row calls.
+    #[track_caller]
     pub fn callee(&self, f: CalleeId) -> Callee {
-        self.body.callee(f).unwrap_or(Callee::Value(Operand::Const(Const(NONE))))
+        held(self.body.callee(f))
     }
 
     /// How many callees: one per call.
@@ -185,13 +205,15 @@ impl<'b> Verified<'b> {
     }
 
     /// Statement row `s`: its kind and span.
+    #[track_caller]
     pub fn stmt(&self, s: Stmt) -> StmtRow {
-        self.body.stmt(s).unwrap_or(StmtRow { kind: StmtKind::Unreachable, span: Span::default() })
+        held(self.body.stmt(s))
     }
 
     /// The block row `s` is in.
+    #[track_caller]
     pub fn block_of(&self, s: Stmt) -> Block {
-        self.body.block_of(s).unwrap_or(Block(NONE))
+        held(self.body.block_of(s))
     }
 
     /// How many blocks; `Block(0)` is the entry.
@@ -200,8 +222,9 @@ impl<'b> Verified<'b> {
     }
 
     /// Block `b`'s rows and kind.
+    #[track_caller]
     pub fn block(&self, b: Block) -> BlockRow {
-        self.body.block(b).unwrap_or(BlockRow { stmts: Ops { start: 0, end: 0 }, kind: BlockKind::Normal })
+        held(self.body.block(b))
     }
 
     /// The first row of the entry block.
@@ -215,15 +238,17 @@ impl<'b> Verified<'b> {
     }
 
     /// The operands of a range (a call's arguments, an aggregate's fields).
+    /// An operand past the body is the caller's range, never skipped ([`VERIFIED_ROWS`]).
     pub fn ops(&self, o: Ops) -> impl Iterator<Item = Operand> + 'b {
         let body = self.body;
-        (o.start..o.end).filter_map(move |i| body.operand(i).ok())
+        (o.start..o.end).map(move |i| held(body.operand(i)))
     }
 
-    /// The cases of a switch's range: values ascending, each once.
+    /// The cases of a switch's range: values ascending, each once. A case past the body is the
+    /// caller's range, never skipped ([`VERIFIED_ROWS`]).
     pub fn cases(&self, o: Ops) -> impl Iterator<Item = (u128, Block)> + 'b {
         let body = self.body;
-        (o.start..o.end).filter_map(move |i| body.case(i).ok())
+        (o.start..o.end).map(move |i| held(body.case(i)))
     }
 
     /// How many loans: one per borrow statement.
@@ -232,13 +257,9 @@ impl<'b> Verified<'b> {
     }
 
     /// Loan `l`: the place borrowed, how, into which origin, and at which statement.
+    #[track_caller]
     pub fn loan(&self, l: Loan) -> LoanRow {
-        self.body.loan(l).unwrap_or(LoanRow {
-            place: Place(NONE),
-            kind: BorrowKind::Shared,
-            origin: Origin(NONE),
-            at: Stmt(NONE),
-        })
+        held(self.body.loan(l))
     }
 
     /// The subsets, in statement order.
@@ -252,8 +273,9 @@ impl<'b> Verified<'b> {
     }
 
     /// Whether origin `o` is a placeholder: a lifetime of the signature.
+    #[track_caller]
     pub fn placeholder(&self, o: Origin) -> bool {
-        self.body.placeholder(o).unwrap_or(false)
+        held(self.body.placeholder(o))
     }
 
     /// `(local, origin)`: the local's type mentions the origin. Sorted, each once.
@@ -299,44 +321,36 @@ impl<'b> Verified<'b> {
     }
 
     /// Descriptor of inline assembly block `i`.
+    #[track_caller]
     pub fn asm(&self, i: u32) -> AsmRow {
-        self.body.asm(i).unwrap_or(AsmRow {
-            pieces: Ops::default(),
-            ops: Ops::default(),
-            clobbers_start: 0,
-            clobbers_len: 0,
-            options: 0,
-            arch: AsmArch::Aarch64,
-        })
+        held(self.body.asm(i))
     }
 
     /// Template piece `i`.
+    #[track_caller]
     pub fn asm_piece(&self, i: u32) -> AsmPiece {
-        self.body.asm_piece(i).unwrap_or(AsmPiece::Line)
+        held(self.body.asm_piece(i))
     }
 
     /// Operand descriptor `i`.
+    #[track_caller]
     pub fn asm_op(&self, i: u32) -> AsmOpRow {
-        self.body.asm_op(i).unwrap_or(AsmOpRow {
-            kind: AsmOpKind::In,
-            reg_kind: AsmRegKind::None,
-            reg_start: 0,
-            reg_len: 0,
-            in_op: None,
-            out_place: None,
-            label: None,
-            discard_out: false,
-        })
+        held(self.body.asm_op(i))
     }
 
-    /// UTF-8 slice for an `asm!` text/register/clobber field.
+    /// UTF-8 slice for an `asm!` text/register/clobber field (verify read every one an asm row
+    /// names; a range no row names is the caller's, [`VERIFIED_ROWS`]: never `""`, which would
+    /// emit an empty template or register).
+    #[track_caller]
     pub fn asm_str(&self, start: u32, len: u32) -> &'b str {
-        self.body.asm_str(start, len).unwrap_or("")
+        held(self.body.asm_str(start, len))
     }
 
-    /// Calls `f` on each block edge out of terminator `kind`, with how it is taken.
+    /// Calls `f` on each block edge out of terminator `kind`, with how it is taken. A switch
+    /// case that does not read is [`VERIFIED_ROWS`] broken, never an edge left out of the graph.
+    #[track_caller]
     pub fn for_each_edge(&self, kind: &StmtKind, f: impl FnMut(Block, Edge)) {
-        let _ = self.body.for_each_edge(kind, f);
+        held(self.body.for_each_edge(kind, f));
     }
 
     /// Calls `f` on each successor row of `s`: the next row for a statement, each edge's
@@ -347,12 +361,8 @@ impl<'b> Verified<'b> {
             f(Stmt(s.0 + 1));
             return;
         }
-        let body = self.body;
-        self.for_each_edge(&kind, |b, _| {
-            if let Ok(row) = body.block(b) {
-                f(Stmt(row.stmts.start));
-            }
-        });
+        let this = *self;
+        self.for_each_edge(&kind, |b, _| f(Stmt(this.block(b).stmts.start)));
     }
 
     /// The prefix of `p` at `depth` (0 is the local's place).
@@ -858,5 +868,35 @@ fn terminator(b: &BodyRef<'_>, x: Block) -> Result<(), VerifyError> {
             Err(VerifyError::HalfDestination { stmt })
         }
         _ => Ok(()),
+    }
+}
+
+/// A reader of a verified body answers its rows, and an id no row of the body has stops naming
+/// [`VERIFIED_ROWS`]. Each fails with that reader's default row (`unwrap_or(..)`) back in place
+/// of `held`: the read would then answer, and the panic would not come.
+#[cfg(test)]
+mod held_tests {
+    use blaze_own::testing::TestHeap;
+
+    use super::*;
+
+    const ONE_BLOCK: &str = "local _0: t0 return\nbb0:\n  return\n";
+
+    #[test]
+    #[should_panic(expected = "invariant verified-rows")]
+    fn a_statement_past_the_body_names_the_invariant() {
+        let b = crate::parse(ONE_BLOCK, TestHeap).unwrap_or_else(|e| panic!("{e:?}"));
+        let v = verify(&b).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(v.stmt(Stmt(0)).kind, StmtKind::Return, "a row of the body reads");
+        let _ = v.stmt(Stmt(v.stmts()));
+    }
+
+    #[test]
+    #[should_panic(expected = "invariant verified-rows")]
+    fn an_asm_text_past_the_data_names_the_invariant() {
+        let b = crate::parse(ONE_BLOCK, TestHeap).unwrap_or_else(|e| panic!("{e:?}"));
+        let v = verify(&b).unwrap_or_else(|e| panic!("{e:?}"));
+        // Was `""`: an empty template read as the body's.
+        let _ = v.asm_str(0, 1);
     }
 }

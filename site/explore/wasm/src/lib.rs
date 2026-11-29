@@ -44,7 +44,7 @@ pub mod model;
 pub mod rust_ide;
 pub mod ui;
 
-use std::cell::UnsafeCell;
+use core::cell::UnsafeCell;
 use ui::UiApp;
 
 const IO_BUF_CAP: usize = 1024 * 1024;

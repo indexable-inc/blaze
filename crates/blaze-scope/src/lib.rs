@@ -42,8 +42,12 @@
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 // `#![blaze::sans_io]` in each sans-IO module; inert under rustc.
 #![register_tool(blaze)]
+// Shipped code names no `std::` or `alloc::` path (the locks between the fill's threads are
+// blaze_core::lock's); the tests still do until their collections move (phase 2 of the bstd wave).
+#![deny(blaze::std_use)]
 
-// resolve.rs: the locks between the fill's threads (std::sync; see its module docs).
+// The tests' `std` (their collections, threads, `thread_local!` plants); shipped code has none.
+#[cfg(test)]
 extern crate std;
 
 mod again;
@@ -115,7 +119,7 @@ pub use facts::{Name, RecordFacts, ScopeFacts};
 pub use cells::{
     DecideCheck, DecideError, Difference as DecideDifference, Layer as CellLayer, Value as CellValue, GroupRecords, GroupRef, MemberRefusal as GroupMemberRefusal, Members as GroupMembers, OneGroup as OneGroupSolver, OneGroupRefusal, Solved as GroupsSolved, Edit as GroupsEdit, EditError as GroupsEditError, Edited as GroupsEdited, GROUP_ABSENT, GroupOwnError, GroupRead, GroupRecordError, GroupSeen, GroupShape, GroupSolver,
     GroupsError, ItemResult as CellResult, NameGroup, NodeAt as GroupNodeAt, Outcome as CellOutcome, globs_cell as group_globs_cell, most_entries as group_most_entries,
-    own_digest as group_own_digest, re_solve as re_solve_groups, DemandError as GroupDemandError, Demanded as GroupsDemanded, DemandedOpts as GroupsDemandedOpts, MOST_DEMAND_DEPTH, MOST_DEMAND_SOLVES, NoRecordOf as GroupNoRecordOf, demand as demand_groups, names_on_demand, OnDemand as NamesOnDemand, OnDemandError as NamesOnDemandError, OnDemandRefused as NamesOnDemandRefused, LazyDep, Want as NamesWant, MOST_WANT_ROUNDS, textual_cell as group_textual_cell, write_groups,
+    own_digest as group_own_digest, re_solve as re_solve_groups, DemandError as GroupDemandError, Demanded as GroupsDemanded, DemandedOpts as GroupsDemandedOpts, MOST_DEMAND_DEPTH, MOST_DEMAND_SOLVES, MemberRefusalOf as GroupMemberRefusalOf, demand as demand_groups, names_on_demand, OnDemand as NamesOnDemand, OnDemandError as NamesOnDemandError, OnDemandRefused as NamesOnDemandRefused, LazyDep, Want as NamesWant, MOST_WANT_ROUNDS, textual_cell as group_textual_cell, write_groups,
 };
 
 /// The cell core (bottom.md section 6) on one crate's module tree under `root`, for measuring
@@ -149,7 +153,8 @@ pub use scope::{ReadEntry, ReadList, Resolved, Saw};
 pub use blaze_surface::{
     AmbiguityKind, AnonImport, Binding, BindingState, CallShape, ChildModDecl, CrateRootBuilder,
     CrateRootHead, DeclaredItem, DeclsBuilder, Def, DefKind, Dep, Edition, ExpandedDecls,
-    ExternCrateDecl, ExternTarget, GlobEdge, MacroCallDecl, MacroRulesDecl, MacroShapes, ModuleInfo,
+    ExternCrateDecl, ExternTarget, GlobEdge, MacroCallDecl, MacroRulesDecl, MacroShapes, MacroUse,
+    MacroUseCrate, ModuleInfo, NameListView,
     Namespace, Origin, Path, PathKind, Rename, ScopeBuilder, ScopeEntry, ScopeError, Site,
     TextualDef, TextualMark, Unresolved, UseDecl, UseForm, UseSite, Visibility, VisibilityClass,
     WrittenVis, globs_digest, Asker, Node, Passed, SeenFrom, Sources, Through, through,

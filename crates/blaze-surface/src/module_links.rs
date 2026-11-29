@@ -1053,7 +1053,7 @@ mod tests {
     /// links' digest once the table has a glob), and refuses a torn payload by name.
     #[test]
     fn a_cell_is_found_absent_or_refused_when_torn() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut b = LinksBuilder::new_in(module(1), Table::Outline, alloc);
         let def = Def { key: module(9), kind: DefKind::Other };
         b.def(cell(3), Namespace::Types, "Three", def, Visibility::Public, Origin::Declared, 0);
@@ -1088,7 +1088,7 @@ mod tests {
     /// Expected line: `test module_links::tests::an_imports_cell_and_its_traits_column ... ok`.
     #[test]
     fn an_imports_cell_and_its_traits_column() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut b = ImportsBuilder::new_in(module(1), alloc);
         b.resolved(cell(5), Namespace::Types, Def { key: module(7), kind: DefKind::Trait }, Visibility::Public, 0);
         b.trait_in_scope(module(7));

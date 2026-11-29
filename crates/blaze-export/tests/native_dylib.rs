@@ -132,31 +132,18 @@ fn cstr(b: &[u8], at: usize) -> &[u8] {
     &b[at..at + len]
 }
 
-fn uleb(b: &[u8], at: &mut usize) -> u64 {
-    let (mut value, mut shift) = (0u64, 0);
-    loop {
-        let byte = b[*at];
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return value;
-        }
-        shift += 7;
-    }
-}
-
 /// The address the export trie gives `name`, walked node by node.
 fn trie_lookup(trie: &[u8], name: &[u8]) -> Option<u64> {
     let (mut node, mut rest) = (0usize, name);
     loop {
         let mut p = node;
-        let terminal = uleb(trie, &mut p);
+        let terminal = blaze_leb128::read_u64(trie, &mut p).expect("a ULEB128");
         if rest.is_empty() {
             if terminal == 0 {
                 return None;
             }
-            let _flags = uleb(trie, &mut p);
-            return Some(uleb(trie, &mut p));
+            let _flags = blaze_leb128::read_u64(trie, &mut p).expect("a ULEB128");
+            return Some(blaze_leb128::read_u64(trie, &mut p).expect("a ULEB128"));
         }
         p += terminal as usize;
         let count = trie[p];
@@ -165,7 +152,7 @@ fn trie_lookup(trie: &[u8], name: &[u8]) -> Option<u64> {
         for _ in 0..count {
             let label = cstr(trie, p);
             p += label.len() + 1;
-            let offset = uleb(trie, &mut p) as usize;
+            let offset = blaze_leb128::read_u64(trie, &mut p).expect("a ULEB128") as usize;
             if next.is_none() && rest.starts_with(label) {
                 next = Some((offset, label.len()));
             }

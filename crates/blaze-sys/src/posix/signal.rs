@@ -1104,6 +1104,9 @@ mod ffi {
     unsafe extern "C" {
         /// unistd.h: the process ends at once, no `atexit` handler run. Async-signal-safe.
         pub(super) fn _exit(status: core::ffi::c_int) -> !;
+        /// stdlib.h: `void abort(void)`: `SIGABRT` unblocked and raised, then, if the process
+        /// lives, its action reset to the default and raised again. Async-signal-safe.
+        pub(super) fn abort() -> !;
     }
 }
 
@@ -1488,6 +1491,34 @@ pub fn exit_now(status: c_int) -> ! {
     // SAFETY: `_exit` takes a number and does not return.
     unsafe {
         ffi::_exit(status);
+    }
+}
+
+/// The process ends at once by `SIGABRT`: no unwinding, no `atexit` handler, no flush; a
+/// `SIGABRT` handler, if installed, runs first and may end the process itself. The end of a
+/// panic that cannot fail one job only, and of a broken invariant with nothing left to report
+/// to. Async-signal-safe.
+///
+/// Linux by raw system calls, the steps of a no-C-library `abort`
+/// ([`crate::linux::signal::abort`]: unblock, `tgkill`, reset to `SIG_DFL`, `tgkill` again,
+/// `exit_group(127)`); macOS by libSystem's `abort`, a direct import (not the cold table: the
+/// cold table's first call runs `dlsym`, which is not async-signal-safe, and an `abort` is
+/// often the first and only call of its kind). Cost: a few system calls; it does not return,
+/// so there is no failure to report.
+/// replaces libc::abort
+/// replaces std::process::abort (blaze_sys::posix::signal::abort())
+/// replaces core::intrinsics::abort (where a process end, not a trap, is meant)
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn abort() -> ! {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        crate::linux::signal::abort();
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: `abort` takes nothing and does not return.
+    unsafe {
+        ffi::abort();
     }
 }
 

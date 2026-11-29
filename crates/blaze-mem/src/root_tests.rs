@@ -231,17 +231,26 @@ fn a_root_dropped_with_a_live_block_names_it() {
 #[test]
 fn a_full_reservation_is_a_typed_refusal_naming_it() {
     let root = Root::new(RootOpts { reserve: 1 << 20, tag: Tag::Other, live_at_drop: crate::LiveAtDrop::Refused }).unwrap_or_else(|e| panic!("{e}"));
-    assert!(root.refusal().is_none());
+    assert!(root.refused_why().is_none());
+    assert!(blaze_own::alloc_ref::Describe::refusal(&root).is_none(), "no refusal, no Full");
     let alloc = root.alloc();
     let too_big = Layout::from_size_align(2 << 20, 16).expect("a layout");
     assert!(alloc.allocate(too_big).is_err());
-    match root.refusal() {
+    match root.refused_why() {
         Some(MemError::Exhausted { tag: Tag::Other, reserved, wanted }) => {
             assert_eq!((reserved, wanted), (1 << 20, 2 << 20));
         }
         other => panic!("refused as {other:?}"),
     }
-    let refusal = root.refusal().expect("refused");
+    // The one account every allocator gives (`Describe`), read through the handle too: who it
+    // is (its tag's name, made in this file), its bound, what it wanted.
+    for full in [blaze_own::alloc_ref::Describe::refusal(&root), blaze_own::alloc_ref::Describe::refusal(&alloc)] {
+        let full = full.expect("a full root says so");
+        assert_eq!((full.bound, full.wanted, full.who.parent), (1 << 20, 2 << 20, None));
+        assert_eq!(full.who.name, Tag::Other.name());
+        assert!(full.who.at.file().ends_with("root_tests.rs"), "made here: {}", full.who.at);
+    }
+    let refusal = root.refused_why().expect("refused");
     let mut said = blaze_own::String::new_in(alloc);
     write!(said, "{refusal}").expect("written");
     assert!(said.as_str().contains("1048576 reserved bytes"), "{}", said.as_str());
@@ -250,7 +259,9 @@ fn a_full_reservation_is_a_typed_refusal_naming_it() {
     assert!(bytes.try_reserve(4 << 20).is_err());
     // An alignment past a root's is refused by name too.
     assert!(alloc.allocate(Layout::from_size_align(16, MAX_ALIGN * 2).expect("a layout")).is_err());
-    assert!(matches!(root.refusal(), Some(MemError::TooLarge { wanted, .. }) if wanted == MAX_ALIGN * 2));
+    assert!(matches!(root.refused_why(), Some(MemError::TooLarge { wanted, .. }) if wanted == MAX_ALIGN * 2));
+    // A size past its classes is no exhaustion: no `Full` (the control of the loop above).
+    assert!(blaze_own::alloc_ref::Describe::refusal(&root).is_none());
     // What fits is still given.
     bytes.push(1);
     assert_eq!(bytes.as_slice(), [1]);

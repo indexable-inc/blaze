@@ -105,16 +105,6 @@ pub(crate) fn scalar<'t>(body: &'t str, key: &str) -> Option<&'t str> {
     Some(value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value))
 }
 
-pub(crate) fn hex32(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
 
 /// `target`'s pinned archive in the table `text` ([`blaze_pins::CLANG_JSON`]).
 pub fn clang_pin<'t>(text: &'t str, target: &'t str) -> Result<ClangPin<'t>, PinError<'t>> {
@@ -124,7 +114,9 @@ pub fn clang_pin<'t>(text: &'t str, target: &'t str) -> Result<ClangPin<'t>, Pin
     let (row, _) = object(targets, target, 0).ok_or(PinError::NoRow { target })?;
     let name = scalar(row, "name").ok_or(malformed("name"))?;
     let size = scalar(row, "size").and_then(|s| s.parse().ok()).ok_or(malformed("size"))?;
-    let sha256 = scalar(row, "sha256").and_then(hex32).ok_or(malformed("sha256"))?;
+    let sha256 = scalar(row, "sha256")
+        .and_then(|s| blaze_hex::decode_array::<32>(s.as_bytes()).ok())
+        .ok_or(malformed("sha256"))?;
     if !release.starts_with("https://") {
         return Err(malformed("release"));
     }
@@ -450,7 +442,7 @@ pub fn sysroot<'t>(text: &'t str, target: &'t str) -> Result<Sysroot, PinError<'
         None | Some("null") => Err(PinError::NoSysroot { target }),
         Some("macos-sdk") => Ok(Sysroot::MacosSdk),
         Some("linux-host") => Ok(Sysroot::LinuxHost),
-        Some(hex) => hex32(hex).map(|sha256| Sysroot::Pinned { sha256 }).ok_or(PinError::Malformed { target, field: "sysroots" }),
+        Some(hex) => blaze_hex::decode_array::<32>(hex.as_bytes()).ok().map(|sha256| Sysroot::Pinned { sha256 }).ok_or(PinError::Malformed { target, field: "sysroots" }),
     }
 }
 

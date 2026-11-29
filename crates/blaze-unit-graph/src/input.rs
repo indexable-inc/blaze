@@ -296,13 +296,12 @@ impl<'a> TargetDesc<'a> {
     }
 
     /// Whether `platform` holds here; a predicate that does not parse is an error naming it.
-    pub fn holds(&self, platform: &Platform<'_>, alloc: Alloc<'_>) -> Result<bool, blaze_cond::ParseError> {
+    pub fn holds(&self, platform: &Platform<'_>) -> Result<bool, blaze_cond::ParseError> {
         let predicate = match platform {
             Platform::Triple(triple) => return Ok(*triple == self.triple),
-            Platform::Cfg(predicate) => predicate,
+            Platform::Cfg(predicate) => predicate.as_str(),
         };
-        let expr = blaze_cond::cfg::parse(predicate, alloc)?;
-        Ok(expr.holds(|atom| self.has(atom.name, atom.value), alloc))
+        blaze_cond::cfg::holds(predicate, |atom| self.has(atom.name, atom.value))
     }
 }
 

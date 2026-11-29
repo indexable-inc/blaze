@@ -164,12 +164,15 @@ pub struct Inputs<'a> {
 
 const NONE: u32 = u32::MAX;
 
-/// FNV-1a over the words, then a final mix: the canonical key's hash (deterministic: rule 25).
+/// FNV-1a over the words (one step each, [`blaze_hash::Fnv1a64::word`]), then [`finish_mix`]:
+/// the canonical key's hash (deterministic: rule 25).
 pub fn hash_words(w: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &x in w {
-        h = (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    finish_mix(w.iter().fold(blaze_hash::Fnv1a64::new(), |h, &x| h.word(u64::from(x))).get())
+}
+
+/// The final mix of an FNV-1a state, so its low bits hold its high ones (`hash_words`, and
+/// `share::reads_digest`).
+pub(crate) fn finish_mix(mut h: u64) -> u64 {
     h ^= h >> 31;
     h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     h ^ (h >> 29)
@@ -399,21 +402,22 @@ mod tests {
         inputs.push_provisional(mk(a, 2, PathKind::ForcedAmbiguity));
         inputs.push_provisional(mk(a, 3, PathKind::Inductive));
 
-        let chain = |inp: &Inputs<'_>, id: u32| -> std::vec::Vec<(u32, PathKind)> {
-            let mut out = std::vec::Vec::new();
+        // At most the four pushed above: a fixed-capacity scratch, no allocation.
+        let chain = |inp: &Inputs<'_>, id: u32| -> blaze_own::FixedVec<(u32, PathKind), 4> {
+            let mut out = blaze_own::FixedVec::new();
             let mut at = inp.prov_head(id);
             while at != NONE {
                 let p = inp.prov[at as usize];
                 assert_eq!(p.input, id);
-                out.push((p.highest, p.path));
+                out.push((p.highest, p.path)).expect("at most the four provisional entries pushed");
                 at = inp.prov_next(at);
             }
             out
         };
 
-        assert_eq!(chain(&inputs, a), [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity), (3, PathKind::Inductive)]);
-        assert_eq!(chain(&inputs, b), [(3, PathKind::Unknown)]);
-        assert_eq!(chain(&inputs, c), []);
+        assert_eq!(chain(&inputs, a).as_slice(), [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity), (3, PathKind::Inductive)]);
+        assert_eq!(chain(&inputs, b).as_slice(), [(3, PathKind::Unknown)]);
+        assert_eq!(chain(&inputs, c).as_slice(), []);
 
         // No-op drop above max highest.
         inputs.drop_provisional(4);
@@ -421,8 +425,8 @@ mod tests {
 
         // Drop highest >= 3: b disappears, a keeps (1, 2) in FIFO order.
         inputs.drop_provisional(3);
-        assert_eq!(chain(&inputs, a), [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity)]);
-        assert_eq!(chain(&inputs, b), []);
+        assert_eq!(chain(&inputs, a).as_slice(), [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity)]);
+        assert_eq!(chain(&inputs, b).as_slice(), []);
 
         // Clear unlinks everything cleanly.
         inputs.clear_provisional();

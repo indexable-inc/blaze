@@ -2,13 +2,13 @@
 //! requests from every kind of page (the refusals and what they reveal), toggles from paired
 //! and unpaired pages, and the expiry rule over schedules of runs and streams.
 
-use std::alloc::Global;
 use std::collections::BTreeMap;
 
 use blaze_own::Vec as Own;
+use blaze_own::testing::TestHeap;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::{Fixed, Lap, base64url, harness, key, oracle};
+use super::{Fixed, base64url, harness, key, oracle};
 use crate::conn::Credit;
 use crate::feed::Item;
 use crate::frame::{self, Frame, Role};
@@ -83,7 +83,7 @@ struct Seen {
     local: std::vec::Vec<std::vec::Vec<u8>>,
 }
 
-fn take(out: &mut Out<Global>, seen: &mut Seen) {
+fn take(out: &mut Out<TestHeap>, seen: &mut Seen) {
     for effect in out.effects.iter() {
         match *effect {
             Effect::ToPage { page, span } => seen.pages.entry(page.0).or_default().extend_from_slice(out.get(span)),
@@ -105,16 +105,16 @@ fn status(response: &[u8]) -> u16 {
 }
 
 struct Rig {
-    viewer: Viewer<Global>,
-    out: Out<Global>,
+    viewer: Viewer<TestHeap>,
+    out: Out<TestHeap>,
     seen: Seen,
 }
 
 impl Rig {
     fn new(config: v::Config, random: u8, plant: Plant) -> Result<Rig, Broke> {
-        let mut viewer = Viewer::new_in(config, &[Key(KEY)], Nanos(0), &mut Fixed(random), Global).map_err(harness)?;
+        let mut viewer = Viewer::new_in(config, &[Key(KEY)], Nanos(0), &mut Fixed(random), TestHeap).map_err(harness)?;
         viewer.plant = plant;
-        Ok(Rig { viewer, out: Out::new_in(Global), seen: Seen::default() })
+        Ok(Rig { viewer, out: Out::new_in(TestHeap), seen: Seen::default() })
     }
 
     fn step(&mut self, event: Event<'_>) -> Result<(), Broke> {
@@ -156,7 +156,7 @@ fn flow(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     rig.ask(1, &request("GET", "/v1/events", &paired_headers(), b""), now)?;
     let page = PageId(1);
     let mut seq = 0u64;
-    let mut item = Own::new_in(Global);
+    let mut item = Own::new_in(TestHeap);
     for _ in 0..tape.range(1..600, "steps") {
         match tape.below(4, "step") {
             0 | 1 => {
@@ -209,14 +209,12 @@ fn flow(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 /// The invariant: the viewer bounds slow-page queues, checks origin and pairing keys before routing or toggling, and expires idle viewers without holding resources forever.
 #[test]
 fn a_slow_page_never_grows_the_viewer() {
-    let lap = Lap::new("viewer: a slow page");
-    check(Config::cases(1500), |tape| lap.case(flow(tape, Plant::None)));
+    check(Config::cases(1500), |tape| flow(tape, Plant::None));
 }
 
 #[test]
 fn the_oracle_catches_a_page_queue_past_its_bound() {
-    let lap = Lap::new("viewer: control, a page queue past its bound");
-    control(Config::cases(1500), Plant::None, Plant::IgnorePageQueue, "page queue", |tape, plant| lap.case(flow(tape, plant)));
+    control(Config::cases(1500), Plant::None, Plant::IgnorePageQueue, "page queue", |tape, plant| flow(tape, plant));
 }
 
 // ------------------------------------------------------------------ requests
@@ -339,14 +337,12 @@ fn requests(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
 #[test]
 fn refused_requests_get_their_status_and_learn_nothing() {
-    let lap = Lap::new("viewer: refused requests");
-    check(Config::cases(3000), |tape| lap.case(requests(tape, Plant::None)));
+    check(Config::cases(3000), |tape| requests(tape, Plant::None));
 }
 
 #[test]
 fn the_oracle_catches_a_route_before_the_origin_check() {
-    let lap = Lap::new("viewer: control, a route before the origin check");
-    control(Config::cases(3000), Plant::None, Plant::RouteBeforeOrigin, "answered", |tape, plant| lap.case(requests(tape, plant)));
+    control(Config::cases(3000), Plant::None, Plant::RouteBeforeOrigin, "answered", |tape, plant| requests(tape, plant));
 }
 
 // ------------------------------------------------------------------ toggles
@@ -358,7 +354,7 @@ fn toggles(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let slots: std::vec::Vec<u32> = (0..tape.below(5, "slots")).map(|s| s as u32 * 3).collect();
         let hooks = tape.below(8, "hooks") as u16;
         let on = tape.coin("on");
-        let mut body = Own::new_in(Global);
+        let mut body = Own::new_in(TestHeap);
         crate::cbor::array(&mut body, 6);
         crate::cbor::uint(&mut body, 1);
         crate::cbor::uint(&mut body, u64::from(run.pid));
@@ -386,8 +382,8 @@ fn toggles(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             continue;
         }
         oracle(status(&answer) == 202, || format!("a paired toggle was answered {}", status(&answer)))?;
-        let mut want = Own::new_in(Global);
-        let mut request = Own::new_in(Global);
+        let mut want = Own::new_in(TestHeap);
+        let mut request = Own::new_in(TestHeap);
         run_wire::toggle(&slots, hooks, on, &mut request);
         Frame::Request { bytes: &request }.write(&mut want);
         oracle(toggles.len() == 1 && toggles[0][..] == want[..], || {
@@ -399,14 +395,12 @@ fn toggles(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
 #[test]
 fn only_a_paired_page_toggles() {
-    let lap = Lap::new("viewer: only a paired page toggles");
-    check(Config::cases(1000), |tape| lap.case(toggles(tape, Plant::None)));
+    check(Config::cases(1000), |tape| toggles(tape, Plant::None));
 }
 
 #[test]
 fn the_oracle_catches_a_toggle_before_the_key_check() {
-    let lap = Lap::new("viewer: control, a toggle before the key check");
-    control(Config::cases(1000), Plant::None, Plant::ToggleBeforeKey, "unpaired page", |tape, plant| lap.case(toggles(tape, plant)));
+    control(Config::cases(1000), Plant::None, Plant::ToggleBeforeKey, "unpaired page", |tape, plant| toggles(tape, plant));
 }
 
 // ------------------------------------------------------------------ expiry
@@ -467,14 +461,12 @@ fn expiry(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
 #[test]
 fn the_viewer_expires_by_its_rule() {
-    let lap = Lap::new("viewer: expiry by its rule");
-    check(Config::cases(2000), |tape| lap.case(expiry(tape, Plant::None)));
+    check(Config::cases(2000), |tape| expiry(tape, Plant::None));
 }
 
 #[test]
 fn the_oracle_catches_a_page_that_holds_the_viewer_forever() {
-    let lap = Lap::new("viewer: control, a page that holds the viewer forever");
-    control(Config::cases(3000), Plant::None, Plant::PageHoldsForever, "outlived", |tape, plant| lap.case(expiry(tape, plant)));
+    control(Config::cases(3000), Plant::None, Plant::PageHoldsForever, "outlived", |tape, plant| expiry(tape, plant));
 }
 
 // ------------------------------------------------------------------ pairing
@@ -491,8 +483,7 @@ fn a_browser_pairs_once_through_a_local_confirm() {
     assert_eq!(r.uint().expect("version"), 1);
     let ticket: [u8; 16] = r.fixed().expect("ticket");
     let code: [u8; 8] = r.text(8, "code").expect("code").as_bytes().try_into().expect("8 bytes");
-    let hex: String = ticket.iter().map(|b| format!("{b:02x}")).collect();
-    let poll = format!("/v1/pair/{hex}");
+    let poll = format!("/v1/pair/{}", blaze_hex::Hex(&ticket));
     assert_eq!(status(&rig.ask(2, &request("GET", &poll, headers, b""), Nanos(1)).expect("poll")), 200);
     // Another user's command cannot confirm.
     rig.step(Event::Local { conn: LocalId(1), uid: UID + 1, ask: Ask::Confirm(crate::pairing::Code(code)), now: Nanos(2) })

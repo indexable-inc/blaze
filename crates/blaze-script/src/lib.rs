@@ -4,6 +4,8 @@
 //!
 //! - [`input`]: a script's one typed input (AGENTS.md rule scripts-take-typed-input), with the
 //!   refusals `tools/typed-input` gave, word for word.
+//! - [`json`]: JSON read and written by blaze-json over blaze-data's value, and the [`json!`]
+//!   macro.
 //! - [`pyjson`]: JSON written as Python's `json.dumps` writes it, so a generated file comes out
 //!   byte for byte as the Python script wrote it.
 //! - [`run`], [`git`], [`run_shown`], [`run_within`]: a program run, its output captured or
@@ -38,6 +40,7 @@ pub mod child;
 pub mod engine;
 pub mod finding;
 pub mod input;
+pub mod json;
 pub mod pyfmt;
 pub mod pyjson;
 pub mod pypath;
@@ -55,7 +58,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use serde_json::{self as json, Map, Value};
+pub use json::{Map, Put, Value};
 
 /// Ends the script as Python's `sys.exit(f"{script}: {message}")` does: the line on standard
 /// error, exit status 1.
@@ -170,7 +173,7 @@ pub fn expect(script: &str, holds: bool, what: &str) {
 /// What a program that ran left.
 #[derive(Debug, Clone)]
 pub struct Ran {
-    /// The exit status; -1 when a signal ended it.
+    /// The exit status; `-N` when signal N ended it ([`exit_code`]).
     pub status: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -201,11 +204,11 @@ pub fn run(argv: &[&str], cwd: &Path) -> Result<Ran, String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("{program} did not start in {}: {e}", cwd.display()))?;
-    Ok(Ran { status: done.status.code().unwrap_or(-1), stdout: done.stdout, stderr: done.stderr })
+    Ok(Ran { status: exit_code(done.status), stdout: done.stdout, stderr: done.stderr })
 }
 
 /// Runs `argv` in `cwd` with this process's standard input, output and error, as Python's
-/// `subprocess.run(argv, cwd=cwd)`: its exit status, -1 when a signal ended it.
+/// `subprocess.run(argv, cwd=cwd)`: its exit status, `-N` when signal N ended it.
 pub fn run_shown(argv: &[&str], cwd: &Path) -> Result<i32, String> {
     let (program, args) = argv.split_first().ok_or_else(|| "no program to run".to_owned())?;
     #[allow(clippy::disallowed_methods, reason = "as `run`: a script starts a program here; `cwd` is always given")]
@@ -215,7 +218,7 @@ pub fn run_shown(argv: &[&str], cwd: &Path) -> Result<i32, String> {
         .current_dir(cwd)
         .status()
         .map_err(|e| format!("{program} did not start in {}: {e}", cwd.display()))?;
-    Ok(status.code().unwrap_or(-1))
+    Ok(exit_code(status))
 }
 
 /// Runs `argv` in `cwd` as [`run`] does, killing it when it has not ended within `limit`, as
@@ -234,12 +237,12 @@ pub fn run_within(argv: &[&str], cwd: &Path, limit: Duration) -> Result<Option<R
         .map_err(|e| format!("{program} did not start in {}: {e}", cwd.display()))?;
     // Both pipes are drained while it runs, so a program that writes much never blocks on one.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
+        std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
             let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
+                pipe.read_to_end(&mut bytes)?;
             }
-            bytes
+            Ok(bytes)
         })
     };
     let stdout = drain(child.stdout.take().map(|it| Box::new(it) as Box<dyn Read + Send>));
@@ -254,13 +257,44 @@ pub fn run_within(argv: &[&str], cwd: &Path, limit: Duration) -> Result<Option<R
         }
     };
     let Some(status) = status else {
-        let _ = child.kill();
-        let _ = child.wait();
+        // A kill or a reap that fails may leave it running: said, never dropped.
+        child.kill().map_err(|e| format!("killing {program} at its deadline: {e}"))?;
+        child.wait().map_err(|e| format!("reaping {program} after killing it at its deadline: {e}"))?;
         return Ok(None);
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    Ok(Some(Ran { status: status.code().unwrap_or(-1), stdout, stderr }))
+    let stdout = joined(stdout, program, "standard output")?;
+    let stderr = joined(stderr, program, "standard error")?;
+    Ok(Some(Ran { status: exit_code(status), stdout, stderr }))
+}
+
+/// What a pipe's reader thread of `program` read of its `pipe`: all of it, or `Err` naming the
+/// pipe when the read failed or the reader panicked (never what it had read so far, as if it
+/// were all the program printed).
+fn joined(reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>, program: &str, pipe: &str) -> Result<Vec<u8>, String> {
+    match reader.join() {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(e)) => Err(format!("reading the {pipe} of {program}: {e}")),
+        Err(_) => Err(format!("the reader of the {pipe} of {program} panicked: what it printed is not all read")),
+    }
+}
+
+/// A program's exit status as Python's `returncode` gives it: its code, or `-N` when signal N
+/// ended it (a code is never negative on Unix, so the two do not meet).
+#[cfg(unix)]
+pub fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => code,
+        (None, Some(signal)) => -signal,
+        // Unix: a status that ended is a code or a signal (`ExitStatus::code`'s doc).
+        (None, None) => unreachable!("an exit status with neither a code nor a signal: {status:?}"),
+    }
+}
+
+/// [`exit_code`] where an exit status is always a code.
+#[cfg(not(unix))]
+pub fn exit_code(status: std::process::ExitStatus) -> i32 {
+    status.code().expect("an exit status off Unix is a code")
 }
 
 /// `git <args>` in `root`: its standard output, or `Err` with what it said when it failed.
@@ -347,6 +381,10 @@ mod tests {
         let started = Instant::now();
         assert!(run_within(&["sleep", "5"], here, Duration::from_millis(200)).unwrap().is_none());
         assert!(started.elapsed() < Duration::from_secs(4));
+        // A signal is named by its number, as Python's `returncode` (it was -1 for any).
+        let killed = run_within(&["sh", "-c", "kill -9 $$"], here, Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(killed.status, -9);
+        assert_eq!(run(&["sh", "-c", "kill -15 $$"], here).unwrap().status, -15);
     }
 
     #[test]

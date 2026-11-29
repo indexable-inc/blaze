@@ -126,22 +126,16 @@ impl fmt::Display for Error {
                 write!(f, "slot {} was reported published while {}: the driver is out of step", slot.0, state.name())
             }
             Error::NotFirst { slot, first, other } => {
-                write!(f, "slot {} was given record ", slot.0)?;
-                prefix(f, &other)?;
-                f.write_str(" while its first record ")?;
-                prefix(f, &first)?;
-                f.write_str(" is placed: a later tier is published through `Slots`")
+                write!(
+                    f,
+                    "slot {} was given record {} while its first record {} is placed: a later tier is published through `Slots`",
+                    slot.0,
+                    blaze_hex::Hex(&other.0[..4]),
+                    blaze_hex::Hex(&first.0[..4])
+                )
             }
         }
     }
-}
-
-/// A record key's first four bytes in hex: how an error names one.
-fn prefix(f: &mut fmt::Formatter<'_>, code: &CodeRef) -> fmt::Result {
-    for byte in &code.0[..4] {
-        write!(f, "{byte:02x}")?;
-    }
-    Ok(())
 }
 
 impl State {

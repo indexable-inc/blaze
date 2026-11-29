@@ -868,12 +868,12 @@ impl Adts for TestAdts<'_> {
         self.world.statics.iter().find(|(k, _)| *k == item).map(|&(_, s)| s)
     }
 
-    fn const_value(&self, item: ItemKey, _: &[PTy]) -> Option<&DataRecord<Global>> {
-        self.world.consts.iter().find(|(k, _)| *k == item).and_then(|(_, r)| r.as_ref())
+    fn const_record(&self, item: ItemKey, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
+        self.world.consts.iter().find(|(k, _)| *k == item).and_then(|(_, r)| r.as_ref()).map(|r| r as &dyn crate::data::DataRead)
     }
 
-    fn promoted_value(&self, _: ItemKey, borrow: ExprId, _: &[PTy]) -> Option<&DataRecord<Global>> {
-        self.world.promoted.iter().find(|(k, _)| *k == borrow).and_then(|(_, r)| r.as_ref())
+    fn promoted_record(&self, _: ItemKey, borrow: ExprId, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
+        self.world.promoted.iter().find(|(k, _)| *k == borrow).and_then(|(_, r)| r.as_ref()).map(|r| r as &dyn crate::data::DataRead)
     }
 
     fn const_fn_instance(&self, key: crate::InstanceKey, _: &mut PortableTys<'_>) -> Option<Instance> {
@@ -4519,6 +4519,7 @@ mod coroutine_held;
 mod coroutine_id_agree;
 #[cfg(target_arch = "aarch64")]
 mod coroutines_emit;
+mod become_refusals;
 mod never_reads;
 mod track_caller;
 mod do_defer;

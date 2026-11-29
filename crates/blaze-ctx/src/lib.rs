@@ -21,6 +21,9 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
+// The tests' own vectors are Rust's `alloc`; Rust's `std` stays for the test harness.
+#[cfg(test)]
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 

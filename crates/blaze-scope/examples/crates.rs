@@ -368,10 +368,6 @@ fn scopes_digest(c: &CrateNames<'static>) -> (ContentId, usize) {
     (ContentId::of("blaze crates example scopes digest 1", &bytes), modules.len())
 }
 
-fn hex8(id: ContentId) -> String {
-    id.0[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// `loc` of `c` as `shown/path.rs:line`.
 fn at(c: &CrateNames<'static>, loc: Loc) -> String {
     c.line_of(loc).map_or_else(|| format!("{}: file {} (not read)", c.name, loc.file), |(file, line)| format!("{}:{line}", file.shown))
@@ -1064,7 +1060,7 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
                     r.prefetch_edges
                 );
                 let (digest, scopes) = scopes_digest(c);
-                println!("names digest {}: {} over {scopes} scopes", c.name, hex8(digest));
+                println!("names digest {}: {} over {scopes} scopes", c.name, blaze_hex::Hex(&digest.0[..8]));
             }
         }
         last = Some(names);

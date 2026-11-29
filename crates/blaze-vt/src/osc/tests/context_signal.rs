@@ -1,7 +1,7 @@
 //! context_signal.zig's tests (OSC 3008).
 
 use super::*;
-use std::vec::Vec;
+use alloc::vec::Vec;
 
 fn ctx(s: &[u8]) -> ContextSignal<'_> {
     match p(s) {

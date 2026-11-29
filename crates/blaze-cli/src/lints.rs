@@ -47,10 +47,12 @@ use crate::work::Record;
 pub const LINT_BASE: u16 = 0x4C00;
 
 const UNIT_NAME_DOMAIN: &str = "blaze-cli lint unit name 1";
-/// 3: `variant-count`'s read is in a unit's source only when the rule runs ([`parts_in`]: the
-/// outline is handed the rule set); 2 held it whatever the rules; 2: a unit's source is its own
-/// text ([`Structural`]); 1 hashed its children's offsets.
-const UNIT_SOURCE_DOMAIN: &str = "blaze-cli lint unit source 3";
+/// 4: the marks' key is blaze-lint's `MarksKey` bytes (every lint level, `allow` and `warn`
+/// too, and a module declared in test code), where 3 hashed a `u128` of the denied rules and
+/// flags; 3: `variant-count`'s read is in a unit's source only when the rule runs ([`parts_in`]:
+/// the outline is handed the rule set); 2 held it whatever the rules; 2: a unit's source is its
+/// own text ([`Structural`]); 1 hashed its children's offsets.
+const UNIT_SOURCE_DOMAIN: &str = "blaze-cli lint unit source 4";
 /// The name of a file's ONE `Lint` task ([`file_lints_name`]).
 const FILE_LINTS_NAME_DOMAIN: &str = "blaze-cli lint file name 1";
 /// The source of a file's `Lint` part ([`file_part`]): its units' names and keys.
@@ -86,14 +88,37 @@ pub(crate) fn level_in(step: Step, marks: RootMarks, number: u16) -> Level {
     }
 }
 
+/// Where a file is linted: as its crate's root (its own top is all its marks), or as a module
+/// file under what the file declaring it gives it (blaze-lint `CrateMarks`: the crate root's
+/// lint levels and crate-wide marks, joined down the declaring modules, and whether a parent
+/// declared it in test code). The one value a driver must hand each file's outline and lint
+/// task for a crate root's `#![deny(blaze::..)]` to reach the crate's other files, and what
+/// their keys then hold ([`marks_in`]; the unit key has [`RootMarks::key`] of the result).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileIn {
+    /// The file is a crate target's root (`src/lib.rs`, a binary's, `tests/it.rs`).
+    CrateRoot,
+    /// A module file: what its declaring file's marks give it (`RootMarks::inherited`).
+    Module(blaze_lint::CrateMarks),
+}
+
+/// The marks a file lints under, `file_in` as [`FileIn`] says and its own `text`'s top.
+pub(crate) fn marks_in(file_in: FileIn, text: &str) -> RootMarks {
+    match file_in {
+        FileIn::CrateRoot => RootMarks::read(text),
+        FileIn::Module(given) => given.under(RootMarks::read(text)),
+    }
+}
+
 /// The marks a file lints under: its crate root's inner attributes (`#![blaze::sans_io]`,
-/// `#![blaze::driver]`, `#![deny(blaze::..)]`) joined with its own top's (a module file may be
-/// a core in a crate that is not). For the crate root itself both texts are the same file.
+/// `#![blaze::driver]`, the lint levels `#![allow|warn|deny|forbid(blaze::..)]`) joined with
+/// its own top's (a module file may be a core in a crate that is not; its own level overrides
+/// the root's but a `forbid`). For the crate root itself both texts are the same file.
 pub(crate) fn marks_of(crate_root_text: &str, text: &str) -> RootMarks {
     if core::ptr::eq(crate_root_text, text) {
-        return RootMarks::read(text);
+        return marks_in(FileIn::CrateRoot, text);
     }
-    RootMarks::read(crate_root_text).join(RootMarks::read(text))
+    marks_in(FileIn::Module(RootMarks::read(crate_root_text).inherited()), text)
 }
 
 /// Why the root manifest's lints could not be read: each names the key (rule 19).
@@ -327,7 +352,7 @@ impl UnitKey for Structural {
     fn source(units: &Units<'_>, at: usize, _text: &str, own: &OwnUnit<'_>, scope: Scope, marks: RootMarks, variants: Option<&Variants<'_>>) -> ContentId {
         let read = variants.and_then(|variants| variants.view().unit_key_own(geometry(units, at)));
         let mut h = Hasher::new(UNIT_SOURCE_DOMAIN);
-        h.update(&(own.text.len() as u32).to_le_bytes()).update(&scope.key().to_le_bytes()).update(&marks.key().to_le_bytes());
+        h.update(&(own.text.len() as u32).to_le_bytes()).update(&scope.key().to_le_bytes()).update(&marks.key().0);
         match read {
             Some(read) => h.update(&[1]).update(&read),
             None => h.update(&[0]),
@@ -355,7 +380,7 @@ impl UnitKey for ByOffsets {
         let plan = units.list[at];
         let own = &text.as_bytes()[plan.base as usize..plan.end as usize];
         let mut h = Hasher::new("blaze-cli lint unit source 1");
-        h.update(&(own.len() as u32).to_le_bytes()).update(&scope.key().to_le_bytes()).update(&marks.key().to_le_bytes());
+        h.update(&(own.len() as u32).to_le_bytes()).update(&scope.key().to_le_bytes()).update(&marks.key().0);
         if let Some(read) = variants.and_then(|variants| variants.unit_key(plan.base, plan.end - plan.base, units.holes_of(at))) {
             h.update(b"variant-count").update(&read);
         }
@@ -1546,7 +1571,38 @@ mod tests {
         // The marks are in the key: a unit of a marked file is not the unmarked one's.
         assert_ne!(marks.key(), marks_of("", module).key());
         // Same-slice fast path matches joining `RootMarks::read` with itself.
-        assert_eq!(marks_of(root, root), RootMarks::read(root).join(RootMarks::read(root)));
+        assert_eq!(marks_of(root, root), RootMarks::read(root).inherited().under(RootMarks::read(root)));
+    }
+
+    /// A crate root's lint levels are an input of every unit of its module files, and nothing
+    /// else of the root's text is: the unit's key (its `Lint` part's source, [`Structural`])
+    /// moves when the root's deny line does and stands when the root gains an item. Taking the
+    /// file's levels alone in blaze-lint's `RootMarks::join` flips the first two asserts; keying
+    /// by the root's text instead of `RootMarks::key` flips the third; keeping the root's file
+    /// marks in `RootMarks::inherited` flips the fourth.
+    /// Expected: "test lints::tests::the_root_levels_key_every_file_of_its_crate ... ok".
+    #[test]
+    fn the_root_levels_key_every_file_of_its_crate() {
+        let module = "use std::fs;\npub fn f() {}\n";
+        let path = "crates/c/src/m.rs";
+        let file = ContentId::of("lints root levels key test", path.as_bytes());
+        let alloc = blaze_own::testing::heap().alloc();
+        let outline = blaze_file_items::outline(module, blaze_surface::Edition::E2024, alloc);
+        let rules = Step::Strict.rules();
+        let keys = |root: &str| {
+            let mut parts = Vec::new_in(Global);
+            parts_in(&outline, module, path, file, marks_of(root, module), &rules, alloc, &mut parts).expect("lint parts");
+            parts.iter().map(|part| part.locate).collect::<std::vec::Vec<_>>()
+        };
+        let denied = "#![no_std]\n#![deny(blaze::std_use)]\n\nmod m;\n";
+        assert_ne!(keys(denied), keys("#![no_std]\n\nmod m;\n"), "the root's deny is an input of its module's units");
+        assert_ne!(keys(denied), keys("#![no_std]\n#![allow(blaze::std_use)]\n\nmod m;\n"));
+        assert_eq!(keys(denied), keys("//! Docs.\n#![no_std]\n#![deny(blaze::std_use)]\n\nmod m;\npub fn g() {}\n"), "the root's other text is not");
+        // The root's file mark is not inherited: no input of the module's units.
+        assert_eq!(keys(denied), keys("#![no_std]\n#![blaze::host_glue]\n#![deny(blaze::std_use)]\n\nmod m;\n"));
+        // What prints: the module's `std::` finding is an error under the root's deny.
+        assert_eq!(level_in(Step::Strict, marks_of(denied, module), number_of(Rule::Ambient)), Level::Error);
+        assert_eq!(level_in(Step::Strict, marks_in(FileIn::CrateRoot, module), number_of(Rule::Ambient)), Step::Strict.levels().of(Rule::Ambient));
     }
 
     #[test]

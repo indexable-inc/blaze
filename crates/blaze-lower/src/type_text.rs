@@ -60,7 +60,7 @@ pub fn lower_type_text<'a, 't>(
     cfg: &mut dyn Cfg,
     alloc: Alloc<'a>,
 ) -> Result<Lowered<'a, 't>, TypeTextRefused<'a, 't>> {
-    lower_type(text, edition, cfg, None, alloc)
+    lower_type(text, edition, cfg, None, None, alloc)
 }
 
 /// As [`lower_type_text`], with each macro call in the type expanded through `expand` and its
@@ -75,7 +75,29 @@ pub fn lower_type_text_expanding<'a, 't>(
     alloc: Alloc<'a>,
 ) -> Result<Lowered<'a, 't>, TypeTextRefused<'a, 't>> {
     expand.begin_body();
-    lower_type(text, edition, cfg, Some(expand), alloc)
+    lower_type(text, edition, cfg, Some(expand), None, alloc)
+}
+
+/// [`lower_type_text_expanding`] of a type that is a slice of the text of an item a macro
+/// wrote (`marks.text()`, the type's own text): each of its words keeps its mark beside the
+/// text, as [`crate::lower_body_expanding_marked`] keeps a body's (drive.md, "A token keeps
+/// its mark"). So a word the type passes to a macro call it holds keeps its mark through that
+/// call's expansion, and a path of the expansion made of such words resolves where the mark
+/// says ([`crate::View::mark_of_path`]). objc2 0.6's `define_class!` writes the field type
+/// `$crate::__fallback_if_not_set! { (<NSView as $crate::ClassType>::__SubclassingType) (..) }`
+/// in the calling crate; the item text spells both `$crate` as `crate`, their crate (objc2)
+/// in the marks alone. Lexed afresh with no marks, the expansion's `crate::ClassType` named the
+/// CALLING crate (blaze-shell), nothing was there, and the struct's head was refused ("a path
+/// did not resolve"): 2026-11-28, check-11, 1,322 heads behind it.
+pub fn lower_type_text_expanding_marked<'a, 't>(
+    marks: crate::mark_site::ItemMarks<'t>,
+    edition: Edition,
+    cfg: &mut dyn Cfg,
+    expand: &mut dyn Expand,
+    alloc: Alloc<'a>,
+) -> Result<Lowered<'a, 't>, TypeTextRefused<'a, 't>> {
+    expand.begin_body();
+    lower_type(marks.text(), edition, cfg, Some(expand), Some(marks), alloc)
 }
 
 fn lower_type<'a, 't>(
@@ -83,6 +105,7 @@ fn lower_type<'a, 't>(
     edition: Edition,
     cfg: &mut dyn Cfg,
     expand: Option<&mut dyn Expand>,
+    marks: Option<crate::mark_site::ItemMarks<'t>>,
     alloc: Alloc<'a>,
 ) -> Result<Lowered<'a, 't>, TypeTextRefused<'a, 't>> {
     assert!(u32::try_from(text.len()).is_ok(), "a type text of over 4 GiB: ranges are u32 pairs");
@@ -125,6 +148,9 @@ fn lower_type<'a, 't>(
         }
     }
     let mut m = Machine::new(text, Mode::Type, edition, cfg, None, alloc);
+    if let Some(marks) = marks {
+        m.mark_item(marks);
+    }
     match expand {
         Some(expand) => feed::feed_expanding(&mut m, &lexed, &output, 0, expand),
         None => feed::feed(&mut m, &lexed, &output, 0),

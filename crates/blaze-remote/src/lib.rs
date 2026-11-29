@@ -62,9 +62,10 @@
 //! plain store as it pulls from [`pull::Remote`] (its statement by [`Trusted::verifier`] of the
 //! namespace pulled, its bytes by the store) or by [`Trusted::prove`], which alone makes a
 //! [`pull::Proven`]. A shard head or block is checked once per client and cached by digest. A
-//! root is checked once per digest of its bytes. A key list is checked once a process. Counters
-//! ([`trust::checks`]) count every signature and digest checked, and every second check of one
-//! object; the simulation requires zero second checks.
+//! root is checked once per digest of its bytes. A key list is checked once a process. The
+//! reader's [`trust::Ledger`], a value handed last to every check, counts every signature and
+//! digest checked, and every second check of one object; the simulation requires zero second
+//! checks.
 //!
 //! # Trust
 //!
@@ -93,10 +94,26 @@
 //! ([`settings::Settings::contacts`] is `None`, and a test checks that the fake bucket saw zero
 //! requests). An organisation's namespace is opt-in, by naming it.
 
+//!
+//! # Memory and `std`
+//!
+//! The crate is `#![no_std]`. Every owning value is blaze-own's, in an allocator its caller
+//! names (`alloc: Alloc<'_>`, or the `SharedAlloc` a value that crosses threads is held in);
+//! nothing is in the global heap. `std` is named, by path, only in the drivers that do the IO
+//! the machines ask for, all under `sign` or `bucket`: [`settings`] and [`cmd`] (the files a
+//! command reads and writes), [`http`] and [`http3`] (blaze-http's drivers, on blaze-core's
+//! effects, whose payloads are std's until those take a named allocator); and in tests. The
+//! binary's read path (`read`, a folder origin, no `sign`) names no `std` at all.
+
+#![no_std]
 #![deny(unsafe_code)]
 #![feature(allocator_api, btreemap_alloc, register_tool, custom_inner_attributes)]
 // `#![blaze::sans_io]` in each core module; inert under rustc.
 #![register_tool(blaze)]
+
+// The drivers' (above) and the tests'; the read path never names it.
+#[cfg(any(feature = "sign", test))]
+extern crate std;
 
 pub mod bucket;
 pub mod bundle;
@@ -138,7 +155,7 @@ mod http3_tests;
 #[cfg(all(test, feature = "sign"))]
 mod tests;
 
-pub use bucket::{Bucket, Failure, Machine, Step, drive};
+pub use bucket::{Bucket, Failure, Machine, Misuse, Step, drive::drive};
 #[cfg(feature = "sign")]
 pub use trust::Signer;
 pub use trust::{PublicKey, Refusal, Trusted, Why};
@@ -175,9 +192,11 @@ pub enum Plant {
     PrivateAdmitted,
 }
 
+// Test only, and still a thread-local switch: the move to the plant seam
+// (`blaze_own::planted`, a `P: Planted<Plant>` parameter, D165) is its own piece.
 #[cfg(test)]
-thread_local! {
-    pub(crate) static PLANT: std::cell::Cell<Plant> = const { std::cell::Cell::new(Plant::None) };
+std::thread_local! {
+    pub(crate) static PLANT: core::cell::Cell<Plant> = const { core::cell::Cell::new(Plant::None) };
 }
 
 /// Whether `plant` is planted: only ever in this crate's tests.

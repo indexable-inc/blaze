@@ -336,6 +336,8 @@ pub fn file_impl_rows_chunk<'n, A: core::alloc::Allocator + Copy, S: NamesSource
     let mut named: blaze_own::Vec<CrateItemKey, A> = blaze_own::Vec::new_in(alloc);
     let mut no_checker_type = 0u32;
     let mut failed: Option<TablesError> = None;
+    // The filing's scratch in the chunk's own allocator.
+    let scratch = blaze_own::Erased::new(alloc);
     let counts = file_rows(names, krate, rows, &mut |filing| {
         if failed.is_some() {
             return;
@@ -357,7 +359,7 @@ pub fn file_impl_rows_chunk<'n, A: core::alloc::Allocator + Copy, S: NamesSource
             Ok(None) => no_checker_type += 1,
             Err(error) => failed = Some(error),
         }
-    });
+    }, scratch.handle());
     if let Some(error) = failed {
         return Err(error);
     }

@@ -6,7 +6,7 @@
 //!   `Text`/`Binary` messages, permits interleaved control frames per RFC 6455 §5.4, validates
 //!   UTF-8 on `Text` and `Close` reasons, and enforces [`WsLimits`] before allocating payloads.
 //! - Computes the RFC 6455 §1.3 `Sec-WebSocket-Accept` header via [`accept_key`] using a
-//!   self-contained pure-core SHA-1 and `blaze_base64::STANDARD`.
+//!   `blaze_sha1` and `blaze_base64::STANDARD`.
 //! - Zero `unsafe`, zero integer `as` casts, zero `.clone()`, zero panicking slice indexing.
 
 use core::alloc::Allocator;
@@ -703,140 +703,15 @@ fn decode_close_payload<A: Allocator + Copy>(
 /// `Base64(SHA-1(client_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`.
 #[must_use]
 pub fn accept_key(client_key: &str) -> [u8; 28] {
-    let mut sha1 = Sha1::new();
+    let mut sha1 = blaze_sha1::Sha1::new();
     sha1.update(client_key.as_bytes());
     sha1.update(WS_ACCEPT_GUID);
-    let digest = sha1.finalize();
+    let digest = sha1.finish();
     let mut out = [0u8; 28];
     let Ok(_) = blaze_base64::STANDARD.encode_into(&digest, &mut out) else {
         return out;
     };
     out
-}
-
-/// Pure-core FIPS 180-4 SHA-1 used solely for the RFC 6455 §1.3 WebSocket handshake.
-struct Sha1 {
-    state: [u32; 5],
-    block: [u8; 64],
-    block_len: usize,
-    total_bytes: u64,
-}
-
-impl Sha1 {
-    const fn new() -> Self {
-        Self {
-            state: [
-                0x6745_2301,
-                0xEFCD_AB89,
-                0x98BA_DCFE,
-                0x1032_5476,
-                0xC3D2_E1F0,
-            ],
-            block: [0; 64],
-            block_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        let len_u64 = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        self.total_bytes = self.total_bytes.wrapping_add(len_u64);
-        for &b in data {
-            if let Some(slot) = self.block.get_mut(self.block_len) {
-                *slot = b;
-            }
-            self.block_len += 1;
-            if self.block_len == 64 {
-                self.compress();
-                self.block_len = 0;
-            }
-        }
-    }
-
-    fn compress(&mut self) {
-        let mut w = [0u32; 80];
-        for (i, chunk) in self.block.chunks_exact(4).enumerate() {
-            if let (Ok(arr), Some(slot)) = (<[u8; 4]>::try_from(chunk), w.get_mut(i)) {
-                *slot = u32::from_be_bytes(arr);
-            }
-        }
-        let mut i = 16usize;
-        while i < 80 {
-            let v = w.get(i - 3).copied().unwrap_or(0)
-                ^ w.get(i - 8).copied().unwrap_or(0)
-                ^ w.get(i - 14).copied().unwrap_or(0)
-                ^ w.get(i - 16).copied().unwrap_or(0);
-            if let Some(slot) = w.get_mut(i) {
-                *slot = v.rotate_left(1);
-            }
-            i += 1;
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e] = self.state;
-        for (round, &wi) in w.iter().enumerate() {
-            let (f, k) = if round < 20 {
-                ((b & c) | ((!b) & d), 0x5A82_7999u32)
-            } else if round < 40 {
-                (b ^ c ^ d, 0x6ED9_EBA1u32)
-            } else if round < 60 {
-                ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32)
-            } else {
-                (b ^ c ^ d, 0xCA62_C1D6u32)
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-
-        let [h0, h1, h2, h3, h4] = self.state;
-        self.state = [
-            h0.wrapping_add(a),
-            h1.wrapping_add(b),
-            h2.wrapping_add(c),
-            h3.wrapping_add(d),
-            h4.wrapping_add(e),
-        ];
-    }
-
-    fn finalize(mut self) -> [u8; 20] {
-        let total_bits = self.total_bytes.wrapping_mul(8);
-
-        if let Some(slot) = self.block.get_mut(self.block_len) {
-            *slot = 0x80;
-        }
-        self.block_len += 1;
-
-        if self.block_len > 56 {
-            if let Some(tail) = self.block.get_mut(self.block_len..64) {
-                tail.fill(0);
-            }
-            self.compress();
-            self.block_len = 0;
-        }
-        if let Some(pad) = self.block.get_mut(self.block_len..56) {
-            pad.fill(0);
-        }
-        if let Some(len_slot) = self.block.get_mut(56..64) {
-            len_slot.copy_from_slice(&total_bits.to_be_bytes());
-        }
-        self.compress();
-
-        let mut digest = [0u8; 20];
-        for (i, word) in self.state.iter().enumerate() {
-            if let Some(dst) = digest.get_mut(i * 4..i * 4 + 4) {
-                dst.copy_from_slice(&word.to_be_bytes());
-            }
-        }
-        digest
-    }
 }
 
 #[cfg(test)]

@@ -83,6 +83,9 @@ pub struct CTasksSetting<'s> {
     /// Optional split Linux libc runtime library directory (NixOS `<glibc-runtime>/lib`) mounted
     /// read-only and passed via `LDFLAGS` for process-tree linking under Landlock.
     pub sdk_lib: Option<Laid<'s>>,
+    /// Optional host-architecture GCC runtime directory on FHS Linux (`<sdk>/lib/gcc/<triple>/<ver>`)
+    /// mounted read-only and passed via `--gcc-install-dir`/`-B`/`-L` so `clang++` links `libstdc++`.
+    pub sdk_gcc_lib: Option<Laid<'s>>,
     /// Optional resolved ELF dynamic linker path (e.g. `<glibc-runtime>/lib/ld-linux-aarch64.so.1`)
     /// passed as `-Wl,--dynamic-linker=<path>` when process-tree steps link executables on NixOS.
     pub sdk_dynamic_linker: Option<&'s str>,
@@ -259,7 +262,7 @@ pub fn run_tasks<'a, 'b>(
     for job in jobs.iter() {
         wanted[job.state as usize] = true;
     }
-    let record = hex(&outputs.crate_digest().0, alloc);
+    let record = blaze_hex::encode_in(&outputs.crate_digest().0, alloc);
     let mut folders: AVec<'a, AString<'a>> = Vec::with_capacity_in(states, alloc);
     for (state, &wanted) in wanted.iter().enumerate() {
         let mut folder = String::new_in(alloc);
@@ -386,17 +389,6 @@ fn lay_state<'a>(outputs: &OutputsRef<'_>, state: u32, folder: &str, alloc: Allo
         done.map_err(|e| words(&format!("{path}: {e}")))?;
     }
     Ok(())
-}
-
-/// `bytes` in lower-case hex.
-fn hex<'a>(bytes: &[u8], alloc: Alloc<'a>) -> AString<'a> {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity_in(bytes.len() * 2, alloc);
-    for byte in bytes {
-        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(DIGITS[usize::from(byte & 15)]));
-    }
-    out
 }
 
 /// `n` in decimal, written into `buf`.
@@ -835,6 +827,9 @@ impl ShelfTree<'_> {
         if let Some(lib) = self.setting.sdk_lib {
             push_unique(&mut out, lib.host, lib.digest);
         }
+        if let Some(gcc_lib) = self.setting.sdk_gcc_lib {
+            push_unique(&mut out, gcc_lib.host, gcc_lib.digest);
+        }
         for rpath in self.setting.sdk_rpaths {
             push_unique(&mut out, rpath.host, rpath.digest);
         }
@@ -862,7 +857,7 @@ impl TreeRunner for ShelfTree<'_> {
         let fail = |parts: &[&str]| refused_words(parts, alloc);
 
         // 1. The tree's folder made anew, the state laid as its `out`, its own `tmp`.
-        let named = hex(&key.0, alloc);
+        let named = blaze_hex::encode_in(&key.0, alloc);
         let folder = joined(&[setting.work, "/trees/", named.as_str()], alloc);
         let out = joined(&[folder.as_str(), "/out"], alloc);
         let tmp = joined(&[folder.as_str(), "/tmp"], alloc);
@@ -890,6 +885,9 @@ impl TreeRunner for ShelfTree<'_> {
         }
         if let Some(lib) = setting.sdk_lib {
             pairs.push((lib.guest, lib.host));
+        }
+        if let Some(gcc_lib) = setting.sdk_gcc_lib {
+            pairs.push((gcc_lib.guest, gcc_lib.host));
         }
         for rpath in setting.sdk_rpaths {
             pairs.push((rpath.guest, rpath.host));
@@ -928,7 +926,7 @@ impl TreeRunner for ShelfTree<'_> {
             && folder.as_str().bytes().any(|b| b.is_ascii_whitespace())
         {
             let work_digest = blaze_sha256::digest(setting.work.as_bytes());
-            let work_hex = hex(&work_digest, alloc);
+            let work_hex = blaze_hex::encode_in(&work_digest, alloc);
             let work_tag = work_hex.as_str().get(..12).unwrap_or(work_hex.as_str());
             let short = named.as_str().get(..16).unwrap_or(named.as_str());
             let leaf = joined(&["blaze-tree-cfg-", work_tag, "-", short], alloc);
@@ -962,7 +960,7 @@ impl TreeRunner for ShelfTree<'_> {
             }
             let link = LinuxClangLink {
                 lib_dir: setting.sdk_lib.map(|l| l.host),
-                gcc_lib_dir: None,
+                gcc_lib_dir: setting.sdk_gcc_lib.map(|g| g.host),
                 dynamic_linker: setting.sdk_dynamic_linker,
                 rpaths: rpath_hosts.as_slice(),
                 ld_lld: ld_lld_path.as_deref(),
@@ -1442,6 +1440,7 @@ mod tree_spelling_tests {
         let sdk = Laid { name: "sdk", guest: "/sdk", host: "/nix/store/a-glibc-dev", digest: [1; 32] };
         let sdk_extra = Laid { name: "sdk-headers", guest: "/sdk-headers", host: "/nix/store/b-linux-headers", digest: [2; 32] };
         let sdk_lib = Laid { name: "sdk-lib", guest: "/sdk-lib", host: "/nix/store/c-glibc/lib", digest: [3; 32] };
+        let sdk_gcc_lib = Laid { name: "sdk-gcc", guest: "/sdk-gcc", host: "/usr/lib/gcc/aarch64-linux-gnu/13", digest: [10; 32] };
         let extra_unique = Laid { name: "sdk-rpath", guest: "/sdk-rpath", host: "/nix/store/d-extra/lib", digest: [4; 32] };
         let shelf = Laid { name: "shelf", guest: "/toolchain/clang", host: "/h/shelf", digest: [5; 32] };
         let pkg = Laid { name: "pkg", guest: "/package", host: "/h/pkg", digest: [6; 32] };
@@ -1459,6 +1458,7 @@ mod tree_spelling_tests {
             sdk,
             sdk_extra: Some(sdk_extra),
             sdk_lib: Some(sdk_lib),
+            sdk_gcc_lib: Some(sdk_gcc_lib),
             sdk_dynamic_linker: Some("/nix/store/c-glibc/lib/ld-linux-aarch64.so.1"),
             sdk_rpaths: &rpaths,
             sysroot: Sysroot::LinuxHost,
@@ -1481,8 +1481,8 @@ mod tree_spelling_tests {
         let hosts: std::vec::Vec<&str> = read_roots.iter().map(|(h, _)| *h).collect();
         assert_eq!(
             hosts,
-            std::vec![pkg.host, sdk.host, sdk_extra.host, sdk_lib.host, extra_unique.host, shelf.host],
-            "duplicate SDK/rpath roots must be deduplicated cleanly"
+            std::vec![pkg.host, sdk.host, sdk_extra.host, sdk_lib.host, sdk_gcc_lib.host, extra_unique.host, shelf.host],
+            "duplicate SDK/rpath roots must be deduplicated cleanly while preserving sdk_gcc_lib"
         );
 
         // Verify `blaze_roots::Mounts::new` accepts the exact roots/mounts built from `read_roots`.

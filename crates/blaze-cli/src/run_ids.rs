@@ -98,6 +98,7 @@ use blaze_drive::key::ABSENT;
 use blaze_drive::record::{Stored, open};
 use blaze_drive::view::{UnitView, ViewKey, at_view};
 use blaze_drive::{Cell, Key, Kind, Name, Tool, WireError};
+use blaze_hex::Hex;
 use blaze_id::CrateItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::body_ids::{BodyId, BodyIds, Read};
@@ -1789,19 +1790,17 @@ pub(crate) struct NoRow {
 
 impl fmt::Display for NoRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hex = |f: &mut fmt::Formatter<'_>, prefix: &[u8; 8]| prefix.iter().try_for_each(|byte| write!(f, "{byte:02x}"));
         write!(f, "the table holds {} workspace crate row(s) (", self.workspace)?;
         for (i, prefix) in self.crates[..usize::from(self.named)].iter().enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }
-            hex(f, prefix)?;
+            write!(f, "{}", Hex(prefix))?;
         }
         if self.workspace > u32::from(self.named) {
             write!(f, ", and {} more", self.workspace - u32::from(self.named))?;
         }
-        f.write_str("); the called prefix ")?;
-        hex(f, &self.called)?;
+        write!(f, "); the called prefix {}", Hex(&self.called))?;
         match (self.called_held, self.under_called) {
             (false, _) => f.write_str(" is none of them")?,
             (true, 0) => f.write_str(" is one of them, with no body row: no check covered that unit (no row at this unit's view, D191)")?,
@@ -1842,8 +1841,9 @@ pub(crate) enum RunIdsError<'n> {
     /// The engine's answer holds no row, or an unreadable one, for the `BodyCheck` `check`:
     /// `what` says which.
     EngineBody { check: Name, what: &'static str },
-    /// The engine's stored answer could not be read for `name`: `what`.
-    EngineAnswer { name: Name, what: &'static str },
+    /// The engine's stored answer could not be read for `name`: `why`, its own refusal (a page
+    /// that did not read or verify, a row that does not decode; engine_run_answer.rs).
+    EngineAnswer { name: Name, why: blaze_engine::last::LastError },
     /// The table record's bytes are not a table of this form.
     Table(TableError),
     /// Two digests of one fact today: a row carried from the last answer's table read a fact
@@ -1883,8 +1883,7 @@ impl fmt::Display for RunIdsError<'_> {
         let rule = "(blaze-cli run_ids.rs `RunIds::new`)";
         match self {
             RunIdsError::PrefixClash { first, second, prefix } => {
-                write!(f, "crates `{first}` and `{second}` begin with one key prefix ")?;
-                prefix.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+                write!(f, "crates `{first}` and `{second}` begin with one key prefix {}", Hex(prefix))?;
                 write!(f, ", so a checker key cannot say which crate it is of (rule 21) {rule}")
             }
             RunIdsError::Unplaced { krate, why } => write!(f, "crate `{krate}` has no grain for `blaze run`'s keys: {why} {rule}"),
@@ -1898,7 +1897,7 @@ impl fmt::Display for RunIdsError<'_> {
             RunIdsError::NotABodyCheck { item, name } => write!(f, "the body {:#034x} is named by {name}, which is no `BodyCheck` and no head task's `Signature` {rule}", item.0),
             RunIdsError::TodayUnsorted { at } => write!(f, "today's facts are not sorted by name, one each, at row {at} {rule}"),
             RunIdsError::EngineBody { check, what } => write!(f, "the engine's answer, for the body check {check}: {what} (blaze-cli engine_run_answer.rs `EngineAnswer::body`)"),
-            RunIdsError::EngineAnswer { name, what } => write!(f, "the engine's stored answer, reading {name}: {what} (blaze-cli engine_run_answer.rs)"),
+            RunIdsError::EngineAnswer { name, why } => write!(f, "the engine's stored answer, reading {name}: {why} (blaze-cli engine_run_answer.rs)"),
             RunIdsError::Table(error) => write!(f, "the body id table: {error}"),
             RunIdsError::TwoDigests { fact } => write!(
                 f,
@@ -1916,11 +1915,7 @@ impl fmt::Display for RunIdsError<'_> {
             ),
             RunIdsError::TooManyWalked { most } => write!(f, "the walk crossed more than {most} records (blaze-cli run_ids.rs `workspace_of`)"),
             RunIdsError::ViewOfAnotherUnit { check, unit, covered } => {
-                let hex = |f: &mut fmt::Formatter<'_>, prefix: &[u8; 8]| prefix.iter().try_for_each(|b| write!(f, "{b:02x}"));
-                write!(f, "the row of {check}, a body at the view of the unit ")?;
-                hex(f, unit)?;
-                f.write_str(", covers a key of the crate ")?;
-                hex(f, covered)?;
+                write!(f, "the row of {check}, a body at the view of the unit {}, covers a key of the crate {}", Hex(unit), Hex(covered))?;
                 f.write_str(": it was checked under another unit, whose keys this unit's calls never name (D191; blaze-cli run_ids.rs `workspace_of`)")
             }
             RunIdsError::UnitRootOutside { krate, root } => {

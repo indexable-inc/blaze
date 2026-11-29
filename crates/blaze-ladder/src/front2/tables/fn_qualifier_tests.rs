@@ -28,7 +28,7 @@ fn facts(app: &'static str) -> (FnQualifiers, FnKind, ContentId) {
     let Head::Fn { head, .. } = head_record::decode(entry.record, Some(text), &tys, a()).expect("decode f") else {
         panic!("f is a function")
     };
-    let index = Index::from_source(names, &[]).unwrap_or_else(|_| panic!("no duplicate lang item"));
+    let index = Index::from_source_in(names, &[], a()).unwrap_or_else(|_| panic!("no duplicate lang item"));
     let count = names.head_lowerings().expect("each record reader counts its lowerings");
     let before = count.total();
     let result = (head.qualifiers, head.const_call(names, &index), frozen.meaning());

@@ -1,5 +1,5 @@
 //! The folders above the start folder (std.md, "Folders above the start folder"):
-//! `Fs::ancestors` gives exactly the granted ones, nearest first, each reading what the world
+//! `Fs::ancestors_in` gives exactly the granted ones, nearest first, each reading what the world
 //! put there; a walk up finds the nearest `Cargo.toml`; a step past the granted top and a name
 //! that walks back down into the start are typed refusals. That no write reaches them is the
 //! types' (refusals/ancestor_read_only.rs, refusals/ancestor_made_by_fs.rs).
@@ -68,7 +68,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let fs = need_fs(&io)?;
     let cx = root(&io);
     let granted = plan.manifests.len().min(usize::from(plan.top));
-    let ancestors = fs.ancestors(&cx).map_err(|e| format!("ancestors: {e}"))?;
+    let ancestors = fs.ancestors_in(&cx, cx.frame()).map_err(|e| format!("ancestors: {e}"))?;
     if ancestors.len() != granted {
         return Err(format!("{} folders above were given, {granted} granted", ancestors.len()));
     }
@@ -123,7 +123,7 @@ fn a_walk_up_finds_the_manifest_two_folders_above() {
     let io = simulated(&[false, true, true], u8::MAX, 1, Plant::None);
     let fs = need_fs(&io).expect("the file tree");
     let cx = root(&io);
-    let ancestors = fs.ancestors(&cx).expect("the folders above");
+    let ancestors = fs.ancestors_in(&cx, cx.frame()).expect("the folders above");
     let found = ancestors
         .iter()
         .find(|it| it.stat(&cx, &path("Cargo.toml")).expect("a stat").is_some())
@@ -145,9 +145,9 @@ fn a_step_past_the_top_and_one_back_down_are_refused() {
     let cx = root(&io);
     let error = fs.ancestor(&cx, 2).expect_err("past the top");
     assert_eq!(error.kind, AncestorKind::Refused(AboveRefused::PastTop { up: 2, depth: 1 }));
-    assert_eq!(error.path, "../..");
+    assert_eq!(error.path.to_string(), "../..");
     let one = fs.ancestor(&cx, 1).expect("one up");
     let error = one.stat(&cx, &path("level1/src/lib.rs")).expect_err("back into the start");
     assert!(matches!(error.kind, AncestorKind::Refused(AboveRefused::IntoStart { up: 1, .. })), "{error}");
-    assert_eq!(error.path, "../level1/src/lib.rs");
+    assert_eq!(error.path.to_string(), "../level1/src/lib.rs");
 }

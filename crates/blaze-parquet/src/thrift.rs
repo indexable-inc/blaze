@@ -32,15 +32,14 @@ pub(crate) const STRUCT: u8 = 12;
 /// How deep structs and lists may nest in what is read: Parquet's footer nests five deep.
 pub(crate) const DEPTH: u32 = 32;
 
-/// Zigzag and LEB128 are blaze-kit's `codec`; an `i32` zigzags as the `i64` it widens to.
+/// Zigzag is blaze-kit's `codec`, LEB128 is blaze-leb128; an `i32` zigzags as the `i64` it
+/// widens to.
 pub(crate) use blaze_kit::codec::zigzag;
 
-/// `value` as LEB128 (blaze-kit's `codec`), panicking on a refused allocation as `Vec::push`
-/// does.
+/// `value` as LEB128 (blaze-leb128, the one home), panicking on a refused allocation as
+/// `Vec::push` does.
 pub(crate) fn varint<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
-    if let Err(failure) = blaze_kit::codec::write_uleb128(value, out) {
-        panic!("blaze_parquet: a thrift varint: {failure}");
-    }
+    blaze_leb128::write_u64_in(out, value);
 }
 
 /// A struct being written: its fields' headers say each id's delta from the last.
@@ -197,10 +196,10 @@ impl<'a> In<'a> {
         Ok(byte)
     }
 
-    /// A LEB128 value (blaze-kit's `codec`); an overlong one is named at its first byte.
+    /// A LEB128 value (blaze-leb128, the one home); an overlong one is named at its first byte.
     pub(crate) fn varint(&mut self) -> Result<u64, ParquetError> {
-        blaze_kit::codec::read_uleb128(self.bytes, &mut self.at, 0).map_err(|error| match error {
-            blaze_kit::codec::CodecError::Truncated { .. } => ParquetError::Truncated { what: "thrift", at: self.bytes.len() },
+        blaze_leb128::read_u64(self.bytes, &mut self.at).map_err(|error| match error {
+            blaze_leb128::LebError::Truncated => ParquetError::Truncated { what: "thrift", at: self.bytes.len() },
             _ => self.bad("a varint past 64 bits"),
         })
     }

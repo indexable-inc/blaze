@@ -8,7 +8,9 @@
 //! Each number is the best of seven timed runs of about 20 ms each, hot in cache: the cost of the
 //! compute, not of memory.
 
-use std::{hint::black_box, time::Instant};
+use core::hint::black_box;
+// The clock: the example cannot run on bstd (bstd's facade depends on this crate: two copies).
+use std::time::Instant;
 
 const SIZES: &[usize] = &[16, 64, 256, 1024, 2048, 3072, 4096, 8192, 65536, 16 << 20];
 
@@ -156,7 +158,7 @@ fn main() {
 /// - streaming: MB/s of a hasher fed small pieces, ours against the official crate's;
 /// - many: M inputs a second of `many_checked_on` at each degree.
 mod engines {
-    use std::hint::black_box;
+    use core::hint::black_box;
 
     use blaze_blake3::{Degree, Engine, EngineOpts, Hasher, Isa, Mode, Pair, Single};
 
@@ -417,7 +419,7 @@ mod reference {
     fn words(block: &[u8]) -> [u32; 16] {
         let mut padded = [0u8; 64];
         padded[..block.len()].copy_from_slice(block);
-        std::array::from_fn(|w| u32::from_le_bytes(padded[4 * w..4 * w + 4].try_into().unwrap()))
+        core::array::from_fn(|w| u32::from_le_bytes(padded[4 * w..4 * w + 4].try_into().unwrap()))
     }
 
     /// A node not yet compressed: chaining value in, block, counter, length, flags.
@@ -425,7 +427,7 @@ mod reference {
 
     fn cv(node: &Node) -> [u32; 8] {
         let out = compress(&node.0, &node.1, node.2, node.3, node.4);
-        std::array::from_fn(|w| out[w])
+        core::array::from_fn(|w| out[w])
     }
 
     fn node(input: &[u8], counter: u64) -> Node {
@@ -435,7 +437,7 @@ mod reference {
             for b in 0..blocks - 1 {
                 let flags = if b == 0 { CHUNK_START } else { 0 };
                 let out = compress(&cv, &words(&input[64 * b..64 * b + 64]), counter, 64, flags);
-                cv = std::array::from_fn(|w| out[w]);
+                cv = core::array::from_fn(|w| out[w]);
             }
             let last = &input[64 * (blocks - 1)..];
             let start = if blocks == 1 { CHUNK_START } else { 0 };
@@ -445,14 +447,14 @@ mod reference {
         let left_chunks = 1usize << (usize::BITS - 1 - (chunks - 1).leading_zeros());
         let left = cv(&node(&input[..left_chunks * 1024], counter));
         let right = cv(&node(&input[left_chunks * 1024..], counter + left_chunks as u64));
-        let block = std::array::from_fn(|w| if w < 8 { left[w] } else { right[w - 8] });
+        let block = core::array::from_fn(|w| if w < 8 { left[w] } else { right[w - 8] });
         (IV, block, 0, 64, PARENT)
     }
 
     pub(crate) fn hash(input: &[u8]) -> [u8; 32] {
         let root = node(input, 0);
         let out = compress(&root.0, &root.1, 0, root.3, root.4 | ROOT);
-        std::array::from_fn(|b| (out[b / 4] >> (8 * (b % 4))) as u8)
+        core::array::from_fn(|b| (out[b / 4] >> (8 * (b % 4))) as u8)
     }
 
     pub(crate) fn check() {
@@ -482,9 +484,10 @@ mod sha {
     impl Hardware {
         #[cfg(target_arch = "aarch64")]
         pub(crate) fn detect() -> Hardware {
+            use blaze_blake3::cpu;
             Hardware {
-                sha256: std::arch::is_aarch64_feature_detected!("sha2").then_some(Sha256Token(())),
-                sha512: std::arch::is_aarch64_feature_detected!("sha3").then_some(Sha512Token(())),
+                sha256: cpu::has(cpu::Feature::Sha2).then_some(Sha256Token(())),
+                sha512: cpu::has(cpu::Feature::Sha3).then_some(Sha512Token(())),
             }
         }
 
@@ -554,7 +557,7 @@ mod sha {
     pub(crate) fn sha256(token: Sha256Token, input: &[u8]) -> [u8; 32] {
         let mut state = H256;
         padded::<64, 8>(input, |blocks| imp::blocks256(token, &mut state, blocks));
-        std::array::from_fn(|b| state[b / 4].to_be_bytes()[b % 4])
+        core::array::from_fn(|b| state[b / 4].to_be_bytes()[b % 4])
     }
 
     /// SHA-256 of four messages of one length, their blocks run together so the four streams'
@@ -573,18 +576,18 @@ mod sha {
         let mut states = [H256; 4];
         imp::blocks256_x4(token, &mut states, inputs.map(|input| &input[..whole]));
         imp::blocks256_x4(token, &mut states, [0, 1, 2, 3].map(|k| &tails[k][..tail_len]));
-        states.map(|state| std::array::from_fn(|b| state[b / 4].to_be_bytes()[b % 4]))
+        states.map(|state| core::array::from_fn(|b| state[b / 4].to_be_bytes()[b % 4]))
     }
 
     pub(crate) fn sha512(token: Sha512Token, input: &[u8]) -> [u8; 64] {
         let mut state = H512;
         padded::<128, 16>(input, |blocks| imp::blocks512(token, &mut state, blocks));
-        std::array::from_fn(|b| state[b / 8].to_be_bytes()[b % 8])
+        core::array::from_fn(|b| state[b / 8].to_be_bytes()[b % 8])
     }
 
     #[cfg(target_arch = "aarch64")]
     mod imp {
-        use std::arch::aarch64::*;
+        use core::arch::aarch64::*;
 
         use super::{K256, K512, Sha256Token, Sha512Token};
 
@@ -610,13 +613,13 @@ mod sha {
             // stream (block `at` of each, below the common length), and the stores are into the
             // states.
             unsafe {
-                let mut abcd: [uint32x4_t; 4] = std::array::from_fn(|k| vld1q_u32(states[k].as_ptr()));
+                let mut abcd: [uint32x4_t; 4] = core::array::from_fn(|k| vld1q_u32(states[k].as_ptr()));
                 let mut efgh: [uint32x4_t; 4] =
-                    std::array::from_fn(|k| vld1q_u32(states[k].as_ptr().add(4)));
+                    core::array::from_fn(|k| vld1q_u32(states[k].as_ptr().add(4)));
                 for at in (0..blocks[0].len()).step_by(64) {
                     let (abcd0, efgh0) = (abcd, efgh);
-                    let mut m: [[uint32x4_t; 4]; 4] = std::array::from_fn(|k| {
-                        std::array::from_fn(|q| {
+                    let mut m: [[uint32x4_t; 4]; 4] = core::array::from_fn(|k| {
+                        core::array::from_fn(|q| {
                             vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blocks[k].as_ptr().add(at + 16 * q))))
                         })
                     });
@@ -657,7 +660,7 @@ mod sha {
                 let mut efgh = vld1q_u32(state.as_ptr().add(4));
                 for block in blocks.chunks_exact(64) {
                     let (abcd0, efgh0) = (abcd, efgh);
-                    let mut m: [uint32x4_t; 4] = std::array::from_fn(|q| {
+                    let mut m: [uint32x4_t; 4] = core::array::from_fn(|q| {
                         vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16 * q))))
                     });
                     for i in 0..16 {
@@ -687,10 +690,10 @@ mod sha {
             // `blocks` (`chunks_exact`), and `vst1q_u64` stores into `state`.
             unsafe {
                 let mut r: [uint64x2_t; 4] =
-                    std::array::from_fn(|q| vld1q_u64(state.as_ptr().add(2 * q)));
+                    core::array::from_fn(|q| vld1q_u64(state.as_ptr().add(2 * q)));
                 for block in blocks.chunks_exact(128) {
                     let saved = r;
-                    let mut m: [uint64x2_t; 8] = std::array::from_fn(|q| {
+                    let mut m: [uint64x2_t; 8] = core::array::from_fn(|q| {
                         vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(block.as_ptr().add(16 * q))))
                     });
                     for j in 0..40 {
@@ -742,10 +745,6 @@ mod sha {
         }
     }
 
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
     /// FIPS 180-4's examples (and the NIST CAVP million-`a` message).
     pub(crate) fn check(hw: Hardware) {
         let million = vec![b'a'; 1_000_000];
@@ -760,11 +759,11 @@ mod sha {
         ];
         if let Some(token) = hw.sha256 {
             for (input, want) in cases256 {
-                assert_eq!(hex(&sha256(token, input)), want, "SHA-256 of {} B", input.len());
+                assert_eq!(blaze_hex::Hex(&sha256(token, input)).to_string(), want, "SHA-256 of {} B", input.len());
             }
             for len in [0, 3, 55, 56, 63, 64, 119, 120, 1000, 1024] {
-                let datas: [Vec<u8>; 4] = std::array::from_fn(|k| super::input(len, k as u32));
-                let four = sha256_x4(token, std::array::from_fn(|k| datas[k].as_slice()));
+                let datas: [Vec<u8>; 4] = core::array::from_fn(|k| super::input(len, k as u32));
+                let four = sha256_x4(token, core::array::from_fn(|k| datas[k].as_slice()));
                 for k in 0..4 {
                     assert_eq!(four[k], sha256(token, &datas[k]), "SHA-256 x4, stream {k}, {len} B");
                 }
@@ -782,7 +781,7 @@ mod sha {
         ];
         if let Some(token) = hw.sha512 {
             for (input, want) in cases512 {
-                assert_eq!(hex(&sha512(token, input)), want, "SHA-512 of {} B", input.len());
+                assert_eq!(blaze_hex::Hex(&sha512(token, input)).to_string(), want, "SHA-512 of {} B", input.len());
             }
             println!("SHA-512 by the CPU's instructions: FIPS 180 examples pass");
         }

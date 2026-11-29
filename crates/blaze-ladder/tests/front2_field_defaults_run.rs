@@ -20,7 +20,7 @@
 #![feature(allocator_api)]
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 
 /// The blaze edition: field defaults are on unasked. Overflow wraps (the `release` profile's):
 /// a `no_core` program declares no `panic_const_add_overflow`, and no sum here overflows.
@@ -76,7 +76,7 @@ fn show(o: Opts) -> u32 {
 fn run_head(head: &str, main: &str) -> Result<u8, String> {
     let text = [head, main].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).map_err(|e| format!("{e}").replace('\n', " "))
+    run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| format!("{e}").replace('\n', " "))
 }
 
 /// Two base-less literals of a three-field options struct, each unwritten field its default.
@@ -3544,7 +3544,7 @@ pub extern "C" fn main() -> i32 {
 
     // 1. Front2Program end-to-end native execution
     let files = [SourceFile { path: "src/main.rs", text: &src }];
-    let got = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
+    let got = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared())
         .map_err(|e| format!("{e}").replace('\n', " "));
     assert_eq!(got, Ok(60), "Front2Program enum traits failed");
 
@@ -3840,7 +3840,7 @@ pub extern "C" fn main() -> i32 {
     for (label, body) in run_cases {
         let src = [ENUM_TRAITS_HARNESS, body].concat();
         let files = [SourceFile { path: "src/main.rs", text: &src }];
-        let res = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared());
+        let res = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared());
         assert!(res.is_err(), "expected compile-time rejection for: {label}");
     }
 

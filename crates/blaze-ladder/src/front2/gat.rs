@@ -44,7 +44,7 @@ use blaze_lower::{View, form as lf, head};
 use blaze_surface::Range;
 use blaze_typeck::{List, Name, PClause, PortableTys};
 
-use super::preds::SegArgs;
+use super::preds::seg_args_in;
 use super::types::{Builder, Env, Heads, Why, intern_list};
 
 /// The named gap of the outlives clauses kept by [`member_where`]: they are on record with
@@ -175,7 +175,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
         for &n in v.rows(seg.args)? {
             let lf::GenericArg::AssocType { name, args: own_rows, ty } = lf::GenericArg::decode(n)? else { continue };
             // The trait's arguments first, then the binding's own, in writing order.
-            let (mut all, _, _) = <SegArgs as Default>::default();
+            let (mut all, _, _) = seg_args_in(tys.alloc());
             for &a in v.rows(own_rows)? {
                 match lf::GenericArg::decode(a)? {
                     lf::GenericArg::Lifetime(_) => {}
@@ -204,7 +204,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
             }
             let of_trait = tys.view().list(oargs).map_err(|_| Why::Program("a bound's trait arguments are past the type table".into(), r))?;
             // The own arguments were pushed first: put the trait's before them.
-            let (mut whole, _, _) = <SegArgs as Default>::default();
+            let (mut whole, _, _) = seg_args_in(tys.alloc());
             whole.extend_from_slice(of_trait);
             whole.extend_from_slice(&all);
             let whole = intern_list(tys, &whole)?;

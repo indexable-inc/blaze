@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use harness_native_flecs::prelude::*;
-use harness_native_ui_inline::{Form, Tag, files, format, open_target};
+use harness_native_ui_inline::{Form, Forms, Refused, Tag, files, format, open_target};
 use harness_native_ui_look_api::{Fill, Shape};
 use harness_native_ui_text_api::{InlineLive, InlineMark, InlineRef, InlineState};
 
@@ -25,12 +25,23 @@ pub const MODULE: &str = "ui::inline";
 /// Where the host keeps what it knows of live components: one `InlineLive` child per thing.
 pub const LIVE: &str = "ui::inline::live";
 
-/// Hand the module's words (each component's label format, whether a mark follows it, the web address it opens and the
-/// prop a link keeps its address in) to the grammar, which the typesetter reads with no world. Run once the scene is
-/// loaded; a module missing is a scene bug, named.
+/// The module's words (each component's label format, whether a mark follows it, the web address it opens and the prop a
+/// link keeps its address in) as the vocabulary the typesetter reads with no world ([`crate::markdown::inline`] takes
+/// it); its owner holds it beside its `Formulas`. Read once the scene is loaded; a module missing is a scene bug, named.
+#[must_use]
+pub fn forms(w: WorldRef<'_>) -> Forms {
+    Forms::new(by_name(w))
+}
+
+/// [`forms`] made the process's vocabulary, for the callers of harness-native-ui-inline's old free functions
+/// (`tag`, `from_url`, `known`). Old form: it goes with them, once each holds a [`Forms`].
 pub fn install(w: WorldRef<'_>) {
+    harness_native_ui_inline::install(by_name(w));
+}
+
+fn by_name(w: WorldRef<'_>) -> BTreeMap<String, Form> {
     let m = w.try_lookup(MODULE).unwrap_or_else(|| panic!("the scene has no {MODULE} (inline.flecs)"));
-    let mut forms = BTreeMap::new(); // alloc: the vocabulary, kept for the process by the grammar.
+    let mut forms = BTreeMap::new(); // alloc: the vocabulary, kept by its owner.
     m.each_child(|c| {
         if let Some(r) = c.try_cloned::<&InlineRef>() {
             let form = Form {
@@ -43,7 +54,7 @@ pub fn install(w: WorldRef<'_>) {
             forms.insert(c.name(), form);
         }
     });
-    harness_native_ui_inline::install(forms);
+    forms
 }
 
 /// What every chip shares (`ui.inline.look`): its icon's ink and its corners. Missing is a scene bug, named.
@@ -101,15 +112,44 @@ fn component<'w>(w: WorldRef<'w>, tag: &Tag) -> Option<(EntityView<'w>, InlineRe
 
 /// Where a press on `tag` opens, as the host's `open:` action takes it, or why it opens nothing (an unknown name, a
 /// missing or unevaluable prop, a target that is not a place). A component with an `href` format opens that.
-pub fn target(w: WorldRef<'_>, tag: &Tag, cwd: &str, home: &str) -> Result<String, String> {
-    let (_, r) = component(w, tag).ok_or_else(|| format!("<{}> is not an inline component ({MODULE} has no such entity)", tag.name))?;
+///
+/// # Errors
+/// [`TargetError`]: the tag names no component, or its props or the place they give are refused.
+pub fn target(w: WorldRef<'_>, tag: &Tag, cwd: &str, home: &str) -> Result<String, TargetError> {
+    let (_, r) = component(w, tag).ok_or_else(|| TargetError::NotAComponent { name: tag.name.clone() })?;
     if !r.href.as_str().is_empty() {
-        return open_target(&format(r.href.as_str(), tag)?, None, cwd, home);
+        return Ok(open_target(&format(r.href.as_str(), tag)?, None, cwd, home)?);
     }
     let loc = tag.prop(r.target.as_str())?;
     let line = if r.line.as_str().is_empty() { None } else { tag.line(r.line.as_str())? };
-    open_target(&loc, line, cwd, home)
+    Ok(open_target(&loc, line, cwd, home)?)
 }
+
+/// Why a press on a tag opens nothing ([`target`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetError {
+    /// The scene's `ui.inline` has no entity of the tag's name.
+    NotAComponent { name: String },
+    /// Its props, its `href` format or the place they give (harness-native-ui-inline's [`Refused`]).
+    Refused(Refused),
+}
+
+impl From<Refused> for TargetError {
+    fn from(why: Refused) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl core::fmt::Display for TargetError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotAComponent { name } => write!(f, "<{name}> is not an inline component ({MODULE} has no such entity)"),
+            Self::Refused(why) => core::fmt::Display::fmt(why, f),
+        }
+    }
+}
+
+impl core::error::Error for TargetError {}
 
 /// The live-state feed `tag` is kept by and its key there (`github.pr`, `pr:indexable-inc/ix#7652`), for the host to
 /// ask after; None for a component with no live state, or one whose key its props cannot fill.

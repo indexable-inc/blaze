@@ -3,55 +3,114 @@
 //! workspaces: enabling a feature removes nothing, and the order the work is taken in changes
 //! nothing.
 
-use std::borrow::ToOwned;
-use std::format;
-use std::string::{String as StdString, ToString};
-use std::vec;
-use std::vec::Vec as StdVec;
+use core::fmt;
 
 use blaze_manifest::layout::{DepKind, ExtraKind};
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, CollectIn as _, String, Vec};
 use blaze_sim::{Broke, Config, Tape};
 use edition::{Edition, PackageEdition};
 
 use crate::input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, Package, Platform, Resolver, TargetDesc};
 use crate::{Extra, LeftOutKind, Pass, Plant, Resolution, UnitError, UnitGraph, UnitId, UnitKind, record};
 
-/// tempo-primitives and reth-codecs in miniature: dev-dependency unification (src/tests/dev_unify.rs).
-mod dev_unify;
-
+/// The tests' allocator: the test heap (`blaze_own::testing`), never `Global`.
 fn a() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn t(s: &str) -> String<Alloc<'static>> {
+/// Text in the test heap.
+type Txt = String<Alloc<'static>>;
+
+/// A vector in the test heap.
+type Vs<T> = Vec<T, Alloc<'static>>;
+
+fn t(s: &str) -> Txt {
     String::from_str_in(s, a())
 }
+
+/// `format_in!` in the test heap.
+macro_rules! format_t {
+    ($($arg:tt)*) => {
+        blaze_own::format_in!(a(), $($arg)*)
+    };
+}
+
+/// `vec_in!` in the test heap.
+macro_rules! vec_t {
+    ($($value:tt)*) => {
+        blaze_own::vec_in![a(); $($value)*]
+    };
+}
+
+/// A value's text (its `Display`) in the test heap: a `&str` copied, a version or a note shown.
+trait Own {
+    fn own(&self) -> Txt;
+}
+
+impl<T: fmt::Display + ?Sized> Own for T {
+    fn own(&self) -> Txt {
+        format_t!("{}", self)
+    }
+}
+
+/// `parts` joined by `sep`, in the test heap.
+fn join<S: AsRef<str>>(parts: &[S], sep: &str) -> Txt {
+    let mut out = String::new_in(a());
+    for (at, part) in parts.iter().enumerate() {
+        if at > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(part.as_ref());
+    }
+    out
+}
+
+/// A `'static` value for the run of the test process: the test bump (`blaze_own::testing`),
+/// which never frees.
+fn forever<T: 'static>(value: T) -> &'static T {
+    blaze_own::testing::bump().alloc_val(value)
+}
+
+/// An oracle's finding, written in the test heap and handed to blaze-sim's `Broke`, which copies
+/// it into its own `String` (blaze-sim's test API still holds the global heap's; no `std` path is
+/// named here, so the tests are ready for the blaze edition once its tests are built: S5b).
+fn oracle(why: fmt::Arguments<'_>) -> Broke {
+    Broke::oracle(format_t!("{}", why).as_str())
+}
+
+/// The harness gone wrong (see [`oracle`]): `Broke::Harness` has no constructor from text, so the
+/// text is converted by `From<&str>` into the variant's own `String`.
+fn harness(why: fmt::Arguments<'_>) -> Broke {
+    Broke::Harness(format_t!("{}", why).as_str().into())
+}
+
+/// tempo-primitives and reth-codecs in miniature: dev-dependency unification (src/tests/dev_unify.rs).
+mod dev_unify;
 
 /// A dependency entry of a fixture.
 #[derive(Clone)]
 struct D {
-    key: StdString,
-    package: StdString,
+    key: Txt,
+    package: Txt,
     kind: DepKind,
-    platform: Option<StdString>,
+    platform: Option<Txt>,
     optional: bool,
     default_features: bool,
-    features: StdVec<StdString>,
+    features: Vs<Txt>,
     /// A version requirement, which also picks among two locked versions.
-    req: Option<StdString>,
+    req: Option<Txt>,
 }
 
 fn dep(key: &str) -> D {
     D {
-        key: key.to_owned(),
-        package: key.to_owned(),
+        key: key.own(),
+        package: key.own(),
         kind: DepKind::Normal,
         platform: None,
         optional: false,
         default_features: true,
-        features: StdVec::new(),
+        features: Vec::new_in(a()),
         req: None,
     }
 }
@@ -66,7 +125,7 @@ impl D {
         self
     }
     fn features(mut self, fs: &[&str]) -> D {
-        self.features = fs.iter().map(|f| (*f).to_owned()).collect();
+        self.features = fs.iter().map(|f| (*f).own()).collect_in(a());
         self
     }
     fn build(mut self) -> D {
@@ -78,15 +137,15 @@ impl D {
         self
     }
     fn on(mut self, platform: &str) -> D {
-        self.platform = Some(platform.to_owned());
+        self.platform = Some(platform.own());
         self
     }
     fn package(mut self, package: &str) -> D {
-        self.package = package.to_owned();
+        self.package = package.own();
         self
     }
     fn req(mut self, req: &str) -> D {
-        self.req = Some(req.to_owned());
+        self.req = Some(req.own());
         self
     }
 }
@@ -94,36 +153,36 @@ impl D {
 /// A package of a fixture.
 #[derive(Clone)]
 struct P {
-    name: StdString,
-    version: StdString,
+    name: Txt,
+    version: Txt,
     member: bool,
     lib: bool,
     proc_macro: bool,
     /// Each binary's name and its `required-features`.
-    bins: StdVec<(StdString, StdVec<StdString>)>,
+    bins: Vs<(Txt, Vs<Txt>)>,
     /// Each integration test, example or bench: its kind, name and `required-features`.
-    extras: StdVec<(ExtraKind, StdString, StdVec<StdString>)>,
+    extras: Vs<(ExtraKind, Txt, Vs<Txt>)>,
     build: bool,
     edition: Edition,
-    features: StdVec<(StdString, StdVec<StdString>)>,
-    deps: StdVec<D>,
+    features: Vs<(Txt, Vs<Txt>)>,
+    deps: Vs<D>,
     /// Its manifest is not on disk.
     missing: bool,
 }
 
 fn pkg(name: &str) -> P {
     P {
-        name: name.to_owned(),
-        version: "1.0.0".to_owned(),
+        name: name.own(),
+        version: "1.0.0".own(),
         member: false,
         lib: true,
         proc_macro: false,
-        bins: StdVec::new(),
-        extras: StdVec::new(),
+        bins: Vec::new_in(a()),
+        extras: Vec::new_in(a()),
         build: false,
         edition: Edition::Edition2021,
-        features: StdVec::new(),
-        deps: StdVec::new(),
+        features: Vec::new_in(a()),
+        deps: Vec::new_in(a()),
         missing: false,
     }
 }
@@ -134,7 +193,7 @@ impl P {
         self
     }
     fn version(mut self, v: &str) -> P {
-        self.version = v.to_owned();
+        self.version = v.own();
         self
     }
     fn proc_macro(mut self) -> P {
@@ -142,17 +201,17 @@ impl P {
         self
     }
     fn bin(mut self, name: &str) -> P {
-        self.bins.push((name.to_owned(), StdVec::new()));
+        self.bins.push((name.own(), Vec::new_in(a())));
         self
     }
     /// A binary with `required-features = [..]`.
     fn bin_requiring(mut self, name: &str, required: &[&str]) -> P {
-        self.bins.push((name.to_owned(), required.iter().map(|f| (*f).to_owned()).collect()));
+        self.bins.push((name.own(), required.iter().map(|f| (*f).own()).collect_in(a())));
         self
     }
     /// An integration test, example or bench with `required-features = [..]`.
     fn extra_requiring(mut self, kind: ExtraKind, name: &str, required: &[&str]) -> P {
-        self.extras.push((kind, name.to_owned(), required.iter().map(|f| (*f).to_owned()).collect()));
+        self.extras.push((kind, name.own(), required.iter().map(|f| (*f).own()).collect_in(a())));
         self
     }
     fn build(mut self) -> P {
@@ -164,7 +223,7 @@ impl P {
         self
     }
     fn feature(mut self, name: &str, values: &[&str]) -> P {
-        self.features.push((name.to_owned(), values.iter().map(|v| (*v).to_owned()).collect()));
+        self.features.push((name.own(), values.iter().map(|v| (*v).own()).collect_in(a())));
         self
     }
     fn dep(mut self, d: D) -> P {
@@ -184,7 +243,7 @@ impl P {
             features.push(FeatureDef { name: t(name), values: vs });
         }
         for d in self.deps.iter().filter(|d| d.optional) {
-            let named = self.features.iter().any(|(_, vs)| vs.iter().any(|v| *v == format!("dep:{}", d.key)));
+            let named = self.features.iter().any(|(_, vs)| vs.iter().any(|v| *v == format_t!("dep:{}", d.key)));
             let exists = features.iter().any(|f: &FeatureDef<'_>| f.name.as_str() == d.key);
             if !named && !exists {
                 let mut vs = Vec::new_in(a());
@@ -192,7 +251,8 @@ impl P {
                 features.push(FeatureDef { name: t(&d.key), values: vs });
             }
         }
-        features.sort_by(|x, y| x.name.as_str().cmp(y.name.as_str()));
+        // Unstable (core's sort; std's stable one is not in a no_std test): feature names are unique.
+        features.sort_unstable_by(|x, y| x.name.as_str().cmp(y.name.as_str()));
         let mut deps = Vec::new_in(a());
         for d in self.deps.iter() {
             let mut fs = Vec::new_in(a());
@@ -216,7 +276,7 @@ impl P {
             for f in required.iter() {
                 required_features.push(t(f));
             }
-            bins.push(Bin { name: t(b), root: t(&format!("src/bin/{b}.rs")), required_features });
+            bins.push(Bin { name: t(b), root: t(&format_t!("src/bin/{b}.rs")), required_features });
         }
         let mut extras = Vec::new_in(a());
         for (kind, name, required) in self.extras.iter() {
@@ -224,18 +284,22 @@ impl P {
             for f in required.iter() {
                 required_features.push(t(f));
             }
-            required_features.sort_by(|x: &String<Alloc<'static>>, y: &String<Alloc<'static>>| x.as_str().cmp(y.as_str()));
+            required_features.sort_unstable_by(|x: &String<Alloc<'static>>, y: &String<Alloc<'static>>| x.as_str().cmp(y.as_str()));
             let dir = match kind {
                 ExtraKind::Test => "tests",
                 ExtraKind::Example => "examples",
                 ExtraKind::Bench => "benches",
             };
-            extras.push(Extra { kind: *kind, name: t(name), root: t(&format!("{dir}/{name}.rs")), harness: true, test: *kind == ExtraKind::Test, required_features });
+            extras.push(Extra { kind: *kind, name: t(name), root: t(&format_t!("{dir}/{name}.rs")), harness: true, test: *kind == ExtraKind::Test, required_features });
         }
         Package {
             name: t(&self.name),
             edition: PackageEdition { syntax: self.edition, blaze: None },
-            lib: self.lib.then(|| Lib { crate_name: t(&self.name.replace('-', "_")), root: t("src/lib.rs"), proc_macro: self.proc_macro }),
+            lib: self.lib.then(|| Lib { crate_name: {
+                    let mut name = String::new_in(a());
+                    name.extend(self.name.chars().map(|c| if c == '-' { '_' } else { c }));
+                    name
+                }, root: t("src/lib.rs"), proc_macro: self.proc_macro }),
             bins,
             extras,
             build: self.build.then(|| t("build.rs")),
@@ -250,33 +314,33 @@ impl P {
 
 /// The lock of a world: one package per fixture package, every entry naming the one its
 /// requirement fits.
-fn lock_text(world: &[P]) -> StdString {
-    let mut out = StdString::from("version = 4\n");
+fn lock_text(world: &[P]) -> Txt {
+    let mut out = t("version = 4\n");
     for p in world {
-        out.push_str(&format!("\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n", p.name, p.version));
+        out.push_str(&format_t!("\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n", p.name, p.version));
         if !p.member {
             out.push_str("source = \"registry+https://github.com/rust-lang/crates.io-index\"\n");
             out.push_str("checksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n");
         }
-        let mut entries: StdVec<StdString> = StdVec::new();
+        let mut entries: Vs<Txt> = Vec::new_in(a());
         for d in p.deps.iter() {
             if d.kind == DepKind::Dev && !p.member {
                 continue;
             }
-            let same: StdVec<&P> = world.iter().filter(|q| q.name == d.package).collect();
-            let fits: StdVec<&&P> = same.iter().filter(|q| d.req.as_ref().is_none_or(|r| q.version.starts_with(r.as_str()))).collect();
+            let same: Vs<&P> = world.iter().filter(|q| q.name == d.package).collect_in(a());
+            let fits: Vs<&&P> = same.iter().filter(|q| d.req.as_ref().is_none_or(|r| q.version.starts_with(r.as_str()))).collect_in(a());
             let Some(q) = fits.first() else { continue };
             entries.push(match same.len() {
                 1 => q.name.clone(),
-                _ => format!("{} {}", q.name, q.version),
+                _ => format_t!("{} {}", q.name, q.version),
             });
         }
-        entries.sort();
+        entries.sort_unstable();
         entries.dedup();
         if !entries.is_empty() {
             out.push_str("dependencies = [\n");
             for e in entries {
-                out.push_str(&format!(" \"{e}\",\n"));
+                out.push_str(&format_t!(" \"{e}\",\n"));
             }
             out.push_str("]\n");
         }
@@ -304,7 +368,7 @@ fn windows() -> TargetDesc<'static> {
 #[derive(Clone)]
 struct Opts {
     resolver: Resolver,
-    features: StdVec<StdString>,
+    features: Vs<Txt>,
     all_features: bool,
     no_default_features: bool,
     tests: bool,
@@ -313,7 +377,7 @@ struct Opts {
 }
 
 fn opts(resolver: Resolver) -> Opts {
-    Opts { resolver, features: StdVec::new(), all_features: false, no_default_features: false, tests: false, target: mac(), plant: Plant::None }
+    Opts { resolver, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false, target: mac(), plant: Plant::None }
 }
 
 fn solve_by(world: &[P], o: &Opts, pick: &mut dyn FnMut(usize) -> usize) -> Result<UnitGraph<'static>, UnitError<'static>> {
@@ -331,9 +395,9 @@ fn settle_by(world: &[P], o: &Opts, pick: &mut dyn FnMut(usize) -> usize) -> Res
         Ok(lock) => lock,
         Err(e) => panic!("fixture lock: {e}\n{text}"),
     };
-    let lock: &'static Lock<'static> = std::boxed::Box::leak(std::boxed::Box::new(lock));
+    let lock: &'static Lock<'static> = forever(lock);
     let id_of = |p: &P| -> LockId {
-        lock.named(&p.name).find(|id| lock.package(*id).version.to_string() == p.version).expect("every fixture package is locked")
+        lock.named(&p.name).find(|id| lock.package(*id).version.own() == p.version).expect("every fixture package is locked")
     };
     let mut roots = Vec::new_in(a());
     for p in world.iter().filter(|p| p.member) {
@@ -355,7 +419,7 @@ fn settle_by(world: &[P], o: &Opts, pick: &mut dyn FnMut(usize) -> usize) -> Res
             Pass::Need(needs) => {
                 for id in needs.iter() {
                     let locked = lock.package(*id);
-                    let p = world.iter().find(|p| p.name == locked.name.as_str() && p.version == locked.version.to_string()).expect("locked from the world");
+                    let p = world.iter().find(|p| p.name == locked.name.as_str() && p.version == locked.version.own()).expect("locked from the world");
                     res.package(*id, (!p.missing).then(|| p.facts()))?;
                 }
             }
@@ -370,39 +434,39 @@ fn solve(world: &[P], o: &Opts) -> Result<UnitGraph<'static>, UnitError<'static>
 }
 
 /// Each unit as one line: `name version kind side [features] -> deps`.
-fn lines(graph: &UnitGraph<'_>) -> StdVec<StdString> {
+fn lines(graph: &UnitGraph<'_>) -> Vs<Txt> {
     graph
         .units
         .iter()
         .map(|u| {
             let kind = match &u.kind {
-                UnitKind::Lib => "lib".to_owned(),
-                UnitKind::ProcMacro => "proc-macro".to_owned(),
-                UnitKind::Bin(b) => format!("bin:{b}"),
-                UnitKind::BuildScript => "build".to_owned(),
-                UnitKind::Test { bin: None } => "test".to_owned(),
-                UnitKind::Test { bin: Some(b) } => format!("test:{b}"),
-                UnitKind::IntegrationTest(x) => format!("integration-test:{}", x.name),
-                UnitKind::Example(x) => format!("example:{}", x.name),
-                UnitKind::Bench(x) => format!("bench:{}", x.name),
+                UnitKind::Lib => "lib".own(),
+                UnitKind::ProcMacro => "proc-macro".own(),
+                UnitKind::Bin(b) => format_t!("bin:{b}"),
+                UnitKind::BuildScript => "build".own(),
+                UnitKind::Test { bin: None } => "test".own(),
+                UnitKind::Test { bin: Some(b) } => format_t!("test:{b}"),
+                UnitKind::IntegrationTest(x) => format_t!("integration-test:{}", x.name),
+                UnitKind::Example(x) => format_t!("example:{}", x.name),
+                UnitKind::Bench(x) => format_t!("bench:{}", x.name),
             };
             let side = if u.for_host { "host" } else { "target" };
-            let fs: StdVec<&str> = u.features.iter().map(|f| f.as_str()).collect();
-            let ds: StdVec<StdString> = u.deps.iter().map(|d| format!("{}={}", d.name, graph.units[d.unit.index()].name)).collect();
-            format!("{} {} {kind} {side} [{}] -> {}", u.name, u.version, fs.join(","), ds.join(","))
+            let fs: Vs<&str> = u.features.iter().map(|f| f.as_str()).collect_in(a());
+            let ds: Vs<Txt> = u.deps.iter().map(|d| format_t!("{}={}", d.name, graph.units[d.unit.index()].name)).collect_in(a());
+            format_t!("{} {} {kind} {side} [{}] -> {}", u.name, u.version, join(&fs, ","), join(&ds, ","))
         })
-        .collect()
+        .collect_in(a())
 }
 
-fn ok(world: &[P], o: &Opts) -> StdVec<StdString> {
+fn ok(world: &[P], o: &Opts) -> Vs<Txt> {
     match solve(world, o) {
         Ok(graph) => lines(&graph),
         Err(e) => panic!("{e}"),
     }
 }
 
-fn features_of(lines: &[StdString], prefix: &str) -> StdVec<StdString> {
-    lines.iter().filter(|l| l.starts_with(prefix)).cloned().collect()
+fn features_of(lines: &[Txt], prefix: &str) -> Vs<Txt> {
+    lines.iter().filter(|l| l.starts_with(prefix)).cloned().collect_in(a())
 }
 
 /// Rule 1: `x/f` turns on optional `x`, its feature `f`, and the implicit feature `x`.
@@ -415,9 +479,9 @@ fn slash_turns_on_the_dependency_and_its_implicit_feature() {
     let got = ok(&world, &opts(Resolver::V2));
     assert_eq!(
         got,
-        vec![
-            "app 1.0.0 lib target [default,fast,x] -> x=x".to_string(),
-            "x 1.0.0 lib target [simd] -> ".to_string(),
+        vec_t![
+            "app 1.0.0 lib target [default,fast,x] -> x=x".own(),
+            "x 1.0.0 lib target [simd] -> ".own(),
         ]
     );
 }
@@ -443,7 +507,7 @@ fn dep_colon_makes_no_implicit_feature() {
         pkg("lib").feature("tls", &["dep:x"]).dep(dep("x").optional()),
         pkg("x"),
     ];
-    assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "lib "), vec!["lib 1.0.0 lib target [tls] -> x=x".to_string()]);
+    assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "lib "), vec_t!["lib 1.0.0 lib target [tls] -> x=x".own()]);
 }
 
 /// A binary whose `required-features` are not all on is no unit (the Cargo Book, "Cargo
@@ -466,17 +530,17 @@ fn required_features_skip_a_binary() {
             pkg("nix").feature("signal", &[]),
         ]
     };
-    let bins = |o: &Opts, required: &'static [&'static str]| -> StdVec<StdString> {
-        ok(&world(required), o).into_iter().filter(|l| l.contains(" bin:")).collect()
+    let bins = |o: &Opts, required: &'static [&'static str]| -> Vs<Txt> {
+        ok(&world(required), o).into_iter().filter(|l| l.contains(" bin:")).collect_in(a())
     };
     let off = opts(Resolver::V2);
-    assert_eq!(bins(&off, &["localnet"]), vec!["app 1.0.0 bin:app target [] -> app=app".to_string()]);
-    let on = Opts { features: vec!["localnet".to_owned()], ..opts(Resolver::V2) };
+    assert_eq!(bins(&off, &["localnet"]), vec_t!["app 1.0.0 bin:app target [] -> app=app".own()]);
+    let on = Opts { features: vec_t!["localnet".own()], ..opts(Resolver::V2) };
     assert_eq!(
         bins(&on, &["localnet"]),
-        vec![
-            "app 1.0.0 bin:app target [localnet] -> app=app,nix=nix".to_string(),
-            "app 1.0.0 bin:app-localnet target [localnet] -> app=app,nix=nix".to_string(),
+        vec_t![
+            "app 1.0.0 bin:app target [localnet] -> app=app,nix=nix".own(),
+            "app 1.0.0 bin:app-localnet target [localnet] -> app=app,nix=nix".own(),
         ]
     );
     let all = Opts { all_features: true, ..opts(Resolver::V2) };
@@ -488,7 +552,7 @@ fn required_features_skip_a_binary() {
     }
     // `nix/signal`: nix on (by `localnet`) but without `signal` skips; with it, a unit.
     assert_eq!(bins(&on, &["nix/signal"]).len(), 1, "nix lacks `signal`: the binary is skipped");
-    let signal = Opts { features: vec!["localnet".to_owned(), "nix/signal".to_owned()], ..opts(Resolver::V2) };
+    let signal = Opts { features: vec_t!["localnet".own(), "nix/signal".own()], ..opts(Resolver::V2) };
     assert_eq!(bins(&signal, &["nix/signal"]).len(), 2, "nix has `signal`: the binary is a unit");
 }
 
@@ -513,31 +577,31 @@ fn required_features_skip_a_test_example_or_bench_and_say_so() {
         .extra_requiring(ExtraKind::Test, "plain", &[])];
     let tests = Opts { tests: true, ..opts(Resolver::V2) };
     let graph = solve(&world, &tests).unwrap_or_else(|e| panic!("{e}"));
-    let extras: StdVec<StdString> = lines(&graph).into_iter().filter(|l| l.contains("integration-test:") || l.contains("example:") || l.contains("bench:")).collect();
-    assert_eq!(extras, vec!["turso 1.0.0 integration-test:plain target [] -> turso=turso".to_string()], "only the target with nothing required");
-    let said: StdVec<(LeftOutKind, &str, StdVec<&str>)> =
-        graph.left_out.iter().map(|l| (l.kind, l.name.as_str(), l.off.iter().map(|f| f.as_str()).collect())).collect();
+    let extras: Vs<Txt> = lines(&graph).into_iter().filter(|l| l.contains("integration-test:") || l.contains("example:") || l.contains("bench:")).collect_in(a());
+    assert_eq!(extras, vec_t!["turso 1.0.0 integration-test:plain target [] -> turso=turso".own()], "only the target with nothing required");
+    let said: Vs<(LeftOutKind, &str, Vs<&str>)> =
+        graph.left_out.iter().map(|l| (l.kind, l.name.as_str(), l.off.iter().map(|f| f.as_str()).collect_in(a()))).collect_in(a());
     assert_eq!(
         said,
-        vec![
-            (LeftOutKind::Bin, "turso-sync", vec!["sync"]),
-            (LeftOutKind::Example, "both", vec!["bench", "sync"]),
-            (LeftOutKind::Example, "sync_example", vec!["sync"]),
-            (LeftOutKind::Bench, "logical_log_serialization", vec!["bench"]),
+        vec_t![
+            (LeftOutKind::Bin, "turso-sync", vec_t!["sync"]),
+            (LeftOutKind::Example, "both", vec_t!["bench", "sync"]),
+            (LeftOutKind::Example, "sync_example", vec_t!["sync"]),
+            (LeftOutKind::Bench, "logical_log_serialization", vec_t!["bench"]),
         ],
         "each skip is said, with what is off"
     );
-    let note = graph.left_out[3].to_string();
+    let note = graph.left_out[3].own();
     assert!(note.contains("bench target `logical_log_serialization` of package `turso`") && note.contains("`bench` is not enabled"), "{note}");
-    let two = graph.left_out[1].to_string();
+    let two = graph.left_out[1].own();
     assert!(two.contains("required features `bench`, `sync` are not enabled"), "{two}");
     let bytes = record::encode(&graph, &tests.target, &mac(), a()).expect("its own cfg");
     let back = record::decode(&bytes, a()).expect("the record decodes");
     assert_eq!(back.graph.left_out, graph.left_out, "the record holds the left-out targets");
 
-    let on = Opts { features: vec!["bench".to_owned(), "sync".to_owned()], ..tests.clone() };
+    let on = Opts { features: vec_t!["bench".own(), "sync".own()], ..tests.clone() };
     let graph = solve(&world, &on).unwrap_or_else(|e| panic!("{e}"));
-    let made: StdVec<StdString> = lines(&graph).into_iter().filter(|l| l.contains("example:") || l.contains("bench:") || l.contains(" bin:")).collect();
+    let made: Vs<Txt> = lines(&graph).into_iter().filter(|l| l.contains("example:") || l.contains("bench:") || l.contains(" bin:")).collect_in(a());
     assert_eq!(made.len(), 4, "TWIN: with the features on every target is a unit: {made:?}");
     assert!(graph.left_out.is_empty(), "TWIN: nothing is left out: {:?}", graph.left_out);
     // A required name the package lacks is the package's error, never a skip.
@@ -556,17 +620,17 @@ fn weak_feature_waits_for_its_dependency() {
         pkg("app").member().feature("default", &["x?/simd"]).dep(dep("x").optional()),
         pkg("x").feature("simd", &[]),
     ];
-    assert_eq!(ok(&off, &opts(Resolver::V2)), vec!["app 1.0.0 lib target [default] -> ".to_string()]);
+    assert_eq!(ok(&off, &opts(Resolver::V2)), vec_t!["app 1.0.0 lib target [default] -> ".own()]);
     let planted = Opts { plant: Plant::WeakEnables, ..opts(Resolver::V2) };
     let got = match solve(&off, &planted) {
         Ok(g) => lines(&g),
         Err(e) => panic!("{e}"),
     };
-    assert_ne!(got, vec!["app 1.0.0 lib target [default] -> ".to_string()], "the planted bug went unseen");
+    assert_ne!(got, vec_t!["app 1.0.0 lib target [default] -> ".own()], "the planted bug went unseen");
     // On: the weak value comes before or after the dependency is turned on.
     for order in [["x?/simd", "x"], ["x", "x?/simd"]] {
         let on = [pkg("app").member().feature("default", &order).dep(dep("x").optional()), pkg("x").feature("simd", &[])];
-        assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "x "), vec!["x 1.0.0 lib target [simd] -> ".to_string()]);
+        assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "x "), vec_t!["x 1.0.0 lib target [simd] -> ".own()]);
     }
 }
 
@@ -645,7 +709,7 @@ fn integration_tests_examples_and_benches_are_units() {
                         }
                         blaze_manifest::layout::Need::Listing(dir) => {
                             // Every first component under `dir`, from the file list.
-                            let mut listed: StdVec<blaze_manifest::layout::Entry<'static>> = StdVec::new();
+                            let mut listed: Vs<blaze_manifest::layout::Entry<'static>> = Vec::new_in(a());
                             for path in files {
                                 let rest = match dir.is_empty() {
                                     true => Some(path),
@@ -675,10 +739,10 @@ fn integration_tests_examples_and_benches_are_units() {
         Ok(lock) => lock,
         Err(e) => panic!("fixture lock: {e}\n{text}"),
     };
-    let lock: &'static Lock<'static> = std::boxed::Box::leak(std::boxed::Box::new(lock));
+    let lock: &'static Lock<'static> = forever(lock);
     let root = lock.named("pkg").next().expect("pkg is locked");
     let rand = lock.named("rand").next().expect("rand is locked");
-    let graph_for = |tests: bool| -> StdString {
+    let graph_for = |tests: bool| -> Txt {
         let mut roots = Vec::new_in(a());
         roots.push(root);
         let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests };
@@ -691,8 +755,8 @@ fn integration_tests_examples_and_benches_are_units() {
         for _ in 0..8 {
             match res.pass() {
                 Ok(Pass::Done(graph)) => {
-                    let lines: StdVec<StdString> = lines(&graph).into_iter().filter(|line| line.starts_with("pkg ")).collect();
-                    return lines.join(" | ");
+                    let lines: Vs<Txt> = lines(&graph).into_iter().filter(|line| line.starts_with("pkg ")).collect_in(a());
+                    return join(&lines, " | ");
                 }
                 Ok(Pass::Partial(partial)) => panic!("every manifest is answered, yet {:?} are missing", partial.missing()),
                 Ok(Pass::Need(needs)) => {
@@ -708,14 +772,13 @@ fn integration_tests_examples_and_benches_are_units() {
         }
         panic!("no fixpoint in 8 passes");
     };
+    // A mismatch shows both graphs (`assert_eq!`); nothing is printed on a pass.
     let test = graph_for(true);
-    std::println!("test: {test}");
     assert_eq!(
         test,
         "pkg 1.0.0 lib target [] ->  | pkg 1.0.0 test target [] -> rand=rand | pkg 1.0.0 integration-test:a target [] -> pkg=pkg,rand=rand | pkg 1.0.0 integration-test:b target [] -> pkg=pkg,rand=rand | pkg 1.0.0 integration-test:c target [] -> pkg=pkg,rand=rand | pkg 1.0.0 example:e target [] -> pkg=pkg,rand=rand | pkg 1.0.0 bench:x target [] -> pkg=pkg,rand=rand"
     );
     let run = graph_for(false);
-    std::println!("run: {run}");
     assert_eq!(run, "pkg 1.0.0 lib target [] -> ");
 }
 
@@ -725,9 +788,9 @@ fn integration_tests_examples_and_benches_are_units() {
 fn defaults_and_their_unification() {
     let s = pkg("s").feature("default", &["std"]).feature("std", &[]);
     let alone = [pkg("app").member().dep(dep("s").no_default()), s.clone()];
-    assert_eq!(features_of(&ok(&alone, &opts(Resolver::V2)), "s "), vec!["s 1.0.0 lib target [] -> ".to_string()]);
+    assert_eq!(features_of(&ok(&alone, &opts(Resolver::V2)), "s "), vec_t!["s 1.0.0 lib target [] -> ".own()]);
     let both = [pkg("app").member().dep(dep("s").no_default()).dep(dep("b")), pkg("b").dep(dep("s")), s];
-    assert_eq!(features_of(&ok(&both, &opts(Resolver::V2)), "s "), vec!["s 1.0.0 lib target [default,std] -> ".to_string()]);
+    assert_eq!(features_of(&ok(&both, &opts(Resolver::V2)), "s "), vec_t!["s 1.0.0 lib target [default,std] -> ".own()]);
 }
 
 /// Rule 4: the command line's flags.
@@ -739,16 +802,16 @@ fn command_line_flags() {
     ];
     let mut o = opts(Resolver::V2);
     o.no_default_features = true;
-    assert_eq!(features_of(&ok(&world, &o), "app "), vec!["app 1.0.0 lib target [] -> s=s".to_string()]);
-    o.features = vec!["b".to_owned(), "s/y".to_owned()];
+    assert_eq!(features_of(&ok(&world, &o), "app "), vec_t!["app 1.0.0 lib target [] -> s=s".own()]);
+    o.features = vec_t!["b".own(), "s/y".own()];
     let got = ok(&world, &o);
-    assert_eq!(features_of(&got, "app "), vec!["app 1.0.0 lib target [b] -> s=s".to_string()]);
-    assert_eq!(features_of(&got, "s "), vec!["s 1.0.0 lib target [x,y] -> ".to_string()]);
+    assert_eq!(features_of(&got, "app "), vec_t!["app 1.0.0 lib target [b] -> s=s".own()]);
+    assert_eq!(features_of(&got, "s "), vec_t!["s 1.0.0 lib target [x,y] -> ".own()]);
     let mut all = opts(Resolver::V2);
     all.all_features = true;
-    assert_eq!(features_of(&ok(&world, &all), "app "), vec!["app 1.0.0 lib target [a,b,default] -> s=s".to_string()]);
+    assert_eq!(features_of(&ok(&world, &all), "app "), vec_t!["app 1.0.0 lib target [a,b,default] -> s=s".own()]);
     let mut none = opts(Resolver::V2);
-    none.features = vec!["nope".to_owned()];
+    none.features = vec_t!["nope".own()];
     assert!(matches!(solve(&world, &none), Err(UnitError::NoRootHasFeature { .. })));
 }
 
@@ -761,7 +824,7 @@ fn diamond_unifies() {
         pkg("c").dep(dep("d").features(&["two"])),
         pkg("d").feature("one", &[]).feature("two", &[]).feature("three", &[]),
     ];
-    assert_eq!(features_of(&ok(&world, &opts(Resolver::V2)), "d "), vec!["d 1.0.0 lib target [one,two] -> ".to_string()]);
+    assert_eq!(features_of(&ok(&world, &opts(Resolver::V2)), "d "), vec_t!["d 1.0.0 lib target [one,two] -> ".own()]);
 }
 
 /// Rule 6 and 12: under resolver 1 a build-dependency's features reach the normal dependency
@@ -774,20 +837,20 @@ fn resolver_1_against_2_on_a_build_dependency() {
     ];
     assert_eq!(
         ok(&world, &opts(Resolver::V1)),
-        vec![
-            "app 1.0.0 lib target [] -> s=s".to_string(),
-            "app 1.0.0 build host [] -> s=s".to_string(),
-            "s 1.0.0 lib target [std] -> ".to_string(),
-            "s 1.0.0 lib host [std] -> ".to_string(),
+        vec_t![
+            "app 1.0.0 lib target [] -> s=s".own(),
+            "app 1.0.0 build host [] -> s=s".own(),
+            "s 1.0.0 lib target [std] -> ".own(),
+            "s 1.0.0 lib host [std] -> ".own(),
         ]
     );
     assert_eq!(
         ok(&world, &opts(Resolver::V2)),
-        vec![
-            "app 1.0.0 lib target [] -> s=s".to_string(),
-            "app 1.0.0 build host [] -> s=s".to_string(),
-            "s 1.0.0 lib target [] -> ".to_string(),
-            "s 1.0.0 lib host [std] -> ".to_string(),
+        vec_t![
+            "app 1.0.0 lib target [] -> s=s".own(),
+            "app 1.0.0 build host [] -> s=s".own(),
+            "s 1.0.0 lib target [] -> ".own(),
+            "s 1.0.0 lib host [std] -> ".own(),
         ]
     );
     let graph = match solve(&world, &opts(Resolver::V2)) {
@@ -809,11 +872,11 @@ fn proc_macro_dependencies_are_decoupled() {
     let got = ok(&world, &opts(Resolver::V2));
     assert_eq!(
         got,
-        vec![
-            "app 1.0.0 lib target [] -> m=m,s=s".to_string(),
-            "m 1.0.0 proc-macro host [] -> s=s".to_string(),
-            "s 1.0.0 lib target [] -> ".to_string(),
-            "s 1.0.0 lib host [full] -> ".to_string(),
+        vec_t![
+            "app 1.0.0 lib target [] -> m=m,s=s".own(),
+            "m 1.0.0 proc-macro host [] -> s=s".own(),
+            "s 1.0.0 lib target [] -> ".own(),
+            "s 1.0.0 lib host [full] -> ".own(),
         ]
     );
     let graph = match solve(&world, &opts(Resolver::V2)) {
@@ -845,7 +908,7 @@ fn a_proc_macro_test_harness_is_on_the_host_side() {
     for line in ["m 1.0.0 proc-macro host [] -> s=s", "s 1.0.0 lib host [] -> ", "s 1.0.0 lib target [asm] -> ", "v 1.0.0 lib host [dev] -> ", "b 1.0.0 lib host [] -> s=s"] {
         assert!(got.iter().any(|l| l == line), "no `{line}` in {got:#?}");
     }
-    let harness: StdVec<&StdString> = got.iter().filter(|l| l.starts_with("m 1.0.0 test ")).collect();
+    let harness: Vs<&Txt> = got.iter().filter(|l| l.starts_with("m 1.0.0 test ")).collect_in(a());
     assert_eq!(harness.len(), 1, "one harness: {got:#?}");
     assert!(harness[0].starts_with("m 1.0.0 test host [] -> ") && harness[0].contains("s=s") && harness[0].contains("v=v"), "the harness is a host unit on `s` and `v`: {got:#?}");
     assert_eq!(got.iter().filter(|l| l.starts_with("s 1.0.0 lib host")).count(), 1, "one host `s`, shared by m, its harness and b: {got:#?}");
@@ -863,12 +926,12 @@ fn target_specific_dependencies() {
         pkg("s").feature("win", &[]),
         pkg("w"),
     ];
-    assert_eq!(ok(&world, &opts(Resolver::V2)), vec!["app 1.0.0 lib target [] -> s=s".to_string(), "s 1.0.0 lib target [] -> ".to_string()]);
-    assert_eq!(features_of(&ok(&world, &opts(Resolver::V1)), "s "), vec!["s 1.0.0 lib target [win] -> ".to_string()]);
+    assert_eq!(ok(&world, &opts(Resolver::V2)), vec_t!["app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]);
+    assert_eq!(features_of(&ok(&world, &opts(Resolver::V1)), "s "), vec_t!["s 1.0.0 lib target [win] -> ".own()]);
     let on_windows = Opts { target: windows(), ..opts(Resolver::V2) };
     let got = ok(&world, &on_windows);
-    assert_eq!(features_of(&got, "s "), vec!["s 1.0.0 lib target [win] -> ".to_string()]);
-    assert_eq!(features_of(&got, "w "), vec!["w 1.0.0 lib target [] -> ".to_string()]);
+    assert_eq!(features_of(&got, "s "), vec_t!["s 1.0.0 lib target [win] -> ".own()]);
+    assert_eq!(features_of(&got, "w "), vec_t!["w 1.0.0 lib target [] -> ".own()]);
     // A target name.
     let named = [pkg("app").member().dep(dep("w").on("x86_64-pc-windows-msvc")), pkg("w")];
     assert_eq!(ok(&named, &opts(Resolver::V2)).len(), 1);
@@ -884,17 +947,17 @@ fn dev_dependencies_only_with_tests() {
         pkg("t"),
     ];
     let calm = ok(&world, &opts(Resolver::V2));
-    assert_eq!(calm, vec!["app 1.0.0 lib target [] -> s=s".to_string(), "s 1.0.0 lib target [] -> ".to_string()]);
+    assert_eq!(calm, vec_t!["app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]);
     let leaked = ok(&world, &Opts { plant: Plant::DevLeaks, ..opts(Resolver::V2) });
     assert_ne!(features_of(&leaked, "s "), features_of(&calm, "s "), "the planted leak went unseen");
     let tests = ok(&world, &Opts { tests: true, ..opts(Resolver::V2) });
     assert_eq!(
         tests,
-        vec![
-            "app 1.0.0 lib target [] -> s=s".to_string(),
-            "app 1.0.0 test target [] -> s=s,t=t".to_string(),
-            "s 1.0.0 lib target [dev] -> ".to_string(),
-            "t 1.0.0 lib target [] -> ".to_string(),
+        vec_t![
+            "app 1.0.0 lib target [] -> s=s".own(),
+            "app 1.0.0 test target [] -> s=s,t=t".own(),
+            "s 1.0.0 lib target [dev] -> ".own(),
+            "t 1.0.0 lib target [] -> ".own(),
         ]
     );
 }
@@ -909,10 +972,10 @@ fn a_dev_dependency_on_the_tested_library_is_two_units_not_a_cycle() {
     let world = [pkg("app").member().dep(dep("h").dev()), pkg("h").dep(dep("app"))];
     assert_eq!(
         ok(&world, &Opts { tests: true, ..opts(Resolver::V2) }),
-        vec![
-            "app 1.0.0 lib target [] -> ".to_string(),
-            "app 1.0.0 test target [] -> h=h".to_string(),
-            "h 1.0.0 lib target [] -> app=app".to_string(),
+        vec_t![
+            "app 1.0.0 lib target [] -> ".own(),
+            "app 1.0.0 test target [] -> h=h".own(),
+            "h 1.0.0 lib target [] -> app=app".own(),
         ]
     );
 }
@@ -928,10 +991,10 @@ fn renamed_and_two_versions() {
     ];
     assert_eq!(
         ok(&world, &opts(Resolver::V2)),
-        vec![
-            "app 1.0.0 lib target [] -> s=s,s_two=s".to_string(),
-            "s 1.0.0 lib target [] -> ".to_string(),
-            "s 2.0.0 lib target [new] -> ".to_string(),
+        vec_t![
+            "app 1.0.0 lib target [] -> s=s,s_two=s".own(),
+            "s 1.0.0 lib target [] -> ".own(),
+            "s 2.0.0 lib target [new] -> ".own(),
         ]
     );
 }
@@ -946,7 +1009,7 @@ fn bins_depend_on_their_library() {
     };
     assert_eq!(
         lines(&graph),
-        vec!["app 1.0.0 lib target [] -> here=here".to_string(), "app 1.0.0 bin:cli target [] -> app=app,here=here".to_string(), "here 1.0.0 lib target [] -> ".to_string()]
+        vec_t!["app 1.0.0 lib target [] -> here=here".own(), "app 1.0.0 bin:cli target [] -> app=app,here=here".own(), "here 1.0.0 lib target [] -> ".own()]
     );
 }
 
@@ -983,7 +1046,7 @@ fn resolver_defaults() {
 #[test]
 fn cfg_predicates() {
     let m = mac();
-    let holds = |p: &str| m.holds(&Platform::parse(p, a()), a());
+    let holds = |p: &str| m.holds(&Platform::parse(p, a()));
     assert_eq!(holds("cfg(unix)"), Ok(true));
     assert_eq!(holds("cfg(all(unix, not(windows)))"), Ok(true));
     assert_eq!(holds("cfg(any(windows, target_os = \"linux\"))"), Ok(false));
@@ -1000,15 +1063,15 @@ fn unit_cfgs() {
         Ok(g) => g,
         Err(e) => panic!("{e}"),
     };
-    let text = |u: usize| -> StdVec<StdString> {
+    let text = |u: usize| -> Vs<Txt> {
         graph.units[u]
             .cfg
             .iter()
             .map(|c| match &c.value {
-                Some(v) => format!("{}=\"{}\"", c.name, v),
-                None => c.name.to_string(),
+                Some(v) => format_t!("{}=\"{}\"", c.name, v),
+                None => c.name.own(),
             })
-            .collect()
+            .collect_in(a())
     };
     // The test unit unwinds whatever the profile says. This is Cargo's rule, quoted at resolve.rs
     // `unit_cfg`: "Tests, benchmarks, build scripts, and proc macros ignore the `panic`
@@ -1016,7 +1079,7 @@ fn unit_cfgs() {
     // `mac()` lists no panic atom.
     assert_eq!(
         text(1),
-        vec![
+        vec_t![
             "debug_assertions",
             "feature=\"default\"",
             "feature=\"x\"",
@@ -1029,15 +1092,15 @@ fn unit_cfgs() {
     );
     // The library unit is not a test. It keeps what the profile's desc says: no `test`, and no
     // panic atom, since `mac()` lists none.
-    assert!(!text(0).contains(&"test".to_owned()));
+    assert!(!text(0).contains(&"test".own()));
     assert!(!text(0).iter().any(|atom| atom.starts_with("panic")), "a non-test unit's panic is the profile's: {:?}", text(0));
 }
 
 /// A drawn workspace: packages `p0..pn`, each depending only on later ones, with features whose
 /// values name what exists; `p0` is the one member.
-fn draw_world(tape: &Tape) -> StdVec<P> {
+fn draw_world(tape: &Tape) -> Vs<P> {
     let n = 2 + tape.index(5, "packages");
-    let mut world: StdVec<P> = (0..n).map(|i| pkg(&format!("p{i}"))).collect();
+    let mut world: Vs<P> = (0..n).map(|i| pkg(&format_t!("p{i}"))).collect_in(a());
     world[0].member = true;
     for i in (0..n).rev() {
         world[i].proc_macro = i > 0 && tape.index(5, "proc-macro") == 0;
@@ -1046,8 +1109,8 @@ fn draw_world(tape: &Tape) -> StdVec<P> {
             if tape.index(3, "depends") != 0 {
                 continue;
             }
-            let child_features: StdVec<StdString> = world[j].features.iter().map(|f| f.0.clone()).collect();
-            let mut d = dep(&format!("p{j}"));
+            let child_features: Vs<Txt> = world[j].features.iter().map(|f| f.0.clone()).collect_in(a());
+            let mut d = dep(&format_t!("p{j}"));
             d.optional = tape.bool("optional");
             d.default_features = tape.bool("defaults");
             d.kind = match tape.index(4, "kind") {
@@ -1056,7 +1119,7 @@ fn draw_world(tape: &Tape) -> StdVec<P> {
                 _ => DepKind::Normal,
             };
             if tape.index(4, "platform") == 0 {
-                d.platform = Some(tape.one_of(&["cfg(windows)", "cfg(unix)"], "which").to_string());
+                d.platform = Some(tape.one_of(&["cfg(windows)", "cfg(unix)"], "which").own());
             }
             if !child_features.is_empty() && tape.bool("wants a feature") {
                 d.features.push(tape.one_of(&child_features, "feature").clone());
@@ -1065,33 +1128,33 @@ fn draw_world(tape: &Tape) -> StdVec<P> {
         }
         let nf = tape.index(4, "features");
         for k in 0..nf {
-            let mut values: StdVec<StdString> = StdVec::new();
+            let mut values: Vs<Txt> = Vec::new_in(a());
             for _ in 0..tape.index(3, "values") {
                 let deps = world[i].deps.clone();
                 match tape.index(4, "value kind") {
-                    0 if k > 0 => values.push(format!("f{}", tape.index(k, "earlier feature"))),
+                    0 if k > 0 => values.push(format_t!("f{}", tape.index(k, "earlier feature"))),
                     1 if deps.iter().any(|d| d.optional) => {
-                        let opt: StdVec<&D> = deps.iter().filter(|d| d.optional).collect();
-                        values.push(format!("dep:{}", tape.one_of(&opt, "dep").key));
+                        let opt: Vs<&D> = deps.iter().filter(|d| d.optional).collect_in(a());
+                        values.push(format_t!("dep:{}", tape.one_of(&opt, "dep").key));
                     }
                     2 | 3 if !deps.is_empty() => {
                         let d = tape.one_of(&deps, "dep");
                         let j: usize = d.key[1..].parse().expect("p<j>");
-                        let fs: StdVec<StdString> = world[j].features.iter().map(|f| f.0.clone()).collect();
+                        let fs: Vs<Txt> = world[j].features.iter().map(|f| f.0.clone()).collect_in(a());
                         if fs.is_empty() {
                             continue;
                         }
                         let weak = if d.optional && tape.bool("weak") { "?" } else { "" };
-                        values.push(format!("{}{weak}/{}", d.key, tape.one_of(&fs, "dep feature")));
+                        values.push(format_t!("{}{weak}/{}", d.key, tape.one_of(&fs, "dep feature")));
                     }
                     _ => {}
                 }
             }
-            world[i].features.push((format!("f{k}"), values));
+            world[i].features.push((format_t!("f{k}"), values));
         }
         if !world[i].features.is_empty() && tape.bool("has default") {
             let f = tape.one_of(&world[i].features, "default").0.clone();
-            world[i].features.push(("default".to_owned(), vec![f]));
+            world[i].features.push(("default".own(), vec_t![f]));
         }
     }
     world
@@ -1102,9 +1165,9 @@ fn identity(line: &str) -> &str {
     line.split(" [").next().unwrap_or(line)
 }
 
-fn feature_list(line: &str) -> StdVec<&str> {
+fn feature_list(line: &str) -> Vs<&str> {
     let inner = line.split(" [").nth(1).and_then(|s| s.split(']').next()).unwrap_or("");
-    inner.split(',').filter(|s| !s.is_empty()).collect()
+    inner.split(',').filter(|s| !s.is_empty()).collect_in(a())
 }
 
 /// Property: enabling a root feature (or tests) removes no unit and no feature.
@@ -1113,7 +1176,7 @@ fn enabling_a_feature_removes_nothing() {
     blaze_sim::check(Config::cases(400), |tape| {
         let world = draw_world(tape);
         let resolver = *tape.one_of(&[Resolver::V1, Resolver::V2], "resolver");
-        let root_features: StdVec<StdString> = world[0].features.iter().map(|f| f.0.clone()).collect();
+        let root_features: Vs<Txt> = world[0].features.iter().map(|f| f.0.clone()).collect_in(a());
         let mut small = opts(resolver);
         small.no_default_features = tape.bool("no defaults");
         small.tests = tape.bool("tests");
@@ -1128,17 +1191,17 @@ fn enabling_a_feature_removes_nothing() {
             1 => big.tests = true,
             _ => big.no_default_features = false,
         }
-        let s = solve(&world, &small).map_err(|e| Broke::Harness(format!("{e}")))?;
-        let b = solve(&world, &big).map_err(|e| Broke::Harness(format!("{e}")))?;
+        let s = solve(&world, &small).map_err(|e| harness(format_args!("{e}")))?;
+        let b = solve(&world, &big).map_err(|e| harness(format_args!("{e}")))?;
         let (s, b) = (lines(&s), lines(&b));
         for line in s.iter() {
             let Some(bigger) = b.iter().find(|l| identity(l) == identity(line)) else {
-                return Err(Broke::Oracle(format!("unit `{}` went away:\n small: {s:?}\n big: {b:?}", identity(line))));
+                return Err(oracle(format_args!("unit `{}` went away:\n small: {s:?}\n big: {b:?}", identity(line))));
             };
             let have = feature_list(bigger);
             for f in feature_list(line) {
                 if !have.contains(&f) {
-                    return Err(Broke::Oracle(format!("feature `{f}` of `{}` went away", identity(line))));
+                    return Err(oracle(format_args!("feature `{f}` of `{}` went away", identity(line))));
                 }
             }
         }
@@ -1153,11 +1216,11 @@ fn any_work_order_gives_one_graph() {
         let world = draw_world(tape);
         let mut o = opts(*tape.one_of(&[Resolver::V1, Resolver::V2], "resolver"));
         o.tests = tape.bool("tests");
-        let calm = solve(&world, &o).map_err(|e| Broke::Harness(format!("{e}")))?;
-        let drawn = solve_by(&world, &o, &mut |n| tape.index(n, "pick")).map_err(|e| Broke::Oracle(format!("{e}")))?;
+        let calm = solve(&world, &o).map_err(|e| harness(format_args!("{e}")))?;
+        let drawn = solve_by(&world, &o, &mut |n| tape.index(n, "pick")).map_err(|e| oracle(format_args!("{e}")))?;
         let (calm, drawn) = (lines(&calm), lines(&drawn));
         if calm != drawn {
-            return Err(Broke::Oracle(format!("orders differ:\n calm: {calm:?}\n drawn: {drawn:?}")));
+            return Err(oracle(format_args!("orders differ:\n calm: {calm:?}\n drawn: {drawn:?}")));
         }
         Ok(())
     });
@@ -1169,7 +1232,7 @@ fn dev_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let world = draw_world(tape);
     let mut without = world.clone();
     // Deleted with the values naming them (each drawn entry has a key of its own).
-    let dev: StdVec<StdString> = without[0].deps.iter().filter(|d| d.kind == DepKind::Dev).map(|d| d.key.clone()).collect();
+    let dev: Vs<Txt> = without[0].deps.iter().filter(|d| d.kind == DepKind::Dev).map(|d| d.key.clone()).collect_in(a());
     without[0].deps.retain(|d| d.kind != DepKind::Dev);
     for (_, values) in without[0].features.iter_mut() {
         values.retain(|v| {
@@ -1178,11 +1241,11 @@ fn dev_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         });
     }
     let o = Opts { plant, ..opts(Resolver::V2) };
-    let got = solve(&world, &o).map_err(|e| Broke::Harness(format!("{e}")))?;
-    let want = solve(&without, &o).map_err(|e| Broke::Harness(format!("{e}")))?;
+    let got = solve(&world, &o).map_err(|e| harness(format_args!("{e}")))?;
+    let want = solve(&without, &o).map_err(|e| harness(format_args!("{e}")))?;
     let (got, want) = (lines(&got), lines(&want));
     if got != want {
-        return Err(Broke::Oracle(format!("dev-dependencies took part:\n with: {got:?}\n without: {want:?}")));
+        return Err(oracle(format_args!("dev-dependencies took part:\n with: {got:?}\n without: {want:?}")));
     }
     Ok(())
 }
@@ -1203,29 +1266,29 @@ fn the_record_round_trips_and_is_one_bytes() {
         let world = draw_world(tape);
         let mut o = opts(*tape.one_of(&[Resolver::V1, Resolver::V2], "resolver"));
         o.tests = tape.bool("tests");
-        let calm = solve(&world, &o).map_err(|e| Broke::Harness(format!("{e}")))?;
-        let drawn = solve_by(&world, &o, &mut |n| tape.index(n, "pick")).map_err(|e| Broke::Oracle(format!("{e}")))?;
+        let calm = solve(&world, &o).map_err(|e| harness(format_args!("{e}")))?;
+        let drawn = solve_by(&world, &o, &mut |n| tape.index(n, "pick")).map_err(|e| oracle(format_args!("{e}")))?;
         let host = mac();
-        let encode = |g: &UnitGraph<'static>| record::encode(g, &o.target, &host, a()).map_err(|e| Broke::Oracle(format!("{e}")));
+        let encode = |g: &UnitGraph<'static>| record::encode(g, &o.target, &host, a()).map_err(|e| oracle(format_args!("{e}")));
         let bytes = encode(&calm)?;
         if encode(&drawn)? != bytes {
-            return Err(Broke::Oracle("two work orders wrote different bytes".to_string()));
+            return Err(oracle(format_args!("two work orders wrote different bytes")));
         }
-        let back = record::decode(&bytes, a()).map_err(|e| Broke::Oracle(format!("{e}")))?;
+        let back = record::decode(&bytes, a()).map_err(|e| oracle(format_args!("{e}")))?;
         if back.target != o.target || back.host != host {
-            return Err(Broke::Oracle("the decoded platforms are not the encoded ones".to_string()));
+            return Err(oracle(format_args!("the decoded platforms are not the encoded ones")));
         }
         let back = back.graph;
         if back.units != calm.units || back.resolver != calm.resolver || back.meta != calm.meta {
-            return Err(Broke::Oracle("the decoded graph is not the encoded one".to_string()));
+            return Err(oracle(format_args!("the decoded graph is not the encoded one")));
         }
         if encode(&back)? != bytes {
-            return Err(Broke::Oracle("encoding the decoded graph gave other bytes".to_string()));
+            return Err(oracle(format_args!("encoding the decoded graph gave other bytes")));
         }
         // Every proper prefix is refused, never read as a smaller graph.
         let cut = tape.index(bytes.len(), "cut");
         if record::decode(&bytes[..cut], a()).is_ok() {
-            return Err(Broke::Oracle(format!("a record cut at {cut} of {} decoded", bytes.len())));
+            return Err(oracle(format_args!("a record cut at {cut} of {} decoded", bytes.len())));
         }
         Ok(())
     });
@@ -1233,21 +1296,21 @@ fn the_record_round_trips_and_is_one_bytes() {
 
 /// A two-member workspace's files, `a` asking `b` for `features`; `a`'s manifest carries
 /// `extra` (lines that change no resolution: a description, a comment, a key order).
-fn workspace_files(features: &str, extra: &str) -> StdVec<(StdString, StdString)> {
-    vec![
-        ("Cargo.toml".to_string(), "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n".to_string()),
+fn workspace_files(features: &str, extra: &str) -> Vs<(Txt, Txt)> {
+    vec_t![
+        ("Cargo.toml".own(), "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n".own()),
         (
-            "a/Cargo.toml".to_string(),
-            format!("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}\n[dependencies]\nb = {{ path = \"../b\", features = [{features}] }}\n"),
+            "a/Cargo.toml".own(),
+            format_t!("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}\n[dependencies]\nb = {{ path = \"../b\", features = [{features}] }}\n"),
         ),
-        ("a/src/lib.rs".to_string(), StdString::new()),
-        ("b/Cargo.toml".to_string(), "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nx = []\ny = []\n".to_string()),
-        ("b/src/lib.rs".to_string(), StdString::new()),
+        ("a/src/lib.rs".own(), String::new_in(a())),
+        ("b/Cargo.toml".own(), "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nx = []\ny = []\n".own()),
+        ("b/src/lib.rs".own(), String::new_in(a())),
     ]
 }
 
 /// The layout of in-memory `files` (sorted by path), each read put into `source`.
-fn lay_out_files(files: &[(StdString, StdString)], source: &mut record::Source) -> blaze_manifest::layout::Units<'static> {
+fn lay_out_files(files: &[(Txt, Txt)], source: &mut record::Source) -> blaze_manifest::layout::Units<'static> {
     use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
     let mut reader = Layout::new("", a()).expect("layout");
     for _ in 0..64 {
@@ -1264,10 +1327,10 @@ fn lay_out_files(files: &[(StdString, StdString)], source: &mut record::Source) 
                 }
                 Need::Listing(dir) => {
                     let prefix = match dir.is_empty() {
-                        true => StdString::new(),
-                        false => format!("{dir}/"),
+                        true => String::new_in(a()),
+                        false => format_t!("{dir}/"),
                     };
-                    let mut entries: StdVec<Entry<'_>> = StdVec::new();
+                    let mut entries: Vs<Entry<'_>> = Vec::new_in(a());
                     for (path, _) in files.iter() {
                         let Some(rest) = path.strip_prefix(prefix.as_str()) else { continue };
                         let (name, is_dir) = match rest.find('/') {
@@ -1289,14 +1352,14 @@ fn lay_out_files(files: &[(StdString, StdString)], source: &mut record::Source) 
 }
 
 /// The record's bytes and source digest of the workspace of `files`, all members asked.
-fn graph_record(files: &[(StdString, StdString)]) -> (StdVec<u8>, [u8; 32]) {
+fn graph_record(files: &[(Txt, Txt)]) -> (Vs<u8>, [u8; 32]) {
     let lock_text = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\n";
-    let lock: &'static Lock<'static> = std::boxed::Box::leak(std::boxed::Box::new(Lock::read(lock_text.as_bytes(), a()).expect("lock")));
+    let lock: &'static Lock<'static> = forever(Lock::read(lock_text.as_bytes(), a()).expect("lock"));
     let mut source = record::Source::new();
     source.lock(lock_text.as_bytes());
     let units = lay_out_files(files, &mut source);
     let mut roots = Vec::new_in(a());
-    let mut members = StdVec::new();
+    let mut members = Vec::new_in(a());
     for m in units.members.iter() {
         let id = lock.named(&m.name).next().expect("member locked");
         roots.push(id);
@@ -1313,7 +1376,7 @@ fn graph_record(files: &[(StdString, StdString)]) -> (StdVec<u8>, [u8; 32]) {
         Pass::Done(graph) => graph,
         Pass::Need(_) | Pass::Partial(_) => panic!("a workspace of members needs nothing"),
     };
-    (record::encode(&graph, &target, &target, a()).expect("its own cfg").iter().copied().collect(), source.finish().0)
+    (record::encode(&graph, &target, &target, a()).expect("its own cfg").iter().copied().collect_in(a()), source.finish().0)
 }
 
 /// Early cutoff: an edit to a member's manifest that changes no resolution changes the
@@ -1371,11 +1434,11 @@ version = \"0.1.0\"
 ";
     let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
     let app_id = lock.named("app").next().expect("app");
-    let foo1_id = lock.named("foo").find(|id| format!("{}", lock.package(*id).version) == "1.0.0").expect("foo 1.0.0");
-    let foo2_id = lock.named("foo").find(|id| format!("{}", lock.package(*id).version) == "2.0.0").expect("foo 2.0.0");
+    let foo1_id = lock.named("foo").find(|id| format_t!("{}", lock.package(*id).version) == "1.0.0").expect("foo 1.0.0");
+    let foo2_id = lock.named("foo").find(|id| format_t!("{}", lock.package(*id).version) == "2.0.0").expect("foo 2.0.0");
     let helper_id = lock.named("helper").next().expect("helper");
 
-    let empty_pkg = |name: &str, deps: StdVec<Dep<'static>>| -> Package<'static> {
+    let empty_pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
         let mut d = Vec::new_in(a());
         for dep in deps {
             d.push(dep);
@@ -1407,21 +1470,21 @@ version = \"0.1.0\"
 
     let app_pkg = empty_pkg(
         "app",
-        vec![
+        vec_t![
             make_dep("foo", "foo", DepKind::Normal, DepSource::Registry { req: Some(t("1.0")) }),
             make_dep("foo2", "foo", DepKind::Normal, DepSource::Registry { req: Some(t("2.0")) }),
         ],
     );
     let foo1_pkg = empty_pkg(
         "foo",
-        vec![
+        vec_t![
             make_dep("helper", "helper", DepKind::Normal, DepSource::Path),
             // Not in Cargo.lock: must be ignored because foo 1.0.0 is NOT a workspace member.
             make_dep("missing_dev", "missing_dev", DepKind::Dev, DepSource::Registry { req: Some(t("1.0")) }),
         ],
     );
-    let foo2_pkg = empty_pkg("foo", vec![]);
-    let helper_pkg = empty_pkg("helper", vec![]);
+    let foo2_pkg = empty_pkg("foo", vec_t![]);
+    let helper_pkg = empty_pkg("helper", vec_t![]);
 
     let mut roots = Vec::new_in(a());
     roots.push(app_id);
@@ -1441,7 +1504,7 @@ version = \"0.1.0\"
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("graph should resolve cleanly"),
     };
-    let summary: StdVec<StdString> = graph.units.iter().map(|u| format!("{} {} {:?}", u.name.as_str(), u.version.as_str(), u.kind)).collect();
+    let summary: Vs<Txt> = graph.units.iter().map(|u| format_t!("{} {} {:?}", u.name.as_str(), u.version.as_str(), u.kind)).collect_in(a());
     assert!(summary.iter().any(|s| s == "foo 1.0.0 Lib"), "patched foo 1.0.0 missing: {summary:?}");
     assert!(summary.iter().any(|s| s == "foo 2.0.0 Lib"), "registry foo 2.0.0 missing: {summary:?}");
     assert!(summary.iter().any(|s| s == "helper 0.1.0 Lib"), "transitive helper missing: {summary:?}");
@@ -1457,7 +1520,7 @@ version = \"0.1.0\"
         Pass::Need(ids) => {
             for id in ids.iter().copied() {
                 if id == foo2_id {
-                    missing.package(id, Some(empty_pkg("foo", vec![]))).expect("foo2");
+                    missing.package(id, Some(empty_pkg("foo", vec_t![]))).expect("foo2");
                 } else {
                     missing.package(id, None).expect("unreadable");
                 }
@@ -1504,11 +1567,7 @@ version = \"0.0.0\"
     let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
     let shell_id = lock.named("shell").next().expect("shell");
     let bgit_id = lock.named("bgit").next().expect("bgit");
-    let pkg = |name: &str, deps: StdVec<Dep<'static>>| -> Package<'static> {
-        let mut d = Vec::new_in(a());
-        for dep in deps {
-            d.push(dep);
-        }
+    let pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
         Package {
             name: t(name),
             edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
@@ -1518,12 +1577,12 @@ version = \"0.0.0\"
             build: None,
             links: None,
             features: Vec::new_in(a()),
-            deps: d,
+            deps,
             meta: crate::PackageMeta::unstated(a()),
             patched_from: Vec::new_in(a()),
         }
     };
-    let line = |key: &str, platform: Option<&str>, source: DepSource<'static>| Dep {
+    let line =|key: &str, platform: Option<&str>, source: DepSource<'static>| Dep {
         key: t(key),
         package: t(key),
         kind: DepKind::Normal,
@@ -1536,7 +1595,7 @@ version = \"0.0.0\"
     let shell = |bgit: DepSource<'static>| {
         pkg(
             "shell",
-            vec![line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })],
+            vec_t![line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })],
         )
     };
     let target = mac();
@@ -1565,13 +1624,13 @@ version = \"0.0.0\"
     let asked = ask();
     let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
     res.member(shell_id, shell(DepSource::Path)).expect("member shell");
-    res.package(bgit_id, Some(pkg("bgit", vec![]))).expect("path package bgit");
+    res.package(bgit_id, Some(pkg("bgit", vec_t![]))).expect("path package bgit");
     let graph = match res.pass().expect("pass") {
         Pass::Done(graph) => graph,
         Pass::Need(ids) => panic!("asked for {} package(s) with every reached package answered", ids.len()),
         Pass::Partial(_) => panic!("partial with every reached package answered"),
     };
-    let names: StdVec<&str> = graph.units.iter().map(|u| u.name.as_str()).collect();
+    let names: Vs<&str> = graph.units.iter().map(|u| u.name.as_str()).collect_in(a());
     assert!(names.contains(&"bgit"), "bgit is a unit: {names:?}");
     assert!(!names.contains(&"winonly"), "a cfg(windows) line was reached on macOS: {names:?}");
 }
@@ -1611,7 +1670,7 @@ version = "2.0.0"
         features: Vec::new_in(a()),
         source: DepSource::Git { url: t(url) },
     };
-    let make_pkg = |name: &str, deps: StdVec<Dep<'static>>, patched_from: Option<&str>| -> Package<'static> {
+    let make_pkg = |name: &str, deps: Vs<Dep<'static>>, patched_from: Option<&str>| -> Package<'static> {
         let mut d = Vec::new_in(a());
         for dep in deps {
             d.push(dep);
@@ -1636,14 +1695,14 @@ version = "2.0.0"
     };
     let app_pkg = make_pkg(
         "app",
-        vec![
+        vec_t![
             make_dep("foo_a", "https://example.com/a/foo.git"),
             make_dep("foo_b", "https://example.com/b/foo"),
         ],
         None,
     );
-    let foo1_pkg = make_pkg("foo", vec![], Some("https://example.com/a/foo"));
-    let foo2_pkg = make_pkg("foo", vec![], Some("https://example.com/b/foo.git"));
+    let foo1_pkg = make_pkg("foo", vec_t![], Some("https://example.com/a/foo"));
+    let foo2_pkg = make_pkg("foo", vec_t![], Some("https://example.com/b/foo.git"));
 
     let target = mac();
     let mut roots = Vec::new_in(a());
@@ -1668,7 +1727,7 @@ version = "2.0.0"
 /// panic=unwind override) and rejects extra, missing, or unsorted cfg atoms with `NotItsCfg`.
 #[test]
 fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
-    let ps = vec![
+    let ps = vec_t![
         pkg("app").member().feature("f1", &[]).dep(dep("pm")),
         pkg("pm").proc_macro(),
     ];
@@ -1732,7 +1791,7 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
         TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
     };
 
-    let ps = vec![
+    let ps = vec_t![
         // 0: app (has normal dep `normal_only` and build-dep `rustix_like`)
         pkg("app")
             .member()
@@ -1850,7 +1909,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
     };
 
-    let ps = vec![
+    let ps = vec_t![
         // 0: app depends on `shared` normally with `feat_a` AND as a build-dep with `feat_b`.
         pkg("app")
             .member()
@@ -1909,7 +1968,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         fs.extend(u.features.iter().map(|f| f.as_str()));
         shared_bs_feats.push(fs);
     }
-    shared_bs_feats.sort_by(|x, y| x.as_slice().cmp(y.as_slice()));
+    shared_bs_feats.sort_unstable_by(|x, y| x.as_slice().cmp(y.as_slice()));
     assert_eq!(shared_bs_feats.len(), 2);
     assert_eq!(shared_bs_feats[0].as_slice(), ["feat_a"]);
     assert_eq!(shared_bs_feats[1].as_slice(), ["feat_b"]);
@@ -1927,7 +1986,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
         TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
     };
 
-    let ps = vec![
+    let ps = vec_t![
         // 0: app has normal dep `normal_only` (must NOT be walked) and two platform-specific build-deps.
         pkg("app")
             .member()
@@ -1972,7 +2031,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
         .expect("shared lib unit");
     let mut feats = Vec::new_in(a());
     feats.extend(shared_unit.features.iter().map(|f| f.as_str()));
-    feats.sort();
+    feats.sort_unstable();
     assert_eq!(feats.as_slice(), ["feat_a", "feat_b"], "resolver 1 must unify inactive Linux `feat_a` with active WASI `feat_b`");
 }
 
@@ -1997,7 +2056,7 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
         TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
     };
 
-    let ps = vec![
+    let ps = vec_t![
         // 0: app depends on proc-macro `pm`
         pkg("app").member().dep(dep("pm")),
         // 1: pm depends on `libc` ONLY under `cfg(unix)` (with default+std features)
@@ -2101,7 +2160,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers(
         TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
     };
 
-    let ps = vec![
+    let ps = vec_t![
         // 0: app depends on `libc` (Target) and `pm` (ProcMacro)
         pkg("app").member().dep(dep("libc")).dep(dep("pm")),
         // 1: pm depends on `libc` ONLY under `cfg(unix)` (Host) with the exact same default+std features
@@ -2184,7 +2243,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
     };
 
-    let ps = vec![
+    let ps = vec_t![
         pkg("app").member().dep(dep("pm")),
         pkg("pm").proc_macro().build().dep(dep("helper")),
         pkg("helper").feature("default", &["std"]).feature("std", &[]),

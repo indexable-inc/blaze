@@ -12,9 +12,9 @@
 
 use core::cell::Cell;
 use core::fmt;
+use core::panic::Location;
 use core::sync::atomic::Ordering;
-use std::alloc::Global;
-use std::panic::{self, AssertUnwindSafe, Location, PanicHookInfo};
+use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
 use std::sync::Once;
 use std::{env, fs::File, os::unix::fs::FileExt};
 
@@ -28,6 +28,7 @@ use crate::search::{
     Broke, Broken, Config, Ended, Failed, Failure, Given, GivenError, Next, Origin, Passed, SEED,
     SEEDS, Search, TAPE, Verdict,
 };
+use crate::Root;
 use crate::observe::{self, ObserveMode};
 use crate::tape::{Record, Tail, Tape};
 use crate::text;
@@ -113,7 +114,7 @@ mod local {
         reason = "the kept panic is one per thread, and the search that ran the case takes it before its next run: it holds at most one panic's message and place"
     )]
 
-    use std::cell::Cell;
+    use core::cell::Cell;
 
     use super::Kept;
 
@@ -153,7 +154,8 @@ fn install_hook() {
 )]
 fn replace_hook() {
     let before = panic::take_hook();
-    let hook = Box::new_in(move |info: &PanicHookInfo<'_>| on_panic(&before, info), Global);
+    // std's `Box`: the one type `panic::set_hook` takes.
+    let hook = Box::new(move |info: &PanicHookInfo<'_>| on_panic(&before, info));
     panic::set_hook(hook);
 }
 
@@ -163,11 +165,11 @@ fn replace_hook() {
     blaze::std_use,
     reason = "the hook is process-wide and finds the search it serves through the panicking thread's depth"
 )]
-#[expect(
-    blaze::dropped_error,
-    reason = "the hook can run while a thread is torn down, when its thread-locals are gone and so is any search on it: no depth to read is depth 0"
-)]
 fn on_panic(before: &(dyn Fn(&PanicHookInfo<'_>) + Sync + Send), info: &PanicHookInfo<'_>) {
+    // The `AccessError` is dropped on purpose: the hook can run while a thread is torn down,
+    // when its thread-locals are gone and so is any search on it: no depth to read is depth 0.
+    // (`blaze::discarded_error` does not see `try_with(..).unwrap_or(..)`: an `Option` has
+    // `unwrap_or` too.)
     let inside = DEPTH.try_with(Cell::get).unwrap_or(0) > 0;
     if inside {
         keep(info);
@@ -903,10 +905,10 @@ pub(crate) fn say_observed(at: &Location<'_>, lines: &str) {
     eprint!("{block}");
 }
 
-/// An empty buffer for observe lines (observe.rs) on the test process's heap: the driver is the
-/// one place that names the allocator they go in (see the crate's `blaze::hot_alloc` note).
-pub(crate) fn observed_lines() -> blaze_own::String<Global> {
-    blaze_own::String::new_in(Global)
+/// An empty buffer for observe lines (observe.rs) in the test root: the driver is the one place
+/// that names the allocator they go in (see the crate's `blaze::hot_alloc` note).
+pub(crate) fn observed_lines() -> blaze_own::String<Root> {
+    blaze_own::String::new_in(Root::default())
 }
 
 /// The test's name, or else `file:line` of the check.
@@ -1001,8 +1003,8 @@ fn report_unreached(place: &str, cases: u32, missing: &[&'static str]) -> String
 /// The report of a failure: what failed, the least tape, its choices that are not calm, the
 /// notes, and the line that replays it.
 fn report_failed(failed: &Failed, place: &str) -> String {
-    let mut values = Vec::new_in(Global);
-    failed.least.values_into(&mut values);
+    let mut values = blaze_own::Vec::new_in(Root::default());
+    failed.least.values_in(&mut values);
     let tape = text::print(&values);
     let mut out = failed_what(failed, place);
     failed_tape(&mut out, failed, &tape);

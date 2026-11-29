@@ -109,7 +109,8 @@ fn proc_macro(
         Ok(Place::Number(_)) => Err(HostError { ask: HostAsk::Place, why: HostWhy::Unreadable }),
         Err(error) => Err(error),
     };
-    let call = ProcCall { kind, input: out.call.input(), attr_args: out.call.attr_args(), file };
+    let call_path = crate::cx::CallPath::of(out.call.site.ctx);
+    let call = ProcCall { kind, input: out.call.input(), attr_args: out.call.attr_args(), file, call_path };
     let produced = cx.run_proc_macro(out.def, call, out.alloc)?;
     let (tokens, origins) = (produced.tokens.len(), produced.origins.len());
     if tokens != origins {

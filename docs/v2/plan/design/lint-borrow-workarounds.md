@@ -16,10 +16,10 @@ only after proving it.
 
 ## The rule for a finding
 
-1. **It passes the borrow checker on this body.** A lint query has `&Db` and cannot edit the
-   source speculatively, so the rewrite is made on the body's MIR and checked with
-   `hir_ty_borrowck::borrowck_rewritten(db, def, &body, mode)`, the borrow check of `def` with its
-   own MIR replaced (closures and `const` blocks from their queries). It is checked in the
+1. **It passes the borrow checker on this body.** A lint cannot edit the source
+   speculatively, so the rewrite is made on the body's MIR and checked by blaze-borrow with
+   `def`'s own MIR replaced (closures and `const` blocks as they are). That entry is not built:
+   the old front end's `borrowck_rewritten`, which did this, was deleted with it. It is checked in the
    database's mode, so the lint follows the checker: when lane borrowck-cursor makes the default
    accept the cursor cases (rust-lang/rust#57165, #63908, #108704), a cursor shape built here
    fires with no change to the lint.
@@ -29,20 +29,21 @@ only after proving it.
    nightly's) checker does.
 3. **It behaves the same**: no side effect lost or reordered, the same drops in the same order.
    Each shape below says why.
-4. **The fix is re-checked.** `blaze check --fix` settles the crate after applying fixes
-   (`crates/blaze-lints/src/fix.rs`), re-running `blaze_diagnostics::check_crate`, borrowck
-   included, and restores the texts when a fix adds an error. The MIR rewrite is the form the
+4. **The fix is re-checked.** `blaze check --fix` is to settle the crate after applying fixes,
+   re-running the check, borrowck included, and restore the texts when a fix adds an error (the
+   old front end's blaze-lints did; blaze-lint's fixer, `crates/blaze-lint/src/fix.rs`, is where
+   it goes). The MIR rewrite is the form the
    fix's borrows take, not the fix's own MIR, so this catches any gap between them.
 
 ## Published crates
 
 A crate graph does not say whether a crate is published or must build with stable Rust
-(`package.publish` and the MSRV are not in `base_db`, and threading them through `Setup` and
-`Conf` would touch every lint's input for this one). The split by checker answers it instead:
+(`package.publish` and the MSRV are not among a lint's inputs, and threading them through would
+touch every lint's input for this one). The split by checker answers it instead:
 a fix stable Rust accepts is safe for any crate, so `borrow_workaround` warns everywhere; a fix
 only blaze accepts is `nll_workaround`, allowed by default, on in a workspace that turns on
 `blaze::internal` (blaze's does) or names it. A published crate that leaves the default keeps
-building on stable Rust. If `base_db` later records `publish`, `nll_workaround` can warn in
+building on stable Rust. If a lint's inputs later carry `publish`, `nll_workaround` can warn in
 unpublished crates of any workspace.
 
 ## Shapes

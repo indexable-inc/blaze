@@ -6,8 +6,18 @@
 //! | [`T_CBOR`] (6) | one [`crate::msg::Up`] or [`crate::msg::Down`] | both |
 //! | [`T_EVENT`] (7) | one chat [`crate::event::Event`] | daemon to a chat attach; also every record of a chat log |
 //!
-//! The JSON protocol before schema 1 used types 1, 3 and 4; [`read`] refuses them by name.
-use std::io::{Read, Write};
+//! The JSON protocol before schema 1 used types 1, 3 and 4; [`check`] refuses them by name.
+//!
+//! Sans-IO: [`frame`] makes a frame's bytes, [`split`] takes the first whole frame off the bytes a driver has read so
+//! far. A driver writes a frame's bytes in one write (so frames from two writers never interleave mid-frame) and keeps
+//! reading into its buffer while [`split`] says `None`; the blocking and async read/write wrappers that lived here
+//! (`read`, `write`, `aio::*`) are each caller's driver now.
+#![blaze::sans_io]
+
+use core::alloc::Allocator;
+
+use blaze_own::Vec;
+use blaze_text::{Put, Show, Writes};
 
 /// Raw terminal bytes.
 pub const T_DATA: u8 = 2;
@@ -22,10 +32,64 @@ pub const HEAD: usize = 5;
 /// The largest payload either side accepts.
 pub const MAX_FRAME: usize = 64 << 20;
 
-/// A frame's bytes: header and payload.
+/// Why a header is refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FrameError {
+    /// A type of the JSON protocol harness spoke before schema 1 (1, 3 or 4): the other side is older.
+    JsonProtocol { t: u8 },
+    /// A type this schema does not have.
+    UnknownType { t: u8 },
+    /// A payload past [`MAX_FRAME`].
+    TooLong { len: usize },
+}
+
+impl Show for FrameError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            Self::JsonProtocol { t } => {
+                out.str("frame type ")
+                    .int(t)
+                    .str(" is the JSON protocol harness spoke before schema ")
+                    .int(crate::SCHEMA)
+                    .str("; this side speaks only deterministic CBOR (types ")
+                    .int(T_CBOR)
+                    .str(" and ")
+                    .int(T_EVENT)
+                    .str(", and ")
+                    .int(T_DATA)
+                    .str(" for terminal bytes): update the other side");
+            }
+            Self::UnknownType { t } => _ = out.str("frame type ").int(t).str(" is not in harness schema ").int(crate::SCHEMA),
+            Self::TooLong { len } => {
+                out.str("a frame of ").int(len).str(" bytes is past the ").int(MAX_FRAME).str("-byte limit");
+            }
+        }
+    }
+}
+
+/// The bridge `{}` and `core::error::Error` need; the text is [`Show`]'s.
+impl core::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+/// For `unwrap` in tests: the same text.
+impl core::fmt::Debug for FrameError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+impl core::error::Error for FrameError {}
+
+/// A frame's bytes in `alloc`: header and payload.
+///
+/// # Panics
+/// As [`head`].
 #[must_use]
-pub fn frame(t: u8, payload: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(HEAD + payload.len());
+pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Vec<u8, A> {
+    let mut b = Vec::with_capacity_in(HEAD + payload.len(), alloc);
     b.extend_from_slice(&head(t, payload.len()));
     b.extend_from_slice(payload);
     b
@@ -37,111 +101,56 @@ pub fn frame(t: u8, payload: &[u8]) -> Vec<u8> {
 /// For a payload past [`MAX_FRAME`] (a bug in the writer: nothing harness writes is that large).
 #[must_use]
 pub fn head(t: u8, len: usize) -> [u8; HEAD] {
-    assert!(len <= MAX_FRAME, "harness-proto: a {len}-byte frame payload is past the {MAX_FRAME}-byte limit");
+    assert!(len <= MAX_FRAME, "harness-proto: a frame payload is past the {MAX_FRAME}-byte limit");
     let mut h = [0u8; HEAD];
     h[0] = t;
+    // At most MAX_FRAME (asserted above), so it fits in 32 bits.
     h[1..].copy_from_slice(&(len as u32).to_be_bytes());
     h
 }
 
-/// Why a header is refused: a type this schema does not have (naming the JSON protocol's), or a length past the limit.
+/// A header's type and payload length, or why it is refused.
 ///
 /// # Errors
-/// As above.
-pub fn check(h: &[u8; HEAD]) -> std::io::Result<(u8, usize)> {
+/// A type this schema does not have (naming the JSON protocol's), or a length past the limit.
+pub fn check(h: &[u8; HEAD]) -> Result<(u8, usize), FrameError> {
     let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
     match h[0] {
         T_DATA | T_CBOR | T_EVENT => {}
-        t @ (1 | 3 | 4) => {
-            return Err(std::io::Error::other(format!(
-                "frame type {t} is the JSON protocol harness spoke before schema {}; this side speaks only deterministic CBOR \
-                 (types {T_CBOR} and {T_EVENT}, and {T_DATA} for terminal bytes): update the other side",
-                crate::SCHEMA
-            )));
-        }
-        t => return Err(std::io::Error::other(format!("frame type {t} is not in harness schema {}", crate::SCHEMA))),
+        t @ (1 | 3 | 4) => return Err(FrameError::JsonProtocol { t }),
+        t => return Err(FrameError::UnknownType { t }),
     }
     if len > MAX_FRAME {
-        return Err(std::io::Error::other(format!("a frame of {len} bytes is past the {MAX_FRAME}-byte limit")));
+        return Err(FrameError::TooLong { len });
     }
     Ok((h[0], len))
 }
 
-/// Write one frame (header and payload in one write, so frames from two threads never interleave mid-frame).
-///
-/// # Errors
-/// The writer's.
-pub fn write(w: &mut impl Write, t: u8, payload: &[u8]) -> std::io::Result<()> {
-    w.write_all(&frame(t, payload))?;
-    w.flush()
-}
-
-/// Read one frame; `Ok(None)` on a clean end before its first byte.
-///
-/// # Errors
-/// The reader's, a stream that ends mid-frame, or a header [`check`] refuses.
-pub fn read(r: &mut impl Read) -> std::io::Result<Option<(u8, Vec<u8>)>> {
-    let mut h = [0u8; HEAD];
-    match r.read_exact(&mut h) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let (t, len) = check(&h)?;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(Some((t, buf)))
-}
-
 /// The first whole frame in `buf`: its type, its payload, and how many bytes it took; `Ok(None)` while `buf` holds only
-/// part of one.
+/// part of one (a driver reads more; a stream that ends here ended mid-frame unless `buf` is empty).
 ///
 /// # Errors
 /// A header [`check`] refuses.
-pub fn split(buf: &[u8]) -> std::io::Result<Option<(u8, &[u8], usize)>> {
+pub fn split(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, FrameError> {
     let Some(h) = buf.first_chunk::<HEAD>() else { return Ok(None) };
     let (t, len) = check(h)?;
     Ok(buf.get(HEAD..HEAD + len).map(|p| (t, p, HEAD + len)))
 }
 
-/// The same over tokio's async IO, for the daemon and the CLI.
-#[cfg(feature = "tokio")]
-pub mod aio {
-    use super::{HEAD, check, frame};
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
 
-    /// Write one frame.
-    ///
-    /// # Errors
-    /// The writer's.
-    pub async fn write<W: AsyncWrite + Unpin>(w: &mut W, t: u8, payload: &[u8]) -> std::io::Result<()> {
-        w.write_all(&frame(t, payload)).await?;
-        w.flush().await
-    }
-
-    /// Write bytes that are already whole frames (a chat's history, its live events) as they are.
-    ///
-    /// # Errors
-    /// The writer's.
-    pub async fn write_frames<W: AsyncWrite + Unpin>(w: &mut W, frames: &[u8]) -> std::io::Result<()> {
-        w.write_all(frames).await?;
-        w.flush().await
-    }
-
-    /// Read one frame; `Ok(None)` on a clean end before its first byte.
-    ///
-    /// # Errors
-    /// The reader's, a stream that ends mid-frame, or a header [`check`] refuses.
-    pub async fn read<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>> {
-        let mut h = [0u8; HEAD];
-        match r.read_exact(&mut h).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        let (t, len) = check(&h)?;
-        let mut buf = vec![0u8; len];
-        r.read_exact(&mut buf).await?;
-        Ok(Some((t, buf)))
+    #[test]
+    fn a_frame_splits_back_and_old_types_are_named() {
+        let f = frame(T_CBOR, b"abc", TestHeap);
+        assert_eq!(f.as_slice(), [6, 0, 0, 0, 3, b'a', b'b', b'c']);
+        assert_eq!(split(&f[..4]), Ok(None), "a header in part is not a frame yet");
+        assert_eq!(split(&f[..7]), Ok(None), "a payload in part is not a frame yet");
+        assert_eq!(split(&f), Ok(Some((T_CBOR, &b"abc"[..], 8))));
+        assert_eq!(split(&[3, 0, 0, 0, 0]), Err(FrameError::JsonProtocol { t: 3 }));
+        assert_eq!(split(&[9, 0, 0, 0, 0]), Err(FrameError::UnknownType { t: 9 }));
+        assert_eq!(split(&[2, 0xff, 0xff, 0xff, 0xff]), Err(FrameError::TooLong { len: 0xffff_ffff }));
     }
 }

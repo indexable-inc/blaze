@@ -4,12 +4,14 @@
 //! property test below drives every interleaving of listens, hang-ups and events without a socket; daemon.rs is the
 //! driver (a bounded channel per feed, its connection draining it).
 
-/// One event as the kernel gets it.
+use crate::proto::{Str, Value};
+
+/// One event as the kernel gets it: the `Request::UiEvent`'s fields as the app sent them, handed on as `Down::Ui`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiEv {
-    pub cell: String,
-    pub handler: String,
-    pub value: serde_json::Value,
+    pub cell: Str,
+    pub handler: Str,
+    pub value: Value,
 }
 
 /// Why a sink took nothing.
@@ -136,6 +138,7 @@ mod tests {
     struct Buggy(Feeds<TestSink>);
 
     fn run(ops: &[(u8, u8, u8)], buggy: bool) -> Result<(), String> {
+        let a = blaze_own::testing::heap().shared();
         let repls = ["repl-1-a", "repl-2-b", "repl-3-c"];
         let mut feeds: Feeds<TestSink> = Feeds::default();
         let mut bug = Buggy(Feeds::default());
@@ -143,8 +146,8 @@ mod tests {
         let mut made: Vec<(usize, u64, Rc<RefCell<Conn>>)> = Vec::new();
         let mut newest: [Option<usize>; 3] = [None; 3];
         let mut sent = 0u32;
-        for &(kind, a, b) in ops {
-            let r = usize::from(a) % repls.len();
+        for &(kind, pick, b) in ops {
+            let r = usize::from(pick) % repls.len();
             match kind % 4 {
                 // A kernel connects.
                 0 => {
@@ -174,7 +177,11 @@ mod tests {
                 // The app sends an event for one of the REPL's cells.
                 _ => {
                     sent += 1;
-                    let ev = UiEv { cell: format!("{}.t{b}", repls[r]), handler: format!("h{sent}"), value: serde_json::json!(sent) };
+                    let ev = UiEv {
+                        cell: crate::proto::text(&format!("{}.t{b}", repls[r]), a),
+                        handler: crate::proto::text(&format!("h{sent}"), a),
+                        value: Value::Int(blaze_data::Int::from_u64(u64::from(sent))),
+                    };
                     let f = if buggy { &mut bug.0 } else { &mut feeds };
                     let out = f.deliver(ev.clone());
                     // The oracle: it lands with the newest connected listener of its REPL when that one has room, and
@@ -192,12 +199,12 @@ mod tests {
                             if c.got.len() < c.room {
                                 return Err(format!("event {sent} refused ({e}) though {} had a listener with room", repls[r]));
                             }
-                            if !e.contains(&ev.cell) {
+                            if !e.contains(ev.cell.as_str()) {
                                 return Err(format!("refusal {e:?} does not name the cell"));
                             }
                         }
                         (Err(e), None) => {
-                            if !e.contains(&ev.cell) {
+                            if !e.contains(ev.cell.as_str()) {
                                 return Err(format!("refusal {e:?} does not name the cell"));
                             }
                         }

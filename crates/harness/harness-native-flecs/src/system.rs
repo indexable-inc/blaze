@@ -61,7 +61,7 @@ impl<'a> TableIter<'a, '_> {
 }
 
 /// What fires an observer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A term starts to match: a component, tag or pair was added.
     OnAdd,
@@ -88,7 +88,7 @@ impl Event {
 /// The pipeline phase a system runs in. flecs orders the systems of one phase by entity id, which is not the order they
 /// were made in once ids are recycled (a scene load deletes entities), so a system that must see another's results in the
 /// same `progress` goes in a later phase, and declares what it [`reads`](SystemBuilder::reads) so flecs merges first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     /// flecs's OnUpdate, the default: the model, scripts and views writing what layout reads.
     Update,

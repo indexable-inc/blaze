@@ -172,7 +172,7 @@ for an old glibc; the ix image's glibc is 2.39. Windows, which ix does not serve
 **TODO(sysroot)**: blaze has no `--sysroot`; it finds crt objects and libc through
 `$CC_<triple> -print-search-dirs`, and no sysroot archives are built. A driver given one
 (`CC_aarch64_unknown_linux_gnu="gcc --sysroot=<glibc 2.34 tree>"`) finds the old glibc's files,
-but blaze-link then takes the ELF interpreter from inside that tree, as libc's directory is not
+but blaze's linker then takes the ELF interpreter from inside that tree, as libc's directory is not
 an FHS one (`crates/blaze-native`), so the binaries would not run elsewhere.
 Once blaze links against an old glibc sysroot, these move to ix.
 

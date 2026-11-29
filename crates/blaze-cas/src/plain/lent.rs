@@ -18,11 +18,12 @@
 
 use core::cell::RefCell;
 use core::fmt;
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_core::Driver;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
+use blaze_int::Int;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
 use blaze_keyed::store::{Holder, Put, StoreError, TwoValues};
 use blaze_mem::Kept;
@@ -40,6 +41,8 @@ const CHUNK_BLOCKS: usize = 1 << 16;
 
 /// Why a [`Lent`] refused, by name (rule 19).
 #[derive(Clone, Debug)]
+// An error of this type is propagated, matched by variant, or given to bstd::error::ignored (errors-must-be-handled.md).
+#[blaze::must_handle]
 pub enum LentError {
     /// The plain store stopped while `doing`: its own typed error.
     Store { doing: &'static str, why: StoreError },
@@ -94,6 +97,20 @@ impl fmt::Display for LentError {
 
 fn stopped(doing: &'static str) -> impl FnOnce(StoreError) -> LentError {
     move |why| LentError::Store { doing, why }
+}
+
+/// Whether a command a test's power cut ([`Lent::cut`]) may have stopped reached its end: `Ok`
+/// is `true`; the cut's own refusal, a run ended without an outcome (`StoreError::Unfinished`
+/// under [`LentError::Store`], driven.rs `Driven::run`), is `false`; any other error is given
+/// back, the caller's to fail on. Matched by variant where `.is_ok()` dropped every error alike,
+/// so a refusal the cut did not cause read as "the cut stopped it".
+#[cfg(test)]
+pub(crate) fn reached_or_cut<T>(got: Result<T, LentError>) -> Result<bool, LentError> {
+    match got {
+        Ok(_) => Ok(true),
+        Err(LentError::Store { why: StoreError::Unfinished { .. }, .. }) => Ok(false),
+        Err(other) => Err(other),
+    }
 }
 
 /// The record a key holds when a put of other bytes meets it.
@@ -1392,7 +1409,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         while let Some(chunk) = inner.chunks.pop() {
             if chunk.capacity() > 0 {
-                let bytes = u64::try_from(chunk.len()).unwrap_or(u64::MAX).saturating_mul(16);
+                let bytes = chunk.len().widen_to::<u64>().saturating_mul(16);
                 inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(bytes);
                 inner.counts.freed_chunks = inner.counts.freed_chunks.saturating_add(1);
                 reclaimed += 1;
@@ -1415,6 +1432,13 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// Adds what names this machine to the scan of every put into a shared namespace.
     pub fn machine(&self, paths: &[&std::path::Path]) {
         self.inner.borrow_mut().store.machine(paths);
+    }
+
+    /// [`Lent::machine`] of paths as their bytes (each spelling the caller knows): the form
+    /// that names no Rust std `Path`; `machine` goes once its caller (blaze-cli
+    /// `store/plain_place.rs`) is ported.
+    pub fn machine_spelled(&self, spellings: &[&[u8]]) {
+        self.inner.borrow_mut().store.machine_spelled(spellings);
     }
 
     /// `(segments mapped, segments named)`: `--stats` "segments mapped N of M named".

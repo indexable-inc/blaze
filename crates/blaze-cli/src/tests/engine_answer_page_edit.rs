@@ -211,7 +211,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
         let page = answer.page(name).expect("valid backing page").expect("stored page");
         let row = page.row(name).expect("stored task").facts;
         assert_eq!((row.key, row.source, row.out, row.serial), (tools.key(name, &source), source, payload.0, entered));
-        assert_eq!(page.cause(name), Some((entered, cause)));
+        assert_eq!(page.cause(name), Ok(Some((entered, cause))));
         assert_eq!(page.record(name), Some(payload));
         let key = next_pages[page_of(name, next.bits) as usize];
         let beside = blaze_cas::plain::beside_key(blaze_cas::Key(key.0));

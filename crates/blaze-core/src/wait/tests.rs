@@ -885,7 +885,7 @@ fn block_on_ends_a_woken_future_and_times_out_one_never_woken() {
     let left: Left = Arc::new_in(crate::lock::Lock::new("test.wait.block_on.waker", None), Global);
     let told = Arc::new_in(Parker::new(), Global);
     let future = |set: Arc<AtomicBool, Global>, left: Left, told: Arc<Parker, Global>| {
-        std::future::poll_fn(move |cx| {
+        core::future::poll_fn(move |cx| {
             *left.lock() = Some(cx.waker().clone()); // clone: the waker the setter wakes
             told.unpark();
             if set.load(Ordering::Acquire) { Poll::Ready(7) } else { Poll::Pending }

@@ -1,3 +1,5 @@
+// Test code (typeck.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! `asm!` operands lowered, converted and checked (INTRINSICS.md P9b). The rules, from the
 //! Rust Reference, inline-assembly (the pinned toolchain's share/doc/rust/html/reference/
 //! inline-assembly.html):

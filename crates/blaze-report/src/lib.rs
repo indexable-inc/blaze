@@ -30,8 +30,9 @@
 //!   them whole.
 //!
 //! Every struct declares its fields in the order of their keys' encoding (shorter names first,
-//! then bytewise), as blaze-api's types do, so the API's deterministic CBOR writes each as it
-//! comes.
+//! then bytewise), as blaze-api's types do, and its value (`data`: blaze-data's `ToValue` and
+//! `FromValue`) puts them in that order, so JSON shows them so and deterministic CBOR has
+//! nothing to reorder.
 //!
 //! - [`render`]: the renderer, a pure function of a report, the terminal's [`Caps`] and the
 //!   [`Roots`] paths are shown from.
@@ -47,12 +48,12 @@
 #![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-// The field order promised above, held by `blaze::cbor_field_order`.
-#![blaze::canonical_cbor]
+// The field order promised above is held by the test `cbor_is_deterministic_and_in_key_order`
+// (tests.rs): `blaze::cbor_field_order` looks only at serde derives, and the crate has none.
 
+mod data;
 pub mod finding;
 pub mod frame;
-pub mod out;
 pub mod palette;
 pub mod query;
 mod render;
@@ -66,10 +67,8 @@ mod tests;
 
 pub use render::{Caps, Roots, json, json_message, render, render_into, text_into};
 
-use serde::{Deserialize, Serialize};
-
 /// How bad it is.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Severity {
     Error,
     Warning,
@@ -90,7 +89,7 @@ impl Severity {
 /// One thing blaze says. Build it with [`Report::error`] (or [`Report::warning`],
 /// [`Report::note`]) and the builder methods; [`Report::text`] is the one constructor for
 /// words not yet given their structure, which the plan's inventory counts down.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Report {
     /// What it is about, as precisely as known: `build script of llvm-sys 231.0.1
     /// (vendor/llvm-sys)`, a file, a query.
@@ -248,7 +247,7 @@ impl Report {
 }
 
 /// Words with their parts typed. Never formatted ahead: the renderer styles each [`Span`].
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Text(pub Vec<Span>);
 
 impl Text {
@@ -369,13 +368,13 @@ impl Text {
 
 /// `n` in decimal at the end of `out`.
 fn push_number(out: &mut String, n: u64) {
-    use std::fmt::Write as _;
+    use core::fmt::Write as _;
     // Writing to a String cannot fail.
     let _ = write!(out, "{n}");
 }
 
 /// One typed part of a [`Text`].
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Span {
     /// Words, in the terminal's own colour.
     Plain(String),
@@ -406,7 +405,7 @@ pub enum Span {
 
 /// One line of what was expected or found. `key` names it for data (`needs`, `found`,
 /// `stderr`); the line is `text` alone, which reads on its own.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Fact {
     pub key: String,
     pub text: Text,
@@ -414,7 +413,7 @@ pub struct Fact {
 
 /// One way out: commands to paste, in order (`lines`, each one shell line, filled in for this
 /// machine), and what to do where no command does it (`note`: a manifest to edit).
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Fix {
     pub note: Option<Text>,
     pub lines: Vec<String>,
@@ -435,7 +434,7 @@ impl Fix {
 /// What a failure held back: `count` of them (`what`: `packages`, `units`, `tests`), every
 /// one in `all` where the producer knows them, and `notable`, the at most three a person
 /// should see named (the one that matters first).
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Blocks {
     pub all: Vec<String>,
     pub what: String,

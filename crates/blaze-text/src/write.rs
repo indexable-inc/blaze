@@ -1,5 +1,6 @@
 //! [`Writes`]: the chainable writers, on every [`Put`].
 
+use crate::debug::{DebugList, DebugMap, DebugStruct, DebugTuple};
 use crate::float::Float;
 use crate::int::{Digits, Integer, decimal, nibbles, radix_pow2_into, table};
 use crate::put::{Count, Put};
@@ -113,6 +114,55 @@ pub trait Writes: Put {
         self.radix(x, 1, false, width)
     }
 
+    /// Octal, as `{:o}` (two's complement for a negative value). `{:#o}` is
+    /// `.str("0o").oct(x)`, as `{:#x}` is `.str("0x").hex(x)`.
+    #[inline]
+    fn oct<I: Integer>(&mut self, x: I) -> &mut Self {
+        self.radix(x, 3, false, 1)
+    }
+
+    /// Octal zero-padded to `width` digits, as `{:0width$o}`.
+    #[inline]
+    fn oct_fixed<I: Integer>(&mut self, x: I, width: usize) -> &mut Self {
+        self.radix(x, 3, false, width)
+    }
+
+    /// Decimal with its sign always, as `{:+}`: `+0`, `+7`, `-7`.
+    #[inline]
+    fn int_signed<I: Integer>(&mut self, x: I) -> &mut Self {
+        if !x.negative() {
+            self.put_byte(b'+');
+        }
+        self.int(x)
+    }
+
+    /// [`Writes::float`] with its sign always, as `{:+}`: `+1.5`, `+0`, `-0`, `+inf`; `NaN`
+    /// takes no sign, as in `core`.
+    #[inline]
+    fn float_signed<F: Float>(&mut self, x: F) -> &mut Self {
+        if crate::float::plus_sign(x) {
+            self.put_byte(b'+');
+        }
+        self.float(x)
+    }
+
+    /// The shortest round-trip digits with an exponent always, as `{:e}` (`upper`: `{:E}`):
+    /// `1e0`, `1.5e-7`, `1.2345E3`, `0e0`, `-0e0`, `NaN`, `inf`.
+    #[inline]
+    fn exp<F: Float>(&mut self, x: F, upper: bool) -> &mut Self {
+        crate::float::exp(x, upper, self);
+        self
+    }
+
+    /// A thin pointer's address, as `{:p}`: `0x` and lowercase hex (`0x0` for null). A
+    /// reference coerces (`.pointer(&x)`). A wide pointer (`*const [T]`, `*const dyn T`), which
+    /// `{:p}` writes as `Pointer { addr: .., metadata: .. }`, has no writer: it does not build.
+    #[inline]
+    fn pointer<T: ?Sized + core::ptr::Pointee<Metadata = ()>>(&mut self, p: *const T) -> &mut Self {
+        self.put_str("0x");
+        self.hex(p.addr())
+    }
+
     #[doc(hidden)]
     #[inline]
     fn radix<I: Integer>(&mut self, x: I, shift: u32, upper: bool, width: usize) -> &mut Self {
@@ -148,6 +198,67 @@ pub trait Writes: Put {
         self
     }
 
+    /// `x` in `{:#?}`'s layout: [`Writes::debug`]'s form with each field, entry and element
+    /// on its own line, indented four spaces a level and ended by `,`, and an address with
+    /// every hex digit; byte for byte `core`'s pretty form (the shapes are listed in the crate's
+    /// tests, each against `format!("{:#?}")`).
+    #[inline]
+    fn debug_pretty<T: ?Sized>(&mut self, x: &T) -> &mut Self {
+        let mut sink: &mut Self = self;
+        crate::debug::debug(x, &mut crate::debug::Pretty { inner: &mut sink });
+        self
+    }
+
+    /// `Name { a: 1, b: 2 }` (pretty in a pretty sink), the fields from `build`:
+    /// `out.debug_struct("Pair", |s| s.field("a", &self.a).field("b", &self.b))`, in place of
+    /// `f.debug_struct(..)..finish()`; `.non_exhaustive()` for `finish_non_exhaustive`.
+    #[inline]
+    fn debug_struct(
+        &mut self,
+        name: &str,
+        build: impl for<'b, 'o> FnOnce(&'b mut DebugStruct<'o>) -> &'b mut DebugStruct<'o>,
+    ) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugStruct::new(&mut sink, name)).finish();
+        self
+    }
+
+    /// `Name(1, 2)`, the fields from `build`: `out.debug_tuple("Id", |t| t.field(&self.0))`.
+    #[inline]
+    fn debug_tuple(
+        &mut self,
+        name: &str,
+        build: impl for<'b, 'o> FnOnce(&'b mut DebugTuple<'o>) -> &'b mut DebugTuple<'o>,
+    ) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugTuple::new(&mut sink, name)).finish();
+        self
+    }
+
+    /// `[a, b]`, the entries from `build`: `out.debug_list(|l| l.entries(self.iter()))`.
+    #[inline]
+    fn debug_list(&mut self, build: impl for<'b, 'o> FnOnce(&'b mut DebugList<'o>) -> &'b mut DebugList<'o>) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugList::new(&mut sink, b'[', b']')).finish();
+        self
+    }
+
+    /// `{a, b}`, the entries from `build`: `out.debug_set(|s| s.entry(&a).entry(&b))`.
+    #[inline]
+    fn debug_set(&mut self, build: impl for<'b, 'o> FnOnce(&'b mut DebugList<'o>) -> &'b mut DebugList<'o>) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugList::new(&mut sink, b'{', b'}')).finish();
+        self
+    }
+
+    /// `{k: v, k: v}`, the entries from `build`: `out.debug_map(|m| m.entries(self.iter()))`.
+    #[inline]
+    fn debug_map(&mut self, build: impl for<'b, 'o> FnOnce(&'b mut DebugMap<'o>) -> &'b mut DebugMap<'o>) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugMap::new(&mut sink)).finish();
+        self
+    }
+
     /// Exactly `places` places, rounded half to even from the exact value, as `{:.places}`.
     #[inline]
     fn float_fixed<F: Float>(&mut self, x: F, places: usize) -> &mut Self {
@@ -158,21 +269,15 @@ pub trait Writes: Put {
     /// Each byte as two lowercase hex digits.
     #[inline]
     fn hex_bytes(&mut self, bytes: &[u8]) -> &mut Self {
-        // Sixteen bytes at a time by a vector table lookup, the tail by the scalar table.
-        let mut blocks = bytes.chunks_exact(16);
-        for block in &mut blocks {
-            let hex = crate::simd::hex16(block);
-            match core::str::from_utf8(&hex) {
+        // blaze-hex's encode (sixteen bytes at a time by a vector table lookup), 32 bytes into a
+        // 64-digit stack piece, each piece pushed as one `&str`.
+        let mut piece = [0u8; 64];
+        for chunk in bytes.chunks(32) {
+            match blaze_hex::encode_into(chunk, &mut piece) {
                 Ok(text) => self.put_str(text),
-                Err(_) => unreachable!("hex digits are ASCII"),
+                Err(_) => unreachable!("64 digits hold 32 bytes"),
             }
         }
-        let mut tail = crate::ascii::Ascii::<32>::at_start();
-        for &b in blocks.remainder() {
-            tail.back(crate::ascii::LOWER[usize::from(b >> 4)]);
-            tail.back(crate::ascii::LOWER[usize::from(b & 15)]);
-        }
-        self.put_str(tail.as_str());
         self
     }
 
@@ -263,6 +368,19 @@ pub trait Writes: Put {
         value.show(&mut count);
         self.repeat(' ', width.saturating_sub(count.chars));
         value.show(self);
+        self
+    }
+
+    /// `value` centred in a column of `width` characters, as `{:^width}`: an odd space goes
+    /// after it, as in `core`.
+    #[inline]
+    fn center<T: Show + ?Sized>(&mut self, value: &T, width: usize) -> &mut Self {
+        let mut count = Count::new();
+        value.show(&mut count);
+        let pad = width.saturating_sub(count.chars);
+        self.repeat(' ', pad / 2);
+        value.show(self);
+        self.repeat(' ', pad - pad / 2);
         self
     }
 

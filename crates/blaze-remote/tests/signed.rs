@@ -9,15 +9,20 @@
 //! `data/signed.txt` is written by `the_checked_in_bytes_are_what_signing_makes` (under `sign`):
 //! Ed25519 signatures are deterministic, so the bytes it makes from fixed seeds must equal the
 //! file's, and on a difference it prints the file as it should be.
+//!
+//! What blaze-remote keeps is in the test heap (`blaze_own::testing::heap()`); each check
+//! counts in a [`Ledger`] the test makes. The fixtures themselves are read into std's vectors:
+//! this is a test crate of its own, with std.
 
 use blaze_cas::plain::{ENTRY, FOOTER, HEADER, Namespace};
 use blaze_ed25519::Refused as Ed;
 use blaze_ids::ContentId;
 use blaze_keyed::store::{Refused, Statement};
+use blaze_own::{Alloc, testing};
 use blaze_remote::name::Toolchain;
 use blaze_remote::read::{Ed25519Keys, Head, HeadCheck, Refused as HeadRefused, SignatureWhy};
 use blaze_remote::segment::{SegmentId, SegmentRef};
-use blaze_remote::trust::{KeyList, Trusted};
+use blaze_remote::trust::{KeyList, Ledger, Trusted};
 use blaze_remote::{PublicKey, Why};
 
 const SIGNED: &str = include_str!("data/signed.txt");
@@ -46,11 +51,16 @@ fn segment() -> SegmentRef {
     SegmentRef::new(SegmentId(ContentId([2; 32])), (HEADER + 16 + ENTRY + FOOTER) as u64, (HEADER + 16) as u64, 1).expect("a segment's shape")
 }
 
-/// What a reader trusts: the anchor, and the key list it signed taken.
-fn trusted() -> Trusted {
-    let mut trusted = Trusted::new(Toolchain::new(TOOLCHAIN).expect("a toolchain name"));
-    trusted.anchor(NS, vec![key("anchor")]);
-    trusted.take_list("keys", NS, &fixture("key_list")).expect("the genuine key list");
+/// The test heap's handle.
+fn alloc() -> Alloc<'static> {
+    testing::heap().alloc()
+}
+
+/// What a reader trusts: the anchor, and the key list it signed taken (checked in `ledger`).
+fn trusted(ledger: &Ledger<'_>) -> Trusted<'static> {
+    let mut trusted = Trusted::new(Toolchain::new(TOOLCHAIN).expect("a toolchain name"), alloc());
+    trusted.anchor(NS, &[key("anchor")]);
+    trusted.take_list("keys", NS, &fixture("key_list"), ledger).expect("the genuine key list");
     trusted
 }
 
@@ -60,20 +70,22 @@ fn statement(name: &str) -> Statement {
 
 /// The statement refused, with what the verifier says.
 fn statement_refused(statement: &Statement) -> Refused {
-    let refusal = trusted().statement("statement", NS, &segment(), &statement.encode()).expect_err("refused");
+    let ledger = Ledger::new(alloc());
+    let refusal = trusted(&ledger).statement("statement", NS, &segment(), &statement.encode(), &ledger).expect_err("refused");
     match refusal.why {
         Why::Statement(why) => why,
         other => panic!("a statement refused for {other:?}"),
     }
 }
 
-fn head_check(keys: &[PublicKey]) -> Ed25519Keys<'_> {
-    Ed25519Keys { namespace: NS, keys }
+fn head_check<'k, 'l>(keys: &'k [PublicKey], ledger: &'k Ledger<'l>) -> Ed25519Keys<'k, 'l> {
+    Ed25519Keys { namespace: NS, keys, ledger }
 }
 
 fn head_refused(bytes: &[u8]) -> SignatureWhy {
     let builder = [key("builder")];
-    match Head::decode(bytes, NS, &head_check(&builder)) {
+    let ledger = Ledger::new(alloc());
+    match Head::decode(bytes, NS, &head_check(&builder, &ledger)) {
         Err(HeadRefused::Signature { why, .. }) => why,
         other => panic!("a head taken or refused otherwise: {other:?}"),
     }
@@ -86,12 +98,13 @@ fn flipped(mut bytes: Vec<u8>, at: usize) -> Vec<u8> {
 
 #[test]
 fn the_genuine_ones_are_accepted() {
-    let trusted = trusted();
+    let ledger = Ledger::new(alloc());
+    let trusted = trusted(&ledger);
     assert_eq!(trusted.list(NS).expect("taken").serial, 1);
-    let taken = trusted.statement("statement", NS, &segment(), &fixture("statement")).expect("the genuine statement");
+    let taken = trusted.statement("statement", NS, &segment(), &fixture("statement"), &ledger).expect("the genuine statement");
     assert_eq!(taken.signer, key("builder").0);
     let builder = [key("builder")];
-    let head = Head::decode(&fixture("head"), NS, &head_check(&builder)).expect("the genuine head");
+    let head = Head::decode(&fixture("head"), NS, &head_check(&builder, &ledger)).expect("the genuine head");
     assert_eq!((head.generation, head.signer), (7, key("builder")));
 }
 
@@ -99,7 +112,8 @@ fn the_genuine_ones_are_accepted() {
 fn a_byte_flipped_in_the_message_is_refused() {
     // A key list's serial (byte 16), a statement's record count, a head's generation (byte 16):
     // each covered by the signature and checked by nothing before it.
-    let list = KeyList::decode("keys", &flipped(fixture("key_list"), 16), NS, &[key("anchor")]).expect_err("refused");
+    let ledger = Ledger::new(alloc());
+    let list = KeyList::decode("keys", &flipped(fixture("key_list"), 16), NS, &[key("anchor")], alloc(), &ledger).expect_err("refused");
     assert_eq!(list.why, Why::Signature(Ed::Mismatch));
     let mut changed = statement("statement");
     changed.records ^= 1;
@@ -112,7 +126,8 @@ fn a_byte_flipped_in_the_signature_is_refused() {
     // The lowest byte of S (byte 32 of the signature): S stays below L, so the equation fails.
     let list = fixture("key_list");
     let at = list.len() - 32;
-    let refused = KeyList::decode("keys", &flipped(list, at), NS, &[key("anchor")]).expect_err("refused");
+    let ledger = Ledger::new(alloc());
+    let refused = KeyList::decode("keys", &flipped(list, at), NS, &[key("anchor")], alloc(), &ledger).expect_err("refused");
     assert_eq!(refused.why, Why::Signature(Ed::Mismatch));
     let mut changed = statement("statement");
     changed.signature[32] ^= 1;
@@ -128,11 +143,12 @@ fn a_byte_flipped_in_the_key_is_refused() {
     // refuse it.
     let head = fixture("head");
     let signature: [u8; 64] = head[96..160].try_into().expect("64 bytes");
+    let ledger = Ledger::new(alloc());
     for at in [0, 1, 31] {
         let mut flipped_key = key("builder");
         flipped_key.0[at] ^= 1;
         let keys = [flipped_key];
-        let why = head_check(&keys).check(NS, &flipped_key, HEAD_DOMAIN, &head[..96], &signature).expect_err("refused");
+        let why = head_check(&keys, &ledger).check(NS, &flipped_key, HEAD_DOMAIN, &head[..96], &signature).expect_err("refused");
         assert!(matches!(why, SignatureWhy::Invalid(Ed::Mismatch | Ed::KeyEncoding(_))), "key byte {at} flipped: {why:?}");
     }
     // A statement naming another key: not in the list, so refused before its signature.
@@ -146,8 +162,9 @@ fn the_right_signature_under_another_domain_is_refused() {
     let head = fixture("head");
     let signature: [u8; 64] = head[96..160].try_into().expect("64 bytes");
     let builder = [key("builder")];
-    head_check(&builder).check(NS, &key("builder"), HEAD_DOMAIN, &head[..96], &signature).expect("under its own domain");
-    let why = head_check(&builder).check(NS, &key("builder"), KEYS_DOMAIN, &head[..96], &signature).expect_err("refused");
+    let ledger = Ledger::new(alloc());
+    head_check(&builder, &ledger).check(NS, &key("builder"), HEAD_DOMAIN, &head[..96], &signature).expect("under its own domain");
+    let why = head_check(&builder, &ledger).check(NS, &key("builder"), KEYS_DOMAIN, &head[..96], &signature).expect_err("refused");
     assert_eq!(why, SignatureWhy::Invalid(Ed::Mismatch));
 }
 
@@ -172,7 +189,7 @@ fn the_checked_in_bytes_are_what_signing_makes() {
     let builder = Signer::from_seed(&[2; 32]);
     let stranger = Signer::from_seed(&[3; 32]);
     let entry = KeyEntry { key: builder.public(), roles: Roles::BUILD, revoked: false, from: 0, until: u64::MAX };
-    let list = KeyList { namespace: NS, serial: 1, issued: 1_000, keys: Bounded::new(vec![entry]).expect("one key") };
+    let list = KeyList { namespace: NS, serial: 1, issued: 1_000, keys: Bounded::new(blaze_own::Vec::from_slice_in(&[entry], alloc())).expect("one key") };
     let segment = segment();
     let signed_by = |signer: &Signer| {
         let mut statement = Statement {
@@ -190,12 +207,12 @@ fn the_checked_in_bytes_are_what_signing_makes() {
         statement.encode()
     };
     let head = Head { namespace: NS, generation: 7, manifest: ContentId([5; 32]), manifest_len: 4096, signer: builder.public() };
-    let head = head.encode(|domain, body| builder.sign(domain, body));
+    let head = head.encode(|domain, body| builder.sign(domain, body, alloc()));
     let made = [
         ("anchor", hex(&anchor.public().0)),
         ("builder", hex(&builder.public().0)),
         ("stranger", hex(&stranger.public().0)),
-        ("key_list", hex(&list.encode(&anchor))),
+        ("key_list", hex(&list.encode(&anchor, alloc()))),
         ("statement", hex(&signed_by(&builder))),
         ("stranger_statement", hex(&signed_by(&stranger))),
         ("head", hex(&head)),

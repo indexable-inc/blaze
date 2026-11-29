@@ -10,7 +10,8 @@
 //!   until then and the lanes run AVX2: correct, and what std's own check said before it read
 //!   the `hw.optional.avx512f` sysctl.
 //! - aarch64: CRC32 is mandatory from Armv8.1, and every Apple core has it; on Linux the
-//!   kernel's `AT_HWCAP` says (`getauxval`, libc's, which every Linux program links).
+//!   kernel's `AT_HWCAP` says (`getauxval`, libc's, which every Linux program links). SHA2 and
+//!   SHA3 (with SHA512) are the same way, for `examples/cost.rs`'s probe of the CPU's own SHA.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -25,6 +26,11 @@ pub enum Feature {
     Avx512f,
     /// aarch64's CRC32 instructions.
     Crc,
+    /// aarch64's SHA-1 and SHA-256 instructions (FEAT_SHA2, Rust's `sha2`).
+    Sha2,
+    /// aarch64's SHA3 and SHA-512 instructions together (FEAT_SHA3 and FEAT_SHA512, Rust's
+    /// `sha3`, which `vsha512hq_u64` and its kin need).
+    Sha3,
 }
 
 impl Feature {
@@ -34,6 +40,8 @@ impl Feature {
             Feature::Avx2 => 1 << 1,
             Feature::Avx512f => 1 << 2,
             Feature::Crc => 1 << 3,
+            Feature::Sha2 => 1 << 4,
+            Feature::Sha3 => 1 << 5,
         }
     }
 }
@@ -67,6 +75,8 @@ const fn enabled(feature: Feature) -> bool {
         Feature::Avx2 => cfg!(target_feature = "avx2"),
         Feature::Avx512f => cfg!(target_feature = "avx512f"),
         Feature::Crc => cfg!(target_feature = "crc"),
+        Feature::Sha2 => cfg!(target_feature = "sha2"),
+        Feature::Sha3 => cfg!(target_feature = "sha3"),
     }
 }
 
@@ -125,20 +135,44 @@ unsafe fn xcr0() -> u64 {
 #[cfg(all(target_arch = "aarch64", target_os = "linux", not(miri)))]
 #[allow(unsafe_code, reason = "libc's `getauxval`, which reads the process's auxiliary vector")]
 fn find() -> u8 {
-    /// `AT_HWCAP` (linux/auxvec.h) and its `HWCAP_CRC32` bit (asm/hwcap.h, arm64).
+    /// `AT_HWCAP` (linux/auxvec.h) and its bits (asm/hwcap.h, arm64).
     const AT_HWCAP: core::ffi::c_ulong = 16;
+    const HWCAP_SHA2: core::ffi::c_ulong = 1 << 6;
     const HWCAP_CRC32: core::ffi::c_ulong = 1 << 7;
+    const HWCAP_SHA3: core::ffi::c_ulong = 1 << 17;
+    const HWCAP_SHA512: core::ffi::c_ulong = 1 << 21;
     unsafe extern "C" {
         /// glibc's and musl's: the value of an auxiliary vector entry, 0 if absent.
         safe fn getauxval(kind: core::ffi::c_ulong) -> core::ffi::c_ulong;
     }
-    if getauxval(AT_HWCAP) & HWCAP_CRC32 != 0 { Feature::Crc.bit() } else { 0 }
+    let hwcap = getauxval(AT_HWCAP);
+    let mut found = 0;
+    if hwcap & HWCAP_CRC32 != 0 {
+        found |= Feature::Crc.bit();
+    }
+    if hwcap & HWCAP_SHA2 != 0 {
+        found |= Feature::Sha2.bit();
+    }
+    // Rust's `sha3` is both, as std's `is_aarch64_feature_detected!("sha3")` asks.
+    if hwcap & HWCAP_SHA3 != 0 && hwcap & HWCAP_SHA512 != 0 {
+        found |= Feature::Sha3.bit();
+    }
+    found
 }
 
 #[cfg(all(target_arch = "aarch64", not(target_os = "linux"), not(miri)))]
 fn find() -> u8 {
-    // Apple's cores, the only other aarch64 host, all have CRC32 (Armv8.1 and later).
-    if cfg!(target_vendor = "apple") { Feature::Crc.bit() } else { 0 }
+    // Apple's cores, the only other aarch64 host, all have CRC32 (Armv8.1 and later) and
+    // SHA2 (the Armv8 crypto extension); every Mac's (M1 and later) also has SHA3 and SHA512,
+    // which older iPhone cores (A11 and before) lack.
+    let mut found = 0;
+    if cfg!(target_vendor = "apple") {
+        found |= Feature::Crc.bit() | Feature::Sha2.bit();
+    }
+    if cfg!(target_os = "macos") {
+        found |= Feature::Sha3.bit();
+    }
+    found
 }
 
 #[cfg(all(not(any(target_arch = "x86_64", target_arch = "aarch64")), not(miri)))]

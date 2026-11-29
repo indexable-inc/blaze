@@ -129,7 +129,7 @@ impl fmt::Display for ListingError {
     }
 }
 
-impl std::error::Error for ListingError {}
+impl core::error::Error for ListingError {}
 
 impl From<ListingError> for std::io::Error {
     fn from(error: ListingError) -> std::io::Error {
@@ -173,7 +173,7 @@ impl ListingBuilder {
             let name = name.escape_ascii().to_string();
             return Err(ListingError::NotAName { dir: dir.share(), name });
         }
-        let Ok(text) = std::str::from_utf8(name) else {
+        let Ok(text) = core::str::from_utf8(name) else {
             // alloc: an error path.
             let name = name.escape_ascii().to_string();
             return Err(ListingError::NotUtf8 { dir: dir.share(), name });

@@ -40,8 +40,8 @@ impl StoredBytes for StoredFiles {
         let folder = self.folder.as_ref().ok_or(refused(StoredWhy::NoArea))?;
         let at = self.files.binary_search_by(|(digest, _)| digest.cmp(file.sha256)).map_err(|_| refused(StoredWhy::NotThere))?;
         let mapped = self.files[at].1.get_or_init(|| {
-            let name: std::string::String = file.sha256.iter().map(|byte| std::format!("{byte:02x}")).collect();
-            match blaze_core::Mapping::map_file(&folder.join(name)) {
+            let mut name = [0u8; 64];
+            match blaze_core::Mapping::map_file(&folder.join(blaze_hex::encode_array_str(file.sha256, &mut name))) {
                 Ok(mapping) => Ok(mapping),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(StoredWhy::NotThere),
                 Err(_) => Err(StoredWhy::Unreadable),
@@ -73,8 +73,8 @@ mod tests {
         // The area names a file by the digest the record gives (the writer computed it); this
         // reader checks lengths, not digests.
         let digest = [9u8; 32];
-        let hex: std::string::String = digest.iter().map(|b| std::format!("{b:02x}")).collect();
-        std::fs::write(dir.join("files").join(&hex), bytes).expect("the stored file");
+        let mut hex = [0u8; 64];
+        std::fs::write(dir.join("files").join(blaze_hex::encode_array_str(&digest, &mut hex)), bytes).expect("the stored file");
         let mut outputs = Outputs::new_in("/target/debug/build/x-0/out", alloc);
         outputs.add_stored("bindings.rs", bytes.len() as u64, FileMode::Plain, digest, FileLimits::DEFAULT, alloc).expect("a stored file");
         outputs.add_stored("gone.rs", 3, FileMode::Plain, [7; 32], FileLimits::DEFAULT, alloc).expect("a stored file");

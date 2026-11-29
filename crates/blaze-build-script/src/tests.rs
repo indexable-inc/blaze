@@ -394,6 +394,28 @@ fn given_env<'a>(features: &'a [blaze_unit_graph::Text<'a>], cfg: &'a [CfgAtom<'
     }
 }
 
+/// A native input's variable (native-inputs.md) is the mount's guest path, in its sorted place
+/// and so in the key; a variable blaze already set is refused, never overwritten.
+#[test]
+fn a_native_input_s_variable_is_its_guest_path_and_never_overwrites() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let features: [blaze_unit_graph::Text<'_>; 0] = [];
+    let cfg: [CfgAtom<'_>; 0] = [];
+    let given = given_env(&features, &cfg, &[]);
+    let plain = env(&given, alloc);
+    let mut given_cef = plain.clone();
+    given_cef.give_native("CEF_PATH", "/native/cef", alloc).expect("unset before");
+    assert_eq!(given_cef.get("CEF_PATH"), Some("/native/cef"));
+    assert!(given_cef.vars.windows(2).all(|w| w[0].0.as_str() < w[1].0.as_str()), "still sorted, each once");
+    let (mut a, mut b) = (blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc));
+    plain.encode(&mut a);
+    given_cef.encode(&mut b);
+    assert_ne!(a, b, "the variable is keyed");
+    assert_eq!(given_cef.give_native("OUT_DIR", "/native/cef", alloc), Err(crate::env::VarTaken { var: "OUT_DIR" }));
+    assert_eq!(given_cef.give_native("CEF_PATH", "/native/other", alloc), Err(crate::env::VarTaken { var: "CEF_PATH" }));
+    assert_eq!(given_cef.get("CEF_PATH"), Some("/native/cef"));
+}
+
 #[test]
 fn the_environment_of_a_unit() {
     let alloc = Alloc::global();

@@ -40,10 +40,11 @@
 
 use std::vec::Vec as StdVec;
 
-use blaze_own::Inline;
+use blaze_own::testing::TestHeap;
+use blaze_own::{Inline, format_in};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::{Lap, harness, oracle};
+use super::{harness, oracle};
 use crate::Nanos;
 use crate::helper::{self, AskAnswer, AskNext, AskPlant, Asking, CheckoutKey, Hello, Helper, HelperPlant, JournalAt, NotAsked, Version};
 use crate::since::{self, Answer, AskId, CannotVouch, Place, SincePlant, Step};
@@ -202,7 +203,7 @@ struct Sim<'h> {
 fn names_every_move(read: &[u32; FILES], at_ask: &[u32; FILES], told: &[&str], by: &str) -> Result<(), Broke> {
     for file in 0..FILES {
         if read[file] != at_ask[file] && !told.iter().any(|name| since::covers(name, NAMES[file])) {
-            return Err(Broke::Oracle(format!("{} changed after the command's place but was not named by {by} ({} names told)", NAMES[file], told.len())));
+            return Err(Broke::oracle(format_in!(TestHeap, "{} changed after the command's place but was not named by {by} ({} names told)", NAMES[file], told.len())));
         }
     }
     Ok(())
@@ -365,7 +366,7 @@ impl<'h> Sim<'h> {
                     for file in &self.log[start.min(end)..end] {
                         let name = NAMES[*file];
                         oracle(told.iter().any(|it| since::covers(it, name)), || {
-                            format!("{name} was named by the replay from the journal place saved beside the helper's, but not named by the helper ({} names told)", told.len())
+                            format_in!(TestHeap, "{name} was named by the replay from the journal place saved beside the helper's, but not named by the helper ({} names told)", told.len())
                         })?;
                     }
                 }
@@ -374,7 +375,7 @@ impl<'h> Sim<'h> {
                     && newest.instance == place.instance
                     && began > delivered
                 {
-                    oracle(place.seq > newest.seq, || format!("inconsistent places: an ask begun after place {newest} was delivered was given {place}"))?;
+                    oracle(place.seq > newest.seq, || format_in!(TestHeap, "inconsistent places: an ask begun after place {newest} was delivered was given {place}"))?;
                 }
                 if self.newest.is_none_or(|(newest, _)| newest.instance != place.instance || place.seq > newest.seq) {
                     self.newest = Some((place, self.step));
@@ -400,7 +401,7 @@ impl<'h> Sim<'h> {
                     NotAsked::OtherVersion => {
                         self.old_build_asks += 1;
                         let met = self.old_build_asks;
-                        oracle(met < 3, || format!("a helper of an old build survived its replacement: {met} asks in a row of the new build met it"))?;
+                        oracle(met < 3, || format_in!(TestHeap, "a helper of an old build survived its replacement: {met} asks in a row of the new build met it"))?;
                     }
                     NotAsked::Deadline { .. } | NotAsked::Broken { .. } => {}
                     NotAsked::NoSocket | NotAsked::Stale | NotAsked::OtherCheckout => self.old_build_asks = 0,
@@ -549,7 +550,7 @@ impl<'h> Sim<'h> {
                 continue;
             }
             let (now, deadline) = (self.now, asking.deadline());
-            oracle(now <= deadline, || format!("a command still waits on its ask at {} ms, past its deadline at {} ms", now.0 / 1_000_000, deadline.0 / 1_000_000))?;
+            oracle(now <= deadline, || format_in!(TestHeap, "a command still waits on its ask at {} ms, past its deadline at {} ms", now.0 / 1_000_000, deadline.0 / 1_000_000))?;
         }
         Ok(())
     }
@@ -580,12 +581,11 @@ impl<'h> Sim<'h> {
     }
 }
 
-/// One case, its virtual time told to `lap`.
-fn run(tape: &Tape, plants: Plants, lap: &Lap) -> Result<(), Broke> {
+/// One case.
+fn run(tape: &Tape, plants: Plants) -> Result<(), Broke> {
     let heap = Heap::new();
     let mut sim = Sim::new(&heap, plants);
-    let result = drive(tape, &mut sim);
-    lap.clocked(sim.now.0, result)
+    drive(tape, &mut sim)
 }
 
 /// The tape's steps, each followed by the deadlines' oracle.
@@ -621,8 +621,7 @@ fn drive(tape: &Tape, sim: &mut Sim<'_>) -> Result<(), Broke> {
 /// The invariant: every command learns every change since its saved place (via the helper or journal replay) respecting flush cookies, event-id barriers, binary changes, queue caps, and deadlines.
 #[test]
 fn every_command_is_told_every_change_since_its_place_by_the_helper_or_its_own_replay() {
-    let lap = Lap::new("helper: every command told every change");
-    check(Config::cases(3000), |tape| run(tape, NONE, &lap));
+    check(Config::cases(3000), |tape| run(tape, NONE));
 }
 
 /// The plant ([`SincePlant::NoFlush`], since.rs `Watcher::asked`): every ask is answered at
@@ -635,8 +634,7 @@ fn every_command_is_told_every_change_since_its_place_by_the_helper_or_its_own_r
 /// command's own replay, or by the harness, does not count.
 #[test]
 fn the_oracle_catches_a_helper_that_answers_before_its_flush_cookie() {
-    let lap = Lap::new("helper: control, answered before the flush cookie");
-    control(Config::cases(6000), NONE, NO_BARRIER, "not named by the helper", |tape, plants| run(tape, plants, &lap));
+    control(Config::cases(6000), NONE, NO_BARRIER, "not named by the helper", |tape, plants| run(tape, plants));
 }
 
 /// The command's rule for a helper's answer whose journal place is not one (journal_ask.rs
@@ -683,32 +681,27 @@ fn an_answer_with_no_journal_place_is_replayed_and_the_same_with_one_is_judged()
 /// real driver keeps the cookie.
 #[test]
 fn the_oracle_catches_an_event_id_barrier_answered_before_the_pending_batch() {
-    let lap = Lap::new("helper: control, an event-id barrier");
-    control(Config::cases(6000), NONE, EVENT_ID, "not named", |tape, plants| run(tape, plants, &lap));
+    control(Config::cases(6000), NONE, EVENT_ID, "not named", |tape, plants| run(tape, plants));
 }
 
 #[test]
 fn the_oracle_catches_a_helper_that_survives_a_binary_change() {
-    let lap = Lap::new("helper: control, survives a binary change");
-    control(Config::cases(6000), NONE, SURVIVES, "an old build", |tape, plants| run(tape, plants, &lap));
+    control(Config::cases(6000), NONE, SURVIVES, "an old build", |tape, plants| run(tape, plants));
 }
 
 #[test]
 fn the_oracle_catches_a_cap_that_drops_names_silently() {
-    let lap = Lap::new("helper: control, a cap that drops names silently");
-    control(Config::cases(6000), NONE, FORGETS, "not named", |tape, plants| run(tape, plants, &lap));
+    control(Config::cases(6000), NONE, FORGETS, "not named", |tape, plants| run(tape, plants));
 }
 
 #[test]
 fn the_oracle_catches_a_helper_that_vouches_past_dropped_events() {
-    let lap = Lap::new("helper: control, vouches past dropped events");
-    control(Config::cases(6000), NONE, DROPS_IGNORED, "not named", |tape, plants| run(tape, plants, &lap));
+    control(Config::cases(6000), NONE, DROPS_IGNORED, "not named", |tape, plants| run(tape, plants));
 }
 
 #[test]
 fn the_oracle_catches_an_ask_with_no_deadline() {
-    let lap = Lap::new("helper: control, an ask with no deadline");
-    control(Config::cases(6000), NONE, NO_DEADLINE, "past its deadline", |tape, plants| run(tape, plants, &lap));
+    control(Config::cases(6000), NONE, NO_DEADLINE, "past its deadline", |tape, plants| run(tape, plants));
 }
 
 /// The frames round-trip, and a frame of another form is refused whole.

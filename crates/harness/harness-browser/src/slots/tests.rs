@@ -16,7 +16,8 @@
 //! Controls: each [`Plant`] must be caught on one of the first [`CONTROL_SEEDS`] seeded plans.
 use super::*;
 use blaze_sim::{Broke, Config, Tape};
-use std::collections::VecDeque;
+use blaze_own::VecDeque;
+use blaze_own::testing::TestHeap;
 
 /// The app's Mach queue limit in the model (harness-mach's is larger; small here so Full is reached).
 const LIMIT: usize = 3;
@@ -51,8 +52,8 @@ struct World {
     damaged: bool,
     /// A repaint timer is armed.
     later: bool,
-    down: VecDeque<Down>,
-    up: VecDeque<(u32, u8)>,
+    down: VecDeque<Down, TestHeap>,
+    up: VecDeque<(u32, u8), TestHeap>,
     app: App,
 }
 
@@ -66,8 +67,8 @@ impl World {
             version: 0,
             damaged: true,
             later: false,
-            down: VecDeque::new(),
-            up: VecDeque::new(),
+            down: VecDeque::new_in(TestHeap),
+            up: VecDeque::new_in(TestHeap),
             app: App::default(),
         };
         w.down.push_back(Down::Ring { generation: 0 });
@@ -117,13 +118,13 @@ impl World {
 
     fn host_receive(&mut self) -> Result<(), String> {
         let Some((g, s)) = self.up.pop_front() else { return Ok(()) };
-        let a = self.slots.latched(g, s)?;
+        let a = self.slots.latched(g, s).map_err(|e| blaze_text::Shown(e).to_string())?;
         self.after(a);
         Ok(())
     }
 
     fn timer(&mut self) {
-        if std::mem::take(&mut self.later) {
+        if core::mem::take(&mut self.later) {
             self.damaged = true;
         }
     }
@@ -276,7 +277,9 @@ fn the_oracle_catches_a_dropped_paint_never_asked_again() {
 #[test]
 fn a_latch_of_a_frame_never_sent_is_refused_naming_the_slot() {
     let mut s = Slots::new(4);
-    assert!(s.latched(4, 1).unwrap_err().contains("slot 1 of ring generation 4"));
-    assert!(s.latched(4, 9).unwrap_err().contains("a ring has 3"));
+    let text = |e: LatchError| blaze_text::Shown(e).to_string();
+    assert_eq!(s.latched(4, 1), Err(LatchError::NotOutstanding { generation: 4, slot: 1 }));
+    assert!(text(s.latched(4, 1).unwrap_err()).contains("slot 1 of ring generation 4"));
+    assert!(text(s.latched(4, 9).unwrap_err()).contains("a ring has 3"));
     assert_eq!(s.latched(3, 1), Ok(After::Nothing), "an older ring's latch is ignored");
 }

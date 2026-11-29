@@ -126,7 +126,7 @@ fn crate_root_recursion_limit_unblocks_deep_macro_chain() {
     assert!(!names_raised.tables.impls.is_empty(), "inherent impl DecodingError must be recorded");
 
     // NamesRecord round-trips CrateRootHead::recursion_limit.
-    let encoded = encode(names_raised, bump.alloc()).expect("encode NamesRecord");
+    let encoded = encode(blaze_own::Arena::of(bump), names_raised).expect("encode NamesRecord");
     let verified = Verified::check(aligned(&encoded, bump)).expect("verify NamesRecord");
     let record = NamesRecord::open(verified);
     assert_eq!(record.crate_root().head().recursion_limit, 256);
@@ -241,7 +241,7 @@ fn large_recursion_limit_above_4096_is_preserved() {
     assert_eq!(names.root_attrs.recursion_limit, 5000, "limit 5000 must not be clamped to 4096");
     assert_eq!(names.crate_root.head.recursion_limit, 5000);
 
-    let encoded = encode(names, bump.alloc()).expect("encode NamesRecord");
+    let encoded = encode(blaze_own::Arena::of(bump), names).expect("encode NamesRecord");
     let verified = Verified::check(aligned(&encoded, bump)).expect("verify NamesRecord");
     let record = NamesRecord::open(verified);
     assert_eq!(record.crate_root().head().recursion_limit, 5000);

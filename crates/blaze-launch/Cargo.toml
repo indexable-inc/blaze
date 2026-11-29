@@ -18,12 +18,17 @@ doctest = false
 # blaze-memchr and blaze-int alone, so no cycle. Not bstd yet (src/lib.rs says why and when).
 [dependencies]
 blaze-own.workspace = true
+# The wire writer's heads (`blaze_cbor::Head`); the tests hold its bytes to RFC 8949 4.2.1 with
+# `blaze_cbor::check`.
+blaze-cbor.workspace = true
+# LEB128 of the unwind entry (frame.rs): the one home, on blaze-own alone.
+blaze-leb128.workspace = true
+# A record's short digits in a refusal (`ImageError::NotGiven`).
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # A test's root allocator (`blaze_own::testing::heap()`), in place of the global heap.
 blaze-own = { workspace = true, features = ["std", "testing"] }
-# The oracle of `wire`'s bytes: `cbor::check` holds them to RFC 8949 4.2.1.
-blaze-protocol.workspace = true
 blaze-sim.workspace = true
 
 [lints]

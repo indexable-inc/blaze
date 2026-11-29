@@ -491,7 +491,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     let sized = front.index.lang("sized");
     let mut shared_store = Store::new(sized, front.frame, blaze_own::Alloc::global());
     let mut shared_buckets = None;
-    let mut shared_consts = Consts::default();
+    let mut shared_consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut heads: BTreeMap<String, Result<(), (String, String)>> = BTreeMap::new();
     // class -> (count, examples)
     let mut classes: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
@@ -508,7 +508,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
         }
         let got = if fresh {
             heads.clear();
-            let (mut fs, mut fb, mut fc) = (Store::new(sized, front.frame, blaze_own::Alloc::global()), None, Consts::default());
+            let (mut fs, mut fb, mut fc) = (Store::new(sized, front.frame, blaze_own::Alloc::global()), None, Consts::new_in(blaze_own::testing::heap().alloc()));
             one(names, front, &mut fs, &mut fb, &mut fc, prepared, &mut heads, e.target)
         } else {
             one(names, front, &mut shared_store, &mut shared_buckets, &mut shared_consts, prepared, &mut heads, e.target)
@@ -549,7 +549,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
             let mut other = Vec::new();
             for &i in idx {
                 heads.clear();
-                let (mut fs, mut fb, mut fc) = (Store::new(sized, front.frame, blaze_own::Alloc::global()), None, Consts::default());
+                let (mut fs, mut fb, mut fc) = (Store::new(sized, front.frame, blaze_own::Alloc::global()), None, Consts::new_in(blaze_own::testing::heap().alloc()));
                 match one(names, front, &mut fs, &mut fb, &mut fc, prepared, &mut heads, entries[i].target) {
                     Err((c, _)) if &c == class => same += 1,
                     Err((c, _)) => other.push(c),

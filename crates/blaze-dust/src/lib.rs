@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn sans_io_dust_accumulates_nested_dirs_and_dedups_hardlinks() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut m = DustMachine::new_in("/repo", DustLimits::INTERACTIVE, alloc);
 
         let DustNeed::ReadDir { path, depth } = m.next_need() else {
@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn sans_io_dust_respects_entry_cap() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let limits = DustLimits {
             max_entries: 2,
             max_depth: 4,
@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn log2_bar_fraction_and_iec_formatting() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let max_b = 44 * 1024 * 1024; // 44 MiB
         let f_8b = bar_fraction(8, max_b);
         let f_92k = bar_fraction(92 * 1024, max_b);

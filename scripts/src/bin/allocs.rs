@@ -38,7 +38,9 @@ const DOC: &str = r#"allocs: what is left of the global heap in each crate only 
                       off its row is written with `write`); a crate with no row is held to 0;
                       with `base`, no `comments`, `expects` or `signatures` of a row is above
                       the base's, and no `global` either once the base has no `// alloc:` line
-                      left in any crate (while some are, converting them to `Global` raises it)
+                      left in any crate (while some are, converting them to `Global` raises it),
+                      but for the sites of files moved in whole from other crates as they stood
+                      at the base, less those moved out; no moved file holds more than it did
                       (CI)
               write   write the list from the tree as it is
               findings  print every site as a `blaze_script::finding` document (for `advise`)
@@ -110,7 +112,7 @@ use blaze_script::{
     git,
     input::{self, Fields, Input, InputError},
     ratchet::{
-        self, CrateScope, FileTests, Hit, Tests, added_lines, comment_end, ident_len, item_end, module_files, quote_end, string_end, word_end,
+        self, CrateScope, FileTests, Hit, Moves, Tests, added_lines, comment_end, ident_len, item_end, module_files, quote_end, string_end, word_end,
     },
     read_text,
     regex::Regex,
@@ -132,7 +134,8 @@ const HEADER: &str = "# What is left of the global heap outside test code, by cr
                       # `// alloc: <why>` lines, which keep nothing now and go to 0; `allow`/`expect`s of\n\
                       # `blaze::implicit_allocator`; lines whose code names `Global`; function signatures that fix\n\
                       # the caller's allocator (`blaze::unwritten_allocator`'s rule, read from the text). Only shrinks\n\
-                      # (`global` may rise while any `// alloc:` line is left); a crate with no row is held to 0\n\
+                      # (`global` may rise while any `// alloc:` line is left); a crate with no row is held to 0,\n\
+                      # except by a file moved in whole from another crate, counted as it stood at the base\n\
                       # (AGENTS.md bump-allocate). Written by scripts/src/bin/allocs.rs (`{\"command\": \"write\"}`),\n\
                       # checked in CI.\n\
                       # crate\tcomments\texpects\tglobal\tsignatures\n";
@@ -602,7 +605,7 @@ fn previous_layout(text: &str) -> bool {
 
 /// What `base` says: its rows (none when it has no list, before the ratchet began), and the lines
 /// added since it under crates/.
-fn at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, Row>>, BTreeMap<String, BTreeSet<usize>>), String> {
+fn at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, Row>>, ratchet::Since), String> {
     let root_arg = root.to_string_lossy();
     let dir = root_arg.as_ref();
     let commit = format!("{base}^{{commit}}");
@@ -618,17 +621,18 @@ fn at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, Row>>, BT
         // nothing to hold the columns to, as before the ratchet began.
         if previous_layout(&text) { None } else { Some(parse_rows(&text).map_err(|e| format!("at {base}: {e}"))?) }
     };
-    let diff = git(root, &["-C", dir, "diff", "--no-color", "--no-ext-diff", "--no-renames", "--unified=0", base, "--", "crates"])?;
-    Ok((rows, added_lines(&diff).map_err(|e| e.to_string())?))
+    Ok((rows, ratchet::since(root, base).map_err(|e| e.to_string())?))
 }
 
 /// What is wrong: `counts` the tree's sites by crate, `rows` the list's, `base_rows` the base's
-/// list (when it had one), `added` the lines added since the base (when one was given).
+/// list (when it had one), `added` the lines added since the base (when one was given), `moves`
+/// the files moved whole between crates since it (`ratchet::Moves`).
 fn problems(
     counts: &BTreeMap<String, Vec<Hit<Kind>>>,
     rows: &BTreeMap<String, Row>,
     base_rows: Option<&BTreeMap<String, Row>>,
     added: Option<&BTreeMap<String, BTreeSet<usize>>>,
+    moves: &Moves<4>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let crates: BTreeSet<&String> = counts.keys().chain(rows.keys()).collect();
@@ -691,18 +695,18 @@ fn problems(
         // `global` rises while `// alloc:` lines are converted to it, and only shrinks once the
         // base has none left.
         let converting = base.values().any(|it| it[Kind::Comment.column()] > 0);
-        for (krate, n) in rows {
+        let crates: BTreeSet<String> = rows.keys().cloned().chain(moves.crates()).collect();
+        for krate in &crates {
+            let n = rows.get(krate).copied().unwrap_or([0; 4]);
             let was = base.get(krate).copied().unwrap_or([0; 4]);
-            for kind in KINDS {
+            for kind in KINDS.into_iter().filter(|kind| !(*kind == Kind::Global && converting)) {
                 let (now, then) = (n[kind.column()], was[kind.column()]);
-                if now > then && !(kind == Kind::Global && converting) {
-                    out.push(format!(
-                        "{LIST}: the row `{krate}`'s `{}` is {now} and was {then} at the base: the list only shrinks ({RULE})",
-                        kind.name()
-                    ));
-                }
+                out.extend(moves.rise(LIST, krate, kind.column(), Some(kind.name()), now, then, RULE));
             }
         }
+        let grown = moves.grown(LIST, &KINDS.map(Kind::name), RULE);
+        let global = format!("`{}`", Kind::Global.name());
+        out.extend(grown.into_iter().filter(|it| !(converting && it.contains(&global))));
     }
     out
 }
@@ -755,19 +759,26 @@ fn main_with(p: &Patterns, it: &Args) {
         fail(SCRIPT, &format!("{LIST} could not be read: every crate is held to its row there (command `write` makes it)"))
     };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e));
-    let (base_rows, added) = match &it.base {
+    let (base_rows, since, moves) = match &it.base {
         Some(base) => {
-            let (rows, added) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e));
-            if rows.is_none() {
-                println!(
-                    "{SCRIPT}: {base} has no {LIST} with these columns: they begin with this change, so no row is compared with the base"
-                );
-            }
-            (rows, Some(added))
+            let (rows, since) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e));
+            let moves = match rows {
+                Some(_) => ratchet::moves_since(&root, base, &since, &ratchet::by_file(&counts, |it| it.column()), |at| {
+                    ratchet::by_file(&count(p, at), |it| it.column())
+                })
+                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                None => {
+                    println!(
+                        "{SCRIPT}: {base} has no {LIST} with these columns: they begin with this change, so no row is compared with the base"
+                    );
+                    Moves::none()
+                }
+            };
+            (rows, Some(since), moves)
         }
-        None => (None, None),
+        None => (None, None, Moves::none()),
     };
-    let mut wrong = problems(&counts, &rows, base_rows.as_ref(), added.as_ref());
+    let mut wrong = problems(&counts, &rows, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
     if wrong.is_empty() && listed != text {
         wrong.push(format!(
             "{LIST} is not as command `write` writes it (its header, then a sorted `<crate><TAB><comments><TAB><expects><TAB><global><TAB><signatures>` row per crate with a site): run it"
@@ -933,14 +944,14 @@ fn selftest(p: &Patterns) {
         rows == BTreeMap::from([("a".to_owned(), [4, 1, 3, 0]), ("b/c".to_owned(), [1, 0, 0, 0])]),
         &format!("the rows read back: {rows:?}"),
     );
-    expect(problems(&counts, &rows, Some(&rows), None).is_empty(), "the tree as recorded is right");
+    expect(problems(&counts, &rows, Some(&rows), None, &Moves::none()).is_empty(), "the tree as recorded is right");
     // Planted: one `// alloc:` line added. Named by its crate, its column, its place (given the
     // base's diff, which also added the `Global` on that line: not named, it is another column)
     // and the rule.
     let mut fewer = rows.clone();
     fewer.insert("a".to_owned(), [3, 1, 3, 0]);
     let added = BTreeMap::from([(lib.to_owned(), BTreeSet::from([24]))]);
-    let said = problems(&counts, &fewer, None, Some(&added));
+    let said = problems(&counts, &fewer, None, Some(&added), &Moves::none());
     expect(
         said.len() == 1
             && said[0].contains("`a` has 4 `// alloc:` lines")
@@ -952,12 +963,12 @@ fn selftest(p: &Patterns) {
     // Planted: one `expect` added; the column is named.
     let mut fewer_expects = rows.clone();
     fewer_expects.insert("a".to_owned(), [4, 0, 3, 0]);
-    let said = problems(&counts, &fewer_expects, None, None);
+    let said = problems(&counts, &fewer_expects, None, None, &Moves::none());
     expect(said.len() == 1 && said[0].contains("`a` has 1 `allow`/`expect`s"), &format!("one expect added is caught: {said:?}"));
     // Planted: one site removed. Its column must come down.
     let mut more = rows.clone();
     more.insert("b/c".to_owned(), [2, 0, 0, 0]);
-    let said = problems(&counts, &more, None, None);
+    let said = problems(&counts, &more, None, None, &Moves::none());
     expect(
         said.len() == 1 && said[0].contains("`b/c`") && said[0].contains("lower its `comments` to 1"),
         &format!("one site removed is caught: {said:?}"),
@@ -966,7 +977,7 @@ fn selftest(p: &Patterns) {
     for off in [2, 4] {
         let mut stale = rows.clone();
         stale.insert("a".to_owned(), [4, 1, off, 0]);
-        let said = problems(&counts, &stale, None, None);
+        let said = problems(&counts, &stale, None, None, &Moves::none());
         expect(
             said.len() == 1 && said[0].contains("`a` has 3 lines that name `Global`") && said[0].contains("run command `write`"),
             &format!("`global` off its row by {off} is caught: {said:?}"),
@@ -974,27 +985,50 @@ fn selftest(p: &Patterns) {
     }
     // Planted: a crate with no row is held to 0; a row with no site goes; a row raised above
     // the base's is caught even where the tree matches it.
-    let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [4, 1, 3, 0])]), None, None);
+    let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [4, 1, 3, 0])]), None, None, &Moves::none());
     expect(said.len() == 1 && said[0].contains("`b/c` has 1") && said[0].contains("held"), &format!("a new crate starts at 0: {said:?}"));
     let mut gone = rows.clone();
     gone.insert("old".to_owned(), [5, 0, 2, 0]);
-    let said = problems(&counts, &gone, None, None);
+    let said = problems(&counts, &gone, None, None, &Moves::none());
     expect(
         !said.is_empty() && said.iter().all(|it| it.contains("`old`")) && said.iter().any(|it| it.contains("remove the row")),
         &format!("a crate gone: {said:?}"),
     );
-    let said = problems(&counts, &rows, Some(&fewer), None);
+    let said = problems(&counts, &rows, Some(&fewer), None, &Moves::none());
     expect(said.len() == 1 && said[0].contains("the row `a`'s `comments` is 4 and was 3 at the base"), &format!("a row raised: {said:?}"));
     // `global` rises while the base has `// alloc:` lines left to convert, and not after.
     let mut converting = rows.clone();
     converting.insert("a".to_owned(), [5, 1, 2, 0]);
-    expect(problems(&counts, &rows, Some(&converting), None).is_empty(), "`global` rises while converting");
+    expect(problems(&counts, &rows, Some(&converting), None, &Moves::none()).is_empty(), "`global` rises while converting");
     let converted = BTreeMap::from([("a".to_owned(), [0, 1, 2, 0])]);
-    let said = problems(&counts, &rows, Some(&converted), None);
+    let said = problems(&counts, &rows, Some(&converted), None, &Moves::none());
     expect(
         said.iter().any(|it| it.contains("the row `a`'s `global` is 3 and was 2 at the base")),
         &format!("`global` only shrinks once no `// alloc:` line is left: {said:?}"),
     );
+    // Files moved whole between crates: `x` had 5 `signatures` at the base, 3 of them in m.rs,
+    // which moves to `y`; a new file `n.rs` in the new crate `z` holds 2.
+    let hits = |path: &str, n: usize| -> Vec<Hit<Kind>> { (1..=n).map(|line| Hit { path: path.to_owned(), line, what: Kind::Signature }).collect() };
+    let (from, to) = ("crates/x/src/m.rs", "crates/y/src/m.rs");
+    let base = BTreeMap::from([("x".to_owned(), [0, 0, 0, 5])]);
+    let then = BTreeMap::from([(from.to_owned(), [0, 0, 0, 3])]);
+    let moved = || vec![ratchet::Moved { from: from.to_owned(), from_crate: "x".to_owned(), to: to.to_owned(), to_crate: "y".to_owned() }];
+    let check = |tree: BTreeMap<String, Vec<Hit<Kind>>>| {
+        let rows: BTreeMap<String, Row> = tree.iter().map(|(krate, sites)| (krate.clone(), tally(sites))).collect();
+        let moves = ratchet::Moves::of(moved(), &then, &ratchet::by_file(&tree, |it| it.column()));
+        problems(&tree, &rows, Some(&base), None, &moves)
+    };
+    let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 2)), ("y".to_owned(), hits(to, 3))]));
+    expect(said.is_empty(), &format!("a file moved between crates unchanged passes: {said:?}"));
+    let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 2)), ("y".to_owned(), hits(to, 4))]));
+    expect(
+        said.iter().any(|it| it.contains("crates/y/src/m.rs, moved whole from `x` (crates/x/src/m.rs)") && it.contains("has 4 `signatures`") && it.contains("1 over")),
+        &format!("a file moved and grown is refused by name: {said:?}"),
+    );
+    let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 3)), ("y".to_owned(), hits(to, 3))]));
+    expect(said.iter().any(|it| it.contains("the row `x`'s `signatures` is 3 and was 5 at the base")), &format!("the source is debited: {said:?}"));
+    let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 2)), ("y".to_owned(), hits(to, 3)), ("z".to_owned(), hits("crates/z/src/n.rs", 2))]));
+    expect(said.iter().any(|it| it.contains("the row `z`'s `signatures` is 2 and was 0 at the base")), &format!("a new file in a new crate is refused: {said:?}"));
 
     // The base's diff: hunks of added lines, a deleted file, a hunk that only removes.
     // The first hunk adds a line whose text starts `++ `: it is no file's header.
@@ -1134,10 +1168,10 @@ fn signatures_selftest(p: &Patterns) {
     let row = tally(&counts["s"]);
     expect(row == [0, 0, 1, 5], &format!("crate `s`'s row: {row:?}"));
     let rows = BTreeMap::from([("s".to_owned(), row)]);
-    expect(problems(&counts, &rows, Some(&rows), None).is_empty(), "the tree as recorded is right");
+    expect(problems(&counts, &rows, Some(&rows), None, &Moves::none()).is_empty(), "the tree as recorded is right");
     let fewer = BTreeMap::from([("s".to_owned(), [0, 0, 1, 4])]);
     let added = BTreeMap::from([(path.to_owned(), BTreeSet::from([9]))]);
-    let said = problems(&counts, &fewer, None, Some(&added));
+    let said = problems(&counts, &fewer, None, Some(&added), &Moves::none());
     expect(
         said.len() == 1
             && said[0].contains("`s` has 5 function signatures that fix the caller's allocator")
@@ -1147,9 +1181,9 @@ fn signatures_selftest(p: &Patterns) {
         &format!("one signature added is caught and named: {said:?}"),
     );
     // A crate with no row is held to 0; a row above the base's is refused.
-    let said = problems(&counts, &BTreeMap::new(), None, None);
+    let said = problems(&counts, &BTreeMap::new(), None, None, &Moves::none());
     expect(said.iter().any(|it| it.contains("`s` has 5 function signatures") && it.contains("held")), &format!("no row: {said:?}"));
-    let said = problems(&counts, &rows, Some(&fewer), None);
+    let said = problems(&counts, &rows, Some(&fewer), None, &Moves::none());
     expect(
         said.len() == 1 && said[0].contains("the row `s`'s `signatures` is 5 and was 4 at the base"),
         &format!("a row raised over the base's: {said:?}"),
@@ -1225,10 +1259,10 @@ mod tests {
         ];
         let counts = BTreeMap::from([("s".to_owned(), sites.to_vec())]);
         let at_row = BTreeMap::from([("s".to_owned(), [0, 0, 0, 2])]);
-        assert!(problems(&counts, &at_row, Some(&at_row), None).is_empty());
+        assert!(problems(&counts, &at_row, Some(&at_row), None, &Moves::none()).is_empty());
         let under = BTreeMap::from([("s".to_owned(), [0, 0, 0, 1])]);
         let added = BTreeMap::from([("crates/s/src/lib.rs".to_owned(), BTreeSet::from([9]))]);
-        let said = problems(&counts, &under, None, Some(&added));
+        let said = problems(&counts, &under, None, Some(&added), &Moves::none());
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("over its row's `signatures` 1") && said[0].contains("new: crates/s/src/lib.rs:9)"), "{said:?}");
         // The layout before this column is refused, saying to write the list.

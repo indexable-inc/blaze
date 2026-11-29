@@ -19,20 +19,27 @@
 //!     summary: one line, for the index
 //!     date: YYYY-MM-DD        a plan's, a record's or a superseded doc's: when it was written
 //!     superseded_by: path#anchor, relative to the doc as a link is, for a superseded doc alone
+//!     unbuilt: [crates/x, crates/y/src/z.rs]   a plan's alone: the crates/ paths it names that
+//!                                              are still to be made
 //!
 //! `current` says how blaze is now and is kept true: its links and anchors resolve, the repository
 //! paths it names in backticks exist, and the BLAZE_* settings it names are in the code. The
 //! other way round, a BLAZE_* setting blaze's own code reads (`reads`: a `"BLAZE_X"` literal in a
 //! non-test source file under crates/ or harness/) is named by some doc under docs/. A `plan`
-//! is a design not (fully) built, dated: its links and anchors resolve, but it may name paths
-//! still to come. A `record` was true on its date and is never brought up to date: only the files
+//! is a design not (fully) built, dated: its links and anchors resolve, and every `crates/...`
+//! path it names in backticks exists or is listed under `unbuilt` (a listed path exempts the
+//! paths below it too). A listed path that exists, or that the doc does not name, is refused, so
+//! the list says exactly what is still to come; a plan's other paths (tools/, harness/, ...) may
+//! name what is still to come. A crate path that is gone is how a doc goes on describing a
+//! deleted crate as built and an agent builds a second copy of it (agents/feature-requests.md,
+//! 2026-11-27). A `record` was true on its date and is never brought up to date: only the files
 //! it links have to exist. A `superseded` doc names what replaced it and is left out of the
 //! index. Outside docs/, every doc under docs/ that code or another document names exists.
 //!
 //! A table of a `current` doc has no two rows with one key (`duplicate_rows`): the key is a row's
 //! first two cells in a table of three columns or more, its first cell in a narrower one. Two rows
-//! with one key are two answers to one question, and one of them is stale (agents.json A38: two
-//! rows for the gate's workflow stood one after the other and disagreed).
+//! with one key are two answers to one question, and one of them is stale (two rows for the
+//! gate's workflow once stood one after the other in docs/harness.md and disagreed).
 //!
 //! No new Python: tools/python-allowed.txt lists every `.py` file in the tree, a path a line.
 //! `check` fails for a `.py` file that is not listed and for a line whose file is gone; `write`
@@ -41,7 +48,8 @@
 //! Where this differs from the Python, on purpose: a heading's anchor keeps a character when
 //! Rust's `char::is_alphanumeric` holds or it is in the combining-mark blocks of `mark`, where
 //! Python asked `str.isalnum` and the Unicode category M; no heading of docs/ tells them apart.
-//! The words after "the input is not JSON:" are serde_json's, not Python's.
+//! The words after "the input is not JSON:" are blaze-json's (what, line and column), not
+//! Python's; a key given twice is refused, where Python kept the last.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,15 +69,15 @@ use blaze_script::{
 /// bytes through the switch.
 const SAYS: &str = "tools/docs.py";
 const STATUSES: [&str; 4] = ["current", "plan", "record", "superseded"];
-const FRONT_FIELDS: [&str; 4] = ["status", "summary", "date", "superseded_by"];
+const FRONT_FIELDS: [&str; 5] = ["status", "summary", "date", "superseded_by", "unbuilt"];
 /// Top-level directories whose paths a doc names in backticks; anything else in backticks is a
 /// command, a type or a relative path, not checked.
 const TREE: [&str; 11] =
     ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "demo", "licenses", "scripts"];
 /// Not checked for the docs they name: docs/ itself (its links are), the history, others' code,
-/// harness (its own workspace) and the flecs skills, about other projects.
+/// the harness's vendored crates (as vendor/) and the flecs skills, about other projects.
 const NOT_OURS: [&str; 6] =
-    ["docs/", "library/", "vendor/", "crates/harness/", ".agents/skills/flecs/", ".agents/skills/flecs-ui/"];
+    ["docs/", "library/", "vendor/", "crates/harness/vendor/", ".agents/skills/flecs/", ".agents/skills/flecs-ui/"];
 const ALLOWED_HEAD: &str = "# The Python files left (docs/v2/plan/design/scripts.md). `blaze run -q -p scripts --bin docs --
 # check` fails for a .py file that is not here; `... --bin docs -- write` takes out the lines whose
 # file is gone and never adds one. A new script is written in Rust.
@@ -193,6 +201,8 @@ struct Front {
     summary: String,
     date: Option<String>,
     superseded_by: Option<String>,
+    /// A plan's `crates/...` paths still to be made, as written in `unbuilt: [..]`.
+    unbuilt: Vec<String>,
 }
 
 struct Doc {
@@ -201,6 +211,8 @@ struct Doc {
     front: Option<Front>,
     /// Without front matter or fenced code.
     body: String,
+    /// The line of the file, from 1, that `body`'s first line is.
+    first_line: usize,
 }
 
 fn strip_fences(p: &Patterns, text: &str) -> String {
@@ -285,17 +297,20 @@ fn py_repr(s: &str) -> String {
     out
 }
 
-fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -> (Option<Front>, String) {
+/// The front matter of the doc at `path`, its body after the front matter, and the line of the
+/// file (from 1) the body starts on.
+fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -> (Option<Front>, String, usize) {
     if !text.starts_with("---\n") {
         errors.push(format!(
             "{path}: no front matter (`---`, then status, summary and the rest; scripts/src/bin/docs.rs)"
         ));
-        return (None, text.to_owned());
+        return (None, text.to_owned(), 1);
     }
     let Some(end) = text[4..].find("\n---\n").map(|at| at + 4) else {
         errors.push(format!("{path}: front matter has no closing `---`"));
-        return (None, text.to_owned());
+        return (None, text.to_owned(), 1);
     };
+    let first_line = text[..end + 5].matches('\n').count() + 1;
     // In the order written, a later value of a key replacing the earlier, as a dict's.
     let mut fields: Vec<(String, String)> = Vec::new();
     for (n, line) in text[4..end].split('\n').enumerate() {
@@ -321,17 +336,21 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
     if !unknown.is_empty() {
         let unknown: Vec<&str> = unknown.into_iter().collect();
         errors.push(format!(
-            "{path}: unknown front matter {} (status, summary, date, superseded_by)",
+            "{path}: unknown front matter {} (status, summary, date, superseded_by, unbuilt)",
             unknown.join(", ")
         ));
-        return (None, body);
+        return (None, body, first_line);
     }
     let field = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let (Some(status), Some(summary)) = (field("status"), field("summary")) else {
         errors.push(format!("{path}: front matter needs `status` and `summary`"));
-        return (None, body);
+        return (None, body, first_line);
     };
-    let front = Front { status, summary, date: field("date"), superseded_by: field("superseded_by") };
+    let unbuilt = match field("unbuilt") {
+        None => Vec::new(),
+        Some(list) => unbuilt_list(p, path, &list, errors),
+    };
+    let front = Front { status, summary, date: field("date"), superseded_by: field("superseded_by"), unbuilt };
     if !STATUSES.contains(&front.status.as_str()) {
         errors.push(format!("{path}: status `{}` is not one of {}", front.status, STATUSES.join(", ")));
     }
@@ -346,7 +365,81 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
     if (front.status == "superseded") != front.superseded_by.is_some() {
         errors.push(format!("{path}: `superseded_by` goes with status superseded, and only with it"));
     }
-    (Some(front), body)
+    if front.status != "plan" && !front.unbuilt.is_empty() {
+        errors.push(format!(
+            "{path}: `unbuilt` goes with status plan, and only with it: a {} doc names no crate still to come",
+            front.status
+        ));
+    }
+    (Some(front), body, first_line)
+}
+
+/// `unbuilt`'s value, `[crates/x, crates/y/src/z.rs]`: each entry a `crates/...` path, none
+/// twice. What is not is refused, naming the doc and the entry.
+fn unbuilt_list(p: &Patterns, path: &str, list: &str, errors: &mut Vec<String>) -> Vec<String> {
+    let Some(inner) = list.strip_prefix('[').and_then(|it| it.strip_suffix(']')) else {
+        errors.push(format!("{path}: `unbuilt` is a list, `[crates/x, crates/y]`, not {}", py_repr(list)));
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for entry in inner.split(',').map(str::trim) {
+        let entry = entry.trim_end_matches('/');
+        if !(entry.starts_with("crates/") && p.path.is_match(entry)) {
+            errors.push(format!("{path}: `unbuilt` lists {}, which is not a `crates/...` path", py_repr(entry)));
+        } else if out.iter().any(|it| it == entry) {
+            errors.push(format!("{path}: `unbuilt` lists `{entry}` twice"));
+        } else {
+            out.push(entry.to_owned());
+        }
+    }
+    out
+}
+
+/// What a doc's backticked repository paths get wrong, each named by doc, line and path: in a
+/// `current` doc every path under the tree's directories (`TREE`) exists; in a `plan` doc every
+/// `crates/...` path exists or is at or below an `unbuilt` entry, and each `unbuilt` entry is
+/// named by the doc and does not exist. `exists` answers for a path relative to the root.
+fn missing_paths(p: &Patterns, doc: &Doc, front: &Front, exists: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let plan = front.status == "plan";
+    if !plan && front.status != "current" {
+        return Vec::new();
+    }
+    let mut errors = Vec::new();
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    for (n, line) in doc.body.split('\n').enumerate() {
+        for span in spans(line) {
+            let token = p.line_suffix.replace(span.trim(), "");
+            let named = token.trim_end_matches('/');
+            if !p.path.is_match(&token) || token.contains("...") || (plan && !named.starts_with("crates/")) {
+                continue;
+            }
+            if plan && let Some(entry) = front.unbuilt.iter().find(|entry| listed_by(entry, named)) {
+                used.insert(entry.as_str());
+                continue;
+            }
+            if !exists(named) {
+                let fix = if plan {
+                    "; fix the path, say what exists, or list it under `unbuilt` in the front matter"
+                } else {
+                    ""
+                };
+                errors.push(format!("{}:{}: names `{token}`, which does not exist{fix}", doc.path, doc.first_line + n));
+            }
+        }
+    }
+    for entry in &front.unbuilt {
+        if exists(entry) {
+            errors.push(format!("{}: `unbuilt` lists `{entry}`, which exists: take it out of the list", doc.path));
+        } else if !used.contains(entry.as_str()) {
+            errors.push(format!("{}: `unbuilt` lists `{entry}`, which the doc does not name: take it out of the list", doc.path));
+        }
+    }
+    errors
+}
+
+/// Whether the `unbuilt` entry `entry` covers the path `named`: it is the entry or below it.
+fn listed_by(entry: &str, named: &str) -> bool {
+    named == entry || named.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// A path relative to the root, with `/` between its parts.
@@ -482,8 +575,8 @@ fn walk(root: &Path, dir: &Path, p: &Patterns, docs: &mut Vec<Doc>, errors: &mut
         }
         let path = rel(root, &full);
         let Some(text) = read_text(&full) else { fail(SAYS, &format!("{path} is not UTF-8 text")) };
-        let (front, body) = parse_front(p, &path, &text, errors);
-        docs.push(Doc { path, front, body: strip_fences(p, &body) });
+        let (front, body, first_line) = parse_front(p, &path, &text, errors);
+        docs.push(Doc { path, front, body: strip_fences(p, &body), first_line });
     }
     for name in dirs {
         let full = dir.join(&name);
@@ -511,10 +604,10 @@ fn unquote(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let hex = |b: u8| (b as char).to_digit(16);
+        let hex = blaze_hex::nibble;
         match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
             (b'%', Some(high), Some(low)) => {
-                out.push((high * 16 + low) as u8);
+                out.push(high << 4 | low);
                 i += 3;
             }
             (b, _, _) => {
@@ -651,21 +744,21 @@ fn allowed_after(files: &[String], listed: &[String]) -> String {
 /// `python`'s input, `{"left": N}`: a field it does not have is refused.
 // when bstd::data is released: derive by reflection.
 fn left(text: &str) -> i64 {
-    let value: Value = match blaze_script::json::from_str(text) {
+    let value: Value = match blaze_script::json::parse(text) {
         Ok(value) => value,
         Err(e) => fail(SAYS, &format!("the input is not JSON: {e}")),
     };
-    let Value::Object(fields) = &value else {
+    let Value::Map(fields) = &value else {
         fail(SAYS, &format!("the input is a JSON object, not {}", dumps(&value)))
     };
-    let unknown: BTreeSet<&str> = fields.keys().map(String::as_str).filter(|key| *key != "left").collect();
+    let unknown: BTreeSet<&str> = fields.iter().map(|(key, _)| key).filter(|key| *key != "left").collect();
     if !unknown.is_empty() {
         let unknown: Vec<&str> = unknown.into_iter().collect();
         fail(SAYS, &format!("no field {} (the fields are left)", unknown.join(", ")));
     }
     match fields.get("left") {
         None => fail(SAYS, "field left is required"),
-        Some(Value::Number(n)) if n.is_i64() => n.as_i64().unwrap_or(0),
+        Some(Value::Int(n)) if n.as_i64().is_some() => n.as_i64().unwrap_or(0),
         Some(other) => fail(SAYS, &format!("left is a int, not {}", dumps(other))),
     }
 }
@@ -715,8 +808,8 @@ fn undocumented(read: &BTreeMap<String, String>, documented: &BTreeSet<&str>) ->
 
 fn check(root: &Path, p: &Patterns) -> Vec<String> {
     let (docs, mut errors) = load(root, p);
-    // A check of no doc holds nothing (agents.json A39, vacuous success): the wrong root, or a
-    // tree without docs/, is a failure and never an empty list of problems.
+    // A check of no doc holds nothing (vacuous success, agents/kb/facts.jsonl vac-2): the wrong
+    // root, or a tree without docs/, is a failure and never an empty list of problems.
     if docs.is_empty() {
         errors.push(format!("{}: no doc was found under docs/: nothing was checked", root.display()));
     }
@@ -769,17 +862,11 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
         for target in links(p, &doc.body) {
             check_link(root, p, doc, &target, matches!(status, "current" | "plan"), &mut cache, &mut errors);
         }
+        errors.extend(missing_paths(p, doc, front, &|named: &str| root.join(named).exists()));
         if status != "current" {
             continue;
         }
         errors.extend(duplicate_rows(&doc.path, &doc.body));
-        for span in spans(&doc.body) {
-            let token = p.line_suffix.replace(span.trim(), "");
-            let named = token.trim_end_matches('/');
-            if p.path.is_match(&token) && !token.contains("...") && !root.join(named).exists() {
-                errors.push(format!("{}: names `{token}`, which does not exist", doc.path));
-            }
-        }
         let prose = p.inline_link.replace_all(&doc.body, "");
         let named: BTreeSet<&str> = p.settings(&prose).into_iter().collect();
         for name in named {
@@ -956,18 +1043,79 @@ fn selftest(p: &Patterns) {
         "a link is resolved from its doc's directory",
     );
     let mut errors = Vec::new();
-    let (front, body) = parse_front(p, "d.md", "---\nstatus: plan\nsummary: s\ndate: 2026-11-11\n---\nbody\n", &mut errors);
+    let (front, body, first_line) =
+        parse_front(p, "d.md", "---\nstatus: plan\nsummary: s\ndate: 2026-11-11\n---\nbody\n", &mut errors);
     expect(
         errors.is_empty()
             && body == "body\n"
+            && first_line == 6
             && front
                 == Some(Front {
                     status: "plan".to_owned(),
                     summary: "s".to_owned(),
                     date: Some("2026-11-11".to_owned()),
                     superseded_by: None,
+                    unbuilt: Vec::new(),
                 }),
-        "front matter is read",
+        "front matter is read, and the body's first line counted",
+    );
+    // A crate path that is gone, in a current or a plan doc (agents/feature-requests.md,
+    // 2026-11-27: docs went on calling deleted crates built). The tree here has crates/a alone.
+    let exists = |named: &str| named == "crates/a" || named.starts_with("crates/a/");
+    let doc_of = |text: &str| {
+        let mut errors = Vec::new();
+        let (front, body, first_line) = parse_front(p, "d.md", text, &mut errors);
+        expect(errors.is_empty(), "the case's front matter is read");
+        let Some(front) = front else { fail(SAYS, "the case has no front matter") };
+        (Doc { path: "d.md".to_owned(), front: Some(front.clone()), body: strip_fences(p, &body), first_line }, front)
+    };
+    let plan = "---\nstatus: plan\nsummary: s\ndate: 2026-11-27\n";
+    let (doc, front) = doc_of(&format!("{plan}---\n`crates/a/src/lib.rs` and `tools/next.py`\n\n```\n`crates/gone`\n```\n"));
+    expect(
+        missing_paths(p, &doc, &front, &exists).is_empty(),
+        "a plan's crate path that exists holds, its other paths and fenced code are not checked",
+    );
+    let (doc, front) = doc_of(&format!("{plan}---\nintro\n`crates/gone/src/lib.rs:3` is built\n"));
+    expect(
+        missing_paths(p, &doc, &front, &exists)
+            == ["d.md:7: names `crates/gone/src/lib.rs`, which does not exist; fix the path, say what exists, or list it under `unbuilt` in the front matter"],
+        "a plan's crate path that is gone is refused, naming doc, line and path",
+    );
+    let current = "---\nstatus: current\nsummary: s\n---\n";
+    let (doc, front) = doc_of(&format!("{current}`crates/gone` and `tools/gone.py`\n"));
+    expect(
+        missing_paths(p, &doc, &front, &exists)
+            == ["d.md:5: names `crates/gone`, which does not exist", "d.md:5: names `tools/gone.py`, which does not exist"],
+        "a current doc's paths that are gone are refused, each by line",
+    );
+    let (doc, front) = doc_of(&format!("{plan}unbuilt: [crates/next, crates/later/]\n---\n`crates/next/src/x.rs`, `crates/later`\n"));
+    expect(
+        front.unbuilt == ["crates/next", "crates/later"] && missing_paths(p, &doc, &front, &exists).is_empty(),
+        "a path listed under `unbuilt`, or below one, holds",
+    );
+    let (doc, front) = doc_of(&format!("{plan}unbuilt: [crates/a, crates/never]\n---\n`crates/a`\n"));
+    expect(
+        missing_paths(p, &doc, &front, &exists)
+            == [
+                "d.md: `unbuilt` lists `crates/a`, which exists: take it out of the list",
+                "d.md: `unbuilt` lists `crates/never`, which the doc does not name: take it out of the list",
+            ],
+        "an `unbuilt` entry that exists, or that the doc does not name, is refused",
+    );
+    let (doc, front) = doc_of("---\nstatus: record\nsummary: s\ndate: 2026-11-01\n---\n`crates/gone`\n");
+    expect(missing_paths(p, &doc, &front, &exists).is_empty(), "a record's paths are not checked");
+    let mut errors = Vec::new();
+    parse_front(p, "d.md", "---\nstatus: current\nsummary: s\nunbuilt: crates/x\n---\n", &mut errors);
+    parse_front(p, "d.md", "---\nstatus: current\nsummary: s\nunbuilt: [crates/x, tools/y, crates/x]\n---\n", &mut errors);
+    expect(
+        errors
+            == [
+                "d.md: `unbuilt` is a list, `[crates/x, crates/y]`, not 'crates/x'",
+                "d.md: `unbuilt` lists 'tools/y', which is not a `crates/...` path",
+                "d.md: `unbuilt` lists `crates/x` twice",
+                "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no crate still to come",
+            ],
+        "a malformed `unbuilt`, and one outside a plan, are refused",
     );
     let mut errors = Vec::new();
     parse_front(p, "d.md", "---\nstatus: plan\nsummary: s\nbad\n---\n", &mut errors);
@@ -976,7 +1124,7 @@ fn selftest(p: &Patterns) {
             == ["d.md:4: front matter line is not `key: value`: 'bad'", "d.md: a plan doc needs `date: YYYY-MM-DD`"],
         "a bad line and a missing date are refused, naming the doc",
     );
-    // A table's key (agents.json A38).
+    // A table's key: two rows with one key are refused.
     let gate = "| workflow | event | what |\n|---|---|---|\n| `blaze.yaml` (`gate`) | pull request | every test |\n";
     expect(duplicate_rows("d.md", gate).is_empty(), "a table whose rows have their own keys holds");
     let twice = format!("{gate}| `blaze.yaml` (`gate`) | pull request | only the tests reached |\n");
@@ -1059,7 +1207,7 @@ mod tests {
         assert!(!delimits("| a | b |") && !delimits("---") && !delimits("| - | x |"));
     }
 
-    /// The instance (agents.json A38): docs/harness.md's workflow table held two rows for
+    /// The instance: docs/harness.md's workflow table held two rows for
     /// `blaze.yaml` (`gate`) on a pull request, one after the other, that disagreed. The rule
     /// refuses the second, naming the table and the key.
     #[test]

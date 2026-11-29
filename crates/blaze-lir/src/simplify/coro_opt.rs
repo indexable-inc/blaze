@@ -33,7 +33,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled},
+    dce::{Item, NONE, each, filled, for_each_use},
 };
 use crate::{
     Block, BlockKind, Func, Op, Ty, View,
@@ -501,25 +501,11 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
             continue;
         }
         for inst in view.block(Block(b_u32)) {
-            each(&view, inst, |item| match item {
-                Item::Value(v) => {
-                    if let Some(ub) = use_blocks.get_mut(to_idx(v))
-                        && !ub.iter().any(|&x| x == b_u32)
-                    {
-                        ub.push(b_u32);
-                    }
-                }
-                Item::Edge(edge) => {
-                    if let Some((start, count)) = edge.args {
-                        for k in 0..count {
-                            let v = to_idx(at_u32(view.extra, start + k));
-                            if let Some(ub) = use_blocks.get_mut(v)
-                                && !ub.iter().any(|&x| x == b_u32)
-                            {
-                                ub.push(b_u32);
-                            }
-                        }
-                    }
+            for_each_use(&view, inst, |v| {
+                if let Some(ub) = use_blocks.get_mut(to_idx(v))
+                    && !ub.iter().any(|&x| x == b_u32)
+                {
+                    ub.push(b_u32);
                 }
             });
         }

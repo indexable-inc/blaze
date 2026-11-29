@@ -39,7 +39,6 @@ use blaze_own::{
 use crate::{
     oid::{Kind, Oid},
     plant::GitFetchPlant,
-    sha1::sha1,
 };
 
 /// How much a pack may hold, and the cache that reads it: every field is the caller's choice,
@@ -271,7 +270,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             return Err(fail(4, None, PackWhy::Version { version }));
         }
         let end = pack.len() - 20;
-        if sha1(&pack[..end]) != pack[end..] && !plant.has(GitFetchPlant::TrailerUnchecked) {
+        if blaze_sha1::digest(&pack[..end]) != pack[end..] && !plant.has(GitFetchPlant::TrailerUnchecked) {
             return Err(fail(end as u64, None, PackWhy::Checksum));
         }
         let count = be32(&pack[8..12]);
@@ -655,22 +654,10 @@ pub(crate) fn ofs_back(pack: &[u8], pos: &mut usize) -> Option<u64> {
     Some(back)
 }
 
-/// A delta's size varint.
+/// A delta's size varint: unsigned LEB128 (blaze-leb128, the one home). The entry header's size
+/// and the offset delta's distance above are git's own forms, not LEB128.
 fn delta_size(delta: &[u8], pos: &mut usize) -> Result<u64, PackWhy> {
-    let mut size = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let byte = *delta.get(*pos).ok_or(PackWhy::Delta(DeltaWhy::Truncated))?;
-        *pos += 1;
-        if shift > 63 {
-            return Err(PackWhy::Delta(DeltaWhy::Truncated));
-        }
-        size |= u64::from(byte & 0x7f) << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            return Ok(size);
-        }
-    }
+    blaze_leb128::read_u64(delta, pos).map_err(|_| PackWhy::Delta(DeltaWhy::Truncated))
 }
 
 /// `delta` applied to `base`, into `out`; `plant` is the seam of the copy's plant.

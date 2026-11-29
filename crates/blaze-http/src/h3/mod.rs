@@ -70,9 +70,13 @@
 //! to give it one.
 
 // Each core module (`endpoint` and its `requests`, `request`, `frame`, `qpack`, `huffman`,
-// `varint`, `config`) is marked
-// `#![blaze::sans_io]` itself: this module is not, since its children are part of a marked module
-// and `driver` is the driver.
+// `varint`, `config`) is marked `#![blaze::sans_io]` itself, the leaf codecs and `request` with
+// `#![deny(blaze::sans_io_core)]` too: this module is not, since its children are part of a
+// marked module and `driver` is the driver.
+//
+// Third-party boundary: this module names `std` once, by path, in [`Wire::epoch`]: quinn-proto's
+// clock type is `std::time::Instant`, so the instant an endpoint counts from is one. Nothing
+// here reads it; a driver does.
 
 mod config;
 pub mod driver;
@@ -86,17 +90,20 @@ mod varint;
 #[cfg(test)]
 mod tests;
 
-use std::net::SocketAddr;
+use core::{fmt, net::SocketAddr, time::Duration};
+
+use blaze_own::{SharedAlloc, String};
 
 pub use config::{
-    ALPN, ClientConfig, Identity, MOST_TICKET_SERVERS, MOST_TICKETS_PER_SERVER, MOST_VALID,
-    ServerConfig, Ticket, Transport, Trust, check_pinned, server_tls,
+    ALPN, ClientConfig, DerPart, DerWhy, Identity, MOST_PINS, MOST_TICKET_SERVERS,
+    MOST_TICKETS_PER_SERVER, MOST_VALID, PinRefused, ServerConfig, Ticket, Transport, Trust,
+    check_pinned, server_tls,
 };
 pub use endpoint::{
     Closed, ConnId, Direction, Endpoint, Event, LINGER, MOST_HELD, SETTINGS_WAIT, SessionId,
     SessionRequest, StreamRef, Transmit, WINDOW,
 };
-pub use frame::Settings;
+pub use frame::{NotWebTransport, Settings};
 pub use request::{
     DATA_FRAME, Early, Length, Range, Request, RequestEnd, RequestId, ResponseHead, Served,
     USER_AGENT,
@@ -123,8 +130,8 @@ pub enum Step {
     Request,
 }
 
-impl std::fmt::Display for Step {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Step::Config => "the endpoint's config",
             Step::Handshake => "the QUIC handshake",
@@ -139,16 +146,21 @@ impl std::fmt::Display for Step {
 }
 
 /// What went wrong: with which peer, at which step, and why.
+///
+/// `why` is words in the endpoint's allocator (a `SharedAlloc`: errors cross to the asker's
+/// thread in events): the endpoint's own reasons and those quinn-proto and rustls give as text.
+/// A typed reason per step is not written yet; the codecs' are typed ([`NotWebTransport`] and
+/// the frame and QPACK errors) and formatted into `why` where they end a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error {
+pub struct Error<'a> {
     /// The peer, when the error is about one.
     pub peer: Option<SocketAddr>,
     pub step: Step,
-    pub why: String,
+    pub why: String<SharedAlloc<'a>>,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Error<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.peer {
             Some(peer) => write!(f, "{} with {peer}: {}", self.step, self.why),
             None => write!(f, "{}: {}", self.step, self.why),
@@ -156,7 +168,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error<'_> {}
 
 /// What a wait on a [`Wire`] ended with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,10 +188,11 @@ pub enum Waited {
 /// to [`Endpoint::received`], moves [`Endpoint::next_transmit`] onto [`Wire::send`], and calls
 /// [`Endpoint::advance_clock`] with [`Wire::now`].
 pub trait Wire {
-    /// The instant the clock counts from: what the caller's [`Endpoint::new`] is given.
+    /// The instant the clock counts from: what the caller's [`Endpoint::new`] is given. The
+    /// quinn boundary: quinn-proto counts from a `std::time::Instant`, so this is one.
     fn epoch(&self) -> std::time::Instant;
     /// The time since [`Wire::epoch`], monotonic.
-    fn now(&mut self) -> std::time::Duration;
+    fn now(&mut self) -> Duration;
     /// Sends one datagram. One that cannot be sent is dropped, as the network may drop it:
     /// QUIC sends it again.
     fn send(&mut self, transmit: Transmit);
@@ -189,7 +202,7 @@ pub trait Wire {
     /// peer for it, every-wait-says-what.)
     fn wait(
         &mut self,
-        until: std::time::Duration,
+        until: Duration,
         received: &mut dyn FnMut(SocketAddr, &[u8]),
     ) -> Waited;
 }

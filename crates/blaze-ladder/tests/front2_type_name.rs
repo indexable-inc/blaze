@@ -104,7 +104,7 @@ fn type_name_prints_item_paths_from_the_records() {
         keys.push(front.keys.item(k).unwrap_or_else(|_| panic!("{name}'s key")));
     }
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut lines = Vec::new();
     for ((name, _), key) in cases.iter().zip(keys) {
         let line = match consts.value(&mut records, prepared, key) {
@@ -180,7 +180,7 @@ const unsafe fn transmute<Src, Dst>(src: Src) -> Dst;
 fn run_local_no_core(body: &str) -> Result<u8, String> {
     let text = [LOCAL_HEAD, body].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }, SourceFile { path: "src/prelude.rs", text: LOCAL_PRELUDE }];
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(LOCAL_NEW), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, "src/main.rs", None, LOCAL_NEW, blaze_own::testing::heap().shared())
         .map_err(|e| format!("{e}").replace('\n', " "))
 }
 
@@ -597,7 +597,7 @@ pub extern "C" fn main() -> i32 {
             keys.push(front.keys.item(lib(name)).unwrap_or_else(|_| panic!("{name}'s key")));
         }
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         for ((name, want), &key) in cases.iter().zip(keys.iter()) {
             let rec = consts.value(&mut records, prepared, key).unwrap_or_else(|e| panic!("{name}: refused: {e}"));
             let root = rec.data.allocs.first().map(|a| a.bytes.as_slice()).unwrap_or(&[]);

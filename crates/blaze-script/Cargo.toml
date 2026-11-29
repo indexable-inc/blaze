@@ -1,6 +1,6 @@
 [package]
 name = "blaze-script"
-description = "What a repository script needs and nothing of blaze's: the one typed JSON input, JSON written as the Python scripts wrote it, a program run with its output captured. Built by the pinned released blaze, so it depends on no crate of crates/ (docs/v2/plan/design/scripts.md)"
+description = "What a repository script needs and nothing of blaze's: the one typed JSON input, JSON read and written by blaze-json and as the Python scripts wrote it, a program run with its output captured. Built by the pinned released blaze, so it depends on no crate of crates/ (docs/v2/plan/design/scripts.md)"
 publish = false
 
 version.workspace = true
@@ -14,16 +14,23 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-blaze-data.workspace = true
+# The one value JSON and TOML are read into and written from; `std`: `ToValue` of std's
+# `String`, `Vec` and `PathBuf`, which the scripts hold (`json!`).
+blaze-data = { workspace = true, features = ["std"] }
 blaze-toml.workspace = true
+# JSON (`json.rs`): the strict reader and the writer, maps in the order their keys were written,
+# as Python's are; in place of serde_json (D180).
+blaze-json.workspace = true
+# A JSON string's and array's owners (`json::Text`, `json::List`).
+blaze-own.workspace = true
 # The user's home directory (`blaze_core::home`), the one answer to it.
 blaze-core.workspace = true
-# Both keep a JSON object's and a table's keys in the order they were written, as Python's do.
-serde_json = { workspace = true, features = ["preserve_order"] }
 # `\d` of a pattern (`regex`) is Unicode Nd.
 blaze-unicode.workspace = true
 # The pinned nightly's name (`RUSTUP_TOOLCHAIN` of a run).
 blaze-pins.workspace = true
+# A build directory's 32-digit id checked (`engine::is_build_id`).
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # The property test of `regex` against a backtracking reference.

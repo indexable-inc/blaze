@@ -1,0 +1,1482 @@
+//! Generated LIR functions for tests, one home (rule 30): every random LIR a test of this
+//! crate or of a backend draws comes from here, each a function of one `blaze_sim` tape, so a
+//! failure shrinks and replays.
+//!
+//! - [`flat`]: the tier fuzzer's programs (src/tiers.rs; blaze-emit's machine-code tests with
+//!   [`BASELINE`]): up to 6 blocks of up to 12 operations, forward edges plus counted
+//!   self-loops, every value mixed into an accumulator slot the last block returns.
+//! - [`pass_input`]: the inputs of the simplify passes' soundness harness
+//!   (src/simplify/sound_tests.rs): structured control flow a loop pass meets in real code
+//!   (straight-line code, diamonds and triangles, top- and bottom-tested multi-block loops
+//!   nested to depth 3 with `break` exits, two latches and exits passing header or body values
+//!   as block arguments, bounds-checked array accesses, switch and compare-chain dispatch,
+//!   values used only on edges), loads and stores to a small memory through two pointers that
+//!   alias, calls to a pure and an impure callee, and integer operations with overflow, shift
+//!   and division edge values. What the function does to memory and to the impure callee's
+//!   trace is mixed into what it returns, so a pass that changes an effect changes the result.
+//!
+//! Every function is valid LIR by construction (`Builder::finish_checked`), and every run of it
+//! ends: loop bounds are at most [`MOST_TRIPS`], so a nest of depth 3 runs at most
+//! `MOST_TRIPS^3` iterations. A refusal is the generator's bug (its own tests,
+//! `every_pass_input_verifies` and its control, in src/simplify/sound_tests.rs).
+//!
+//! Built in this crate's tests and under the `random` feature (a backend's tests); never in a
+//! build. Every buffer is in the allocator the caller names (what `Tape::vec` hands back is
+//! blaze-sim's, copied out at once).
+
+use core::alloc::Allocator;
+
+use blaze_own::Vec;
+use blaze_sim::Tape;
+
+use crate::{
+    View,
+    body::{Bodies, BodyId, Target},
+    builder::{BuildError, Builder, Full, MemAttrs, Param, Variadic},
+    eval::Val,
+    flags::{Flags, IntCond},
+    func::{Block, BlockKind, Conv, Func, RefId, RefKind, SigId, SlotKind, Value},
+    op::Op,
+    ty::Ty,
+};
+
+// ---------------------------------------------------------------------------------------------
+// The flat programs (the tier fuzzer's).
+// ---------------------------------------------------------------------------------------------
+
+/// One kind of operation [`flat`] draws for a block's body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Draw {
+    Const,
+    Binary,
+    Unary,
+    Overflow,
+    Cmp,
+    Select,
+    Convert,
+    Freeze,
+    Load,
+    Store,
+}
+
+/// What [`flat`] draws from: a backend's subset of LIR.
+#[derive(Clone, Copy, Debug)]
+pub struct Vocab {
+    /// The integer types of parameters, constants and conversions.
+    pub ints: &'static [Ty],
+    /// The types loaded and stored.
+    pub stored: &'static [Ty],
+    pub binary: &'static [Op],
+    pub unary: &'static [Op],
+    /// The operations of a block's body, one drawn per operation.
+    pub draws: &'static [Draw],
+    /// The most parameters the function takes.
+    pub most_params: usize,
+}
+
+/// The whole integer core: what the reference evaluator and the LIR tiers take (src/tiers.rs).
+pub const FULL: Vocab = Vocab {
+    ints: &[Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128],
+    stored: &[Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128],
+    binary: &[
+        Op::Add,
+        Op::Sub,
+        Op::Mul,
+        Op::Udiv,
+        Op::Sdiv,
+        Op::Urem,
+        Op::Srem,
+        Op::And,
+        Op::Or,
+        Op::Xor,
+        Op::Shl,
+        Op::Lshr,
+        Op::Ashr,
+        Op::Rotl,
+        Op::Rotr,
+        Op::Umulhi,
+        Op::Smulhi,
+        Op::UaddSat,
+        Op::SaddSat,
+        Op::UsubSat,
+        Op::SsubSat,
+        Op::Umin,
+        Op::Umax,
+        Op::Smin,
+        Op::Smax,
+        Op::Add,
+    ],
+    unary: &[Op::Neg, Op::Not, Op::Clz, Op::Ctz, Op::Popcnt, Op::Bswap, Op::Bitrev],
+    draws: &[
+        Draw::Const,
+        Draw::Binary,
+        Draw::Unary,
+        Draw::Overflow,
+        Draw::Cmp,
+        Draw::Select,
+        Draw::Convert,
+        Draw::Freeze,
+        Draw::Load,
+        Draw::Store,
+    ],
+    most_params: 3,
+};
+
+/// The baseline machine tiers' subset (blaze-emit's machine-code tests): no `i128`, no
+/// overflow pairs, no rotates or high halves.
+pub const BASELINE: Vocab = Vocab {
+    ints: &[Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64],
+    stored: &[Ty::I8, Ty::I16, Ty::I32, Ty::I64],
+    binary: &[
+        Op::Add,
+        Op::Sub,
+        Op::Mul,
+        Op::Udiv,
+        Op::Sdiv,
+        Op::Urem,
+        Op::Srem,
+        Op::And,
+        Op::Or,
+        Op::Xor,
+        Op::Shl,
+        Op::Lshr,
+        Op::Ashr,
+    ],
+    unary: &[Op::Neg, Op::Not, Op::Freeze],
+    draws: &[
+        Draw::Const,
+        Draw::Binary,
+        Draw::Unary,
+        Draw::Cmp,
+        Draw::Select,
+        Draw::Convert,
+        Draw::Load,
+        Draw::Load,
+        Draw::Store,
+    ],
+    most_params: 4,
+};
+
+/// The data slot's bytes in [`flat`]'s programs.
+const DATA: u32 = 32;
+/// The accumulator's multiplier: odd, so a mix loses no bits of what it takes.
+pub const MIX: u128 = 0x9E37_79B9_7F4A_7C15;
+
+fn log2(bytes: u32) -> u8 {
+    bytes.trailing_zeros() as u8
+}
+
+/// Builds one [`flat`] program.
+struct Flat<'v, A: Allocator + Copy> {
+    vocab: &'v Vocab,
+    b: Builder<A, Full>,
+    alloc: A,
+    blocks: Vec<Block, A>,
+    block_params: Vec<Vec<Ty, A>, A>,
+    /// Which blocks loop on themselves, by index.
+    loops: Vec<bool, A>,
+    /// The entry block's integers, which dominate every block.
+    entry: Vec<(Value, Ty), A>,
+    /// The current block's integers: the entry's, its parameters, what it made.
+    pool: Vec<(Value, Ty), A>,
+    /// What the current block made, mixed into the accumulator before it ends. Cleared as each
+    /// block opens: what a terminator's arguments made after the mix is the old block's, and
+    /// may not dominate the next one (src/tiers.rs keeps the first finding as a test).
+    made: Vec<Value, A>,
+    /// Which blocks an edge of a reached block goes to.
+    reached: Vec<bool, A>,
+    data: Value,
+    acc: Value,
+    counters: Value,
+}
+
+impl<A: Allocator + Copy> Flat<'_, A> {
+    fn ty(&self, tape: &Tape, label: &'static str) -> Ty {
+        *tape.one_of(self.vocab.ints, label)
+    }
+
+    fn keep(&mut self, value: Value) -> Value {
+        let ty = self.b.ty(value);
+        self.pool.push((value, ty));
+        self.made.push(value);
+        value
+    }
+
+    fn constant(&mut self, tape: &Tape, ty: Ty) -> Value {
+        let value = tape.u128("constant");
+        let value = self.b.iconst(ty, value);
+        self.keep(value)
+    }
+
+    /// A value of `ty` from the pool, or a new constant.
+    fn of(&mut self, tape: &Tape, ty: Ty) -> Value {
+        let found = self.pool.iter().filter(|it| it.1 == ty).count();
+        match found == 0 || tape.below(8, "a new constant") == 0 {
+            true => self.constant(tape, ty),
+            false => {
+                let k = tape.below(found as u64, "which value") as usize;
+                self.pool.iter().filter(|it| it.1 == ty).nth(k).map(|it| it.0).expect("k is below the count")
+            }
+        }
+    }
+
+    /// Any integer of the pool, or a new constant.
+    fn any(&mut self, tape: &Tape) -> Value {
+        match self.pool.is_empty() {
+            true => {
+                let ty = self.ty(tape, "type");
+                self.constant(tape, ty)
+            }
+            false => self.pool[tape.below(self.pool.len() as u64, "which value") as usize].0,
+        }
+    }
+
+    fn cond(&mut self, tape: &Tape) -> Value {
+        let a = self.any(tape);
+        let b = self.of(tape, self.b.ty(a));
+        let cond = *tape.one_of(&IntCond::ALL, "condition");
+        let cond = self.b.icmp(cond, a, b);
+        self.keep(cond)
+    }
+
+    /// One operation of the block's body.
+    fn op(&mut self, tape: &Tape) {
+        match *tape.one_of(self.vocab.draws, "operation") {
+            Draw::Const => {
+                let ty = self.ty(tape, "constant type");
+                self.constant(tape, ty);
+            }
+            Draw::Binary => {
+                let op = *tape.one_of(self.vocab.binary, "binary");
+                let a = self.any(tape);
+                let ty = self.b.ty(a);
+                let mut b = self.of(tape, ty);
+                let divides = matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem);
+                if divides && tape.below(8, "a zero divisor may stay") != 0 {
+                    let one = self.b.iconst(ty, 1);
+                    b = self.b.binary(Op::Or, Flags::NONE, b, one);
+                }
+                let value = self.b.binary(op, Flags::NONE, a, b);
+                self.keep(value);
+            }
+            Draw::Unary => {
+                let op = *tape.one_of(self.vocab.unary, "unary");
+                let a = self.any(tape);
+                let value = self.b.unary(op, Flags::NONE, a);
+                self.keep(value);
+            }
+            Draw::Overflow => {
+                let op = *tape.one_of(&OVERFLOW, "overflow");
+                let a = self.any(tape);
+                let b = self.of(tape, self.b.ty(a));
+                let pair = self.b.overflow(op, a, b);
+                let (value, flag) = (self.b.project(pair, 0), self.b.project(pair, 1));
+                self.keep(value);
+                self.keep(flag);
+            }
+            Draw::Cmp => {
+                self.cond(tape);
+            }
+            Draw::Select => {
+                let cond = self.of(tape, Ty::I1);
+                let a = self.any(tape);
+                let b = self.of(tape, self.b.ty(a));
+                let value = self.b.select(Flags::NONE, cond, a, b);
+                self.keep(value);
+            }
+            Draw::Convert => {
+                let a = self.any(tape);
+                let (from, to) = (self.b.ty(a), self.ty(tape, "conversion type"));
+                let op = match (to.bits(64), from.bits(64)) {
+                    (to, from) if to == from => return,
+                    (to, from) if to < from => Op::Trunc,
+                    _ if tape.bool("sign") => Op::Sext,
+                    _ => Op::Zext,
+                };
+                let value = self.b.convert(op, Flags::NONE, to, a);
+                self.keep(value);
+            }
+            Draw::Freeze => {
+                let a = self.any(tape);
+                let value = self.b.unary(Op::Freeze, Flags::NONE, a);
+                self.keep(value);
+            }
+            Draw::Load => {
+                let ty = *tape.one_of(self.vocab.stored, "load type");
+                let size = ty.bits(64) / 8;
+                let at = size * tape.below(u64::from(DATA / size), "load offset") as u32;
+                let value = self.b.load(ty, Flags::NONE, self.data, at as i32, MemAttrs::aligned(log2(size)));
+                self.keep(value);
+            }
+            Draw::Store => {
+                let ty = *tape.one_of(self.vocab.stored, "store type");
+                let size = ty.bits(64) / 8;
+                let value = self.of(tape, ty);
+                let at = size * tape.below(u64::from(DATA / size), "store offset") as u32;
+                let attrs = MemAttrs::aligned(log2(size));
+                self.b.store(Flags::NONE, value, self.data, at as i32, attrs);
+            }
+        }
+    }
+
+    /// Mixes what the block made into the accumulator: `acc = (acc ^ v) * MIX` for each.
+    fn mix(&mut self) -> Value {
+        let attrs = MemAttrs::aligned(3);
+        let mut acc = self.b.load(Ty::I64, Flags::NONE, self.acc, 0, attrs);
+        let mix = self.b.iconst(Ty::I64, MIX);
+        let made = core::mem::replace(&mut self.made, Vec::new_in(self.alloc));
+        for value in made {
+            let bits = self.b.ty(value).bits(64);
+            let wide = match bits {
+                64 => value,
+                ..64 => self.b.convert(Op::Zext, Flags::NONE, Ty::I64, value),
+                _ => self.b.convert(Op::Trunc, Flags::NONE, Ty::I64, value),
+            };
+            let xored = self.b.binary(Op::Xor, Flags::NONE, acc, wide);
+            acc = self.b.binary(Op::Mul, Flags::NONE, xored, mix);
+            if bits == 128 {
+                // The high half too.
+                let shift = self.b.iconst(Ty::I128, 64);
+                let high = self.b.binary(Op::Lshr, Flags::NONE, value, shift);
+                let high = self.b.convert(Op::Trunc, Flags::NONE, Ty::I64, high);
+                let xored = self.b.binary(Op::Xor, Flags::NONE, acc, high);
+                acc = self.b.binary(Op::Mul, Flags::NONE, xored, mix);
+            }
+        }
+        self.b.store(Flags::NONE, acc, self.acc, 0, attrs);
+        acc
+    }
+
+    /// The arguments block `to` takes, from the pool.
+    fn args(&mut self, tape: &Tape, to: usize) -> Vec<Value, A> {
+        let tys = self.block_params[to].clone();
+        let mut args = Vec::with_capacity_in(tys.len(), self.alloc);
+        for ty in tys {
+            let value = self.of(tape, ty);
+            args.push(value);
+        }
+        args
+    }
+
+    /// A forward target of block `from`. The first edge of a block whose next block nothing
+    /// reaches yet goes there, so every block has a predecessor that is itself reached (by
+    /// induction from the entry): no block is unreachable.
+    fn forward(&mut self, tape: &Tape, from: usize, first: bool) -> usize {
+        let to = match first && !self.reached[from + 1] {
+            true => from + 1,
+            false => from + 1 + tape.below((self.blocks.len() - from - 1) as u64, "target") as usize,
+        };
+        self.reached[to] = true;
+        to
+    }
+
+    /// Block `at`, after its parameters and counter: its body and its end.
+    fn block(&mut self, tape: &Tape, at: usize) {
+        let last = at + 1 == self.blocks.len();
+        let counted = match self.loops[at] {
+            true => {
+                let attrs = MemAttrs::aligned(3);
+                let offset = 8 * at as i32;
+                let count = self.b.load(Ty::I64, Flags::NONE, self.counters, offset, attrs);
+                let zero = self.b.iconst(Ty::I64, 0);
+                let again = self.b.icmp(IntCond::Ne, count, zero);
+                let one = self.b.iconst(Ty::I64, 1);
+                let less = self.b.binary(Op::Sub, Flags::NONE, count, one);
+                self.b.store(Flags::NONE, less, self.counters, offset, attrs);
+                Some(again)
+            }
+            false => None,
+        };
+        let ops = tape.int_in(0usize..=12, "operations");
+        for _ in 0..ops {
+            self.op(tape);
+        }
+        let acc = self.mix();
+        if last {
+            self.b.ret(&[acc]);
+            return;
+        }
+        if let Some(again) = counted {
+            // The back edge passes the block's own parameters, shuffled: what a swap is.
+            let (back, on) = (self.args(tape, at), self.forward(tape, at, true));
+            let forth = self.args(tape, on);
+            let (this, next) = (self.blocks[at], self.blocks[on]);
+            self.b.br(Flags::NONE, again, (this, &back[..]), (next, &forth[..]));
+            return;
+        }
+        // A trap only where the next block has a predecessor already.
+        match tape.below(8, "terminator") {
+            0 if self.reached[at + 1] => self.b.trap(tape.int_in(0u32..=3, "trap code")),
+            0..=3 => {
+                let on = self.forward(tape, at, true);
+                let args = self.args(tape, on);
+                self.b.jump((self.blocks[on], &args[..]));
+            }
+            4..=5 => {
+                let cond = self.of(tape, Ty::I1);
+                let (a, b) = (self.forward(tape, at, true), self.forward(tape, at, false));
+                let (then, otherwise) = (self.args(tape, a), self.args(tape, b));
+                self.b.br(Flags::NONE, cond, (self.blocks[a], &then[..]), (self.blocks[b], &otherwise[..]));
+            }
+            _ => {
+                let ty = *tape.one_of(self.vocab.stored, "scrutinee type");
+                let scrutinee = self.of(tape, ty);
+                let default = self.forward(tape, at, true);
+                let default_args = self.args(tape, default);
+                let cases = tape.int_in(0usize..=3, "cases");
+                let mut targets: Vec<(u128, usize, Vec<Value, A>), A> = Vec::with_capacity_in(cases, self.alloc);
+                for case in 0..cases {
+                    let on = self.forward(tape, at, false);
+                    // Small, distinct case values, so drawn scrutinees meet them.
+                    let value = case as u128 * 3 + tape.below(3, "case") as u128;
+                    let args = self.args(tape, on);
+                    targets.push((value, on, args));
+                }
+                let mut cases: Vec<(u128, (Block, &[Value])), A> = Vec::with_capacity_in(targets.len(), self.alloc);
+                for (value, on, args) in targets.iter() {
+                    cases.push((*value, (self.blocks[*on], &args[..])));
+                }
+                self.b.switch(scrutinee, (self.blocks[default], &default_args[..]), &cases);
+            }
+        }
+    }
+}
+
+const OVERFLOW: [Op; 6] = [
+    Op::UaddOverflow,
+    Op::SaddOverflow,
+    Op::UsubOverflow,
+    Op::SsubOverflow,
+    Op::UmulOverflow,
+    Op::SmulOverflow,
+];
+
+/// A random program of `vocab` and the arguments of its run, each its parameter's bits; valid
+/// by construction, so a refusal is the generator's bug. Up to 6 blocks of up to 12
+/// operations, forward edges plus counted self-loops (a counter in a stack slot, run at most 6
+/// times), every value mixed into an accumulator slot the last block returns.
+pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result<(Func<A>, Vec<Val, A>), BuildError> {
+    let drawn = tape.vec(0..=vocab.most_params, "parameters", |tape| *tape.one_of(vocab.ints, "parameter"));
+    let mut params: Vec<Ty, A> = Vec::with_capacity_in(drawn.len(), alloc);
+    params.extend(drawn.iter().copied());
+    let n = tape.int_in(1usize..=6, "blocks");
+    let mut b = Builder::<A, Full>::new_in(64, alloc);
+    let mut sig_params: Vec<Param, A> = Vec::with_capacity_in(params.len(), alloc);
+    sig_params.extend(params.iter().map(|&ty| Param::of(ty)));
+    let sig = b.sig(Conv::C, Variadic::No, &sig_params, &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let data_slot = b.slot(DATA, 4, SlotKind::Temp);
+    let acc_slot = b.slot(8, 3, SlotKind::Temp);
+    let counter_slot = b.slot(8 * n as u32, 3, SlotKind::Temp);
+    let mut blocks: Vec<Block, A> = Vec::with_capacity_in(n, alloc);
+    for _ in 0..n {
+        blocks.push(b.create_block(BlockKind::Normal));
+    }
+    let mut block_params: Vec<Vec<Ty, A>, A> = Vec::with_capacity_in(n, alloc);
+    block_params.push(params.clone());
+    for _ in 1..n {
+        let drawn = tape.vec(0..=3, "block parameters", |tape| *tape.one_of(vocab.ints, "block parameter"));
+        let mut tys = Vec::with_capacity_in(drawn.len(), alloc);
+        tys.extend(drawn.iter().copied());
+        block_params.push(tys);
+    }
+    let mut loops: Vec<bool, A> = Vec::with_capacity_in(n, alloc);
+    for at in 0..n {
+        loops.push(at > 0 && at + 1 < n && tape.bool("loops"));
+    }
+    let mut args: Vec<Val, A> = Vec::with_capacity_in(params.len(), alloc);
+    for ty in params.iter() {
+        let bits = ty.bits(64);
+        let value = tape.u128("argument");
+        args.push(Val::Int(if bits == 128 { value } else { value & ((1 << bits) - 1) }));
+    }
+    // The entry block: its parameters, the slots' addresses, the slots' first bytes.
+    b.begin(blocks[0]);
+    let mut entry: Vec<(Value, Ty), A> = Vec::with_capacity_in(params.len(), alloc);
+    for &ty in params.iter() {
+        entry.push((b.param(ty), ty));
+    }
+    let (data, acc, counters) = (b.slot_addr(data_slot), b.slot_addr(acc_slot), b.slot_addr(counter_slot));
+    let zero = b.iconst(Ty::I64, 0);
+    for at in 0..DATA / 8 {
+        b.store(Flags::NONE, zero, data, 8 * at as i32, MemAttrs::aligned(3));
+    }
+    b.store(Flags::NONE, zero, acc, 0, MemAttrs::aligned(3));
+    for at in 0..n {
+        let count = b.iconst(Ty::I64, u128::from(tape.int_in(0u64..=5, "loop count")));
+        b.store(Flags::NONE, count, counters, 8 * at as i32, MemAttrs::aligned(3));
+    }
+    let mut reached: Vec<bool, A> = Vec::with_capacity_in(n, alloc);
+    reached.extend((0..n).map(|at| at == 0));
+    let mut g = Flat {
+        vocab,
+        b,
+        alloc,
+        blocks,
+        block_params,
+        loops,
+        entry: entry.clone(),
+        pool: entry,
+        made: Vec::new_in(alloc),
+        reached,
+        data,
+        acc,
+        counters,
+    };
+    let first: Vec<Value, A> = {
+        let mut first = Vec::with_capacity_in(g.pool.len(), alloc);
+        first.extend(g.pool.iter().map(|it| it.0));
+        first
+    };
+    g.made.extend(first);
+    g.block(tape, 0);
+    // What the entry block made dominates every block after it.
+    g.entry = g.pool.clone();
+    for at in 1..n {
+        g.b.begin(g.blocks[at]);
+        g.pool = g.entry.clone();
+        g.made.clear();
+        let params = g.block_params[at].clone();
+        for ty in params {
+            let value = g.b.param(ty);
+            g.pool.push((value, ty));
+            g.made.push(value);
+        }
+        g.block(tape, at);
+    }
+    debug_assert!(g.reached.iter().all(|&it| it), "a block no edge reaches");
+    Ok((g.b.finish_checked()?, args))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pass inputs (the soundness harness's).
+// ---------------------------------------------------------------------------------------------
+
+/// The parameters of every [`pass_input`] function: `f(n: i64, x: i64, y: i32) -> i64`.
+pub const PASS_PARAMS: [Ty; 3] = [Ty::I64, Ty::I64, Ty::I32];
+/// The most iterations one loop of a [`pass_input`] runs: every bound is `umin(n, c)`, a
+/// constant or an enclosing loop's counter, each at most this.
+pub const MOST_TRIPS: u64 = 7;
+/// The function under test, as the evaluator names it (`eval::run_in`'s root).
+pub const ROOT: BodyId = BodyId([0; 32]);
+/// The pure callee `pure(a: i64, b: i64) -> i64 = ((a * 3) ^ b) + 1`.
+pub const PURE: BodyId = BodyId([1; 32]);
+/// The impure callee `log(p: ptr, x: i64) -> i64`: `old = *p; *p = (old ^ x) * MIX; old`.
+pub const LOG: BodyId = BodyId([2; 32]);
+/// The reference rows of the two callees in every [`pass_input`] function.
+pub const PURE_REF: RefId = RefId(0);
+pub const LOG_REF: RefId = RefId(1);
+/// The memory every load and store of a [`pass_input`] reaches: `mem` and `alias = mem + 8`.
+const MEM_BYTES: u32 = 64;
+/// The bounds-checked array's elements, each an `i64`.
+const ARR_LEN: u64 = 8;
+/// The most dynamic part of an address into `mem` (`(v & 3) * 8`).
+const MOST_DYNAMIC: u32 = 24;
+
+/// One generated function and the callees its calls reach.
+pub struct PassInput<A: Allocator> {
+    pub func: Func<A>,
+    pub pure: Func<A>,
+    pub log: Func<A>,
+}
+
+impl<A: Allocator> PassInput<A> {
+    /// The callees, for `eval::run_calls_in`.
+    pub fn callees(&self) -> Callees<'_> {
+        Callees { pure: self.pure.view(), log: self.log.view() }
+    }
+}
+
+/// What a [`pass_input`]'s calls run: [`PURE_REF`] and [`LOG_REF`], from any body.
+#[derive(Clone, Copy)]
+pub struct Callees<'a> {
+    pub pure: View<'a>,
+    pub log: View<'a>,
+}
+
+impl Bodies for Callees<'_> {
+    fn callee(&self, _from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+        match reference.0 {
+            0 => Some((PURE, self.pure)),
+            1 => Some((LOG, self.log)),
+            _ => None,
+        }
+    }
+
+    fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+        self.callee(from, reference).map(|(id, _)| Target::Func(id))
+    }
+}
+
+/// The argument vectors a harness runs every [`pass_input`] on: zero, one, small counts, a
+/// bound's edge (7, 8), sign and width boundaries and the largest values, crossed so `n`, `x`
+/// and `y` meet different ones.
+pub fn pass_args() -> [[Val; 3]; 10] {
+    const WORDS: [u128; 10] = [0, 1, 2, 3, 7, 8, 0x7f, 0x8000_0000, u64::MAX as u128, 1 << 63];
+    core::array::from_fn(|k| {
+        let (n, x, y) = (WORDS[k], WORDS[(3 * k + 1) % 10], WORDS[(7 * k + 5) % 10] & 0xffff_ffff);
+        [Val::Int(n), Val::Int(x), Val::Int(y)]
+    })
+}
+
+blaze_sim::points! {
+    /// The shapes [`pass_input`] makes, each noted on the tape where it is built, so a test can
+    /// require that its cases met every one (`Config::must_reach_points(<Shape as Point>::IDS)`).
+    pub enum Shape {
+        /// An `if`/`else` joining in a block that takes the result and an edge-only value.
+        Diamond,
+        /// An `if` with no `else`: one edge goes straight to the join.
+        Triangle,
+        /// `while i < bound { .. }`: the header tests, the body is one or more blocks.
+        TopTestedLoop,
+        /// `do { .. } while i < bound`: the latch tests.
+        BottomTestedLoop,
+        /// A loop inside two others.
+        DepthThree,
+        /// A `break` out of a loop body, carrying a body value as a block argument.
+        Break,
+        /// A loop with two latches.
+        TwoLatches,
+        /// A loop whose header passes a second carried value.
+        Carried,
+        /// A carried value passed back unchanged: an invariant parameter, a copy.
+        InvariantCarried,
+        /// A branch on a constant.
+        ConstantCondition,
+        /// A join whose parameter gets the same value on every edge.
+        SameOnEveryEdge,
+        /// A loop's value reaching the code after it as the exit's block argument.
+        ExitArgument,
+        /// A header value read as an operand of the exit block.
+        ExitOperand,
+        /// A header value passed on the exit block's own `jump` (the `rotate_loops` shape of
+        /// 2026-11-28).
+        ExitJumpArgument,
+        /// `if idx < 8 { arr[idx] } else { trap }`.
+        CheckedAccess,
+        /// A checked access whose index is not masked into bounds.
+        UncheckedIndex,
+        /// A `switch` dispatch.
+        Switch,
+        /// A dispatch as a chain of `br (s == k)`.
+        CompareChain,
+        /// A call of the pure callee.
+        PureCall,
+        /// A call of the impure callee into its trace.
+        ImpureCall,
+        /// A call of the impure callee into `mem`, which aliases the function's accesses.
+        ImpureCallIntoMemory,
+        /// A value made in one block and passed only on the edge to the next.
+        EdgeHop,
+        /// An access through `alias` (`mem + 8`).
+        AliasAccess,
+        /// An access at a run-time offset.
+        DynamicOffset,
+        /// An `i128` value.
+        Wide,
+    }
+}
+
+/// Integer types of the straight-line operations (`i1` comes from comparisons). `i64` twice:
+/// the loops' and the result's type, which most values should meet.
+const PASS_INTS: [Ty; 6] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I64, Ty::I128];
+
+/// The alignment an access of `size` bytes into `mem` claims: its size, at most 8 (`alias` and
+/// the dynamic offsets are 8-aligned only).
+fn mem_align(size: u32) -> MemAttrs {
+    MemAttrs::aligned(log2(size).min(3))
+}
+const PASS_BINARY: [Op; 21] = [
+    Op::Add,
+    Op::Sub,
+    Op::Mul,
+    Op::And,
+    Op::Or,
+    Op::Xor,
+    Op::Shl,
+    Op::Lshr,
+    Op::Ashr,
+    Op::Udiv,
+    Op::Sdiv,
+    Op::Urem,
+    Op::Srem,
+    Op::Rotl,
+    Op::Umin,
+    Op::Smax,
+    Op::UaddSat,
+    Op::SsubSat,
+    Op::Umulhi,
+    Op::Add,
+    Op::Xor,
+];
+
+fn pass_sigs<A: Allocator + Copy>(b: &mut Builder<A, Full>) -> (SigId, SigId) {
+    let pure = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    let log = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    (pure, log)
+}
+
+/// `pure(a, b) = ((a * 3) ^ b) + 1`.
+fn pure_callee<A: Allocator + Copy>(alloc: A) -> Result<Func<A>, BuildError> {
+    let mut b = Builder::<A, Full>::new_in(64, alloc);
+    let (sig, _) = pass_sigs(&mut b);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
+    let three = b.iconst(Ty::I64, 3);
+    let t = b.binary(Op::Mul, Flags::NONE, x, three);
+    let u = b.binary(Op::Xor, Flags::NONE, t, y);
+    let one = b.iconst(Ty::I64, 1);
+    let r = b.binary(Op::Add, Flags::NONE, u, one);
+    b.ret(&[r]);
+    b.finish_checked()
+}
+
+/// `log(p, x)`: `old = *p; *p = (old ^ x) * MIX; old`: the trace of its calls, in order, is
+/// what `*p` holds after them.
+fn log_callee<A: Allocator + Copy>(alloc: A) -> Result<Func<A>, BuildError> {
+    let mut b = Builder::<A, Full>::new_in(64, alloc);
+    let (_, sig) = pass_sigs(&mut b);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (p, x) = (b.param(Ty::PTR), b.param(Ty::I64));
+    let old = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+    let t = b.binary(Op::Xor, Flags::NONE, old, x);
+    let mix = b.iconst(Ty::I64, MIX);
+    let new = b.binary(Op::Mul, Flags::NONE, t, mix);
+    b.store(Flags::NONE, new, p, 0, MemAttrs::aligned(3));
+    b.ret(&[old]);
+    b.finish_checked()
+}
+
+/// Builds one [`pass_input`].
+struct Structured<'t, A: Allocator + Copy> {
+    tape: &'t Tape,
+    b: Builder<A, Full>,
+    /// The values that dominate the point being built, with their types. A region that
+    /// branches truncates it back on leaving: what it made does not dominate its join.
+    pool: Vec<(Value, Ty), A>,
+    /// The running `i64` result: every region takes it and hands on its successor.
+    acc: Value,
+    /// The entry's pointers, which dominate every block: `mem` and `alias` (`mem + 8`, the
+    /// same bytes), the bounds-checked `arr` and the impure callee's `trace`.
+    mem: Value,
+    alias: Value,
+    arr: Value,
+    trace: Value,
+    /// `i64` values a loop may run below: the entry's `umin(n, c)` and constants, and every
+    /// enclosing loop's counter (a triangular nest).
+    bounds: Vec<Value, A>,
+    /// Out-of-bounds blocks, filled after the return: each takes the index and traps.
+    cold: Vec<Block, A>,
+    /// Regions left to draw: bounds the function's size.
+    regions: u32,
+    pure_sig: SigId,
+    log_sig: SigId,
+}
+
+impl<A: Allocator + Copy> Structured<'_, A> {
+    fn keep(&mut self, value: Value) -> Value {
+        let ty = self.b.ty(value);
+        self.pool.push((value, ty));
+        value
+    }
+
+    /// A constant of `ty`, often an edge value: 0, 1, all ones, the sign bit, the largest
+    /// signed, or a shift amount at the width's edge.
+    fn constant(&mut self, ty: Ty) -> Value {
+        let bits = ty.bits(64);
+        let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+        let value = match self.tape.below(10, "constant kind") {
+            0 => 0,
+            1 => 1,
+            2 => mask,
+            3 => 1u128 << (bits - 1),
+            4 => mask >> 1,
+            5 => u128::from(bits - 1),
+            6 => u128::from(bits),
+            7 => u128::from(bits + 1),
+            _ => self.tape.u128("constant") & mask,
+        };
+        self.b.iconst(ty, value)
+    }
+
+    /// A value of `ty` from the pool, or a new constant.
+    fn of(&mut self, ty: Ty) -> Value {
+        let found = self.pool.iter().filter(|it| it.1 == ty).count();
+        match found == 0 || self.tape.below(6, "a new constant") == 5 {
+            true => self.constant(ty),
+            false => {
+                let k = self.tape.below(found as u64, "which value") as usize;
+                self.pool.iter().filter(|it| it.1 == ty).nth(k).map(|it| it.0).expect("k is below the count")
+            }
+        }
+    }
+
+    fn int_ty(&self, label: &'static str) -> Ty {
+        let ty = *self.tape.one_of(&PASS_INTS, label);
+        if ty == Ty::I128 {
+            self.tape.reach(Shape::Wide);
+        }
+        ty
+    }
+
+    /// `v` as an `i64`: zero- or sign-extended, itself, or (an `i128`) its low half.
+    fn widen(&mut self, v: Value) -> Value {
+        match self.b.ty(v).bits(64) {
+            64 => v,
+            65.. => self.b.convert(Op::Trunc, Flags::NONE, Ty::I64, v),
+            _ if self.tape.coin("sign-extend") => self.b.convert(Op::Sext, Flags::NONE, Ty::I64, v),
+            _ => self.b.convert(Op::Zext, Flags::NONE, Ty::I64, v),
+        }
+    }
+
+    /// `acc = (acc ^ widen(v)) * MIX`, and the high half of an `i128` too.
+    fn mix(&mut self, v: Value) {
+        let wide = self.widen(v);
+        self.mix_word(wide);
+        if self.b.ty(v).bits(64) > 64 {
+            let shift = self.b.iconst(Ty::I128, 64);
+            let high = self.b.binary(Op::Lshr, Flags::NONE, v, shift);
+            let high = self.b.convert(Op::Trunc, Flags::NONE, Ty::I64, high);
+            self.mix_word(high);
+        }
+    }
+
+    fn mix_word(&mut self, wide: Value) {
+        let xored = self.b.binary(Op::Xor, Flags::NONE, self.acc, wide);
+        let mix = self.b.iconst(Ty::I64, MIX);
+        self.acc = self.b.binary(Op::Mul, Flags::NONE, xored, mix);
+    }
+
+    fn cond(&mut self) -> Value {
+        let ty = self.int_ty("compared type");
+        let (a, b) = (self.of(ty), self.of(ty));
+        let cond = *self.tape.one_of(&IntCond::ALL, "condition");
+        let c = self.b.icmp(cond, a, b);
+        self.keep(c)
+    }
+
+    /// An address into `mem` or `alias` for an access of `size` bytes and its constant
+    /// offset; the two bases are the same bytes 8 apart, and a dynamic part `(v & 3) * 8` may
+    /// make two accesses meet only at run time.
+    fn address(&mut self, size: u32) -> (Value, i32) {
+        let (base, room) = match self.tape.coin("through the alias") {
+            false => (self.mem, MEM_BYTES),
+            true => {
+                self.tape.reach(Shape::AliasAccess);
+                (self.alias, MEM_BYTES - 8)
+            }
+        };
+        let offset = size * self.tape.below(u64::from((room - MOST_DYNAMIC) / size), "offset") as u32;
+        let base = match self.tape.coin("a dynamic offset") {
+            false => base,
+            true => {
+                self.tape.reach(Shape::DynamicOffset);
+                let v = self.of(Ty::I64);
+                let three = self.b.iconst(Ty::I64, 3);
+                let low = self.b.binary(Op::And, Flags::NONE, v, three);
+                let eight = self.b.iconst(Ty::I64, 8);
+                let off = self.b.binary(Op::Mul, Flags::NONE, low, eight);
+                self.b.ptr_add(Flags::NONE, base, off)
+            }
+        };
+        (base, offset as i32)
+    }
+
+    /// One straight-line operation.
+    fn op(&mut self) {
+        match self.tape.below(10, "operation") {
+            0 => {
+                let ty = self.int_ty("binary type");
+                let op = *self.tape.one_of(&PASS_BINARY, "binary");
+                let a = self.of(ty);
+                let mut b = self.of(ty);
+                let divides = matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem);
+                if divides && self.tape.below(8, "a zero divisor may stay") != 7 {
+                    let one = self.b.iconst(ty, 1);
+                    b = self.b.binary(Op::Or, Flags::NONE, b, one);
+                }
+                let v = self.b.binary(op, Flags::NONE, a, b);
+                self.keep(v);
+                self.mix(v);
+            }
+            1 => {
+                let ty = self.int_ty("unary type");
+                let op = *self.tape.one_of(&[Op::Neg, Op::Not, Op::Clz, Op::Ctz, Op::Popcnt, Op::Bswap], "unary");
+                let a = self.of(ty);
+                let v = self.b.unary(op, Flags::NONE, a);
+                self.keep(v);
+                self.mix(v);
+            }
+            2 => {
+                let ty = self.int_ty("overflow type");
+                let op = *self.tape.one_of(&OVERFLOW, "overflow");
+                let (a, b) = (self.of(ty), self.of(ty));
+                let pair = self.b.overflow(op, a, b);
+                let (value, flag) = (self.b.project(pair, 0), self.b.project(pair, 1));
+                self.keep(value);
+                self.keep(flag);
+                self.mix(flag);
+            }
+            3 => {
+                let c = self.cond();
+                let ty = self.int_ty("selected type");
+                let (a, b) = (self.of(ty), self.of(ty));
+                let v = self.b.select(Flags::NONE, c, a, b);
+                self.keep(v);
+                self.mix(v);
+            }
+            4 => {
+                let from = self.int_ty("converted type");
+                let to = self.int_ty("conversion type");
+                let a = self.of(from);
+                let op = match (to.bits(64), from.bits(64)) {
+                    (to, from) if to == from => return,
+                    (to, from) if to < from => Op::Trunc,
+                    _ if self.tape.coin("sign") => Op::Sext,
+                    _ => Op::Zext,
+                };
+                let v = self.b.convert(op, Flags::NONE, to, a);
+                self.keep(v);
+            }
+            5 | 6 => {
+                let ty = self.int_ty("load type");
+                let size = ty.bits(64) / 8;
+                let (ptr, offset) = self.address(size);
+                let v = self.b.load(ty, Flags::NONE, ptr, offset, mem_align(size));
+                self.keep(v);
+                self.mix(v);
+            }
+            7 | 8 => {
+                let ty = self.int_ty("store type");
+                let size = ty.bits(64) / 8;
+                let v = match self.tape.coin("store the running result") {
+                    true if ty == Ty::I64 => self.acc,
+                    _ => self.of(ty),
+                };
+                let (ptr, offset) = self.address(size);
+                self.b.store(Flags::NONE, v, ptr, offset, mem_align(size));
+            }
+            _ => {
+                let c = self.cond();
+                self.mix(c);
+            }
+        }
+    }
+
+    fn straight(&mut self) {
+        let ops = self.tape.int_in(0usize..=6, "operations");
+        for _ in 0..ops {
+            self.op();
+        }
+    }
+
+    /// One to three regions in sequence.
+    fn seq(&mut self, depth: u32) {
+        let n = self.tape.int_in(1usize..=3, "regions");
+        for _ in 0..n {
+            self.region(depth);
+        }
+    }
+
+    /// One region at loop depth `depth`: it starts and ends in the block being built, taking
+    /// `acc` and leaving its successor in `acc`.
+    fn region(&mut self, depth: u32) {
+        if self.regions == 0 {
+            return self.straight();
+        }
+        self.regions -= 1;
+        match self.tape.below(9, "region") {
+            1 => self.diamond(depth),
+            2 if depth < 3 => self.top_tested_loop(depth),
+            3 if depth < 3 => self.bottom_tested_loop(depth),
+            4 => self.checked_access(),
+            5 => self.dispatch(depth),
+            6 => self.calls(),
+            7 => self.edge_hop(),
+            _ => self.straight(),
+        }
+    }
+
+    /// A value made here and used only as a block argument of the edge that follows.
+    fn edge_value(&mut self) -> Value {
+        let a = self.of(Ty::I64);
+        let k = self.constant(Ty::I64);
+        let op = *self.tape.one_of(&[Op::Add, Op::Xor, Op::Mul, Op::Sub], "edge value op");
+        self.b.binary(op, Flags::NONE, a, k)
+    }
+
+    /// `if c { .. } else { .. }` (or a triangle with no else) joining in `join(acc, v)`, `v` a
+    /// value each side passes only on its edge.
+    fn diamond(&mut self, depth: u32) {
+        let c = match self.tape.below(6, "a constant condition") {
+            0 => {
+                self.tape.reach(Shape::ConstantCondition);
+                let taken = u128::from(self.tape.coin("the constant"));
+                self.b.iconst(Ty::I1, taken)
+            }
+            _ => self.cond(),
+        };
+        let triangle = self.tape.coin("a triangle");
+        self.tape.reach(if triangle { Shape::Triangle } else { Shape::Diamond });
+        // One value made before the branch passed by every edge into the join: a parameter
+        // that is a copy.
+        let shared = match self.tape.below(4, "one value on every edge") {
+            0 => {
+                self.tape.reach(Shape::SameOnEveryEdge);
+                Some(self.edge_value())
+            }
+            _ => None,
+        };
+        let then = self.b.create_block(BlockKind::Normal);
+        let other = (!triangle).then(|| self.b.create_block(BlockKind::Normal));
+        let join = self.b.create_block(BlockKind::Normal);
+        let (mark, acc0) = (self.pool.len(), self.acc);
+        match other {
+            Some(other) => self.b.br(Flags::NONE, c, (then, &[]), (other, &[])),
+            None => {
+                let v = match shared {
+                    Some(v) => v,
+                    None => self.edge_value(),
+                };
+                self.b.br(Flags::NONE, c, (then, &[]), (join, &[acc0, v]));
+            }
+        }
+        for arm in [Some(then), other].into_iter().flatten() {
+            self.b.begin(arm);
+            match self.tape.coin("a nested region") {
+                true => self.region(depth),
+                false => self.straight(),
+            }
+            let v = match shared {
+                Some(v) => v,
+                None => self.edge_value(),
+            };
+            self.b.jump((join, &[self.acc, v]));
+            self.pool.truncate(mark);
+            self.acc = acc0;
+        }
+        self.b.begin(join);
+        self.acc = self.b.param(Ty::I64);
+        let v = self.b.param(Ty::I64);
+        if self.tape.coin("the joined value is read") {
+            self.keep(v);
+            self.mix(v);
+        }
+    }
+
+    /// Notes a loop of `kind` at `depth` whose value leaves it by `exit_style`.
+    fn loop_shape(&self, kind: Shape, depth: u32, exit_style: u64) {
+        self.tape.reach(kind);
+        if depth == 2 {
+            self.tape.reach(Shape::DepthThree);
+        }
+        self.tape.reach(match exit_style {
+            0 => Shape::ExitArgument,
+            1 => Shape::ExitOperand,
+            _ => Shape::ExitJumpArgument,
+        });
+    }
+
+    /// A loop bound: an entry `umin(n, c)` or constant, or an enclosing loop's counter.
+    fn bound(&mut self) -> Value {
+        let k = self.tape.below(self.bounds.len() as u64, "bound") as usize;
+        self.bounds[k]
+    }
+
+    /// `while i < bound { body; i += 1 }` over `header(i, acc[, c])`: a multi-block body
+    /// (nested regions, loops to depth 3), one or two latches or a `break` exit carrying a body
+    /// value, and an exit that takes the header's `acc` as an argument, reads it as an operand,
+    /// or passes it on its own `jump` (the `rotate_loops` shape of 2026-11-28).
+    fn top_tested_loop(&mut self, depth: u32) {
+        let bound = self.bound();
+        let shape = self.tape.below(3, "loop shape: plain, break, two latches");
+        let exit_style = self.tape.below(3, "exit: argument, operand, jump argument");
+        let carried = self.tape.coin("a second carried value");
+        self.loop_shape(Shape::TopTestedLoop, depth, exit_style);
+        match shape {
+            1 => self.tape.reach(Shape::Break),
+            2 => self.tape.reach(Shape::TwoLatches),
+            _ => {}
+        }
+        if carried {
+            self.tape.reach(Shape::Carried);
+        }
+        let header = self.b.create_block(BlockKind::Normal);
+        let body = self.b.create_block(BlockKind::Normal);
+        let exit = self.b.create_block(BlockKind::Normal);
+        let brk = (shape == 1).then(|| self.b.create_block(BlockKind::Normal));
+        let join = self.b.create_block(BlockKind::Normal);
+        let (mark, bounds_mark) = (self.pool.len(), self.bounds.len());
+        let zero = self.b.iconst(Ty::I64, 0);
+        let c0 = self.of(Ty::I64);
+        match carried {
+            true => self.b.jump((header, &[zero, self.acc, c0])),
+            false => self.b.jump((header, &[zero, self.acc])),
+        }
+
+        self.b.begin(header);
+        let i = self.b.param(Ty::I64);
+        let a = self.b.param(Ty::I64);
+        let c = carried.then(|| self.b.param(Ty::I64));
+        self.keep(i);
+        self.keep(a);
+        let keep = self.b.icmp(IntCond::Ult, i, bound);
+        match exit_style {
+            0 => self.b.br(Flags::NONE, keep, (body, &[]), (exit, &[a])),
+            _ => self.b.br(Flags::NONE, keep, (body, &[]), (exit, &[])),
+        }
+        let header_mark = self.pool.len();
+
+        self.b.begin(body);
+        self.acc = a;
+        self.bounds.push(i);
+        self.seq(depth + 1);
+        // The carried value changes each iteration, or (an invariant parameter, a copy of its
+        // entry value) is passed back as it came.
+        let c2 = match c {
+            Some(c) if self.tape.coin("the carried value is invariant") => {
+                self.tape.reach(Shape::InvariantCarried);
+                Some(c)
+            }
+            Some(c) => Some(self.b.binary(Op::Xor, Flags::NONE, c, self.acc)),
+            None => None,
+        };
+        let one = self.b.iconst(Ty::I64, 1);
+        let back = |acc: Value, i2: Value| -> ([Value; 3], usize) {
+            match c2 {
+                Some(c2) => ([i2, acc, c2], 3),
+                None => ([i2, acc, i2], 2),
+            }
+        };
+        match brk {
+            Some(brk) => {
+                let seven = self.b.iconst(Ty::I64, 7);
+                let three = self.b.iconst(Ty::I64, 3);
+                let low = self.b.binary(Op::And, Flags::NONE, self.acc, seven);
+                let out = self.b.icmp(IntCond::Eq, low, three);
+                let latch = self.b.create_block(BlockKind::Normal);
+                self.b.br(Flags::NONE, out, (brk, &[self.acc]), (latch, &[]));
+                self.b.begin(latch);
+                let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
+                let (args, len) = back(self.acc, i2);
+                self.b.jump((header, &args[..len]));
+            }
+            None if shape == 2 => {
+                let bit = self.b.binary(Op::And, Flags::NONE, i, one);
+                let odd = self.b.icmp(IntCond::Eq, bit, one);
+                let (first, second) = (self.b.create_block(BlockKind::Normal), self.b.create_block(BlockKind::Normal));
+                self.b.br(Flags::NONE, odd, (first, &[]), (second, &[]));
+                self.b.begin(first);
+                let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
+                let (args, len) = back(self.acc, i2);
+                self.b.jump((header, &args[..len]));
+                self.b.begin(second);
+                let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
+                let u = self.b.binary(Op::Xor, Flags::NONE, self.acc, one);
+                let (args, len) = back(u, i2);
+                self.b.jump((header, &args[..len]));
+            }
+            None => {
+                let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
+                let (args, len) = back(self.acc, i2);
+                self.b.jump((header, &args[..len]));
+            }
+        }
+        self.pool.truncate(header_mark);
+        self.bounds.truncate(bounds_mark);
+
+        // The exit: dominated by the header, so its parameters are in reach.
+        self.b.begin(exit);
+        match exit_style {
+            0 => {
+                let r = self.b.param(Ty::I64);
+                self.b.jump((join, &[r]));
+            }
+            1 => {
+                let mut r = self.b.binary(Op::Xor, Flags::NONE, a, i);
+                if let Some(c) = c {
+                    r = self.b.binary(Op::Add, Flags::NONE, r, c);
+                }
+                self.b.jump((join, &[r]));
+            }
+            _ => self.b.jump((join, &[a])),
+        }
+        if let Some(brk) = brk {
+            self.b.begin(brk);
+            let bv = self.b.param(Ty::I64);
+            self.b.jump((join, &[bv]));
+        }
+        self.pool.truncate(mark);
+        self.b.begin(join);
+        self.acc = self.b.param(Ty::I64);
+    }
+
+    /// `do { body; i += 1 } while i < bound` over `header(i, acc)`: the latch is the body's
+    /// last block, and the exit takes the latch's `acc` as an argument, reads it, or passes
+    /// it on its own `jump`.
+    fn bottom_tested_loop(&mut self, depth: u32) {
+        let bound = self.bound();
+        let exit_style = self.tape.below(3, "exit: argument, operand, jump argument");
+        self.loop_shape(Shape::BottomTestedLoop, depth, exit_style);
+        let header = self.b.create_block(BlockKind::Normal);
+        let exit = self.b.create_block(BlockKind::Normal);
+        let join = self.b.create_block(BlockKind::Normal);
+        let (mark, bounds_mark) = (self.pool.len(), self.bounds.len());
+        let zero = self.b.iconst(Ty::I64, 0);
+        self.b.jump((header, &[zero, self.acc]));
+
+        self.b.begin(header);
+        let i = self.b.param(Ty::I64);
+        let a = self.b.param(Ty::I64);
+        self.keep(i);
+        self.keep(a);
+        self.acc = a;
+        self.bounds.push(i);
+        self.seq(depth + 1);
+        let one = self.b.iconst(Ty::I64, 1);
+        let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
+        let again = self.b.icmp(IntCond::Ult, i2, bound);
+        let acc = self.acc;
+        match exit_style {
+            0 => self.b.br(Flags::NONE, again, (header, &[i2, acc]), (exit, &[acc])),
+            _ => self.b.br(Flags::NONE, again, (header, &[i2, acc]), (exit, &[])),
+        }
+        self.bounds.truncate(bounds_mark);
+
+        // The exit's one predecessor is the latch, so the latch's values are in reach.
+        self.b.begin(exit);
+        match exit_style {
+            0 => {
+                let r = self.b.param(Ty::I64);
+                self.b.jump((join, &[r]));
+            }
+            1 => {
+                let r = self.b.binary(Op::Xor, Flags::NONE, acc, i2);
+                self.b.jump((join, &[r]));
+            }
+            _ => self.b.jump((join, &[acc])),
+        }
+        self.pool.truncate(mark);
+        self.b.begin(join);
+        self.acc = self.b.param(Ty::I64);
+    }
+
+    /// `if idx < 8 { arr[idx] .. } else { log(trace, idx); trap }`, the index usually masked
+    /// into bounds (so the check is redundant and a pass may drop or hoist it), sometimes not.
+    fn checked_access(&mut self) {
+        self.tape.reach(Shape::CheckedAccess);
+        let raw = self.of(Ty::I64);
+        let idx = match self.tape.below(4, "an index that may be out of bounds") {
+            3 => {
+                self.tape.reach(Shape::UncheckedIndex);
+                raw
+            }
+            _ => {
+                let seven = self.b.iconst(Ty::I64, ARR_LEN as u128 - 1);
+                self.b.binary(Op::And, Flags::NONE, raw, seven)
+            }
+        };
+        let len = self.b.iconst(Ty::I64, u128::from(ARR_LEN));
+        let ok = self.b.icmp(IntCond::Ult, idx, len);
+        let inb = self.b.create_block(BlockKind::Normal);
+        let oob = self.b.create_block(BlockKind::Normal);
+        self.b.br(Flags::NONE, ok, (inb, &[]), (oob, &[idx]));
+        self.cold.push(oob);
+        self.b.begin(inb);
+        let eight = self.b.iconst(Ty::I64, 8);
+        let off = self.b.binary(Op::Mul, Flags::NONE, idx, eight);
+        let p = self.b.ptr_add(Flags::INBOUNDS, self.arr, off);
+        let v = self.b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+        self.keep(v);
+        self.mix(v);
+        if self.tape.coin("store back") {
+            self.b.store(Flags::NONE, self.acc, p, 0, MemAttrs::aligned(3));
+        }
+    }
+
+    /// Dispatch on `s & 3` into two to four arms and a default, joining in `join(acc)`: a
+    /// `switch`, or a chain of `br (s == k)` (what a `match` lowers to before a pass makes it
+    /// a switch, and what an interpreter's dispatch looks like).
+    fn dispatch(&mut self, depth: u32) {
+        let s0 = self.of(Ty::I64);
+        let three = self.b.iconst(Ty::I64, 3);
+        let s = self.b.binary(Op::And, Flags::NONE, s0, three);
+        let arms = self.tape.int_in(2usize..=4, "arms");
+        let chain = self.tape.coin("a compare chain");
+        self.tape.reach(if chain { Shape::CompareChain } else { Shape::Switch });
+        let mut blocks: [Block; 4] = [Block(0); 4];
+        for slot in blocks.iter_mut().take(arms) {
+            *slot = self.b.create_block(BlockKind::Normal);
+        }
+        let default = self.b.create_block(BlockKind::Normal);
+        let join = self.b.create_block(BlockKind::Normal);
+        let (mark, acc0) = (self.pool.len(), self.acc);
+        match chain {
+            false => {
+                let cases: [(u128, (Block, &[Value])); 4] = core::array::from_fn(|k| (k as u128, (blocks[k], &[][..])));
+                self.b.switch(s, (default, &[]), &cases[..arms]);
+            }
+            true => {
+                for (k, &arm) in blocks.iter().take(arms).enumerate() {
+                    let kv = self.b.iconst(Ty::I64, k as u128);
+                    let hit = self.b.icmp(IntCond::Eq, s, kv);
+                    let next = match k + 1 == arms {
+                        true => default,
+                        false => self.b.create_block(BlockKind::Normal),
+                    };
+                    self.b.br(Flags::NONE, hit, (arm, &[]), (next, &[]));
+                    if next != default {
+                        self.b.begin(next);
+                    }
+                }
+            }
+        }
+        for (k, &arm) in blocks.iter().take(arms).enumerate() {
+            self.b.begin(arm);
+            let kv = self.b.iconst(Ty::I64, 0x10 + k as u128);
+            let op = *self.tape.one_of(&[Op::Add, Op::Xor, Op::Mul, Op::Sub], "arm op");
+            self.acc = self.b.binary(op, Flags::NONE, self.acc, kv);
+            if self.tape.coin("a nested region in the arm") {
+                self.region(depth);
+            }
+            self.b.jump((join, &[self.acc]));
+            self.pool.truncate(mark);
+            self.acc = acc0;
+        }
+        self.b.begin(default);
+        self.b.jump((join, &[acc0]));
+        self.b.begin(join);
+        self.acc = self.b.param(Ty::I64);
+    }
+
+    /// A call of the pure callee, of the impure one (into the trace, or into `mem`, which
+    /// then aliases every access), or both.
+    fn calls(&mut self) {
+        let which = self.tape.below(3, "calls: pure, impure, both");
+        if which != 1 {
+            self.tape.reach(Shape::PureCall);
+            let (x, y) = (self.of(Ty::I64), self.of(Ty::I64));
+            let r = self.b.call(Flags::NONE, PURE_REF, self.pure_sig, &[x, y]);
+            self.keep(r);
+            self.mix(r);
+        }
+        if which != 0 {
+            let into = match self.tape.coin("log into the memory") {
+                false => {
+                    self.tape.reach(Shape::ImpureCall);
+                    self.trace
+                }
+                true => {
+                    self.tape.reach(Shape::ImpureCallIntoMemory);
+                    self.mem
+                }
+            };
+            let x = self.of(Ty::I64);
+            let r = self.b.call(Flags::NONE, LOG_REF, self.log_sig, &[into, x]);
+            self.keep(r);
+            self.mix(r);
+        }
+    }
+
+    /// `jump next(acc, v)` with `v` made here and read nowhere but on the edge; `next` reads
+    /// its parameter or leaves it dead.
+    fn edge_hop(&mut self) {
+        self.tape.reach(Shape::EdgeHop);
+        let v = self.edge_value();
+        let next = self.b.create_block(BlockKind::Normal);
+        self.b.jump((next, &[self.acc, v]));
+        self.b.begin(next);
+        self.acc = self.b.param(Ty::I64);
+        let p = self.b.param(Ty::I64);
+        if self.tape.coin("the hopped value is read") {
+            self.keep(p);
+            self.mix(p);
+        }
+    }
+}
+
+/// One generated function `f(n: i64, x: i64, y: i32) -> i64` and its callees (module docs).
+/// The entry block fills `mem`, `arr` and `trace`; the return block mixes every word of them
+/// into the result, so the memory image and the impure callee's trace are part of what `f`
+/// returns. Run it on [`pass_args`] with [`PassInput::callees`].
+pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInput<A>, BuildError> {
+    let mut b = Builder::<A, Full>::new_in(64, alloc);
+    // The references first, so they are rows 0 and 1 (`PURE_REF`, `LOG_REF`).
+    let pure_ref = b.reference(RefKind::Func, 0);
+    let log_ref = b.reference(RefKind::Func, 1);
+    debug_assert!(pure_ref == PURE_REF && log_ref == LOG_REF, "the callees' reference rows");
+    let (pure_sig, log_sig) = pass_sigs(&mut b);
+    let params = [Param::of(PASS_PARAMS[0]), Param::of(PASS_PARAMS[1]), Param::of(PASS_PARAMS[2])];
+    let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let mem_slot = b.slot(MEM_BYTES, 3, SlotKind::Temp);
+    let arr_slot = b.slot(8 * ARR_LEN as u32, 3, SlotKind::Temp);
+    let trace_slot = b.slot(8, 3, SlotKind::Temp);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (n, x, y) = (b.param(Ty::I64), b.param(Ty::I64), b.param(Ty::I32));
+    let (mem, arr, trace) = (b.slot_addr(mem_slot), b.slot_addr(arr_slot), b.slot_addr(trace_slot));
+    let eight = b.iconst(Ty::I64, 8);
+    let alias = b.ptr_add(Flags::NONE, mem, eight);
+    for k in 0..MEM_BYTES / 8 {
+        let word = b.iconst(Ty::I64, 0x0101_0101_0101_0101 * u128::from(k));
+        b.store(Flags::NONE, word, mem, 8 * k as i32, MemAttrs::aligned(3));
+    }
+    for k in 0..ARR_LEN as u32 {
+        let word = b.iconst(Ty::I64, u128::from(k) * 3 + 1);
+        b.store(Flags::NONE, word, arr, 8 * k as i32, MemAttrs::aligned(3));
+    }
+    let zero = b.iconst(Ty::I64, 0);
+    b.store(Flags::NONE, zero, trace, 0, MemAttrs::aligned(3));
+    let mut bounds: Vec<Value, A> = Vec::with_capacity_in(8, alloc);
+    for _ in 0..tape.int_in(1usize..=2, "bounds of n") {
+        let c = b.iconst(Ty::I64, u128::from(tape.int_in(0..=MOST_TRIPS, "a bound's cap")));
+        bounds.push(b.binary(Op::Umin, Flags::NONE, n, c));
+    }
+    bounds.push(b.iconst(Ty::I64, u128::from(tape.int_in(0..=MOST_TRIPS, "a constant bound"))));
+    let mut pool: Vec<(Value, Ty), A> = Vec::with_capacity_in(64, alloc);
+    pool.extend([(n, Ty::I64), (x, Ty::I64), (y, Ty::I32)]);
+    let seed = b.iconst(Ty::I64, u128::from(tape.int_in(0u64..=255, "seed")));
+    let mut g = Structured {
+        tape,
+        b,
+        pool,
+        acc: seed,
+        mem,
+        alias,
+        arr,
+        trace,
+        bounds,
+        cold: Vec::new_in(alloc),
+        regions: tape.int_in(1u32..=8, "regions in all"),
+        pure_sig,
+        log_sig,
+    };
+    g.mix(x);
+    g.seq(0);
+    // The return: the memory image and the trace, word by word, into the result.
+    for k in 0..MEM_BYTES / 8 {
+        let w = g.b.load(Ty::I64, Flags::NONE, g.mem, 8 * k as i32, MemAttrs::aligned(3));
+        g.mix(w);
+    }
+    for k in 0..ARR_LEN as i32 {
+        let w = g.b.load(Ty::I64, Flags::NONE, g.arr, 8 * k, MemAttrs::aligned(3));
+        g.mix(w);
+    }
+    let t = g.b.load(Ty::I64, Flags::NONE, g.trace, 0, MemAttrs::aligned(3));
+    g.mix(t);
+    g.b.ret(&[g.acc]);
+    // The out-of-bounds blocks: the index into the trace, then a trap.
+    let cold = core::mem::replace(&mut g.cold, Vec::new_in(alloc));
+    for oob in cold {
+        g.b.begin(oob);
+        let idx = g.b.param(Ty::I64);
+        g.b.call(Flags::NONE, LOG_REF, g.log_sig, &[g.trace, idx]);
+        g.b.trap(2);
+    }
+    Ok(PassInput { func: g.b.finish_checked()?, pure: pure_callee(alloc)?, log: log_callee(alloc)? })
+}

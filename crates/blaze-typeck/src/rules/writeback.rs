@@ -1352,7 +1352,7 @@ mod tests {
 
     #[test]
     fn writeback_distinguishes_a_missing_tuple_child_from_step_exhaustion() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut body = Bb::new();
         let boolean = body.bool();
         let root = body.tuple(&[boolean]);
@@ -1428,7 +1428,7 @@ mod tests {
         }
         let root = b.block(&stmts, None);
 
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
         let c = match crate::check_with(&b.view(main, root), &fx, &mut cx, &crate::world::Needs::new_in(alloc), Plant::None, alloc).expect("check") {
             crate::Outcome::Done(c) => c,

@@ -395,12 +395,6 @@ pub struct Table {
     running: [Option<LibKey>; MOST_NESTED],
 }
 
-impl Default for Table {
-    fn default() -> Table {
-        Table { asked: Vec::new_in(Alloc::global()), tys: Vec::new_in(Alloc::global()), running: [None; MOST_NESTED] }
-    }
-}
-
 impl Table {
     pub fn new_in(alloc: Alloc<'static>) -> Table {
         Table { asked: Vec::new_in(alloc), tys: Vec::new_in(alloc), running: [None; MOST_NESTED] }

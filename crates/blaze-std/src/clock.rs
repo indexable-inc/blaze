@@ -44,6 +44,26 @@ impl Instant {
     pub fn deadline(self) -> Deadline {
         Deadline::at(self.0)
     }
+
+    /// The moment `by` after this one (std's `Instant + Duration`); `None` past the clock's
+    /// range, never wrapped.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn checked_add(self, by: Duration) -> Option<Instant> {
+        self.0.checked_add(by).map(Instant)
+    }
+
+    /// The moment `by` before this one (std's `Instant - Duration`); `None` before the
+    /// driver began.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn checked_sub(self, by: Duration) -> Option<Instant> {
+        self.0.checked_sub(by).map(Instant)
+    }
 }
 
 /// A reading of the wall clock ([`Clock::wall`]), in ns since the Unix epoch.
@@ -64,6 +84,18 @@ impl Wall {
 
     pub fn subsec_nanos(self) -> u32 {
         (self.ns % 1_000_000_000) as u32
+    }
+
+    /// Time since the Unix epoch: std's `SystemTime::now().duration_since(UNIX_EPOCH)`, which
+    /// here cannot fail (a reading is never before the epoch).
+    pub fn since_epoch(self) -> Duration {
+        Duration::from_nanos(self.ns)
+    }
+
+    /// Time from `earlier` to this; `None` when `earlier` is the later of the two (the wall
+    /// clock was set back between the readings), as std's `SystemTime::duration_since` errs.
+    pub fn since(self, earlier: Wall) -> Option<Duration> {
+        self.ns.checked_sub(earlier.ns).map(Duration::from_nanos)
     }
 }
 
@@ -141,6 +173,13 @@ impl Clock {
         Instant(self.io.now())
     }
 
+    /// Time from `at` to now (std's `Instant::elapsed`, which reads the process's clock; here
+    /// the clock is the one handed). `None` when `at` is later than now: it was read from
+    /// another world's clock, which is the caller's bug, said rather than made zero.
+    pub fn elapsed(&self, at: Instant) -> Option<Duration> {
+        self.now().since(at)
+    }
+
     /// The wall clock now, on the time base a [`crate::fs::Stamp`]'s times are on (the file
     /// system's: ns since the Unix epoch), so a stamp can be set against it: a change within
     /// the file system's clock step of a sweep's start is racy. A native driver reads the
@@ -183,5 +222,33 @@ impl Clock {
     /// Waits `wait`, or until the task's deadline or cancellation.
     pub fn sleep(&self, cx: &Cx, wait: Duration) -> Result<(), SleepError> {
         self.sleep_until(cx, self.after(wait))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use super::{Instant, Wall};
+
+    /// The arithmetic std callers move onto: adding then measuring gives back what was added,
+    /// and each edge (past the range, before the start, a wall set back) is `None`, not a
+    /// wrapped or zeroed value.
+    #[test]
+    fn instant_and_wall_arithmetic_round_trips_and_refuses_its_edges() {
+        let at = Instant(Duration::from_millis(5));
+        for by in [Duration::ZERO, Duration::from_nanos(1), Duration::from_secs(3)] {
+            let later = at.checked_add(by).expect("in range");
+            assert_eq!(later.since(at), Some(by));
+            assert_eq!(later.checked_sub(by), Some(at));
+        }
+        assert_eq!(Instant(Duration::MAX).checked_add(Duration::from_nanos(1)), None);
+        assert_eq!(at.checked_sub(Duration::from_millis(6)), None);
+        assert_eq!(at.since(Instant(Duration::from_millis(6))), None);
+
+        let (early, late) = (Wall { ns: 1_000 }, Wall { ns: 3_500_000_000 });
+        assert_eq!(late.since(early), Some(Duration::from_nanos(3_499_999_000)));
+        assert_eq!(early.since(late), None);
+        assert_eq!(late.since_epoch(), Duration::new(3, 500_000_000));
     }
 }

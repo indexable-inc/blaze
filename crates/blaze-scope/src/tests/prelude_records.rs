@@ -96,7 +96,7 @@ fn the_blaze_prelude_names_what_its_globs_reach_fresh_and_from_records() {
         assert!(c.notes.is_empty(), "crate {i}: notes {:?}", c.notes);
     }
     let fresh = Names::of_crates(&inputs, sys, &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
-    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(n, g).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
+    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(blaze_own::Arena::of(bump), n).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
     let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();
     let read = RecordNames::new(&keys, Loaded(records), g);
     let root: ItemKey = fresh.root(2);
@@ -135,7 +135,7 @@ fn a_macro_written_root_extern_crate_is_in_the_records_extern_prelude() {
     let (solved, _) = resolve_by_records(&inputs, Sysroot::default(), &EXT_TEXTS, &Serial, &Ready::serial(WAIT), bump).unwrap_or_else(|e| panic!("solve: {e:?}"));
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
-    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(n, g).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
+    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(blaze_own::Arena::of(bump), n).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
     let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();
     let read = RecordNames::new(&keys, Loaded(records), g);
     let root: ItemKey = fresh.root(0);

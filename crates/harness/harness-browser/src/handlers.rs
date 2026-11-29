@@ -1,8 +1,39 @@
 //! CEF's interfaces, as cef-rs's `wrap_*` types. Each per-view handler carries only its view's id and hands everything
-//! to host.rs, which owns the state; none of them keeps a CEF object.
-use crate::host;
+//! to host.rs, which owns the state; none of them keeps a CEF object. The browser process's handlers carry the
+//! configuration (`HostApp` its profile directory, `HostProcess` the whole [`host::Config`] until it starts the host).
+use core::ffi::c_int;
+use std::sync::Mutex;
+
+use blaze_own::Vec;
+use blaze_text::{Put, Show, Writes};
 use cef::*;
-use std::ffi::c_int;
+
+use crate::disk::StdDisk;
+use crate::extensions::Lossy;
+use crate::host::{self, Al, Text};
+
+/// An unpacked extension directory `--load-extension` cannot carry.
+enum ExtensionDir<'d> {
+    NotUtf8(Lossy<'d>),
+    Comma(&'d str),
+}
+
+impl Show for ExtensionDir<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::NotUtf8(d) => out.str("the unpacked extension directory ").show(d).str(" is not UTF-8"),
+            Self::Comma(d) => out.str("the unpacked extension directory ").str(d).str(" has a comma, which --load-extension cannot carry"),
+        };
+    }
+}
+
+/// The browser process cannot go on: say why on stdout (the daemon reads it) and stderr, and exit 1.
+fn failed(e: &impl Show) -> ! {
+    let e = blaze_text::Shown(e);
+    println!("harness-browser failed: {e}");
+    eprintln!("harness-browser failed: {e}");
+    std::process::exit(1);
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -31,6 +62,11 @@ fn main_display() -> Option<Rect> {
 wrap_app! {
     pub struct HostApp {
         process: BrowserProcessHandler,
+        // `$HARNESS_HOME/browser` (its `extensions` directory names the unpacked extensions to load). A plain comment:
+        // cef's `wrap_*!` field matcher (`$field_vis:vis $field_name:ident : $field_type:ty`) takes no attribute, and
+        // a `///` is `#[doc]`.
+        dir: Vec<u8, Al>,
+        alloc: Al,
     }
 
     impl App {
@@ -51,44 +87,41 @@ wrap_app! {
             // SystemNotifications and NativeNotifications features route them to UNUserNotificationCenter, whose
             // first use makes macOS ask the person for permission, once for the host and once for its Alerts helper).
             cl.append_switch(Some(&CefString::from("disable-notifications")));
-            // UseKeychainKeyProvider: os_crypt_async's Keychain provider, kept off with the mock keychain above.
-            let mut off: Vec<&str> = vec!["SystemNotifications", "NativeNotifications", "UseKeychainKeyProvider"]; // alloc: once per process start
-            let dirs = match crate::extensions::unpacked_dirs(&host::config().dir) {
+            // UseKeychainKeyProvider: os_crypt_async's Keychain provider, kept off with the mock keychain above. The
+            // fourth is added only with unpacked extensions.
+            let mut off: [&str; 4] = ["SystemNotifications", "NativeNotifications", "UseKeychainKeyProvider", ""];
+            let mut n_off = 3;
+            let alloc = self.alloc;
+            let dirs = match crate::extensions::unpacked_dirs(&mut StdDisk, &self.dir, alloc) {
                 Ok(d) => d,
-                Err(e) => {
-                    println!("harness-browser failed: {e}");
-                    eprintln!("harness-browser failed: {e}");
-                    std::process::exit(1);
-                }
+                Err(e) => failed(&e),
             };
             if !dirs.is_empty() {
-                let mut list = String::new();
-                for d in &dirs {
-                    let Some(s) = d.to_str() else {
-                        println!("harness-browser failed: the unpacked extension directory {} is not UTF-8", d.display());
-                        std::process::exit(1);
-                    };
+                let mut list = Text::new_in(alloc);
+                for d in dirs.iter() {
+                    let Ok(s) = core::str::from_utf8(d) else { failed(&ExtensionDir::NotUtf8(Lossy(d))) };
                     if s.contains(',') {
-                        println!("harness-browser failed: the unpacked extension directory {s} has a comma, which --load-extension cannot carry");
-                        std::process::exit(1);
+                        failed(&ExtensionDir::Comma(s));
                     }
                     if !list.is_empty() {
-                        list.push(',');
+                        list.push_str(",");
                     }
                     list.push_str(s);
                 }
                 cl.append_switch_with_value(Some(&CefString::from("load-extension")), Some(&CefString::from(list.as_str())));
                 // Chromium 137+ ignores --load-extension unless this feature is off.
-                off.push("DisableLoadExtensionCommandLineSwitch");
+                off[3] = "DisableLoadExtensionCommandLineSwitch";
+                n_off = 4;
             }
             // Chromium reads one --disable-features: keep what is there (CEF's or the caller's) and add ours to it.
             let name = CefString::from("disable-features");
+            // The bindings hand CEF's string over as a std String.
             let had = CefString::from(&cl.switch_value(Some(&name))).to_string();
-            let mut value = had.clone();
-            for f in off {
-                if !value.split(',').any(|x| x == f) {
+            let mut value = Text::from_str_in(&had, alloc);
+            for f in off.iter().take(n_off).copied() {
+                if !value.as_str().split(',').any(|x| x == f) {
                     if !value.is_empty() {
-                        value.push(',');
+                        value.push_str(",");
                     }
                     value.push_str(f);
                 }
@@ -103,18 +136,46 @@ wrap_app! {
 }
 
 wrap_browser_process_handler! {
-    pub struct HostProcess;
+    pub struct HostProcess {
+        // Taken once, by the one `OnContextInitialized`. A Mutex because CEF's wrappers are shared across threads;
+        // only the UI thread takes it. (A plain comment: the macro's fields take no `#[doc]`.)
+        config: Mutex<Option<host::Config>>,
+    }
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
-            host::start();
+            let taken = match self.config.lock() {
+                Ok(mut c) => c.take(),
+                Err(_) => failed(&StartTwice::Poisoned),
+            };
+            match taken {
+                Some(cfg) => host::start(cfg),
+                None => failed(&StartTwice::Again),
+            }
         }
     }
 }
 
-/// The browser process's app.
-pub fn app() -> App {
-    HostApp::new(HostProcess::new())
+/// `OnContextInitialized` found no configuration to start with.
+enum StartTwice {
+    Again,
+    Poisoned,
+}
+
+impl Show for StartTwice {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::Again => out.str("CEF initialized the browser context twice; the host starts once"),
+            Self::Poisoned => out.str("the host's configuration lock was poisoned by a panic before the host started"),
+        };
+    }
+}
+
+/// The browser process's app, carrying `config` to the host's start.
+pub fn app(config: host::Config) -> App {
+    let alloc = config.alloc;
+    let dir = config.dir.clone_in(alloc);
+    HostApp::new(HostProcess::new(Mutex::new(Some(config))), dir, alloc)
 }
 
 // ---------------------------------------------------------------- tasks
@@ -278,13 +339,14 @@ wrap_display_handler! {
             if frame.is_some_and(|f| f.is_main() == 0) {
                 return;
             }
+            // The bindings hand CEF's string over as a std String; it is copied into the host's allocator.
             let url = url.map(ToString::to_string).unwrap_or_default();
-            host::info_changed(self.view, |i| i.url = url);
+            host::info_changed(self.view, |i, alloc| i.url = Text::from_str_in(&url, alloc));
         }
 
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             let title = title.map(ToString::to_string).unwrap_or_default();
-            host::info_changed(self.view, |i| i.title = title);
+            host::info_changed(self.view, |i, alloc| i.title = Text::from_str_in(&title, alloc));
         }
 
         fn on_cursor_change(&self, _browser: Option<&mut Browser>, _cursor: *mut u8, type_: CursorType, _custom_cursor_info: Option<&CursorInfo>) -> c_int {
@@ -339,7 +401,7 @@ wrap_load_handler! {
 
     impl LoadHandler {
         fn on_loading_state_change(&self, _browser: Option<&mut Browser>, is_loading: c_int, can_go_back: c_int, can_go_forward: c_int) {
-            host::info_changed(self.view, |i| {
+            host::info_changed(self.view, |i, _| {
                 i.loading = is_loading != 0;
                 i.can_back = can_go_back != 0;
                 i.can_forward = can_go_forward != 0;
@@ -373,7 +435,7 @@ wrap_life_span_handler! {
             // No native window: the page's new window opens as a view of its own (owner popup:<view>); a UI view's goes
             // to the app as a link instead (host::popup_requested).
             let url = target_url.map(ToString::to_string).unwrap_or_default();
-            host::popup_requested(self.view, url);
+            host::popup_requested(self.view, &url);
             1
         }
 
@@ -413,7 +475,7 @@ wrap_request_handler! {
 
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, status: TerminationStatus, error_code: c_int, error_string: Option<&CefString>) {
             let words = error_string.map(ToString::to_string).unwrap_or_default();
-            host::renderer_gone(self.view, format!("its renderer ended ({status:?}, code {error_code}{}{words})", if words.is_empty() { "" } else { ": " }));
+            host::renderer_gone(self.view, status, error_code, &words);
         }
     }
 }

@@ -16,6 +16,8 @@ doctest = false
 [dependencies]
 # Flat records: `record!`, `Writer`, `open`, `Aligned`.
 blaze-format.workspace = true
+# A signer's key in a refusal's words (`Hex`).
+blaze-hex.workspace = true
 # `ContentId`, `Hasher`: every key and digest.
 blaze-ids.workspace = true
 

@@ -207,8 +207,19 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// 44: `FnQualifiers` bit 7 carries `#[rustc_deprecated_safe_2024]` (`TypeAttrs::DEPRECATED_SAFE_2024`).
 /// 45: `TraitHead::self_outlives_params` and `HeadRef::Trait::super_lifetimes` carry parameterized
 /// `Self: 'a` and supertrait lifetime edges for RFC 1156 default trait object lifetimes.
-/// 46: `AdtRow` carries `handle` (`#[blaze::handle]`, two-tier sans-IO firewall) after `capability`.
-pub const VERSION: u32 = 46;
+/// 46: an ADT's field default keys are named by heads.rs `field_default_name` (its variant and
+/// field index and its `const _: T = v;` text, all in the record), so a store filed from the
+/// record files each default's `Anon` origin (tables/head.rs `file_field_defaults`); a record
+/// of form 45 holds keys of the old name. Same layout, new keys (rule 21).
+/// 47: `FnHead::effects`, the declared effect row (`#[blaze::pure]`, `#[blaze::expect(..)]`,
+/// `noalloc`, `nopanic`, `nonblocking`; blaze-effects marks.rs `ItemRow`), two bytes after the
+/// cost contract (docs/v2/plan/design/effect-check.md).
+/// 48: a fn's qualifiers are two bytes (`FnQualifiers` bit 8 carries `#[blaze::consumes]`), and
+/// `AdtRow::linear` (`#[blaze::linear]`, `#[blaze::must_handle]`, `#[blaze::holds]`) is one
+/// byte after `sans_io` (docs/v2/plan/design/linear.md).
+/// 49: `AdtRow` carries `handle` (`#[blaze::handle]`, two-tier sans-IO firewall) after
+/// `capability` (main's form 46, renumbered past the branch's 47 and 48 in the merge).
+pub const VERSION: u32 = 49;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1334,8 +1345,9 @@ fn encode_into_scratch<'b>(
             o.ty(head.output)?;
             o.flag(head.has_body);
             o.flag(head.c_variadic);
-            o.byte(head.qualifiers.byte());
+            o.body.extend_from_slice(&head.qualifiers.bits().to_le_bytes());
             o.body.extend_from_slice(&head.cost.bits().to_le_bytes());
+            o.body.extend_from_slice(&head.effects.to_bytes());
             o.count(head.legacy_const_generics.len(), "a fn's legacy const generic positions")?;
             for &k in &head.legacy_const_generics {
                 o.u32(k);
@@ -1406,6 +1418,7 @@ fn encode_into_scratch<'b>(
             o.flag(row.capability);
             o.flag(row.handle);
             o.flag(row.sans_io);
+            o.byte(row.linear.byte());
             o.coherence_marks(row.marks);
             o.u32(row.lifetimes);
             o.field_regions(row)?;
@@ -3568,10 +3581,12 @@ impl<'r> In<'r, '_, '_, '_> {
         let output = self.ty("a fn's output")?;
         let has_body = self.flag("a fn's body flag")?;
         let c_variadic = self.flag("a fn's C-variadic flag")?;
-        let byte = self.u8("a fn's qualifiers")?;
-        let qualifiers = super::heads::FnQualifiers::from_byte(byte).ok_or(E::Byte { what: "a fn's qualifiers", byte })?;
+        let bits = u16::from_le_bytes(self.array("a fn's qualifiers")?);
+        let qualifiers = super::heads::FnQualifiers::from_bits(bits).ok_or(E::Shape { what: "a fn's qualifiers" })?;
         let cost_bits = u16::from_le_bytes(self.array("a fn's cost contract")?);
         let cost = tc::CostContract::from_bits(cost_bits).ok_or(E::Shape { what: "a fn's cost contract" })?;
+        let effects = blaze_effects::ItemRow::from_bytes(self.array("a fn's declared effect row")?)
+            .ok_or(E::Shape { what: "a fn's declared effect row" })?;
         let legacy_const_generics = self.own("a fn's legacy const generic positions", |r| r.u32("a legacy const generic position"))?;
         let module = self.lib("a fn's module")?;
         let (params, consts, bounds, self_) = self.scope_own()?;
@@ -3592,6 +3607,7 @@ impl<'r> In<'r, '_, '_, '_> {
                 c_variadic,
                 qualifiers,
                 cost,
+                effects,
                 legacy_const_generics,
                 inputs,
                 output,
@@ -3663,6 +3679,8 @@ impl<'r> In<'r, '_, '_, '_> {
         let capability = self.flag("an ADT's `#[blaze::capability]` mark")?;
         let handle = self.flag("an ADT's `#[blaze::handle]` mark")?;
         let sans_io = self.flag("an ADT's `#![blaze::sans_io]` scope mark")?;
+        let linear_byte = self.u8("an ADT's linearity marks")?;
+        let linear = super::heads::LinearMarks::from_byte(linear_byte).ok_or(E::Byte { what: "an ADT's linearity marks", byte: linear_byte })?;
         let marks = self.coherence_marks()?;
         let lifetimes = self.u32("an ADT's declared lifetime arity")?;
         let mut field_region_at = Vec::with_capacity_in(fields.len(), self.alloc);
@@ -3702,7 +3720,7 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, marks, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, linear, marks, lifetimes, field_regions };
         if row.field_vis.len() != row.fields.len() {
             return Err(E::Shape { what: "an ADT's field visibilities are not one per field" });
         }
@@ -4046,6 +4064,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag");
             need!(h1.qualifiers == h2.qualifiers, "a fn's typing attributes, const qualifier and std-internal binding");
             need!(h1.cost == h2.cost, "a fn's cost contract");
+            need!(h1.effects == h2.effects, "a fn's declared effect row");
             need!(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions");
             need!(h1.module == h2.module, "a fn's module");
             need!(h1.params[..] == h2.params[..], "a fn's parameters in scope");
@@ -4078,6 +4097,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(r1.capability == r2.capability, "an ADT's `#[blaze::capability]` mark");
             need!(r1.handle == r2.handle, "an ADT's `#[blaze::handle]` mark");
             need!(r1.sans_io == r2.sans_io, "an ADT's `#![blaze::sans_io]` scope mark");
+            need!(r1.linear == r2.linear, "an ADT's linearity marks");
             need!(r1.marks == r2.marks, "an ADT's coherence marks");
             need!(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity");
             need!(r1.field_regions.at[..] == r2.field_regions.at[..] && r1.field_regions.list[..] == r2.field_regions.list[..], "an ADT's field region positions");
@@ -4839,7 +4859,7 @@ mod region_tests {
     const ASSOC_B: Name = Name(2);
 
     fn a() -> Mem {
-        Alloc::global()
+        blaze_own::testing::heap().alloc()
     }
 
     /// Every refusal kind has its own byte and name, and reads back from its bytes (front2

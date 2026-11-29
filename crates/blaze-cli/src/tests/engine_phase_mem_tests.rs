@@ -93,7 +93,7 @@ fn a_phase_arena_is_made_and_dropped() {
 fn every_phase_of_a_check_makes_and_drops_its_arena_and_says_so() {
     let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
     six_bodies(&io);
-    let checked = checked(&io, Asking::NONE).unwrap_or_else(|error| panic!("the check answers: {error:?}"));
+    let checked = bstd::test::expect_ok(checked(&io, Asking::NONE));
     let ran = u32::try_from(checked.phases.len()).expect("a count");
     let ledger = checked.phase_mem;
     assert!(ran >= 4, "the check ran its phases: {ran}");

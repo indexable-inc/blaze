@@ -235,8 +235,8 @@ pub enum NativeUnitError {
     DepLinks { package: String, why: LayError },
 }
 
-impl std::fmt::Display for NativeUnitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NativeUnitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NativeUnitError::NoNativeSetting { package, because } => write!(
                 f,
@@ -274,7 +274,7 @@ impl std::fmt::Display for NativeUnitError {
     }
 }
 
-impl std::error::Error for NativeUnitError {}
+impl core::error::Error for NativeUnitError {}
 
 fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -438,7 +438,7 @@ fn stage_linux_clang_cfg<'a>(
     let cfg_dir = fresh_folder(stage_base.as_str(), stage_rel.as_str(), &[], pkg_label, alloc)?;
     let failed = |why: AString<'a>| NativeUnitError::Files {
         package: pkg_label.to_owned(),
-        folder: cfg_dir.clone(),
+        folder: cfg_dir.as_str().to_owned(),
         why: why.as_str().to_owned(),
     };
     let ld_lld_path: Option<AString<'a>> = {
@@ -495,7 +495,14 @@ pub(crate) fn fresh_folder(work: &str, rel: &str, files: &[(String, std::vec::Ve
         let under = format!("{rel}/{name}");
         let path = bstd::path::Path::new(&under).map_err(|_| failed(format!("{name}: not a relative path")))?;
         let file = root.create(&cx, &path).map_err(|e| failed(format!("{name}: {e}")))?;
-        file.write_at(&cx, 0, bytes, Durable::No).map_err(|e| failed(format!("{name}: {e}")))?;
+        // A failed write closes the file before its error is told: the handle is linear, and
+        // `?` on the write left it open, dropped.
+        if let Err(e) = file.write_at(&cx, 0, bytes, Durable::No) {
+            return Err(match file.close(&cx, Durable::No) {
+                Ok(_) => failed(format!("{name}: {e}")),
+                Err(closed) => failed(format!("{name}: {e}; and its close: {closed}")),
+            });
+        }
         file.close(&cx, Durable::No).map_err(|e| failed(format!("{name}: {e}")))?;
         #[cfg(unix)]
         if bytes.starts_with(b"#!") {
@@ -508,6 +515,56 @@ pub(crate) fn fresh_folder(work: &str, rel: &str, files: &[(String, std::vec::Ve
         remove(&folder, marker).map_err(|e| failed(e.to_string()))?;
     }
     Ok(folder)
+}
+
+/// Returns whether every feature declared in `[features]` (and any optional dependency's implicit
+/// feature) of `<package_dir>/Cargo.toml` is already enabled in `enabled`. Conservatively returns
+/// `false` when the manifest cannot be read or declares any feature absent from `enabled` (Rule 3).
+fn manifest_all_features_enabled(package_dir: &str, enabled: &[blaze_unit_graph::Text<'_>]) -> bool {
+    let Ok(bytes) = read_file(package_dir, "Cargo.toml") else {
+        return false;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let mut in_features = false;
+    let mut in_deps = false;
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line.trim_start_matches('[').trim_end_matches(']').trim();
+            in_features = section == "features";
+            in_deps = section == "dependencies"
+                || section == "build-dependencies"
+                || section == "dev-dependencies"
+                || (section.starts_with("target.")
+                    && (section.ends_with(".dependencies")
+                        || section.ends_with(".build-dependencies")
+                        || section.ends_with(".dev-dependencies")));
+            continue;
+        }
+        if in_features
+            && let Some((key, _)) = line.split_once('=')
+        {
+            let feat = key.trim().trim_matches('"');
+            if !feat.is_empty() && !enabled.iter().any(|f| f.as_str() == feat) {
+                return false;
+            }
+        } else if in_deps
+            && let Some((key, val)) = line.split_once('=')
+            && val.contains("optional")
+            && val.contains("true")
+        {
+            let dep_feat = key.trim().trim_matches('"');
+            if !dep_feat.is_empty() && !enabled.iter().any(|f| f.as_str() == dep_feat) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// `script`'s outputs, run native and confined. `serves` is the unit it serves (its cfg is the
@@ -618,32 +675,78 @@ pub fn native_outputs<'a>(
     let compiler = hex32(native.shelf.rsplit('/').next().unwrap_or("")).ok_or_else(|| NativeUnitError::Shelf { shelf: native.shelf.to_owned() })?;
     let parts = NativeKeyParts { compiler, target: setting.host, sysroot: sysroot_key.as_str(), host_tools: &tool_keys };
     let probe_table = Table { rows: setting.table.as_slice() };
-    // Compute a path-independent metadata snapshot digest using guest mount spellings and fold it
-    // with `probe_table.id()` into `KeyInputs::answers` so `cargo metadata` answers (e.g. cbindgen)
-    // invalidate cached script records whenever the package's unit graph changes (Rule 21, Rule 25).
-    let metadata_digest = {
-        let seen_pkg = root.seen().mount();
-        let seen_ws = if seen_pkg.starts_with("/workspace") { "/workspace" } else { seen_pkg };
-        let guest_spec = blaze_build_script::metadata_ask::MetadataSpec {
+
+    // Resolve `Tree::Dir` workspace/package paths BEFORE computing the run key so the staged
+    // `cargo metadata` answer (returned by `blaze-fact-shim` to workspace scripts like `cbindgen`)
+    // is built ONCE and its exact returned JSON + feature-selection metadata are hashed into
+    // `KeyInputs::answers` (Rule 21: zero drift between key and delivered bytes). For `Tree::Mem`
+    // (fetched registry/git packages staged into an ephemeral per-run `pkg/<run_key>`), no
+    // unkeyed ephemeral path is staged (`None`, cleanly refused with exit 127 if queried).
+    let dir_paths: Option<(String, String)> = match &tree {
+        Tree::Dir(dir) => {
+            let ws_real = dir.path().to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: dir.path().display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
+            let seen_str = root.seen().to_string();
+            let rel = seen_str.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
+            let pkg_path = if rel.is_empty() { dir.path().to_path_buf() } else { std::fs::canonicalize(dir.path().join(rel)).unwrap_or_else(|_| dir.path().join(rel)) };
+            let pkg_real = pkg_path.to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: pkg_path.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
+            Some((pkg_real, ws_real))
+        }
+        Tree::Mem { .. } => None,
+    };
+    struct OwnedMetadata<'a> {
+        manifest_path: AString<'a>,
+        package_dir: AString<'a>,
+        enabled_features: AString<'a>,
+        all_features_enabled: bool,
+        full_json: AString<'a>,
+        no_deps_json: AString<'a>,
+        digest: ContentId,
+    }
+    let staged_metadata: Option<OwnedMetadata<'a>> = dir_paths.as_ref().map(|(pkg_real, ws_real)| {
+        let manifest_path = blaze_own::format_in!(alloc, "{pkg_real}/Cargo.toml");
+        let meta_spec = blaze_build_script::metadata_ask::MetadataSpec {
             graph,
             package: serves,
-            package_dir: seen_pkg,
-            workspace_root: seen_ws,
+            package_dir: pkg_real.as_str(),
+            workspace_root: ws_real.as_str(),
             target_dir: "/target",
         };
-        let full = blaze_build_script::metadata_ask::format_metadata_json(&guest_spec, false, alloc);
-        let no_deps = blaze_build_script::metadata_ask::format_metadata_json(&guest_spec, true, alloc);
+        let full_json = blaze_build_script::metadata_ask::format_metadata_json(&meta_spec, false, alloc);
+        let no_deps_json = blaze_build_script::metadata_ask::format_metadata_json(&meta_spec, true, alloc);
+        let mut enabled_features = OwnString::new_in(alloc);
+        for (idx, feat) in serves_unit.features.iter().enumerate() {
+            if idx > 0 {
+                enabled_features.push('\0');
+            }
+            enabled_features.push_str(feat.as_str());
+        }
+        let all_features_enabled = manifest_all_features_enabled(pkg_real.as_str(), serves_unit.features.as_slice());
         let mut sha = blaze_sha256::Sha256::new();
-        sha.update(full.as_bytes());
+        sha.update(full_json.as_bytes());
         sha.update(b"\0");
-        sha.update(no_deps.as_bytes());
-        ContentId(sha.finish())
-    };
-    let answers_id = {
-        let mut sha = blaze_sha256::Sha256::new();
-        sha.update(&probe_table.id().0);
-        sha.update(&metadata_digest.0);
-        ContentId(sha.finish())
+        sha.update(no_deps_json.as_bytes());
+        sha.update(b"\0");
+        sha.update(enabled_features.as_bytes());
+        sha.update(&[u8::from(all_features_enabled)]);
+        let digest = ContentId(sha.finish());
+        OwnedMetadata {
+            manifest_path,
+            package_dir: OwnString::from_str_in(pkg_real.as_str(), alloc),
+            enabled_features,
+            all_features_enabled,
+            full_json,
+            no_deps_json,
+            digest,
+        }
+    });
+    let answers_id = match staged_metadata.as_ref() {
+        Some(meta) => {
+            let mut sha = blaze_sha256::Sha256::new();
+            sha.update(&probe_table.id().0);
+            sha.update(&meta.digest.0);
+            ContentId(sha.finish())
+        }
+        None => probe_table.id(),
     };
     let inputs = KeyInputs {
         module: module_digest,
@@ -665,42 +768,47 @@ pub fn native_outputs<'a>(
     let (cmd_id, run_seq) = native.jobs.next_run_id();
     let run_key = blaze_own::format_in!(alloc, "{key_hex}-{cmd_id}-{run_seq}");
     let mut work_guard = RunWorkGuard::new(native.work, alloc);
-    let (package_dir, ws_root_dir, listed): (String, Option<String>, Option<AVec<'a, AString<'a>>>) = match &tree {
-        // Already the resolved root (`RealRoot`, the edge's one realpath, as Seatbelt matches
-        // paths): not resolved again. For a workspace member (`root.seen()` = `/workspace/<rel>`),
-        // `package_dir` (CARGO_MANIFEST_DIR + cwd) is `<workspace>/<rel>`, while the workspace
-        // root itself remains granted read-only so workspace-relative reads still succeed.
-        // Walking and hashing the full workspace is deferred until after the run, and skipped
-        // entirely when confined certification proves a smaller exact read set.
-        Tree::Dir(dir) => {
-            let ws_real = dir.path().to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: dir.path().display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
-            let seen_str = root.seen().to_string();
-            let rel = seen_str.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
-            let pkg_path = if rel.is_empty() { dir.path().to_path_buf() } else { std::fs::canonicalize(dir.path().join(rel)).unwrap_or_else(|_| dir.path().join(rel)) };
-            let pkg_real = pkg_path.to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: pkg_path.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
-            (pkg_real, Some(ws_real), None)
-        }
-        Tree::Mem { files, submodules, .. } => {
-            if let Some((sub, commit)) = submodules.first() {
-                let mut hex = blaze_own::AString::new_in(alloc);
-                for byte in commit {
-                    let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    // `written_root`: a fetched tree written out whose package is a folder in it (a git
+    // dependency's repository, D230): granted read-only beside the package, as a member's
+    // workspace root is, so `$CARGO_MANIFEST_DIR/../../vendor/x` reads the tree.
+    let (package_dir, ws_root_dir, listed, written_root): (String, Option<String>, Option<AVec<'a, AString<'a>>>, Option<String>) = match dir_paths {
+        Some((pkg_real, ws_real)) => (pkg_real, Some(ws_real), None, None),
+        None => match &tree {
+            Tree::Mem { files, submodules, .. } => {
+                if let Some((sub, commit)) = submodules.first() {
+                    let mut hex = blaze_own::AString::new_in(alloc);
+                    for byte in commit {
+                        let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+                    }
+                    return Err(NativeUnitError::Files {
+                        package: pkg(),
+                        folder: sub.as_str().to_owned(),
+                        why: format!("package contains unpopulated git submodule `{sub}` at commit {hex}; native build-script materialization refuses unpopulated submodules"),
+                    });
                 }
+                let pkg_rel = blaze_own::format_in!(alloc, "pkg/{}", run_key.as_str());
+                let dir = fresh_folder(native.work, pkg_rel.as_str(), files, &pkg(), alloc)?;
+                work_guard.push_dir(pkg_rel);
+                let mut names = Vec::with_capacity_in(files.len(), alloc);
+                for (n, _) in files.iter() {
+                    names.push(OwnString::from_str_in(n.as_str(), alloc));
+                }
+                // The tree is written whole; the package is at the root's folder in it (`""` for a
+                // registry crate, whose tree is its package; a git package's dir, D230), the
+                // folder `CARGO_MANIFEST_DIR` and the cwd name, never the written root.
+                match root.seen().folder() {
+                    "" => (dir, None, Some(names), None),
+                    folder => (format!("{dir}/{folder}"), None, Some(names), Some(dir)),
+                }
+            }
+            Tree::Dir(dir) => {
                 return Err(NativeUnitError::Files {
                     package: pkg(),
-                    folder: sub.as_str().to_owned(),
-                    why: format!("package contains unpopulated git submodule `{sub}` at commit {hex}; native build-script materialization refuses unpopulated submodules"),
+                    folder: dir.path().display().to_string(),
+                    why: "dir_paths invariant broken".to_owned(),
                 });
             }
-            let pkg_rel = blaze_own::format_in!(alloc, "pkg/{}", run_key.as_str());
-            let dir = fresh_folder(native.work, pkg_rel.as_str(), files, &pkg(), alloc)?;
-            work_guard.push_dir(pkg_rel);
-            let mut names = Vec::with_capacity_in(files.len(), alloc);
-            for (n, _) in files.iter() {
-                names.push(OwnString::from_str_in(n.as_str(), alloc));
-            }
-            (dir, None, Some(names))
-        }
+        },
     };
     let out_rel = blaze_own::format_in!(alloc, "out/{}", run_key.as_str());
     let out_dir = fresh_folder(native.work, out_rel.as_str(), &[], &pkg(), alloc)?;
@@ -719,26 +827,17 @@ pub fn native_outputs<'a>(
             fallback_shim.as_str()
         }
     };
-    let meta_manifest = blaze_own::format_in!(alloc, "{package_dir}/Cargo.toml");
-    let meta_ws = ws_root_dir.as_deref().unwrap_or(package_dir.as_str());
-    let meta_spec = blaze_build_script::metadata_ask::MetadataSpec {
-        graph,
-        package: serves,
-        package_dir: package_dir.as_str(),
-        workspace_root: meta_ws,
-        target_dir: out_dir.as_str(),
-    };
-    let meta_full_json = blaze_build_script::metadata_ask::format_metadata_json(&meta_spec, false, alloc);
-    let meta_no_deps_json = blaze_build_script::metadata_ask::format_metadata_json(&meta_spec, true, alloc);
-    let metadata_snapshot = blaze_build_script::fact_shim::MetadataSnapshot {
-        manifest_path: meta_manifest.as_str(),
-        package_dir: package_dir.as_str(),
+    let metadata_snapshot = staged_metadata.as_ref().map(|meta| blaze_build_script::fact_shim::MetadataSnapshot {
+        manifest_path: meta.manifest_path.as_str(),
+        package_dir: meta.package_dir.as_str(),
         target: setting.target,
         host: setting.host,
-        full_json: meta_full_json.as_str(),
-        no_deps_json: meta_no_deps_json.as_str(),
-        digest: metadata_digest,
-    };
+        enabled_features: meta.enabled_features.as_str(),
+        all_features_enabled: meta.all_features_enabled,
+        full_json: meta.full_json.as_str(),
+        no_deps_json: meta.no_deps_json.as_str(),
+        digest: meta.digest,
+    });
     let facts = native_facts::prepare_with_probes_and_metadata(
         shim,
         native.work,
@@ -746,7 +845,7 @@ pub fn native_outputs<'a>(
         pins,
         setting.host,
         &probe_table,
-        Some(&metadata_snapshot),
+        metadata_snapshot.as_ref(),
         alloc,
     )
     .map_err(facts_error)?;
@@ -776,6 +875,9 @@ pub fn native_outputs<'a>(
     let mut dep_reads: AVec<'a, &str> = Vec::new_in(alloc);
     if let Some(ws) = ws_root_dir.as_deref().filter(|&ws| ws != package_dir.as_str()) {
         dep_reads.push(ws);
+    }
+    if let Some(written) = written_root.as_deref() {
+        dep_reads.push(written);
     }
     dep_reads.extend_from_slice(&laid_folders);
     let mut dep_shown: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
@@ -879,7 +981,7 @@ pub fn native_outputs<'a>(
                 pins,
                 host: setting.host,
                 table: &probe_table,
-                metadata: Some(&metadata_snapshot),
+                metadata: metadata_snapshot.as_ref(),
                 ran: &ran,
                 asked: &asked,
             },
@@ -1280,18 +1382,18 @@ mod tests {
         toolchain::Mode,
     };
     use blaze_manifest::lock::LockId;
-    use blaze_own::{AVec, Alloc, Vec};
+    use blaze_own::{AVec, Vec};
     use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
     use edition::PackageEdition;
 
     use super::{NativeKeyParts, placed, runner_key, sdk_version};
 
     fn t(s: &str) -> Text<'static> {
-        Text::from_str_in(s, Alloc::global())
+        Text::from_str_in(s, blaze_own::testing::heap().alloc())
     }
 
     fn unit(name: &str, kind: UnitKind<'static>, deps: &[u32], build_script: Option<u32>) -> Unit<'static> {
-        let mut d = AVec::new_in(Alloc::global());
+        let mut d = AVec::new_in(blaze_own::testing::heap().alloc());
         for u in deps {
             d.push(UnitDep { name: t("dep"), unit: UnitId(*u) });
         }
@@ -1305,8 +1407,8 @@ mod tests {
             edition: PackageEdition::of_manifest("2021").expect("an edition"),
             crate_name: t(name),
             root: t("build.rs"),
-            features: AVec::new_in(Alloc::global()),
-            cfg: AVec::new_in(Alloc::global()),
+            features: AVec::new_in(blaze_own::testing::heap().alloc()),
+            cfg: AVec::new_in(blaze_own::testing::heap().alloc()),
             deps: d,
             build_script: build_script.map(UnitId),
             links: None,
@@ -1321,7 +1423,7 @@ mod tests {
     /// Prints "placed: zstd-sys build Native { because: UnitId(1) }, pure build Wasm".
     #[test]
     fn script_unit_places_a_native_class_script_native_for_build_and_keys_it_apart() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut units = AVec::new_in(alloc);
         units.push(unit("zstd-sys", UnitKind::BuildScript, &[1], None)); // 0
         units.push(unit("cc", UnitKind::Lib, &[], None)); // 1
@@ -1360,7 +1462,7 @@ mod tests {
                 limits: RunLimits::STANDARD,
                 runner: runner_key(runner, &parts),
             };
-            key::base(&inputs, &mut Vec::new_in(Alloc::global()))
+            key::base(&inputs, &mut Vec::new_in(blaze_own::testing::heap().alloc()))
         };
         assert_ne!(key_of(native), key_of(wasm));
         println!("placed: zstd-sys build {native:?}, pure build {wasm:?}");

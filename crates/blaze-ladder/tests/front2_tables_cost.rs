@@ -531,7 +531,7 @@ fn cost_of_one_body() {
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new(), origins: Vec::new() };
         for c in names.crates().iter() {
-            kept.names.push(aligned(&names_record::encode(c, g).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+            kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.items.push(aligned(&items_record::encode_with(c, &names, g).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
             kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -709,7 +709,7 @@ fn cost_of_one_body() {
     //     body; then THE PLANTED BUG (a hit without its read) must be caught by the audit.
     let shared_pass = |opts: blaze_solve::share::ShareOpts, reversed: bool| -> (Vec<String>, usize, Vec<(String, usize)>) {
         use blaze_ladder::front2::tables::goals::{GoalTable, GoalTableOpts, MOST_GOALS};
-        let table: &'static GoalTable = Box::leak(Box::new(GoalTable::new(GoalTableOpts { share: opts, most: MOST_GOALS })));
+        let table: &'static GoalTable<blaze_own::SharedAlloc<'static>> = Box::leak(Box::new(GoalTable::new_in(GoalTableOpts { share: opts, most: MOST_GOALS }, blaze_own::testing::heap().shared())));
         let mut order: Vec<&(ItemKey, Vec<u8>, String)> = kept_outs.iter().collect();
         if reversed {
             order.reverse();

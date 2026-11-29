@@ -5,6 +5,8 @@
 //! `;` comments run to end of line. Every form remembers the 1-based line it
 //! started on so later passes can report positions.
 
+use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
+
 use crate::error::Error;
 
 /// The deepest a list may nest. The reader, and every pass over what it read, recurses once a
@@ -30,7 +32,7 @@ impl Sexpr {
 }
 
 struct Reader<'a> {
-    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    chars: core::iter::Peekable<core::str::Chars<'a>>,
     line: usize,
 }
 
@@ -59,7 +61,7 @@ impl Reader<'_> {
         }
     }
 
-    fn read_string<S: std::error::Error + 'static>(&mut self) -> Result<Sexpr, Error<S>> {
+    fn read_string<S: core::error::Error + 'static>(&mut self) -> Result<Sexpr, Error<S>> {
         let line = self.line;
         self.bump();
         let mut text = String::new();
@@ -107,7 +109,7 @@ impl Reader<'_> {
     }
 
     /// The next form, itself inside `depth` lists.
-    fn read_form<S: std::error::Error + 'static>(
+    fn read_form<S: core::error::Error + 'static>(
         &mut self,
         depth: usize,
     ) -> Result<Option<Sexpr>, Error<S>> {
@@ -148,7 +150,7 @@ impl Reader<'_> {
 ///
 /// Returns [`Error::Dsl`] on unbalanced parentheses, unterminated strings, or
 /// unknown string escapes, and [`Error::TooDeep`] on lists nested past [`MAX_DEPTH`].
-pub(crate) fn parse<S: std::error::Error + 'static>(src: &str) -> Result<Vec<Sexpr>, Error<S>> {
+pub(crate) fn parse<S: core::error::Error + 'static>(src: &str) -> Result<Vec<Sexpr>, Error<S>> {
     let mut reader = Reader { chars: src.chars().peekable(), line: 1 };
     let mut forms = Vec::new();
     while let Some(form) = reader.read_form(0)? {

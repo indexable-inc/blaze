@@ -89,7 +89,7 @@ const SCRIPT: &str = "smoke";
 const HEADER: &str = "blaze-smoke 2";
 /// The fixtures a run may smoke, each a directory of [`FIXTURES`].
 const PROJECTS: [&str; 2] = ["hello", "six"];
-/// Where the fixtures' manifests and lock files are, in the checkout (shared with versus.py).
+/// Where the fixtures' manifests and lock files are, in the checkout.
 const FIXTURES: &str = "harness/v2/versus";
 /// The files of a fixture copied into its project, when the fixture has them.
 const FIXTURE_FILES: [&str; 3] = ["Cargo.toml", "Cargo.lock", "blaze.lock"];
@@ -264,11 +264,7 @@ const TREE_LENS: [usize; 2] = [40, 64];
 const SHA256_LENS: [usize; 1] = [64];
 
 fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    blaze_hex::Hex(bytes).to_string()
 }
 
 /// The one quote in `text` (a file, a pull request's body: other lines around it are allowed,
@@ -470,8 +466,8 @@ enum Outcome {
     Skipped,
 }
 
-/// hello-world: the fixture `hello` prints `hello: <55 + body>`. The same program as
-/// harness/v2/versus.py's `HELLO`; `@BODY@` is the body edit's slot.
+/// hello-world: the fixture `hello` prints `hello: <55 + body>`; `@BODY@` is the body edit's
+/// slot.
 const HELLO: &str = r#"fn value() -> u32 {
     (1..=10).sum::<u32>() + @BODY@
 }
@@ -482,7 +478,7 @@ fn main() {
 "#;
 
 /// The fixture `six`: one call into each of its six dependencies, so each is built and
-/// linked; it prints `six: <55 + body> 8`. The same program as versus.py's `SIX`.
+/// linked; it prints `six: <55 + body> 8`.
 const SIX: &str = r#"bitflags::bitflags! {
     struct Flags: u8 {
         const A = 1;

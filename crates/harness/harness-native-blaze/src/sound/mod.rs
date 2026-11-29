@@ -7,7 +7,7 @@
 
 mod fire;
 
-use std::f32::consts::{PI, TAU};
+use core::f32::consts::{PI, TAU};
 
 use crate::mark as blaze;
 
@@ -565,21 +565,69 @@ pub fn soundtrack(
     out
 }
 
-/// `frames` as 16-bit stereo PCM WAV bytes.
+/// The 44-byte header of `frames` as 16-bit stereo PCM WAV.
 #[must_use]
-pub fn wav(sr: u32, frames: &[[f32; 2]]) -> Vec<u8> {
+pub fn wav_header(sr: u32, frames: &[[f32; 2]]) -> [u8; 44] {
     let data = (frames.len() * 4) as u32;
-    let mut b = Vec::with_capacity(44 + data as usize);
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + data).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    for v in [16u32, 1 | (2 << 16), sr, sr * 4, 4 | (16 << 16)] {
-        b.extend_from_slice(&v.to_le_bytes());
+    let mut h = [0u8; 44];
+    let words: [[u8; 4]; 11] = [
+        *b"RIFF",
+        (36 + data).to_le_bytes(),
+        *b"WAVE",
+        *b"fmt ",
+        16u32.to_le_bytes(),
+        (1u32 | (2 << 16)).to_le_bytes(),
+        sr.to_le_bytes(),
+        (sr * 4).to_le_bytes(),
+        (4u32 | (16 << 16)).to_le_bytes(),
+        *b"data",
+        data.to_le_bytes(),
+    ];
+    for (at, w) in h.chunks_exact_mut(4).zip(words) {
+        at.copy_from_slice(&w);
     }
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data.to_le_bytes());
-    for s in frames.iter().flatten() {
-        b.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    h
+}
+
+/// One sample as the WAV's 16-bit little-endian PCM.
+fn pcm(s: f32) -> [u8; 2] {
+    ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()
+}
+
+/// `frames` as 16-bit stereo PCM WAV bytes, in `alloc`.
+#[must_use]
+pub fn wav_in<'a>(alloc: blaze_own::Alloc<'a>, sr: u32, frames: &[[f32; 2]]) -> blaze_own::AVec<'a, u8> {
+    let mut b = blaze_own::Vec::with_capacity_in(44 + frames.len() * 4, alloc);
+    b.extend_from_slice(&wav_header(sr, frames));
+    for &s in frames.iter().flatten() {
+        b.extend_from_slice(&pcm(s));
     }
     b
+}
+
+/// `frames` as 16-bit stereo PCM WAV bytes. The old form on std's `Vec`, kept while harness-video (W6) writes the file
+/// through `std::fs`; it goes once that caller holds a heap grant and calls [`wav_in`].
+#[must_use]
+pub fn wav(sr: u32, frames: &[[f32; 2]]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(44 + frames.len() * 4);
+    b.extend_from_slice(&wav_header(sr, frames));
+    for &s in frames.iter().flatten() {
+        b.extend_from_slice(&pcm(s));
+    }
+    b
+}
+
+#[cfg(test)]
+mod wav_tests {
+    /// The two forms write the same bytes, and the header says what a reader needs.
+    #[test]
+    fn wav_forms_agree() {
+        let frames = [[0.5f32, -0.5], [2.0, -2.0]];
+        let new = super::wav_in(blaze_own::testing::heap().alloc(), 48_000, &frames);
+        let old = super::wav(48_000, &frames);
+        assert!(new.as_slice() == old.as_slice());
+        assert!(&old[..4] == b"RIFF" && &old[8..16] == b"WAVEfmt " && &old[36..40] == b"data");
+        assert!(old.len() == 44 + 8);
+        assert!(old[44..46] == (16383i16).to_le_bytes() && old[48..50] == (32767i16).to_le_bytes());
+    }
 }

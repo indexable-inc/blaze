@@ -104,7 +104,7 @@
 #![deny(blaze::std_use)]
 #![blaze::trust(
     unsafe,
-    reason = "the table's own memory (`raw`: control words, slots initialized exactly where tagged live, one allocation in the table's allocator), a `PlainKey`'s bytes read as `u8`s (`plain`: the trait's contract says none is padding) and libc's `getentropy` for `SipKey::random`; each block names the invariant it relies on"
+    reason = "the table's own memory (`raw`: control words, slots initialized exactly where tagged live, one allocation in the table's allocator; `frame_map`: the same layout in an arena, never freed), a `PlainKey`'s bytes read as `u8`s (`plain`: the trait's contract says none is padding) and libc's `getentropy` for `SipKey::random`; each block names the invariant it relies on"
 )]
 #![cfg_attr(test, feature(hashmap_internals))]
 #![cfg_attr(
@@ -126,7 +126,9 @@ use core::hash::{BuildHasher, Hasher};
 pub mod adaptive;
 mod blake3;
 mod digest;
+pub mod fnv;
 mod fold;
+pub mod frame_map;
 pub mod hash_map;
 pub mod hash_set;
 mod key;
@@ -149,6 +151,8 @@ mod tests;
 
 pub use blake3::{Blake3, Blake3Hasher};
 pub use digest::{DigestKey, DigestState, digest_word, fold_part};
+pub use fnv::{Fnv1a32, Fnv1a64, fnv1a_32, fnv1a_64};
+pub use frame_map::{FrameEntry, FrameMap, FrameSet, OccupiedFrameEntry, VacantFrameEntry};
 pub use key::{BuildKeyHasher, ByHash, ByHashSet, KeyHasher};
 pub use sip::{LazyKey, SipHasher, SipKey};
 pub use order::{OrderMap, OrderMapOpts, OrderSet, OrderSetOpts};

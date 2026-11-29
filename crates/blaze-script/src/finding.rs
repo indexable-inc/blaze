@@ -17,7 +17,8 @@
 //! finding's `kind` is one of its document's kinds' names; `detail` is what the ratchet knows of
 //! the site beyond its kind (a clone's `// clone:` comment, a recursive function's name), or null.
 
-use serde_json::{Map, Value};
+// The module and, by the same name, the `json!` macro.
+use crate::{json, json::Value};
 
 /// The schema every ratchet's `findings` document says it is.
 pub const SCHEMA: &str = "blaze-findings/1";
@@ -48,39 +49,43 @@ pub struct Finding {
 /// The document of `source`'s findings: `kinds` as given, `findings` sorted.
 pub fn document(source: &str, kinds: &[Kind], mut findings: Vec<Finding>) -> Value {
     findings.sort();
-    let mut out = Map::new();
-    out.insert("schema".to_owned(), Value::from(SCHEMA));
-    out.insert("source".to_owned(), Value::from(source));
-    let kinds = kinds
-        .iter()
-        .map(|it| {
-            let mut kind = Map::new();
-            kind.insert("name".to_owned(), Value::from(it.name));
-            kind.insert("label".to_owned(), Value::from(it.label));
-            kind.insert("rule".to_owned(), Value::from(it.rule));
-            kind.insert("instead".to_owned(), Value::from(it.instead));
-            kind.insert("mechanical".to_owned(), Value::from(it.mechanical));
-            Value::Object(kind)
-        })
-        .collect();
-    out.insert("kinds".to_owned(), Value::Array(kinds));
-    let findings = findings
-        .into_iter()
-        .map(|it| {
-            let mut finding = Map::new();
-            finding.insert("crate".to_owned(), Value::from(it.krate));
-            finding.insert("file".to_owned(), Value::from(it.file));
-            finding.insert("line".to_owned(), Value::from(it.line));
-            finding.insert("kind".to_owned(), Value::from(it.kind));
-            finding.insert("detail".to_owned(), it.detail.map_or(Value::Null, Value::from));
-            Value::Object(finding)
-        })
-        .collect();
-    out.insert("findings".to_owned(), Value::Array(findings));
-    Value::Object(out)
+    let kinds = json::list(kinds.iter().map(|it| {
+        json!({"name": it.name, "label": it.label, "rule": it.rule, "instead": it.instead, "mechanical": it.mechanical})
+    }));
+    let findings = json::list(findings.iter().map(|it| {
+        json!({"crate": it.krate, "file": it.file, "line": it.line, "kind": it.kind, "detail": it.detail})
+    }));
+    json!({"schema": SCHEMA, "source": source, "kinds": kinds, "findings": findings})
 }
 
-/// Prints [`document`] on standard output, on one line.
+/// [`document`] as the one line `findings` prints: [`json::to_string`]'s compact form, the
+/// bytes it was before blaze-json (no float is in it; see [`crate::json`]).
+pub fn line(source: &str, kinds: &[Kind], findings: Vec<Finding>) -> String {
+    json::to_string(&document(source, kinds, findings))
+}
+
+/// Prints [`line`] on standard output.
 pub fn print(source: &str, kinds: &[Kind], findings: Vec<Finding>) {
-    println!("{}", document(source, kinds, findings));
+    println!("{}", line(source, kinds, findings));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_document_is_the_bytes_it_always_was() {
+        let kind = Kind { name: "cast", label: "bare casts", rule: "r", instead: "i \"q\"", mechanical: true };
+        let found = vec![
+            Finding { krate: "b".to_owned(), file: "crates/b/x.rs".to_owned(), line: 2, kind: "cast", detail: None },
+            Finding { krate: "a".to_owned(), file: "crates/a/é.rs".to_owned(), line: 9, kind: "cast", detail: Some("d".to_owned()) },
+        ];
+        assert_eq!(
+            line("casts", &[kind], found),
+            "{\"schema\":\"blaze-findings/1\",\"source\":\"casts\",\"kinds\":[{\"name\":\"cast\",\"label\":\"bare casts\",\
+             \"rule\":\"r\",\"instead\":\"i \\\"q\\\"\",\"mechanical\":true}],\"findings\":[{\"crate\":\"a\",\
+             \"file\":\"crates/a/é.rs\",\"line\":9,\"kind\":\"cast\",\"detail\":\"d\"},{\"crate\":\"b\",\
+             \"file\":\"crates/b/x.rs\",\"line\":2,\"kind\":\"cast\",\"detail\":null}]}"
+        );
+    }
 }

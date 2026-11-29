@@ -3,11 +3,27 @@
 //!
 //! It is read in [`init`], before constructors, rather than on first use as wasi-libc does, so
 //! `environ` is right for any code that reads it directly.
+//!
+//! A module with no `_start` (a reactor: blaze's wasm64 proc-macro module) has no list: its host
+//! answers one name at a time and records each read as an input of the call. Such a module names
+//! its [`Reader`] through [`__blaze_reactor_environment`] before its first read, and `getenv`
+//! asks that reader. The source is named once ([`Source`]): `getenv` before either `init` or a
+//! reader stops with an error naming it, never answers "not set" from an environment nobody
+//! read. A reader's environment is the host's alone, so `setenv`/`unsetenv` refuse with
+//! `ENOTSUP` and the whole list (`__wasilibc_get_environ`, std's `env::vars`) stops by name.
+//!
+//! Why a reader and not a second `#[no_mangle] getenv`: blaze binds std's `libc::getenv`
+//! declaration to the ONE strong definition in the program's link closure (blaze-ladder
+//! front2/export_shim.rs), and that closure holds this crate but not the reactor's shim crate, so
+//! a shim's own `getenv` was never called (every `CARGO_PKG_NAME` read in a proc macro answered
+//! unset, none recorded). blaze carries no weak definitions (front2/program.rs
+//! `Linkage::carried`), so this crate's `getenv` cannot yield to another; it is the one
+//! definition and asks the named source.
 
 use core::ffi::{c_char, c_int};
 use core::ptr;
 
-use libc::{EINVAL, ENOMEM};
+use libc::{EINVAL, ENOMEM, ENOTSUP};
 use wasip1::wasi_snapshot_preview1 as wasi;
 
 use crate::rt::malloc::{free, malloc, realloc};
@@ -27,7 +43,61 @@ struct Env {
 
 static ENV: Global<Env> = Global::new(Env { len: 0, block: ptr::null_mut(), block_len: 0 });
 
+/// A reactor's answer to `getenv(name)`: the value as a NUL-terminated string that outlives the
+/// call, or null when the host says `name` is not set.
+pub type Reader = unsafe extern "C" fn(name: *const c_char) -> *mut c_char;
+
+/// Where the environment comes from, named once.
+#[derive(Clone, Copy)]
+enum Source {
+    /// Neither [`init`] nor [`__blaze_reactor_environment`] has run.
+    Unnamed,
+    /// [`init`] read the `environ_get` list into `environ` (a command, `_start`).
+    List,
+    /// A reactor's host answers each name ([`__blaze_reactor_environment`]).
+    Reader(Reader),
+}
+
+static SOURCE: Global<Source> = Global::new(Source::Unnamed);
+
+/// Stops: `what` ran before the environment's source was named.
+unsafe fn unnamed(what: &[u8]) -> ! {
+    die(
+        &[
+            b"wasi_rt: ",
+            what,
+            b" before the environment was read: a command reads it in `_start`, a module without `_start` names its reader first (__blaze_reactor_environment)\n",
+        ],
+        EX_SOFTWARE,
+    )
+}
+
+/// Whether the environment is [`init`]'s list (`true`) or a reactor's reader (`false`); stops
+/// when neither was named.
+unsafe fn listed(what: &[u8]) -> bool {
+    match *SOURCE.get() {
+        Source::List => true,
+        Source::Reader(_) => false,
+        Source::Unnamed => unnamed(what),
+    }
+}
+
+/// Names a reactor's environment: every later `getenv` asks `read`. Called once, before any read
+/// (blaze-cli wasm64_compile.rs `WASM64_PROC_MACRO_SHIM`'s `_initialize`); a second naming, or
+/// one in a command whose `_start` read the list, stops with an error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __blaze_reactor_environment(read: Reader) {
+    match *SOURCE.get() {
+        Source::Unnamed => *SOURCE.get() = Source::Reader(read),
+        Source::List => die(&[b"wasi_rt: __blaze_reactor_environment in a command: `_start` already read the environment\n"], EX_SOFTWARE),
+        Source::Reader(_) => die(&[b"wasi_rt: __blaze_reactor_environment called twice: the reactor's environment is named once\n"], EX_SOFTWARE),
+    }
+}
+
 pub(crate) unsafe fn init() {
+    if !matches!(*SOURCE.get(), Source::Unnamed) {
+        die(&[b"wasi_rt: `_start` after the environment was named\n"], EX_SOFTWARE);
+    }
     let (mut count, mut size) = (0usize, 0usize);
     if let Err(e) = crate::ok(wasi::environ_sizes_get(
         (&raw mut count) as usize,
@@ -53,11 +123,20 @@ pub(crate) unsafe fn init() {
     *list.add(count) = ptr::null_mut();
     *ENV.get() = Env { len: count, block, block_len: size };
     environ = list;
+    *SOURCE.get() = Source::List;
 }
 
-/// std reads the environment through this (std/src/sys/env/wasi.rs).
+/// std reads the environment through this (std/src/sys/env/wasi.rs). A reactor's host answers
+/// names one at a time and gives no list, so asking for it there stops by name rather than
+/// answering an empty environment.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __wasilibc_get_environ() -> *mut *mut c_char {
+    if !listed(b"__wasilibc_get_environ") {
+        die(
+            &[b"wasi_rt: the whole environment (std::env::vars) was asked in a module whose host answers names one at a time; read each name with std::env::var\n"],
+            EX_SOFTWARE,
+        );
+    }
     environ
 }
 
@@ -95,10 +174,19 @@ unsafe fn release(entry: *mut c_char) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
-    let name = cstr(name);
-    if name.is_empty() || name.contains(&b'=') {
+    let bytes = cstr(name);
+    if bytes.is_empty() || bytes.contains(&b'=') {
         return ptr::null_mut();
     }
+    let read = match *SOURCE.get() {
+        Source::List => None,
+        Source::Reader(read) => Some(read),
+        Source::Unnamed => unnamed(b"getenv"),
+    };
+    if let Some(read) = read {
+        return read(name);
+    }
+    let name = bytes;
     match find(name) {
         Some(i) => (*environ.add(i)).add(name.len() + 1),
         None => ptr::null_mut(),
@@ -107,6 +195,10 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int {
+    // A reactor's environment is its host's: a set would be seen by no `getenv`.
+    if !listed(b"setenv") {
+        return fail(ENOTSUP);
+    }
     let Some(len) = name_len(name) else { return fail(EINVAL) };
     let name = cstr(name);
     let found = find(&name[..len]);
@@ -146,6 +238,9 @@ pub unsafe extern "C" fn setenv(name: *const c_char, value: *const c_char, overw
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
+    if !listed(b"unsetenv") {
+        return fail(ENOTSUP);
+    }
     let Some(len) = name_len(name) else { return fail(EINVAL) };
     let name = &cstr(name)[..len];
     while let Some(i) = find(name) {

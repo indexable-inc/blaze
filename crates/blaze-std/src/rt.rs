@@ -9,9 +9,8 @@
 //! | here | used by | replaced by |
 //! |---|---|---|
 //! | [`RootPath`] | `NativeWorld::root`, which blaze-core's drivers take as a `std::path::Path` | a `Dir` handle from the start block, when the drivers open beneath a handle |
-//! | [`process_id`] | `Host`'s pid on a native `Io` | `blaze_sys`'s `getpid` |
-//! | [`thread_mark`], [`panicking`] | the debug check that a one-thread value and a started task end on the thread they began on (`sync::home`, `Cx`) | the thread's id from bstd's own thread start, and its unwinder's flag |
-//! | [`exit`] | `Host::exit` on a native `Io` | `blaze_sys`'s `exit_group` |
+//! | [`panicking`] | the debug check that a one-thread value and a started task end on the thread they began on (`sync::home`, `Cx`; the thread's mark itself is `blaze_sys`'s `thread_id`) | its unwinder's flag |
+//! | [`exit`], `exit_now`, [`fatal`] | `Host::exit` on a native `Io`, the end of `main` | `blaze_sys`'s `exit_group`: `std::process::exit` also flushes Rust std's stdout buffer (`std::rt::cleanup`), which a linked Rust-edition crate's `println!` may still fill, so it moves with `lang_start` |
 //! | [`catch_unwind`], [`resume_unwind`] | a task's panic failing only its task; the simulated exit's unwind | bstd's own unwinder entry (on `library/unwind`) |
 //! | [`LazyLock`], [`OnceLock`] | `bstd::sync`'s `Lazy` and `Once` | the same two on bstd's one wait |
 //! | [`run`], [`Exit`] | the entry of a program of the blaze edition (`bstd::entry`): the native world made from the process's arguments, environment and start directory, and the status handed to Rust std's `lang_start` | bstd's own entry on `blaze-sys`: the start block read directly, no `lang_start` |
@@ -52,6 +51,9 @@ pub use launch::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_with};
 // A test's native world, from a test's root of real-OS authority (`bstd::test::native`).
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing_native;
+// A test's panic as a value (`bstd::test::catch`, `expect_panic`), its output suppressed.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod caught;
 
 /// The baseline threads the native driver runs file calls on where it has a pool (kqueue, IOCP):
 /// scaled up to [`MAX_FILE_THREADS`] on wide-core hosts ([`machine::file_threads`], std.md).
@@ -100,7 +102,8 @@ pub fn run<R: Outcome>(main: impl FnOnce(&Cx, Io) -> R) -> Exit {
 /// main`, where `blaze_core::Os::process()` is taken, plan port27/bstd-capabilities.md P3): the
 /// form an entry calls. [`run`], which reaches the root itself, goes in batch B1.
 pub fn run_with<R: Outcome>(os: &'static blaze_core::Os, main: impl FnOnce(&Cx, Io) -> R) -> Exit {
-    run_io(native(os), main)
+    // An entry (D120): it takes the process's heap for the world, as `run_with_heap` does.
+    run_io(native(os, crate::entry::process_heap()), main)
 }
 
 /// [`run_with`] for an entry that is also handed the process's heap as a grant (D102, D120):
@@ -109,7 +112,7 @@ pub fn run_with<R: Outcome>(os: &'static blaze_core::Os, main: impl FnOnce(&Cx, 
 /// below `main` reaches for it, it is handed down.
 pub fn run_with_heap<R: Outcome>(os: &'static blaze_core::Os, main: impl FnOnce(&Cx, Io, Heap) -> R) -> Exit {
     let heap = crate::entry::process_heap();
-    run_io(native(os), move |cx, io| main(cx, io, heap))
+    run_io(native(os, heap), move |cx, io| main(cx, io, heap))
 }
 
 /// [`run_with_heap`] with the run's telemetry level chosen by the program from its arguments
@@ -138,6 +141,7 @@ pub fn run_with_heap_at<R: Outcome>(
             start_dir(),
             u8::MAX,
             Some(TelemetryOpts { level: chosen, alloc }),
+            heap,
         )?;
         Ok((io, AtExit { level: chosen, alloc }))
     });
@@ -248,7 +252,7 @@ pub fn run_with_workers<S, R: Outcome>(
         crate::workers::Workers::new(opts).map(|workers| (workers, keys))
     });
     let (world, keys) = match made {
-        Ok((workers, keys)) => (native_on(os, workers), Some(keys)),
+        Ok((workers, keys)) => (native_on(os, workers, heap), Some(keys)),
         // alloc: an error's message, once.
         Err(error) => (Err(error.to_string()), None),
     };
@@ -353,7 +357,7 @@ pub(crate) fn hang(scope: &'static str, task: &'static str) -> ! {
          scope cancelled: a hang (rule bounded-progress); the process stops rather than free what the task borrows"
     );
     error_line(&said);
-    std::process::abort()
+    blaze_sys::posix::signal::abort()
 }
 
 /// The machine as the pool sees it (task/threads.rs, `Topology`): its cores in groups that
@@ -514,7 +518,12 @@ pub(crate) mod pool {
     }
 }
 
-#[expect(unsafe_code, reason = "the kernel's calls that place a thread and read the machine's cores: each states its contract")]
+// Linux's calls (the affinity pair) are blaze-sys's safe ones; macOS's sysctl and QoS calls
+// still go through the cold table here.
+#[cfg_attr(
+    target_os = "macos",
+    expect(unsafe_code, reason = "the kernel's calls that place a thread and read the machine's cores: each states its contract")
+)]
 mod machine {
     //! The machine's cores, and placing a worker on one (rule 45 for macOS's).
 
@@ -556,16 +565,10 @@ mod machine {
     /// cache walk or heap allocation at process start).
     #[cfg(target_os = "linux")]
     pub(super) fn logical_cpus() -> usize {
-        let mut mask = [0u8; linux::SET_BYTES];
-        // SAFETY: `mask` is `SET_BYTES` writable bytes, the size passed; 0 is this thread.
-        if unsafe { linux::sched_getaffinity(0, linux::SET_BYTES, mask.as_mut_ptr()) } != 0 {
-            return FILE_THREADS;
+        match blaze_sys::linux::host::sched_getaffinity(0) {
+            Ok(set) => usize::try_from(set.count()).unwrap_or(usize::MAX),
+            Err(_) => FILE_THREADS,
         }
-        let mut count = 0usize;
-        for byte in mask {
-            count = count.saturating_add(usize::try_from(byte.count_ones()).unwrap_or(0));
-        }
-        count
     }
 
     /// Logical CPU count via a single `hw.logicalcpu` sysctl (no `Topology` allocation or
@@ -602,28 +605,12 @@ mod machine {
         Ok(cpus)
     }
 
-    #[cfg(target_os = "linux")]
-    mod linux {
-        /// glibc's and musl's `cpu_set_t`: 1024 bits.
-        pub(super) const SET_BYTES: usize = 128;
-
-        unsafe extern "C" {
-            /// `sched_getaffinity(2)`: the cores thread `pid` (0: the caller) may run on.
-            pub(super) fn sched_getaffinity(pid: i32, size: usize, mask: *mut u8) -> i32;
-            /// `sched_setaffinity(2)`: lets thread `pid` (0: the caller) run only on `mask`.
-            pub(super) fn sched_setaffinity(pid: i32, size: usize, mask: *const u8) -> i32;
-        }
-    }
-
     /// The machine's cores in last-level-cache groups, all foreground, pinned.
     #[cfg(target_os = "linux")]
     pub(super) fn read() -> Result<Topology, TopologyError> {
-        let mut mask = [0u8; linux::SET_BYTES];
-        // SAFETY: `mask` is `SET_BYTES` writable bytes, the size passed.
-        if unsafe { linux::sched_getaffinity(0, linux::SET_BYTES, mask.as_mut_ptr()) } != 0 {
-            return Err(failed("sched_getaffinity", std::io::Error::last_os_error()));
-        }
-        let allowed = |cpu: u32| (cpu as usize) < linux::SET_BYTES * 8 && mask[cpu as usize / 8] & (1 << (cpu % 8)) != 0;
+        let mask = blaze_sys::linux::host::sched_getaffinity(0).map_err(|errno| failed("sched_getaffinity", errno))?;
+        // A core at or past the set's 1024 is in no set (`CpuSet::contains`).
+        let allowed = |cpu: u32| mask.contains(cpu as usize);
         let online = std::fs::read_to_string("/sys/devices/system/cpu/online").map_err(|error| failed("/sys/devices/system/cpu/online", error))?;
         let online = cpu_list(&online).map_err(|why| failed("/sys/devices/system/cpu/online", why))?;
         let mut groups: StdVec<StdVec<u32>> = StdVec::new();
@@ -715,16 +702,14 @@ mod machine {
     /// Pins the calling thread to `cpu` (Linux has no QoS class: `class` places nothing).
     #[cfg(target_os = "linux")]
     pub(super) fn place(cpu: u32, _class: Class) -> Result<(), String> {
-        let mut mask = [0u8; linux::SET_BYTES];
-        let at = cpu as usize;
-        if at >= linux::SET_BYTES * 8 {
+        let mut mask = blaze_sys::linux::host::CpuSet::EMPTY;
+        if !mask.insert(cpu as usize) {
             return Err(format!("core {cpu} is past cpu_set_t's 1024"));
         }
-        mask[at / 8] |= 1 << (at % 8);
-        // SAFETY: `mask` is `SET_BYTES` readable bytes, the size passed; 0 is this thread.
-        match unsafe { linux::sched_setaffinity(0, linux::SET_BYTES, mask.as_ptr()) } {
-            0 => Ok(()),
-            _ => Err(format!("sched_setaffinity to core {cpu}: {}", std::io::Error::last_os_error())),
+        // 0 is this thread.
+        match blaze_sys::linux::host::sched_setaffinity(0, &mask) {
+            Ok(()) => Ok(()),
+            Err(errno) => Err(format!("sched_setaffinity to core {cpu}: {errno}")),
         }
     }
 
@@ -736,28 +721,23 @@ mod machine {
         /// cores when the performance cores are busy.
         pub(crate) const QOS_UTILITY: u32 = 0x11;
 
-        /// `sysctlbyname(3)`, and `pthread_set_qos_class_self_np` (`<pthread/qos.h>`):
-        /// Darwin's own call, not POSIX (rule 45): it is how a thread says what kind of work
-        /// it does, which is what places it on a performance or an efficiency core; there is
-        /// no affinity call on macOS. Both are found at their first call through blaze-sys's
-        /// table (`blaze_sys::macos::cold`), not bound at load: a program that starts no
-        /// worker pays for neither. Their symbols are tested to exist there and in rt's tests.
-        pub(crate) use blaze_sys::macos::cold::{pthread_set_qos_class_self_np, sysctlbyname};
+        /// `pthread_set_qos_class_self_np` (`<pthread/qos.h>`): Darwin's own call, not POSIX
+        /// (rule 45): it is how a thread says what kind of work it does, which is what places
+        /// it on a performance or an efficiency core; there is no affinity call on macOS. It is
+        /// found at its first call through blaze-sys's table (`blaze_sys::macos::cold`), not
+        /// bound at load: a program that starts no worker pays for it not at all. (The sysctls
+        /// are `blaze_sys::macos::sysctl_u32`, through the same table.)
+        pub(crate) use blaze_sys::macos::cold::pthread_set_qos_class_self_np;
     }
 
     /// A sysctl's 32-bit value, by name.
     #[cfg(target_os = "macos")]
     fn sysctl(name: &'static core::ffi::CStr) -> Result<u32, TopologyError> {
-        let mut value: u32 = 0;
-        let mut len = size_of::<u32>();
-        // SAFETY: `name` is NUL-terminated; `value` is `len` writable bytes; nothing is set.
-        let said = unsafe {
-            darwin::sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &raw mut len, core::ptr::null_mut(), 0)
-        };
-        if said != 0 || len != size_of::<u32>() {
-            return Err(failed("sysctlbyname", format!("{name:?}: {}", std::io::Error::last_os_error())));
+        match blaze_sys::macos::sysctl_u32(name) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(failed("sysctlbyname", format!("{name:?}: no such name on this macOS"))),
+            Err(errno) => Err(failed("sysctlbyname", format!("{name:?}: {errno}"))),
         }
-        Ok(value)
     }
 
     /// The machine's cores: a group per L2 cluster of each performance level.
@@ -886,10 +866,11 @@ mod machine {
     }
 }
 
-/// The process's world, made with the root of real-OS authority `os`, or why it cannot be made.
-fn native(os: &blaze_core::Os) -> Result<Io, String> {
+/// The process's world, made with the root of real-OS authority `os` and the process's `heap`
+/// handed down by the entry, or why it cannot be made.
+fn native(os: &blaze_core::Os, heap: Heap) -> Result<Io, String> {
     let block = process_start()?;
-    open_native(os, ArgList::process(block), Vars::process(block), start_dir(), u8::MAX)
+    open_native_heap(os, ArgList::process(block), Vars::process(block), start_dir(), u8::MAX, heap)
 }
 
 type StartError = String;
@@ -901,9 +882,9 @@ fn fmt_start_err(error: impl core::fmt::Display) -> StartError {
 
 /// The process's world over pre-built `workers`, made with the root of real-OS authority `os`,
 /// without constructing a throwaway bare [`Workers`](crate::workers::Workers) reservation first.
-fn native_on(os: &blaze_core::Os, workers: crate::workers::Workers) -> Result<Io, StartError> {
+fn native_on(os: &blaze_core::Os, workers: crate::workers::Workers, heap: Heap) -> Result<Io, StartError> {
     let block = process_start()?;
-    open_native_on(os, ArgList::process(block), Vars::process(block), start_dir(), u8::MAX, Some(workers))
+    open_native_on(os, ArgList::process(block), Vars::process(block), start_dir(), u8::MAX, Some(workers), heap)
 }
 
 /// The root of a world over the directory the process was started in: `.`, so the start reads
@@ -936,12 +917,21 @@ pub(crate) fn process_start() -> Result<&'static block::Block, String> {
 
 /// The native world over `root` with `args` and `env`: the process's, or a run spec's; it may
 /// read `above` folders above `root` (`u8::MAX`: up to the filesystem's root). Made with the
-/// root of real-OS authority `os`, handed down from the entry.
-pub(crate) fn open_native(os: &blaze_core::Os, args: ArgList, env: Vars, root: &RootPath, above: u8) -> Result<Io, String> {
-    open_native_on(os, args, env, root, above, None)
+/// root of real-OS authority `os` and the process's `heap`, both handed down from the entry
+/// (D120): the heap is what the world's long-lived shared state (its pinned root, its lock
+/// runtime) is made in.
+pub(crate) fn open_native_heap(
+    os: &blaze_core::Os,
+    args: ArgList,
+    env: Vars,
+    root: &RootPath,
+    above: u8,
+    heap: Heap,
+) -> Result<Io, String> {
+    open_native_on(os, args, env, root, above, None, heap)
 }
 
-/// [`open_native`] with optional [`TelemetryOpts`] registered directly on the world's
+/// [`open_native_heap`] with optional [`TelemetryOpts`] registered directly on the world's
 /// [`Workers`](crate::workers::Workers) so startup makes one reservation instead of two.
 pub(crate) fn open_native_with_telemetry(
     os: &blaze_core::Os,
@@ -950,6 +940,7 @@ pub(crate) fn open_native_with_telemetry(
     root: &RootPath,
     above: u8,
     telemetry: Option<TelemetryOpts>,
+    heap: Heap,
 ) -> Result<Io, StartError> {
     let workers = match telemetry {
         Some(telemetry) => {
@@ -960,7 +951,7 @@ pub(crate) fn open_native_with_telemetry(
         }
         None => None,
     };
-    open_native_on(os, args, env, root, above, workers)
+    open_native_on(os, args, env, root, above, workers, heap)
 }
 
 fn open_native_on(
@@ -970,6 +961,7 @@ fn open_native_on(
     root: &RootPath,
     above: u8,
     workers: Option<crate::workers::Workers>,
+    heap: Heap,
 ) -> Result<Io, StartError> {
     // Global `Trace` recording is off by default (`Limits::QUIET`, lock-free fast-path) so
     // `Cx::span` / `Cx::event` never contend on the global world lock in production runs; set
@@ -991,19 +983,18 @@ fn open_native_on(
         limits,
     };
     let opened = match workers {
-        Some(workers) => Io::native_in_on(os, world, workers),
-        None => Io::native_in(os, world),
+        Some(workers) => Io::native_in_on_heap(os, world, workers, heap),
+        None => Io::native_in_heap(os, world, heap),
     };
     // alloc: an error's message.
     opened.map_err(|error| error.to_string())
 }
 
-/// `said` on standard error, as `error: <said>` and a line feed. A standard error that
-/// cannot be written to changes nothing: the status still says the program failed.
+/// `said` on standard error, as `error: <said>` and a line feed, in one vectored write
+/// ([`write_out`]). A standard error that cannot be written to changes nothing: the status
+/// still says the program failed, and there is nowhere left to say it.
 fn error_line(said: &str) {
-    use std::io::Write as _;
-    let mut err = std::io::stderr().lock();
-    let _ = err.write_all(b"error: ").and_then(|()| err.write_all(said.as_bytes())).and_then(|()| err.write_all(b"\n"));
+    let _unsaid = write_out(crate::out::Stream::Err, &[b"error: ", said.as_bytes(), b"\n"]);
 }
 
 /// `parts`, in order, on the process's `stream`, with the operating system when this
@@ -1087,7 +1078,8 @@ pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub(crate) fn process_id() -> u32 {
-    std::process::id()
+    // A process id is never negative (`getpid` cannot fail): the bits as they are.
+    blaze_sys::posix::thread::getpid().cast_unsigned()
 }
 
 /// Ends the process with `status`.
@@ -1098,13 +1090,18 @@ pub(crate) fn exit(status: i32) -> ! {
 
 /// Which OS thread this is: what a one-thread type ([`crate::sync::home`]) and a task's
 /// context remember at their start, to check in a debug build that they end where they began.
-pub(crate) type ThreadMark = std::thread::ThreadId;
+/// The kernel's id of the thread (`gettid` on Linux, `pthread_threadid_np` on macOS), which,
+/// unlike Rust std's `ThreadId`, the kernel may give again once the thread has ended: a check
+/// on a thread that took a dead thread's id passes. A value whose thread ended is gone with it
+/// in every use here (a task's context, a one-thread value on that thread's stack).
+pub(crate) type ThreadMark = u64;
 
 /// The calling thread's mark.
+#[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub(crate) fn thread_mark() -> ThreadMark {
-    std::thread::current().id()
+    blaze_sys::posix::thread::thread_id()
 }
 
 /// Whether the calling thread is unwinding: a debug check in a destructor says nothing then,
@@ -1142,7 +1139,15 @@ fn reaper_pool_state() -> &'static ReaperPoolState {
     use crate::procs::hermetic::{StandbyReaperCore, StandbyReaperPlant};
     static STATE: OnceLock<ReaperPoolState> = OnceLock::new();
     STATE.get_or_init(|| ReaperPoolState {
-        core: Mutex::new(StandbyReaperCore::new(MAX_REAPERS, MAX_REAPER_PENDING, StandbyReaperPlant::None)),
+        // AMBIENT, the one left here: a process-wide pool in a `static` has no maker to hand it a
+        // heap. It goes when the pool moves into the world, as the lock runtime did
+        // (`NativeRootDir::locks`), made from the world's heap.
+        core: Mutex::new(StandbyReaperCore::new(
+            MAX_REAPERS,
+            MAX_REAPER_PENDING,
+            StandbyReaperPlant::None,
+            blaze_own::SharedAlloc::global(),
+        )),
         wake: Condvar::new(),
     })
 }
@@ -1273,11 +1278,31 @@ struct OpenedRootDir {
 /// creation on fresh `$HOME` setups). Once pinned, off-thread advisory locks and locked I/O
 /// resolve strictly beneath the opened descriptor without traversing symbolic links AND verify the
 /// driver's root pathname still resolves to the exact same directory inode.
+///
+/// It also owns the world's lock runtime (the bounded lock, unlock and reaper workers) and the
+/// allocator the shared state of its locks is made in: the heap its world was handed (D120),
+/// never one reached for.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct NativeRootDir {
-    cpath: blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
-    opened: self::std::sync::Mutex<Option<blaze_own::Arc<OpenedRootDir, blaze_own::SharedAlloc<'static>>>>,
+    /// The root's path and its NUL, in place (`ROOT_PATH_MAX`): no allocation.
+    cpath: [u8; ROOT_PATH_MAX],
+    /// The bytes of `cpath` in use, the NUL included.
+    cpath_len: usize,
+    /// Set once, by the first open (at the world's start, or the first lock over a root made
+    /// later); never replaced, so a reference to it lives as long as `self`.
+    opened: self::std::sync::OnceLock<OpenedRootDir>,
+    /// What every lock's shared state (its workers' slots and signals) is made in.
+    alloc: blaze_own::SharedAlloc<'static>,
+    /// The world's lock workers and lock-handle reaper ([`LockRuntime`]).
+    locks: LockRuntime<blaze_sys::posix::io::OwnedFd>,
+    /// The backend a dropped lock's handle is retired through.
+    retire: blaze_own::Arc<RealRetireBackend, blaze_own::SharedAlloc<'static>>,
 }
+
+/// The longest root path a native world pins, its NUL included: Linux's `PATH_MAX` (macOS's is
+/// 1024). A longer one no system call opens; it is refused as `ENAMETOOLONG`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ROOT_PATH_MAX: usize = 4096;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fd_dev_ino(fd: blaze_sys::Fd) -> Result<(u64, u64), blaze_sys::Errno> {
@@ -1302,59 +1327,64 @@ fn fd_dev_ino(fd: blaze_sys::Fd) -> Result<(u64, u64), blaze_sys::Errno> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl NativeRootDir {
-    pub(crate) fn open(root: &RootPath) -> Result<Self, blaze_sys::Errno> {
+    /// Pins `root` (if it exists yet) for the world being made; `alloc` is that world's heap
+    /// (its shared handle), what every lock's shared state over this root is made in.
+    pub(crate) fn open(root: &RootPath, alloc: blaze_own::SharedAlloc<'static>) -> Result<Self, blaze_sys::Errno> {
         use self::std::os::unix::ffi::OsStrExt as _;
         let raw = root.as_os_str().as_bytes();
         if raw.is_empty() || raw.contains(&0) {
             return Err(blaze_sys::Errno::Inval);
         }
-        let mut buf = blaze_own::Vec::with_capacity_in(raw.len() + 1, blaze_own::SharedAlloc::global());
-        buf.extend_from_slice(raw);
-        buf.push(0);
-        let cstr = core::ffi::CStr::from_bytes_with_nul(buf.as_slice()).map_err(|_| blaze_sys::Errno::Inval)?;
+        if raw.len() >= ROOT_PATH_MAX {
+            return Err(blaze_sys::Errno::NameTooLong);
+        }
+        let mut cpath = [0u8; ROOT_PATH_MAX];
+        let cpath_len = raw.len() + 1;
+        cpath.get_mut(..raw.len()).ok_or(blaze_sys::Errno::NameTooLong)?.copy_from_slice(raw);
+        let cstr = core::ffi::CStr::from_bytes_with_nul(cpath.get(..cpath_len).ok_or(blaze_sys::Errno::NameTooLong)?)
+            .map_err(|_| blaze_sys::Errno::Inval)?;
         let flags = blaze_sys::posix::io::OpenFlags::DIRECTORY | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC;
-        let opened = match blaze_sys::posix::io::openat(blaze_sys::posix::io::CWD, blaze_sys::Path::new(cstr), flags, 0) {
+        let opened = self::std::sync::OnceLock::new();
+        match blaze_sys::posix::io::openat(blaze_sys::posix::io::CWD, blaze_sys::Path::new(cstr), flags, 0) {
             Ok(fd) => {
                 let (dev, ino) = fd_dev_ino(fd.fd())?;
-                Some(blaze_own::Arc::new_in(OpenedRootDir { fd, dev, ino }, blaze_own::SharedAlloc::global()))
+                // A fresh cell: the set cannot find it set.
+                let _ = opened.set(OpenedRootDir { fd, dev, ino });
             }
             // Match `blaze_core::native_in`: a native world may be opened over a not-yet-created
             // directory (e.g. `~/.blaze/v2/proc-macro/expansions` on a fresh `$HOME`) and lazily
             // created on first write; pin the directory descriptor on first lock instead.
-            Err(blaze_sys::Errno::NoEnt) => None,
+            Err(blaze_sys::Errno::NoEnt) => {}
             Err(errno) => return Err(errno),
-        };
-        Ok(Self { cpath: buf, opened: self::std::sync::Mutex::new(opened) })
+        }
+        let locks = LockRuntime::new(LockRuntimeOpts {
+            max_workers: MAX_LOCK_WORKERS,
+            max_pending: MAX_LOCK_REAPER_PENDING,
+            plant: LockPlant::None,
+            alloc,
+        });
+        let retire = blaze_own::Arc::new_in(RealRetireBackend, alloc);
+        Ok(Self { cpath, cpath_len, opened, alloc, locks, retire })
     }
 
-    fn require_opened(&self) -> Result<blaze_own::Arc<OpenedRootDir, blaze_own::SharedAlloc<'static>>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
-        let guard = match self.opened.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard
-            .as_ref()
-            .map(blaze_own::Share::share)
-            .ok_or_else(|| blaze_own::String::from_str_in("native root directory has not been opened", blaze_own::SharedAlloc::global()))
+    /// The root's path as the system calls take it.
+    fn cpath(&self) -> Result<&core::ffi::CStr, LockFault> {
+        let bytes = self.cpath.get(..self.cpath_len).ok_or(LockFault::RootPathInvalid)?;
+        core::ffi::CStr::from_bytes_with_nul(bytes).map_err(|_| LockFault::RootPathInvalid)
     }
 
-    fn verify_unchanged_against(&self, expected: &OpenedRootDir) -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>> {
-        let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(self.cpath.as_slice()) else {
-            return Err(blaze_own::String::from_str_in(
-                "invalid native root path",
-                blaze_own::SharedAlloc::global(),
-            ));
-        };
+    fn require_opened(&self) -> Result<&OpenedRootDir, LockFault> {
+        self.opened.get().ok_or(LockFault::RootNotOpened)
+    }
+
+    fn verify_unchanged_against(&self, expected: &OpenedRootDir) -> Result<(), LockFault> {
+        let cstr = self.cpath()?;
         let flags = blaze_sys::posix::io::OpenFlags::DIRECTORY | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC;
         let cur = blaze_sys::posix::io::openat(blaze_sys::posix::io::CWD, blaze_sys::Path::new(cstr), flags, 0)
-            .map_err(|e| lock_err_errno("openat (verify native root unchanged)", e))?;
-        let (cur_dev, cur_ino) = fd_dev_ino(cur.fd())
-            .map_err(|e| lock_err_errno("fstat (verify native root unchanged)", e))?;
+            .map_err(|e| lock_err_errno(LockStep::VerifyRootOpen, e))?;
+        let (cur_dev, cur_ino) = fd_dev_ino(cur.fd()).map_err(|e| lock_err_errno(LockStep::VerifyRootStat, e))?;
         if cur_dev != expected.dev || cur_ino != expected.ino {
-            return Err(blaze_own::String::from_str_in(
-                "native world root directory was replaced since opening; refusing split-brain lock",
-                blaze_own::SharedAlloc::global(),
-            ));
+            return Err(LockFault::RootReplaced);
         }
         Ok(())
     }
@@ -1362,47 +1392,24 @@ impl NativeRootDir {
     /// Returns the pinned [`OpenedRootDir`] (opening and pinning `self.cpath` once if it did not
     /// exist when the world was constructed) and verifies `self.cpath` still resolves to that
     /// exact directory inode `(dev, ino)`.
-    fn opened_and_verified(&self) -> Result<blaze_own::Arc<OpenedRootDir, blaze_own::SharedAlloc<'static>>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
-        let existing = {
-            let guard = match self.opened.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.as_ref().map(blaze_own::Share::share)
-        };
-        if let Some(opened) = existing {
-            self.verify_unchanged_against(&opened)?;
+    fn opened_and_verified(&self) -> Result<&OpenedRootDir, LockFault> {
+        if let Some(opened) = self.opened.get() {
+            self.verify_unchanged_against(opened)?;
             return Ok(opened);
         }
-        let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(self.cpath.as_slice()) else {
-            return Err(blaze_own::String::from_str_in(
-                "invalid native root path",
-                blaze_own::SharedAlloc::global(),
-            ));
-        };
+        let cstr = self.cpath()?;
         let flags = blaze_sys::posix::io::OpenFlags::DIRECTORY | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC;
         let fd = blaze_sys::posix::io::openat(blaze_sys::posix::io::CWD, blaze_sys::Path::new(cstr), flags, 0)
-            .map_err(|e| lock_err_errno("openat (open native root dir)", e))?;
-        let (dev, ino) = fd_dev_ino(fd.fd())
-            .map_err(|e| lock_err_errno("fstat (open native root dir)", e))?;
-        let candidate = blaze_own::Arc::new_in(OpenedRootDir { fd, dev, ino }, blaze_own::SharedAlloc::global());
-        let mut guard = match self.opened.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if let Some(winner) = guard.as_ref() {
-            let winner_arc = blaze_own::Share::share(winner);
-            drop(guard);
-            if winner_arc.dev != dev || winner_arc.ino != ino {
-                return Err(blaze_own::String::from_str_in(
-                    "native world root directory was replaced since opening; refusing split-brain lock",
-                    blaze_own::SharedAlloc::global(),
-                ));
-            }
-            return Ok(winner_arc);
+            .map_err(|e| lock_err_errno(LockStep::OpenRoot, e))?;
+        let (dev, ino) = fd_dev_ino(fd.fd()).map_err(|e| lock_err_errno(LockStep::StatRoot, e))?;
+        // Another lock may have pinned it between the `get` and here: its pin stands, ours
+        // (closed with the refused value) is compared with it.
+        let _ = self.opened.set(OpenedRootDir { fd, dev, ino });
+        let winner = self.opened.get().ok_or(LockFault::RootNotOpened)?;
+        if winner.dev != dev || winner.ino != ino {
+            return Err(LockFault::RootReplaced);
         }
-        *guard = Some(blaze_own::Share::share(&candidate));
-        Ok(candidate)
+        Ok(winner)
     }
 }
 
@@ -1468,8 +1475,8 @@ impl AttemptSignal {
 /// 100% single-threaded deterministic discrete-event simulation (`SimLockBackend`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub trait LockBackend<H: Send + 'static>: Send + Sync + 'static {
-    fn open_and_try_lock(&self) -> Result<Option<H>, blaze_own::String<blaze_own::SharedAlloc<'static>>>;
-    fn unlock_and_close(&self, handle: H) -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>>;
+    fn open_and_try_lock(&self) -> Result<Option<H>, LockFault>;
+    fn unlock_and_close(&self, handle: H) -> Result<(), LockFault>;
     fn spawn_worker<F: FnOnce() + Send + 'static>(&self, name: &str, f: F) -> Result<(), ()>;
     fn wait_signal(&self, signal: &AttemptSignal);
 
@@ -1520,6 +1527,21 @@ struct LockRuntimeInner<H: Send + 'static> {
     active_workers: core::sync::atomic::AtomicUsize,
     max_workers: usize,
     plant: LockPlant,
+    /// What each attempt's shared slots and signals are made in (the runtime's maker's heap).
+    alloc: blaze_own::SharedAlloc<'static>,
+}
+
+/// How a [`LockRuntime`] is made (rule 83): its bounds, its plant and the allocator its shared
+/// state is made in, handed by its maker (a world's heap, or a test's root).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug)]
+pub struct LockRuntimeOpts {
+    /// The most lock, unlock and reaper workers at once (at least one).
+    pub max_workers: usize,
+    /// The most retired handles waiting for a reaper (at least one).
+    pub max_pending: usize,
+    pub plant: LockPlant,
+    pub alloc: blaze_own::SharedAlloc<'static>,
 }
 
 /// Production off-thread advisory lock + pre-spawned standby reaper coordinator, generic over
@@ -1542,7 +1564,8 @@ impl<H: Send + 'static> blaze_own::Share for LockRuntime<H> {}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<H: Send + 'static> LockRuntime<H> {
-    pub fn new(max_workers: usize, max_pending: usize, plant: LockPlant) -> Self {
+    pub fn new(opts: LockRuntimeOpts) -> Self {
+        let LockRuntimeOpts { max_workers, max_pending, plant, alloc } = opts;
         Self {
             inner: blaze_own::Arc::new_in(
                 LockRuntimeInner {
@@ -1550,13 +1573,15 @@ impl<H: Send + 'static> LockRuntime<H> {
                         max_workers,
                         max_pending,
                         crate::procs::hermetic::StandbyReaperPlant::None,
+                        alloc,
                     )),
                     reaper_wake: self::std::sync::Condvar::new(),
                     active_workers: core::sync::atomic::AtomicUsize::new(0),
                     max_workers: max_workers.max(1),
                     plant,
+                    alloc,
                 },
-                blaze_own::SharedAlloc::global(),
+                alloc,
             ),
         }
     }
@@ -1646,7 +1671,7 @@ impl<H: Send + 'static> LockRuntime<H> {
             };
             match guard.begin_reserve() {
                 Ok(need) => need,
-                Err(()) => return Err(lock_err_static("file-lock reaper backlog full")),
+                Err(()) => return Err(lock_err_static(LockFault::ReaperBacklogFull)),
             }
         };
         if need_spawn {
@@ -1670,7 +1695,7 @@ impl<H: Send + 'static> LockRuntime<H> {
                 guard.abort_spawn_failed();
                 drop(guard);
                 backend.notify_reaper(&self.inner.reaper_wake, true);
-                return Err(lock_err_static("file-lock reaper worker spawn failed"));
+                return Err(lock_err_static(LockFault::ReaperSpawnFailed));
             }
         }
         Ok(())
@@ -1715,7 +1740,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         use core::sync::atomic::Ordering;
         use self::std::sync::Mutex;
 
-        type LockMsg<H> = Result<Option<H>, blaze_own::String<blaze_own::SharedAlloc<'static>>>;
+        type LockMsg<H> = Result<Option<H>, LockFault>;
         enum AttemptState<H> {
             Running,
             Done(LockMsg<H>),
@@ -1732,13 +1757,13 @@ impl<H: Send + 'static> LockRuntime<H> {
             let prev = self.inner.active_workers.fetch_add(1, Ordering::AcqRel);
             if prev >= self.inner.max_workers {
                 self.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
-                return Err(lock_err_static("file-lock worker cap reached (stalled filesystem backlog full)"));
+                return Err(lock_err_static(LockFault::LockWorkersFull));
             }
             // Single `Mutex<AttemptState<H>>` publishes `Done(res)` atomically in the exact same
             // critical section as the state transition — impossible for cancellation to block on
             // separate channel delivery after the worker marks completion.
-            let attempt = blaze_own::Arc::new_in(Mutex::new(AttemptState::<H>::Running), blaze_own::SharedAlloc::global());
-            let signal = blaze_own::Arc::new_in(AttemptSignal::new(), blaze_own::SharedAlloc::global());
+            let attempt = blaze_own::Arc::new_in(Mutex::new(AttemptState::<H>::Running), self.inner.alloc);
+            let signal = blaze_own::Arc::new_in(AttemptSignal::new(), self.inner.alloc);
             let attempt_w = blaze_own::Share::share(&attempt);
             let signal_w = blaze_own::Share::share(&signal);
             let rt_w = blaze_own::Share::share(self);
@@ -1775,7 +1800,7 @@ impl<H: Send + 'static> LockRuntime<H> {
             });
             if spawned.is_err() {
                 self.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
-                return Err(lock_err_static("failed to spawn off-thread file-lock worker"));
+                return Err(lock_err_static(LockFault::LockSpawnFailed));
             }
             loop {
                 backend.wait_signal(&signal);
@@ -1812,7 +1837,7 @@ impl<H: Send + 'static> LockRuntime<H> {
                             return Ok(h);
                         }
                         Ok(None) => break, // Contended: backoff and retry.
-                        Err(msg) => return Err(NativeLockErr::Driver(msg)),
+                        Err(fault) => return Err(lock_err_static(fault)),
                     }
                 } else if let Some(stopped) = stopped {
                     return Err(NativeLockErr::Stopped(stopped));
@@ -1831,7 +1856,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         use core::sync::atomic::Ordering;
         use self::std::sync::Mutex;
 
-        type UnlockMsg = Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>>;
+        type UnlockMsg = Result<(), LockFault>;
 
         let prev = self.inner.active_workers.fetch_add(1, Ordering::AcqRel);
         if prev >= self.inner.max_workers {
@@ -1842,11 +1867,11 @@ impl<H: Send + 'static> LockRuntime<H> {
             } else {
                 self.retire_handle(handle, backend);
             }
-            return Err(lock_err_static("file-unlock worker cap reached (retired off-thread)"));
+            return Err(lock_err_static(LockFault::UnlockWorkersFull));
         }
-        let result_slot = blaze_own::Arc::new_in(Mutex::new(Option::<UnlockMsg>::None), blaze_own::SharedAlloc::global());
-        let signal = blaze_own::Arc::new_in(AttemptSignal::new(), blaze_own::SharedAlloc::global());
-        let fd_slot = blaze_own::Arc::new_in(Mutex::new(Some(handle)), blaze_own::SharedAlloc::global());
+        let result_slot = blaze_own::Arc::new_in(Mutex::new(Option::<UnlockMsg>::None), self.inner.alloc);
+        let signal = blaze_own::Arc::new_in(AttemptSignal::new(), self.inner.alloc);
+        let fd_slot = blaze_own::Arc::new_in(Mutex::new(Some(handle)), self.inner.alloc);
         let result_w = blaze_own::Share::share(&result_slot);
         let signal_w = blaze_own::Share::share(&signal);
         let worker_slot = blaze_own::Share::share(&fd_slot);
@@ -1888,7 +1913,7 @@ impl<H: Send + 'static> LockRuntime<H> {
             } else {
                 self.release_slot(&**backend);
             }
-            return Err(lock_err_static("failed to spawn off-thread file-unlock worker (retired off-thread)"));
+            return Err(lock_err_static(LockFault::UnlockSpawnFailed));
         }
         loop {
             backend.wait_signal(&signal);
@@ -1900,7 +1925,7 @@ impl<H: Send + 'static> LockRuntime<H> {
                 g.take()
             };
             if let Some(res) = ready {
-                return res.map_err(NativeLockErr::Driver);
+                return res.map_err(lock_err_static);
             }
             if let Some(stopped) = is_stopped() {
                 return Err(NativeLockErr::Stopped(stopped));
@@ -1917,6 +1942,8 @@ impl<H: Send + 'static> LockRuntime<H> {
 struct LockedFd {
     fd: self::std::sync::Mutex<Option<blaze_sys::posix::io::OwnedFd>>,
     in_flight: blaze_own::Arc<core::sync::atomic::AtomicUsize, blaze_own::SharedAlloc<'static>>,
+    /// The root directory the lock was taken beneath: its runtime retires the handle on drop.
+    root_dir: blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1927,7 +1954,7 @@ impl Drop for LockedFd {
             Err(p) => p.into_inner().take(),
         };
         if let Some(fd) = fd {
-            global_lock_runtime().retire_handle(fd, real_retire_backend());
+            self.root_dir.locks.retire_handle(fd, &self.root_dir.retire);
         }
     }
 }
@@ -1944,24 +1971,17 @@ const MAX_LOCK_WORKERS: usize = 64;
 const MAX_LOCK_REAPER_PENDING: usize = 64;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn global_lock_runtime() -> &'static LockRuntime<blaze_sys::posix::io::OwnedFd> {
-    use self::std::sync::OnceLock;
-    static RT: OnceLock<LockRuntime<blaze_sys::posix::io::OwnedFd>> = OnceLock::new();
-    RT.get_or_init(|| LockRuntime::new(MAX_LOCK_WORKERS, MAX_LOCK_REAPER_PENDING, LockPlant::None))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct RealRetireBackend;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl LockBackend<blaze_sys::posix::io::OwnedFd> for RealRetireBackend {
-    fn open_and_try_lock(&self) -> Result<Option<blaze_sys::posix::io::OwnedFd>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+    fn open_and_try_lock(&self) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
         Ok(None)
     }
 
-    fn unlock_and_close(&self, fd: blaze_sys::posix::io::OwnedFd) -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+    fn unlock_and_close(&self, fd: blaze_sys::posix::io::OwnedFd) -> Result<(), LockFault> {
         let res = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::FlockOp::Unlock)
-            .map_err(|e| lock_err_errno("flock (unlock)", e));
+            .map_err(|e| lock_err_errno(LockStep::Unlock, e));
         drop(fd);
         res
     }
@@ -1980,62 +2000,274 @@ impl LockBackend<blaze_sys::posix::io::OwnedFd> for RealRetireBackend {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn real_retire_backend() -> &'static blaze_own::Arc<RealRetireBackend, blaze_own::SharedAlloc<'static>> {
-    use self::std::sync::OnceLock;
-    static B: OnceLock<blaze_own::Arc<RealRetireBackend, blaze_own::SharedAlloc<'static>>> = OnceLock::new();
-    B.get_or_init(|| blaze_own::Arc::new_in(RealRetireBackend, blaze_own::SharedAlloc::global()))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for NativeLock {
     fn drop(&mut self) {
         let _ = self.fd.take();
     }
 }
 
-/// Error returned by [`lock_exclusive_off_thread`] / [`unlock_off_thread`].
+/// Error returned by [`lock_exclusive_off_thread`] / [`unlock_off_thread`] and the locked I/O.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 pub enum NativeLockErr {
     Stopped(crate::Stopped),
-    Driver(blaze_own::String<blaze_own::SharedAlloc<'static>>),
+    Driver(LockIoError),
+}
+
+/// The system call of a native lock or locked I/O step (C4: what failed, named, no text made).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockStep {
+    /// Re-opening the world's root path to check it is still the pinned directory.
+    VerifyRootOpen,
+    /// `fstat` of that re-opened root.
+    VerifyRootStat,
+    /// Opening the world's root directory to pin it, on the first lock.
+    OpenRoot,
+    /// `fstat` of the root being pinned.
+    StatRoot,
+    /// `mkdirat` of a directory on a lock's path.
+    MakeParent,
+    /// Opening a directory on a lock's (or a publish's) path.
+    OpenParent,
+    /// Opening (creating) the lock file itself.
+    OpenLockFile,
+    /// `flock(LOCK_UN)`.
+    Unlock,
+    /// `flock(LOCK_EX | LOCK_NB)`.
+    LockExclusive,
+    /// Opening a directory on a locked read's path.
+    OpenReadParent,
+    /// Opening the file a locked read reads.
+    OpenReadFile,
+    /// `fstat` of the file a locked read reads.
+    StatRead,
+    /// `pread` of a locked read.
+    ReadAt,
+    /// The file sync of a locked publish (`fsync`, `F_FULLFSYNC` on macOS).
+    SyncFile,
+    /// The parent directory's sync of a locked publish.
+    SyncDir,
+    /// Creating a locked publish's temporary file.
+    OpenTemp,
+    /// Removing a locked publish's temporary file after a failure.
+    UnlinkTemp,
+    /// `write` of a locked publish's temporary file.
+    WriteTemp,
+    /// `renameat` of the temporary file over the published name.
+    Rename,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn lock_err_static(msg: &str) -> NativeLockErr {
-    NativeLockErr::Driver(blaze_own::String::from_str_in(msg, blaze_own::SharedAlloc::global()))
+impl LockStep {
+    /// The call and what it was for, as the error says it.
+    fn said(self) -> &'static str {
+        let linux = cfg!(target_os = "linux");
+        match self {
+            LockStep::VerifyRootOpen => "openat (verify native root unchanged)",
+            LockStep::VerifyRootStat => "fstat (verify native root unchanged)",
+            LockStep::OpenRoot => "openat (open native root dir)",
+            LockStep::StatRoot => "fstat (open native root dir)",
+            LockStep::MakeParent => "mkdirat (lock parent)",
+            LockStep::OpenParent if linux => "openat2 (lock parent)",
+            LockStep::OpenParent => "openat (lock parent)",
+            LockStep::OpenLockFile if linux => "openat2 (lock file)",
+            LockStep::OpenLockFile => "openat (lock file)",
+            LockStep::Unlock => "flock (unlock)",
+            LockStep::LockExclusive => "flock (exclusive)",
+            LockStep::OpenReadParent if linux => "openat2 (read parent)",
+            LockStep::OpenReadParent => "openat (read parent)",
+            LockStep::OpenReadFile if linux => "openat2 (locked read)",
+            LockStep::OpenReadFile => "openat (locked read)",
+            LockStep::StatRead => "fstat (locked read)",
+            LockStep::ReadAt => "pread (locked read)",
+            LockStep::SyncFile if linux => "fsync (locked publish)",
+            LockStep::SyncFile => "F_FULLFSYNC (locked publish)",
+            LockStep::SyncDir if linux => "fsync dir (locked publish)",
+            LockStep::SyncDir => "F_FULLFSYNC dir (locked publish)",
+            LockStep::OpenTemp if linux => "openat2 (locked publish temp)",
+            LockStep::OpenTemp => "openat (locked publish temp)",
+            LockStep::UnlinkTemp => "unlinkat (locked publish temp)",
+            LockStep::WriteTemp => "write (locked publish)",
+            LockStep::Rename => "renameat (locked publish)",
+        }
+    }
+}
+
+/// Which locked operation an error is of.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockedOp {
+    Lock,
+    Read,
+    Publish,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn lock_err_errno(call: &str, errno: blaze_sys::Errno) -> blaze_own::String<blaze_own::SharedAlloc<'static>> {
-    let mut out = blaze_own::String::new_in(blaze_own::SharedAlloc::global());
-    let _ = core::fmt::write(&mut out, format_args!("{call} failed (errno {})", errno.raw()));
-    out
+impl LockedOp {
+    fn said(self) -> &'static str {
+        match self {
+            LockedOp::Lock => "lock",
+            LockedOp::Read => "locked read",
+            LockedOp::Publish => "locked publish",
+        }
+    }
 }
+
+/// Why a native lock, unlock, locked read or locked publish failed, without allocating (C4).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockFault {
+    /// A system call refused, with its errno.
+    Os { step: LockStep, errno: blaze_sys::Errno },
+    /// A locked read or publish ran before any lock pinned the world's root directory.
+    RootNotOpened,
+    /// The world's root path holds a NUL or is longer than [`ROOT_PATH_MAX`].
+    RootPathInvalid,
+    /// The world's root path now names another directory than the one pinned: a lock there
+    /// would not exclude a holder of the pinned one.
+    RootReplaced,
+    /// A path component is empty, `.`, `..`, or holds a NUL or `/`.
+    BadComponent,
+    /// A path component is longer than `NAME_MAX` (255 bytes).
+    ComponentTooLong,
+    /// The operation's path has no last component.
+    EmptyPath(LockedOp),
+    /// The caller stopped (cancelled or past its deadline) while the operation ran.
+    Cancelled(LockedOp),
+    /// The caller stopped after a publish's bytes were written, before its rename.
+    CancelledBeforeRename,
+    /// The lock-handle reaper's backlog is full.
+    ReaperBacklogFull,
+    /// The lock-handle reaper's worker thread could not be started.
+    ReaperSpawnFailed,
+    /// Every lock worker is busy (a stalled filesystem's backlog).
+    LockWorkersFull,
+    /// The lock worker thread could not be started.
+    LockSpawnFailed,
+    /// Every lock worker is busy at an unlock; the handle was retired off-thread.
+    UnlockWorkersFull,
+    /// The unlock worker thread could not be started; the handle was retired off-thread.
+    UnlockSpawnFailed,
+    /// Locked I/O on a lock already released.
+    AlreadyUnlocked,
+    /// Every locked-I/O worker is busy (a stalled filesystem's backlog).
+    LockedIoWorkersFull,
+    /// The locked-I/O worker thread could not be started.
+    LockedIoSpawnFailed,
+    /// An unlock while a stopped locked-I/O worker is still in the kernel: the release waits for it.
+    InFlightAfterStop,
+    /// A lock attempt over a backend that holds no root directory.
+    MissingRootDir,
+    /// A locked read's file is longer than this machine's `usize`.
+    ReadTooLong,
+    /// Sixty-four temporary names were taken.
+    TempNamesTaken,
+    /// A write of a publish's temporary file wrote nothing.
+    ZeroByteWrite,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl core::fmt::Display for LockFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            LockFault::Os { step, errno } => write!(f, "{} failed (errno {})", step.said(), errno.raw()),
+            LockFault::RootNotOpened => f.write_str("native root directory has not been opened"),
+            LockFault::RootPathInvalid => f.write_str("invalid native root path"),
+            LockFault::RootReplaced => {
+                f.write_str("native world root directory was replaced since opening; refusing split-brain lock")
+            }
+            LockFault::BadComponent => f.write_str("invalid lock path component"),
+            LockFault::ComponentTooLong => f.write_str("lock path component longer than 255 bytes"),
+            LockFault::EmptyPath(op) => write!(f, "empty {} path", op.said()),
+            LockFault::Cancelled(op) => write!(f, "{} cancelled", op.said()),
+            LockFault::CancelledBeforeRename => f.write_str("locked publish cancelled before rename"),
+            LockFault::ReaperBacklogFull => f.write_str("file-lock reaper backlog full"),
+            LockFault::ReaperSpawnFailed => f.write_str("file-lock reaper worker spawn failed"),
+            LockFault::LockWorkersFull => f.write_str("file-lock worker cap reached (stalled filesystem backlog full)"),
+            LockFault::LockSpawnFailed => f.write_str("failed to spawn off-thread file-lock worker"),
+            LockFault::UnlockWorkersFull => f.write_str("file-unlock worker cap reached (retired off-thread)"),
+            LockFault::UnlockSpawnFailed => {
+                f.write_str("failed to spawn off-thread file-unlock worker (retired off-thread)")
+            }
+            LockFault::AlreadyUnlocked => f.write_str("cannot perform locked I/O on an already-unlocked FileLock"),
+            LockFault::LockedIoWorkersFull => {
+                f.write_str("locked-I/O worker cap reached (stalled filesystem backlog full)")
+            }
+            LockFault::LockedIoSpawnFailed => f.write_str("locked-I/O worker spawn failed"),
+            LockFault::InFlightAfterStop => f.write_str(
+                "locked I/O worker still in flight after stop; lock release deferred until worker exits",
+            ),
+            LockFault::MissingRootDir => f.write_str("missing native root dir"),
+            LockFault::ReadTooLong => f.write_str("locked read length overflow"),
+            LockFault::TempNamesTaken => f.write_str("failed to allocate unique temp file for locked publish"),
+            LockFault::ZeroByteWrite => f.write_str("zero-byte write during locked publish"),
+        }
+    }
+}
+
+/// A [`LockFault`], and the fault of the temporary file's cleanup that followed it, if that
+/// failed too (a locked publish).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockIoError {
+    pub fault: LockFault,
+    pub cleanup: Option<LockFault>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl From<LockFault> for LockIoError {
+    fn from(fault: LockFault) -> LockIoError {
+        LockIoError { fault, cleanup: None }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl core::fmt::Display for LockIoError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.cleanup {
+            None => write!(f, "{}", self.fault),
+            Some(cleanup) => write!(f, "{}; temp-file cleanup also failed: {cleanup}", self.fault),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lock_err_static(fault: LockFault) -> NativeLockErr {
+    NativeLockErr::Driver(LockIoError::from(fault))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lock_err_errno(step: LockStep, errno: blaze_sys::Errno) -> LockFault {
+    LockFault::Os { step, errno }
+}
+
+/// The longest path component a lock, read or publish opens: the systems' `NAME_MAX` (255) and
+/// its NUL.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const COMPONENT_MAX: usize = 256;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn with_component_cstr<R>(
     part: &str,
-    f: impl FnOnce(blaze_sys::Path<'_>) -> Result<R, blaze_own::String<blaze_own::SharedAlloc<'static>>>,
-) -> Result<R, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+    f: impl FnOnce(blaze_sys::Path<'_>) -> Result<R, LockFault>,
+) -> Result<R, LockFault> {
     let bytes = part.as_bytes();
     if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&0) || bytes.contains(&b'/') {
-        return Err(blaze_own::String::from_str_in("invalid lock path component", blaze_own::SharedAlloc::global()));
+        return Err(LockFault::BadComponent);
     }
-    if bytes.len() < 256 {
-        let mut stack = [0u8; 256];
-        if let Some(dst) = stack.get_mut(..bytes.len()) {
-            dst.copy_from_slice(bytes);
-        }
-        let cstr = core::ffi::CStr::from_bytes_with_nul(stack.get(..=bytes.len()).unwrap_or(&[0]))
-            .map_err(|_| blaze_own::String::from_str_in("invalid NUL in lock path", blaze_own::SharedAlloc::global()))?;
-        return f(blaze_sys::Path::new(cstr));
+    // A component past `NAME_MAX` no system opens (`ENAMETOOLONG`): refused here, never copied
+    // to the heap.
+    if bytes.len() >= COMPONENT_MAX {
+        return Err(LockFault::ComponentTooLong);
     }
-    let mut heap = blaze_own::Vec::with_capacity_in(bytes.len() + 1, blaze_own::SharedAlloc::global());
-    heap.extend_from_slice(bytes);
-    heap.push(0);
-    let cstr = core::ffi::CStr::from_bytes_with_nul(heap.as_slice())
-        .map_err(|_| blaze_own::String::from_str_in("invalid NUL in lock path", blaze_own::SharedAlloc::global()))?;
+    let mut stack = [0u8; COMPONENT_MAX];
+    let Some(dst) = stack.get_mut(..bytes.len()) else {
+        return Err(LockFault::ComponentTooLong);
+    };
+    dst.copy_from_slice(bytes);
+    let cstr = core::ffi::CStr::from_bytes_with_nul(stack.get(..=bytes.len()).ok_or(LockFault::ComponentTooLong)?)
+        .map_err(|_| LockFault::BadComponent)?;
     f(blaze_sys::Path::new(cstr))
 }
 
@@ -2043,7 +2275,7 @@ fn with_component_cstr<R>(
 fn open_dir_beneath_no_symlink(
     parent: blaze_sys::Fd,
     part: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
     use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, mkdirat, openat2};
     let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
     let how = OpenHow::new(OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC, 0, resolve);
@@ -2052,11 +2284,11 @@ fn open_dir_beneath_no_symlink(
         Err(blaze_sys::Errno::NoEnt) => {
             match mkdirat(parent, cpath, 0o755) {
                 Ok(()) | Err(blaze_sys::Errno::Exist) => {}
-                Err(errno) => return Err(lock_err_errno("mkdirat (lock parent)", errno)),
+                Err(errno) => return Err(lock_err_errno(LockStep::MakeParent, errno)),
             }
-            openat2(parent, cpath, &how).map_err(|e| lock_err_errno("openat2 (lock parent)", e))
+            openat2(parent, cpath, &how).map_err(|e| lock_err_errno(LockStep::OpenParent,e))
         }
-        Err(errno) => Err(lock_err_errno("openat2 (lock parent)", errno)),
+        Err(errno) => Err(lock_err_errno(LockStep::OpenParent,errno)),
     })
 }
 
@@ -2064,7 +2296,7 @@ fn open_dir_beneath_no_symlink(
 fn open_dir_beneath_no_symlink(
     parent: blaze_sys::Fd,
     part: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, mkdirat, openat};
     let flags = OpenFlags::DIRECTORY | OpenFlags::NO_FOLLOW | OpenFlags::NO_FOLLOW_ANY | OpenFlags::CLOSE_ON_EXEC;
     with_component_cstr(part, |cpath| match openat(parent, cpath, flags, 0) {
@@ -2072,11 +2304,11 @@ fn open_dir_beneath_no_symlink(
         Err(blaze_sys::Errno::NoEnt) => {
             match mkdirat(parent, cpath, 0o755) {
                 Ok(()) | Err(blaze_sys::Errno::Exist) => {}
-                Err(errno) => return Err(lock_err_errno("mkdirat (lock parent)", errno)),
+                Err(errno) => return Err(lock_err_errno(LockStep::MakeParent, errno)),
             }
-            openat(parent, cpath, flags, 0).map_err(|e| lock_err_errno("openat (lock parent)", e))
+            openat(parent, cpath, flags, 0).map_err(|e| lock_err_errno(LockStep::OpenParent,e))
         }
-        Err(errno) => Err(lock_err_errno("openat (lock parent)", errno)),
+        Err(errno) => Err(lock_err_errno(LockStep::OpenParent,errno)),
     })
 }
 
@@ -2084,13 +2316,13 @@ fn open_dir_beneath_no_symlink(
 fn open_leaf_beneath_no_symlink(
     parent: blaze_sys::Fd,
     leaf: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
     use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
     let flags = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
     let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
     let how = OpenHow::new(flags, 0o600, resolve);
     with_component_cstr(leaf, |cpath| {
-        openat2(parent, cpath, &how).map_err(|e| lock_err_errno("openat2 (lock file)", e))
+        openat2(parent, cpath, &how).map_err(|e| lock_err_errno(LockStep::OpenLockFile, e))
     })
 }
 
@@ -2098,7 +2330,7 @@ fn open_leaf_beneath_no_symlink(
 fn open_leaf_beneath_no_symlink(
     parent: blaze_sys::Fd,
     leaf: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, openat};
     let flags = OpenFlags::READ_WRITE
         | OpenFlags::CREATE
@@ -2107,7 +2339,7 @@ fn open_leaf_beneath_no_symlink(
         | OpenFlags::CLOSE_ON_EXEC
         | OpenFlags::NONBLOCK;
     with_component_cstr(leaf, |cpath| {
-        openat(parent, cpath, flags, 0o600).map_err(|e| lock_err_errno("openat (lock file)", e))
+        openat(parent, cpath, flags, 0o600).map_err(|e| lock_err_errno(LockStep::OpenLockFile, e))
     })
 }
 
@@ -2119,7 +2351,7 @@ fn open_leaf_beneath_no_symlink(
 fn open_and_try_lock_beneath(
     root_dir: &NativeRootDir,
     rel: &str,
-) -> Result<Option<blaze_sys::posix::io::OwnedFd>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     let opened = root_dir.opened_and_verified()?;
     let root_fd = opened.fd.fd();
     let mut parts = rel.split('/').peekable();
@@ -2135,13 +2367,13 @@ fn open_and_try_lock_beneath(
         owned_dir = Some(next);
     }
     let Some(leaf_name) = leaf else {
-        return Err(blaze_own::String::from_str_in("empty lock path", blaze_own::SharedAlloc::global()));
+        return Err(LockFault::EmptyPath(LockedOp::Lock));
     };
     let cur = owned_dir.as_ref().map_or(root_fd, |d| d.fd());
     let fd = open_leaf_beneath_no_symlink(cur, leaf_name)?;
     match blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::FlockOp::ExclusiveNonBlock) {
         Ok(()) => {
-            if let Err(err) = root_dir.verify_unchanged_against(&opened) {
+            if let Err(err) = root_dir.verify_unchanged_against(opened) {
                 let _ = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::FlockOp::Unlock);
                 drop(fd);
                 return Err(err);
@@ -2154,7 +2386,7 @@ fn open_and_try_lock_beneath(
         }
         Err(errno) => {
             drop(fd);
-            Err(lock_err_errno("flock (exclusive)", errno))
+            Err(lock_err_errno(LockStep::LockExclusive, errno))
         }
     }
 }
@@ -2167,16 +2399,16 @@ struct RealOpBackend {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl LockBackend<blaze_sys::posix::io::OwnedFd> for RealOpBackend {
-    fn open_and_try_lock(&self) -> Result<Option<blaze_sys::posix::io::OwnedFd>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+    fn open_and_try_lock(&self) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
         let Some(root_dir) = &self.root_dir else {
-            return Err(blaze_own::String::from_str_in("missing native root dir", blaze_own::SharedAlloc::global()));
+            return Err(LockFault::MissingRootDir);
         };
         open_and_try_lock_beneath(root_dir, self.rel.as_str())
     }
 
-    fn unlock_and_close(&self, fd: blaze_sys::posix::io::OwnedFd) -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+    fn unlock_and_close(&self, fd: blaze_sys::posix::io::OwnedFd) -> Result<(), LockFault> {
         let res = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::FlockOp::Unlock)
-            .map_err(|e| lock_err_errno("flock (unlock)", e));
+            .map_err(|e| lock_err_errno(LockStep::Unlock, e));
         drop(fd);
         res
     }
@@ -2200,12 +2432,15 @@ pub(crate) fn lock_exclusive_off_thread(
     root_dir: blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>,
     rel: &str,
 ) -> Result<NativeLock, NativeLockErr> {
+    // The world's heap (D120), as every shared value of this lock: an abandoned worker may hold
+    // it past this call.
+    let alloc = root_dir.alloc;
     let backend = blaze_own::Arc::new_in(
         RealOpBackend {
             root_dir: Some(blaze_own::Share::share(&root_dir)),
-            rel: blaze_own::String::from_str_in(rel, blaze_own::SharedAlloc::global()),
+            rel: blaze_own::String::from_str_in(rel, alloc),
         },
-        blaze_own::SharedAlloc::global(),
+        alloc,
     );
     let backoff = core::time::Duration::from_millis(2);
     let mut is_stopped = || cx.stopped_by(cx.io().now()).err();
@@ -2214,16 +2449,14 @@ pub(crate) fn lock_exclusive_off_thread(
             .call(cx, |tag| blaze_core::Effect::Timer { after: backoff, tag })
             .map(|_| ())
     };
-    let fd = global_lock_runtime().lock_exclusive(&backend, &mut is_stopped, &mut sleep_backoff)?;
+    let fd = root_dir.locks.lock_exclusive(&backend, &mut is_stopped, &mut sleep_backoff)?;
     let locked = blaze_own::Arc::new_in(
         LockedFd {
             fd: self::std::sync::Mutex::new(Some(fd)),
-            in_flight: blaze_own::Arc::new_in(
-                core::sync::atomic::AtomicUsize::new(0),
-                blaze_own::SharedAlloc::global(),
-            ),
+            in_flight: blaze_own::Arc::new_in(core::sync::atomic::AtomicUsize::new(0), alloc),
+            root_dir: blaze_own::Share::share(&root_dir),
         },
-        blaze_own::SharedAlloc::global(),
+        alloc,
     );
     Ok(NativeLock { fd: Some(locked), root_dir })
 }
@@ -2236,12 +2469,10 @@ pub(crate) fn unlock_off_thread(cx: &crate::cx::Cx, lock: &mut NativeLock) -> Re
     };
     // If an abandoned locked-I/O worker is still blocked in the kernel after a deadline/cancel,
     // keep the flock held until that worker drops its `Arc<LockedFd>` (whose `Drop` retires the
-    // fd through `global_lock_runtime()`) rather than unlocking while a publish may still be live.
+    // fd through its root directory's runtime) rather than unlocking while a publish may still be live.
     if locked.in_flight.load(Ordering::Acquire) > 0 {
         drop(locked);
-        return Err(lock_err_static(
-            "locked I/O worker still in flight after stop; lock release deferred until worker exits",
-        ));
+        return Err(lock_err_static(LockFault::InFlightAfterStop));
     }
     let fd = {
         let mut guard = match locked.fd.lock() {
@@ -2253,15 +2484,10 @@ pub(crate) fn unlock_off_thread(cx: &crate::cx::Cx, lock: &mut NativeLock) -> Re
     let Some(fd) = fd else {
         return Ok(());
     };
-    let backend = blaze_own::Arc::new_in(
-        RealOpBackend {
-            root_dir: None,
-            rel: blaze_own::String::new_in(blaze_own::SharedAlloc::global()),
-        },
-        blaze_own::SharedAlloc::global(),
-    );
+    let alloc = lock.root_dir.alloc;
+    let backend = blaze_own::Arc::new_in(RealOpBackend { root_dir: None, rel: blaze_own::String::new_in(alloc) }, alloc);
     let mut is_stopped = || cx.stopped_by(cx.io().now()).err();
-    global_lock_runtime().unlock(fd, &backend, &mut is_stopped)
+    lock.root_dir.locks.unlock(fd, &backend, &mut is_stopped)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2301,28 +2527,15 @@ fn fd_len_u64(fd: blaze_sys::Fd) -> Result<u64, blaze_sys::Errno> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn combine_io_and_cleanup(
-    primary: blaze_own::String<blaze_own::SharedAlloc<'static>>,
-    cleanup: Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>>,
-) -> blaze_own::String<blaze_own::SharedAlloc<'static>> {
-    match cleanup {
-        Ok(()) => primary,
-        Err(unlink_err) => {
-            let mut out = blaze_own::String::new_in(blaze_own::SharedAlloc::global());
-            let _ = core::fmt::write(
-                &mut out,
-                format_args!("{}; temp-file cleanup also failed: {}", primary.as_str(), unlink_err.as_str()),
-            );
-            out
-        }
-    }
+fn combine_io_and_cleanup(primary: LockFault, cleanup: Result<(), LockFault>) -> LockIoError {
+    LockIoError { fault: primary, cleanup: cleanup.err() }
 }
 
 #[cfg(target_os = "linux")]
 fn open_existing_dir_beneath_no_symlink(
     parent: blaze_sys::Fd,
     part: &str,
-) -> Result<Option<blaze_sys::posix::io::OwnedFd>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
     let flags = OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
     let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
@@ -2330,7 +2543,7 @@ fn open_existing_dir_beneath_no_symlink(
     with_component_cstr(part, |cpath| match openat2(parent, cpath, &how) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
-        Err(errno) => Err(lock_err_errno("openat2 (read parent)", errno)),
+        Err(errno) => Err(lock_err_errno(LockStep::OpenReadParent, errno)),
     })
 }
 
@@ -2338,13 +2551,13 @@ fn open_existing_dir_beneath_no_symlink(
 fn open_existing_dir_beneath_no_symlink(
     parent: blaze_sys::Fd,
     part: &str,
-) -> Result<Option<blaze_sys::posix::io::OwnedFd>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, openat};
     let flags = OpenFlags::DIRECTORY | OpenFlags::NO_FOLLOW | OpenFlags::NO_FOLLOW_ANY | OpenFlags::CLOSE_ON_EXEC;
     with_component_cstr(part, |cpath| match openat(parent, cpath, flags, 0) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
-        Err(errno) => Err(lock_err_errno("openat (read parent)", errno)),
+        Err(errno) => Err(lock_err_errno(LockStep::OpenReadParent, errno)),
     })
 }
 
@@ -2352,7 +2565,7 @@ fn open_existing_dir_beneath_no_symlink(
 fn open_existing_file_beneath_no_symlink(
     parent: blaze_sys::Fd,
     leaf: &str,
-) -> Result<Option<blaze_sys::posix::io::OwnedFd>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
     let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
     let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
@@ -2360,7 +2573,7 @@ fn open_existing_file_beneath_no_symlink(
     with_component_cstr(leaf, |cpath| match openat2(parent, cpath, &how) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
-        Err(errno) => Err(lock_err_errno("openat2 (locked read)", errno)),
+        Err(errno) => Err(lock_err_errno(LockStep::OpenReadFile, errno)),
     })
 }
 
@@ -2368,13 +2581,13 @@ fn open_existing_file_beneath_no_symlink(
 fn open_existing_file_beneath_no_symlink(
     parent: blaze_sys::Fd,
     leaf: &str,
-) -> Result<Option<blaze_sys::posix::io::OwnedFd>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, openat};
     let flags = OpenFlags::READ | OpenFlags::NO_FOLLOW | OpenFlags::NO_FOLLOW_ANY | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
     with_component_cstr(leaf, |cpath| match openat(parent, cpath, flags, 0) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
-        Err(errno) => Err(lock_err_errno("openat (locked read)", errno)),
+        Err(errno) => Err(lock_err_errno(LockStep::OpenReadFile, errno)),
     })
 }
 
@@ -2514,7 +2727,7 @@ fn run_locked_io_off_thread<R, F>(
 ) -> Result<R, NativeLockErr>
 where
     R: Send + 'static,
-    F: FnOnce(&NativeRootDir, &core::sync::atomic::AtomicBool) -> Result<R, blaze_own::String<blaze_own::SharedAlloc<'static>>>
+    F: FnOnce(&NativeRootDir, &core::sync::atomic::AtomicBool) -> Result<R, LockIoError>
         + Send
         + 'static,
 {
@@ -2527,12 +2740,12 @@ where
         return Err(NativeLockErr::Stopped(stopped));
     }
     let Some(locked_fd) = lock.fd.as_ref() else {
-        return Err(lock_err_static("cannot perform locked I/O on an already-unlocked FileLock"));
+        return Err(lock_err_static(LockFault::AlreadyUnlocked));
     };
     let prev = ACTIVE_LOCKED_IO.fetch_add(1, Ordering::AcqRel);
     if prev >= MAX_LOCK_WORKERS {
         ACTIVE_LOCKED_IO.fetch_sub(1, Ordering::AcqRel);
-        return Err(lock_err_static("locked-I/O worker cap reached (stalled filesystem backlog full)"));
+        return Err(lock_err_static(LockFault::LockedIoWorkersFull));
     }
     locked_fd.in_flight.fetch_add(1, Ordering::AcqRel);
 
@@ -2564,12 +2777,12 @@ where
         }
     }
 
-    let signal = blaze_own::Arc::new_in(AttemptSignal::new(), blaze_own::SharedAlloc::global());
-    let cancelled = blaze_own::Arc::new_in(AtomicBool::new(false), blaze_own::SharedAlloc::global());
-    let slot: blaze_own::Arc<
-        Mutex<Option<Result<R, blaze_own::String<blaze_own::SharedAlloc<'static>>>>>,
-        blaze_own::SharedAlloc<'static>,
-    > = blaze_own::Arc::new_in(Mutex::new(None), blaze_own::SharedAlloc::global());
+    // The world's heap (D120): the worker may outlive this call holding them.
+    let alloc = lock.root_dir.alloc;
+    let signal = blaze_own::Arc::new_in(AttemptSignal::new(), alloc);
+    let cancelled = blaze_own::Arc::new_in(AtomicBool::new(false), alloc);
+    let slot: blaze_own::Arc<Mutex<Option<Result<R, LockIoError>>>, blaze_own::SharedAlloc<'static>> =
+        blaze_own::Arc::new_in(Mutex::new(None), alloc);
 
     let root_w = blaze_own::Share::share(&lock.root_dir);
     let locked_w = blaze_own::Share::share(locked_fd);
@@ -2596,7 +2809,7 @@ where
     if spawned.is_err() {
         locked_fd.in_flight.fetch_sub(1, Ordering::AcqRel);
         ACTIVE_LOCKED_IO.fetch_sub(1, Ordering::AcqRel);
-        return Err(lock_err_static("locked-I/O worker spawn failed"));
+        return Err(lock_err_static(LockFault::LockedIoSpawnFailed));
     }
 
     loop {
@@ -2629,9 +2842,11 @@ pub(crate) fn read_bounded_under_lock_off_thread<'a>(
     single_read_plant: bool,
     alloc: blaze_own::Alloc<'a>,
 ) -> Result<NativeBoundedRead<'a>, NativeLockErr> {
-    let rel_owned = blaze_own::String::from_str_in(rel, blaze_own::SharedAlloc::global());
+    // In the world's heap: the worker that reads it may outlive this call.
+    let rel_owned = blaze_own::String::from_str_in(rel, lock.root_dir.alloc);
     let shared = run_locked_io_off_thread(cx, lock, move |root_dir, cancelled| {
         read_bounded_under_lock_sync(root_dir, rel_owned.as_str(), max_bytes, single_read_plant, cancelled)
+            .map_err(LockIoError::from)
     })?;
     match shared {
         SharedBoundedRead::Absent => Ok(NativeBoundedRead::Absent),
@@ -2652,11 +2867,11 @@ fn read_bounded_under_lock_sync(
     max_bytes: u64,
     single_read_plant: bool,
     cancelled: &core::sync::atomic::AtomicBool,
-) -> Result<SharedBoundedRead, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<SharedBoundedRead, LockFault> {
     use core::sync::atomic::Ordering;
 
     if cancelled.load(Ordering::Acquire) {
-        return Err(blaze_own::String::from_str_in("locked read cancelled", blaze_own::SharedAlloc::global()));
+        return Err(LockFault::Cancelled(LockedOp::Read));
     }
     let opened = root_dir.require_opened()?;
     let root_fd = opened.fd.fd();
@@ -2675,37 +2890,34 @@ fn read_bounded_under_lock_sync(
         owned_dir = Some(next);
     }
     let Some(leaf_name) = leaf else {
-        return Err(blaze_own::String::from_str_in("empty locked read path", blaze_own::SharedAlloc::global()));
+        return Err(LockFault::EmptyPath(LockedOp::Read));
     };
     let cur = owned_dir.as_ref().map_or(root_fd, |d| d.fd());
     let Some(file) = open_existing_file_beneath_no_symlink(cur, leaf_name)? else {
         return Ok(SharedBoundedRead::Absent);
     };
-    let len_u64 = fd_len_u64(file.fd()).map_err(|e| lock_err_errno("fstat (locked read)", e))?;
+    let len_u64 = fd_len_u64(file.fd()).map_err(|e| lock_err_errno(LockStep::StatRead, e))?;
     if len_u64 > max_bytes {
         return Ok(SharedBoundedRead::Oversized);
     }
-    let len = usize::try_from(len_u64)
-        .map_err(|_| blaze_own::String::from_str_in("locked read length overflow", blaze_own::SharedAlloc::global()))?;
-    let cap = len
-        .checked_add(1)
-        .ok_or_else(|| blaze_own::String::from_str_in("locked read capacity overflow", blaze_own::SharedAlloc::global()))?;
-    let mut bytes = blaze_own::Vec::with_capacity_in(cap, blaze_own::SharedAlloc::global());
+    let len = usize::try_from(len_u64).map_err(|_| LockFault::ReadTooLong)?;
+    let cap = len.checked_add(1).ok_or(LockFault::ReadTooLong)?;
+    // The world's heap: the bytes cross back from the worker's thread to the caller's.
+    let mut bytes = blaze_own::Vec::with_capacity_in(cap, root_dir.alloc);
     bytes.resize(cap, 0u8);
     let mut filled = 0usize;
     while filled < cap {
         if cancelled.load(Ordering::Acquire) {
-            return Err(blaze_own::String::from_str_in("locked read cancelled", blaze_own::SharedAlloc::global()));
+            return Err(LockFault::Cancelled(LockedOp::Read));
         }
-        let step_off = u64::try_from(filled)
-            .map_err(|_| blaze_own::String::from_str_in("locked read offset overflow", blaze_own::SharedAlloc::global()))?;
+        let step_off = u64::try_from(filled).map_err(|_| LockFault::ReadTooLong)?;
         let Some(dst) = bytes.as_mut_slice().get_mut(filled..) else {
             break;
         };
         let n = match blaze_sys::posix::io::pread(file.fd(), dst, step_off) {
             Ok(n) => n,
             Err(blaze_sys::Errno::Intr) => continue,
-            Err(errno) => return Err(lock_err_errno("pread (locked read)", errno)),
+            Err(errno) => return Err(lock_err_errno(LockStep::ReadAt, errno)),
         };
         if n == 0 {
             break;
@@ -2726,17 +2938,17 @@ fn read_bounded_under_lock_sync(
 fn sync_file_for_publish(
     fd: blaze_sys::Fd,
     synced: bool,
-) -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<(), LockFault> {
     if !synced {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
-        blaze_sys::posix::io::fsync(fd).map_err(|e| lock_err_errno("fsync (locked publish)", e))
+        blaze_sys::posix::io::fsync(fd).map_err(|e| lock_err_errno(LockStep::SyncFile, e))
     }
     #[cfg(target_os = "macos")]
     {
-        blaze_sys::posix::io::full_fsync(fd).map_err(|e| lock_err_errno("F_FULLFSYNC (locked publish)", e))
+        blaze_sys::posix::io::full_fsync(fd).map_err(|e| lock_err_errno(LockStep::SyncFile, e))
     }
 }
 
@@ -2744,18 +2956,18 @@ fn sync_file_for_publish(
 fn sync_dir_for_publish(
     parent_fd: blaze_sys::Fd,
     synced: bool,
-) -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<(), LockFault> {
     if !synced {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
-        blaze_sys::posix::io::fsync(parent_fd).map_err(|e| lock_err_errno("fsync dir (locked publish)", e))
+        blaze_sys::posix::io::fsync(parent_fd).map_err(|e| lock_err_errno(LockStep::SyncDir, e))
     }
     #[cfg(target_os = "macos")]
     {
         blaze_sys::posix::io::full_fsync(parent_fd)
-            .map_err(|e| lock_err_errno("F_FULLFSYNC dir (locked publish)", e))
+            .map_err(|e| lock_err_errno(LockStep::SyncDir, e))
     }
 }
 
@@ -2771,8 +2983,10 @@ pub(crate) fn publish_under_lock_off_thread(
     whole: &[u8],
     synced: bool,
 ) -> Result<(), NativeLockErr> {
-    let rel_owned = blaze_own::String::from_str_in(rel, blaze_own::SharedAlloc::global());
-    let mut whole_owned = blaze_own::Vec::with_capacity_in(whole.len(), blaze_own::SharedAlloc::global());
+    // In the world's heap: the worker that writes them may outlive this call.
+    let alloc = lock.root_dir.alloc;
+    let rel_owned = blaze_own::String::from_str_in(rel, alloc);
+    let mut whole_owned = blaze_own::Vec::with_capacity_in(whole.len(), alloc);
     whole_owned.extend_from_slice(whole);
     run_locked_io_off_thread(cx, lock, move |root_dir, cancelled| {
         publish_under_lock_sync(root_dir, rel_owned.as_str(), whole_owned.as_slice(), synced, cancelled)
@@ -2786,17 +3000,12 @@ fn publish_under_lock_sync(
     whole: &[u8],
     synced: bool,
     cancelled: &core::sync::atomic::AtomicBool,
-) -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+) -> Result<(), LockIoError> {
     use core::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    const OPEN_TEMP_CALL: &str = if cfg!(target_os = "linux") {
-        "openat2 (locked publish temp)"
-    } else {
-        "openat (locked publish temp)"
-    };
 
     if cancelled.load(Ordering::Acquire) {
-        return Err(blaze_own::String::from_str_in("locked publish cancelled", blaze_own::SharedAlloc::global()));
+        return Err(LockFault::Cancelled(LockedOp::Publish).into());
     }
     let opened = root_dir.require_opened()?;
     let root_fd = opened.fd.fd();
@@ -2813,50 +3022,47 @@ fn publish_under_lock_sync(
         owned_dir = Some(next);
     }
     let Some(leaf_name) = leaf else {
-        return Err(blaze_own::String::from_str_in("empty locked publish path", blaze_own::SharedAlloc::global()));
+        return Err(LockFault::EmptyPath(LockedOp::Publish).into());
     };
     let parent_fd = owned_dir.as_ref().map_or(root_fd, |d| d.fd());
     let pid = self::std::process::id();
-    let mut tmp_name = blaze_own::String::new_in(blaze_own::SharedAlloc::global());
+    // `.tmp.<u32>.<u64>` is at most 36 bytes: the name is made in place, never on a heap.
+    let mut tmp_buf = [0u8; 64];
+    let mut tmp_len = 0usize;
     let mut tmp_fd: Option<blaze_sys::posix::io::OwnedFd> = None;
     for _ in 0..64u32 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        tmp_name.clear();
-        let _ = core::fmt::write(&mut tmp_name, format_args!(".tmp.{pid}.{seq}"));
-        match create_exclusive_file_beneath_no_symlink(parent_fd, tmp_name.as_str()) {
+        let name = machine::fmt_into(&mut tmp_buf, format_args!(".tmp.{pid}.{seq}"));
+        tmp_len = name.len();
+        match create_exclusive_file_beneath_no_symlink(parent_fd, name) {
             Ok(fd) => {
                 tmp_fd = Some(fd);
                 break;
             }
             Err(blaze_sys::Errno::Exist) => continue,
-            Err(errno) => return Err(lock_err_errno(OPEN_TEMP_CALL, errno)),
+            Err(errno) => return Err(lock_err_errno(LockStep::OpenTemp, errno).into()),
         }
     }
     let Some(fd) = tmp_fd else {
-        return Err(blaze_own::String::from_str_in(
-            "failed to allocate unique temp file for locked publish",
-            blaze_own::SharedAlloc::global(),
-        ));
+        return Err(LockFault::TempNamesTaken.into());
     };
-    let unlink_tmp = |name: &str| -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+    let tmp_name = tmp_buf.get(..tmp_len).and_then(|it| core::str::from_utf8(it).ok()).ok_or(LockFault::BadComponent)?;
+    let unlink_tmp = |name: &str| -> Result<(), LockFault> {
         with_component_cstr(name, |cpath| {
             blaze_sys::posix::proc::unlink_at(
                 parent_fd,
                 cpath,
                 blaze_sys::posix::proc::Unlink::File,
             )
-            .map_err(|e| lock_err_errno("unlinkat (locked publish temp)", e))
+            .map_err(|e| lock_err_errno(LockStep::UnlinkTemp, e))
         })
     };
     let mut written = 0usize;
     while written < whole.len() {
         if cancelled.load(Ordering::Acquire) {
             drop(fd);
-            let cleanup = unlink_tmp(tmp_name.as_str());
-            return Err(combine_io_and_cleanup(
-                blaze_own::String::from_str_in("locked publish cancelled", blaze_own::SharedAlloc::global()),
-                cleanup,
-            ));
+            let cleanup = unlink_tmp(tmp_name);
+            return Err(combine_io_and_cleanup(LockFault::Cancelled(LockedOp::Publish), cleanup));
         }
         let Some(chunk) = whole.get(written..) else {
             break;
@@ -2864,45 +3070,36 @@ fn publish_under_lock_sync(
         match blaze_sys::posix::io::write(fd.fd(), chunk) {
             Ok(0) => {
                 drop(fd);
-                let cleanup = unlink_tmp(tmp_name.as_str());
-                return Err(combine_io_and_cleanup(
-                    blaze_own::String::from_str_in(
-                        "zero-byte write during locked publish",
-                        blaze_own::SharedAlloc::global(),
-                    ),
-                    cleanup,
-                ));
+                let cleanup = unlink_tmp(tmp_name);
+                return Err(combine_io_and_cleanup(LockFault::ZeroByteWrite, cleanup));
             }
             Ok(n) => written += n,
             Err(blaze_sys::Errno::Intr) => continue,
             Err(errno) => {
                 drop(fd);
-                let cleanup = unlink_tmp(tmp_name.as_str());
-                return Err(combine_io_and_cleanup(lock_err_errno("write (locked publish)", errno), cleanup));
+                let cleanup = unlink_tmp(tmp_name);
+                return Err(combine_io_and_cleanup(lock_err_errno(LockStep::WriteTemp, errno), cleanup));
             }
         }
     }
     if let Err(err) = sync_file_for_publish(fd.fd(), synced) {
         drop(fd);
-        let cleanup = unlink_tmp(tmp_name.as_str());
+        let cleanup = unlink_tmp(tmp_name);
         return Err(combine_io_and_cleanup(err, cleanup));
     }
     drop(fd);
     if cancelled.load(Ordering::Acquire) {
-        let cleanup = unlink_tmp(tmp_name.as_str());
-        return Err(combine_io_and_cleanup(
-            blaze_own::String::from_str_in("locked publish cancelled before rename", blaze_own::SharedAlloc::global()),
-            cleanup,
-        ));
+        let cleanup = unlink_tmp(tmp_name);
+        return Err(combine_io_and_cleanup(LockFault::CancelledBeforeRename, cleanup));
     }
-    let renamed = with_component_cstr(tmp_name.as_str(), |from_cpath| {
+    let renamed = with_component_cstr(tmp_name, |from_cpath| {
         with_component_cstr(leaf_name, |to_cpath| {
             blaze_sys::posix::proc::rename_at(parent_fd, from_cpath, parent_fd, to_cpath)
-                .map_err(|e| lock_err_errno("renameat (locked publish)", e))
+                .map_err(|e| lock_err_errno(LockStep::Rename, e))
         })
     });
     if let Err(err) = renamed {
-        let cleanup = unlink_tmp(tmp_name.as_str());
+        let cleanup = unlink_tmp(tmp_name);
         return Err(combine_io_and_cleanup(err, cleanup));
     }
     sync_dir_for_publish(parent_fd, synced)?;
@@ -2963,6 +3160,7 @@ mod tests {
             start_dir(),
             0,
             None,
+            crate::mem::Heap::of(blaze_own::testing::heap()),
         )
         .expect("bare native world");
         let bare_lease = bare.workers().lease().expect("bare caller cell");
@@ -2980,6 +3178,7 @@ mod tests {
                 level: crate::telemetry::Level::Spans,
                 alloc: blaze_own::testing::heap().shared(),
             }),
+            crate::mem::Heap::of(blaze_own::testing::heap()),
         )
         .expect("telemetry native world");
         let tel_lease = with_tel.workers().lease().expect("telemetry caller cell");

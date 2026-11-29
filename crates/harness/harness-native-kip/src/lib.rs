@@ -18,9 +18,11 @@ pub mod rig;
 
 pub use anim::{Clip, Mascot, Mood, Motion, Tuning};
 use bytemuck::{Pod, Zeroable};
-use model::{MAX_INKS, MAX_PARTS, Model, Vertex};
+use model::{MAX_INKS, MAX_PARTS, Model, Vertex, VoxelsError};
 use rig::{Affine, Pose, Rig};
-use std::hash::{Hash, Hasher};
+// The one std seam left: Kip's character is parsed once into a process static (`Character::kip`), which W3's
+// harness-native-render reads from its systems. It becomes a field of render's mascot state, built once from the heap
+// grant, when `Model` moves onto blaze-own (the harness-bstd report lists the steps).
 use std::sync::{Arc, LazyLock};
 
 /// Kip, as checked in.
@@ -30,7 +32,6 @@ pub const KIP: &str = include_str!("../art/kip.voxels");
 const ROOM: f32 = 2.0;
 
 /// A character ready to draw: its rig, its mesh and a key that names the mesh.
-#[derive(Debug)]
 pub struct Character {
     pub rig: Rig,
     pub mesh: Arc<[Vertex]>,
@@ -39,18 +40,21 @@ pub struct Character {
 
 impl Character {
     /// A character from its `.voxels` text.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    pub fn parse(text: &str) -> Result<Self, VoxelsError<'_>> {
         let model = Model::parse(text)?;
         let mesh: Arc<[Vertex]> = model.mesh().into();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut h);
-        Ok(Self { rig: Rig::new(model), mesh, key: h.finish() })
+        // The key names the mesh in the renderer's cache for this process: FNV-1a over the text (blaze-hash's home).
+        Ok(Self { rig: Rig::new(model), mesh, key: blaze_hash::fnv1a_64(text.as_bytes()) })
     }
 
     /// Kip.
     #[must_use]
     pub fn kip() -> Arc<Self> {
-        static KIP_CHARACTER: LazyLock<Arc<Character>> = LazyLock::new(|| Arc::new(Character::parse(KIP).expect("kip.voxels parses")));
+        static KIP_CHARACTER: LazyLock<Arc<Character>> = LazyLock::new(|| match Character::parse(KIP) {
+            Ok(ch) => Arc::new(ch),
+            // The checked-in art is a build input: a refusal is a bug of this crate, named by the line.
+            Err(e) => panic!("kip.voxels: {}", blaze_text::Shown(&e)),
+        });
         KIP_CHARACTER.clone()
     }
 
@@ -62,7 +66,7 @@ impl Character {
 }
 
 /// A colour of the scene in both appearances (sRGB-encoded, as the scene gives it).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Pair {
     pub dark: [f32; 3],
     pub light: [f32; 3],
@@ -72,12 +76,12 @@ impl Pair {
     #[must_use]
     pub fn at(&self, dark: f32) -> [f32; 3] {
         let d = dark.clamp(0.0, 1.0);
-        std::array::from_fn(|i| self.light[i] + (self.dark[i] - self.light[i]) * d)
+        core::array::from_fn(|i| self.light[i] + (self.dark[i] - self.light[i]) * d)
     }
 }
 
 /// A recolouring of one of a character's inks, from the scene's `MascotInk`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Ink {
     pub name: String,
     pub color: Pair,
@@ -87,7 +91,7 @@ pub struct Ink {
 
 /// How a mascot is lit and seen, from the scene's `MascotLook` (angles in radians, directions toward the light in the
 /// view's space: x right, y up, z toward the viewer).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Look {
     pub pitch: f32,
     pub yaw: f32,
@@ -112,7 +116,7 @@ pub struct Look {
 }
 
 /// Everything the scene says about the mascot: its look and its motion.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Setup {
     pub look: Look,
     pub tuning: Tuning,
@@ -159,7 +163,7 @@ fn normal_matrix(m: &Affine) -> [[f32; 4]; 3] {
     let det = a(0, 0) * cof(0, 0) + a(0, 1) * cof(0, 1) + a(0, 2) * cof(0, 2);
     let inv = if det.abs() < 1e-8 { 0.0 } else { 1.0 / det };
     // (A^-1)^T = cofactor matrix / det.
-    std::array::from_fn(|r| [cof(r, 0) * inv, cof(r, 1) * inv, cof(r, 2) * inv, 0.0])
+    core::array::from_fn(|r| [cof(r, 0) * inv, cof(r, 1) * inv, cof(r, 2) * inv, 0.0])
 }
 
 /// The view's turn: the character seen from `pitch` above and turned `yaw`.
@@ -233,7 +237,7 @@ pub fn shadow(ch: &Character, feet: [f32; 2], cell: f32, lift: f32) -> ([f32; 4]
 }
 
 /// One mascot in one frame, for a renderer: its picture's rect and size, what renders it, and how it is set in.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MascotQuad {
     /// Which mascot (its picture is kept from frame to frame and rendered again only when `uniforms` change).
     pub id: u64,

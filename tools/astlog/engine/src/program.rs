@@ -14,8 +14,9 @@
 //! `(replace v "t")`, `(delete v)`, `(insert-before v "t")`, `(insert-after v "t")` and whatever
 //! the source adds. Templates splice bound variables in the source's [`TemplateSyntax`].
 
-use std::alloc::Global;
-use std::fmt;
+use alloc::alloc::Global;
+use alloc::{borrow::ToOwned, format, string::String, string::ToString, vec, vec::Vec};
+use core::fmt;
 
 use blaze_script::regex;
 
@@ -31,7 +32,7 @@ pub trait Language {
     /// A parsed source action (a rename through the front end).
     type Action: fmt::Debug;
     /// The source's own failures, carried by [`Error::Source`].
-    type Error: std::error::Error + 'static;
+    type Error: core::error::Error + 'static;
 
     /// How templates splice variables in this source's rules files.
     const TEMPLATE: TemplateSyntax;
@@ -153,7 +154,7 @@ pub(crate) const MAX_REGEX_INSTRUCTIONS: usize = 1 << 14;
 ///
 /// [`Error::Regex`] naming the line and the builtin, for a pattern that does not compile or is
 /// past the size limit.
-fn compile_regex<S: std::error::Error + 'static>(
+fn compile_regex<S: core::error::Error + 'static>(
     name: &str,
     pattern: &str,
     line: usize,
@@ -526,7 +527,7 @@ fn is_form(name: &str) -> bool {
     matches!(name, "not" | "count") || TEXT_ACTIONS.contains(&name)
 }
 
-fn check_atoms<A, S: std::error::Error + 'static>(
+fn check_atoms<A, S: core::error::Error + 'static>(
     atoms: &[BodyAtom<A>],
     arities: &HashMap<&str, usize, Global>,
 ) -> Result<(), Error<S>> {
@@ -572,7 +573,7 @@ fn check_atoms<A, S: std::error::Error + 'static>(
 /// A builtin's arity, and its literal arguments: a regex builtin's pattern is a string literal,
 /// compiled at load (a variable pattern would make what matches depend on corpus text, which no
 /// rule needs), and `text-capture` binds exactly one variable per capture group.
-fn check_builtin<S: std::error::Error + 'static>(app: &AppAtom, arity: usize) -> Result<(), Error<S>> {
+fn check_builtin<S: core::error::Error + 'static>(app: &AppAtom, arity: usize) -> Result<(), Error<S>> {
     let dsl = |message: String| Err(Error::Dsl { line: app.line, message });
     if VARIADIC.contains(&app.name.as_str()) {
         if app.args.len() < arity {
@@ -672,7 +673,7 @@ fn check_replacement(regex: &regex::Regex, replacement: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn check_arity<S: std::error::Error + 'static>(
+fn check_arity<S: core::error::Error + 'static>(
     app: &AppAtom,
     expected: usize,
     builtin: bool,
@@ -700,7 +701,7 @@ fn check_arity<S: std::error::Error + 'static>(
 /// # Errors
 ///
 /// The first atom that uses a variable before it is bound.
-pub(crate) fn check_modes<A, S: std::error::Error + 'static>(
+pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
     body: &[BodyAtom<A>],
 ) -> Result<HashSet<&str, Global>, Error<S>> {
     let mut bound: HashSet<&str, Global> = HashSet::new_in(Global);
@@ -832,7 +833,7 @@ pub(crate) fn term_display(term: &Term) -> String {
     }
 }
 
-fn check_action<X, S: std::error::Error + 'static>(
+fn check_action<X, S: core::error::Error + 'static>(
     action: &Action<X>,
     bound: &HashSet<&str, Global>,
 ) -> Result<(), Error<S>> {
@@ -857,7 +858,7 @@ fn check_action<X, S: std::error::Error + 'static>(
     Ok(())
 }
 
-fn expect_list<'a, S: std::error::Error + 'static>(
+fn expect_list<'a, S: core::error::Error + 'static>(
     form: &'a Sexpr,
     what: &str,
 ) -> Result<ListForm<'a>, Error<S>> {
@@ -1019,7 +1020,7 @@ fn parse_body_atom<L: Language>(form: &Sexpr) -> Result<BodyAtom<L::Atom>, LErro
                 message: "(count ...) may only count a relation atom".to_owned(),
             });
         };
-        let [result] = terms::<L::Error>(std::slice::from_ref(result))?.try_into().map_err(
+        let [result] = terms::<L::Error>(core::slice::from_ref(result))?.try_into().map_err(
             |_: Vec<Term>| {
                 Error::Dsl { line: form.line(), message: "count result is one term".to_owned() }
             },
@@ -1053,7 +1054,7 @@ fn parse_body_atom<L: Language>(form: &Sexpr) -> Result<BodyAtom<L::Atom>, LErro
 /// # Errors
 ///
 /// [`Error::Dsl`] for a nested list.
-pub fn terms<S: std::error::Error + 'static>(args: &[Sexpr]) -> Result<Vec<Term>, Error<S>> {
+pub fn terms<S: core::error::Error + 'static>(args: &[Sexpr]) -> Result<Vec<Term>, Error<S>> {
     args.iter()
         .map(|arg| match arg {
             Sexpr::Atom { text, .. } => {
@@ -1081,7 +1082,7 @@ fn parse_int(text: &str) -> Option<i64> {
 /// # Errors
 ///
 /// [`Error::Dsl`] for an unclosed or stray marker.
-pub fn parse_template<S: std::error::Error + 'static>(
+pub fn parse_template<S: core::error::Error + 'static>(
     syntax: TemplateSyntax,
     template: &str,
     line: usize,
@@ -1092,7 +1093,7 @@ pub fn parse_template<S: std::error::Error + 'static>(
     }
 }
 
-fn parse_braces<S: std::error::Error + 'static>(
+fn parse_braces<S: core::error::Error + 'static>(
     template: &str,
     line: usize,
 ) -> Result<Template, Error<S>> {
@@ -1111,7 +1112,7 @@ fn parse_braces<S: std::error::Error + 'static>(
             }
             '{' => {
                 if !lit.is_empty() {
-                    segments.push(Segment::Lit(std::mem::take(&mut lit)));
+                    segments.push(Segment::Lit(core::mem::take(&mut lit)));
                 }
                 let mut var = String::new();
                 loop {
@@ -1144,7 +1145,7 @@ fn parse_braces<S: std::error::Error + 'static>(
 }
 
 /// `$name`, `${name}` and `$$$name` splice `name`; `$$` is a literal `$`.
-fn parse_dollar<S: std::error::Error + 'static>(
+fn parse_dollar<S: core::error::Error + 'static>(
     template: &str,
     line: usize,
 ) -> Result<Template, Error<S>> {
@@ -1183,7 +1184,7 @@ fn parse_dollar<S: std::error::Error + 'static>(
             });
         };
         if !lit.is_empty() {
-            segments.push(Segment::Lit(std::mem::take(&mut lit)));
+            segments.push(Segment::Lit(core::mem::take(&mut lit)));
         }
         segments.push(Segment::Var(var.to_owned()));
         rest = after;

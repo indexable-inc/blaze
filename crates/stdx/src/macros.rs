@@ -1,28 +1,29 @@
 //! Convenience macros.
 
-/// Appends formatted string to a `String`.
+/// Appends formatted text to any `core::fmt::Write` (a `String` of std's or blaze-own's, a
+/// `FixedString`).
 #[macro_export]
 macro_rules! format_to {
     ($buf:expr) => ();
     ($buf:expr, $lit:literal $($arg:tt)*) => {
         {
-            use ::std::fmt::Write as _;
-            // We can't do ::std::fmt::Write::write_fmt($buf, format_args!($lit $($arg)*))
+            use ::core::fmt::Write as _;
+            // We can't do ::core::fmt::Write::write_fmt($buf, format_args!($lit $($arg)*))
             // unfortunately, as that loses out on autoref behavior.
             _ = $buf.write_fmt(format_args!($lit $($arg)*))
         }
     };
 }
 
-/// Appends formatted string to a `String` and returns the `String`.
+/// Appends formatted text to any `core::fmt::Write` and returns it.
 ///
 /// Useful for folding iterators into a `String`.
 #[macro_export]
 macro_rules! format_to_acc {
     ($buf:expr, $lit:literal $($arg:tt)*) => {
         {
-            use ::std::fmt::Write as _;
-            // We can't do ::std::fmt::Write::write_fmt($buf, format_args!($lit $($arg)*))
+            use ::core::fmt::Write as _;
+            // We can't do ::core::fmt::Write::write_fmt($buf, format_args!($lit $($arg)*))
             // unfortunately, as that loses out on autoref behavior.
             _ = $buf.write_fmt(format_args!($lit $($arg)*));
             $buf

@@ -9,8 +9,8 @@ use crate::draw::Draw;
 use crate::pack::{GlyphInst, PanelInst, SpriteInst};
 use crate::text::nerd_rules::{Constraint, Metrics, Rect as GRect};
 use crate::text::{AtlasGlyph, FontId, Fonts, GlyphCache, RunGlyph, SUBPX};
-use std::collections::HashMap;
-use std::rc::Rc;
+use blaze_hash::{BuildKeyHasher, Fnv1a64, Map};
+use blaze_own::{Alloc, Rc};
 
 /// A colour as the shaders take it (straight RGBA, sRGB).
 pub type Rgba = [f32; 4];
@@ -150,10 +150,12 @@ pub struct Grid {
     faces: [FontId; 4],
     nerd: Option<FontId>,
     emoji: Option<FontId>,
-    /// Each grapheme's font, by a hash of it and its style.
-    picks: HashMap<u64, Pick>,
+    /// Each grapheme's font, by a hash of it and its style (the key is a hash already).
+    picks: Map<u64, Pick, BuildKeyHasher, Alloc<'static>>,
     /// Shaped runs by a hash of their font and cells.
-    runs: HashMap<u64, Rc<[RunGlyph]>>,
+    runs: Map<u64, Rc<[RunGlyph], Alloc<'static>>, BuildKeyHasher, Alloc<'static>>,
+    /// Where the caches and the shaped runs live: the app's heap (`App::alloc`).
+    alloc: Alloc<'static>,
     /// Shaped runs found in `runs` and shaped anew, since this grid was made (F3's overlay, src/app/stats.rs).
     pub shape_hits: u64,
     pub shape_misses: u64,
@@ -182,14 +184,8 @@ impl Sel {
     }
 }
 
-fn fnv_mix(h: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
-}
-
-const FNV0: u64 = 0xcbf2_9ce4_8422_2325;
-
 impl Grid {
-    pub fn new(fonts: &mut Fonts, size: f32, scale: f32) -> Self {
+    pub fn new(fonts: &mut Fonts, size: f32, scale: f32, alloc: Alloc<'static>) -> Self {
         let faces = [(false, false), (true, false), (false, true), (true, true)]
             .map(|(b, i)| fonts.term_font(size, b, i));
         let fm = fonts.term_metrics(faces[0]);
@@ -235,8 +231,9 @@ impl Grid {
             faces,
             nerd: fonts.nerd_font(size),
             emoji: fonts.emoji_font(size),
-            picks: HashMap::new(),
-            runs: HashMap::new(),
+            picks: Map::new(blaze_hash::MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
+            runs: Map::new(blaze_hash::MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
+            alloc,
             shape_hits: 0,
             shape_misses: 0,
             blink: Blink::default(),
@@ -264,7 +261,7 @@ impl Grid {
     /// The font chain for `text` in `style`: primary, Nerd symbols, Apple Color Emoji for emoji presentation, then
     /// CoreText's own fallback (a colour font from it drawn as an emoji).
     fn pick(&mut self, fonts: &mut Fonts, text: &str, style: u8) -> Pick {
-        let key = fnv_mix(fnv_mix(FNV0, &[style]), text.as_bytes());
+        let key = Fnv1a64::new().byte(style).str(text).get();
         if let Some(p) = self.picks.get(&key) {
             return *p;
         }
@@ -298,11 +295,8 @@ impl Grid {
     }
 
     /// `cells` shaped in `font`, from the cache when it has them (by content hash).
-    fn shaped(&mut self, fonts: &mut Fonts, font: FontId, cells: &[&str]) -> Rc<[RunGlyph]> {
-        let mut key = fnv_mix(FNV0, &font.to_le_bytes());
-        for c in cells {
-            key = fnv_mix(fnv_mix(key, c.as_bytes()), &[0xff]);
-        }
+    fn shaped(&mut self, fonts: &mut Fonts, font: FontId, cells: &[&str]) -> Rc<[RunGlyph], Alloc<'static>> {
+        let key = cells.iter().fold(Fnv1a64::new().u64_le(font), |h, c| h.str(c).byte(0xff)).get();
         if let Some(r) = self.runs.get(&key) {
             self.shape_hits += 1;
             return r.clone();
@@ -311,7 +305,8 @@ impl Grid {
         if self.runs.len() > 8192 {
             self.runs.clear();
         }
-        let r: Rc<[RunGlyph]> = fonts.shape_cells(font, cells).into();
+        // The shaper (harness-native-render, W3's) still hands back a std Vec: copied once into the cache's block.
+        let r = Rc::from_slice_in(&fonts.shape_cells(font, cells), self.alloc);
         self.runs.insert(key, r.clone());
         r
     }
@@ -319,9 +314,11 @@ impl Grid {
     /// The cursor's opacity this frame (1 solid, 0 hidden): a smooth fade on the app clock when it blinks and the pane
     /// is focused, held solid for `paint::BLINK_PAUSE` after the cursor moved or its row changed.
     fn cursor_alpha(&mut self, snap: &Snapshot, p: &Paint<'_>, blinking: bool, shown: bool) -> f32 {
-        let row = snap.rows.get(usize::from(snap.cursor.0)).map_or(FNV0, |r| {
-            r.iter().fold(FNV0, |h, c| fnv_mix(fnv_mix(h, c.text.as_bytes()), &[0]))
-        });
+        let row = snap
+            .rows
+            .get(usize::from(snap.cursor.0))
+            .map_or(Fnv1a64::new(), |r| r.iter().fold(Fnv1a64::new(), |h, c| h.str(&c.text).byte(0)))
+            .get();
         if (snap.cursor, row) != (self.blink.at, self.blink.row) {
             self.blink = Blink { at: snap.cursor, row, since: p.time };
         }
@@ -402,21 +399,23 @@ pub struct Snapshot {
 
 /// Read `term`'s viewport (at its current scrollback offset) into a [`Snapshot`]. The one place drawing touches the
 /// terminal: swapping it is swapping this function.
-#[must_use]
-pub fn snapshot(term: &mut harness_vt::Term, theme: &Theme) -> Snapshot {
-    let (rows, cursor) = term.rows();
+///
+/// # Errors
+/// The terminal's allocator refused the viewport's rows.
+pub fn snapshot(term: &mut harness_vt::Term, theme: &Theme) -> Result<Snapshot, harness_vt::TermError> {
+    let (rows, cursor) = term.rows()?;
     let out = rows
-        .into_iter()
+        .iter()
         .map(|row| {
             row.cells
-                .into_iter()
+                .iter()
                 .map(|cell| {
                     let fg = colour(theme, cell.fg, true).unwrap_or(theme.fg);
                     let bg = colour(theme, cell.bg, false);
                     let (fg, bg) =
                         if cell.inverse { (bg.unwrap_or(theme.bg), Some(fg)) } else { (fg, bg) };
                     Cell {
-                        text: if cell.invisible { String::new() } else { cell.text },
+                        text: if cell.invisible { String::new() } else { cell.text.as_str().to_owned() },
                         fg,
                         bg,
                         bold: cell.bold,
@@ -439,23 +438,23 @@ pub fn snapshot(term: &mut harness_vt::Term, theme: &Theme) -> Snapshot {
         size: (cols, nrows),
         history: term.history(),
     };
-    Snapshot {
+    Ok(Snapshot {
         rows: out,
         cursor: (look.y, look.x),
         cursor_shown: cursor.is_some_and(|c| c.visible),
         cursor_look: look,
         input,
-    }
+    })
 }
 
 /// Glyphs to draw once every plate is down: a shaped run, a glyph constrained into its cells, or a run centred in them.
 enum Job {
     /// A run of the primary face from cell `x` (device pixels, the run's left), each glyph at its cluster's cell.
-    Run { x: i32, base: i32, font: FontId, glyphs: Rc<[RunGlyph]>, ink: Rgba },
+    Run { x: i32, base: i32, font: FontId, glyphs: Rc<[RunGlyph], Alloc<'static>>, ink: Rgba },
     /// One glyph fitted to the cells from `x` with Ghostty's constraint, `width` cells free for it.
     Placed { x: i32, bottom: i32, font: FontId, glyph: u16, con: Constraint, width: u8, ink: Rgba },
     /// A fallback face's glyphs centred in `span` pixels from `x`.
-    Centred { x: i32, base: i32, span: i32, font: FontId, glyphs: Rc<[RunGlyph]>, ink: Rgba },
+    Centred { x: i32, base: i32, span: i32, font: FontId, glyphs: Rc<[RunGlyph], Alloc<'static>>, ink: Rgba },
 }
 
 /// Draw `snap` at `p.origin`: cell grounds, underlines, the cursor, procedural block and box glyphs, then the text: row
@@ -875,7 +874,7 @@ pub fn rect_panel(rect: [f32; 4], c: Rgba) -> PanelInst {
 // ---- input: keys, mouse, paste, selection units ----
 
 pub use harness_vt::KeyAction;
-use harness_vt::ghostty::key::{self as gkey, Key, KittyKeyFlags, OptionAsAlt};
+use harness_vt::key::{self as gkey, Key, KittyFlags as KittyKeyFlags, OptionAsAlt};
 
 /// The modifiers a key or click came with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -888,7 +887,7 @@ pub struct Mods {
 
 /// What input needs of the terminal, read in [`snapshot`] with the cells: its modes (cursor keys, kitty flags, mouse,
 /// bracketed paste, alternate screen), the cursor in the active area, its size and how much history it holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Input {
     pub modes: harness_vt::Modes,
     /// Row and column.
@@ -914,26 +913,15 @@ pub struct KeyIn<'a> {
     pub composing: bool,
 }
 
-/// Ghostty's key encoder (legacy xterm and fixterms, or the kitty protocol when the program pushed flags), set from
-/// [`Input`] before each key, so it never needs the parser.
-pub struct Keys {
-    enc: gkey::Encoder<'static>,
-    ev: gkey::Event<'static>,
-}
-
-impl Default for Keys {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// blaze-vt's key encoder (legacy xterm and fixterms, or the kitty protocol when the program pushed flags), set from
+/// [`Input`] for each key, so it never needs the parser. A core: no state of its own.
+#[derive(Default)]
+pub struct Keys;
 
 impl Keys {
     #[must_use]
     pub fn new() -> Self {
-        let mut enc = gkey::Encoder::new().expect("libghostty key encoder");
-        // Option is Meta (iTerm2's and Ghostty's "Esc+"): ESC before the key's own character.
-        enc.set_macos_option_as_alt(OptionAsAlt::True).set_alt_esc_prefix(true);
-        Self { enc, ev: gkey::Event::new().expect("libghostty key event") }
+        Self
     }
 
     /// The bytes `k` sends to a program in `modes`.
@@ -944,28 +932,33 @@ impl Keys {
             .filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))
             .collect();
         let m = k.mods;
-        let mut gm = gkey::Mods::empty();
-        gm.set(gkey::Mods::SHIFT, m.shift);
-        gm.set(gkey::Mods::CTRL, m.ctrl);
-        gm.set(gkey::Mods::ALT, m.alt);
-        gm.set(gkey::Mods::SUPER, m.cmd);
+        let on = |held: bool, bit: gkey::Mods| if held { bit } else { gkey::Mods::NONE };
+        let mods = on(m.shift, gkey::Mods::SHIFT)
+            | on(m.ctrl, gkey::Mods::CTRL)
+            | on(m.alt, gkey::Mods::ALT)
+            | on(m.cmd, gkey::Mods::SUPER);
         // Shift made the text (A, !): it is consumed, so the kitty protocol sends the text, not a shifted key.
-        let consumed =
-            if m.shift && !text.is_empty() { gkey::Mods::SHIFT } else { gkey::Mods::empty() };
-        self.enc
-            .set_cursor_key_application(modes.app_cursor)
-            .set_keypad_key_application(modes.app_keypad)
-            .set_kitty_flags(KittyKeyFlags::from_bits_truncate(modes.kitty_flags));
-        self.ev
-            .set_action(k.action)
-            .set_key(key_of(k.code))
-            .set_mods(gm)
-            .set_consumed_mods(consumed)
-            .set_composing(k.composing)
-            .set_utf8((!text.is_empty()).then_some(text))
-            .set_unshifted_codepoint(k.unshifted.unwrap_or('\0'));
-        let mut out = Vec::new();
-        let _ = self.enc.encode_to_vec(&self.ev, &mut out);
+        let consumed = on(m.shift && !text.is_empty(), gkey::Mods::SHIFT);
+        let mut opts = gkey::EncodeOpts::new(gkey::Platform::MacOs);
+        opts.cursor_key_application = modes.app_cursor;
+        opts.keypad_key_application = modes.app_keypad;
+        opts.kitty_flags = KittyKeyFlags::from_bits(modes.kitty_flags);
+        // Option is Meta (iTerm2's and Ghostty's "Esc+"): ESC before the key's own character.
+        opts.macos_option_as_alt = OptionAsAlt::True;
+        opts.alt_esc_prefix = true;
+        let event = gkey::KeyEvent {
+            action: k.action,
+            key: key_of(k.code),
+            mods,
+            consumed_mods: consumed,
+            composing: k.composing,
+            utf8: text.as_bytes(),
+            unshifted_codepoint: k.unshifted,
+        };
+        // `max_len` is the most `encode` writes (blaze-vt's bound), so the buffer is never full.
+        let mut out = vec![0u8; gkey::max_len(&event)];
+        let n = gkey::encode(&event, &opts, &mut out).map_or(0, <[u8]>::len);
+        out.truncate(n);
         out
     }
 
@@ -1016,24 +1009,24 @@ pub fn key_of(code: u16) -> Key {
     const TABLE: [Key; 127] = {
         let mut t = [K::Unidentified; 127];
         let pairs: &[(usize, Key)] = &[
-            (0, K::A),
-            (1, K::S),
-            (2, K::D),
-            (3, K::F),
-            (4, K::H),
-            (5, K::G),
-            (6, K::Z),
-            (7, K::X),
-            (8, K::C),
-            (9, K::V),
+            (0, K::KeyA),
+            (1, K::KeyS),
+            (2, K::KeyD),
+            (3, K::KeyF),
+            (4, K::KeyH),
+            (5, K::KeyG),
+            (6, K::KeyZ),
+            (7, K::KeyX),
+            (8, K::KeyC),
+            (9, K::KeyV),
             (10, K::IntlBackslash),
-            (11, K::B),
-            (12, K::Q),
-            (13, K::W),
-            (14, K::E),
-            (15, K::R),
-            (16, K::Y),
-            (17, K::T),
+            (11, K::KeyB),
+            (12, K::KeyQ),
+            (13, K::KeyW),
+            (14, K::KeyE),
+            (15, K::KeyR),
+            (16, K::KeyY),
+            (17, K::KeyT),
             (18, K::Digit1),
             (19, K::Digit2),
             (20, K::Digit3),
@@ -1047,22 +1040,22 @@ pub fn key_of(code: u16) -> Key {
             (28, K::Digit8),
             (29, K::Digit0),
             (30, K::BracketRight),
-            (31, K::O),
-            (32, K::U),
+            (31, K::KeyO),
+            (32, K::KeyU),
             (33, K::BracketLeft),
-            (34, K::I),
-            (35, K::P),
+            (34, K::KeyI),
+            (35, K::KeyP),
             (36, K::Enter),
-            (37, K::L),
-            (38, K::J),
+            (37, K::KeyL),
+            (38, K::KeyJ),
             (39, K::Quote),
-            (40, K::K),
+            (40, K::KeyK),
             (41, K::Semicolon),
             (42, K::Backslash),
             (43, K::Comma),
             (44, K::Slash),
-            (45, K::N),
-            (46, K::M),
+            (45, K::KeyN),
+            (46, K::KeyM),
             (47, K::Period),
             (48, K::Tab),
             (49, K::Space),
@@ -1078,7 +1071,7 @@ pub fn key_of(code: u16) -> Key {
             (60, K::ShiftRight),
             (61, K::AltRight),
             (62, K::ControlRight),
-            (63, K::Fn),
+            // 63, Fn: blaze-vt's keys have no Fn (it sends nothing alone either way): left Unidentified.
             (64, K::F17),
             (65, K::NumpadDecimal),
             (67, K::NumpadMultiply),
@@ -1302,7 +1295,13 @@ pub fn columns(s: &str) -> usize {
 /// The text of the selection from screen row/column `s` to `e` (inclusive, reading order; negative rows are history),
 /// read a viewport at a time so it reaches into the scrollback. Rows join with newlines except where one soft-wraps;
 /// trailing blanks are trimmed. Leaves the viewport at the live screen.
-pub fn selection_text(term: &mut harness_vt::Term, (s, e): ((i64, u16), (i64, u16))) -> String {
+///
+/// # Errors
+/// The terminal's allocator refused a viewport's rows (the viewport is left at the live screen).
+pub fn selection_text(
+    term: &mut harness_vt::Term,
+    (s, e): ((i64, u16), (i64, u16)),
+) -> Result<String, harness_vt::TermError> {
     let rows = i64::from(term.size().1);
     let hist = i64::try_from(term.history()).unwrap_or(0);
     let (r0, r1) = (s.0.max(-hist), e.0.min(rows - 1));
@@ -1311,7 +1310,13 @@ pub fn selection_text(term: &mut harness_vt::Term, (s, e): ((i64, u16), (i64, u1
     while at <= r1 {
         term.set_scrollback(usize::try_from(-at).unwrap_or(0));
         let n = i64::try_from(term.scrollback()).unwrap_or(0);
-        let (vrows, _) = term.rows();
+        let (vrows, _) = match term.rows() {
+            Ok(read) => read,
+            Err(e) => {
+                term.set_scrollback(0);
+                return Err(e);
+            }
+        };
         let (v0, v1) = (at + n, (r1 + n).min(rows - 1));
         if v0 < 0 || v0 > v1 {
             break;
@@ -1328,7 +1333,7 @@ pub fn selection_text(term: &mut harness_vt::Term, (s, e): ((i64, u16), (i64, u1
             let mut line = String::new();
             for c in row.cells.get(from..to.max(from)).unwrap_or_default() {
                 if !c.spacer {
-                    line.push_str(if c.text.is_empty() { " " } else { &c.text });
+                    line.push_str(if c.text.is_empty() { " " } else { c.text.as_str() });
                 }
             }
             if sr != r1 && row.wrapped {
@@ -1343,7 +1348,7 @@ pub fn selection_text(term: &mut harness_vt::Term, (s, e): ((i64, u16), (i64, u1
         at = v1 - n + 1;
     }
     term.set_scrollback(0);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -173,6 +173,16 @@ use bstd::{Cx, Io, entry::Error};
 
 use crate::phases::Phases;
 
+/// The variable `name` of the command's environment as read at its edge (rule 75): `None`
+/// when there is no environment grant or the variable is unset. A name that is no variable's,
+/// or an `Env` narrowed so it may not read it, is the error naming it, never read as unset
+/// (rule 3). The one reader of an edge variable (rule 30).
+pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result<Option<&'e str>, CliError> {
+    let Some(env) = env else { return Ok(None) };
+    let key = bstd::env::VarName::new(name).map_err(CliError::EnvName)?;
+    env.get(&key).map_err(CliError::EnvNotAllowed)
+}
+
 /// Why a command stopped: each names its thing (rule 19).
 #[derive(Debug)]
 pub enum CliError {
@@ -186,6 +196,11 @@ pub enum CliError {
     /// by name, never quietly ignored and never run on the old checker instead (rule 3).
     NotOnEngine { flag: &'static str, why: &'static str },
     Missing(Missing),
+    /// A variable name blaze reads at its edge is no variable's name ([`env_var`]).
+    EnvName(bstd::env::VarNameError),
+    /// The command's `Env` was narrowed to other variables and may not read this one
+    /// ([`env_var`]): a command's grant that misses a variable it reads, never read as unset.
+    EnvNotAllowed(bstd::env::NotAllowed),
     Path(PathError),
     Fs(FsError),
     Out(OutError),
@@ -199,6 +214,9 @@ pub enum CliError {
     Leaves(WireError),
     /// A file the outline cannot read: not UTF-8, or past 4 GiB.
     Text { what: &'static str },
+    /// `blaze-fact-shim` beside blaze is there but could not be read to digest it, while the
+    /// sweep followed a native build-script probe (sweep.rs): the OS's reason kept.
+    FactShim { kind: std::io::ErrorKind },
     /// SDK resolution failed while following a saved `cc-probe` read, preserving the full
     /// `SdkRefused` diagnostic (path, xcrun status, or underlying I/O error).
     Sdk(blaze_own::String<blaze_own::SharedAlloc<'static>>),
@@ -241,6 +259,9 @@ pub enum CliError {
     JournalHelper(journal_helper::HelperError),
     /// A settled input a task needed could not be read (work.rs, `payload`).
     Input { name: blaze_drive::Name, why: work::InputWhy },
+    /// A settled input read for the crate `krate` (its build script's run, say) could not be
+    /// read (work.rs `crate_payload`): the crate named beside the input (rule 19).
+    CrateInput { krate: &'static str, name: blaze_drive::Name, why: work::InputWhy },
     /// The toolchain's shelf, which gives the target's cfg to the dependency graph (graph.rs),
     /// could not be reached.
     Shelf(toolchain::ShelfError),
@@ -284,8 +305,18 @@ pub enum CliError {
 // `CliError` was 1200 bytes (wave-1119 t59: `Test` 1200, `OwnProcess` 1088, `Ran` 1040,
 // `Program` 1024). The large payloads are boxed in the process heap (`&'static Heap`, never
 // reset: the error outlives every request frame to `main`'s print), or kept in their own small
-// form ([`ManifestRefused`]). Next to shrink: `Input` (441) and `Store` (408).
+// form ([`ManifestRefused`]). Next to shrink: `CrateInput` (449), `Input` (433), `JournalHelper`
+// (408) and `Store` (400). The asserts after the first hold each payload that grew past it once
+// at its own type, so the next growth fails where its writer is editing: `Toolchain` was 1568
+// (a 1 KiB path inline) and `EngineCheck` 816 (`ListDiffers`'s 768-byte text) until 2026-11-28;
+// blaze-toolchain asserts `ToolchainError` (shelf.rs).
 const _: () = assert!(core::mem::size_of::<CliError>() <= 512);
+// By hand: `ListDiffers` is 88 (count 8; first: crate 24, fact 1, two values of 24 each, 80);
+// every other variant <= 96, so the enum is 96 to 104.
+const _: () = assert!(core::mem::size_of::<names::NamesError>() <= 128);
+// `NamesWorld` (`WorldRefused`: `WorldWhy::Make`'s `NamesError` 104 + tags, 112 to 120) is no
+// longer the largest; the rest are <= 216.
+const _: () = assert!(core::mem::size_of::<engine_check::EngineCheckError>() <= 256);
 const _: () = assert!(core::mem::size_of::<Result<engine_check::Checked, CliError>>() <= core::mem::size_of::<engine_check::Checked>() + 512);
 
 /// A program's manifest refused before it runs: blaze-ladder's `RunError::Manifest` words, the
@@ -326,6 +357,8 @@ impl fmt::Display for CliError {
             CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),
             CliError::Missing(missing) => write!(f, "{missing}"),
+            CliError::EnvName(error) => write!(f, "{error} (main.rs `env_var`)"),
+            CliError::EnvNotAllowed(error) => write!(f, "{error} (main.rs `env_var`)"),
             CliError::Path(error) => write!(f, "{error}"),
             CliError::Fs(error) => write!(f, "{error}"),
             CliError::Out(error) => write!(f, "{error}"),
@@ -333,6 +366,7 @@ impl fmt::Display for CliError {
             CliError::MacroFiles(error) => write!(f, "{error}"),
             CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of .blaze/v2/at), of this build's form, is malformed: {error}"),
             CliError::Text { what } => write!(f, "{what}"),
+            CliError::FactShim { kind } => write!(f, "cannot read blaze-fact-shim beside blaze while following a native build-script probe: {kind} (sweep.rs)"),
             CliError::Sdk(why) => write!(f, "{why}"),
             CliError::Program(error) => write!(f, "the program: {error}"),
             CliError::Ran { command, error } => write!(f, "blaze {command}: {error}"),
@@ -349,6 +383,7 @@ impl fmt::Display for CliError {
             CliError::Gc(error) => write!(f, "{error}"),
             CliError::JournalHelper(error) => write!(f, "{error}"),
             CliError::Input { name, why } => write!(f, "the input {name} a task needed could not be read: {why}"),
+            CliError::CrateInput { krate, name, why } => write!(f, "the input {name} the crate `{krate}` needed could not be read: {why}"),
             CliError::Shelf(error) => write!(f, "{error}"),
             CliError::Toolchain(error) => write!(f, "the pinned toolchain: {error}"),
             CliError::Panicked { command } => write!(f, "blaze {command} panicked (its message is above); what it had done is in .blaze/v2/profile.txt"),
@@ -444,9 +479,11 @@ struct Flags<'a> {
     /// `--names-oracle`: `check` decides every crate's names twice and compares them (D158 step
     /// 1, engine_names.rs `NamesOracle`).
     names_oracle: engine_names::NamesOracle,
-    /// `--driver=auto|ready|phases`: which driver `check` runs an edit on (D187; engine_ready_edit.rs
-    /// `Driver`). `auto` (the default) uses `ready` for eligible edits and falls back to `phases`.
-    driver: engine_ready_edit::Driver,
+    /// `--driver=ready|phases`: the driver `check` is forced to run an edit on (D187;
+    /// engine_ready_edit.rs `Driver`), an error when it cannot serve the edit. `None` (the
+    /// default): chosen once, up front, by engine_ready_edit.rs `choose_driver` and named on the
+    /// profile's `driver:` line.
+    driver: Option<engine_ready_edit::Driver>,
     /// `--block-scopes=bodies|modules` (D189 step 4, rule 78): whether a body's blocks are
     /// modules of the crate solve (`modules`, the default) or each body's own `BodyScope`
     /// (`bodies`). Step 4: `bodies` runs the whole-crate differential inside `--names-oracle`
@@ -478,7 +515,7 @@ impl<'a> Flags<'a> {
             release: false,
             standalone: false,
             names_oracle: engine_names::NamesOracle::Off,
-            driver: engine_ready_edit::Driver::Auto,
+            driver: None,
             block_scopes: blaze_scope::surface::BlockScopes::Modules,
         }
     }
@@ -617,7 +654,7 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
         flags.names_oracle = engine_names::NamesOracle::On;
     }
     for word in parsed.values("driver") {
-        flags.driver = engine_ready_edit::Driver::parse(word).ok_or(CliError::Usage("--driver is auto, ready or phases"))?;
+        flags.driver = Some(engine_ready_edit::Driver::parse(word).ok_or(CliError::Usage("--driver is ready or phases (unset, the driver is chosen from the edit)"))?);
     }
     for word in parsed.values("block-scopes") {
         flags.block_scopes = blaze_scope::surface::BlockScopes::parse(word).ok_or(CliError::Usage("--block-scopes is bodies or modules"))?;
@@ -772,6 +809,24 @@ fn telemetry_level(args: &bstd::args::Args) -> bstd::telemetry::Level {
     }
 }
 
+/// Why main.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A command's error, written on stderr as its answer.
+    SaidOnStderr,
+    /// A failed stderr write, met while saying an error that is returned instead.
+    ErrorReturned,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidOnStderr => "said-on-stderr: the error is written whole on stderr (`error: ` and its words) and the command exits `program::NOT_RUN`, its answer",
+            Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
+        }
+    }
+}
+
 /// The status: 0 for a check that passed; `blaze run`'s, the status its program's `main` ended with.
 fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     let heap = heap.root();
@@ -803,8 +858,20 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
         // never 1, which a program's `main` returning `Err` also exits with (std's
         // `process.rs`, `Termination for Result`). The line's form is bstd's exit path's.
         Err(error) if starts_a_program || matches!(error, CliError::Ran { .. }) => {
-            err.line(cx, format_args!("error: {error}")).map_err(|e| Error::from(CliError::Out(e)))?;
-            Ok(Status(program::NOT_RUN))
+            let said = err.line(cx, format_args!("error: {error}"));
+            match said {
+                // Said on stderr in bstd's form: the status is this error's answer.
+                Ok(()) => {
+                    bstd::error::ignored(error, Ignore::SaidOnStderr);
+                    Ok(Status(program::NOT_RUN))
+                }
+                // Stderr refused the line: the command's own error is returned whole, to the
+                // exit path, which names it (status 1) rather than the write that failed.
+                Err(unsaid) => {
+                    bstd::error::ignored(unsaid, Ignore::ErrorReturned);
+                    Err(Error::from(error))
+                }
+            }
         }
         other => other.map_err(Error::from),
     }
@@ -967,10 +1034,10 @@ pub(crate) const UNCHECKED_ITEMS: Status = Status(4);
 /// one, `blaze explain` all.
 const STATUSES: [(u8, &str); 5] = [
     (0, "check: every stage `check` is defined to run ran and found nothing (run: the program's own status); clean: each folder it printed was removed, or it printed \"nothing to remove\""),
-    (1, "check: an error was found, a task failed, or blaze itself failed (its message says which); run: the program's own status; clean: a folder was not blaze's, or the disk refused (named), and nothing after it was removed"),
+    (1, "check: an error was found, a task failed, or blaze itself failed (its message says which); run: the program's own status; test: a test failed or was not run, the check found errors, or the filters matched no test; clean: a folder was not blaze's, or the disk refused (named), and nothing after it was removed"),
     (3, "check: incomplete: the stages that ran found nothing, but a stage `check` is defined to run is not built yet or did not run whole (a body's borrow check refused, say); the closing line's \"NOT checked\" names which, and a note before it why; not a pass"),
     (4, "check: blaze could not check some items (each named by its cause in the \"not checked because ..\" lines, counted in \"the check is incomplete: blaze could not check N items\"); the code it did check had no error; not a pass"),
-    (125, "run and test: blaze did not start the program (the manifest, a finding, a build or the start failed; its message says which); no program returned it"),
+    (125, "run and test: blaze did not start the program (the manifest, a finding, a build or the start failed; its message says which); no program returned it; test: blaze stopped serving the suite (its own fault); the summary of outcomes so far is printed above"),
 ];
 
 fn explain(cx: &Cx, asked: Option<&str>, out: &Out) -> Result<Status, CliError> {
@@ -1326,7 +1393,10 @@ mod tests {
         let net = io.net();
         let mut ask = |mut shown| engine_check::check(&cx, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, opts(), &mut shown, &mut phases, &out, &err).map(|checked| (checked, shown));
         let (checked, shown) = match fix {
-            None => ask(shown).unwrap_or_else(|error| panic!("the check answers: {error:?}")),
+            None => match ask(shown) {
+                Ok(answered) => answered,
+                Err(error) => panic!("the check answers: {error:?}"),
+            },
             Some(selectors) => match fix_then_check::<W, engine_check::Checked>(&cx, &root, selectors, (blaze_report::frame::Caps::LINES, view, at.shown), frame, &out, &mut ask) {
                 Ok(Fixed::Checked(checked, shown)) => (checked, shown),
                 // As `serve` answers a refusal: status 1, nothing written, no second check.
@@ -1947,12 +2017,15 @@ mod tests {
         assert_eq!(parsed.program, ["--open"]);
 
         let open_check = args_of(&["blaze", "check", "--open"]);
-        assert!(
-            matches!(flags(&open_check), Err(CliError::Usage(_) | CliError::UsageText(_))),
-            "check refuses --open directly via BLAZE_APP"
-        );
+        match flags(&open_check) {
+            Err(CliError::Usage(_) | CliError::UsageText(_)) => {}
+            other => panic!("check refuses --open directly via BLAZE_APP, not {:?}", other.map(|flags| flags.open)),
+        }
         let manual_open = Flags { open: OpenExplore::Open, ..Flags::empty() };
-        assert!(matches!(check_command::refuse_not_taken(&manual_open), Err(CliError::Usage(_))));
+        match check_command::refuse_not_taken(&manual_open) {
+            Err(CliError::Usage(_)) => {}
+            other => panic!("a manual --open is refused as usage, not {other:?}"),
+        }
     }
 
     /// `blaze-cli-spec::blaze_app::BLAZE_APP` is the single source of truth for help, `export -> build`
@@ -1984,14 +2057,14 @@ mod tests {
         assert_eq!(parsed.fix, Some((3, 5)));
         assert_eq!(parsed.view, Some(View::Json));
         assert_eq!(parsed.color, Choice::Never);
-        assert_eq!(parsed.driver, engine_ready_edit::Driver::Ready);
+        assert_eq!(parsed.driver, Some(engine_ready_edit::Driver::Ready));
         assert_eq!(parsed.names_oracle, engine_names::NamesOracle::Blocks);
 
         let export = args_of(&["blaze", "export"]);
-        assert!(
-            matches!(flags(&export), Err(CliError::NoSuchCommand { command: "export", instead }) if instead.contains("blaze build")),
-            "export maps to NoSuchCommand pointing to blaze build"
-        );
+        match flags(&export) {
+            Err(CliError::NoSuchCommand { command: "export", instead }) if instead.contains("blaze build") => {}
+            other => panic!("export maps to NoSuchCommand pointing to blaze build, not {:?}", other.map(|flags| flags.dir)),
+        }
 
         let io = Io::simulated(SimWorld::new(2, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");

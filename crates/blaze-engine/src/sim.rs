@@ -3,10 +3,10 @@
 //! failing body now and then and records made inline; each request's answer is held to a fresh
 //! build of the same text and scope, and what it entered to the floor.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::string::String;
+use ::alloc::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};
@@ -668,8 +668,9 @@ impl History {
             oracle(read, || format!("request {serial}: the made record {name:?} is kept and no row reads it"))?;
         }
         // Prints: the scope's findings alone (invariant 6).
-        let here_prints: StdVec<(Name, u32)> = ours.answer.prints(&scope, alloc().local()).iter().copied().collect();
-        let there_prints: StdVec<(Name, u32)> = fresh.answer.prints(&scope, alloc().local()).iter().copied().collect();
+        let prints_broke = |which: &str, e: crate::LastError| Broke::Oracle(format!("request {serial}: the {which} answer's prints did not read: {e}"));
+        let here_prints: StdVec<(Name, u32)> = ours.answer.prints(&scope, alloc().local()).map_err(|e| prints_broke("kept", e))?.iter().copied().collect();
+        let there_prints: StdVec<(Name, u32)> = fresh.answer.prints(&scope, alloc().local()).map_err(|e| prints_broke("fresh", e))?.iter().copied().collect();
         oracle(here_prints == there_prints, || format!("request {serial}: prints {here_prints:?}, fresh {there_prints:?}"))?;
         // Entries equal results, and what was entered is the floor: a task the scope runs whose
         // key moved, that had no row, or a cell of whose read moved since its row.

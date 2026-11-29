@@ -8,7 +8,7 @@
 //! Safe code: the typed store, the value's layout and the handle's pointer are
 //! [`crate::typed`]'s.
 
-use std::{
+use core::{
     fmt::{self, Debug},
     hash::{Hash, Hasher},
     marker::PhantomData,

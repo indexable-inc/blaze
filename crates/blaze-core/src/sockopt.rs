@@ -430,7 +430,7 @@ impl fmt::Display for Unavailable {
     }
 }
 
-impl std::error::Error for Unavailable {}
+impl core::error::Error for Unavailable {}
 
 /// The options asked [`Ask::WhereAvailable`] that the platform lacks, and so were not set.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]

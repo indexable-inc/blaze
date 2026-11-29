@@ -261,7 +261,7 @@ impl<'t, 'a> PinsFile<'t, 'a> {
             let mut hex = [0u8; 64];
             let digest = match &row.digest {
                 Pinned::Pending => PENDING,
-                Pinned::Is(digest) => hex_of(digest, &mut hex),
+                Pinned::Is(digest) => blaze_hex::encode_array_str(digest, &mut hex),
             };
             let size = match row.size {
                 Pinned::Pending => Event::Text(plain(PENDING)),
@@ -300,34 +300,6 @@ fn put(w: &mut Writer<'_, Alloc<'_>, Alloc<'_>>, events: &[Event<'_>]) -> Result
     Ok(())
 }
 
-/// `digest` as 64 lower-case hex digits, in `buf`.
-pub(crate) fn hex_of<'b>(digest: &[u8; 32], buf: &'b mut [u8; 64]) -> &'b str {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for (at, byte) in digest.iter().enumerate() {
-        buf[2 * at] = DIGITS[usize::from(byte >> 4)];
-        buf[2 * at + 1] = DIGITS[usize::from(byte & 0xf)];
-    }
-    // Hex digits are ASCII.
-    core::str::from_utf8(buf).unwrap_or_default()
-}
-
-/// 64 lower-case hex digits as 32 bytes.
-fn hex32(text: &str) -> Option<[u8; 32]> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let digit = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0u8; 32];
-    for (at, byte) in out.iter_mut().enumerate() {
-        *byte = (digit(bytes[2 * at])? << 4) | digit(bytes[2 * at + 1])?;
-    }
-    Some(out)
-}
 
 /// A program's, group's or archive's name: `[A-Za-z0-9._+-]`, not `.` or `..`, at most
 /// [`MOST_NAME`] bytes. A group's is lower-case words (`[a-z_]`).
@@ -507,7 +479,7 @@ impl<'t, 'a> Parse<'t, 'a> {
                     digest_at = self.at;
                     digest = match text {
                         PENDING => Pinned::Pending,
-                        hex => Pinned::Is(hex32(hex).ok_or_else(|| self.error(hex, PinsWhy::Digest))?),
+                        hex => Pinned::Is(blaze_hex::decode_lower_array::<32>(hex.as_bytes()).ok().ok_or_else(|| self.error(hex, PinsWhy::Digest))?),
                     };
                 }
                 "size" => {

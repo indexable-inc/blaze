@@ -10,7 +10,7 @@
 //! A host with neither has no boot fact: a typed [`NoBoot`] naming what was read, never a
 //! made-up one (a boot that compared equal across a reboot would trust what a power cut tore).
 
-use std::fmt;
+use core::fmt;
 
 /// 16 bytes naming the boot the process runs in: equal within one boot, different across two.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -30,7 +30,7 @@ impl fmt::Display for NoBoot {
     }
 }
 
-impl std::error::Error for NoBoot {}
+impl core::error::Error for NoBoot {}
 
 /// A UUID's text (`8-4-4-4-12` hex digits, either case, a trailing newline or NUL allowed) as
 /// its 16 bytes.
@@ -52,11 +52,8 @@ pub(crate) fn parse_uuid(source: &'static str, text: &[u8]) -> Result<Boot, NoBo
             }
             continue;
         }
-        let digit = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return Err(refuse("not a hex digit")),
+        let Some(digit) = blaze_hex::nibble(c) else {
+            return Err(refuse("not a hex digit"));
         };
         bytes[nibbles / 2] |= digit << if nibbles % 2 == 0 { 4 } else { 0 };
         nibbles += 1;
@@ -66,25 +63,20 @@ pub(crate) fn parse_uuid(source: &'static str, text: &[u8]) -> Result<Boot, NoBo
 
 /// The running machine's boot, read once by a native driver as it is made.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "one sysctlbyname call into a buffer of its stated length")]
 pub(crate) fn system() -> Result<Boot, NoBoot> {
+    use blaze_sys::{Errno, posix::thread::sysctl_bytes};
     const SOURCE: &str = "sysctl kern.bootsessionuuid";
-    let mut buf = [0u8; 64];
-    let mut len = buf.len();
-    // SAFETY: the name is NUL-terminated; `buf` is writable for `len` bytes, and the kernel
-    // writes at most `len` and sets `len` to what it wrote; no new value is given.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.bootsessionuuid".as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
+    let refused = |errno: Errno| NoBoot {
+        source: SOURCE,
+        why: std::io::Error::from_raw_os_error(i32::from(errno.raw())).to_string(),
     };
-    if rc != 0 {
-        return Err(NoBoot { source: SOURCE, why: std::io::Error::last_os_error().to_string() });
-    }
+    let mut buf = [0u8; 64];
+    let len = match sysctl_bytes(c"kern.bootsessionuuid", &mut buf) {
+        Ok(Some(len)) => len,
+        // No such name on this macOS: the `ENOENT` the call answered.
+        Ok(None) => return Err(refused(Errno::NoEnt)),
+        Err(errno) => return Err(refused(errno)),
+    };
     parse_uuid(SOURCE, &buf[..len.min(buf.len())])
 }
 

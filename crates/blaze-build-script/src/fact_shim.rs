@@ -104,7 +104,7 @@ impl core::fmt::Display for ShimError {
 }
 
 const PROBES_HEAD: &[u8] = b"blaze fact probes 1\n";
-const METADATA_HEAD: &[u8] = b"blaze fact metadata 1\n";
+const METADATA_HEAD: &[u8] = b"blaze fact metadata 2\n";
 const NO_METADATA: &[u8] = b"blaze fact metadata none\n";
 
 /// Precomputed Cargo format-1 `cargo metadata` answers staged for one native build-script run so
@@ -116,9 +116,22 @@ pub struct MetadataSnapshot<'a> {
     pub package_dir: &'a str,
     pub target: &'a str,
     pub host: &'a str,
+    /// NUL-separated sorted list of enabled feature names on the focal package's unit in the
+    /// resolved graph so `--features` and `--no-default-features` are checked against what this
+    /// snapshot actually represents (Rule 3).
+    pub enabled_features: &'a str,
+    /// Whether every feature declared by the focal package's manifest is enabled in this snapshot
+    /// (required to answer `--all-features` honestly when `--no-deps` is not set).
+    pub all_features_enabled: bool,
     pub full_json: &'a str,
     pub no_deps_json: &'a str,
     pub digest: ContentId,
+}
+
+impl MetadataSnapshot<'_> {
+    fn has_feature(&self, name: &str) -> bool {
+        !name.is_empty() && self.enabled_features.split('\0').any(|f| f == name)
+    }
 }
 
 fn push_len_str(s: &str, out: &mut AVec<'_, u8>) {
@@ -148,10 +161,12 @@ pub fn encode_metadata(meta: Option<&MetadataSnapshot<'_>>, out: &mut AVec<'_, u
     };
     out.extend_from_slice(METADATA_HEAD);
     out.extend_from_slice(&meta.digest.0);
+    out.push(u8::from(meta.all_features_enabled));
     push_len_str(meta.manifest_path, out);
     push_len_str(meta.package_dir, out);
     push_len_str(meta.target, out);
     push_len_str(meta.host, out);
+    push_len_str(meta.enabled_features, out);
     push_len_str(meta.full_json, out);
     push_len_str(meta.no_deps_json, out);
 }
@@ -163,11 +178,17 @@ pub fn decode_metadata<'b>(bytes: &'b [u8]) -> Result<Option<MetadataSnapshot<'b
     }
     let mut rest = bytes.strip_prefix(METADATA_HEAD).ok_or(ShimError::Metadata)?;
     let digest: [u8; 32] = rest.get(..32).and_then(|s| s.try_into().ok()).ok_or(ShimError::Metadata)?;
-    rest = rest.get(32..).ok_or(ShimError::Metadata)?;
+    let all_features_enabled = match rest.get(32).copied() {
+        Some(0) => false,
+        Some(1) => true,
+        _ => return Err(ShimError::Metadata),
+    };
+    rest = rest.get(33..).ok_or(ShimError::Metadata)?;
     let manifest_path = read_len_str(&mut rest)?;
     let package_dir = read_len_str(&mut rest)?;
     let target = read_len_str(&mut rest)?;
     let host = read_len_str(&mut rest)?;
+    let enabled_features = read_len_str(&mut rest)?;
     let full_json = read_len_str(&mut rest)?;
     let no_deps_json = read_len_str(&mut rest)?;
     if !rest.is_empty() {
@@ -178,6 +199,8 @@ pub fn decode_metadata<'b>(bytes: &'b [u8]) -> Result<Option<MetadataSnapshot<'b
         package_dir,
         target,
         host,
+        enabled_features,
+        all_features_enabled,
         full_json,
         no_deps_json,
         digest: ContentId(digest),
@@ -244,6 +267,29 @@ pub fn ask_cargo_metadata<'a>(
         }
     }
     if !ask.no_deps {
+        if ask.features.all && !meta.all_features_enabled {
+            return refuse(
+                format_args!("`--all-features` was requested, but the staged unit graph does not have all package features enabled"),
+                raw_subject,
+            );
+        }
+        if ask.features.no_default
+            && meta.has_feature("default")
+            && !ask.features.listed.iter().any(|f| *f == "default")
+        {
+            return refuse(
+                format_args!("`--no-default-features` was requested, but the staged unit graph has `default` enabled"),
+                raw_subject,
+            );
+        }
+        for feat in ask.features.listed.iter() {
+            if !meta.has_feature(feat) {
+                return refuse(
+                    format_args!("`--features {feat}` is not enabled in the staged unit graph"),
+                    raw_subject,
+                );
+            }
+        }
         for platform in ask.platforms.iter() {
             if *platform != meta.target && *platform != meta.host {
                 return refuse(
@@ -833,6 +879,8 @@ mod tests {
             package_dir: "/work/pkg",
             target: "aarch64-unknown-linux-gnu",
             host: "aarch64-unknown-linux-gnu",
+            enabled_features: "default\0extra",
+            all_features_enabled: true,
             full_json: r#"{"packages":[{"name":"hegeltest-c"}],"version":1,"workspace_root":"/work/pkg"}"#,
             no_deps_json: r#"{"packages":[{"name":"hegeltest-c"}],"resolve":null,"version":1,"workspace_root":"/work/pkg"}"#,
             digest: blaze_ids::ContentId([0x42; 32]),
@@ -845,7 +893,7 @@ mod tests {
         super::encode_metadata(None, &mut none_encoded);
         assert_eq!(super::decode_metadata(none_encoded.as_slice()), Ok(None));
 
-        // 1. Exact cbindgen invocation: returns full JSON with exit 0 and logs `cargo-metadata\n<hex>`.
+        // 1. Exact cbindgen invocation when all features are enabled: returns full JSON with exit 0.
         let cbindgen = super::ask_cargo_metadata(
             &["metadata", "--all-features", "--format-version", "1", "--manifest-path", "/work/pkg/Cargo.toml"],
             "/work/pkg",
@@ -856,7 +904,15 @@ mod tests {
         assert_eq!(cbindgen.stdout.as_str().trim_end(), snapshot.full_json);
         assert!(cbindgen.subject.as_str().starts_with(super::CARGO_METADATA_PREFIX), "{}", cbindgen.subject.as_str());
 
-        // 2. Relative `--manifest-path Cargo.toml`, `--no-deps`, and matching `--filter-platform`.
+        // 2. Matching `--features extra`, relative `--manifest-path Cargo.toml`, `--no-deps`, and matching `--filter-platform`.
+        let feat_ok = super::ask_cargo_metadata(
+            &["metadata", "--features", "extra", "--format-version", "1", "--manifest-path", "Cargo.toml"],
+            "/work/pkg",
+            Some(&snapshot),
+            alloc,
+        );
+        assert_eq!((feat_ok.code, feat_ok.answered), (0, true));
+
         let no_deps = super::ask_cargo_metadata(
             &["metadata", "--no-deps", "--format-version=1", "--manifest-path", "Cargo.toml"],
             "/work/pkg",
@@ -879,7 +935,53 @@ mod tests {
         assert_eq!((bare.code, bare.answered), (0, true));
         assert!(bare.stderr.as_str().contains("--format-version"), "{}", bare.stderr.as_str());
 
-        // 4. Negative controls: unknown flags, bad format version, wrong manifest path, foreign
+        // 4. Feature-selection honesty: unrepresented `--features`, `--no-default-features` when
+        //    `default` is enabled, or `--all-features` when `all_features_enabled == false` MUST
+        //    be refused loudly with exit 127 instead of returning an incomplete graph (Rule 3).
+        let partial = super::MetadataSnapshot { all_features_enabled: false, ..snapshot };
+        let refused_all = super::ask_cargo_metadata(
+            &["metadata", "--all-features", "--format-version", "1"],
+            "/work/pkg",
+            Some(&partial),
+            alloc,
+        );
+        assert_eq!((refused_all.code, refused_all.answered), (REFUSED_CODE, false));
+        // `--no-deps` ignores dependency feature resolution so `--all-features --no-deps` is still valid.
+        let ok_all_nodeps = super::ask_cargo_metadata(
+            &["metadata", "--all-features", "--no-deps", "--format-version", "1"],
+            "/work/pkg",
+            Some(&partial),
+            alloc,
+        );
+        assert_eq!((ok_all_nodeps.code, ok_all_nodeps.answered), (0, true));
+
+        let refused_missing_feat = super::ask_cargo_metadata(
+            &["metadata", "--features", "unenabled", "--format-version", "1"],
+            "/work/pkg",
+            Some(&snapshot),
+            alloc,
+        );
+        assert_eq!((refused_missing_feat.code, refused_missing_feat.answered), (REFUSED_CODE, false));
+
+        let refused_no_default = super::ask_cargo_metadata(
+            &["metadata", "--no-default-features", "--format-version", "1"],
+            "/work/pkg",
+            Some(&snapshot),
+            alloc,
+        );
+        assert_eq!((refused_no_default.code, refused_no_default.answered), (REFUSED_CODE, false));
+
+        // Control: `--no-default-features` succeeds when `default` is not enabled in the snapshot.
+        let no_default_snap = super::MetadataSnapshot { enabled_features: "extra", all_features_enabled: false, ..snapshot };
+        let ok_no_default = super::ask_cargo_metadata(
+            &["metadata", "--no-default-features", "--features", "extra", "--format-version", "1"],
+            "/work/pkg",
+            Some(&no_default_snap),
+            alloc,
+        );
+        assert_eq!((ok_no_default.code, ok_no_default.answered), (0, true));
+
+        // 5. Negative controls: unknown flags, bad format version, wrong manifest path, foreign
         //    platform, and missing metadata snapshot MUST be refused with exit 127.
         for bad_args in [
             &["metadata", "--config", "net.offline=true"][..],

@@ -87,6 +87,10 @@ mod tests {
             vec![format!("not checked because a lock failed: 1 {body} task(s)"), format!("not checked because the crates' inputs failed: 3 {body} task(s)")]
         );
         // Words of another form are refused, never counted.
-        assert!(keep(&mut kept, Kind::BodyCheck, b"a\x1fb").is_err());
+        match keep(&mut kept, Kind::BodyCheck, b"a\x1fb") {
+            Err(crate::CliError::Text { .. }) => {}
+            Err(other) => panic!("words of another form were refused otherwise: {other}"),
+            Ok(()) => panic!("words of another form were counted"),
+        }
     }
 }

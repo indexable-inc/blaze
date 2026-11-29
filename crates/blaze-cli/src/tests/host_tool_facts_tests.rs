@@ -431,7 +431,8 @@ exit 1
         let rejected = admit_reads(&old.reads, RanAs::Native, &setting, None, ReadsPlant::None, None, &mut cells, alloc).unwrap_err();
         assert_eq!(rejected.first_rejected().1, SUBJECT);
 
-        let hex: std::string::String = read.digest.unwrap().0.iter().map(|byte| format!("{byte:02x}")).collect();
+        let digest = read.digest.unwrap();
+        let hex = blaze_hex::Hex(&digest.0);
         fs::write(&log, format!("apkg-config-reply-v1\n{hex}\n{SUBJECT}\0")).unwrap();
         let receipt = native_facts::reads(&run, Some(&pins), alloc).unwrap();
         cells.clear();

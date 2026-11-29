@@ -1,7 +1,7 @@
 // Follows `src/tools/rustfmt/src/expr.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use std::borrow::Cow;
-use std::cmp::min;
+use core::cmp::min;
 
 use crate::ast::token::{Delimiter, Lit, LitKind};
 use crate::ast::{self, ForLoopKind, MatchKind, token};
@@ -133,7 +133,7 @@ pub(crate) fn format_expr(
             rewrite_call(
                 context,
                 "move",
-                std::slice::from_ref(subexpr),
+                core::slice::from_ref(subexpr),
                 inner_span,
                 shape,
             )

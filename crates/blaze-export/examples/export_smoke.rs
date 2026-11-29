@@ -11,9 +11,11 @@
 //! accept (the facts `macho.rs` marks "to verify"); on Linux arm64, that `ld.so` takes the ELF.
 //!
 //! An example is the edge, a driver: it names the process clock, the file system and the
-//! process launcher through `std`, because bstd has no public call yet that starts a child and
-//! waits for it with a deadline (blaze-core's `Effect::Spawn` needs a driver loop). The library
-//! it drives is sans-IO.
+//! process launcher through `std`. bstd starts a child and waits for it by a deadline
+//! (`Host::spawner`, `Spawner::start_linked`, `Linked::wait_until`), but it cannot yet set a
+//! written file's execute bit nor say a granted folder's path on the host for the child's
+//! `program`, so the move to `#[bstd::main]` waits on those two. The library it drives is
+//! sans-IO.
 
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -47,11 +49,14 @@ fn rec<'a>(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &st
     out
 }
 
-fn host() -> Option<Platform> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Some(Platform::MacosArm64),
-        ("linux", "aarch64") => Some(Platform::LinuxArm64),
-        _ => None,
+/// The platform this example was built for (it runs where it was built).
+const fn host() -> Option<Platform> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(Platform::MacosArm64)
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some(Platform::LinuxArm64)
+    } else {
+        None
     }
 }
 

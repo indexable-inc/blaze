@@ -22,7 +22,7 @@ const ROUNDS: usize = 16;
 
 const LONG: Duration = Duration::from_secs(60);
 
-fn message(panic: &(dyn std::any::Any + Send)) -> String {
+fn message(panic: &(dyn core::any::Any + Send)) -> String {
     panic
         .downcast_ref::<String>()
         .cloned()

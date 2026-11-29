@@ -1,0 +1,40 @@
+# tools/homes.txt: the one home of each shared concept (rule 30, one-concept-one-home).
+# Before writing a helper (an encoder, a hash, a matcher, a parser), look here: if its concept
+# has a row, call that home; if the home lacks a form you need, add the form there. A new home
+# adds its row. Held by scripts homes '{"command":"homes-check"}'.
+# Rows: <concept> TAB <crate dir> TAB <path::item or module>, sorted by concept, one per concept.
+aarch64 words	crates/blaze-code	blaze_code::a64
+arena collections (no stored allocator)	crates/blaze-own	blaze_own::FrameVec
+arena hash map and set (no stored allocator)	crates/blaze-hash	blaze_hash::FrameMap
+base64	crates/blaze-base64	blaze_base64::Engine
+blake3	crates/blaze-blake3	blaze_blake3::hash
+bzip2 (decode)	crates/blaze-bzip2	blaze_bzip2::Decoder
+cbor	crates/blaze-cbor	blaze_cbor
+cli parsing (binaries)	crates/blaze-std	bstd::cli
+cli parsing (blaze itself)	crates/blaze-cli-spec	blaze_cli_spec::app
+deflate, gzip, crc32, adler32	crates/blaze-deflate	blaze_deflate
+diff and patch	crates/blaze-std	bstd::diff
+fnv-1a	crates/blaze-hash	blaze_hash::fnv
+glob (cargo workspace.members)	crates/blaze-glob	blaze_glob::Pattern
+glob (path segments: gitignore, declared files)	crates/blaze-glob	blaze_glob::path::PathPattern
+hex	crates/blaze-hex	blaze_hex
+integer casts	crates/blaze-int	blaze_int::Int
+json	crates/blaze-json	blaze_json
+json string escaping	crates/blaze-text	blaze_text::escape::json
+key encoding (KeyPart, KeyWriter)	crates/blaze-ids	blaze_ids::key
+leb128	crates/blaze-leb128	blaze_leb128
+memchr	crates/blaze-memchr	blaze_memchr::memchr
+memo (claimed, published, shared)	crates/blaze-std	bstd::sync::Memo
+phf	crates/blaze-phf	blaze_phf::Phf
+query answer (have / absent / need)	crates/blaze-query	blaze_query::Answer
+radix sort	crates/blaze-radix	blaze_radix::Radix
+semver	crates/blaze-semver	blaze_semver::Version
+sha-1	crates/blaze-sha1	blaze_sha1
+sha-256	crates/blaze-sha256	blaze_sha256
+tar	crates/blaze-tar	blaze_tar
+text formatting (Show, Writes, debug)	crates/blaze-text	blaze_text
+text size and ranges	crates/blaze-text-size	blaze_text_size::TextRange
+toml	crates/blaze-toml	blaze_toml::Document
+unicode tables	crates/blaze-unicode	blaze_unicode
+url	crates/blaze-url	blaze_url::Url
+zstd	crates/blaze-zstd	blaze_zstd

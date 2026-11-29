@@ -75,7 +75,7 @@ const OUTBOX_COMPACT_AT: usize = 64 * 1024;
 const HANDSHAKE_LEN: usize = 12;
 
 use crate::launcher_stub::{
-    ReadFileError, STUB_SLOT_SIZE, encode_hex, find_stub_slot, patch_stub_slot, read_file_bytes,
+    ReadFileError, STUB_SLOT_SIZE, find_stub_slot, patch_stub_slot, read_file_bytes,
     resign_macho_after_patch,
 };
 #[cfg(test)]
@@ -132,6 +132,38 @@ pub(crate) enum BinServeWhy {
     Parent(ParentError),
     Protocol(&'static str),
     ListenerPoll(Errno),
+    /// The binary's code could not be made for an earlier test ([`BinServeWhy::spoils_binary`]):
+    /// this peer is refused at its handshake, and nothing is made for it again (no retry, rule 3).
+    Unservable,
+}
+
+impl BinServeWhy {
+    /// Whose the failure is (blaze-ladder scope.rs's rule): a refusal of the binary's code or a
+    /// bound one peer passed is the spawning test's NOT RUN (rule 20); the listener's kernel
+    /// error and a fault of the store, the wire or the parent's invariants stop the suite.
+    pub(crate) fn scope(&self) -> blaze_ladder::scope::Scope {
+        use blaze_ladder::scope::Scope;
+        match self {
+            BinServeWhy::Parent(err) => err.scope(),
+            BinServeWhy::Protocol(_) | BinServeWhy::Unservable => Scope::One,
+            BinServeWhy::ListenerPoll(_) => Scope::Suite,
+        }
+    }
+
+    /// Whether the binary's own code could not be made: every later peer of the same binary is
+    /// refused ([`BinServeWhy::Unservable`]) rather than made again. A bound one peer passed
+    /// (`Protocol`) spoils that peer only.
+    pub(crate) fn spoils_binary(&self) -> bool {
+        matches!(self, BinServeWhy::Parent(err) if err.scope() == blaze_ladder::scope::Scope::One)
+    }
+}
+
+impl BinServeError {
+    /// The spawning test's NOT RUN, not the suite's stop: an owner is named and the failure is
+    /// one test's ([`BinServeWhy::scope`]).
+    pub(crate) fn is_tests(&self) -> bool {
+        self.owner.is_some() && self.why.scope() == blaze_ladder::scope::Scope::One
+    }
 }
 
 impl fmt::Display for BinServeError {
@@ -140,6 +172,11 @@ impl fmt::Display for BinServeError {
             BinServeWhy::Parent(err) => write!(f, "binary `{}/{}` code serving failed: {err}", self.package, self.bin),
             BinServeWhy::Protocol(msg) => write!(f, "binary `{}/{}` protocol limit exceeded: {msg}", self.package, self.bin),
             BinServeWhy::ListenerPoll(errno) => write!(f, "binary server listener poll failed: {errno}"),
+            BinServeWhy::Unservable => write!(
+                f,
+                "binary `{}/{}` could not be served: its code could not be made for an earlier test, whose NOT RUN line says why; it is not made again",
+                self.package, self.bin
+            ),
         }
     }
 }
@@ -190,16 +227,42 @@ struct PrivateSocketDir {
 
 impl Drop for PrivateSocketDir {
     fn drop(&mut self) {
-        use blaze_sys::posix::io::CWD;
-        use blaze_sys::posix::proc::{Unlink, unlink_at};
-        let _ = with_cstr(self.socket.as_str(), self.tables, |c| {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::File);
-            Ok(())
-        });
-        let _ = with_cstr(self.dir.as_str(), self.tables, |c| {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::Dir);
-            Ok(())
-        });
+        use blaze_sys::posix::proc::Unlink;
+        remove_in_cleanup(self.socket.as_str(), Unlink::File, self.tables);
+        remove_in_cleanup(self.dir.as_str(), Unlink::Dir, self.tables);
+    }
+}
+
+/// Why test_bins.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A private `/tmp/bzb-<nonce>` path held by a cleanup guard could not be made a C string:
+    /// the guard's drop has no caller to give it to, and the path was made by this file and
+    /// opened through the same conversion, so it cannot fail here unless it already failed there.
+    CleanupPath,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::CleanupPath => "cleanup-path: a cleanup guard's own /tmp/bzb path could not be made a C string in its drop, which has no caller; the same conversion made the path",
+        }
+    }
+}
+
+/// Removes `path` (a file or an empty directory, `how`) from a cleanup guard's drop: best effort,
+/// as a drop has no caller to give a failure to. The kernel's refusal is lost the same way: a
+/// stale `/tmp/bzb-<nonce>` entry is named by its nonce and harms no later run.
+fn remove_in_cleanup(path: &str, how: blaze_sys::posix::proc::Unlink, tables: Alloc<'static>) {
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::unlink_at;
+    let removed = with_cstr(path, tables, |c| {
+        let _ = unlink_at(CWD, blaze_sys::Path::new(c), how);
+        Ok(())
+    });
+    match removed {
+        Ok(()) => {}
+        Err(why) => bstd::error::ignored(why, Ignore::CleanupPath),
     }
 }
 
@@ -222,24 +285,14 @@ impl PrivateBinsDir {
 
 impl Drop for PrivateBinsDir {
     fn drop(&mut self) {
-        use blaze_sys::posix::io::CWD;
-        use blaze_sys::posix::proc::{Unlink, unlink_at};
+        use blaze_sys::posix::proc::Unlink;
         for file in self.files.iter().rev() {
-            let _ = with_cstr(file.as_str(), self.tables, |c| {
-                let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::File);
-                Ok(())
-            });
+            remove_in_cleanup(file.as_str(), Unlink::File, self.tables);
         }
         for pkg in self.pkg_dirs.iter().rev() {
-            let _ = with_cstr(pkg.as_str(), self.tables, |c| {
-                let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::Dir);
-                Ok(())
-            });
+            remove_in_cleanup(pkg.as_str(), Unlink::Dir, self.tables);
         }
-        let _ = with_cstr(self.dir.as_str(), self.tables, |c| {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::Dir);
-            Ok(())
-        });
+        remove_in_cleanup(self.dir.as_str(), Unlink::Dir, self.tables);
     }
 }
 
@@ -372,6 +425,9 @@ struct BinProtocol<'a, S, T> {
     max_outbox: usize,
     conns: AVec<'a, PeerConn<'a, S, T>>,
     evidence: AVec<'a, OwnerEvidence<'a>>,
+    /// The binaries whose code could not be made ([`BinServeWhy::spoils_binary`]), each once:
+    /// a later peer of one is refused at its handshake, never served again (no retry).
+    unservable: AVec<'a, usize>,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 }
@@ -391,6 +447,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
             max_outbox,
             conns: Vec::new_in(alloc),
             evidence: Vec::new_in(alloc),
+            unservable: Vec::new_in(alloc),
             tables,
             alloc,
         }
@@ -533,6 +590,16 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                 if owner_suite != u32::MAX && owner_row != u32::MAX {
                     conn.owner = Some((owner_suite, owner_row));
                 }
+                if self.unservable.contains(&id) {
+                    conn.dead = true;
+                    let (pkg, bin) = backend.bin_names(id);
+                    return Err(BinServeError {
+                        owner: conn.owner,
+                        package: owned_text(pkg, tables),
+                        bin: owned_text(bin, tables),
+                        why: BinServeWhy::Unservable,
+                    });
+                }
                 let session = match backend.on_handshake(
                     id,
                     conn.owner,
@@ -544,6 +611,9 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     Ok(s) => s,
                     Err(err) => {
                         conn.dead = true;
+                        if err.why.spoils_binary() && !self.unservable.contains(&id) {
+                            self.unservable.push(id);
+                        }
                         return Err(err);
                     }
                 };
@@ -585,6 +655,18 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
             && !conn.inbox.is_empty()
             && let (Some(bin_id), Some(session)) = (conn.bin_id, conn.session.as_mut())
         {
+            // A peer that shook hands before its binary's code failed for another test is not
+            // served again either: the binary is diagnosed once, never made again (rule 3).
+            if self.unservable.contains(&bin_id) {
+                conn.dead = true;
+                let (pkg, bin) = backend.bin_names(bin_id);
+                return Err(BinServeError {
+                    owner: conn.owner,
+                    package: owned_text(pkg, tables),
+                    bin: owned_text(bin, tables),
+                    why: BinServeWhy::Unservable,
+                });
+            }
             loop {
                 match backend.serve_frame(
                     bin_id,
@@ -619,6 +701,9 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     }
                     Err(err) => {
                         conn.dead = true;
+                        if err.why.spoils_binary() && !self.unservable.contains(&bin_id) {
+                            self.unservable.push(bin_id);
+                        }
                         return Err(err);
                     }
                 }
@@ -904,6 +989,10 @@ pub(crate) struct BinServer<'a, 'h> {
     natives: AVec<'a, crate::engine_native::NativeSend<'a>>,
     proto: BinProtocol<'a, RealSession<'a>, blaze_sys::posix::io::OwnedFd>,
     pollfds: AVec<'a, blaze_sys::posix::io::PollFd>,
+    /// Failures [`BinServer::pump`] met that are one test's ([`BinServeError::is_tests`]), in the
+    /// order met: each peer is already dead; the caller drains them ([`BinServer::not_served`])
+    /// and gives each owner its NOT RUN while every other peer goes on being served.
+    not_served: AVec<'a, BinServeError>,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 }
@@ -933,11 +1022,12 @@ impl<'a, 'h> BinServer<'a, 'h> {
         let listener = blaze_sys::posix::net::listen_unix(sock_dir_guard.socket.as_bytes(), 128).map_err(|errno| {
             BinStubError::Socket { path: owned_text(sock_dir_guard.socket.as_str(), tables), errno }
         })?;
-        // Lock the socket node itself to owner read/write only (`0o600`) inside the `0o700` dir.
-        let _ = chmod_path(sock_dir_guard.socket.as_str(), 0o600, tables);
+        // Lock the socket node itself to owner read/write only (`0o600`) inside the `0o700` dir:
+        // a refused chmod stops the suite, named, never serves on a wider socket.
+        chmod_path(sock_dir_guard.socket.as_str(), 0o600, tables)?;
 
         let mut store_hex = String::with_capacity_in(store.len().saturating_mul(2), alloc);
-        encode_hex(store.as_bytes(), &mut store_hex);
+        blaze_hex::encode_append(store.as_bytes(), &mut store_hex);
 
         let mut runtimes = Vec::with_capacity_in(bins.len(), alloc);
         #[cfg(target_os = "macos")]
@@ -1017,9 +1107,15 @@ impl<'a, 'h> BinServer<'a, 'h> {
             natives,
             proto: BinProtocol::new(MAX_CONNS, max_inbox(), MAX_OUTBOX, tables, alloc),
             pollfds: Vec::new_in(alloc),
+            not_served: Vec::new_in(alloc),
             tables,
             alloc,
         })
+    }
+
+    /// The failures the pumps since the last call met that are one test's, each once, drained.
+    pub(crate) fn not_served(&mut self) -> impl Iterator<Item = BinServeError> + '_ {
+        self.not_served.drain(..)
     }
 
     #[cfg(target_os = "linux")]
@@ -1323,6 +1419,13 @@ impl<'a, 'h> BinServer<'a, 'h> {
                                         if prog {
                                             burst_progress = true;
                                         }
+                                    }
+                                    // One test's (its peer is dead): kept for its owner's NOT
+                                    // RUN; every other peer goes on (rule 20).
+                                    Err(err) if err.is_tests() => {
+                                        self.not_served.push(err);
+                                        burst_progress = true;
+                                        break;
                                     }
                                     Err(err) => {
                                         if serve_err.is_none() {
@@ -2352,6 +2455,83 @@ mod dst_tests {
             caught,
             "planted bug SwallowListenerPollError must be caught by the DST oracle"
         );
+    }
+
+    /// Brief test (b), the protocol half: three tests start the same binary, whose code cannot
+    /// be made (a refusal of one instance, `Scope::One`). The first peer carries the whole cause,
+    /// each later peer is refused with `Unservable` at its handshake or its next frame, the
+    /// backend is asked to make the binary once (never retried, rule 3), and every failure names
+    /// its own owner and is one test's (`is_tests`), so none stops the suite. Removing the
+    /// `unservable` check in `feed_bytes` makes `made` 3 and the later causes `Parent`.
+    #[test]
+    fn a_binary_whose_code_cannot_be_made_is_diagnosed_once() {
+        struct Refusing {
+            made: u32,
+            tables: Alloc<'static>,
+        }
+
+        impl<'a> BinBackend<'a> for Refusing {
+            type Session = ();
+
+            fn bin_count(&self) -> usize {
+                1
+            }
+
+            fn bin_names(&self, _: usize) -> (&str, &str) {
+                ("bgit", "bgit")
+            }
+
+            fn on_handshake(
+                &mut self,
+                _: usize,
+                owner: Option<(u32, u32)>,
+                _: &mut Result<(), NotKept>,
+                _: &mut WireOut<Alloc<'a>>,
+                _: usize,
+                _: usize,
+            ) -> Result<(), BinServeError> {
+                self.made += 1;
+                Err(BinServeError {
+                    owner,
+                    package: owned_text("bgit", self.tables),
+                    bin: owned_text("bgit", self.tables),
+                    why: BinServeWhy::Parent(ParentError::NoPersonality { function: None, path: None, symbol: [7; 32] }),
+                })
+            }
+
+            fn serve_frame(
+                &mut self,
+                _: usize,
+                _: Option<(u32, u32)>,
+                _: &mut (),
+                _: &[u8],
+                _: &mut WireOut<Alloc<'a>>,
+                _: usize,
+                _: usize,
+                _: &mut Result<(), NotKept>,
+                _: &mut AVec<'a, EnteredFn<'a>>,
+            ) -> Result<(usize, bool), BinServeError> {
+                Ok((0, true))
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut proto: BinProtocol<'static, (), ()> = BinProtocol::new(4, 512, 2048, alloc, alloc);
+        let mut backend = Refusing { made: 0, tables: alloc };
+        let mut causes = Vec::new_in(alloc);
+        for row in 0..3u32 {
+            let idx = proto.conns().len();
+            proto.accept(true, ()).expect("a slot");
+            let mut hello = Vec::new_in(alloc);
+            encode_handshake(0, Some((0, row)), &mut hello);
+            let err = proto.feed_bytes(idx, hello.as_slice(), &mut backend).expect_err("the binary's code is refused");
+            assert!(err.is_tests(), "row {row}: one test's failure, not the suite's: {err}");
+            assert_eq!(err.owner, Some((0, row)), "row {row}: the failure names its own test");
+            causes.push(err.why);
+        }
+        assert_eq!(backend.made, 1, "the binary is made once, never again for a later test");
+        assert!(matches!(causes[0], BinServeWhy::Parent(_)), "the first test carries the whole cause");
+        assert!(causes[1..].iter().all(|why| matches!(why, BinServeWhy::Unservable)), "later tests point at the first");
     }
 
     #[test]

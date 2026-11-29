@@ -158,8 +158,8 @@ pub enum NativeScriptError {
     HostPath { file: std::string::String, host: std::string::String },
 }
 
-impl std::fmt::Display for NativeScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NativeScriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NativeScriptError::Refused { program, fault: Fault::Stopped(stop) } => write!(
                 f,
@@ -178,9 +178,7 @@ impl std::fmt::Display for NativeScriptError {
                     Exit::Signaled(signal) => write!(f, "was killed by signal {signal} ({})", signal_name(signal))?,
                 }
                 write!(f, " (not retried as wasm, rule 3); it ran confined by ")?;
-                for byte in &confinement.0[..8] {
-                    write!(f, "{byte:02x}")?;
-                }
+                write!(f, "{}", blaze_hex::Hex(&confinement.0[..8]))?;
                 if stderr.is_empty() {
                     write!(f, "; its standard error is empty")?;
                 } else {
@@ -212,7 +210,7 @@ impl std::fmt::Display for NativeScriptError {
     }
 }
 
-impl std::error::Error for NativeScriptError {}
+impl core::error::Error for NativeScriptError {}
 
 /// The name of `signal` on this host, for a killed script's message.
 fn signal_name(signal: i32) -> &'static str {
@@ -253,14 +251,15 @@ fn shown_folders<'e>(env: &'e Env<'_>, program: &str) -> Result<(&'e str, &'e st
 #[cfg(test)]
 mod d96_tests {
     use blaze_build_script::Env;
-    use blaze_own::{AString, AVec, Alloc};
+    use blaze_own::{AString, AVec};
 
     use super::{NativeScriptError, shown_folders};
 
     fn env(pairs: &[(&str, &str)]) -> Env<'static> {
-        let mut vars = AVec::new_in(Alloc::global());
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut vars = AVec::new_in(alloc);
         for (n, v) in pairs {
-            vars.push((AString::from_str_in(n, Alloc::global()), AString::from_str_in(v, Alloc::global())));
+            vars.push((AString::from_str_in(n, alloc), AString::from_str_in(v, alloc)));
         }
         vars.sort_by(|a: &(AString<'static>, AString<'static>), b| a.0.as_str().cmp(b.0.as_str()));
         Env { vars }
@@ -421,17 +420,6 @@ fn common_folder<'p>(a: &'p str, b: &str) -> &'p str {
     best
 }
 
-/// The lowercase hex of a digest: a stored file's name in the area.
-fn hex64(digest: &[u8; 32]) -> std::string::String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = std::string::String::with_capacity(64);
-    for byte in digest {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    out
-}
-
 /// Each file of `listed` (as [`listed_under`] gave them for `out_dir`) taken into `outputs`
 /// as a stored file (name, length, mode, SHA-256), its bytes put in the home's file area
 /// `area` at `<area>/<sha256 hex>` (`blaze_build_script::outputs::FILE_AREA` under the
@@ -558,7 +546,7 @@ fn store_out_dir_checked<'a>(
             return Err(named(format!("it was listed with {} bytes and read with {at}: it changed after its script ended", file.len)));
         }
         let sha256 = sha.finish();
-        let to_text = joined(&area_rel, &hex64(&sha256));
+        let to_text = joined(&area_rel, &blaze_hex::Hex(&sha256).to_string());
         let to = bstd::path::Path::new(&to_text).map_err(|_| named(format!("{to_text}: not a relative path")))?;
         match root.stat(&cx, &to).map_err(|e| named(e.to_string()))? {
             Some(meta) if !meta.dir && meta.len == file.len => stored.present += 1,
@@ -581,7 +569,7 @@ mod stored_tests {
     use blaze_build_script::outputs::{FileLimits, FileMode, Outputs, OutputsRef};
     use blaze_own::AVec;
 
-    use super::{DIGEST_ARENA, NativeScriptError, StoredOutputs, common_folder, hex64, listed_under, store_out_dir};
+    use super::{DIGEST_ARENA, NativeScriptError, StoredOutputs, common_folder, listed_under, store_out_dir};
 
     /// A fresh `<temp>/blaze-scr-<test>-<pid>` with `out` and `files` folders, canonical (the
     /// Mac's temp folder is behind a link), removed by the caller.
@@ -630,7 +618,7 @@ mod stored_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut outputs = Outputs::new_in("/target/debug/build/librocksdb-sys-0/out", alloc);
         let stored = store(&out, &files, &mut outputs);
-        let in_area = std::fs::metadata(format!("{files}/{}", hex64(&expected))).map(|m| m.len());
+        let in_area = std::fs::metadata(format!("{files}/{}", blaze_hex::Hex(&expected))).map(|m| m.len());
         let left = std::path::Path::new(&format!("{out}/librocksdb.a")).exists();
         _ = std::fs::remove_dir_all(&root);
         let stored = stored.unwrap_or_else(|e| panic!("{e}"));
@@ -672,7 +660,7 @@ mod stored_tests {
         let (first, bytes) = record(&out);
         let opened = OutputsRef::open(&bytes).expect("the record opens");
         let listed: std::vec::Vec<(std::string::String, u64, FileMode, [u8; 32])> = opened.stored().map(|f| (f.name.to_owned(), f.len, f.mode, *f.sha256)).collect();
-        let area = |sha: &[u8; 32]| std::fs::read(format!("{files}/{}", hex64(sha))).expect("the stored file in the area");
+        let area = |sha: &[u8; 32]| std::fs::read(format!("{files}/{}", blaze_hex::Hex(sha))).expect("the stored file in the area");
         let read_back: std::vec::Vec<std::vec::Vec<u8>> = listed.iter().map(|f| area(&f.3)).collect();
 
         // The same files from a second folder: the same record.
@@ -934,6 +922,7 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     let shim_cargo: Option<AString<'a>> = script.facts.map(|facts| blaze_own::format_in!(alloc, "{}/cargo", facts.bin));
     let mut vars: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
     for (name, value) in run_env.vars.iter() {
+        // `RUSTC` and `CARGO` route through the keyed fact shim (never ambient host rustc/cargo, rule 1).
         let value = match name.as_str() {
             "OUT_DIR" => c.out_dir,
             "CARGO_MANIFEST_DIR" => c.package,
@@ -1076,7 +1065,8 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     let primary_sysroot_read = sysroot_primary_read(&c, alloc);
     reads.push(primary_sysroot_read.as_str());
     // Linux Landlock split sysroot roots (`<sdk_extra>/include`, `sdk_lib`, `sdk_rpaths`,
-    // external `sdk_dynamic_linker`) and staged `clang.cfg` folder (deduplicated in `spellings`).
+    // external `sdk_dynamic_linker`, keyed FHS/GCC files) and staged `clang.cfg` folder
+    // (deduplicated in `spellings`).
     reads.extend_from_slice(c.sysroot_extra_reads);
     if let Some(cfg_dir) = linux_cfg_dir {
         reads.push(cfg_dir);
@@ -1301,12 +1291,12 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
             forbidden_hosts.push(c.sysroot);
         }
         for extra in c.sysroot_extra_reads {
-            if *extra != "/usr" && !extra.is_empty() && !forbidden_hosts.contains(extra) {
+            if *extra != "/usr" && !extra.is_empty() && forbidden_hosts.scan_for(extra).is_none() {
                 forbidden_hosts.push(*extra);
             }
         }
         if let Some(cfg_dir) = linux_cfg_dir
-            && !forbidden_hosts.contains(&cfg_dir)
+            && forbidden_hosts.scan_for(&cfg_dir).is_none()
         {
             forbidden_hosts.push(cfg_dir);
         }

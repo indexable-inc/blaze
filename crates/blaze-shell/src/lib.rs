@@ -49,7 +49,6 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use blaze_own::Alloc;
     use blaze_sh::{Bytes, EngineState, ErrorKind, PVec, Record, ShellError, Span, Table, Value};
 
     use crate::blocks::{BlockBody, BlockStore, TABLE_FOLD_ROWS};
@@ -71,7 +70,7 @@ mod tests {
 
     #[test]
     fn layout_table_folding_cell_expansion_and_error_span() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[("HOME", "/tmp")], alloc);
         let mut store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 2);
@@ -247,7 +246,7 @@ mod tests {
 
     #[test]
     fn cow_fork_from_historical_block_preserves_branch_isolation() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let s0 = EngineState::new("/tmp", &[], alloc);
         let mut store = BlockStore::new(s0.fork());
         let main_branch = store.active_branch_id();
@@ -305,7 +304,7 @@ mod tests {
 
     #[test]
     fn editor_editing_history_reverse_search_and_completion() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut state = EngineState::new("/tmp", &[], alloc);
         state.set_var("my_table", Value::List(PVec::new(alloc)), false);
 
@@ -418,12 +417,17 @@ mod tests {
     #[test]
     fn vendored_svg_icons_parse_and_grid_toggles_to_table() {
         use blaze_sh::ColDisplay;
-        use crate::svg_icons::{SVG_SOURCES, get_svg, icon_name_for_file};
+        use crate::svg_icons::{SVG_SOURCES, icon_name_for_file, parse_vendored_svg};
 
         // Every embedded macOS folder + IntelliJ New UI dark SVG must parse into non-empty geometry.
         assert!(SVG_SOURCES.len() >= 35);
+        let svg_alloc = blaze_own::testing::heap().alloc();
         for &(name, _) in SVG_SOURCES {
-            let art = get_svg(name).unwrap_or_else(|| panic!("missing parsed svg `{name}`"));
+            let art = match parse_vendored_svg(name, svg_alloc) {
+                Some(Ok(art)) => art,
+                Some(Err(e)) => panic!("vendored svg `{name}` does not parse: {}", blaze_text::Shown(e)),
+                None => panic!("missing vendored svg `{name}`"),
+            };
             assert!(art.view[2] > 0.0 && art.view[3] > 0.0, "empty viewBox for `{name}`");
             assert!(!art.layers.is_empty(), "no vector layers parsed for `{name}`");
         }
@@ -437,7 +441,7 @@ mod tests {
         assert_eq!(icon_name_for_file(".gitignore", Some("file")), "gitignore");
 
         // File table with `default_grid = true` renders compact grid by default and toggles to table.
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[("HOME", "/tmp")], alloc);
         let mut store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 1);
@@ -564,7 +568,7 @@ mod tests {
     fn undo_redo_abbreviations_ghost_completion_and_drag_drop_insert() {
         use crate::editor::{CompletionKind, parse_nuon_abbreviations};
 
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[], alloc);
         let mut ed = Editor::new();
 
@@ -729,7 +733,7 @@ mod tests {
         use blaze_sh::PathKind;
         use crate::view::{TextSelection, compute_text_selection};
 
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/Volumes/Projects/blaze", &[], alloc);
         let mut store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/Volumes/Projects/blaze", "/Users/dev", 0, 1);
@@ -814,7 +818,7 @@ mod tests {
             "Host blaze-vm\n  HostName 10.0.0.42\n  User builder\n  Port 2222\n",
         )
         .unwrap();
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let home_str = home.to_string_lossy().into_owned();
         let state = EngineState::new(&home_str, &[("HOME", &home_str)], alloc);
         ed.set_text("ssh bl".to_owned());
@@ -933,7 +937,7 @@ mod tests {
         assert_eq!(parsed[0].visits, 142);
 
         // 2. Full-screen PTY keeps top tab bar AND renders Unicode block/box elements via SDF (zero font seams!).
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[], alloc);
         let store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
@@ -990,7 +994,7 @@ mod tests {
 
     #[test]
     fn narrow_viewport_layouts_never_panic() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let dir = make_temp_dir("narrow-vp");
         fs::write(
             dir.join("Cargo.lock"),
@@ -1115,7 +1119,7 @@ mod tests {
         use crate::tiling::{CloseOutcome, FocusDir, SplitAxis, TileManager};
         use crate::view::{HitRect, Scene};
 
-        let (mut wm, t1, p1) = TileManager::new(Alloc::global());
+        let (mut wm, t1, p1) = TileManager::new(blaze_own::testing::heap().alloc());
         assert_eq!(wm.focused_pane(), p1);
         assert_eq!(wm.tabs()[0].id, t1);
 
@@ -1211,7 +1215,7 @@ mod tests {
         }
 
         // Verify Scene::composite_pane + layout_window_top_bar end-to-end.
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[("HOME", "/tmp")], alloc);
         let store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
@@ -1291,7 +1295,7 @@ mod tests {
         );
 
         // Verify collapsible workspace sidebar renders nested fork hierarchy with SwitchTabBranch hits.
-        let st0 = EngineState::new("/tmp", &[], Alloc::global());
+        let st0 = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
         let mut forked_store = BlockStore::new(st0.fork());
         let b1 = forked_store.record_block(
             "ls -l".to_owned(),
@@ -1350,8 +1354,14 @@ mod tests {
     #[test]
     fn dual_font_icons_middle_truncation_and_scrollable_popups() {
         // 1. Modern MacBook Pro & server rack SVGs parse cleanly.
-        assert!(crate::svg_icons::get_svg("macbook_pro").is_some());
-        assert!(crate::svg_icons::get_svg("server_rack").is_some());
+        let svg_alloc = blaze_own::testing::heap().alloc();
+        for name in ["macbook_pro", "server_rack"] {
+            match crate::svg_icons::parse_vendored_svg(name, svg_alloc) {
+                Some(Ok(_)) => {}
+                Some(Err(why)) => panic!("vendored icon {name} does not parse: {}", blaze_text::Shown(why)),
+                None => panic!("no vendored icon named {name}"),
+            }
+        }
 
         // 2. Middle truncation preserves trailing filename for long nested paths.
         let mid = crate::view::truncate_middle("crates/blaze-shell/src/layout.rs", 20);
@@ -1401,7 +1411,7 @@ mod tests {
             return;
         }
         let content = fs::read_to_string(&readme).expect("read README.md");
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let cwd = root.to_string_lossy().into_owned();
         let state = EngineState::new(&cwd, &[], alloc);
         let mut store = BlockStore::new(state.fork());
@@ -1504,7 +1514,7 @@ mod tests {
         //    nested `.rs` files like `src/main.rs`, ranked strictly below any direct cwd match.
         let shell_dir = root.join("crates/blaze-shell");
         let shell_cwd = shell_dir.to_string_lossy().into_owned();
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new(&shell_cwd, &[], alloc);
         let mut ed = Editor::new();
         ed.set_text("vim .r".to_owned());
@@ -1543,7 +1553,7 @@ symbol = "👋🌎"
 [projects]
 "~/Projects/blaze" = "🔥"
 "#;
-        let alloc = blaze_own::Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let cfg = crate::config::UserConfig::parse_in(toml, alloc);
         let h_local = cfg.resolve_host("hydra", false).expect("local host");
         assert_eq!(h_local.symbol_str(), Some("🦑"));
@@ -1582,7 +1592,7 @@ symbol = "👋🌎"
         assert_eq!(ed.text, "claude --dangerously-skip-permissions");
 
         // Dynamic/curated flag completion for `claude --dangerou`.
-        let alloc = blaze_own::Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = blaze_sh::EngineState::new("/", &[], alloc);
         ed.text = "claude --dangerou".to_owned();
         ed.cursor = ed.text.len();

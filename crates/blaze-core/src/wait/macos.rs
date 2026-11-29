@@ -107,7 +107,7 @@ fn timebase() -> io::Result<(u32, u32)> {
 /// ways: they give the start as wall-clock microseconds, which a wall-clock step moves and
 /// which would have to be set against a second clock read at another instant.
 pub(crate) fn process_age() -> io::Result<Duration> {
-    let mut info = std::mem::MaybeUninit::<thread::rusage_info_v4>::zeroed();
+    let mut info = core::mem::MaybeUninit::<thread::rusage_info_v4>::zeroed();
     // SAFETY: the flavour says the buffer is a `rusage_info_v4`, which `info` is, for the
     // kernel to fill; this process's own id needs no right.
     let got = unsafe {
@@ -313,57 +313,58 @@ pub(crate) fn wake_shared(word: &AtomicU64) {
 pub(crate) unsafe fn kevent(
     what: &'static str,
     kq: RawFd,
-    changes: *const libc::kevent,
+    changes: *const blaze_sys::posix::io::Kevent,
     nchanges: usize,
-    events: *mut libc::kevent,
+    events: *mut blaze_sys::posix::io::Kevent,
     room: usize,
     deadline: Option<Deadline>,
     clock: &impl Clock,
 ) -> Result<Waited<usize>, WaitError> {
     let too_many =
         || WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "too many kevents"));
-    let mut nchanges = c_int::try_from(nchanges).map_err(|_| too_many())?;
-    let room = c_int::try_from(room).map_err(|_| too_many())?;
+    let mut nchanges = c_int::try_from(nchanges).map_err(|_| too_many())? as usize;
+    let room = c_int::try_from(room).map_err(|_| too_many())? as usize;
     until(what, clock, deadline, |left| {
-        let timeout = left.map(Timespec::from_duration);
-        let timeout = timeout.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-        // SAFETY: the caller's changes and room, and a timeout that outlives the call.
-        let got = unsafe { kevent_once(kq, changes, nchanges, events, room, timeout) };
+        // SAFETY: the caller's changes and room, valid for the counts given.
+        let got = unsafe { kevent_once(kq, changes, nchanges, events, room, left.map(Timespec::from_duration)) };
         nchanges = 0;
-        if got > 0 || (got == 0 && room == 0) {
-            return Ok(Once::Ready(got as usize));
-        }
-        if got == 0 {
-            return Ok(Once::TimedOut);
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(code) if code == i32::from(Errno::Intr.raw()) => Ok(Once::Interrupted),
-            _ => Err(error),
+        match got {
+            Ok(got) if got > 0 || room == 0 => Ok(Once::Ready(got)),
+            Ok(_) => Ok(Once::TimedOut),
+            Err(Errno::Intr) => Ok(Once::Interrupted),
+            Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
         }
     })
 }
 
-/// One `kevent` call.
+/// One `kevent` call, through blaze-sys: how many events it wrote.
 ///
 /// # Safety
 ///
-/// As [`kevent`]'s, and `timeout` is null or a timespec valid for the call.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the one `kevent` of `wait::kevent`, its timeout recomputed from the deadline"
-)]
+/// As [`kevent`]'s: `changes` points at `nchanges` `kevent`s to read and `events` at room for
+/// `room` to write (either may be null where its count is 0), valid until this returns.
 unsafe fn kevent_once(
     kq: RawFd,
-    changes: *const libc::kevent,
-    nchanges: c_int,
-    events: *mut libc::kevent,
-    room: c_int,
-    timeout: *const Timespec,
-) -> c_int {
-    // SAFETY: the caller's pointers are valid for the counts given. Timespec has the
-    // macOS timespec layout (two signed 64-bit fields in C order), including its alignment.
-    unsafe { libc::kevent(kq, changes, nchanges, events, room, timeout.cast()) }
+    changes: *const blaze_sys::posix::io::Kevent,
+    nchanges: usize,
+    events: *mut blaze_sys::posix::io::Kevent,
+    room: usize,
+    timeout: Option<Timespec>,
+) -> Result<usize, Errno> {
+    use blaze_sys::posix::io::Kevent;
+    use core::mem::MaybeUninit;
+    let changes: &[Kevent] = match nchanges {
+        0 => &[],
+        // SAFETY: the caller's `nchanges` live `kevent`s, read only, for the call.
+        _ => unsafe { core::slice::from_raw_parts(changes, nchanges) },
+    };
+    let events: &mut [MaybeUninit<Kevent>] = match room {
+        0 => &mut [],
+        // SAFETY: the caller's room for `room` `kevent`s, which the call only writes; a slot
+        // of `MaybeUninit` asks nothing of what is there.
+        _ => unsafe { core::slice::from_raw_parts_mut(events.cast::<MaybeUninit<Kevent>>(), room) },
+    };
+    blaze_sys::posix::io::kevent_uninit(blaze_sys::Fd::new(kq), changes, events, timeout).map(|written| written.len())
 }
 
 /// Sleeps until `deadline` on `clock`. Each call is a `mach_wait_until` to what is left on

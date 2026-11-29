@@ -163,7 +163,7 @@ fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Q
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
+    use blaze_own::testing::TestHeap;
 
     use blaze_own::{Alloc, Vec};
 
@@ -182,9 +182,9 @@ mod tests {
 
     /// `S0 { f: i32 }` and `S1 { f: u8 }`; the owner is `fn(p: S0) -> i32`.
     fn world() -> ToyWorld {
-        let mut structs = Vec::new_in(Global);
+        let mut structs = Vec::new_in(TestHeap);
         for ty in [FieldTy::I32, FieldTy::U8] {
-            let mut fields = Vec::new_in(Global);
+            let mut fields = Vec::new_in(TestHeap);
             fields.push((F, ty));
             structs.push(ToyStruct { fields });
         }
@@ -249,8 +249,8 @@ mod tests {
     }
 
     fn checked(w: &ToyWorld) -> Checked<'static> {
-        let mut ty = InferCtx::new_in(Alloc::global());
-        match check(&body(w), w, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) {
+        let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        match check(&body(w), w, &mut ty, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
             Ok(Outcome::Done(c)) => c,
             Ok(Outcome::Need(n)) => panic!("a full world was missing {:?}", n.questions),
             Err(e) => panic!("the check failed: {e}"),
@@ -258,7 +258,7 @@ mod tests {
     }
 
     fn replayed(w: &ToyWorld, kept: &Checked<'_>) -> Replay {
-        match replay(w, &body(w), &kept.reads, Alloc::global()) {
+        match replay(w, &body(w), &kept.reads, blaze_own::testing::heap().alloc()) {
             Ok(r) => r,
             Err(e) => panic!("the replay failed: {e}"),
         }

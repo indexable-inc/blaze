@@ -3,7 +3,6 @@
 //! [`Writes::json_str`](crate::Writes::json_str)) add the quotes. A run of bytes that need no
 //! escape is written as one `put_str`.
 
-use crate::ascii::LOWER;
 use crate::int::{Digits, radix_pow2_into};
 use crate::put::Put;
 use crate::simd;
@@ -49,7 +48,7 @@ fn rust_rule(b: u8) -> Option<&'static str> {
 fn rust_control<P: Put + ?Sized>(b: u8, out: &mut P) {
     out.put_str("\\u{");
     let mut d = Digits::at_end();
-    radix_pow2_into(u128::from(b), 4, &LOWER, 1, &mut d);
+    radix_pow2_into(u128::from(b), 4, blaze_hex::LOWER, 1, &mut d);
     out.put_str(d.as_str());
     out.put_byte(b'}');
 }
@@ -80,9 +79,9 @@ fn json_control<P: Put + ?Sized>(b: u8, out: &mut P) {
         return out.put_byte(b);
     }
     out.put_str("\\u00");
-    let mut d = Digits::at_end();
-    radix_pow2_into(u128::from(b), 4, &LOWER, 2, &mut d);
-    out.put_str(d.as_str());
+    let [high, low] = blaze_hex::byte(b);
+    out.put_byte(high);
+    out.put_byte(low);
 }
 
 /// `text` as the body of a JSON string (RFC 8259): `\" \\ \n \r \t \b \f`, other bytes below

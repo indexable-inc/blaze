@@ -9,10 +9,9 @@
 
 #![blaze::sans_io]
 
-use std::alloc::Global;
-
 use blaze_rng::SplitMix64;
 
+use crate::Root;
 #[cfg(test)]
 use crate::shrink;
 use crate::limits::{Point, PointId};
@@ -200,11 +199,10 @@ impl Given {
     }
 }
 
-/// A setting's value as a decimal number: digits only, no sign, no space.
-#[expect(
-    blaze::dropped_error,
-    reason = "the value is checked to be decimal digits first, so the parse can only fail by being out of the type's range, which `GivenError::NotANumber` says"
-)]
+/// A setting's value as a decimal number: digits only, no sign, no space. The value is checked
+/// to be decimal digits first, so the parse can only fail by being out of the type's range,
+/// which `GivenError::NotANumber` says (the `map_err` replaces the error and still returns it:
+/// `blaze::discarded_error` does not report it).
 fn number<N: core::str::FromStr>(setting: &'static str, value: &str) -> Result<N, GivenError> {
     let refused = || GivenError::NotANumber { setting, value: value.to_owned() };
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -249,7 +247,7 @@ impl core::fmt::Display for GivenError {
     }
 }
 
-impl std::error::Error for GivenError {}
+impl core::error::Error for GivenError {}
 
 /// How a case ended, as the driver saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,16 +273,86 @@ pub enum Broke {
     Harness(String),
 }
 
-impl core::fmt::Display for Broke {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Broke::Oracle(why) => write!(f, "the oracle: {why}"),
-            Broke::Harness(why) => write!(f, "the harness: {why}"),
-        }
+/// The person's form of a broken case: `the oracle: <why>` or `the harness: <why>`.
+impl blaze_text::Show for Broke {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        let (by, why) = match self {
+            Broke::Oracle(why) => ("the oracle: ", why),
+            Broke::Harness(why) => ("the harness: ", why),
+        };
+        out.put_str(by);
+        out.put_str(why);
     }
 }
 
-impl std::error::Error for Broke {}
+/// The bridge for `{}` and `core::error::Error`: the text is [`blaze_text::Show`]'s.
+impl core::fmt::Display for Broke {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+/// One part of a [`broke!`](crate::broke) message, written on demand: the closure the macro
+/// builds over each argument.
+#[doc(hidden)]
+pub type SaidPart<'a> = &'a dyn Fn(&mut dyn blaze_text::Put);
+
+#[doc(hidden)]
+pub use blaze_text::{Put as __Put, Show as __Show};
+
+/// The text of a [`broke!`](crate::broke): every part in order, through blaze-text, into the
+/// failure's own `String` (the one copy the old `Broke::Oracle(format!(..))` made too, with no
+/// `core::fmt` in between).
+#[doc(hidden)]
+pub fn said(parts: &[SaidPart<'_>]) -> String {
+    /// The failure's `String` as a [`blaze_text::Put`] for the length of one message.
+    struct Into<'s>(&'s mut String);
+    impl blaze_text::Put for Into<'_> {
+        fn put_str(&mut self, text: &str) {
+            self.0.push_str(text);
+        }
+    }
+    let mut text = String::new();
+    let mut sink = Into(&mut text);
+    for part in parts {
+        part(&mut sink);
+    }
+    text
+}
+
+/// A [`Broke`] from parts, each a [`blaze_text::Show`], written one after another with no
+/// format string: `broke!(oracle: "len ", table.len(), " against ", model.len())` is
+/// `Broke::Oracle(format!("len {} against {}", table.len(), model.len()))`, and
+/// `broke!(harness: ..)` is `Broke::Harness(..)`. `{:?}` of a part is `blaze_text::Dbg(&x)`;
+/// a type with only `Display` is `blaze_text::Shown`'s other side, `bstd::test::Disp(&x)`.
+/// The parts are evaluated in order, once, when the macro runs (a `Broke` is built only on a
+/// failure, so this is the failure's cost alone).
+#[macro_export]
+macro_rules! broke {
+    (oracle: $($part:expr),+ $(,)?) => {
+        $crate::Broke::Oracle($crate::search::said(&[
+            $(&|o: &mut dyn $crate::search::__Put| $crate::search::__Show::show(&$part, o)),+
+        ]))
+    };
+    (harness: $($part:expr),+ $(,)?) => {
+        $crate::Broke::Harness($crate::search::said(&[
+            $(&|o: &mut dyn $crate::search::__Put| $crate::search::__Show::show(&$part, o)),+
+        ]))
+    };
+}
+
+impl Broke {
+    /// The oracle's finding from text already written, a blaze-own `String<A>` (blaze-text's
+    /// `text_in(alloc, |out| ..)`) or a `&str`, in place of `Broke::Oracle(format!(..))`, which
+    /// goes through `core::fmt`. Cost: one copy of the text into the failure's own `String`,
+    /// which the search keeps for the report; it allocates in the global heap, as every `Broke`
+    /// does.
+    pub fn oracle(why: impl AsRef<str>) -> Broke {
+        Broke::Oracle(String::from(why.as_ref()))
+    }
+}
+
+impl core::error::Error for Broke {}
 
 /// What broke a case, typed (D165): the oracle's finding as a value of its own error type `E`
 /// (the component's typed error, or a small invariant enum the test defines), or the harness's
@@ -309,7 +377,7 @@ impl<E: core::fmt::Display> core::fmt::Display for Broken<E> {
     }
 }
 
-impl<E: core::fmt::Display + core::fmt::Debug> std::error::Error for Broken<E> {}
+impl<E: core::fmt::Display + core::fmt::Debug> core::error::Error for Broken<E> {}
 
 /// Where a failure came from: two failures are the same when their origins are equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -471,13 +539,13 @@ pub struct Search {
     /// Whether some case drew a choice.
     drew: bool,
     /// The points passing cases reached, each once.
-    reached: Vec<&'static str, Global>,
+    reached: blaze_own::Vec<&'static str, Root>,
     /// What the passing cases of the run drew (observe.rs).
     tally: Tally,
     found: Option<Found>,
     shrinker: Option<Shrinker>,
     /// The tape the final run replays: the shrinker's best.
-    least: Vec<u64, Global>,
+    least: blaze_own::Vec<u64, Root>,
     verdict: Option<Verdict>,
     #[cfg(test)]
     plant: Plant,
@@ -520,11 +588,11 @@ impl Search {
             discarded: 0,
             choices: 0,
             drew: false,
-            reached: Vec::new_in(Global),
+            reached: blaze_own::Vec::new_in(Root::default()),
             tally: Tally::new(),
             found: None,
             shrinker: None,
-            least: Vec::new_in(Global),
+            least: blaze_own::Vec::new_in(Root::default()),
             verdict: None,
             #[cfg(test)]
             plant: Plant::None,
@@ -614,7 +682,7 @@ impl Search {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn reached_point(&self, point: impl Point) -> bool {
-        self.reached.contains(&point.id().path())
+        self.reached.scan_for(&point.id().path()).is_some()
     }
 
     /// The most cases this search proposes: its cases, its shrink runs and the final run.
@@ -781,7 +849,7 @@ impl Search {
             Ended::Passed => {
                 self.passed += 1;
                 for point in &record.reached {
-                    if !self.reached.contains(point) {
+                    if self.reached.scan_for(point).is_none() {
                         self.reached.push(*point);
                     }
                 }
@@ -851,7 +919,8 @@ impl Search {
             again @ (Ended::Passed | Ended::Failed(..) | Ended::Discarded) => {
                 Verdict::NotAFunction {
                     seed: found.seed,
-                    tape: self.least.clone(),
+                    // `Verdict`'s public std `Vec` (the crate's `implicit_allocator` note).
+                    tape: self.least.to_vec(),
                     first: found.failure,
                     again,
                 }
@@ -893,13 +962,14 @@ impl Search {
 
     /// The points of `Config::must_reach`, then of `Config::must_reach_points` (as their paths),
     /// no passing case reached, each once, in their order; none when `reach` waives them.
-    fn missing(&self, reach: Reach) -> Vec<&'static str, Global> {
-        let mut missing = Vec::new_in(Global);
+    /// `Verdict::Unreached`'s public std `Vec` (the crate's `implicit_allocator` note).
+    fn missing(&self, reach: Reach) -> Vec<&'static str> {
+        let mut missing = Vec::new();
         match reach {
             Reach::Asked => {
                 let typed = self.config.must_reach_points.iter().map(|point| point.path());
                 for point in self.config.must_reach.iter().copied().chain(typed) {
-                    if !self.reached.contains(&point) && !missing.contains(&point) {
+                    if self.reached.scan_for(&point).is_none() && !missing.contains(&point) {
                         missing.push(point);
                     }
                 }
@@ -926,7 +996,7 @@ enum Reach {
 
 /// The choices a record holds; a case draws at most `u32::MAX` (its bound is a `u32`).
 #[expect(
-    blaze::dropped_error,
+    blaze::discarded_error,
     reason = "a case draws at most `Config::most_choices`, a `u32`, so the conversion cannot fail; `u32::MAX` is that bound"
 )]
 fn choices_of(record: &Record) -> u32 {

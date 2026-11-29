@@ -49,7 +49,8 @@
 //! first; the other order, "write if granted, else read", is accepted); a `Many` of a kind that
 //! fills itself.
 
-use core::{alloc::Allocator, ops::Deref};
+use core::alloc::Allocator;
+use core::ops::Deref;
 
 use blaze_data::{Int, Map, Value};
 use blaze_own::{String, Vec};

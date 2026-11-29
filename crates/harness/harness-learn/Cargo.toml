@@ -1,9 +1,22 @@
 [package]
 name = "harness-learn"
-version = "0.1.0"
-edition = "2024"
 description = "Active learning for the harness app: short lessons, checks, and a memory of what was learned"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+blaze-data.workspace = true
+blaze-json.workspace = true
+blaze-own.workspace = true
+blaze-text.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+# `bstd::test::{assert_eq, assert_ne, expect_ok, expect_err}`: a test's checks print by reflection, so no type here
+# derives `Debug` for them.
+blaze-std.workspace = true

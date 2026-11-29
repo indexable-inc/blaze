@@ -340,7 +340,13 @@ impl Rig for FileRig {
         }
         let name = Path::new(DEVICE).map_err(|e| harness("a plain path", e))?;
         let device = OverFile::open(cx, &self.dir, &name).map_err(|e| harness("the device's reopening", e))?;
-        self.block = Some(Block::new(device, self.plant));
+        // `replace`, not `self.block = ..`: an assignment behind `&mut self` drops the old value
+        // where the linearity check cannot follow it. The old value is the `None` `take` left; a
+        // device found there is closed and the rig's own error.
+        if let Some(stale) = self.block.replace(Block::new(device, self.plant)) {
+            stale.into_device().close_unsynced();
+            return Err(Broken::Harness("the rig held a second device at its reopening".to_owned()));
+        }
         Ok(())
     }
 
@@ -352,10 +358,31 @@ impl Rig for FileRig {
         None
     }
 
-    fn finish(mut self, cx: &Cx) {
-        if let Some(block) = self.block.take() {
-            // A failed close leaves only a scratch file; the run's verdict is the programme's.
-            let _closed = block.into_device().close(cx);
+    fn finish(self, cx: &Cx) {
+        // Destructured, so the device is seen moved out of the rig and closed (a `take()` through
+        // `&mut self` leaves the linear field's end unseen).
+        let FileRig { block, .. } = self;
+        match block {
+            Some(block) => {
+                if let Err(why) = block.into_device().close(cx) {
+                    crate::error::ignored(why, RigIgnore::ScratchClose);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// The errors the rigs drop on purpose ([`crate::error::ignored`]).
+#[derive(Clone, Copy)]
+enum RigIgnore {
+    ScratchClose,
+}
+
+impl crate::error::Why for RigIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            RigIgnore::ScratchClose => "scratch-close: the rig's device is a scratch file closed after the run; a failed close loses nothing the oracle judged",
         }
     }
 }

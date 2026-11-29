@@ -594,10 +594,9 @@ fn import_walk<T: Tys>(
     inst: Inst<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
-    let get = |l: List, x: u32| {
-        let at = (l.start + x) as usize;
-        if at < p.lists.len() { p.lists[at] } else { Ty::NONE }
-    };
+    // Every node's list is checked to lie inside `p.lists` (below, `PortableIndex`) before any
+    // child of it is read, so this index is in range.
+    let get = |l: List, x: u32| p.lists[l.start as usize + x as usize];
     let base = s.work.len();
     s.work.push((root, 0, 0));
     let mut steps = 0usize;
@@ -615,6 +614,16 @@ fn import_walk<T: Tys>(
         let c = children(k);
         let n = arity(c);
         let next_depth = child_depth(k, depth);
+        if exit == 0
+            && let Children::List(l) | Children::ListThen(l, _) = c
+            && (l.start as usize).checked_add(l.len as usize).is_none_or(|end| end > p.lists.len())
+        {
+            s.work.truncate(base);
+            return Err(SolveError::Malformed(Malformed::PortableIndex {
+                node: l.start,
+                len: p.lists.len() as u32,
+            }));
+        }
         if exit == 0 {
             if n == 0 {
                 let made = import_zero_arity(tys, s, k, depth, inst, at)?;
@@ -635,26 +644,33 @@ fn import_walk<T: Tys>(
             }
             continue;
         }
+        // The walk is post-order over a DAG (every child is below its parent, refused above as
+        // `PortableIndex` otherwise) and the memo never evicts, so every child was memoized at
+        // `next_depth` before its parent's exit: a miss is a bug in this walk, not in the input.
         let made = if (n as usize) <= 8 {
             let mut kids = [Ty::NONE; 8];
             for j in 0..n {
                 let ch = child(c, j, get);
-                kids[j as usize] = s.memo.get(ch, next_depth).unwrap_or(Ty::NONE);
+                kids[j as usize] = s.memo.get(ch, next_depth).expect(MEMO_CHILD_INVARIANT);
             }
             rebuild(tys, k, &kids[..n as usize])?
         } else {
             s.kids.clear();
             for j in 0..n {
                 let ch = child(c, j, get);
-                s.kids.push(s.memo.get(ch, next_depth).unwrap_or(Ty::NONE));
+                s.kids.push(s.memo.get(ch, next_depth).expect(MEMO_CHILD_INVARIANT));
             }
             rebuild(tys, k, &s.kids)?
         };
         s.stats.terms_imported += 1;
         s.memo.insert(t, depth, made);
     }
-    Ok(s.memo.get(root, 0).unwrap_or(Ty::NONE))
+    Ok(s.memo.get(root, 0).expect("import_walk invariant: the walk ends with its root memoized at depth 0"))
 }
+
+/// The `expect` message of [`import_walk`]'s post-order invariant.
+const MEMO_CHILD_INVARIANT: &str =
+    "import_walk invariant: every child is memoized at its binder depth before its parent's exit";
 
 /// An argument entering a binder must retain references to its own surrounding binders.
 fn land<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32) -> Result<Ty, SolveError> {
@@ -765,3 +781,5 @@ pub fn resolve<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: Ty) -> Result<Ty,
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod list_index_tests;

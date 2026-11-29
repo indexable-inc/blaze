@@ -14,7 +14,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     net::TcpStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{Arc, OnceLock},
     time::{Duration, Instant as StdInstant},
@@ -32,6 +32,8 @@ use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
     pki_types::{CertificateDer, ServerName},
 };
+
+use crate::error::{BgitError, FsOp, SocketOp, fs_err};
 
 /// Parsed remote repository URL (`https://`, `http://`, `git@host:path`, `ssh://`, `github:o/r`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,46 +193,54 @@ fn parse_http_target(rest: &str, tls: bool) -> io::Result<HttpTarget> {
 // Cached TLS 1.3 ClientConfig (ALPN h2 + http/1.1) & GitHub credential lookup
 // ---------------------------------------------------------------------------
 
-fn tls_client_config() -> io::Result<Arc<ClientConfig>> {
-    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
-    let res = CONFIG.get_or_init(|| {
-        // Dogfood `blaze_core::trust::system`: zero link-time Security.framework dependency
-        // (`dlopen` only on first HTTPS connect), honors macOS admin/user trust settings and
-        // Linux `SSL_CERT_FILE`/`SSL_CERT_DIR`, never bakes in a static CA list.
-        let cert_file = std::env::var_os("SSL_CERT_FILE");
-        let cert_dir = std::env::var_os("SSL_CERT_DIR");
-        let places = TrustPlaces {
-            cert_file: cert_file.as_deref(),
-            cert_dir: cert_dir.as_deref(),
-        };
-        let trust_roots = load_system_trust_roots(places, Alloc::global())
-            .map_err(|e| format!("blaze_core::trust::system: {e}"))?;
-        let mut roots = RootCertStore::empty();
-        for der in trust_roots.each() {
-            let _ = roots.add(CertificateDer::from_slice(der).into_owned());
-        }
-        if roots.is_empty() {
-            return Err("no OS root CA certificates found for TLS".to_owned());
-        }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut cfg = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("rustls protocol versions: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        // Negotiate HTTP/2 first (GitHub's fastest Smart HTTP transport), falling back to HTTP/1.1.
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Ok(Arc::new(cfg))
-    });
-    match res {
-        Ok(arc) => Ok(Arc::clone(arc)),
-        Err(msg) => Err(io::Error::other(msg.clone())),
+/// The process's TLS client config, built once from the OS trust store. Only a built config is
+/// kept: a failed build is returned to this caller as an error and the next connect builds again
+/// (and fails the same way, naming why); nothing is cached in a stringly error. `alloc` holds the
+/// trust store's DER bytes only while the config is built (`RootCertStore` owns its copies).
+fn tls_client_config(alloc: Alloc<'_>) -> io::Result<Arc<ClientConfig>> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(cfg) = CONFIG.get() {
+        return Ok(Arc::clone(cfg));
     }
+    // Dogfood `blaze_core::trust::system`: zero link-time Security.framework dependency
+    // (`dlopen` only on first HTTPS connect), honors macOS admin/user trust settings and
+    // Linux `SSL_CERT_FILE`/`SSL_CERT_DIR`, never bakes in a static CA list.
+    let cert_file = std::env::var_os("SSL_CERT_FILE");
+    let cert_dir = std::env::var_os("SSL_CERT_DIR");
+    let places = TrustPlaces {
+        cert_file: cert_file.as_deref(),
+        cert_dir: cert_dir.as_deref(),
+    };
+    let trust_roots = load_system_trust_roots(places, alloc)
+        .map_err(|e| io::Error::other(format!("blaze_core::trust::system: {e}")))?;
+    let mut roots = RootCertStore::empty();
+    for (index, der) in trust_roots.each().enumerate() {
+        // A trust root rustls cannot parse is reported, never skipped: a trust store that is
+        // silently smaller than the OS's would turn into "unknown issuer" failures far away.
+        roots
+            .add(CertificateDer::from_slice(der).into_owned())
+            .map_err(|source| BgitError::RootCertificate { index, source })?;
+    }
+    if roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no OS root CA certificates found for TLS",
+        ));
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(format!("rustls protocol versions: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // ALPN offers HTTP/2 first; the server picks, and `ensure_connected` records which it chose.
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::clone(CONFIG.get_or_init(|| Arc::new(cfg))))
 }
 
-fn encode_basic_auth(user: &str, pass: &str) -> String {
+fn encode_basic_auth(user: &str, pass: &str, alloc: Alloc<'_>) -> String {
     let raw = format!("{user}:{pass}");
-    let encoded = BASE64_STD.encode_in(raw.as_bytes(), Alloc::global());
+    let encoded = BASE64_STD.encode_in(raw.as_bytes(), alloc);
     format!("Basic {}", encoded.as_str())
 }
 
@@ -239,36 +249,48 @@ fn encode_basic_auth(user: &str, pass: &str) -> String {
 /// 2. `GITHUB_TOKEN` / `GH_TOKEN` env var (for `github.com`)
 /// 3. `~/.git-credentials`
 /// 4. `~/.config/gh/hosts.yml` (`oauth_token:` for `github.com`)
-fn resolve_initial_auth(target: &HttpTarget) -> Option<String> {
+/// A credential file that does not exist is "no credentials there"; one that exists but cannot be
+/// read is an error naming it.
+fn read_credential_file(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(fs_err(FsOp::ReadCredentials, path)(e)),
+    }
+}
+
+fn resolve_initial_auth(target: &HttpTarget, alloc: Alloc<'_>) -> io::Result<Option<String>> {
     if let Some((u, p)) = &target.creds {
-        return Some(encode_basic_auth(u, p));
+        return Ok(Some(encode_basic_auth(u, p, alloc)));
     }
     let is_github = target.host.eq_ignore_ascii_case("github.com");
     if is_github {
         if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN"))
             && !tok.trim().is_empty()
         {
-            return Some(encode_basic_auth("x-access-token", tok.trim()));
+            return Ok(Some(encode_basic_auth("x-access-token", tok.trim(), alloc)));
         }
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        if let Ok(raw) = fs::read_to_string(home.join(".git-credentials")) {
+        if let Some(raw) = read_credential_file(&home.join(".git-credentials"))? {
             for line in raw.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
+                // Lines for other schemes (ssh, a typo) are not credentials for this target,
+                // as in git's credential-store; only an `http(s)://` line for this host matches.
                 if let Ok(RemoteUrl::Http(cred_t)) = parse_remote_url(line)
                     && cred_t.host.eq_ignore_ascii_case(&target.host)
                     && let Some((u, p)) = cred_t.creds
                 {
-                    return Some(encode_basic_auth(&u, &p));
+                    return Ok(Some(encode_basic_auth(&u, &p, alloc)));
                 }
             }
         }
         if is_github {
             let gh_hosts = home.join(".config/gh/hosts.yml");
-            if let Ok(raw) = fs::read_to_string(gh_hosts) {
+            if let Some(raw) = read_credential_file(&gh_hosts)? {
                 let mut in_github = false;
                 for line in raw.lines() {
                     let trimmed = line.trim();
@@ -281,36 +303,42 @@ fn resolve_initial_auth(target: &HttpTarget) -> Option<String> {
                     {
                         let tok = rest.trim().trim_matches('"').trim_matches('\'');
                         if !tok.is_empty() {
-                            return Some(encode_basic_auth("x-access-token", tok));
+                            return Ok(Some(encode_basic_auth("x-access-token", tok, alloc)));
                         }
                     }
                 }
             }
         }
     }
-    None
+    Ok(None)
 }
 
-/// On HTTP 401 from `github.com`, queries `gh auth token` (reads macOS Keychain token if user is signed into `gh`).
-fn resolve_gh_cli_auth(host: &str) -> Option<String> {
+/// On HTTP 401 from `github.com`, queries `gh auth token` (reads macOS Keychain token if user is
+/// signed into `gh`). `Ok(None)`: not GitHub, `gh` not installed, or `gh` has no token (it exits
+/// non-zero). Any other failure to run `gh` is an error.
+fn resolve_gh_cli_auth(host: &str, alloc: Alloc<'_>) -> io::Result<Option<String>> {
     if !host.eq_ignore_ascii_case("github.com") {
-        return None;
+        return Ok(None);
     }
-    let out = Command::new("gh")
+    let out = match Command::new("gh")
         .args(["auth", "token"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("run `gh auth token`: {e}"))),
+    };
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
     let tok = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if tok.is_empty() {
+    Ok(if tok.is_empty() {
         None
     } else {
-        Some(encode_basic_auth("x-access-token", &tok))
-    }
+        Some(encode_basic_auth("x-access-token", &tok, alloc))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -324,51 +352,83 @@ struct HttpReply {
     body: Vec<u8>,
 }
 
-enum LiveConn {
+enum LiveConn<'a> {
     H2 {
         tls: StreamOwned<ClientConnection, TcpStream>,
-        h2: H2Conn<'static>,
+        h2: H2Conn<'a>,
         epoch: StdInstant,
     },
     H1Tls(StreamOwned<ClientConnection, TcpStream>),
     H1Plain(TcpStream),
 }
 
+/// Whether a request may be sent again on a fresh connection when the reused keep-alive
+/// connection it went out on fails. The caller declares it; the transport never guesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// The server changes nothing on this request (`GET /info/refs`, `POST /git-upload-pack`):
+    /// sending it twice is the same as sending it once.
+    Idempotent,
+    /// The request changes the remote (`POST /git-receive-pack`): it is sent at most once, and a
+    /// broken connection is the caller's error.
+    Never,
+}
+
 /// Persistent Smart HTTP client session reusing ONE TCP + TLS 1.3 + HTTP/2 connection across
 /// the entire Git Protocol v2 handshake (`info/refs` → `ls-refs` → `fetch` / `receive-pack`).
-pub(crate) struct SmartHttpSession {
+pub(crate) struct SmartHttpSession<'a> {
     pub target: HttpTarget,
     auth: Option<String>,
     tried_gh_cli_auth: bool,
-    conn: Option<LiveConn>,
+    conn: Option<LiveConn<'a>>,
     negotiated_proto: &'static str,
+    /// Requests sent again on a fresh connection after a reused one failed (see [`Replay`]).
+    /// Shown in the command's summary line so a flaky remote is visible, never hidden.
+    reconnects: u32,
+    /// Holds the HTTP/2 connection's buffers, gzip output and auth encoding for this session.
+    alloc: Alloc<'a>,
 }
 
-impl SmartHttpSession {
-    pub(crate) fn new(target: HttpTarget) -> Self {
-        let auth = resolve_initial_auth(&target);
+impl<'a> SmartHttpSession<'a> {
+    pub(crate) fn new(target: HttpTarget, alloc: Alloc<'a>) -> io::Result<Self> {
+        let auth = resolve_initial_auth(&target, alloc)?;
         let negotiated_proto = if target.tls { "https" } else { "http/1.1" };
-        SmartHttpSession {
+        Ok(SmartHttpSession {
             target,
             auth,
             tried_gh_cli_auth: false,
             conn: None,
             negotiated_proto,
-        }
+            reconnects: 0,
+            alloc,
+        })
     }
 
     pub(crate) fn proto_label(&self) -> &'static str {
         self.negotiated_proto
     }
 
+    /// How many requests were replayed on a fresh connection (only [`Replay::Idempotent`] ones).
+    pub(crate) fn reconnects(&self) -> u32 {
+        self.reconnects
+    }
+
     fn ensure_connected(&mut self) -> io::Result<()> {
         if self.conn.is_some() {
             return Ok(());
         }
-        let tcp = TcpStream::connect(self.target.socket_addr())?;
-        let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(60)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
+        let peer = self.target.socket_addr();
+        let tcp = TcpStream::connect(&peer)?;
+        let socket_err = |op: SocketOp| {
+            let peer = peer.clone();
+            move |source: io::Error| io::Error::from(BgitError::Socket { op, peer, source })
+        };
+        tcp.set_nodelay(true).map_err(socket_err(SocketOp::SetNoDelay))?;
+        // The timeouts bound every read and write below; a socket without them could hang forever.
+        tcp.set_read_timeout(Some(Duration::from_secs(60)))
+            .map_err(socket_err(SocketOp::SetReadTimeout))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(60)))
+            .map_err(socket_err(SocketOp::SetWriteTimeout))?;
 
         if !self.target.tls {
             self.negotiated_proto = "http/1.1";
@@ -376,7 +436,7 @@ impl SmartHttpSession {
             return Ok(());
         }
 
-        let cfg = tls_client_config()?;
+        let cfg = tls_client_config(self.alloc)?;
         let server_name = ServerName::try_from(self.target.host.clone())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host `{}`", self.target.host)))?;
         let client = ClientConnection::new(cfg, server_name)
@@ -395,7 +455,7 @@ impl SmartHttpSession {
                 out_buffer: 4 << 20,
                 ..H2Limits::DEFAULT
             };
-            let h2 = H2Conn::client(limits, H2Instant::ZERO, Alloc::global())
+            let h2 = H2Conn::client(limits, H2Instant::ZERO, self.alloc)
                 .map_err(|e| io::Error::other(format!("blaze-h2 init: {e}")))?;
             self.negotiated_proto = "h2+tls1.3";
             self.conn = Some(LiveConn::H2 { tls, h2, epoch: StdInstant::now() });
@@ -406,7 +466,9 @@ impl SmartHttpSession {
         Ok(())
     }
 
-    /// Executes one HTTP request (following redirects and retrying once on 401 with `gh auth token`).
+    /// Executes one HTTP request, following redirects and asking `gh auth token` once on a 401.
+    /// `replay` says whether the request may be sent again when the reused connection it went
+    /// out on fails (see [`Replay`]).
     pub(crate) fn exchange(
         &mut self,
         method: &str,
@@ -414,11 +476,12 @@ impl SmartHttpSession {
         content_type: Option<&str>,
         git_v2: bool,
         body: &[u8],
+        replay: Replay,
     ) -> io::Result<Vec<u8>> {
         let mut redirects = 0u8;
         loop {
             let full_path = format!("{}{}", self.target.base_path, suffix_path_and_query);
-            let reply = self.exchange_once(method, &full_path, content_type, git_v2, body)?;
+            let reply = self.exchange_once(method, &full_path, content_type, git_v2, body, replay)?;
             match reply.status {
                 200 => {
                     if reply
@@ -426,13 +489,13 @@ impl SmartHttpSession {
                         .as_deref()
                         .is_some_and(|e| e.eq_ignore_ascii_case("gzip"))
                     {
-                        let mut inflated = OwnVec::new_in(Alloc::global());
+                        let mut inflated = OwnVec::new_in(self.alloc);
                         let limits = DeflateLimits {
                             most_out: 512 << 20,
                             most_ratio: 1024,
                             most_header: 64 << 10,
                         };
-                        gunzip(&reply.body, limits, Alloc::global(), &mut inflated)
+                        gunzip(&reply.body, limits, self.alloc, &mut inflated)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("gzip decode: {e}")))?;
                         return Ok(inflated.as_slice().to_vec());
                     }
@@ -458,7 +521,7 @@ impl SmartHttpSession {
                             || next_target.tls != self.target.tls
                         {
                             self.conn = None;
-                            self.auth = resolve_initial_auth(&next_target);
+                            self.auth = resolve_initial_auth(&next_target, self.alloc)?;
                         }
                         self.target = next_target;
                     } else {
@@ -467,7 +530,7 @@ impl SmartHttpSession {
                 }
                 401 if !self.tried_gh_cli_auth => {
                     self.tried_gh_cli_auth = true;
-                    if let Some(gh_auth) = resolve_gh_cli_auth(&self.target.host) {
+                    if let Some(gh_auth) = resolve_gh_cli_auth(&self.target.host, self.alloc)? {
                         self.auth = Some(gh_auth);
                         continue;
                     }
@@ -498,14 +561,51 @@ impl SmartHttpSession {
         content_type: Option<&str>,
         git_v2: bool,
         body: &[u8],
+        replay: Replay,
     ) -> io::Result<HttpReply> {
-        // Retry once transparently if a reused keep-alive connection was closed by peer.
-        for attempt in 0..2 {
-            let was_reused = self.conn.is_some();
-            self.ensure_connected()?;
+        let was_reused = self.conn.is_some();
+        let first = self.send_once(method, full_path, content_type, git_v2, body);
+        let err = match first {
+            Ok(reply) => return Ok(reply),
+            Err(e) => e,
+        };
+        // A keep-alive connection the server closed while idle fails the next request on it. Only
+        // a request declared idempotent goes out again, once, on a fresh connection, and the
+        // replay is counted (`reconnects`, shown in the command's summary). A fresh connection's
+        // failure, or a non-idempotent request's, is the caller's error.
+        if !(was_reused && replay == Replay::Idempotent) {
+            return Err(err);
+        }
+        self.reconnects += 1;
+        self.send_once(method, full_path, content_type, git_v2, body).map_err(|again| {
+            io::Error::new(
+                again.kind(),
+                format!(
+                    "{method} {full_path} on {}: failed on the reused connection ({err}) and again on a fresh one: {again}",
+                    self.target.authority()
+                ),
+            )
+        })
+    }
+
+    /// Sends one request on the live connection (connecting first if there is none). The
+    /// connection is dropped after an error or when the server does not keep it alive.
+    fn send_once(
+        &mut self,
+        method: &str,
+        full_path: &str,
+        content_type: Option<&str>,
+        git_v2: bool,
+        body: &[u8],
+    ) -> io::Result<HttpReply> {
+        self.ensure_connected()?;
+        {
             let authority = self.target.authority();
             let auth_hdr = self.auth.as_deref();
-            let res = match self.conn.as_mut().expect("connected") {
+            let Some(conn) = self.conn.as_mut() else {
+                return Err(io::Error::other("bgit http: no connection after connecting"));
+            };
+            let res = match conn {
                 LiveConn::H2 { tls, h2, epoch } => h2_exchange(
                     tls,
                     h2,
@@ -544,27 +644,29 @@ impl SmartHttpSession {
                     if !keep_alive {
                         self.conn = None;
                     }
-                    return Ok(reply);
-                }
-                Err(e) if was_reused && attempt == 0 => {
-                    self.conn = None;
-                    let _ = e;
-                    continue;
+                    Ok(reply)
                 }
                 Err(e) => {
                     self.conn = None;
-                    return Err(e);
+                    Err(e)
                 }
             }
         }
-        unreachable!()
+    }
+}
+
+/// The socket's peer address for an error message; an unknown peer says why it is unknown.
+fn peer_label(sock: &TcpStream) -> String {
+    match sock.peer_addr() {
+        Ok(addr) => addr.to_string(),
+        Err(e) => format!("<peer unknown: {e}>"),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn h2_exchange(
     tls: &mut StreamOwned<ClientConnection, TcpStream>,
-    h2: &mut H2Conn<'static>,
+    h2: &mut H2Conn<'_>,
     epoch: StdInstant,
     method: &str,
     authority: &str,
@@ -655,11 +757,18 @@ fn h2_exchange(
                     for i in 0..hdrs.len() {
                         if let Some(f) = hdrs.get(i) {
                             if f.name == b":status" {
-                                if let Ok(s) = core::str::from_utf8(f.value)
-                                    && let Ok(code) = s.parse::<u16>()
-                                {
-                                    status = code;
-                                }
+                                status = core::str::from_utf8(f.value)
+                                    .ok()
+                                    .and_then(|s| s.parse::<u16>().ok())
+                                    .ok_or_else(|| {
+                                        io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            format!(
+                                                "HTTP/2 :status `{}` from {authority} is not a status code",
+                                                String::from_utf8_lossy(f.value)
+                                            ),
+                                        )
+                                    })?;
                             } else if f.name == b"location" {
                                 location = Some(String::from_utf8_lossy(f.value).into_owned());
                             } else if f.name == b"content-encoding" {
@@ -705,15 +814,23 @@ fn h2_exchange(
         }
     }
 
-    // Flush any final SETTINGS ACK / WINDOW_UPDATE frames.
+    // Flush any final SETTINGS ACK / WINDOW_UPDATE frames. A peer that never gets them may stall
+    // the next request on this connection, so a failed write is the request's error (and the
+    // caller drops the connection), not a silently half-acknowledged session.
     loop {
         let n = h2.transmit(&mut tx_buf);
         if n == 0 {
             break;
         }
-        let _ = tls.write_all(&tx_buf[..n]);
+        if let Err(source) = tls.write_all(&tx_buf[..n]) {
+            let peer = peer_label(&tls.sock);
+            return Err(BgitError::Socket { op: SocketOp::WriteH2Frames, peer, source }.into());
+        }
     }
-    let _ = tls.flush();
+    if let Err(source) = tls.flush() {
+        let peer = peer_label(&tls.sock);
+        return Err(BgitError::Socket { op: SocketOp::FlushH2Frames, peer, source }.into());
+    }
 
     Ok((
         HttpReply { status, location, content_encoding, body: resp_body },
@@ -946,15 +1063,22 @@ impl SshSession {
 
     /// Gracefully terminates the Protocol v2 SSH session with a final flush packet.
     pub(crate) fn finish(mut self, send_flush: bool) -> io::Result<()> {
-        if send_flush {
-            let _ = self.stdin.write_all(b"0000");
-            let _ = self.stdin.flush();
-        }
+        // The flush-pkt tells the remote we are done. If ssh already exited the write fails with
+        // a broken pipe; the exit status below is then the real cause, so both are reported.
+        let sent = if send_flush {
+            self.stdin.write_all(b"0000").and_then(|()| self.stdin.flush())
+        } else {
+            Ok(())
+        };
         drop(self.stdin);
         let status = self.child.wait()?;
-        if !status.success() {
-            return Err(io::Error::other(format!("ssh exited with {status}")));
+        match (status.success(), sent) {
+            (true, Ok(())) => Ok(()),
+            (true, Err(e)) => Err(io::Error::new(e.kind(), format!("ssh: send final flush-pkt: {e}"))),
+            (false, Ok(())) => Err(io::Error::other(format!("ssh exited with {status}"))),
+            (false, Err(e)) => Err(io::Error::other(format!(
+                "ssh exited with {status} (sending the final flush-pkt failed: {e})"
+            ))),
         }
-        Ok(())
     }
 }

@@ -6,7 +6,14 @@
 //!
 //! It also runs each scroll's overlay scroller (`Scroller`): when it shows and fades, how wide each axis's knob is
 //! (`ScrollerState`), and its parts' fade.
+//!
+//! A driver over the flecs C API (its systems are flecs callbacks). The `Matched` system's per-frame table of ids is
+//! std's `HashMap` of std `String`s and stays so until the module entry hands the module an allocator
+//! (`harness_native_api::module!`'s `install(world)` takes none, so a system closure has no frame to make it in).
 use std::collections::HashMap;
+
+use blaze_own::FixedString;
+use blaze_text::Writes;
 
 use harness_native_api::{Clock, moving, reduced, settle};
 use harness_native_flecs::prelude::*;
@@ -22,9 +29,13 @@ use harness_native_ui_motion_api::{
 use harness_native_ui_node_api::{Hidden, Laid};
 use harness_native_ui_spring_api::{Spring, Tune};
 
-/// The token prefab `ui.spring.<name>`'s `Motion`.
+/// The token prefab `ui.spring.<name>`'s `Motion`. The path is written on the stack: `name` is one of this file's own
+/// spring names (`transition`, `matched`, `layout`, ...), so one past the buffer is a bug here, and panics naming it.
 fn token(w: WorldRef<'_>, name: &str) -> Option<Motion> {
-    w.try_lookup(&format!("ui::spring::{name}")).and_then(|t| t.try_cloned::<&Motion>())
+    let mut path = FixedString::<64>::new();
+    path.str("ui::spring::").str(name);
+    let path = path.text().unwrap_or_else(|_| panic!("harness-native-ui-motion: spring name {name:?} is past the 64-byte token path"));
+    w.try_lookup(path).and_then(|t| t.try_cloned::<&Motion>())
 }
 
 /// The spring a node moves on: its own `Motion`, else the token's.
@@ -299,7 +310,7 @@ pub fn install(world: WorldRef<'_>) {
             // drawn where the slide is, going on toward where it was last sent (a new selection's pill neither lands on
             // its row for a frame, nor loses one of the slide, nor squeezes into a row that has not opened). With
             // nowhere it was going, it is drawn nowhere until it has a frame.
-            let settling = std::iter::successors(Some(o), |n| n.parent()).any(|n| n.has(Settling::id()));
+            let settling = core::iter::successors(Some(o), |n| n.parent()).any(|n| n.has(Settling::id()));
             let to = match l.filter(|_| !settling) {
                 Some(l) => Laid { x: l.x + sx, y: l.y + sy, ..l },
                 None if st.started => Laid { x: st.gx, y: st.gy, w: st.gw, h: st.gh },

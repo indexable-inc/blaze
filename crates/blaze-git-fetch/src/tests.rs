@@ -1,6 +1,6 @@
 //! The crate's promises, each with its oracle and a planted bug:
 //!
-//! - SHA-1 is FIPS 180-4's, and an object id is git's;
+//! - an object id is git's (SHA-1 itself is blaze-sha1's, tested there);
 //! - a pack built here (whole objects, offset deltas, reference deltas before their bases)
 //!   reads back to the files it was built from;
 //!   through a base cache of any bound;
@@ -31,7 +31,6 @@ use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 use crate::{
     CacheStats, GitFetchPlant, Index, Kind, Mode, Oid, PackError, PackLimits, PackWhy, Pkt, PlantedIndex, TreeError,
     TreeLimits, TreeWhy, check_advertisement, fetch_request, fetched_pack, files, find_ref, ls_refs,
-    sha1::{Sha1, sha1},
 };
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
@@ -43,26 +42,8 @@ const PACK: PackLimits =
     PackLimits { most_objects: 10_000, most_object: 1 << 24, most_total: 1 << 26, most_depth: 64, most_cache: 1 << 20 };
 const TREE: TreeLimits = TreeLimits { most_files: 10_000, most_path: 4096, most_depth: 64 };
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[test]
-fn sha1_known_answers() {
-    assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-    assert_eq!(hex(&sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
-    assert_eq!(
-        hex(&sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
-        "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
-    );
-    let million = vec![b'a'; 1_000_000];
-    assert_eq!(hex(&sha1(&million)), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
-    // Fed in odd pieces, the same.
-    let mut h = Sha1::new();
-    for piece in million.chunks(1013) {
-        h.update(piece);
-    }
-    assert_eq!(hex(&h.finish()), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+fn object_ids_are_gits() {
     // `git hash-object` of a file holding "hello world\n".
     assert_eq!(Oid::of(Kind::Blob, b"hello world\n").to_string(), "3b18e512dba79e4c8300dd08aeb37f8e728b8dad");
     assert_eq!(Oid::of(Kind::Tree, b"").to_string(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
@@ -100,12 +81,9 @@ fn ofs(back: u64, out: &mut StdVec<u8>) {
     out.extend_from_slice(&bytes);
 }
 
-fn varint(mut n: usize, out: &mut StdVec<u8>) {
-    while n >= 0x80 {
-        out.push((n & 0x7f) as u8 | 0x80);
-        n >>= 7;
-    }
-    out.push(n as u8);
+fn varint(n: usize, out: &mut StdVec<u8>) {
+    let (bytes, len) = blaze_leb128::encode_u64(n as u64);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 #[derive(Clone, Debug)]
@@ -195,7 +173,7 @@ fn write_pack(objects: &[(Kind, StdVec<u8>, How)], deltas: &[StdVec<u8>], early:
             }
         }
     }
-    let trailer = sha1(&out);
+    let trailer = blaze_sha1::digest(&out);
     out.extend_from_slice(&trailer);
     out
 }
@@ -629,7 +607,7 @@ fn a_missing_base_and_an_oversized_object_are_refused() {
         // The first entry: a one-byte header (blob, size 8) and its zlib stream.
         let first = 12 + 1 + zlib(b"the base").len();
         out.extend_from_slice(&full[first..full.len() - 20]);
-        let trailer = sha1(&out);
+        let trailer = blaze_sha1::digest(&out);
         out.extend_from_slice(&trailer);
         out
     };
@@ -1054,7 +1032,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         blaze_deflate::zlib(bytes, blaze_deflate::Level::Fast, heap(), &mut z).expect("zlib");
         pack.extend_from_slice(z.as_slice());
     }
-    let pack_sha = crate::sha1::sha1(&pack);
+    let pack_sha = blaze_sha1::digest(&pack);
     pack.extend_from_slice(&pack_sha);
 
     // Build a valid Git v1 .idx (no 8-byte signature): 256-entry fanout + sorted (be32 offset, 20-byte oid) + 40-byte trailer.
@@ -1069,7 +1047,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         idx.extend_from_slice(&oid.0);
     }
     idx.extend_from_slice(&pack_sha);
-    let idx_sha = crate::sha1::sha1(&idx);
+    let idx_sha = blaze_sha1::digest(&idx);
     idx.extend_from_slice(&idx_sha);
 
     let parsed = Idx::parse(&idx, 16).expect("v1 idx parses");
@@ -1168,7 +1146,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         let mut zdelta = Vec::new_in(heap());
         blaze_deflate::zlib(delta_stream.as_slice(), blaze_deflate::Level::Fast, heap(), &mut zdelta).expect("zlib");
         dpack.extend_from_slice(zdelta.as_slice());
-        let dpack_sha = crate::sha1::sha1(&dpack);
+        let dpack_sha = blaze_sha1::digest(&dpack);
         dpack.extend_from_slice(&dpack_sha);
 
         let mut ditems = vec![(base_oid, base_off), (derived_oid, delta_off)];
@@ -1183,7 +1161,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
             didx.extend_from_slice(&o.0);
         }
         didx.extend_from_slice(&dpack_sha);
-        let didx_sha = crate::sha1::sha1(&didx);
+        let didx_sha = blaze_sha1::digest(&didx);
         didx.extend_from_slice(&didx_sha);
 
         let tight = crate::PackLimits {
@@ -1221,7 +1199,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         unsorted[1024..1048].copy_from_slice(&e1);
         unsorted[1048..1072].copy_from_slice(&e0);
         let body_len = unsorted.len() - 20;
-        let sha = crate::sha1::sha1(&unsorted[..body_len]);
+        let sha = blaze_sha1::digest(&unsorted[..body_len]);
         unsorted[body_len..].copy_from_slice(&sha);
         assert!(matches!(
             ObjectDb::new(&[(&unsorted, pack.len() as u64)], PACK, heap()),
@@ -1251,7 +1229,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         v2.extend_from_slice(&12u32.to_be_bytes());
         v2.extend_from_slice(&24u32.to_be_bytes());
         v2.extend_from_slice(&pack_sha);
-        let sha = crate::sha1::sha1(&v2);
+        let sha = blaze_sha1::digest(&v2);
         v2.extend_from_slice(&sha);
         assert!(matches!(
             ObjectDb::new(&[(&v2, pack.len() as u64)], PACK, heap()),

@@ -177,18 +177,18 @@ impl fmt::Display for JudgeError {
                 write!(
                     f,
                     "the {side}'s tests are not sorted by item and each once at item {}: the judge takes them so (rule 25)",
-                    Hex(&item.0)
+                    Hex(&item.0[..8])
                 )
             }
             JudgeError::MovedOrder { name } => write!(
                 f,
                 "the moved functions are not sorted by name and each once at function {}: the judge takes them so (rule 25)",
-                Hex(&name.0)
+                Hex(&name.0[..8])
             ),
             JudgeError::ExpectationOrder { read } => write!(
                 f,
                 "the moved expectations are not sorted by name and each once at read {}: the judge takes them so (rule 25)",
-                Hex(&read.0)
+                Hex(&read.0[..8])
             ),
         }
     }
@@ -431,7 +431,7 @@ impl JudgeFinding {
     /// where "in the change .." is `in the change that moved function 0700000000000000 it
     /// entered`, or `in a change the head cannot place: it has no last run of the test`.
     pub fn message(&self, out: &mut dyn fmt::Write) -> fmt::Result {
-        let test = Hex(&self.test.0);
+        let test = Hex(&self.test.0[..8]);
         match self.changed {
             Changed::TestDeleted { last } => {
                 write!(out, "test {test} was deleted; ")?;
@@ -456,7 +456,7 @@ impl JudgeFinding {
                 }
             }
             Changed::ExpectationChanged { read, more } => {
-                write!(out, "test {test} read expectation {}, which changed", Hex(&read.0))?;
+                write!(out, "test {test} read expectation {}, which changed", Hex(&read.0[..8]))?;
                 if more > 0 {
                     write!(out, " (and {more} more)")?;
                 }
@@ -464,7 +464,7 @@ impl JudgeFinding {
             Changed::JudgeAndCodeMoved => write!(out, "test {test}'s own body moved")?,
         }
         match self.reach {
-            Reach::Entered(function) => write!(out, " in the change that moved function {} it entered", Hex(&function.0)),
+            Reach::Entered(function) => write!(out, " in the change that moved function {} it entered", Hex(&function.0[..8])),
             Reach::Unknown => out.write_str(" in a change the head cannot place: it has no last run of the test"),
             // Only a deletion is gone, and it returned above.
             Reach::Gone => Ok(()),

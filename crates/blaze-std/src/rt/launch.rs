@@ -24,7 +24,7 @@ use crate::{
     spec::{RunSpec, SPEC_HEADER, SPEC_LIMITS},
 };
 
-use super::{Exit, error_line, open_native, process_start, run_io, start_dir, write_out};
+use super::{Exit, error_line, open_native_heap, process_start, run_io, start_dir, write_out};
 use crate::{args::ArgList, env::Vars, grant::Started};
 
 /// How long the launcher waits for the parent to finish writing the spec and close its end.
@@ -95,7 +95,7 @@ pub fn launch_with<R: crate::entry::Outcome>(
                 // A command reads every folder above the one it was started in; its command line
                 // is the process's, less the `--grant`s the launcher took.
                 Started::Ordinary => {
-                    open_native(os, ArgList::process_after(block, taken), Vars::process(block), start_dir(), u8::MAX)
+                    open_native_heap(os, ArgList::process_after(block, taken), Vars::process(block), start_dir(), u8::MAX, heap)
                 }
                 // A spec-made world is the spec's alone: its command line, environment and
                 // directory (`RunSpec::read` refuses a directory that is not absolute).
@@ -105,7 +105,7 @@ pub fn launch_with<R: crate::entry::Outcome>(
                     let env: Vec<(String, String)> =
                         given.env.iter().map(|(name, value)| (name.as_str().to_string(), value.as_str().to_string())).collect();
                     // No folder above the spec's directory until a grant names levels.
-                    open_native(os, ArgList::given(args), Vars::given(env), std::path::Path::new(given.dir.as_str()), 0)
+                    open_native_heap(os, ArgList::given(args), Vars::given(env), std::path::Path::new(given.dir.as_str()), 0, heap)
                 }
             };
             run_io(world, main_of(manifest, &spec, started, fake.as_ref(), heap, body))

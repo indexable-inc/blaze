@@ -30,7 +30,7 @@ site {
     Section nix(title: "With Nix") {
       Code profile(lang: "bash", text: `nix profile install github:indexable-inc/blaze
         nix run github:indexable-inc/blaze -- build   # try it without installing`)
-      Dim cache("Nix compiles blaze from source; there is no binary cache yet. In a flake, take `blaze.packages.\$\{system}.blaze` from the input `github:indexable-inc/blaze`.")
+      Dim cache("The flake wraps the published release, the same binaries the installer downloads, for macOS on Apple silicon and Linux on ARM64; nothing is compiled. In a flake, take `blaze.packages.\$\{system}.blaze` from the input `github:indexable-inc/blaze`.")
     }
 
     Section from_source(title: "Building blaze itself") {

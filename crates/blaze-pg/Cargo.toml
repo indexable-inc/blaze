@@ -14,7 +14,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-base64.workspace = true
+# SCRAM's attributes: the salt, the proof and the verifier, standard padded base64 read canonically.
+blaze-base64.workspace = true
 # Named casts (`usize_from_u32`, `u64_from_usize`), the fix `blaze::as_cast` asks for.
 blaze-cast.workspace = true
 blaze-sha256.workspace = true
@@ -22,6 +23,8 @@ blaze-sql.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
+# The RFC vectors, written as hex.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

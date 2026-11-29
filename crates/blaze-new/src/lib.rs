@@ -15,17 +15,16 @@
 
 #![feature(allocator_api)]
 
+use core::fmt;
 use std::alloc::Global;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use blaze_data::Value;
-use blaze_manifest::error::ManifestError;
-use blaze_manifest::schema::PackageName;
+use blaze_manifest::names::{NameError, NameFault};
 use blaze_toml::{Document, EditError, Item, Limits, Origin, write_string};
 
 /// The edition `cargo new` writes when none is asked.
@@ -205,7 +204,7 @@ pub enum NewError {
     NoName { path: PathBuf },
     NonUnicodeName { name: OsString },
     /// A name that is no package name: blaze-manifest's refusal, then the help.
-    InvalidName { error: ManifestError, help: String },
+    InvalidName { name: String, fault: NameFault, help: String },
     Keyword { name: String, help: String },
     /// `deps`, `examples`, `build` or `incremental`, for a package with a binary.
     ArtifactName { name: String, help: String },
@@ -256,7 +255,7 @@ impl fmt::Display for NewError {
                 write!(f, "cannot auto-detect package name from path {:?} ; use --name to override", path.as_os_str())
             }
             NewError::NonUnicodeName { name } => write!(f, "cannot create package with a non-unicode name: {name:?}"),
-            NewError::InvalidName { error, help } => write!(f, "{error}{help}"),
+            NewError::InvalidName { name, fault, help } => write!(f, "{}{help}", NameError { name, fault: *fault }),
             NewError::Keyword { name, help } => write!(f, "invalid package name `{name}`: it is a Rust keyword{help}"),
             NewError::ArtifactName { name, help } => {
                 write!(f, "invalid package name `{name}`: it conflicts with cargo's build directory names{help}")
@@ -432,8 +431,8 @@ fn check_name(
         }
         help
     };
-    PackageName::new(name)
-        .map_err(|err| NewError::InvalidName { error: ManifestError::Resolve(err), help: bin_help() })?;
+    blaze_manifest::names::package_name(name)
+        .map_err(|e| NewError::InvalidName { name: name.to_owned(), fault: e.fault, help: bin_help() })?;
 
     if is_keyword(name) {
         return Err(NewError::Keyword { name: name.to_owned(), help: bin_help() });
@@ -717,7 +716,7 @@ impl IgnoreList {
         let mut existing_items = Vec::new();
         for (i, line) in existing.split(|it| *it == b'\n').enumerate() {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            match std::str::from_utf8(line) {
+            match core::str::from_utf8(line) {
                 Ok(s) => existing_items.push(s.to_owned()),
                 Err(_) => return Err(NewError::IgnoreNotUtf8 { line: i }),
             }
@@ -884,6 +883,54 @@ fn init_vcs(path: &Path, vcs: VersionControl, cwd: &Path) -> Result<(), NewError
     Ok(())
 }
 
+/// Removes `.` and resolves `..` lexically, without touching the file system: cargo's
+/// `cargo_util::paths::normalize_path` (blaze-manifest's `paths.rs` held it until 2544cddab3).
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    // On Windows the daemon's `/C:/a` has no prefix: pushed part by part, its `C:` would take the
+    // root's place (`C:a`). It stays `/`-separated, as the daemon names it.
+    if cfg!(windows) && path.has_root() && !matches!(path.components().next(), Some(Component::Prefix(..))) {
+        let mut parts = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::Normal(c) => parts.push(c.to_string_lossy()),
+                _ => {}
+            }
+        }
+        return PathBuf::from(format!("/{}", parts.join("/")));
+    }
+    let mut components = path.components().peekable();
+    let mut ret = if let Some(c @ Component::Prefix(..)) = components.peek().cloned() {
+        components.next();
+        PathBuf::from(c.as_os_str())
+    } else {
+        PathBuf::new()
+    };
+
+    for component in components {
+        match component {
+            Component::Prefix(..) => unreachable!(),
+            Component::RootDir => ret.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if ret.ends_with(Component::ParentDir) {
+                    ret.push(Component::ParentDir);
+                } else {
+                    let popped = ret.pop();
+                    if !popped && !ret.has_root() {
+                        ret.push(Component::ParentDir);
+                    }
+                }
+            }
+            Component::Normal(c) => ret.push(c),
+        }
+    }
+    ret
+}
+
 /// The manifest nearest `path` among its ancestors: cargo's `find_root_manifest_for_wd`.
 fn find_root_manifest_for_wd(path: &Path) -> Option<PathBuf> {
     path.ancestors().map(|it| it.join("Cargo.toml")).find(|it| it.exists())
@@ -912,7 +959,7 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
     let edition = opts.edition.unwrap_or(default_edition(opts.bstd.is_some()));
     // A blaze edition's, when the package is of one; a value that is no edition's is the
     // command line's to refuse, and is written as asked, as cargo writes it.
-    let blaze = edition::BlazeEdition::from_manifest(edition).ok().flatten();
+    let blaze = edition::BlazeEdition::of_manifest(edition).ok().flatten();
     if blaze.is_some() && !BSTD_SHIPS && opts.bstd.is_none() {
         return Err(NewError::NeedsBstd { edition: edition.to_owned() });
     }
@@ -932,7 +979,7 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
         }
     }
 
-    let manifest_path = blaze_manifest::paths::normalize_path(&path.join("Cargo.toml"));
+    let manifest_path = normalize_path(&path.join("Cargo.toml"));
     if let Some(root_manifest_path) = find_root_manifest_for_wd(&manifest_path) {
         let root_manifest =
             std::fs::read_to_string(&root_manifest_path).map_err(io_error(Doing::Read, &root_manifest_path))?;

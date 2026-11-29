@@ -4,7 +4,7 @@
 //! mismatch, and function pointer equality. Each expectation is from LIR's own semantics
 //! (docs/v2/plan/design/lir.md), quoted at the test.
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use super::{Bodies, BodyId, Outcome, Val, run_calls_in, run_in};
 use crate::{
@@ -36,8 +36,8 @@ const V_RELOCS: [DatumReloc; 2] = [
 ];
 
 /// A builder of a function taking `params` and returning `rets`, its entry block begun.
-fn start(params: &[Ty], rets: &[Ty]) -> Builder<Global, Full> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn start(params: &[Ty], rets: &[Ty]) -> Builder<TestHeap, Full> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = signature(&mut b, params, rets);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -45,14 +45,14 @@ fn start(params: &[Ty], rets: &[Ty]) -> Builder<Global, Full> {
     b
 }
 
-fn signature(b: &mut Builder<Global, Full>, params: &[Ty], rets: &[Ty]) -> SigId {
+fn signature(b: &mut Builder<TestHeap, Full>, params: &[Ty], rets: &[Ty]) -> SigId {
     let params: Vec<Param> = params.iter().map(|&it| Param::of(it)).collect();
     let rets: Vec<Param> = rets.iter().map(|&it| Param::of(it)).collect();
     b.sig(Conv::C, Variadic::No, &params, &rets)
 }
 
 /// `fn() -> i32 { n }`.
-fn returning(n: u128) -> Func<Global> {
+fn returning(n: u128) -> Func<TestHeap> {
     let mut b = start(&[], &[Ty::I32]);
     let n = b.iconst(Ty::I32, n);
     b.ret(&[n]);
@@ -63,8 +63,8 @@ fn returning(n: u128) -> Func<Global> {
 /// returning 20.
 struct Prog {
     refs: Vec<(RefId, Target)>,
-    g1: Func<Global>,
-    g2: Func<Global>,
+    g1: Func<TestHeap>,
+    g2: Func<TestHeap>,
 }
 
 impl Prog {
@@ -103,7 +103,7 @@ impl Bodies for Prog {
     }
 }
 
-fn undefined(inst: Value, why: &'static str) -> Outcome<Global> {
+fn undefined(inst: Value, why: &'static str) -> Outcome<TestHeap> {
     Outcome::Undefined { inst: inst.0 as usize, why }
 }
 
@@ -119,8 +119,8 @@ fn a_string_datums_third_byte_loads() {
     let third = b.load(Ty::I8, Flags::NONE, p, 2, MemAttrs::aligned(0));
     b.ret(&[third]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(u128::from(b'l'))]));
+    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from(b'l'))]));
 }
 
 /// A static whose word is the address of a second datum plus 1, read through. lir.md: "the
@@ -138,8 +138,8 @@ fn a_statics_relocation_reaches_a_second_datum() {
     b.ret(&[y]);
     let f = b.finish_checked().expect("f builds");
     let prog = Prog::new(vec![(s, Target::Datum(S))]);
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(u128::from(b'y'))]));
+    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from(b'y'))]));
 }
 
 /// A write to the function's own data is undefined; a mutable static keeps a write, and a
@@ -156,7 +156,7 @@ fn read_only_data_refuses_a_write_and_a_mutable_static_keeps_one() {
     b.store(Flags::NONE, seven, p, 0, MemAttrs::aligned(0));
     b.ret(&[]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
+    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
     let store = Value(seven.0 + 1);
     assert_eq!(outcome, undefined(store, "a write to read-only data"));
 
@@ -170,8 +170,8 @@ fn read_only_data_refuses_a_write_and_a_mutable_static_keeps_one() {
     b.ret(&[x]);
     let g = b.finish_checked().expect("g builds");
     let prog = Prog::new(vec![(m, Target::Datum(M))]);
-    let outcome = run_calls_in(g.view(), F, &[], FUEL, &prog, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(41)]));
+    let outcome = run_calls_in(g.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(41)]));
 }
 
 /// The vtable shape: a read-only table of two function pointers, each loaded (`invariant`,
@@ -192,8 +192,8 @@ fn a_table_of_function_pointers_calls_each_callee() {
     b.ret(&[x, y]);
     let f = b.finish_checked().expect("f builds");
     let prog = Prog::new(vec![(v, Target::Datum(V))]);
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(10), Val::Int(20)]));
+    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(10), Val::Int(20)]));
 }
 
 /// A call through `G1`'s pointer as if it returned `i64`. lir.md: "`call`, `call_indirect`";
@@ -210,7 +210,7 @@ fn a_call_through_a_pointer_of_another_signature_is_undefined() {
     b.ret(&[x]);
     let f = b.finish_checked().expect("f builds");
     let prog = Prog::new(vec![(g, Target::Func(G1))]);
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, Global).expect("the evaluator runs it");
+    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
     assert_eq!(outcome, undefined(x, "a call through a function pointer of another signature"));
 }
 
@@ -230,6 +230,6 @@ fn function_pointers_are_equal_by_function() {
     b.ret(&[same, other, not_null]);
     let f = b.finish_checked().expect("f builds");
     let prog = Prog::new(vec![(r0, Target::Func(G1)), (r1, Target::Func(G1)), (r2, Target::Func(G2))]);
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(1), Val::Int(0), Val::Int(1)]));
+    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(1), Val::Int(0), Val::Int(1)]));
 }

@@ -157,7 +157,7 @@ fn put_hex(w: &mut Wire, mut n: u32) {
     let mut at = digits.len();
     loop {
         at -= 1;
-        digits[at] = b"0123456789abcdef"[(n % 16) as usize];
+        digits[at] = blaze_hex::digit((n % 16) as u8);
         n /= 16;
         if n == 0 {
             break;
@@ -170,7 +170,7 @@ fn put_hex(w: &mut Wire, mut n: u32) {
 mod tests {
     use super::*;
 
-    fn wire(r: Response) -> std::vec::Vec<u8> {
+    fn wire(r: Response) -> alloc::vec::Vec<u8> {
         r.encode().as_bytes().to_vec()
     }
 

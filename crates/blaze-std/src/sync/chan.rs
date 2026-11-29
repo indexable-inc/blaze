@@ -35,7 +35,8 @@
 //! - Cost: one allocation of `capacity` slots when made; a send or receive is a lock, a copy of
 //!   the value into or out of its slot and, when the other side may wait, a notify.
 
-use core::{alloc::Allocator, fmt, marker::PhantomData, num::NonZeroUsize};
+use core::alloc::Allocator;
+use core::{fmt, marker::PhantomData, num::NonZeroUsize};
 
 use blaze_own::Vec;
 

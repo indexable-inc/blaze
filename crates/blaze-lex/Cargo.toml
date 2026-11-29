@@ -18,6 +18,8 @@ blaze-memchr.workspace = true
 blaze-unicode.workspace = true
 
 [dev-dependencies]
+# examples/cost.rs: the CPU's AVX2, by the tree's one detection (`blaze_blake3::cpu`).
+blaze-blake3.workspace = true
 blaze-sim.workspace = true
 rustc_lexer.workspace = true
 

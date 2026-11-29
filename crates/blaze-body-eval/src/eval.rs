@@ -387,11 +387,8 @@ pub(crate) struct StaticSlot {
     pub(crate) mut_static: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum TypeIdTarget {
-    Ty(PTy),
-    Field { base: PTy, variant: u32, field: u32 },
-}
+/// What a `TypeId`'s bits stand for: blaze-consteval's, the one home (rule 30).
+pub(crate) use blaze_consteval::TypeIdTarget;
 
 pub(crate) struct Machine<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> {
     pub(crate) world: &'w W,
@@ -1529,6 +1526,13 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
         let mut work: Vec<(AllocId, &'w ConstRecord<Alloc<'_>>), Alloc<'a>> = Vec::new_in(self.alloc);
         work.push((first_id, rec));
         while let Some((root_id, cur)) = work.pop() {
+            // The `TypeId`s its bytes hold, learned (blaze-consteval `ConstRecord::type_ids`): a
+            // reflection intrinsic asked of one resolves it as if this run had made it.
+            for t in cur.type_ids.iter() {
+                if !self.type_ids.iter().any(|&(k, _)| k == t.bits) {
+                    self.type_ids.push((t.bits, t.target));
+                }
+            }
             let mut ids: Vec<AllocId, Alloc<'a>> = Vec::with_capacity_in(cur.data.allocs.len(), self.alloc);
             for (i, a) in cur.data.allocs.iter().enumerate() {
                 if i == 0 {

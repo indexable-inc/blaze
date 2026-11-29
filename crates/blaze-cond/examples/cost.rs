@@ -1,7 +1,8 @@
 //! What presence conditions cost on real crate roots, against the floor in the crate doc (one
 //! cache probe and one unique-table probe per `ite` step: 10 to 20 ns past L2, ~3 ns in L1).
 //!
-//! `bash examplerun.sh blaze-cond cost <file.rs>...`
+//! `cost <file.rs>...` (the example `cost` of blaze-cond, built in release): each file is
+//! beneath the folder it starts in, granted read only as `src`.
 //!
 //! (a) For each file: a plain text scan for `#[cfg(..)]`, `#![cfg(..)]` and `cfg_attr(..)`; each
 //! is one entry's condition. The space is a dozen real targets (their atoms), every feature the
@@ -13,7 +14,9 @@
 //! (b) Operations a second on random conditions over 32 variables (each an `or` of four
 //! random three-literal cubes).
 
-use std::{env, fs, hint::black_box, time::Instant};
+#![feature(macro_attr)]
+
+use core::{hint::black_box, time::Duration};
 
 use blaze_cond::{
     Atom, Bdd, Cond, Limits, Space, SpaceBuilder, Var,
@@ -21,7 +24,21 @@ use blaze_cond::{
     isop::Cover,
     portable::{export, import},
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Arena, FrameString, FrameVec};
+use bstd::{
+    Cx,
+    args::Args,
+    clock::{Clock, Instant},
+    entry::Error,
+    fs::{Dir, ReadOnly},
+    mem::Mem,
+    out::Out,
+    path::Path,
+};
+
+/// The most one measurement's arena hands out: two diagrams of up to 2^23 nodes, their unique
+/// tables and caches, and the blocks their growth left behind.
+const ARENA_BYTES: usize = 1 << 30;
 
 /// A target and its atoms: (name, `unix`/`windows`/"", family, os, arch, pointer width, env,
 /// vendor, 64-bit atomics, panic).
@@ -59,9 +76,9 @@ const TARGET_ATOMS: &[&str] = &[
     "target_abi",
 ];
 
-fn atoms_of(row: &Row) -> Vec<Atom<'static>> {
+fn atoms_of<'a>(arena: Arena<'a>, row: &Row) -> FrameVec<'a, Atom<'static>> {
     let (_, flag, family, os, arch, width, env, vendor, atomic64, panic) = *row;
-    let mut atoms = vec![
+    let mut atoms = FrameVec::from_iter_in(&arena, [
         Atom::pair("target_family", family),
         Atom::pair("target_os", os),
         Atom::pair("target_arch", arch),
@@ -74,12 +91,12 @@ fn atoms_of(row: &Row) -> Vec<Atom<'static>> {
         Atom::pair("target_has_atomic", "16"),
         Atom::pair("target_has_atomic", "32"),
         Atom::pair("target_has_atomic", "ptr"),
-    ];
+    ]);
     if !flag.is_empty() {
-        atoms.push(Atom::flag(flag));
+        atoms.push(&arena, Atom::flag(flag));
     }
     if atomic64 {
-        atoms.push(Atom::pair("target_has_atomic", "64"));
+        atoms.push(&arena, Atom::pair("target_has_atomic", "64"));
     }
     atoms
 }
@@ -112,200 +129,224 @@ fn matching(text: &[u8], open: usize) -> Option<usize> {
 
 /// Every cfg predicate's text in the file: `#[cfg(..)]`, `#![cfg(..)]`, and `cfg_attr`'s first
 /// argument.
-fn predicates(text: &str) -> Vec<(&str, bool)> {
+fn predicates<'t, 'a>(arena: Arena<'a>, text: &'t str) -> FrameVec<'a, (&'t str, bool)> {
     let bytes = text.as_bytes();
-    let mut out = Vec::new();
+    let mut out = FrameVec::new();
     for (needle, attr) in [("#[cfg(", false), ("#![cfg(", false), ("cfg_attr(", true)] {
         let mut from = 0;
         while let Some(at) = text[from..].find(needle) {
             let open = from + at + needle.len() - 1;
             from = open + 1;
             if let Some(close) = matching(bytes, open) {
-                out.push((&text[open + 1..close], attr));
+                out.push(&arena, (&text[open + 1..close], attr));
             }
         }
     }
     out
 }
 
-fn ns(start: Instant, n: usize) -> f64 {
-    start.elapsed().as_nanos() as f64 / n.max(1) as f64
+/// The time from `from` to now on the monotonic clock.
+fn since(clock: &Clock, from: Instant) -> Duration {
+    clock.now().since(from).expect("the monotonic clock does not go back")
 }
 
-fn measure(path: &str, alloc: Alloc<'static>) {
-    let Ok(text) = fs::read_to_string(path) else {
-        println!("{path}: cannot read");
-        return;
-    };
+/// Nanoseconds from `start` to now, a `n`th each.
+fn ns(clock: &Clock, start: Instant, n: usize) -> f64 {
+    since(clock, start).as_nanos() as f64 / n.max(1) as f64
+}
+
+fn measure(cx: &Cx, out: &Out, clock: &Clock, src: &Dir<ReadOnly>, path: &str, mem: &Mem) -> Result<(), Error> {
+    // One arena per file: the expressions, the space, both diagrams and every list die with it.
+    let file = mem.arena("blaze-cond cost: one file", ARENA_BYTES)?;
+    let arena = file.as_arena();
+    let mut held = cx.bytes();
+    src.read_all(cx, &Path::new(path)?, &mut held)?;
+    let text = core::str::from_utf8(held.as_slice())?;
     let short = path.rsplit("/src/").nth(1).map_or(path, |p| p.rsplit('/').next().unwrap_or(p));
-    let mut exprs: Vec<Expr<'_, 'static>> = Vec::new();
+    let mut exprs: FrameVec<'_, Expr<'_, '_>> = FrameVec::new();
     let mut unparsed = 0;
-    for (pred, attr) in predicates(&text) {
-        let parsed = if attr { cfg::parse_prefix(pred, alloc).map(|(e, _)| e) } else { cfg::parse(pred, alloc) };
+    for &(pred, attr) in predicates(arena, text).iter() {
+        let parsed = if attr { cfg::parse_prefix(arena, pred).map(|(e, _)| e) } else { cfg::parse(arena, pred) };
         match parsed {
-            Ok(e) => exprs.push(e),
+            Ok(e) => exprs.push(&arena, e),
             Err(_) => unparsed += 1,
         }
     }
     // The space: the targets, the file's features and its other atoms as switches.
-    let mut b = SpaceBuilder::new_in(alloc);
+    let mut b = SpaceBuilder::new();
     for row in TARGETS {
-        b.target(row.0, &atoms_of(row)).unwrap();
+        b.target(arena, row.0, &atoms_of(arena, row)).unwrap();
     }
-    let (mut features, mut switches, mut target_named) = (Vec::new(), Vec::new(), Vec::new());
-    for e in &exprs {
+    let (mut features, mut switches, mut target_named) = (FrameVec::new(), FrameVec::new(), FrameVec::new());
+    for e in exprs.iter() {
         for op in e.ops.iter() {
             if let Op::Atom(a) = *op {
                 if a.name == "feature" {
-                    features.push(a.value.unwrap_or(""));
+                    features.push(&arena, a.value.unwrap_or(""));
                 } else if TARGET_ATOMS.contains(&a.name) {
-                    target_named.push((a.name, a.value));
+                    target_named.push(&arena, (a.name, a.value));
                 } else {
-                    switches.push((a.name, a.value));
+                    switches.push(&arena, (a.name, a.value));
                 }
             }
         }
     }
-    for list in [&mut features] {
-        list.sort_unstable();
-        list.dedup();
-    }
+    features.sort_unstable();
+    features.dedup();
     switches.sort_unstable();
     switches.dedup();
     target_named.sort_unstable();
     target_named.dedup();
-    for f in &features {
-        b.feature("krate", f).unwrap();
+    for f in features.iter() {
+        b.feature(arena, "krate", f).unwrap();
     }
-    for &(name, value) in &switches {
-        b.switch(Atom { name, value }).unwrap();
+    for &(name, value) in switches.iter() {
+        b.switch(arena, Atom { name, value }).unwrap();
     }
-    let space: Space<'static> = b.build().unwrap();
-    let mut bdd = Bdd::new_in(space.len(), Limits { nodes: 1 << 22, cache_bits: 16 }, alloc).unwrap();
-    let valid = space.valid_in(&mut bdd).unwrap();
+    let space: Space<'_> = b.build(arena).unwrap();
+    let mut bdd = Bdd::new_in(arena, space.len(), Limits { nodes: 1 << 22, cache_bits: 16 }).unwrap();
+    let valid = space.valid_in(arena, &mut bdd).unwrap();
     let valid_nodes = bdd.nodes();
     let before = bdd.stats();
 
     // Lowering: every entry's condition.
-    let mut absent = AVec::new_in(alloc);
-    let start = Instant::now();
-    let mut conds: Vec<Cond> = Vec::with_capacity(exprs.len());
-    for e in &exprs {
-        conds.push(cfg::lower(e, &space, "krate", &mut bdd, &mut absent).unwrap());
+    let mut absent = FrameVec::new();
+    let start = clock.now();
+    let mut conds: FrameVec<'_, Cond> = FrameVec::with_capacity_in(&arena, exprs.len());
+    for e in exprs.iter() {
+        let c = cfg::lower(arena, e, &space, "krate", &mut bdd, &mut absent).unwrap();
+        conds.push(&arena, c);
     }
-    let lower_ns = ns(start, exprs.len());
+    let lower_ns = ns(clock, start, exprs.len());
     let after = bdd.stats();
     let steps = (after.steps - before.steps) as usize;
     let hits = (after.hits - before.hits) as usize;
-    let step_ns = start.elapsed().as_nanos() as f64 / (steps + hits).max(1) as f64;
+    let step_ns = ns(clock, start, steps + hits);
 
-    let mut distinct = conds.clone();
+    let mut distinct = conds.clone_in(&arena);
     distinct.sort_unstable();
     distinct.dedup();
     // The scope record's read list: the union of its entries' supports.
     let mut union = Cond::FALSE;
-    let mut support: AVec<'_, Var> = AVec::new_in(alloc);
-    let mut read: Vec<u16> = Vec::new();
-    for &c in &distinct {
-        bdd.support(c, &mut support).unwrap();
-        read.extend(support.iter().map(|v| v.index()));
-        union = bdd.or(union, c).unwrap();
+    let mut support: FrameVec<'_, Var> = FrameVec::new();
+    let mut read: FrameVec<'_, u16> = FrameVec::new();
+    for &c in distinct.iter() {
+        bdd.support(arena, c, &mut support).unwrap();
+        read.extend(&arena, support.iter().map(|v| v.index()));
+        union = bdd.or(arena, union, c).unwrap();
     }
     read.sort_unstable();
     read.dedup();
 
     // Portable form.
-    let mut bytes = AVec::new_in(alloc);
+    let mut bytes = FrameVec::new();
     let mut total = 0usize;
     let mut most = 0usize;
-    let mut blobs: Vec<Vec<u8>> = Vec::new();
-    let start = Instant::now();
-    for &c in &distinct {
-        export(&mut bdd, &space, c, &mut bytes).unwrap();
+    let mut blobs: FrameVec<'_, &[u8]> = FrameVec::new();
+    let start = clock.now();
+    for &c in distinct.iter() {
+        export(arena, &mut bdd, &space, c, &mut bytes).unwrap();
         total += bytes.len();
         most = most.max(bytes.len());
-        blobs.push(bytes.as_slice().to_vec());
+        let blob: &[u8] = arena.put_slice(bytes.as_slice());
+        blobs.push(&arena, blob);
     }
-    let export_ns = ns(start, distinct.len());
-    let mut fresh = Bdd::new_in(space.len(), Limits { nodes: 1 << 22, cache_bits: 16 }, alloc).unwrap();
-    let start = Instant::now();
-    for blob in &blobs {
-        black_box(import(&mut fresh, &space, blob).unwrap());
+    let export_ns = ns(clock, start, distinct.len());
+    let mut fresh = Bdd::new_in(arena, space.len(), Limits { nodes: 1 << 22, cache_bits: 16 }).unwrap();
+    let start = clock.now();
+    for &blob in blobs.iter() {
+        black_box(import(arena, &mut fresh, &space, blob).unwrap());
     }
-    let import_ns = ns(start, blobs.len());
+    let import_ns = ns(clock, start, blobs.len());
 
     // `implies` over every pair of distinct conditions, and within valid.
-    let start = Instant::now();
+    let start = clock.now();
     let mut implied = 0usize;
-    for &a in &distinct {
-        for &b in &distinct {
-            implied += bdd.implies(a, b).unwrap() as usize;
+    for &a in distinct.iter() {
+        for &b in distinct.iter() {
+            implied += bdd.implies(arena, a, b).unwrap() as usize;
         }
     }
     let pairs = distinct.len() * distinct.len();
-    let implies_ns = ns(start, pairs);
-    let start = Instant::now();
+    let implies_ns = ns(clock, start, pairs);
+    let start = clock.now();
     let mut possible = 0usize;
-    for &c in &distinct {
-        possible += !bdd.disjoint(c, valid).unwrap() as usize;
+    for &c in distinct.iter() {
+        possible += !bdd.disjoint(arena, c, valid).unwrap() as usize;
     }
-    let feasible_ns = ns(start, distinct.len());
+    let feasible_ns = ns(clock, start, distinct.len());
 
     // The longest condition, printed within valid.
-    let mut cover = Cover::new_in(alloc);
-    let mut widest = (0usize, String::new());
+    let mut cover = Cover::new();
+    let mut widest = (0usize, FrameString::new());
     let mut print_ns = 0f64;
-    let start = Instant::now();
-    for &c in &distinct {
-        let lo = bdd.and(c, valid).unwrap();
-        let hi = bdd.or(c, valid.not()).unwrap();
-        cover.compute(&mut bdd, lo, hi, 1 << 20).unwrap();
-        let mut s = String::new();
-        cover.write_cfg(&space, "krate", &mut s).unwrap();
+    let start = clock.now();
+    for &c in distinct.iter() {
+        let lo = bdd.and(arena, c, valid).unwrap();
+        let hi = bdd.or(arena, c, valid.not()).unwrap();
+        cover.compute(arena, &mut bdd, lo, hi, 1 << 20).unwrap();
+        let mut s = FrameString::new();
+        cover.write_cfg(&space, "krate", &mut s.sink(&arena)).unwrap();
         if s.len() > widest.0 {
             widest = (s.len(), s);
         }
     }
-    print_ns += ns(start, distinct.len());
+    print_ns += ns(clock, start, distinct.len());
 
-    println!("{short} ({path})");
-    println!(
-        "  variables: {} in the space ({} target atoms of {} targets, {} features, {} switches); the file names {} features, {} target atoms, {} other switches",
-        space.len(),
-        space.len() - features.len() - switches.len(),
-        space.targets(),
-        features.len(),
-        switches.len(),
-        features.len(),
-        target_named.len(),
-        switches.len()
-    );
-    println!(
-        "  entries: {} ({} predicates not parsed), distinct conditions: {}, impossible within valid: {}, atoms absent from the space: {}",
-        exprs.len(),
-        unparsed,
-        distinct.len(),
-        distinct.len() - possible,
-        absent.len()
-    );
-    println!(
-        "  scope record: read list {} variables (the fork design: up to 2^{} records); one record of {} entries here",
-        read.len(),
-        read.len(),
-        exprs.len()
-    );
-    println!(
-        "  arena: {} nodes ({} for valid), {} KB; portable form {:.1} bytes a distinct condition on average, {} at most",
-        bdd.nodes(),
-        valid_nodes,
-        bdd.bytes() / 1024,
-        total as f64 / distinct.len().max(1) as f64,
-        most
-    );
-    println!(
-        "  ns: lower {lower_ns:.0}/entry (atom lookups, {steps} ite steps, {hits} cache hits: {step_ns:.0} ns per step with the lookups), export {export_ns:.0}, import {import_ns:.0}, implies {implies_ns:.1} ({implied} of {pairs} pairs hold), feasible-within-valid {feasible_ns:.0}, print within valid {print_ns:.0}"
-    );
-    println!("  widest printed within valid: {}", widest.1);
+    out.line(cx, format_args!("{short} ({path})"))?;
+    out.line(
+        cx,
+        format_args!(
+            "  variables: {} in the space ({} target atoms of {} targets, {} features, {} switches); the file names {} features, {} target atoms, {} other switches",
+            space.len(),
+            space.len() - features.len() - switches.len(),
+            space.targets(),
+            features.len(),
+            switches.len(),
+            features.len(),
+            target_named.len(),
+            switches.len()
+        ),
+    )?;
+    out.line(
+        cx,
+        format_args!(
+            "  entries: {} ({} predicates not parsed), distinct conditions: {}, impossible within valid: {}, atoms absent from the space: {}",
+            exprs.len(),
+            unparsed,
+            distinct.len(),
+            distinct.len() - possible,
+            absent.len()
+        ),
+    )?;
+    out.line(
+        cx,
+        format_args!(
+            "  scope record: read list {} variables (the fork design: up to 2^{} records); one record of {} entries here",
+            read.len(),
+            read.len(),
+            exprs.len()
+        ),
+    )?;
+    out.line(
+        cx,
+        format_args!(
+            "  arena: {} nodes ({} for valid), {} KB; portable form {:.1} bytes a distinct condition on average, {} at most",
+            bdd.nodes(),
+            valid_nodes,
+            bdd.bytes() / 1024,
+            total as f64 / distinct.len().max(1) as f64,
+            most
+        ),
+    )?;
+    out.line(
+        cx,
+        format_args!(
+            "  ns: lower {lower_ns:.0}/entry (atom lookups, {steps} ite steps, {hits} cache hits: {step_ns:.0} ns per step with the lookups), export {export_ns:.0}, import {import_ns:.0}, implies {implies_ns:.1} ({implied} of {pairs} pairs hold), feasible-within-valid {feasible_ns:.0}, print within valid {print_ns:.0}"
+        ),
+    )?;
+    out.line(cx, format_args!("  widest printed within valid: {}", widest.1))?;
+    Ok(())
 }
 
 /// SplitMix64: the random conditions of (b), seeded, so a rerun draws the same.
@@ -321,75 +362,84 @@ impl Rng {
     }
 }
 
-fn random(alloc: Alloc<'static>) {
+fn random(cx: &Cx, out: &Out, clock: &Clock, mem: &Mem) -> Result<(), Error> {
     const VARS: usize = 32;
-    let mut bdd = Bdd::new_in(VARS, Limits { nodes: 1 << 23, cache_bits: 18 }, alloc).unwrap();
+    let room = mem.arena("blaze-cond cost: random", ARENA_BYTES)?;
+    let arena = room.as_arena();
+    let mut bdd = Bdd::new_in(arena, VARS, Limits { nodes: 1 << 23, cache_bits: 18 }).unwrap();
     let mut rng = Rng(0x5eed);
-    let mut pool = Vec::new();
+    let mut pool = FrameVec::with_capacity_in(&arena, 1000);
     for _ in 0..1000 {
         let mut f = Cond::FALSE;
         for _ in 0..4 {
             let mut cube = Cond::TRUE;
             for _ in 0..3 {
-                let v = bdd.var(Var::new((rng.next() % VARS as u64) as u16)).unwrap();
+                let v = bdd.var(arena, Var::new((rng.next() % VARS as u64) as u16)).unwrap();
                 let lit = if rng.next() & 1 == 1 { v } else { v.not() };
-                cube = bdd.and(cube, lit).unwrap();
+                cube = bdd.and(arena, cube, lit).unwrap();
             }
-            f = bdd.or(f, cube).unwrap();
+            f = bdd.or(arena, f, cube).unwrap();
         }
-        pool.push(f);
+        pool.push(&arena, f);
     }
     let nodes = bdd.nodes();
     let before = bdd.stats();
     // The arena keeps every node it made (a task's arena dies with the task): 50,000 binary
     // operations on these grow it by a few million nodes.
     let ops = 50_000;
-    let start = Instant::now();
+    let start = clock.now();
     for i in 0..ops {
         let a = pool[(rng.next() % 1000) as usize];
         let b = pool[(rng.next() % 1000) as usize];
-        black_box(if i % 2 == 0 { bdd.and(a, b) } else { bdd.or(a, b) }.unwrap());
+        black_box(if i % 2 == 0 { bdd.and(arena, a, b) } else { bdd.or(arena, a, b) }.unwrap());
     }
-    let el = start.elapsed();
+    let el = since(clock, start);
     let after = bdd.stats();
     let steps = after.steps - before.steps;
     let hits = after.hits - before.hits;
-    let start = Instant::now();
+    let start = clock.now();
     let mut held = 0;
     for _ in 0..ops {
         let a = pool[(rng.next() % 1000) as usize];
         let b = pool[(rng.next() % 1000) as usize];
-        held += bdd.implies(a, b).unwrap() as usize;
+        held += bdd.implies(arena, a, b).unwrap() as usize;
     }
-    let imp = start.elapsed();
-    let start = Instant::now();
+    let imp = since(clock, start);
+    let start = clock.now();
     for i in 0..ops {
-        black_box(bdd.restrict(pool[i % 1000], Var::new((i % VARS) as u16), i & 1 == 1).unwrap());
+        black_box(bdd.restrict(arena, pool[i % 1000], Var::new((i % VARS) as u16), i & 1 == 1).unwrap());
     }
-    let res = start.elapsed();
-    println!("random over {VARS} variables: 1000 conditions in {nodes} nodes");
-    println!(
-        "  and/or: {:.2} M ops/s, {:.0} ns/op, {:.1} ite steps + {:.1} hits an op, {:.1} ns per step (a step that missed the cache, the hits' time in it); arena now {} nodes, {} MB",
-        ops as f64 / el.as_secs_f64() / 1e6,
-        el.as_nanos() as f64 / ops as f64,
-        steps as f64 / ops as f64,
-        hits as f64 / ops as f64,
-        el.as_nanos() as f64 / steps.max(1) as f64,
-        bdd.nodes(),
-        bdd.bytes() >> 20
-    );
-    println!(
-        "  implies: {:.2} M ops/s ({held} of {ops} held); restrict: {:.2} M ops/s",
-        ops as f64 / imp.as_secs_f64() / 1e6,
-        ops as f64 / res.as_secs_f64() / 1e6
-    );
+    let res = since(clock, start);
+    out.line(cx, format_args!("random over {VARS} variables: 1000 conditions in {nodes} nodes"))?;
+    out.line(
+        cx,
+        format_args!(
+            "  and/or: {:.2} M ops/s, {:.0} ns/op, {:.1} ite steps + {:.1} hits an op, {:.1} ns per step (a step that missed the cache, the hits' time in it); arena now {} nodes, {} MB",
+            ops as f64 / el.as_secs_f64() / 1e6,
+            el.as_nanos() as f64 / ops as f64,
+            steps as f64 / ops as f64,
+            hits as f64 / ops as f64,
+            el.as_nanos() as f64 / steps.max(1) as f64,
+            bdd.nodes(),
+            bdd.bytes() >> 20
+        ),
+    )?;
+    out.line(
+        cx,
+        format_args!(
+            "  implies: {:.2} M ops/s ({held} of {ops} held); restrict: {:.2} M ops/s",
+            ops as f64 / imp.as_secs_f64() / 1e6,
+            ops as f64 / res.as_secs_f64() / 1e6
+        ),
+    )?;
+    Ok(())
 }
 
-fn main() {
-    let heap = blaze_own::Heap::process();
-    let alloc = heap.alloc();
-    for path in env::args().skip(1) {
-        measure(&path, alloc);
+#[bstd::main(src = dir("."))]
+fn main(cx: &Cx, out: Out, args: Args, clock: Clock, mem: Mem, src: Dir<ReadOnly>) -> Result<(), Error> {
+    // Each measurement opens an arena of its own from `mem` and drops it when done.
+    for path in args.each().skip(1) {
+        measure(cx, &out, &clock, &src, path, &mem)?;
     }
-    random(alloc);
+    random(cx, &out, &clock, &mem)
 }

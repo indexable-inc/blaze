@@ -1,6 +1,7 @@
 //! The tests: the core under every schedule a case's tape draws, with its planted bugs
-//! ([`sim`]); the wire's bytes against blaze-protocol's check of the deterministic encoding
-//! ([`wire`]); and here, what one call of the core refuses and what the area gives back.
+//! ([`sim`]); the wire's bytes against blaze-cbor's check of the deterministic encoding
+//! ([`wire`], [`deterministic`]); and here, what one call of the core refuses and what the
+//! area gives back.
 
 mod fault_callers_wire;
 mod fault_regs_wire;
@@ -31,6 +32,14 @@ const CONFIG: Config =
 /// The tests' root allocator (D170 C1), in place of the global heap.
 fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
+}
+
+/// `Ok` when `bytes` are one value of RFC 8949 4.2.1's core deterministic encoding, by
+/// blaze-cbor's [`check`](blaze_cbor::check): the oracle every test of the wire and the
+/// records holds this crate's hand codec (wire/cbor.rs) to. Otherwise the first offence and
+/// its offset.
+pub(crate) fn deterministic(bytes: &[u8]) -> Result<(), blaze_cbor::Error> {
+    blaze_cbor::check(bytes, blaze_cbor::Limits::SHIPPED, alloc())
 }
 
 fn bind(slot: u32, len: u64) -> Bind {

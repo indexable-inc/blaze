@@ -118,7 +118,9 @@ pub enum AnswerKind {
     NotModified,
     /// 404, 410 or 451: the registry has no such crate. An answer, not an error.
     NoSuchCrate,
-    /// 429 or 5xx: tried again by the retry policy.
+    /// 429 or 5xx: the registry could not answer now. Never tried again (rule 3): the index
+    /// machine fails the file at once with its status (machine.rs, `IndexWhy::Status`), as
+    /// for [`AnswerKind::Other`]; the kind is kept apart so a report can say "try later".
     Transient,
     /// 401: the registry wants credentials, which this crate has none of.
     Unauthorized,

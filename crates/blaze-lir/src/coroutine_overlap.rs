@@ -28,7 +28,7 @@
 //! use; its own life is not tracked by markers).
 
 use alloc::vec::Vec;
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 use core::cmp::Reverse;
 
 use super::{Body, CoroutineError, Plant, align_up, filled, successors};

@@ -53,7 +53,8 @@
 //! (9.39 at 1,000 keys, 322.08 at 63.5M; not profiled), so it was
 //! removed: the tree is the one path.
 
-use core::{alloc::Allocator, fmt};
+use core::alloc::Allocator;
+use core::fmt;
 
 use blaze_int::Int;
 use blaze_own::{AllocFailure, Vec};

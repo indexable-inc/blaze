@@ -21,7 +21,7 @@
 
 use core::fmt;
 use core::marker::PhantomData;
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_cas::Key as CasKey;
 use blaze_own::Alloc;

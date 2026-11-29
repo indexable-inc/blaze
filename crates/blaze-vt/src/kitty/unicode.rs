@@ -419,7 +419,7 @@ mod tests {
     use crate::kitty::image::Media;
     use crate::kitty::storage::tests::{FakeScreen, alloc, image};
     use crate::kitty::storage::{Generations, Placement, StorageLimit};
-    use std::vec::Vec;
+    use alloc::vec::Vec;
 
     /// A grid of cells written as strings: each string is one cell's grapheme.
     struct Cells {
@@ -439,7 +439,7 @@ mod tests {
                 let r = &mut self.rows[row];
                 match r.last_mut() {
                     Some(cell) if is_mark => cell.0.push(c as u32),
-                    _ => r.push((std::vec![c as u32], fg, underline)),
+                    _ => r.push((alloc::vec![c as u32], fg, underline)),
                 }
             }
         }

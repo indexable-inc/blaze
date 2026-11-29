@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! The machine's stacks sized once per parse (lane RP4, floor C3): [`crate::feed::Sizes`]
 //! counts a parse's values and nesting from its event words before the first step, and no
 //! step of the parse grows the value or frame stack by reallocation after.

@@ -2,9 +2,10 @@
 //! outside it. The daemon (daemon.rs `aside`) runs the fork as a one-shot agent process through the chat's own adapter
 //! (claude.rs, codex.rs: their events are the conversation's, so nothing about either agent is known here) and folds the
 //! events it reads into the answer with a [`Turn`]; the fork's events go nowhere else, so the chat's log never sees them.
-use harness_proto::event::Body;
+use crate::proto::{self, Body};
 
-/// What an aside's turn came to: the fork's last words (markdown), or why there are none.
+/// What an aside's turn came to: the fork's last words (markdown), or why there are none (std text: what the daemon
+/// replies with).
 pub type Answer = Result<String, String>;
 
 /// The events of an aside's fork, read until its one turn ends: an error it reported on the way is kept, to name why the
@@ -20,10 +21,10 @@ impl Turn {
     pub fn see(&mut self, b: Body) -> Option<Answer> {
         match b {
             Body::Error { text } => {
-                self.error = Some(text);
+                self.error = Some(proto::owned(&text));
                 None
             }
-            Body::TurnEnd { ok: true, text, .. } if !text.trim().is_empty() => Some(Ok(text)),
+            Body::TurnEnd { ok: true, text, .. } if !text.trim().is_empty() => Some(Ok(proto::owned(&text))),
             Body::TurnEnd { ok: true, stop, .. } => Some(Err(format!("its turn ended ({stop}) without a word"))),
             Body::TurnEnd { stop, .. } => Some(Err(self.error.take().unwrap_or_else(|| format!("its turn ended {stop}, saying no more")))),
             _ => None,
@@ -42,11 +43,22 @@ mod tests {
     use super::*;
     use crate::chat::Adapter;
     use crate::chat::codex::Codex;
-    use serde_json::{Value, json};
+    use crate::json::{self, J};
+    use crate::proto::{H, Value};
+    use blaze_data::value;
+
+    fn h() -> H {
+        blaze_own::testing::heap().shared()
+    }
 
     /// The lines an adapter wrote, as JSON.
     fn sent(lines: &[String]) -> Vec<Value> {
-        lines.iter().map(|l| serde_json::from_str(l).expect("a JSON-RPC line")).collect()
+        lines.iter().map(|l| json::read(l, h()).expect("a JSON-RPC line")).collect()
+    }
+
+    /// `v[key]`, copied (what a line names back: a request's id).
+    fn at(v: &Value, key: &str) -> Value {
+        J::of(v).k(key).owned(h())
     }
 
     /// A Codex aside, as codex app-server answers it: the fork asked as an ephemeral `thread/fork` of the chat's thread
@@ -54,37 +66,41 @@ mod tests {
     /// the chat's model and effort, and the turn's last words the answer.
     #[test]
     fn a_codex_aside_forks_the_thread_and_answers_with_its_last_words() {
-        let mut a = Codex::fork("/tmp", "th-main").with_choice((Some("gpt-5.6".into()), Some("high".into())));
+        let mut a = Codex::fork("/tmp", "th-main", h()).with_choice((Some("gpt-5.6".into()), Some("high".into())));
         let mut turn = Turn::default();
         let mut out = a.start();
         out.extend(a.user("what is 2+2?", &[]));
         let init = sent(&out);
         assert_eq!(init.len(), 1, "the turn waits for the fork: {init:?}");
-        assert_eq!(init[0]["method"], "initialize");
+        assert!(J::of(&init[0]).k("method").is("initialize"));
         let mut feed = |a: &mut Codex, line: Value| -> (Vec<Value>, Option<Answer>) {
             let mut got = None;
-            for b in a.events(&line.to_string()) {
+            for b in a.events(&json::line(&line, h()), h()) {
                 got = got.or(turn.see(b));
             }
             (sent(&a.replies()), got)
         };
-        let (after_init, _) = feed(&mut a, json!({"id": init[0]["id"], "result": {}}));
-        let methods: Vec<&str> = after_init.iter().filter_map(|v| v["method"].as_str()).collect();
+        let (after_init, _) = feed(&mut a, value!(in h(); {"id": at(&init[0], "id"), "result": {}}));
+        let methods: Vec<&str> = after_init.iter().filter_map(|v| J::of(v).k("method").str()).collect();
         assert_eq!(methods, ["initialized", "thread/fork"]);
         let fork = &after_init[1];
-        assert_eq!(fork["params"]["threadId"], "th-main");
-        assert_eq!(fork["params"]["ephemeral"], true);
-        let (after_fork, _) = feed(&mut a, json!({"id": fork["id"], "result": {"thread": {"id": "th-fork"}, "model": "gpt-5.6", "reasoningEffort": "high"}}));
+        assert!(J::of(fork).k("params").k("threadId").is("th-main"));
+        assert!(J::of(fork).k("params").k("ephemeral").is_bool(true));
+        let (after_fork, _) = feed(
+            &mut a,
+            value!(in h(); {"id": at(fork, "id"), "result": {"thread": {"id": "th-fork"}, "model": "gpt-5.6", "reasoningEffort": "high"}}),
+        );
         assert_eq!(after_fork.len(), 1, "{after_fork:?}");
         let start = &after_fork[0];
-        assert_eq!(start["method"], "turn/start");
-        assert_eq!(start["params"]["threadId"], "th-fork");
-        assert_eq!((&start["params"]["model"], &start["params"]["effort"]), (&json!("gpt-5.6"), &json!("high")));
-        feed(&mut a, json!({"id": start["id"], "result": {"turn": {"id": "tu1"}}}));
-        feed(&mut a, json!({"method": "turn/started", "params": {"turn": {"id": "tu1"}}}));
-        let (_, none) = feed(&mut a, json!({"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": "4."}}}));
+        let params = J::of(start).k("params");
+        assert!(J::of(start).k("method").is("turn/start"));
+        assert!(params.k("threadId").is("th-fork"));
+        assert_eq!((params.k("model").str(), params.k("effort").str()), (Some("gpt-5.6"), Some("high")));
+        feed(&mut a, value!(in h(); {"id": at(start, "id"), "result": {"turn": {"id": "tu1"}}}));
+        feed(&mut a, value!(in h(); {"method": "turn/started", "params": {"turn": {"id": "tu1"}}}));
+        let (_, none) = feed(&mut a, value!(in h(); {"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": "4."}}}));
         assert!(none.is_none(), "no answer before the turn ends");
-        let (_, answer) = feed(&mut a, json!({"method": "turn/completed", "params": {"turn": {"status": "completed", "durationMs": 9}}}));
+        let (_, answer) = feed(&mut a, value!(in h(); {"method": "turn/completed", "params": {"turn": {"status": "completed", "durationMs": 9}}}));
         assert_eq!(answer, Some(Ok("4.".to_owned())));
     }
 
@@ -92,9 +108,16 @@ mod tests {
     /// word says so rather than answering nothing.
     #[test]
     fn a_failed_or_silent_turn_says_why() {
-        let end = |ok: bool, stop: &str, text: &str| Body::TurnEnd { ok, stop: stop.into(), duration_ms: None, cost_usd: None, usage: Value::Null, text: text.into() };
+        let end = |ok: bool, stop: &str, text: &str| Body::TurnEnd {
+            ok,
+            stop: proto::text(stop, h()),
+            duration_ms: None,
+            cost_usd: None,
+            usage: proto::Value::Null,
+            text: proto::text(text, h()),
+        };
         let mut t = Turn::default();
-        assert_eq!(t.see(Body::Error { text: "rate limited".into() }), None);
+        assert_eq!(t.see(crate::chat::error("rate limited", h())), None);
         assert_eq!(t.see(end(false, "error", "")), Some(Err("rate limited".to_owned())));
         let mut t = Turn::default();
         assert!(t.see(end(false, "interrupted", "")).is_some_and(|a| a.is_err_and(|e| e.contains("interrupted"))));

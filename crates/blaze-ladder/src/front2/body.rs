@@ -24,7 +24,7 @@ use blaze_id::ItemKey as LibKey;
 use blaze_lower::by_name::ByName;
 use blaze_lower::form as lf;
 use blaze_lower::scoped::Prepares;
-use blaze_lower::typeck::{ArgAt, ConstGapWhy, ConstTerm, Refused, TypeckBody, Types, to_typeck};
+use blaze_lower::typeck::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
 use blaze_lower::{Lowered, View};
 use blaze_own::Alloc;
 use blaze_scope::crate_roots::TextMarks;
@@ -493,12 +493,12 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                             && let lf::Segment { kind: lf::SegKind::Ident, has_args: false, name: Some(n), .. } = lf::Segment::decode(*segment)?
                         {
                             let name = view.name_text(n)?;
-                            TypeMiss::of(names, name, *e, Range::new(0, name.len() as u32)).map(|miss| TypeMiss { at: *r, ..miss })
+                            TypeMiss::of(names, name, *e, Range::new(0, name.len() as u32), tys.alloc()).map(|miss| TypeMiss { at: *r, ..miss })
                         } else {
                             None
                         }
                     } else {
-                        TypeMiss::of(names, self.text, *e, *r)
+                        TypeMiss::of(names, self.text, *e, *r, tys.alloc())
                     };
                     if let Some(miss) = miss {
                         self.misses.push(miss);
@@ -700,20 +700,26 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         }
         let param = self.env.params.iter().find(|(n, _)| *n == Name::of(name)).map(|&(_, i)| i);
         let is_const = param.is_some_and(|i| self.env.consts.iter().any(|(c, _)| *c == i));
+        // Only "no binding" is "no type" (as types.rs `names_a_type`): any other failure of the
+        // type namespace (records not held, a refused call, an ambiguity) is read as a type,
+        // whose builder resolves the same name and refuses it by that failure (a `Need`
+        // included), never as a constant.
         let a_type = !is_const
             && (param.is_some()
                 || match self.builder.resolver.path(self.env.module, false, &[name], Ns::Type) {
                     Ok(f) => f.consumed == 1 && matches!(f.kind, Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias | Kind::Builtin(_) | Kind::WideInt { .. }),
-                    Err(_) => false,
+                    Err(crate::resolve::ResolveError::Path(e)) if e.why == blaze_scope::names::Why::NotFound => false,
+                    Err(_) => true,
                 });
         if a_type {
             return Types::ty(self, view, t, tys).map(ConstTerm::Is);
         }
         match local {
-            // A local `const` is that constant's value, its type left to the checker as for a
-            // module's constant.
-            Ok(Some(LocalArg::Const(bits))) => {
-                let made = match super::types::intern(tys, blaze_typeck::PNode::Infer) {
+            // A local `const` is that constant's value, stamped with its evaluated primitive type
+            // when known (or left to the checker otherwise).
+            Ok(Some(LocalArg::Const(bits, eval_ty))) => {
+                let node = eval_ty.unwrap_or(blaze_typeck::PNode::Infer);
+                let made = match super::types::intern(tys, node) {
                     Ok(ty) => super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty, bits }),
                     Err(why) => Err(why),
                 };
@@ -722,8 +728,17 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             Err(why) => return self.term(Err(why), name, "a const argument", range),
             Ok(Some(LocalArg::Type) | None) => {}
         }
-        if !is_const && self.builder.resolver.path(self.env.module, false, &[name], Ns::Value).is_err() {
-            return Types::ty(self, view, t, tys).map(ConstTerm::Is);
+        if !is_const {
+            match self.builder.resolver.path(self.env.module, false, &[name], Ns::Value) {
+                Ok(_) => {}
+                // No value either: read as a type, whose refusal names it (E0412).
+                Err(crate::resolve::ResolveError::Path(e)) if e.why == blaze_scope::names::Why::NotFound => {
+                    return Types::ty(self, view, t, tys).map(ConstTerm::Is);
+                }
+                // Not told (records not held, a refused call, an ambiguity): refused by that
+                // failure, never a type's "cannot find".
+                Err(error) => return self.term(Err(Why::Resolve(error, range)), name, "a const argument", range),
+            }
         }
         let made = self.builder.const_term(tys, &self.env, name, range, &|tys| super::types::intern(tys, blaze_typeck::PNode::Infer));
         self.term(made, name, "a const argument", range)
@@ -734,9 +749,17 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     /// segment ([`super::world_paths::AliasPaths::expand`], where the rule is quoted). An
     /// alias whose head is not made yet is `Why::Need`: the body is converted again once it
     /// is, as for a written type.
-    fn alias_args(&mut self, view: &View<'_>, path: blaze_typeck::PathIdx, written: &[&[blaze_typeck::PTy]], tys: &mut PortableTys<'_>, out: &mut dyn FnMut(blaze_typeck::PTy)) -> Result<Option<u32>, Refused> {
+    fn alias_args(
+        &mut self,
+        view: &View<'_>,
+        path: blaze_typeck::PathIdx,
+        ns: blaze_lower::typeck::PathNs,
+        written: &[&[blaze_typeck::PTy]],
+        tys: &mut PortableTys<'_>,
+        out: &mut dyn FnMut(blaze_typeck::PTy),
+    ) -> Result<Option<u32>, Refused> {
         let paths = super::world_paths::AliasPaths { builder: &self.builder, env: &self.env, locals: self.locals, owner: self.owner };
-        match paths.expand(view, path, written, tys, out) {
+        match paths.expand(view, path, ns, written, tys, out) {
             Ok(at) => Ok(at),
             Err(why) => {
                 self.failed = Some(why);
@@ -758,6 +781,60 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         tys: &mut PortableTys<'_>,
         closure: blaze_typeck::ExprId,
         param: u32,
+        out: &mut dyn FnMut(blaze_typeck::ClosureParamRegion),
+    ) -> bool {
+        self.written_regions(view, t, tys, closure, param, None, out)
+    }
+
+    fn let_closure_regions(
+        &mut self,
+        view: &View<'_>,
+        t: lf::TypeId,
+        peel: LetPeel,
+        tys: &mut PortableTys<'_>,
+        closure: blaze_typeck::ExprId,
+        out: &mut dyn FnMut(blaze_typeck::ClosureParamRegion),
+    ) -> bool {
+        self.written_regions(view, t, tys, closure, u32::MAX, Some(peel), out)
+    }
+}
+
+impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
+    /// The one recorder of a closure's written regions, for [`Types::closure_param_regions`]
+    /// (`peel` `None`: parameter `param`'s annotation `t`, walked from its root) and
+    /// [`Types::let_closure_regions`] (`peel` `Some`, `param` `u32::MAX`: the type `t` a `let`
+    /// writes above the closure, the layers `peel` names taken off its made type first). The
+    /// written type is made with its regions ([`Builder::ty_regions`], a type alias expanded:
+    /// the Reference, "Type aliases"), then walked in the made type's slot order, each region
+    /// recorded at its structural `(path, own)`: `Named` (the enclosing item's, or `Self`'s),
+    /// `Static`, `Inferred` (`_`), `Elided(id)` and `Late(var)` (a variable of the root's own
+    /// binder). A parameter's annotation records an elided or late region only when two
+    /// positions share it (one alone is a region of its own, as unrecorded); a `let`'s records
+    /// every one, so its record is whole: a position with no record is one this walk did not
+    /// reach.
+    ///
+    /// A `let`'s expected type, after its layers, is one of:
+    /// - a fn pointer `fn(A, B) -> R`: its inputs at `step(ROOT, i)`, its output after;
+    /// - a trait object `dyn Fn*(A, B) -> R` (`+ 'o`, `+ Send`; `for<'x>` on the bound): its
+    ///   principal's arguments tuple's elements at `step(ROOT, i)` and its `Output` projection's
+    ///   term at `step(ROOT, n)`, as for a fn pointer, its own variables (the `for<..>`, the
+    ///   sugar's elided inputs, dyn_regions) `Late { binder: 0 }` since no layer above it is a
+    ///   binder; its object lifetime bound and the projection's copy of the arguments are no
+    ///   position of the closure's signature and are skipped;
+    /// - anything else (a type parameter, an opaque type, a principal whose arguments are no
+    ///   one tuple, a projection other than `Output`): nothing recorded (`false`).
+    ///
+    /// `false`, nothing recorded, on any failure: a head not made (asked for), a region
+    /// refusal, a layer the made type does not have, or a walk out of step with the slots.
+    #[expect(clippy::too_many_arguments, reason = "the written type, its table, the closure, the parameter, the layers and the sink")]
+    fn written_regions(
+        &mut self,
+        view: &View<'_>,
+        t: lf::TypeId,
+        tys: &mut PortableTys<'_>,
+        closure: blaze_typeck::ExprId,
+        param: u32,
+        peel: Option<LetPeel>,
         out: &mut dyn FnMut(blaze_typeck::ClosureParamRegion),
     ) -> bool {
         let Ok(range) = view.type_range(t) else { return false };
@@ -792,12 +869,151 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         let &[frag] = sink.frags() else { return false };
         let slots = sink.slots_of(frag);
         let tys = tys.view();
+        let arity = HeadsArity { heads: self.builder.heads, opaques: &[], names: self.builder.resolver.names };
+        let mark_alloc = self.mark_alloc;
+        let slots_in = |ty: PTy| -> Option<usize> { super::types::subtree(tys, ty, &arity, mark_alloc).ok().and_then(|s| usize::try_from(s.slots).ok()) };
+        let root_path = blaze_typeck::ClosureParamRegion::ROOT;
         let mut cursor = 0usize;
-        let mut stack: [(PTy, u64); 64] = [(PTy(0), 0); 64];
-        let mut sp = 1usize;
-        if let Some(s) = stack.get_mut(0) {
-            *s = (made, blaze_typeck::ClosureParamRegion::ROOT);
-        }
+        // Each frame: a type, its path, and whether its slots are skipped (no position of the
+        // closure's signature: a trait object's `Output` projection's copy of the arguments).
+        let mut stack: [(PTy, u64, bool); 64] = [(PTy(0), 0, false); 64];
+        let mut sp = 0usize;
+        let end = match peel {
+            None => {
+                let Some(dst) = stack.get_mut(0) else { return false };
+                *dst = (made, root_path, false);
+                sp = 1;
+                slots.len()
+            }
+            Some(peel) => {
+                let mut root = made;
+                for i in 0..peel.len() {
+                    let Ok(node) = tys.node(root) else { return false };
+                    match (peel.layer(i), node) {
+                        // `&'r T`: its one slot, then `T`'s.
+                        (Some(LetLayer::Ref), blaze_typeck::PNode::Ref(_, inner)) => {
+                            cursor += 1;
+                            root = inner;
+                        }
+                        // `Box<T, A>`: its own lifetimes (none), then `T`'s slots first.
+                        (Some(LetLayer::Box), blaze_typeck::PNode::Adt(k, l)) => {
+                            let Some(nl) = super::types::declared_lifetimes(self.builder.heads, self.builder.resolver.names, k, super::types::Declared::Adt) else {
+                                return false;
+                            };
+                            let Ok(args) = tys.list(l) else { return false };
+                            let Some(&first) = args.first() else { return false };
+                            let Ok(nl) = usize::try_from(nl) else { return false };
+                            cursor += nl;
+                            root = first;
+                        }
+                        _ => return false,
+                    }
+                }
+                let Some(root_slots) = slots_in(root) else { return false };
+                let Some(end) = cursor.checked_add(root_slots) else { return false };
+                if end > slots.len() {
+                    return false;
+                }
+                match tys.node(root) {
+                    Ok(blaze_typeck::PNode::FnPtr(..)) => {
+                        let Some(dst) = stack.get_mut(0) else { return false };
+                        *dst = (root, root_path, false);
+                        sp = 1;
+                    }
+                    Ok(blaze_typeck::PNode::Dynamic(preds)) => {
+                        let Ok(preds) = tys.list(preds) else { return false };
+                        let mut in_preds = 0usize;
+                        for &p in preds {
+                            let Some(n) = slots_in(p) else { return false };
+                            in_preds += n;
+                        }
+                        // The object's own slot (its lifetime bound) comes first; no position
+                        // of the closure's signature.
+                        if root_slots != in_preds + 1 {
+                            return false;
+                        }
+                        cursor += 1;
+                        let mut frames: [(PTy, u64, bool); 64] = [(PTy(0), 0, false); 64];
+                        let mut nf = 0usize;
+                        let mut push = |f: (PTy, u64, bool), nf: &mut usize| -> bool {
+                            let Some(dst) = frames.get_mut(*nf) else { return false };
+                            *dst = f;
+                            *nf += 1;
+                            true
+                        };
+                        let mut inputs: Option<u32> = None;
+                        let mut output = false;
+                        for &p in preds {
+                            let Ok(pn) = tys.node(p) else { return false };
+                            match pn {
+                                // The principal (`Fn*`, which the closure's `SigFrom::Object`
+                                // says): one arguments tuple, no own lifetime.
+                                blaze_typeck::PNode::ExTrait(_, l) => {
+                                    if inputs.is_some() {
+                                        return false;
+                                    }
+                                    let Ok(&[tup]) = tys.list(l) else { return false };
+                                    let Ok(blaze_typeck::PNode::Tuple(el)) = tys.node(tup) else { return false };
+                                    let (Some(whole), Some(args)) = (slots_in(p), slots_in(tup)) else { return false };
+                                    if whole != args {
+                                        return false;
+                                    }
+                                    let Ok(elems) = tys.list(el) else { return false };
+                                    for (i, &elem) in elems.iter().enumerate() {
+                                        let Ok(i) = u32::try_from(i) else { return false };
+                                        let Some(path) = blaze_typeck::ClosureParamRegion::push_step(root_path, i) else { return false };
+                                        if !push((elem, path, false), &mut nf) {
+                                            return false;
+                                        }
+                                    }
+                                    let Ok(n) = u32::try_from(elems.len()) else { return false };
+                                    inputs = Some(n);
+                                }
+                                // `FnOnce::Output = R`: its copy of the arguments skipped, `R` the
+                                // signature's output; no own lifetime.
+                                blaze_typeck::PNode::ExProj { name, args, term, .. } if name == Name::of("Output") => {
+                                    let Some(n) = inputs else { return false };
+                                    if output {
+                                        return false;
+                                    }
+                                    output = true;
+                                    let Ok(args) = tys.list(args) else { return false };
+                                    let Some(mut inner) = slots_in(term) else { return false };
+                                    for &a in args {
+                                        let Some(s) = slots_in(a) else { return false };
+                                        inner += s;
+                                        if !push((a, 0, true), &mut nf) {
+                                            return false;
+                                        }
+                                    }
+                                    if slots_in(p) != Some(inner) {
+                                        return false;
+                                    }
+                                    let Some(path) = blaze_typeck::ClosureParamRegion::push_step(root_path, n) else { return false };
+                                    if !push((term, path, false), &mut nf) {
+                                        return false;
+                                    }
+                                }
+                                blaze_typeck::PNode::ExAuto(_) => {}
+                                _ => return false,
+                            }
+                        }
+                        if inputs.is_none() {
+                            return false;
+                        }
+                        let Some(frames) = frames.get(..nf) else { return false };
+                        for &f in frames.iter().rev() {
+                            let Some(dst) = stack.get_mut(sp) else { return false };
+                            *dst = f;
+                            sp += 1;
+                        }
+                    }
+                    _ => return false,
+                }
+                end
+            }
+        };
+        let whole_record = peel.is_some();
         let mut steps = 0u32;
         let kind_of = |slot: super::types::Slot| match slot.kind {
             super::types::SlotKind::Static | super::types::SlotKind::Given(blaze_typeck::regions::Region::Static) => {
@@ -807,13 +1023,14 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                 Some(blaze_typeck::WrittenRegion::Named)
             }
             super::types::SlotKind::Elided(id)
-                if slots.iter().filter(|s| matches!(s.kind, super::types::SlotKind::Elided(k) if k == id)).count() > 1 =>
+                if whole_record || slots.iter().filter(|s| matches!(s.kind, super::types::SlotKind::Elided(k) if k == id)).count() > 1 =>
             {
                 Some(blaze_typeck::WrittenRegion::Elided(id))
             }
             super::types::SlotKind::Late { binder: 0, var }
             | super::types::SlotKind::Given(blaze_typeck::regions::Region::Late { binder: 0, var })
-                if slots
+                if whole_record
+                    || slots
                     .iter()
                     .filter(|s| {
                         matches!(
@@ -836,7 +1053,13 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             if steps > 128 {
                 return false;
             }
-            let Some(&(ty, path)) = stack.get(top) else { return false };
+            let Some(&(ty, path, skip)) = stack.get(top) else { return false };
+            if skip {
+                let Some(n) = slots_in(ty) else { return false };
+                let Some(next_cursor) = cursor.checked_add(n) else { return false };
+                cursor = next_cursor;
+                continue;
+            }
             let Ok(node) = tys.node(ty) else { return false };
             match node {
                 blaze_typeck::PNode::Ref(_, inner) => {
@@ -847,7 +1070,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                     }
                     let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, 0) else { return false };
                     let Some(dst) = stack.get_mut(sp) else { return false };
-                    *dst = (inner, next);
+                    *dst = (inner, next, false);
                     sp += 1;
                 }
                 blaze_typeck::PNode::Ptr(_, inner)
@@ -856,7 +1079,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                 | blaze_typeck::PNode::Pat(inner, _) => {
                     let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, 0) else { return false };
                     let Some(dst) = stack.get_mut(sp) else { return false };
-                    *dst = (inner, next);
+                    *dst = (inner, next, false);
                     sp += 1;
                 }
                 blaze_typeck::PNode::Tuple(l) | blaze_typeck::PNode::FnPtr(l, _) => {
@@ -865,7 +1088,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                         let Ok(ci_u32) = u32::try_from(ci) else { return false };
                         let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, ci_u32) else { return false };
                         let Some(dst) = stack.get_mut(sp) else { return false };
-                        *dst = (child, next);
+                        *dst = (child, next, false);
                         sp += 1;
                     }
                 }
@@ -890,7 +1113,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                         let Ok(ci_u32) = u32::try_from(ci) else { return false };
                         let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, ci_u32) else { return false };
                         let Some(dst) = stack.get_mut(sp) else { return false };
-                        *dst = (child, next);
+                        *dst = (child, next, false);
                         sp += 1;
                     }
                 }
@@ -924,7 +1147,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                         let Ok(ci_u32) = u32::try_from(ci) else { return false };
                         let Some(next) = blaze_typeck::ClosureParamRegion::push_step(path, ci_u32) else { return false };
                         let Some(dst) = stack.get_mut(sp) else { return false };
-                        *dst = (child, next);
+                        *dst = (child, next, false);
                         sp += 1;
                     }
                 }
@@ -967,7 +1190,9 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                 _ => return false,
             }
         }
-        cursor == slots.len()
+        // The walk consumed exactly the root's slots (a let's layers' slots before them, and
+        // `Box`'s allocator's after them, are no position of the closure's signature).
+        cursor == end
     }
 }
 
@@ -1065,6 +1290,23 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                     Some(t) => tys.view().get(t).copied(),
                     None => None,
                 };
+                // A braced pointer-sized literal (`{ 1usize }`, `{ -1isize }`) skipped the
+                // target-unaware `blaze-lower` literal fast path. When its explicit suffix
+                // disagrees with the expected parameter type (e.g. `{ 1usize }` for `const B:
+                // bool`), evaluate it at its own inferred type so `blaze-typeck` reports E0308
+                // while preserving target-aware overflow checking.
+                let digits = text.strip_prefix('-').map_or(text, str::trim_start);
+                let ptr_lit_mismatch = parser::LexedStr::single_token(parser::Edition::CURRENT, digits)
+                    .is_some_and(|(kind, _)| kind.is_literal())
+                    && ((text.ends_with("usize") && node != Some(blaze_typeck::PNode::Uint(blaze_typeck::UintTy::Usize)))
+                        || (text.ends_with("isize") && node != Some(blaze_typeck::PNode::Int(blaze_typeck::IntTy::Isize))));
+                let eval_want_ty = |tys: &mut PortableTys<'_>| {
+                    if ptr_lit_mismatch {
+                        super::types::intern(tys, blaze_typeck::PNode::Infer)
+                    } else {
+                        want_ty(tys)
+                    }
+                };
                 // Of a type the checker finds (`Infer`): an expression naming an item of the
                 // body is still the body's constant, never read at the module, where the name
                 // means another item; it is filed with its type left to the checker when that
@@ -1074,7 +1316,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 let local = self.body_anon(source, marks, scope, node.unwrap_or(blaze_typeck::PNode::Infer), range, tys);
                 match local {
                     Some(made) => made,
-                    None => self.builder.const_term(tys, &self.env, text, range, &want_ty),
+                    None => self.builder.const_term(tys, &self.env, text, range, &eval_want_ty),
                 }
             }
         };
@@ -1203,11 +1445,18 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             // can be made of it, refused by the expression's name.
             return Some(Err(Why::ConstPath(Box::from(text), range)));
         };
-        let bits = match super::anon::body_value(self.builder.heads, ask.carry_marks(marks), range) {
+        let ask = ask.carry_marks(marks);
+        let need = ask.need;
+        let bits = match super::anon::body_value(self.builder.heads, ask, range) {
             Ok(bits) => bits,
             Err(why) => return Some(Err(why)),
         };
-        Some(super::types::intern(tys, ty).and_then(|t| super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty: t, bits })))
+        let val_ty = if ty == blaze_typeck::PNode::Infer {
+            super::types::Heads::const_ty(self.builder.heads, need).unwrap_or(ty)
+        } else {
+            ty
+        };
+        Some(super::types::intern(tys, val_ty).and_then(|t| super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty: t, bits })))
     }
 
     /// The free fn a call's plain-path callee `path` names, resolved as [`BodyTypes::arg_param`]
@@ -1271,30 +1520,39 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             return Ok(params.iter().find(|(i, _)| *i == at.index).map(|&(_, ty)| ty));
         }
         let Ok((abs, texts, segs, range)) = super::types::path_texts_of(view, at.path, false) else { return Ok(None) };
-        let seg = at.segment as usize;
+        let Ok(seg) = usize::try_from(at.segment) else { return Ok(None) };
         if seg >= texts.len() || segs.iter().take(seg + 1).any(|s| !matches!(s.kind, lf::SegKind::Ident | lf::SegKind::Crate | lf::SegKind::DollarCrate | lf::SegKind::SelfMod | lf::SegKind::Super)) {
             return Ok(None);
         }
-        if self.env.params.iter().any(|(n, _)| *n == Name::of(texts[0])) {
-            return Ok(None);
-        }
-        // A body that is a local item's or a body constant's, or whose blocks declare
-        // something the first segment may be: the module's answer may not be the path's.
-        if self.locals.head(self.owner).is_some() {
-            return Ok(None);
-        }
-        if let Some(b) = self.locals.body(self.owner) {
-            if b.rows.iter().any(|r| r.name == texts[0] || r.name == super::glob_uses::GLOB) {
-                return Ok(None);
-            }
-        }
-        let upto = &texts[..=seg];
+        let Some(upto) = texts.get(..=seg) else { return Ok(None) };
         let ns = if seg + 1 == texts.len() { Ns::Value } else { Ns::Type };
-        let site = super::item_site::written_site(&self.builder.resolver, self.builder.marks, self.env.module, view, at.path, abs, texts[0], range)?;
-        let Ok(found) = self.builder.resolver.path_with(site.module, site.dollar_crate, abs, upto, ns) else { return Ok(None) };
-        if found.consumed as usize != upto.len() {
+        let mark = super::item_site::path_mark(self.builder.marks, view, at.path, range)?;
+        let (owner, scope) = match self.locals.scope_or_declared(self.owner, view.path(at.path)?.scope.map(|s| s.0)) {
+            Some((o, s)) => (o, Some(s)),
+            None => (self.owner, None),
+        };
+        let Some(resolved) = super::world_paths::resolve_body_path(
+            &self.builder.resolver,
+            self.locals,
+            owner,
+            self.env.module,
+            self.env.params,
+            self.env.consts,
+            scope,
+            abs,
+            upto,
+            ns,
+            mark,
+            self.mark_alloc,
+        )
+        .map_err(|gap| Why::Unsupported(gap.form, range))?
+        else {
+            return Ok(None);
+        };
+        if usize::try_from(resolved.consumed).ok() != Some(upto.len()) {
             return Ok(None);
         }
+        let found = resolved.target;
         let index = match found.kind {
             Kind::Trait => at.index + 1,
             Kind::Fn | Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias => at.index,
@@ -1964,7 +2222,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             // Every word's mark is in the lowered record (`View::mark_of_path`): an expansion's
             // lowered into the body, and the item's own when a macro wrote it
             // (`lower_body_expanding_marked`), so the builder needs no second copy of them.
-            builder: Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: Some(owner), expanded: None },
+            builder: Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: Some(owner), expanded: None, expanded_marks: None },
             // A written type's first segment is asked of the blocks' named imports first
             // (super::block_type_uses): a block holding only `use`s is no module to read at.
             env: Env {
@@ -2948,6 +3206,85 @@ pub fn make_from() {
                 (0, p_s_ref, 0, WrittenRegion::Elided(1)),
                 (0, p_names, 0, WrittenRegion::Elided(1)),
             ]
+        );
+    }
+
+    /// A `let`'s written fn pointer or trait object expecting an untyped closure
+    /// (`written_regions` with a peel, keyed `(closure, u32::MAX)`): input `i` at `step(ROOT,
+    /// i)`, the output at `step(ROOT, n_inputs)`, every region recorded (a whole record): one
+    /// the object's `for<..>` binds (elided in `Fn` sugar, or written) `Late`, the enclosing
+    /// fn's `'a` `Named`. blaze-flow-lower closure.rs `lay_let_sig_part` reads these.
+    ///
+    /// CONTROLS (the coordinator runs them): make `written_regions`' `PNode::Dynamic(preds)`
+    /// root arm `return false`: the three object rows are empty (`fn_ptr` stays); delete its
+    /// `ExProj { name, .. } if name == Name::of("Output")` arm: every object row is empty (the
+    /// projection then refuses the record). UNSURE (not run): the late variables' numbers.
+    #[test]
+    fn let_closure_regions_record_object_and_fn_ptr_kinds() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let src = r#"#![no_core]
+#[lang = "pointee_sized"]
+pub trait PointeeSized {}
+#[lang = "meta_sized"]
+pub trait MetaSized: PointeeSized {}
+#[lang = "sized"]
+pub trait Sized: MetaSized {}
+#[lang = "tuple_trait"]
+pub trait Tuple {}
+#[lang = "fn_once"]
+#[rustc_paren_sugar]
+pub trait FnOnce<Args: Tuple> {
+    #[lang = "fn_once_output"]
+    type Output;
+    extern "rust-call" fn call_once(self, args: Args) -> Self::Output;
+}
+#[lang = "fn_mut"]
+#[rustc_paren_sugar]
+pub trait FnMut<Args: Tuple>: FnOnce<Args> {
+    extern "rust-call" fn call_mut(&mut self, args: Args) -> Self::Output;
+}
+#[lang = "fn"]
+#[rustc_paren_sugar]
+pub trait Fn<Args: Tuple>: FnMut<Args> {
+    extern "rust-call" fn call(&self, args: Args) -> Self::Output;
+}
+pub struct X<'a>(pub &'a u8);
+pub struct T<'a> {
+    pub x: X<'a>,
+}
+pub type Named<'m, 'a> = &'m mut dyn FnMut(&T<'a>);
+
+pub fn fn_ptr() {
+    let _f: fn(&u8) -> &u8 = |x| x;
+}
+pub fn shared<'a>() {
+    let _f: &dyn Fn(&T<'a>) = &|t| {};
+}
+pub fn alias<'a>() {
+    let _f: Named<'_, 'a> = &mut |t| {};
+}
+pub fn hrtb_output<'a>() {
+    let _f: &dyn for<'x> Fn(&'x T<'a>) -> X<'a> = &|t| X(t.x.0);
+}
+"#;
+        let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
+        let root = ClosureParamRegion::ROOT;
+        let lets = |name: &str| -> std::vec::Vec<(u64, u32, WrittenRegion)> {
+            lower_regions(src, name, alloc).iter().filter(|r| r.0 == u32::MAX).map(|r| (r.1, r.2, r.3)).collect()
+        };
+        let (in0, out_at) = (step(root, 0), step(root, 1));
+
+        // `fn(&u8) -> &u8`: the input's elided lifetime, the output's taking it, one late one.
+        assert_eq!(lets("fn_ptr"), [(in0, 0, WrittenRegion::Late(0)), (out_at, 0, WrittenRegion::Late(0))]);
+        // `dyn Fn(&T<'a>)`, written out: the `&` per call, `T`'s `'a` the owner's; the output `()`.
+        assert_eq!(lets("shared"), [(in0, 0, WrittenRegion::Late(0)), (step(in0, 0), 0, WrittenRegion::Named)]);
+        // Through the alias, its `&'m mut` a layer: the same record.
+        assert_eq!(lets("alias"), [(in0, 0, WrittenRegion::Late(0)), (step(in0, 0), 0, WrittenRegion::Named)]);
+        // `for<'x>` written, and `-> X<'a>`: the output's `'a` the owner's.
+        assert_eq!(
+            lets("hrtb_output"),
+            [(in0, 0, WrittenRegion::Late(0)), (step(in0, 0), 0, WrittenRegion::Named), (out_at, 0, WrittenRegion::Named)]
         );
     }
 

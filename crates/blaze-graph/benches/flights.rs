@@ -109,13 +109,13 @@ fn pairs_round(flights: &Arc<Flights<u64>>, threads: u64) -> Duration {
                         flights.get_or_run(at, || {
                             began[pair as usize].store(n, Ordering::Release);
                             while flights.waiters(at) == 0 {
-                                std::hint::spin_loop();
+                                core::hint::spin_loop();
                             }
                             Ok(black_box(n))
                         })
                     } else {
                         while began[pair as usize].load(Ordering::Acquire) != n {
-                            std::hint::spin_loop();
+                            core::hint::spin_loop();
                         }
                         flights.get_or_run(at, || panic!("the pair's other thread runs key {n}"))
                     };

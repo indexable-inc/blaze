@@ -11,10 +11,11 @@
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
-// Not yet `blaze::std_use` or `blaze::implicit_allocator`: `Scheme`, `HostPort`, `Url` and both
-// errors hold global-heap text (`alloc::sync::Arc<str>`, `alloc::string::String`) in their public
-// types, which bstd and blaze-http name; they move as one port with those callers
-// (wave-1124-sansio, W1 group a's report).
+// Not yet `blaze::std_use` or `blaze::implicit_allocator`: `Scheme`, `Url` and `UrlError` hold
+// global-heap text (`alloc::sync::Arc<str>`, `alloc::string::String`) of unbounded length, made
+// by constructors that take no allocator, which bstd and blaze-http call; they move as one port
+// with those callers (wave-1124-sansio, W1 group a's report). `HostPort` and its error hold
+// their text inline (`FixedString`).
 #![deny(blaze::sans_io_core, blaze::process_static)]
 #![forbid(unsafe_code)]
 

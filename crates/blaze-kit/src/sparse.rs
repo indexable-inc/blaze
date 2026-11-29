@@ -46,7 +46,8 @@
 //! domain is a plain bit set ([`TableSet`](crate::TableSet), or a
 //! [`ChunkedBitSet`](crate::ChunkedBitSet) when copied and combined).
 
-use core::{alloc::Allocator, any::type_name, marker::PhantomData};
+use core::alloc::Allocator;
+use core::{any::type_name, marker::PhantomData};
 
 use blaze_int::Int;
 use blaze_own::{AllocFailure, Vec};

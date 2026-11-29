@@ -259,7 +259,7 @@ pub(super) fn create(
     let dir = sys::wide(launch.dir.as_os_str())?;
     let attributes = Attributes::new(inherited)?;
     // SAFETY: all zeros is a valid `STARTUPINFOEXW` before its fields are set.
-    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    let mut startup: STARTUPINFOEXW = unsafe { core::mem::zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = standard[0];
@@ -267,7 +267,7 @@ pub(super) fn create(
     startup.StartupInfo.hStdError = standard[2];
     startup.lpAttributeList = attributes.list();
     // SAFETY: all zeros is a valid `PROCESS_INFORMATION` for the call to fill.
-    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut info: PROCESS_INFORMATION = unsafe { core::mem::zeroed() };
     // SAFETY: NUL-terminated strings, a writable command line, a Unicode environment block
     // ending in two NULs, and the attribute list and the handles it names, all of which
     // outlive the call (the handles are the caller's, open until it returns).
@@ -275,8 +275,8 @@ pub(super) fn create(
         CreateProcessW(
             program.as_ptr(),
             line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
             Bool::TRUE,
             flags,
             env.as_ptr().cast(),
@@ -325,9 +325,9 @@ pub(super) fn follow(job: &OwnedHandle, port: &Port, key: usize) -> io::Result<(
 /// it to `memory`.
 pub(super) fn job(memory: Option<u64>) -> io::Result<OwnedHandle> {
     // SAFETY: no security attributes or name.
-    let job = sys::owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
+    let job = sys::owned(unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) })?;
     // SAFETY: all zeros is a valid limit of nothing.
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { core::mem::zeroed() };
     limits.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     if let Some(bytes) = memory {
@@ -357,7 +357,7 @@ pub(super) fn terminate(job: &OwnedHandle, code: u32) {
 /// program started can't start it after.
 pub(super) fn seal(job: &OwnedHandle) -> io::Result<()> {
     // SAFETY: all zeros is a valid buffer for the call to fill.
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { core::mem::zeroed() };
     // SAFETY: an open job and a buffer of the class named, of its size.
     sys::check(unsafe {
         QueryInformationJobObject(
@@ -365,7 +365,7 @@ pub(super) fn seal(job: &OwnedHandle) -> io::Result<()> {
             JobObjectExtendedLimitInformation,
             (&raw mut limits).cast(),
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
         )
     })?;
     limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
@@ -417,13 +417,13 @@ pub(super) fn pipe(inbound: bool, n: u64, which: &str) -> io::Result<(OwnedHandl
             PIPE,
             PIPE,
             0,
-            std::ptr::null(),
+            core::ptr::null(),
         )
     };
     let ours = sys::owned(ours)?;
     let inherit = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: std::ptr::null_mut(),
+        lpSecurityDescriptor: core::ptr::null_mut(),
         bInheritHandle: Bool::TRUE,
     };
     // The child's reading end may set its own pipe's state, as a console program does.
@@ -443,7 +443,7 @@ fn nothing() -> io::Result<OwnedHandle> {
     const NUL: [u16; 4] = [b'N' as u16, b'U' as u16, b'L' as u16, 0];
     let inherit = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: std::ptr::null_mut(),
+        lpSecurityDescriptor: core::ptr::null_mut(),
         bInheritHandle: Bool::TRUE,
     };
     // SAFETY: a NUL-terminated name and attributes that outlive the call.
@@ -470,7 +470,7 @@ impl Attributes {
     fn new(handles: &[Handle]) -> io::Result<Attributes> {
         let mut size = 0;
         // SAFETY: a query of the size, writing nothing but `size`; it fails, as it must.
-        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &mut size) };
         // alloc: per process, made once as it starts (CreateProcessW costs a thousand times more).
         let mut memory = vec![0usize; size.div_ceil(size_of::<usize>())];
         let list: LPPROC_THREAD_ATTRIBUTE_LIST = memory.as_mut_ptr().cast();
@@ -486,8 +486,8 @@ impl Attributes {
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
                 handles.as_ptr().cast(),
                 size_of_val(handles),
-                std::ptr::null_mut(),
-                std::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null(),
             )
         })?;
         Ok(attributes)
@@ -619,7 +619,7 @@ impl Finish {
 /// The most memory (commit) everything in the job held at once.
 fn peak(job: &OwnedHandle) -> io::Result<u64> {
     // SAFETY: all zeros is a valid buffer for the call to fill.
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { core::mem::zeroed() };
     // SAFETY: an open job and a buffer of the class named, of its size.
     sys::check(unsafe {
         QueryInformationJobObject(
@@ -627,7 +627,7 @@ fn peak(job: &OwnedHandle) -> io::Result<u64> {
             JobObjectExtendedLimitInformation,
             (&raw mut limits).cast(),
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
         )
     })?;
     Ok(limits.PeakJobMemoryUsed as u64)

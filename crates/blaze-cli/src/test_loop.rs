@@ -147,8 +147,9 @@ pub(crate) enum Event<'r, 'e> {
     Ended(TestEnded<'e>),
     /// [`Effect::Run`]'s answer: the run could not be started.
     CannotRun { test: TestId, why: CannotRun },
-    /// A first call could not be built. The process has been killed and reaped.
-    CannotBuild { suite: SuiteId, test: TestId, why: &'e crate::test_drive::InstanceRefusal },
+    /// blaze could not finish a run it started (a first call not built, a helper binary not
+    /// served): the test's own NOT RUN. The process has been killed and reaped.
+    NotRun { suite: SuiteId, test: TestId, why: crate::test_drive::NotRunCause<'e> },
     /// The driver's clock reached a deadline [`TestLoop::next_deadline`] named.
     Tick,
     /// The program's check ended with this many error findings (zero: it passed). Once.
@@ -201,12 +202,17 @@ pub(crate) struct Status {
     pub not_run: u32,
     /// The check's error findings.
     pub check_errors: u32,
+    /// The filters left out every test and none was asked (agents/kb/facts.jsonl vac-*): a
+    /// request that ran nothing it was asked for is not a pass. A workspace with no test at all
+    /// filters nothing out, so it stays a pass.
+    pub matched_none: bool,
 }
 
 impl Status {
-    /// Passed only when nothing failed, nothing was left unrun and the check found no error.
+    /// Passed only when nothing failed, nothing was left unrun, the check found no error and
+    /// the filters matched a test.
     pub(crate) const fn passed(&self) -> bool {
-        self.failed == 0 && self.not_run == 0 && self.check_errors == 0
+        self.failed == 0 && self.not_run == 0 && self.check_errors == 0 && !self.matched_none
     }
 }
 
@@ -243,10 +249,7 @@ struct Short<'b>(&'b [u8; 32]);
 
 impl fmt::Display for Short<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in &self.0[..8] {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0[..8]), f)
     }
 }
 
@@ -401,7 +404,7 @@ impl Event<'_, '_> {
             Event::Looked { .. } => "`Looked`",
             Event::Ended(_) => "`Ended`",
             Event::CannotRun { .. } => "`CannotRun`",
-            Event::CannotBuild { .. } => "`CannotBuild`",
+            Event::NotRun { .. } => "`NotRun`",
             Event::Tick => "`Tick`",
             Event::Checked { .. } => "`Checked`",
         }
@@ -413,7 +416,39 @@ struct Text<'v, 'a>(&'v mut AVec<'a, u8>);
 
 enum RefusalReason<'e> {
     BeforeStart(CannotRun),
-    FirstCall(&'e crate::test_drive::InstanceRefusal),
+    /// Started, then stopped by blaze (its code or its helper binary): its kept pass is dropped.
+    Stopped(crate::test_drive::NotRunCause<'e>),
+}
+
+/// A test blaze started and could not finish ([`Event::NotRun`]), its words printed into the
+/// request's frame so the report outlives every child.
+struct NotBuilt<'a, 'r> {
+    test: TestId,
+    path: &'r str,
+    /// The whole cause, as its NOT RUN line prints it.
+    why: AString<'a>,
+    /// The cause's class ([`crate::test_drive::NotRunCause::group`]), as the closing lines group it.
+    group: AString<'a>,
+    /// A helper binary not served, not code not built (counted apart).
+    bin: bool,
+}
+
+/// How many causes and how many paths of a cause the closing block names, so the counts and
+/// the grouped tests stay inside a terminal's last 30 lines whatever the suite's size.
+const GROUPS_SHOWN: usize = 8;
+const PATHS_SHOWN: usize = 3;
+
+/// The class a failure is grouped under in the closing block.
+const fn failure_group(why: Failure) -> &'static str {
+    match why {
+        Failure::Panicked => "panicked",
+        Failure::DidNotPanic => "did not panic (should_panic)",
+        Failure::PanicTextMissing => "panicked without the expected text",
+        Failure::Signal { .. } => "killed by a signal",
+        Failure::Refused => "refused by the sandbox",
+        Failure::TimedOut { .. } => "killed past its deadline",
+        Failure::NoReport { .. } => "exited with no report",
+    }
 }
 
 impl fmt::Write for Text<'_, '_> {
@@ -437,7 +472,7 @@ pub(crate) struct TestLoop<'a, 'r> {
     not_run: AVec<'a, NotRun<'r>>,
     /// The reason borrows the stopped child's instance only while it is printed into this
     /// request's frame. The report can then outlive every child, even when they finish early.
-    not_built: AVec<'a, (SuiteId, TestId, &'r str, AString<'a>)>,
+    not_built: AVec<'a, NotBuilt<'a, 'r>>,
     flaky: AVec<'a, Finding>,
     filtered: u32,
     failed: u32,
@@ -573,8 +608,8 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                 self.cannot_run(test, RefusalReason::BeforeStart(why), now, out)?;
                 self.after_run_step(out)
             }
-            (Event::CannotBuild { suite, test, why }, Phase::Running(want)) if suite == want => {
-                self.cannot_run(test, RefusalReason::FirstCall(why), now, out)?;
+            (Event::NotRun { suite, test, why }, Phase::Running(want)) if suite == want => {
+                self.cannot_run(test, RefusalReason::Stopped(why), now, out)?;
                 self.after_run_step(out)
             }
             (Event::Tick, Phase::Running(_)) => {
@@ -780,7 +815,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         if let Some(row) = current.head_row(test)? {
             let last = match why {
                 RefusalReason::BeforeStart(_) => Some(head::unsettle(row.kept.last)),
-                RefusalReason::FirstCall(_) => None,
+                RefusalReason::Stopped(_) => None,
             };
             if last != Some(row.kept.last) {
                 let owner = current.owner(test)?;
@@ -791,10 +826,13 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             Plant::NotRunAsPass => self.entries.push(Entry { test, path, outcome: Outcome::Passed { ran: plan::Missed::NoRecord, kept: Ok(()) } }),
             Plant::None | Plant::KeepFailures => match why {
                 RefusalReason::BeforeStart(why) => self.not_run.push(NotRun { test, path, why: why.words() }),
-                RefusalReason::FirstCall(cause) => {
-                    let mut words = String::new_in(self.alloc);
-                    write!(words, "{cause}").map_err(|_| LoopError::Report(ReportError::Write))?;
-                    self.not_built.push((current.owner(test)?, test, path, words));
+                RefusalReason::Stopped(cause) => {
+                    let mut why = String::new_in(self.alloc);
+                    write!(why, "{cause}").map_err(|_| LoopError::Report(ReportError::Write))?;
+                    let mut group = String::new_in(self.alloc);
+                    cause.group(&mut group).map_err(|_| LoopError::Report(ReportError::Write))?;
+                    let bin = matches!(cause, crate::test_drive::NotRunCause::Bin(_));
+                    self.not_built.push(NotBuilt { test, path, why, group, bin });
                 }
             },
         }
@@ -932,7 +970,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             refused.push(row);
             order.push((row.path, row.test, Some(false), ""));
         }
-        for (_, test, path, why) in &self.not_built {
+        for NotBuilt { test, path, why, .. } in &self.not_built {
             // In the text form the driver prints this typed cause itself, which may contain
             // several lines. In JSON the report escapes it into one event.
             refused.push(NotRun { test: *test, path, why: if json { why.as_str() } else { "" } });
@@ -982,15 +1020,24 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         }
         let counts = ordinary.next().ok_or(LoopError::SummaryShape)?;
         let count = self.not_built.len();
+        let bins = self.not_built.iter().filter(|row| row.bin).count();
+        let code = count - bins;
         if count == 0 {
             out.extend_from_slice(counts.as_bytes());
         } else if json {
             let counts = counts.strip_suffix("}\n").ok_or(LoopError::SummaryShape)?;
-            writeln!(Text(out), "{counts},\"not_built\":{count}}}").map_err(ReportError::from)?;
+            writeln!(Text(out), "{counts},\"not_built\":{code},\"not_served\":{bins}}}").map_err(ReportError::from)?;
         } else {
             let (ran, accounting) = counts.split_once("; ").ok_or(LoopError::SummaryShape)?;
             let (accounting, _) = accounting.rsplit_once("; ").ok_or(LoopError::SummaryShape)?;
-            write!(Text(out), "{ran}, {count} not run (code not built); {accounting}").map_err(ReportError::from)?;
+            write!(Text(out), "{ran}").map_err(ReportError::from)?;
+            if code > 0 {
+                write!(Text(out), ", {code} not run (code not built)").map_err(ReportError::from)?;
+            }
+            if bins > 0 {
+                write!(Text(out), ", {bins} not run (helper binary not served)").map_err(ReportError::from)?;
+            }
+            write!(Text(out), "; {accounting}").map_err(ReportError::from)?;
             if !self.not_run.is_empty() {
                 write!(Text(out), "; {} could not be run yet", self.not_run.len()).map_err(ReportError::from)?;
             }
@@ -1009,6 +1056,109 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             .map_err(|_| LoopError::UnknownTest { test })
     }
 
+    /// Closes the summary in `text` (whose last line is the counts line): in the text form the
+    /// failed and not-run tests grouped by cause go just above it, so a whole run's verdict sits
+    /// in its last lines (at most 2 + 2 * ([`GROUPS_SHOWN`] + 1) before the counts); when the
+    /// filters matched no test the counts line says FAILED and why.
+    fn close(&self, text: &mut AVec<'a, u8>, matched_none: bool) -> Result<(), LoopError> {
+        let style = self.config.style;
+        let json = style.format == Format::Json;
+        let body = text.len().checked_sub(1).filter(|&end| text.get(end) == Some(&b'\n')).ok_or(LoopError::SummaryShape)?;
+        let at = text.get(..body).and_then(|head| head.iter().rposition(|&b| b == b'\n')).map_or(0, |at| at + 1);
+        let mut last = text.split_off(at);
+        if !json {
+            self.groups(text)?;
+        }
+        if matched_none {
+            let (from, to): (&str, &str) = match (json, style.colour) {
+                (true, _) => ("\"result\":\"ok\"", "\"result\":\"FAILED\""),
+                (false, true) => ("test result: \x1b[32mok\x1b[0m", "test result: \x1b[1;31mFAILED\x1b[0m"),
+                (false, false) => ("test result: ok", "test result: FAILED"),
+            };
+            let from = from.as_bytes();
+            let found = last.windows(from.len()).position(|w| w == from).ok_or(LoopError::SummaryShape)?;
+            // `from` replaced by `to` in place: the tail after it kept, the two joined around `to`.
+            let tail = last.split_off(found + from.len());
+            last.truncate(found);
+            last.extend_from_slice(to.as_bytes());
+            last.extend_from_slice(tail.as_slice());
+            // Drop the line's end ("}\n" in JSON, "\n" in text) and close it with the reason.
+            let keep = last.len() - if json { 2 } else { 1 };
+            last.truncate(keep);
+            let filtered = self.filtered;
+            let close = if json {
+                fmt::write(&mut Text(&mut last), format_args!(",\"matched_none\":true}}\n"))
+            } else {
+                fmt::write(&mut Text(&mut last), format_args!("; the filters matched no test of the {filtered} there (nothing asked was run: not a pass)\n"))
+            };
+            close.map_err(|_| LoopError::Report(ReportError::Write))?;
+        }
+        text.extend_from_slice(last.as_slice());
+        Ok(())
+    }
+
+    /// The failed and not-run tests grouped by cause, the largest group first: one line per
+    /// cause with its count and its first [`PATHS_SHOWN`] paths, at most [`GROUPS_SHOWN`] causes.
+    fn groups(&self, out: &mut AVec<'a, u8>) -> Result<(), LoopError> {
+        let colour = self.config.style.colour;
+        let mut not_run: AVec<'_, (&str, &str)> = Vec::with_capacity_in(self.not_run.len() + self.not_built.len(), self.alloc);
+        for row in &self.not_run {
+            not_run.push((row.why, row.path));
+        }
+        for row in &self.not_built {
+            not_run.push((row.group.as_str(), row.path));
+        }
+        let mut failed: AVec<'_, (&str, &str)> = Vec::new_in(self.alloc);
+        for entry in &self.entries {
+            if let Outcome::Failed { why, .. } = entry.outcome {
+                failed.push((failure_group(why), entry.path));
+            }
+        }
+        for (label, mut rows) in [("NOT RUN", not_run), ("FAILED", failed)] {
+            if rows.is_empty() {
+                continue;
+            }
+            rows.sort_unstable();
+            let mut causes: AVec<'_, (usize, &str, &[(&str, &str)])> = Vec::new_in(self.alloc);
+            for group in rows.chunk_by(|a, b| a.0 == b.0) {
+                let Some(&(cause, _)) = group.first() else { continue };
+                causes.push((group.len(), cause, group));
+            }
+            // Causes are distinct, so the order is total.
+            causes.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+            write_groups(&mut Text(&mut *out), label, colour, rows.len(), &causes).map_err(|_| LoopError::Report(ReportError::Write))?;
+        }
+        Ok(())
+    }
+
+    /// The summary of a request blaze stopped before every test had an outcome (a fault of
+    /// the suite's, test_drive.rs `DriveError::OneStopped`): the outcomes so far, grouped as
+    /// [`TestLoop::close`] groups them, and a line saying the counts are partial. The driver
+    /// prints it before the command's error, so the run's verdict is in its last lines.
+    pub(crate) fn stopped_summary(&self) -> Result<AVec<'a, u8>, LoopError> {
+        let mut text = Vec::new_in(self.alloc);
+        if self.config.list {
+            return Ok(text);
+        }
+        let mut refused = Vec::with_capacity_in(self.not_run.len() + self.not_built.len(), self.alloc);
+        refused.extend(self.not_run.iter().copied());
+        for row in &self.not_built {
+            refused.push(NotRun { test: row.test, path: row.path, why: row.why.as_str() });
+        }
+        report::summary_with(&mut Text(&mut text), self.config.style, &self.entries, self.filtered, &self.flaky, &refused, self.alloc)?;
+        self.close(&mut text, false)?;
+        let had = self.entries.len() + refused.len();
+        let written = match self.config.style.format {
+            Format::Text => fmt::write(
+                &mut Text(&mut text),
+                format_args!("blaze test stopped before every test had an outcome: the counts above are of the {had} that had one (the error below says why)\n"),
+            ),
+            Format::Json => fmt::write(&mut Text(&mut text), format_args!("{{\"event\":\"stopped\",\"had_outcome\":{had}}}\n")),
+        };
+        written.map_err(|_| LoopError::Report(ReportError::Write))?;
+        Ok(text)
+    }
+
     /// After the last suite and the check: the summary and the status.
     fn try_finish(&mut self, out: &mut AVec<'_, Effect<'a>>) -> Result<(), LoopError> {
         let (Phase::Suites, Some(check_errors)) = (self.phase, self.checked) else { return Ok(()) };
@@ -1024,6 +1174,14 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             report::summary_with(&mut Text(&mut text), self.config.style, &self.entries, self.filtered, &self.flaky, &self.not_run, self.alloc)?;
         } else {
             self.ordered_summary(&mut text)?;
+        }
+        let matched_none = !self.config.list
+            && self.filtered > 0
+            && self.entries.is_empty()
+            && self.not_run.is_empty()
+            && self.not_built.is_empty();
+        if !self.config.list {
+            self.close(&mut text, matched_none)?;
         }
         out.push(Effect::Print { text });
         let mut passed = 0u32;
@@ -1042,11 +1200,34 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             ignored,
             not_run: u32::try_from(not_run).map_err(|_| ReportError::TooMany { count: not_run })?,
             check_errors,
+            matched_none,
         };
         self.phase = Phase::Finished;
         out.push(Effect::Done { status });
         Ok(())
     }
+}
+
+/// One kind's block of [`TestLoop::groups`]: a header, then one line per cause (count, cause,
+/// first paths), the causes past [`GROUPS_SHOWN`] folded into one line.
+fn write_groups(w: &mut Text<'_, '_>, label: &str, colour: bool, tests: usize, causes: &[(usize, &str, &[(&str, &str)])]) -> fmt::Result {
+    let (on, off) = if colour { ("\x1b[1;31m", "\x1b[0m") } else { ("", "") };
+    writeln!(w, "{on}{label}{off} by cause: {tests} tests, {} causes", causes.len())?;
+    for &(count, cause, group) in causes.iter().take(GROUPS_SHOWN) {
+        write!(w, "  {count} {cause}:")?;
+        for (at, &(_, path)) in group.iter().take(PATHS_SHOWN).enumerate() {
+            write!(w, "{} {path}", if at == 0 { "" } else { "," })?;
+        }
+        if count > PATHS_SHOWN {
+            write!(w, ", and {} more", count - PATHS_SHOWN)?;
+        }
+        w.write_char('\n')?;
+    }
+    if causes.len() > GROUPS_SHOWN {
+        let rest: usize = causes.iter().skip(GROUPS_SHOWN).map(|cause| cause.0).sum();
+        writeln!(w, "  and {} more causes ({rest} tests): their lines above say which", causes.len() - GROUPS_SHOWN)?;
+    }
+    Ok(())
 }
 
 /// The suite being run, borrowing only that field (so the loop's other fields stay free).

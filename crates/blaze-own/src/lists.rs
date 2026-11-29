@@ -309,6 +309,16 @@ pub struct Iter<'a, T> {
     start: usize,
 }
 
+impl<'a, T> Iter<'a, T> {
+    /// The rows of `items` cut at `ends` (non-decreasing, none past `items.len()`: the
+    /// invariant `next` relies on): [`Lists`]'s and the arena's `FrameLists`'.
+    #[inline]
+    pub(crate) fn over(items: &'a [T], ends: &'a [u32]) -> Iter<'a, T> {
+        debug_assert!(ends.last().is_none_or(|&end| end as usize <= items.len()));
+        Iter { items, ends, start: 0 }
+    }
+}
+
 impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a [T];
 

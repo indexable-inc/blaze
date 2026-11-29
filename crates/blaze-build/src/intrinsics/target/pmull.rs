@@ -93,9 +93,8 @@ pub fn build_pmull8<A: Allocator + Clone>(b: &mut Builder<A, Full>, lhs: Value, 
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
     use blaze_lir::builder::{Param, Variadic};
+    use blaze_own::testing::TestHeap;
     use blaze_lir::eval::{Outcome, Val, run_in};
     use blaze_lir::func::{BlockKind, Conv, Func};
     use blaze_lir::{Builder, Full, Ty};
@@ -126,7 +125,7 @@ mod tests {
     }
 
     fn run_pmull64_lir(a: u64, b_val: u64) -> u128 {
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64), Param::of(Ty::I64)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
@@ -135,8 +134,8 @@ mod tests {
         let vb = b.iconst(Ty::I64, u128::from(b_val));
         let (lo, hi) = build_pmull64(&mut b, va, vb);
         b.ret(&[lo, hi]);
-        let func: Func<Global> = b.finish_checked().expect("valid pmull64 LIR");
-        match run_in(func.view(), &[], 1_000_000, Global).expect("LIR eval") {
+        let func: Func<TestHeap> = b.finish_checked().expect("valid pmull64 LIR");
+        match run_in(func.view(), &[], 1_000_000, TestHeap).expect("LIR eval") {
             Outcome::Returned(v) => match (v.first(), v.get(1)) {
                 (Some(Val::Int(lo)), Some(Val::Int(hi))) => {
                     let lo64 = u64::try_from(*lo).expect("u64 lo");
@@ -150,7 +149,7 @@ mod tests {
     }
 
     fn run_pmull8_lir(a: u8, b_val: u8) -> u16 {
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I16)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
@@ -159,8 +158,8 @@ mod tests {
         let vb = b.iconst(Ty::I8, u128::from(b_val));
         let res = build_pmull8(&mut b, va, vb);
         b.ret(&[res]);
-        let func: Func<Global> = b.finish_checked().expect("valid pmull8 LIR");
-        match run_in(func.view(), &[], 1_000_000, Global).expect("LIR eval") {
+        let func: Func<TestHeap> = b.finish_checked().expect("valid pmull8 LIR");
+        match run_in(func.view(), &[], 1_000_000, TestHeap).expect("LIR eval") {
             Outcome::Returned(v) => match v.first() {
                 Some(Val::Int(x)) => u16::try_from(*x).expect("u16 bits"),
                 other => panic!("expected Int, got {other:?}"),

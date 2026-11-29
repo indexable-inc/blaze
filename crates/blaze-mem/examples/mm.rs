@@ -16,15 +16,13 @@
 
 #![feature(allocator_api)]
 
-use std::{
-    alloc::Layout,
+use core::alloc::Layout;
+use core::{
     hint::black_box,
-    sync::{
-        Barrier,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
-    time::Instant,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
+// A measuring driver: the machine's threads, a barrier and the wall clock are what it measures.
+use std::{sync::Barrier, time::Instant};
 
 use blaze_mem::{Region, Tag, frame, syscalls};
 

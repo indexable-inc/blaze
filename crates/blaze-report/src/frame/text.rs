@@ -181,12 +181,11 @@ pub(crate) fn escape(c: char, unicode: bool) -> ([u8; 12], u8, u32) {
         return (buf, 2, 2);
     }
     // `\u{` hex `}`: at most 10 bytes.
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     buf[..3].copy_from_slice(b"\\u{");
     let mut len = 3;
     let digits = (32 - cp.leading_zeros()).div_ceil(4).max(1);
     for at in (0..digits).rev() {
-        buf[len] = HEX[((cp >> (at * 4)) & 0xf) as usize];
+        buf[len] = blaze_hex::digit(((cp >> (at * 4)) & 0xf) as u8);
         len += 1;
     }
     buf[len] = b'}';
@@ -196,11 +195,9 @@ pub(crate) fn escape(c: char, unicode: bool) -> ([u8; 12], u8, u32) {
 
 /// `\xNN` for a byte that is not UTF-8.
 pub(crate) fn escape_byte(byte: u8) -> ([u8; 12], u8, u32) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut buf = [0u8; 12];
     buf[..2].copy_from_slice(b"\\x");
-    buf[2] = HEX[usize::from(byte >> 4)];
-    buf[3] = HEX[usize::from(byte & 0xf)];
+    buf[2..4].copy_from_slice(&blaze_hex::byte_upper(byte));
     (buf, 4, 4)
 }
 

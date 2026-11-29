@@ -133,13 +133,34 @@ pub fn capability(effect: &Effect) -> &'static str {
     }
 }
 
-/// What an effect reaches, as a person reads it: the second half of what `ask` asks and keeps.
-pub fn scope(effect: &Effect) -> String {
+/// What an effect reaches, borrowed from it: shown (`Display`) as a person reads it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope<'a> {
+    /// The file or directory the effect reaches.
+    Name(&'a FileName),
+    /// A rename's two names.
+    Rename { from: &'a FileName, to: &'a FileName },
+    /// An effect the hosted wire does not carry: it names nothing here.
+    Nothing,
+}
+
+impl core::fmt::Display for Scope<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Scope::Name(name) => f.write_str(name.as_str()),
+            Scope::Rename { from, to } => write!(f, "{from} -> {to}"),
+            Scope::Nothing => Ok(()),
+        }
+    }
+}
+
+/// What an effect reaches: the second half of what `ask` asks and keeps.
+pub fn scope(effect: &Effect) -> Scope<'_> {
     match effect {
-        Effect::ReadAll { file, .. } | Effect::Write { file, .. } | Effect::Append { file, .. } | Effect::Remove { file, .. } => String::from(file.as_str()),
-        Effect::Rename { from, to, .. } => alloc::format!("{from} -> {to}"),
-        Effect::MakeDir { dir, .. } => String::from(dir.as_str()),
-        _ => String::new(),
+        Effect::ReadAll { file, .. } | Effect::Write { file, .. } | Effect::Append { file, .. } | Effect::Remove { file, .. } => Scope::Name(file),
+        Effect::Rename { from, to, .. } => Scope::Rename { from, to },
+        Effect::MakeDir { dir, .. } => Scope::Name(dir),
+        _ => Scope::Nothing,
     }
 }
 
@@ -184,7 +205,7 @@ pub struct Withheld {
 pub struct Question<'a> {
     pub at: usize,
     pub kind: &'static str,
-    pub scope: &'a str,
+    pub scope: Scope<'a>,
     pub effect: &'a Effect,
 }
 
@@ -257,21 +278,19 @@ impl core::fmt::Display for Report {
                 By::Pretended => "not performed (pretended)",
                 By::Refused => "refused",
             };
-            let scope = scope(&withheld.effect);
-            writeln!(f, "call {}: {} {scope}: {how}", withheld.at, kind(&withheld.effect))?;
+            writeln!(f, "call {}: {} {}: {how}", withheld.at, kind(&withheld.effect), scope(&withheld.effect))?;
         }
         Ok(())
     }
 }
 
-/// The names `effect` would change.
-fn changed_names(effect: &Effect) -> Vec<FileName> {
+/// The names `effect` would change, at most two: borrowed, none allocated.
+fn changed_names(effect: &Effect) -> [Option<&FileName>; 2] {
     match effect {
-        // clone: names, refcounts.
-        Effect::Write { file, .. } | Effect::Append { file, .. } | Effect::Remove { file, .. } => alloc::vec![file.clone()],
-        Effect::Rename { from, to, .. } => alloc::vec![from.clone(), to.clone()],
-        Effect::MakeDir { dir, .. } => alloc::vec![dir.clone()],
-        _ => Vec::new(),
+        Effect::Write { file, .. } | Effect::Append { file, .. } | Effect::Remove { file, .. } => [Some(file), None],
+        Effect::Rename { from, to, .. } => [Some(from), Some(to)],
+        Effect::MakeDir { dir, .. } => [Some(dir), None],
+        _ => [None, None],
     }
 }
 
@@ -311,7 +330,8 @@ impl Gate {
     /// `effect`, the `at`th call's, is not performed, for `by`.
     fn hold_back(&mut self, at: usize, effect: &Effect, by: By) {
         if by != By::Refused {
-            self.pretended.extend(changed_names(effect));
+            // clone: names, refcounts.
+            self.pretended.extend(changed_names(effect).into_iter().flatten().cloned());
         }
         // clone: the report's copy of the effect.
         self.withheld.push(Withheld { at, effect: effect.clone(), by });
@@ -338,8 +358,7 @@ impl Gate {
         if self.planted_unasked && first {
             return Pass::Perform;
         }
-        let scope = scope(effect);
-        match decide.decide(&Question { at, kind: kind(effect), scope: &scope, effect }) {
+        match decide.decide(&Question { at, kind: kind(effect), scope: scope(effect), effect }) {
             Decision::Yes => Pass::Perform,
             Decision::No => {
                 self.hold_back(at, effect, By::Refused);

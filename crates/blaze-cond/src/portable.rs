@@ -17,7 +17,7 @@
 #![blaze::sans_io]
 
 use blaze_int::{Int, idx};
-use blaze_own::{AVec, planted::Planted};
+use blaze_own::{Arena, FrameVec, planted::Planted};
 
 use crate::bdd::{Bdd, Cond, PlantedBdd, Var};
 use crate::error::{CondError, ImportError};
@@ -29,24 +29,26 @@ pub const HEADER: usize = 8;
 /// Bytes of one row.
 pub const ROW: usize = 16;
 
-/// Writes `cond`'s portable form into `out` (cleared first).
-pub fn export(
-    bdd: &mut PlantedBdd<'_, impl Planted<CondPlant>>,
+/// Writes `cond`'s portable form into `out` (cleared first). Reserved exactly before the first
+/// byte, so the writes below never grow it.
+pub fn export<'a>(
+    arena: Arena<'a>,
+    bdd: &mut PlantedBdd<'a, impl Planted<CondPlant>>,
     space: &Space<'_>,
     cond: Cond,
-    out: &mut AVec<'_, u8>,
+    out: &mut FrameVec<'a, u8>,
 ) -> Result<(), CondError> {
     out.clear();
-    bdd.post_order(cond)?;
+    bdd.post_order(arena, cond)?;
     let rows = bdd.order.len();
-    out.try_reserve_exact(HEADER + rows * ROW)?;
-    out.extend_from_slice(&bdd.slot_ref(cond).to_le_bytes());
-    out.extend_from_slice(&rows.narrow_or_stop::<u32>().to_le_bytes());
+    out.try_reserve_exact(&arena, HEADER + rows * ROW)?;
+    out.try_extend_from_slice(&arena, &bdd.slot_ref(cond).to_le_bytes())?;
+    out.try_extend_from_slice(&arena, &rows.narrow_or_stop::<u32>().to_le_bytes())?;
     for &n in bdd.order.iter() {
         let (var, low, high) = bdd.node_of(n);
-        out.extend_from_slice(&space.key(Var::new(var)).0.to_le_bytes());
-        out.extend_from_slice(&bdd.slot_ref(low).to_le_bytes());
-        out.extend_from_slice(&bdd.slot_ref(high).to_le_bytes());
+        out.try_extend_from_slice(&arena, &space.key(Var::new(var)).0.to_le_bytes())?;
+        out.try_extend_from_slice(&arena, &bdd.slot_ref(low).to_le_bytes())?;
+        out.try_extend_from_slice(&arena, &bdd.slot_ref(high).to_le_bytes())?;
     }
     Ok(())
 }
@@ -64,8 +66,9 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 }
 
 /// Takes a portable form back into `bdd`, whose variables are `space`'s.
-pub fn import(
-    bdd: &mut PlantedBdd<'_, impl Planted<CondPlant>>,
+pub fn import<'a>(
+    arena: Arena<'a>,
+    bdd: &mut PlantedBdd<'a, impl Planted<CondPlant>>,
     space: &Space<'_>,
     bytes: &[u8],
 ) -> Result<Cond, ImportError> {
@@ -80,9 +83,9 @@ pub fn import(
     }
     let Ok(rows32) = u32::try_from(rows) else { return Err(ImportError::Length { len }) };
     // Each row's condition and variable; index 0 is the constant.
-    let mut made: AVec<'_, (Cond, u16)> = AVec::new_in(bdd.alloc());
-    made.try_reserve_exact(rows + 1).map_err(CondError::from)?;
-    made.push((Cond::TRUE, u16::MAX));
+    // Sized for every row: the pushes below never grow it.
+    let mut made: FrameVec<'a, (Cond, u16)> = FrameVec::try_with_capacity_in(&arena, rows + 1).map_err(CondError::from)?;
+    made.push(&arena, (Cond::TRUE, u16::MAX));
     for i in 1..=rows32 {
         let at = HEADER + idx(i - 1) * ROW;
         let key = u64_at(bytes, at);
@@ -105,8 +108,8 @@ pub fn import(
             return Err(ImportError::Order { row: i });
         }
         let lo = if low & 1 == 1 { lc.not() } else { lc };
-        let node = bdd.mk(var.index(), lo, hc)?;
-        made.push((node, var.index()));
+        let node = bdd.mk(arena, var.index(), lo, hc)?;
+        made.push(&arena, (node, var.index()));
     }
     if root >> 1 > rows32 || (rows32 > 0 && root >> 1 != rows32) {
         return Err(ImportError::NotCanonical { row: rows32 });
@@ -114,7 +117,7 @@ pub fn import(
     let (rc, _) = made[idx(root >> 1)];
     let cond = if root & 1 == 1 { rc.not() } else { rc };
     // The canonical order: the arena's walk from the root visits exactly the rows, in order.
-    bdd.post_order(cond)?;
+    bdd.post_order(arena, cond)?;
     let order_len = bdd.order.len();
     for i in 1..=rows {
         let expect = Bdd::node_raw(made[i].0);

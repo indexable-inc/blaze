@@ -7,7 +7,7 @@ fn block(der: &[u8]) -> String {
     let text = blaze_base64::STANDARD.encode_in(der, Global);
     let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
     for line in text.as_bytes().chunks(64) {
-        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push_str(core::str::from_utf8(line).unwrap());
         out.push('\n');
     }
     out.push_str("-----END CERTIFICATE-----\n");

@@ -133,7 +133,7 @@ impl App {
         if self.persist
             && let Some(v) = keep
         {
-            crate::prefs::set("sidebar_width", serde_json::json!(v));
+            crate::prefs::set("sidebar_width", blaze_data::value!(in self.shared; v), self.shared);
         }
         self.poke();
     }
@@ -180,6 +180,6 @@ impl App {
 
     /// The trackpad pulses asked for since the last call (window.rs plays them).
     pub fn take_haptics(&mut self) -> Vec<Haptic> {
-        std::mem::take(&mut self.drag.haptics)
+        core::mem::take(&mut self.drag.haptics)
     }
 }

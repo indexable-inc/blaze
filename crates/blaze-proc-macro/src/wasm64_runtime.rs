@@ -558,7 +558,9 @@ impl Wasm64Instance {
 
     /// Remaining fuel units in this store.
     pub fn fuel_remaining(&self) -> u64 {
-        self.store.get_fuel().unwrap_or(0)
+        // `get_fuel` fails only on an engine without fuel metering; `Wasm64Engine::new` always
+        // sets `consume_fuel(true)`, so a failure is a bug here, never "no fuel left".
+        self.store.get_fuel().expect("Wasm64Engine meters fuel (consume_fuel(true))")
     }
 
     /// Fuel units consumed so far by this instance.
@@ -2160,7 +2162,6 @@ mod tests {
             decls: "__rustc_proc_macro_decls_wasm64__".to_owned(),
             dir: dir.clone(),
             compiled: dir.join("compiled"),
-            native_dylib: None,
         };
 
         let rt = Runtime::new(blaze_own::testing::heap()).expect("Runtime initializes");
@@ -2169,7 +2170,7 @@ mod tests {
         let pkg = Arc::new(Package::new(Files::Folder(pkg_dir), env).expect("Package"));
 
         let input = lex("struct Demo;", Edition::E2024, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         let ran = rt
             .expand(&loaded, &record.macros[0], &call, Edition::E2024, Arc::clone(&pkg), Limits::STANDARD, alloc)

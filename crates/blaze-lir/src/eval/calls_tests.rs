@@ -1,7 +1,7 @@
 //! The evaluator's calls ([`super::calls`]): a direct call is run in the caller's run, a run
 //! deeper than its bound is refused by name, and `run_in` still follows no call.
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use super::{Bodies, BodyId, EvalError, Outcome, Val, run_calls_in, run_in};
 use crate::{
@@ -20,8 +20,8 @@ const G: BodyId = BodyId([2; 32]);
 const H: BodyId = BodyId([3; 32]);
 
 /// `f(a, b) = g(a, b) + 1`, its call's instruction, and `g(x, y) = x - y`, all `i32`.
-fn f_and_g() -> (Func<Global>, Value, Func<Global>) {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn f_and_g() -> (Func<TestHeap>, Value, Func<TestHeap>) {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
     b.set_signature(sig);
     let g = b.reference(RefKind::Func, 0);
@@ -35,7 +35,7 @@ fn f_and_g() -> (Func<Global>, Value, Func<Global>) {
     b.ret(&[sum]);
     let f = b.finish_checked().expect("f builds");
 
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -49,8 +49,8 @@ fn f_and_g() -> (Func<Global>, Value, Func<Global>) {
 
 /// `h(n) = if n == 0 { 0 } else { h(n - 1) }`, `i32`, and its call's instruction: a run of
 /// `h(n)` holds `n + 1` frames at its deepest.
-fn h() -> (Func<Global>, Value) {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn h() -> (Func<TestHeap>, Value) {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
     b.set_signature(sig);
     let itself = b.reference(RefKind::Func, 0);
@@ -72,7 +72,7 @@ fn h() -> (Func<Global>, Value) {
 
 /// `f` calls `g` by its reference 0; nothing else is answered.
 struct FG {
-    g: Func<Global>,
+    g: Func<TestHeap>,
 }
 
 impl Bodies for FG {
@@ -86,7 +86,7 @@ impl Bodies for FG {
 
 /// `h` calls itself by its reference 0.
 struct SelfCall {
-    h: Func<Global>,
+    h: Func<TestHeap>,
 }
 
 impl Bodies for SelfCall {
@@ -105,13 +105,13 @@ impl Bodies for SelfCall {
 fn a_call_runs_its_callee_and_returns_its_value() {
     let (f, _, g) = f_and_g();
     let bodies = FG { g };
-    let outcome = run_calls_in(f.view(), F, &[Val::Int(7), Val::Int(3)], FUEL, &bodies, Global)
+    let outcome = run_calls_in(f.view(), F, &[Val::Int(7), Val::Int(3)], FUEL, &bodies, TestHeap)
         .expect("the evaluator runs the call");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(5)]), "f(7, 3) = (7 - 3) + 1");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(5)]), "f(7, 3) = (7 - 3) + 1");
     // The wrapped difference crosses the call too: f(3, 7) = (3 - 7) + 1 = -3 as i32.
-    let outcome = run_calls_in(f.view(), F, &[Val::Int(3), Val::Int(7)], FUEL, &bodies, Global)
+    let outcome = run_calls_in(f.view(), F, &[Val::Int(3), Val::Int(7)], FUEL, &bodies, TestHeap)
         .expect("the evaluator runs the call");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(u128::from((-3i32) as u32))]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from((-3i32) as u32))]));
 }
 
 /// A run holds at most 64 frames: `h(63)` (64 frames) returns 0, `h(64)` (65) is refused at
@@ -121,10 +121,10 @@ fn a_call_runs_its_callee_and_returns_its_value() {
 fn a_call_past_depth_64_is_refused() {
     let (h, call) = h();
     let bodies = SelfCall { h };
-    let deepest = run_calls_in(bodies.h.view(), H, &[Val::Int(63)], FUEL, &bodies, Global)
+    let deepest = run_calls_in(bodies.h.view(), H, &[Val::Int(63)], FUEL, &bodies, TestHeap)
         .expect("64 frames are within the bound");
-    assert_eq!(deepest, Outcome::<Global>::Returned(vec![Val::Int(0)]));
-    let past = run_calls_in(bodies.h.view(), H, &[Val::Int(64)], FUEL, &bodies, Global);
+    assert_eq!(deepest, Outcome::<TestHeap>::Returned(vals![Val::Int(0)]));
+    let past = run_calls_in(bodies.h.view(), H, &[Val::Int(64)], FUEL, &bodies, TestHeap);
     assert_eq!(past.err(), Some(EvalError::Depth { inst: call.index() }), "the 65th frame is refused");
 }
 
@@ -133,7 +133,7 @@ fn a_call_past_depth_64_is_refused() {
 #[test]
 fn run_in_still_refuses_a_call() {
     let (f, call, _) = f_and_g();
-    let refused = run_in(f.view(), &[Val::Int(7), Val::Int(3)], FUEL, Global);
+    let refused = run_in(f.view(), &[Val::Int(7), Val::Int(3)], FUEL, TestHeap);
     assert!(
         matches!(refused, Err(EvalError::Unsupported { inst, op: Op::Call, .. }) if inst == call.index()),
         "run_in refuses f's call, got {refused:?}",

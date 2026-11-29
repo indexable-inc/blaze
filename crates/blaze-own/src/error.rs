@@ -1,5 +1,7 @@
 use core::{alloc::Layout, fmt};
 
+use crate::alloc_ref::Describe;
+
 /// Why memory for an owning type could not be had. Each names the type it was for, so the
 /// message says what wanted the memory (rule 19).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +50,19 @@ impl core::error::Error for AllocFailure {}
 #[track_caller]
 pub(crate) fn fail(failure: AllocFailure) -> ! {
     panic!("blaze_own: {failure}")
+}
+
+/// [`fail`], naming the allocator that refused when it says why ([`Describe::refusal`]): its
+/// name, where it was made, its bound, what it held and wanted, and the parent its bound is a
+/// share of. The infallible form of every growth whose allocator is at hand.
+#[cold]
+#[inline(never)]
+#[track_caller]
+pub(crate) fn fail_in<A: core::alloc::Allocator + ?Sized>(failure: AllocFailure, alloc: &A) -> ! {
+    match Describe::refusal(alloc) {
+        Some(full) => panic!("blaze_own: {failure}: {full}"),
+        None => panic!("blaze_own: {failure}"),
+    }
 }
 
 /// Stops the process: a reference count about to pass `isize::MAX`. std aborts here too; a

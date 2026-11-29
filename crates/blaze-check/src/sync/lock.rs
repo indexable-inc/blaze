@@ -9,13 +9,14 @@
 
 pub mod lot;
 
-use std::{
+use core::{
     fmt,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::{LockResult, PoisonError, TryLockError, TryLockResult, atomic::AtomicU64 as Id},
+    sync::atomic::AtomicU64 as Id,
     time::Duration,
 };
+use std::sync::{LockResult, PoisonError, TryLockError, TryLockResult};
 
 use crate::rt::{self, At, Kind, Op, Wait};
 

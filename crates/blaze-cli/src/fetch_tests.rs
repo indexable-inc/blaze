@@ -311,7 +311,7 @@ fn git_pack_and_idx_of(objects: &[(blaze_git_fetch::Kind, &[u8])]) -> (OwnVec<u8
         assert!(blaze_deflate::zlib(bytes, blaze_deflate::Level::Fast, Alloc::global(), &mut z).is_ok());
         pack.extend_from_slice(z.as_slice());
     }
-    let pack_sha = blaze_git_fetch::sha1::sha1(pack.as_slice());
+    let pack_sha = blaze_sha1::digest(pack.as_slice());
     pack.extend_from_slice(&pack_sha);
 
     entries.sort_by(|a, b| a.0.0.cmp(&b.0.0));
@@ -332,7 +332,7 @@ fn git_pack_and_idx_of(objects: &[(blaze_git_fetch::Kind, &[u8])]) -> (OwnVec<u8
         idx.extend_from_slice(&offset.to_be_bytes());
     }
     idx.extend_from_slice(&pack_sha);
-    let idx_sha = blaze_git_fetch::sha1::sha1(idx.as_slice());
+    let idx_sha = blaze_sha1::digest(idx.as_slice());
     idx.extend_from_slice(&idx_sha);
     (pack, idx)
 }

@@ -1,20 +1,166 @@
 //! What a crate root, or a module file's own top, says of the code under it: the inner
 //! attributes `#![no_std]`, `#![blaze::sans_io]` (a sans-IO core, D170 C5), `#![blaze::driver]`
 //! (the thin driver over a core, which may do IO and holds only handles and straight-line calls)
-//! and `#![deny(blaze::..)]` / `#![forbid(blaze::..)]` of the lints the rules here are
-//! ([`Rule::lint`]). Read from the file's text with the tree's lexer, at the top only: an inner
-//! attribute is only ever there.
+//! and the lint levels `#![allow|expect|warn|deny|forbid(blaze::..)]` of the lints the rules
+//! here are ([`Rule::lint`]). Read from the file's text with the tree's lexer, at the top only:
+//! an inner attribute is only ever there.
 //!
-//! A driver ([`RootMarks::read`] of the crate root, joined with the file's own) turns these into
-//! the file's [`Scope`] ([`RootMarks::scope`]), the rules it runs ([`RootMarks::rules`]) and their
-//! levels ([`RootMarks::levels`]): a crate that denies `blaze::std_use` gets `ambient` as an
-//! error in that crate only. Nothing here turns a rule on for a crate that did not ask.
+//! A driver turns these into the file's [`Scope`] ([`RootMarks::scope`]), the rules it runs
+//! ([`RootMarks::rules`]) and their levels ([`RootMarks::levels`]). As in Rust, an inner lint
+//! attribute at a crate root sets the level for the WHOLE crate: [`RootMarks::inherited`] of the
+//! root is what each file of its module tree is under ([`CrateMarks::under`]), the file's own
+//! inner attributes then overriding (a `forbid` excepted). A crate that denies `blaze::std_use`
+//! gets `ambient` as an error in every file of that crate, and in no other. Nothing here turns
+//! a rule on for a crate that did not ask. A FILE MARK (rules.rs `FILE_MARKS`, an opt-out
+//! hatch) is never inherited: it counts for the file it is written in alone.
 
 use core::iter::Peekable;
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, Tokens, tokenize};
 
-use crate::{Level, Levels, Rule, RuleSet, Scope};
+use crate::{FileMarks, Level, Levels, Rule, RuleSet, Scope, TestBits};
+
+/// The level an inner lint attribute sets (Rust's lint levels; `#![expect(..)]` reads as
+/// `allow`: whether the expectation was met is not checked here).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LevelSet {
+    Allow,
+    Warn,
+    Deny,
+    Forbid,
+}
+
+/// The lint levels a scope's inner attributes set, a [`Rule::bit`] mask per level: each rule in
+/// at most one mask (the last attribute that names it wins, as in Rust), none for a rule no
+/// attribute names. `refused`: the rules a `forbid` holds that a later or inner attribute tried
+/// to lower (Rust's E0453); the `forbid` stands for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub struct LintLevels {
+    allow: u128,
+    warn: u128,
+    deny: u128,
+    forbid: u128,
+    refused: u128,
+}
+
+impl LintLevels {
+    /// No level set.
+    pub const NONE: LintLevels = LintLevels { allow: 0, warn: 0, deny: 0, forbid: 0, refused: 0 };
+
+    /// `self` with `level` set for the rules of `bits`: each leaves the mask it was in. A rule
+    /// `self` forbids keeps `forbid`, and an attempt to lower it is kept in `refused`.
+    pub const fn set(self, bits: u128, level: LevelSet) -> LintLevels {
+        let lowered = match level {
+            LevelSet::Forbid => 0,
+            LevelSet::Allow | LevelSet::Warn | LevelSet::Deny => bits & self.forbid,
+        };
+        let bits = bits & !lowered;
+        let mut out = LintLevels {
+            allow: self.allow & !bits,
+            warn: self.warn & !bits,
+            deny: self.deny & !bits,
+            forbid: self.forbid & !bits,
+            refused: self.refused | lowered,
+        };
+        match level {
+            LevelSet::Allow => out.allow |= bits,
+            LevelSet::Warn => out.warn |= bits,
+            LevelSet::Deny => out.deny |= bits,
+            LevelSet::Forbid => out.forbid |= bits,
+        }
+        out
+    }
+
+    /// The levels of an inner scope (`inner`, a module file's own top) under `self` (its crate
+    /// root's): `inner`'s set over `self`'s, each rule's inner level winning but over a `forbid`.
+    pub const fn under(self, inner: LintLevels) -> LintLevels {
+        let out = self.set(inner.allow, LevelSet::Allow).set(inner.warn, LevelSet::Warn).set(inner.deny, LevelSet::Deny).set(inner.forbid, LevelSet::Forbid);
+        LintLevels { refused: out.refused | inner.refused, ..out }
+    }
+
+    /// The level set for `rule`, if any attribute names it.
+    pub const fn of(&self, rule: Rule) -> Option<LevelSet> {
+        let bit = rule.bit();
+        if self.forbid & bit != 0 {
+            Some(LevelSet::Forbid)
+        } else if self.deny & bit != 0 {
+            Some(LevelSet::Deny)
+        } else if self.warn & bit != 0 {
+            Some(LevelSet::Warn)
+        } else if self.allow & bit != 0 {
+            Some(LevelSet::Allow)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a `forbid` of `rule` refused an attribute that tried to lower it (E0453).
+    pub const fn refused(&self, rule: Rule) -> bool {
+        self.refused & rule.bit() != 0
+    }
+
+    /// The canonical bytes of the levels, for a key: the five masks in a fixed order.
+    pub const fn key(&self) -> [u8; LintLevels::KEY_BYTES] {
+        let masks = [self.allow, self.warn, self.deny, self.forbid, self.refused];
+        let mut out = [0u8; LintLevels::KEY_BYTES];
+        let mut mask = 0;
+        // Bounded: one turn per mask, sixteen per mask's bytes.
+        while mask < masks.len() {
+            let bytes = masks[mask].to_le_bytes();
+            let mut at = 0;
+            while at < bytes.len() {
+                out[mask * 16 + at] = bytes[at];
+                at += 1;
+            }
+            mask += 1;
+        }
+        out
+    }
+
+    pub const KEY_BYTES: usize = 5 * 16;
+}
+
+/// What a module file is under ([`RootMarks::inherited`] of the file that declares it: its crate
+/// root, or a module file, whose marks are its own crate's joined with its own top, so a
+/// module's `#![allow(..)]` reaches its submodules as in Rust): the lint levels and the
+/// crate-wide marks (`no_std`, a core, a driver, a trust of `unsafe`, `uniq`, a module declared
+/// in test code), never a file mark (an escape hatch is one counted file). A crate root is under
+/// none: its marks are [`RootMarks::read`] of its own text, `#![no_std]` included; so is an
+/// integration test (`tests/it.rs`), its own crate's root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub struct CrateMarks(RootMarks);
+
+impl CrateMarks {
+    /// What a crate whose root marks nothing gives its module files.
+    pub const NONE: CrateMarks = CrateMarks(RootMarks::NONE);
+
+    /// The marks of a file whose own top says `file`, in this crate ([`RootMarks::join`]).
+    pub const fn under(self, file: RootMarks) -> RootMarks {
+        self.0.join(file)
+    }
+
+    /// The same, for a module its parent declares in test code (`#[cfg(test)] mod x;`, or any
+    /// `mod` inside a `#[cfg(test)]` region): every file under it is test code
+    /// ([`RootMarks::scope`]: the file's scope gets [`TestBits::CFG`]), as in Rust.
+    pub const fn in_test(self) -> CrateMarks {
+        CrateMarks(RootMarks { declared_test: true, ..self.0 })
+    }
+
+    /// The canonical bytes of what the crate gives, for the key of each file's lint record in it:
+    /// its levels and crate-wide marks, nothing of the root's other text.
+    pub const fn key(&self) -> MarksKey {
+        self.0.key()
+    }
+}
+
+/// [`RootMarks::key`]: every mark as canonical bytes, for a record's key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MarksKey(pub [u8; MarksKey::BYTES]);
+
+impl MarksKey {
+    /// The levels ([`LintLevels::key`]), the six flags in one byte, the file marks (two bytes).
+    pub const BYTES: usize = LintLevels::KEY_BYTES + 1 + 2;
+}
 
 /// The marks of one file's top: what its inner attributes say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
@@ -29,8 +175,14 @@ pub struct RootMarks {
     pub trust_unsafe: bool,
     /// `#![blaze::uniq]`: crate uses `&uniq` / `ref uniq`, turning on `blaze::mut_ref` deprecation.
     pub uniq: bool,
-    /// The rules whose lint the file denies or forbids, as [`Rule::bit`]s.
-    denied: u64,
+    /// The module was declared in test code by its parent ([`CrateMarks::in_test`]): never read
+    /// from a text, a fact of where the file is.
+    pub declared_test: bool,
+    /// The levels the file's (and, joined, its crate root's) lint attributes set.
+    pub levels: LintLevels,
+    /// The file marks of the module rules (rules.rs `FILE_MARKS`): `#![blaze::host_glue]`,
+    /// `#![blaze::spelling_table = "<why>"]`. The file's own only ([`RootMarks::join`]).
+    pub file_marks: FileMarks,
 }
 
 impl RootMarks {
@@ -41,7 +193,9 @@ impl RootMarks {
         driver: false,
         trust_unsafe: false,
         uniq: false,
-        denied: 0,
+        declared_test: false,
+        levels: LintLevels::NONE,
+        file_marks: FileMarks::NONE,
     };
 
     /// The marks `text`'s leading inner attributes give. Comments and doc comments between them
@@ -63,51 +217,74 @@ impl RootMarks {
     }
 
     /// The marks of a file under a crate root: the root's, with what the file's own top adds
-    /// (a module may be a core in a crate that is not). `no_std` is the root's alone.
-    pub const fn join(self, file: RootMarks) -> RootMarks {
+    /// (a module may be a core in a crate that is not), the file's lint levels over the root's
+    /// ([`LintLevels::under`]: Rust's, a `forbid` standing). `no_std` is the root's alone.
+    /// Reached through [`CrateMarks::under`]: a crate's marks as its root gives them.
+    const fn join(self, file: RootMarks) -> RootMarks {
         RootMarks {
             no_std: self.no_std,
             sans_io: self.sans_io || file.sans_io,
             driver: self.driver || file.driver,
             trust_unsafe: self.trust_unsafe || file.trust_unsafe,
             uniq: self.uniq || file.uniq,
-            denied: self.denied | file.denied,
+            declared_test: self.declared_test,
+            levels: self.levels.under(file.levels),
+            // A file mark is the file's own: a crate root's escapes the root file alone, never
+            // the whole crate (an escape hatch is one counted file).
+            file_marks: file.file_marks,
         }
     }
 
-    /// Everything the marks say as one integer, for a record's key: two marks with one key are
-    /// equal. The rules they add ([`RootMarks::rules`]) are a function of it, so a key that has
-    /// it covers them.
-    pub const fn key(&self) -> u64 {
-        const _: () = assert!(Rule::COUNT < 59, "RootMarks::key reserves bits 59..64 for flags");
-        self.denied
-            | (if self.uniq { 1u64 << 59 } else { 0 })
-            | (self.no_std as u64) << 60
-            | (self.sans_io as u64) << 61
-            | (self.driver as u64) << 62
-            | (self.trust_unsafe as u64) << 63
+    /// What this file gives each module file it declares: all but its file marks.
+    pub const fn inherited(self) -> CrateMarks {
+        CrateMarks(RootMarks { file_marks: FileMarks::NONE, ..self })
     }
 
-    /// Whether the file denies or forbids `rule`'s lint.
+    /// Everything the marks say as canonical bytes, for a record's key: two marks with one key
+    /// are equal. The rules they add ([`RootMarks::rules`]) and the levels they give
+    /// ([`RootMarks::levels`]) are a function of it, so a key that has it covers them.
+    pub const fn key(&self) -> MarksKey {
+        const _: () = assert!(Rule::COUNT < 128, "LintLevels holds a rule's bit in a u128 mask");
+        let mut out = [0u8; MarksKey::BYTES];
+        let levels = self.levels.key();
+        let mut at = 0;
+        // Bounded: one turn per byte of the levels' key.
+        while at < LintLevels::KEY_BYTES {
+            out[at] = levels[at];
+            at += 1;
+        }
+        out[LintLevels::KEY_BYTES] = (self.uniq as u8) | (self.no_std as u8) << 1 | (self.sans_io as u8) << 2 | (self.driver as u8) << 3 | (self.trust_unsafe as u8) << 4 | (self.declared_test as u8) << 5;
+        let file_marks = self.file_marks.0.to_le_bytes();
+        out[LintLevels::KEY_BYTES + 1] = file_marks[0];
+        out[LintLevels::KEY_BYTES + 2] = file_marks[1];
+        MarksKey(out)
+    }
+
+    /// Whether the marks deny or forbid `rule`'s lint.
     pub const fn denies(&self, rule: Rule) -> bool {
-        self.denied & rule.bit() != 0
+        matches!(self.levels.of(rule), Some(LevelSet::Deny | LevelSet::Forbid))
     }
 
-    /// `scope` as the marks make it: in a core where the file is one, and with `trust_unsafe`
-    /// where the crate root carries a valid `#![blaze::trust(unsafe, reason = "..")]`.
+    /// `scope` as the marks make it: in a core where the file is one, test code where its parent
+    /// declared it in test code, and with `trust_unsafe` where the crate root carries a valid
+    /// `#![blaze::trust(unsafe, reason = "..")]`.
     pub const fn scope(&self, scope: Scope) -> Scope {
         let scope = if self.sans_io { scope.in_core() } else { scope };
+        let scope = if self.declared_test { Scope { test: scope.test.union(TestBits::CFG), ..scope } } else { scope };
+        let scope = scope.with_marks(scope.marks.union(self.file_marks));
         if self.trust_unsafe { scope.with_trust_unsafe() } else { scope }
     }
 
-    /// `base` and the rules the marks ask for: each rule whose lint is denied, and
-    /// `sans-io-core` in a core.
+    /// `base` and the rules the marks ask for: each rule whose lint is warned, denied or
+    /// forbidden, and `sans-io-core` in a core. An `allow` takes no rule out: it still runs and
+    /// its findings print at [`Level::Off`] ([`RootMarks::levels`]), so the set is the same
+    /// function of the marks whatever they allow.
     pub const fn rules(&self, base: RuleSet) -> RuleSet {
         let mut rules = base;
         let mut at = 0;
         // Bounded: one turn per rule.
         while at < Rule::ALL.len() {
-            if self.denies(Rule::ALL[at]) {
+            if matches!(self.levels.of(Rule::ALL[at]), Some(LevelSet::Warn | LevelSet::Deny | LevelSet::Forbid)) {
                 rules = rules.with(Rule::ALL[at]);
             }
             at += 1;
@@ -121,14 +298,18 @@ impl RootMarks {
         rules
     }
 
-    /// `base` with each denied rule an error: the crate's own words, for its own findings.
+    /// `base` with each level the marks set: a denied or forbidden rule an error, a warned one
+    /// advice, an allowed one off. The crate's and the file's own words, for its findings.
     pub const fn levels(&self, base: Levels) -> Levels {
         let mut levels = base.0;
         let mut at = 0;
         // Bounded: one turn per rule.
         while at < Rule::ALL.len() {
-            if self.denies(Rule::ALL[at]) {
-                levels[at] = Level::Error;
+            match self.levels.of(Rule::ALL[at]) {
+                Some(LevelSet::Deny | LevelSet::Forbid) => levels[at] = Level::Error,
+                Some(LevelSet::Warn) => levels[at] = Level::Advice,
+                Some(LevelSet::Allow) => levels[at] = Level::Off,
+                None => {}
             }
             at += 1;
         }
@@ -156,9 +337,30 @@ impl RootMarks {
                         self.trust_unsafe = true;
                     }
                 }
-                _ => {}
+                // A module rule's file mark (rules.rs `FILE_MARKS`): bare, or `= "<why>"` for
+                // one that takes a reason; written otherwise it marks nothing.
+                Some(name) => {
+                    if let Some((mark, reason)) = FileMarks::named(name) {
+                        let given = match reason {
+                            false => peek_is(sig, TokenKind::CloseBracket),
+                            true => mark_reason(sig),
+                        };
+                        if given {
+                            self.file_marks = self.file_marks.union(mark);
+                        }
+                    }
+                }
+                None => {}
             },
-            "deny" | "forbid" if peek_is(sig, TokenKind::OpenParen) => self.denied |= denied_list(sig),
+            "allow" | "expect" | "warn" | "deny" | "forbid" if peek_is(sig, TokenKind::OpenParen) => {
+                let level = match head {
+                    "allow" | "expect" => LevelSet::Allow,
+                    "warn" => LevelSet::Warn,
+                    "deny" => LevelSet::Deny,
+                    _ => LevelSet::Forbid,
+                };
+                self.levels = self.levels.set(lint_list(sig), level);
+            }
             _ => {}
         }
         close(sig, 1);
@@ -166,8 +368,8 @@ impl RootMarks {
 }
 
 /// The IO module names (engine.rs `IO_MODULES`: fs, net, process, io, os, thread, env) a file makes its own: declared there
-/// (`mod io;`, `mod io { .. }`) or imported from anything but `std`, `core` or `alloc`
-/// (`use crate::io;`, `use super::{fs, x};`). A bare path head (`io::Plan`) resolves only to a
+/// (`mod io;`, `mod io { .. }`) or imported from anything but `std` (`use crate::io;`,
+/// `use super::{fs, x};`, `use core::net;`: core's are data, never IO). A bare path head (`io::Plan`) resolves only to a
 /// name in scope, so in such a file it is the crate's module, never std's, and `sans-io-core`
 /// does not report it; in a file that imports it from std (`use std::io;`), or names none, it is
 /// std's. Read from the whole file's tokens with the tree's lexer; a `use` inside a function
@@ -204,7 +406,7 @@ impl OwnHeads {
 }
 
 /// The rest of a `use` up to its `;`: the IO module names it imports as leaves (a name before
-/// `,`, `}`, `;` or `as`), when its root is not `std`, `core` or `alloc`.
+/// `,`, `}`, `;` or `as`), when its root is not `std`.
 fn own_imports(sig: &mut Peekable<Sig<'_>>, bit: &impl Fn(&str) -> u8) -> u8 {
     let mut bits = 0u8;
     let mut root: Option<bool> = None;
@@ -220,7 +422,7 @@ fn own_imports(sig: &mut Peekable<Sig<'_>>, bit: &impl Fn(&str) -> u8) -> u8 {
             TokenKind::Semi => break,
             TokenKind::Ident if word != "as" => {
                 if root.is_none() {
-                    root = Some(matches!(word, "std" | "core" | "alloc"));
+                    root = Some(word == "std");
                 }
                 last = Some(word);
             }
@@ -297,9 +499,22 @@ fn blaze_path<'t>(sig: &mut Peekable<Sig<'t>>) -> Option<&'t str> {
     sig.next().map(|(_, name)| name)
 }
 
-/// `(blaze::a, blaze::b, other, reason = "..")` after a `deny` or `forbid`: the rules of the
-/// `blaze::` lints named, as bits; the list read up to and with its `)`.
-fn denied_list(sig: &mut Peekable<Sig<'_>>) -> u64 {
+/// `= "<why>" ]` after a file mark's name: a string literal that says something, then the
+/// attribute's `]` (left for the caller).
+fn mark_reason(sig: &mut Peekable<Sig<'_>>) -> bool {
+    if !next_is(sig, TokenKind::Eq) {
+        return false;
+    }
+    match sig.next() {
+        Some((TokenKind::Literal { .. }, value)) => crate::engine::says_something(value) && peek_is(sig, TokenKind::CloseBracket),
+        _ => false,
+    }
+}
+
+/// `(blaze::a, blaze::b, other, reason = "..")` after a lint level (`allow`, `expect`, `warn`,
+/// `deny`, `forbid`): the rules of the `blaze::` lints named, as bits; the list read up to and
+/// with its `)`.
+fn lint_list(sig: &mut Peekable<Sig<'_>>) -> u128 {
     let mut bits = 0;
     let mut depth = 0usize;
     // Bounded: each turn takes one token of the text.

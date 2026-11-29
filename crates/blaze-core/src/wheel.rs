@@ -20,7 +20,7 @@
 
 #![blaze::sans_io]
 
-use std::time::Duration;
+use core::time::Duration;
 
 use blaze_mem::{MemError, Slab, Tag as MemTag};
 
@@ -228,7 +228,7 @@ impl<T> Wheel<T> {
                 break;
             }
             self.now = start;
-            let list = std::mem::replace(&mut self.slots[level * SLOTS + slot], EMPTY);
+            let list = core::mem::replace(&mut self.slots[level * SLOTS + slot], EMPTY);
             self.occupied[level] &= !(1 << slot);
             let mut at = list.head;
             while at != NONE {

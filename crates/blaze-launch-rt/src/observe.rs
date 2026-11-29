@@ -393,7 +393,7 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
             let ptr = unsafe { f(a0, a1) };
             if guard.is_some() && crate::telemetry::should_sample_alloc(a0) {
                 let frames = crate::telemetry::capture_caller_frames(2);
-                let _ = crate::telemetry::emit(Event::alloc(
+                crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     kind.alloc_op(),
                     crate::telemetry::now_ns(),
@@ -410,7 +410,7 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
             unsafe { f(a0 as *mut u8, a1, a2) };
             if guard.is_some() && crate::telemetry::alloc_sample_bytes() == 0 && a0 != 0 {
                 let frames = crate::telemetry::capture_caller_frames(2);
-                let _ = crate::telemetry::emit(Event::alloc(
+                crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     AllocOp::RustDealloc,
                     crate::telemetry::now_ns(),
@@ -428,7 +428,7 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
             let ptr = unsafe { f(a0 as *mut u8, a1, a2, a3) };
             if guard.is_some() && crate::telemetry::should_sample_alloc(a3) {
                 let frames = crate::telemetry::capture_caller_frames(2);
-                let _ = crate::telemetry::emit(Event::alloc(
+                crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     AllocOp::RustRealloc,
                     crate::telemetry::now_ns(),
@@ -524,7 +524,7 @@ extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
     let slot = unsafe { ((stub + 8) as *const u64).read() } as u32;
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
-    let _ = crate::telemetry::emit(crate::telemetry::Event::hook_hit(
+    crate::telemetry::emit_lossy(crate::telemetry::Event::hook_hit(
         tid,
         blaze_launch::Slot(slot),
         ts,
@@ -630,11 +630,13 @@ pub unsafe extern "C" fn span_exit() {
     )
 }
 
+/// The thread's shadow stack of spans: the language's thread-local (no destructor: a
+/// `ShadowStack` is plain words, so it is reachable to the thread's last instruction, as the
+/// `std::thread_local!` with a const initializer it replaces was).
 #[cfg(target_arch = "aarch64")]
-std::thread_local! {
-    static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
-        const { core::cell::RefCell::new(blaze_launch::telemetry::ShadowStack::new()) };
-}
+#[thread_local]
+static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
+    core::cell::RefCell::new(blaze_launch::telemetry::ShadowStack::new());
 
 #[cfg(target_arch = "aarch64")]
 extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize {
@@ -642,11 +644,11 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
     let slot = blaze_launch::Slot(unsafe { ((stub + 8) as *const u64).read() } as u32);
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
-    let outcome = SHADOW.try_with(|cell| {
-        let mut stack = cell.borrow_mut();
+    let outcome = {
+        let mut stack = SHADOW.borrow_mut();
         stack.enter(slot, real_lr as u64, caller_sp as u64, ts, |unwound| {
             crate::telemetry::record_unwound_span();
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_unwound(
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
                 tid,
                 unwound.slot,
                 ts,
@@ -655,10 +657,10 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
                 unwound.parent,
             ));
         })
-    });
+    };
     match outcome {
-        Ok(blaze_launch::telemetry::EnterOutcome::Hooked { span, parent }) => {
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_enter(
+        blaze_launch::telemetry::EnterOutcome::Hooked { span, parent } => {
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_enter(
                 tid,
                 slot,
                 ts,
@@ -668,11 +670,10 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
             ));
             span_exit as *const () as usize
         }
-        Ok(blaze_launch::telemetry::EnterOutcome::Overflow) => {
+        blaze_launch::telemetry::EnterOutcome::Overflow => {
             crate::telemetry::record_shadow_overflow();
             0
         }
-        Err(_) => 0,
     }
 }
 
@@ -680,11 +681,11 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
 extern "C" fn span_leave(current_sp: usize) -> usize {
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
-    let left = SHADOW.try_with(|cell| {
-        let mut stack = cell.borrow_mut();
+    let left = {
+        let mut stack = SHADOW.borrow_mut();
         stack.leave(current_sp as u64, ts, |unwound| {
             crate::telemetry::record_unwound_span();
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_unwound(
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
                 tid,
                 unwound.slot,
                 ts,
@@ -693,10 +694,10 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
                 unwound.parent,
             ));
         })
-    });
+    };
     match left {
-        Ok(Ok(span)) => {
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_exit(
+        Ok(span) => {
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_exit(
                 tid,
                 span.slot,
                 ts,
@@ -713,7 +714,7 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
 
 /// Ends this launcher process with `SIGABRT` from one shared site.
 pub(crate) fn abort_process() -> ! {
-    std::process::abort()
+    blaze_sys::posix::signal::abort()
 }
 
 /// Restores every `[fp + 8] == span_exit` saved return address on the current thread's AArch64
@@ -731,18 +732,15 @@ pub fn restore_unwind_frames() -> usize {
     // SHADOW_DEPTH).
     let mut drained = [0u64; blaze_launch::telemetry::SHADOW_DEPTH];
     let mut drained_len = 0usize;
-    let _ = SHADOW.try_with(|cell| {
-        let mut stack = cell.borrow_mut();
-        if stack.depth() == 0 {
-            return;
-        }
+    let mut stack = SHADOW.borrow_mut();
+    if stack.depth() != 0 {
         stack.unwind_all(ts, |u| {
             if drained_len < drained.len() {
                 drained[drained_len] = u.real_lr;
                 drained_len += 1;
             }
             crate::telemetry::record_unwound_span();
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_unwound(
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
                 tid,
                 u.slot,
                 ts,
@@ -751,7 +749,8 @@ pub fn restore_unwind_frames() -> usize {
                 u.parent,
             ));
         });
-    });
+    }
+    drop(stack);
     if drained_len == 0 {
         return 0;
     }

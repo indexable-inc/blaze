@@ -54,6 +54,10 @@ An expansion is a row of its crate's results table, `base -> read list -> answer
 
 ## Environment variables
 
-- `BLAZE_NO_COMPTIME_PATCH`: when set, disables the built-in comptime patch library (`serde_derive`, `bytemuck_derive`, `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) in `crates/blaze-proc-macro/src/hook.rs`.
-- `BLAZE_PROC_MACRO_SRV`: explicit path to `rust-analyzer-proc-macro-srv` used by `crates/blaze-proc-macro/src/native_bridge.rs` before falling back to `rustc --print sysroot`.
+None. The built-in comptime patch library (`serde_derive`, `bytemuck_derive`, `thiserror-impl`,
+`derive_more`, `strum_macros`, `paste`) is the caller's choice, `ComptimePatch::On` or `Off` in
+`ProcMacrosOpts` (`crates/blaze-proc-macro/src/hook.rs`); every command passes `On`. There is no
+host proc-macro route: `native_bridge.rs` (rust-analyzer's proc-macro server found through
+`rustc --print sysroot`) is deleted with `BLAZE_PROC_MACRO_SRV` and `BLAZE_NO_COMPTIME_PATCH`, and
+a proc-macro crate with no wasm module is refused by name (`Finding::MissingModule`).
 

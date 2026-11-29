@@ -23,9 +23,3 @@ static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 /// SplitMix64: the same numbers from the same seed on every machine, for the cases the tests
 /// draw. What a check samples is [`blaze_store_check::Setting::sampled`]'s, the one sampler.
 pub use blaze_ids::rng::SplitMix64 as Rng;
-
-/// How many cores the work is cut across: what the system says is available, or one.
-pub(crate) fn cores() -> usize {
-    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-}

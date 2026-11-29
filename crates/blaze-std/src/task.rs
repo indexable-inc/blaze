@@ -82,6 +82,8 @@
 //! scope cancelled; a task still running then is a hang (rule 18), and the process stops,
 //! naming it, rather than free what it borrows.
 
+#![blaze::bound_root = "the scheduler: each spawned task's frame is a root the scope reserves at the size its spawn names (Scope::prepare), the bound every allocation inside the task is a share of"]
+
 mod claim;
 mod deque;
 mod help;
@@ -96,7 +98,12 @@ mod seat;
 pub(crate) mod threads;
 #[cfg(all(test, not(blaze_check)))]
 mod tests;
+/// Which worker a task runs on, and its thread's name.
+mod worker;
+#[cfg(all(test, not(blaze_check)))]
+mod isolate_tests;
 
+pub use worker::{PoolWorker, THREAD_PREFIX, ThreadName};
 pub use help::{Batch, BatchError, JoinCounts, Joined};
 pub use per_worker::{Exclusive, FoldError, NotAWorker, PerWorker, Racy, Shared};
 pub use threads::{Class, Hung, Stuck};
@@ -823,6 +830,105 @@ impl<T> Task<'_, T> {
             Held::Ended(outcome) => outcome,
             Held::Queued(pending) => Scope::outcome(pending.finish(cx, name)),
         }
+    }
+}
+
+/// A panic caught by [`isolate`]: the job that panicked (the span of the context it ran
+/// under) and what the panic carried, as the unwinder boxed it. The text is read in place
+/// ([`Panicked::said`]); nothing is copied until [`Panicked::into_why`] makes the scope's
+/// [`TaskWhy::Panicked`] of it, the same value a task's panic fails its task with. Not `Clone`:
+/// it owns the payload.
+pub struct Panicked {
+    task: &'static str,
+    /// The unwinder's box (Rust std's `catch_unwind` today; bstd's own unwinder entry when
+    /// rt.rs's row goes).
+    payload: Payload<dyn Any + Send>,
+}
+
+impl Panicked {
+    /// The job that panicked: the span of the context [`isolate`] was given. Free.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn task(&self) -> &'static str {
+        self.task
+    }
+
+    /// What the panic said: its message where it carried text (`panic!("..")`, formatted or
+    /// not), else `a payload that is not text`. Read in place: no allocation, two type checks.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn said(&self) -> &str {
+        match self.payload.downcast_ref::<&'static str>() {
+            Some(said) => *said,
+            None => match self.payload.downcast_ref::<String>() {
+                Some(said) => said.as_str(),
+                None => "a payload that is not text",
+            },
+        }
+    }
+
+    /// The scope's form of it, [`TaskWhy::Panicked`], for a job that reports through a
+    /// [`TaskError`]. Copies the text once ([`said`]'s allocation, as a task's panic does).
+    pub fn into_why(self) -> TaskWhy {
+        TaskWhy::Panicked(said(&*self.payload))
+    }
+
+    /// The panic passed on, unwinding from here with its own payload (what Rust std's
+    /// `resume_unwind` of the caught value did): for the rare caller that cleans up and must not
+    /// swallow it. Never returns.
+    pub fn resume(self) -> ! {
+        resume_unwind(self.payload)
+    }
+}
+
+impl blaze_text::Show for Panicked {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes as _;
+        out.str("bstd::task ").str(self.task).str(" panicked: ").str(self.said()).str(" (rule panics-fail-one-job)");
+    }
+}
+
+/// The bridge `core::error::Error` needs: the text is `Show`'s.
+impl fmt::Display for Panicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+impl fmt::Debug for Panicked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+impl core::error::Error for Panicked {}
+
+/// `f` run as one job under `cx`, a panic in it failing only it (rule 20, panics-fail-one-job):
+/// its result, or the panic as a [`Panicked`] naming `cx`'s span. The same catch a task's body
+/// runs under ([`Scope::may_overlap`]), for a job that is not a task of its own: one request of
+/// a server, one item of a batch, a plugin's call.
+///
+/// Cost: one landing pad; nothing when `f` returns. On a panic, the unwind to here and the
+/// unwinder's own box of the payload (read in place, not copied), and a trace event in `cx`'s
+/// span.
+///
+/// A process's exit (`Host::exit` unwinds with its status) is not a panic: it is passed on,
+/// unwinding further, as a task's is. What `f` borrowed mutably may be left half-updated by a
+/// panic (as under Rust std's `AssertUnwindSafe`): the caller drops or rebuilds it, as a scope
+/// drops a failed task's.
+pub fn isolate<R>(cx: &Cx, f: impl FnOnce(&Cx) -> R) -> Result<R, Panicked> {
+    match catch_unwind(AssertUnwindSafe(|| f(cx))) {
+        Ok(made) => Ok(made),
+        Err(payload) => match payload.downcast::<Exit>() {
+            // The process exits: not this job's failure, so it is passed on.
+            Ok(exit) => resume_unwind(exit),
+            Err(payload) => {
+                cx.event("bstd::task::isolate: the job panicked");
+                Err(Panicked { task: cx.name(), payload })
+            }
+        },
     }
 }
 

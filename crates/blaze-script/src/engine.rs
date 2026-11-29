@@ -29,10 +29,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{Map, Value};
-
 use crate::{
     input::{Fields, Input, InputError},
+    json::{self, Map, Value},
     pyfmt::{repr, repr_str},
     pyjson::dumps,
     pystr,
@@ -186,12 +185,7 @@ impl Input for EngineSpec {
 impl EngineSpec {
     /// `dataclasses.asdict(spec)`.
     pub fn to_value(&self) -> Value {
-        let mut out = Map::new();
-        out.insert("kind".to_owned(), Value::String(self.kind.clone()));
-        out.insert("blaze".to_owned(), Value::String(self.blaze.clone()));
-        out.insert("backend".to_owned(), Value::String(self.backend.clone()));
-        out.insert("dev_backend".to_owned(), Value::String(self.dev_backend.clone()));
-        Value::Object(out)
+        crate::json!({"kind": self.kind, "blaze": self.blaze, "backend": self.backend, "dev_backend": self.dev_backend})
     }
 }
 
@@ -258,22 +252,49 @@ enum Ended {
     TimedOut { stdout: Vec<u8> },
 }
 
-#[cfg(unix)]
-fn status_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-    status.code().or_else(|| status.signal().map(|n| -n)).unwrap_or(-1)
+/// The two pipes a command's output is read from, by the index [`run_to_end`] gives them.
+const PIPES: [&str; 2] = ["standard output", "standard error"];
+
+/// What a pipe's reader thread hands over.
+enum Chunk {
+    Bytes(Vec<u8>),
+    /// The pipe reached its end.
+    End,
+    /// Reading the pipe failed: what it had sent before is all there is, so the run is refused.
+    Failed(std::io::Error),
 }
 
-#[cfg(not(unix))]
-fn status_code(status: std::process::ExitStatus) -> i32 {
-    status.code().unwrap_or(-1)
+/// Why [`run_to_end`] has no ending to give.
+#[derive(Debug)]
+enum Unran {
+    /// The program could not be started.
+    Start(std::io::Error),
+    /// It started and `what` failed after: its output would be cut short, or it may still run.
+    After { what: String, error: std::io::Error },
+}
+
+impl Unran {
+    fn after(what: impl Into<String>) -> impl FnOnce(std::io::Error) -> Unran {
+        let what = what.into();
+        move |error| Unran::After { what, error }
+    }
+}
+
+/// Kills a child this run gives up on and reaps it; a kill or a reap that fails is said (the
+/// program may be left running), never dropped.
+fn kill_and_reap(child: &mut std::process::Child, why: &str) -> Result<(), Unran> {
+    child.kill().map_err(Unran::after(format!("killing it {why}")))?;
+    child.wait().map_err(Unran::after(format!("reaping it after killing it {why}")))?;
+    Ok(())
 }
 
 /// Runs `argv` in `cwd` under exactly `env`, no standard input, both outputs read to their end
 /// (as `communicate` does) within `timeout` seconds of the spawn; past it the program is killed.
-fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::Result<Ended> {
+/// A pipe that cannot be read, or a reader that stops without reaching its pipe's end, is
+/// [`Unran::After`]: never an output quietly cut short.
+fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> Result<Ended, Unran> {
     let Some((program, args)) = argv.split_first() else {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no program to run"));
+        return Err(Unran::Start(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no program to run")));
     };
     let began = Instant::now();
     #[allow(clippy::disallowed_methods, reason = "as `crate::run`: a script starts a program here; `cwd` is always given")]
@@ -286,11 +307,12 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(Unran::Start)?;
     // Each pipe is read on a thread of its own and handed over in chunks, so the deadline is
     // kept while a program (or a child it left holding the pipe) writes or is silent.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "blaze-script depends on no crate of crates/ (crossbeam is blaze's)")]
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Vec<u8>>)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Chunk)>();
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [
         child.stdout.take().map(|it| Box::new(it) as Box<dyn Read + Send>),
         child.stderr.take().map(|it| Box::new(it) as Box<dyn Read + Send>),
@@ -301,22 +323,25 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::
             if let Some(mut pipe) = pipe {
                 let mut buffer = vec![0u8; 64 << 10];
                 loop {
-                    match pipe.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if tx.send((k, Some(buffer[..n].to_vec()))).is_err() {
-                                return;
-                            }
-                        }
+                    let chunk = match pipe.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => Chunk::Bytes(buffer[..n].to_vec()),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => Chunk::Failed(e),
+                    };
+                    let last = matches!(chunk, Chunk::Failed(_));
+                    // A receiver gone is a run that already returned: nothing is left to tell.
+                    if tx.send((k, chunk)).is_err() || last {
+                        return;
                     }
                 }
             }
-            let _ = tx.send((k, None));
+            // As above: a receiver gone has already returned.
+            let _ = tx.send((k, Chunk::End));
         });
         if let Err(e) = started {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
+            kill_and_reap(&mut child, "after its pipe's reader did not start")?;
+            return Err(Unran::After { what: format!("starting the reader of its {}", PIPES[k]), error: e });
         }
     }
     drop(tx);
@@ -327,7 +352,7 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::
     // Bounded: it ends at the deadline at the latest.
     loop {
         if status.is_none() {
-            status = child.try_wait()?;
+            status = child.try_wait().map_err(Unran::after("waiting for it"))?;
         }
         if let Some(done) = status
             && !open[0]
@@ -335,28 +360,43 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::
         {
             let seconds = began.elapsed().as_secs_f64();
             let [stdout, stderr] = out;
-            return Ok(Ended::Exited { status: status_code(done), stdout, stderr, seconds });
+            return Ok(Ended::Exited { status: crate::exit_code(done), stdout, stderr, seconds });
         }
         let now = Instant::now();
         if now >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            while let Ok((k, Some(bytes))) = rx.try_recv() {
-                out[k].extend_from_slice(&bytes);
+            kill_and_reap(&mut child, "at its deadline")?;
+            while let Ok((k, chunk)) = rx.try_recv() {
+                match chunk {
+                    Chunk::Bytes(bytes) => out[k].extend_from_slice(&bytes),
+                    Chunk::End => {}
+                    Chunk::Failed(error) => return Err(Unran::After { what: format!("reading its {}", PIPES[k]), error }),
+                }
             }
             let [stdout, _] = out;
             return Ok(Ended::TimedOut { stdout });
         }
         let wait = (deadline - now).min(Duration::from_millis(5));
         match rx.recv_timeout(wait) {
-            Ok((k, Some(bytes))) => out[k].extend_from_slice(&bytes),
-            Ok((k, None)) => open[k] = false,
+            Ok((k, Chunk::Bytes(bytes))) => out[k].extend_from_slice(&bytes),
+            Ok((k, Chunk::End)) => open[k] = false,
+            Ok((k, Chunk::Failed(error))) => {
+                kill_and_reap(&mut child, "after its output could not be read")?;
+                return Err(Unran::After { what: format!("reading its {}", PIPES[k]), error });
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                open = [false, false];
-                if status.is_none() {
-                    std::thread::sleep(wait);
+                // Every reader is gone. One that sent no `End` stopped before its pipe's end
+                // (it panicked): what it read is not all the program printed.
+                if let Some(k) = (0..2).find(|&k| open[k]) {
+                    if status.is_none() {
+                        kill_and_reap(&mut child, "after its pipe's reader stopped")?;
+                    }
+                    return Err(Unran::After {
+                        what: format!("reading its {}", PIPES[k]),
+                        error: std::io::Error::other("the pipe's reader thread stopped before the pipe's end (it panicked)"),
+                    });
                 }
+                std::thread::sleep(wait);
             }
         }
     }
@@ -368,9 +408,12 @@ pub fn run(step: &str, argv: &[String], cwd: &Path, env: &Env, timeout: f64, che
     let shown = argv.join(" ");
     let ended = match run_to_end(argv, cwd, env, timeout) {
         Ok(it) => it,
-        Err(e) => {
+        Err(Unran::Start(e)) => {
             let program = argv.first().map_or("", String::as_str);
             return failed(format!("{step}: `{shown}` in {} did not start: {}", cwd.display(), crate::os_error(&e, program)));
+        }
+        Err(Unran::After { what, error }) => {
+            return failed(format!("{step}: `{shown}` in {}: {what} failed: {error}", cwd.display()));
         }
     };
     match ended {
@@ -460,7 +503,7 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
 /// the daemon of `home` starts. A `source` that is no directory is a `Failed` naming it.
 pub fn seed_store(source: Option<&Path>, home: &Path) -> Result<(), Fault> {
     let store = store_of(home);
-    let _ = std::fs::remove_dir_all(&store);
+    remove_tree(&store)?;
     let Some(source) = source else { return Ok(()) };
     if !source.is_dir() {
         return failed(format!("seeding the store of the home {}: no store directory {}", shown(home), shown(source)));
@@ -469,6 +512,23 @@ pub fn seed_store(source: Option<&Path>, home: &Path) -> Result<(), Fault> {
         make_dirs(parent, true).map_err(|e| Fault::os(&e, parent))?;
     }
     copy_tree(source, &store).map_err(|e| Fault::os(&e, source))
+}
+
+/// `path` removed with all it holds. One that is not there is removed already; any other
+/// error is said, never left to be found as a stale store or home by the next step.
+fn remove_tree(path: &Path) -> Result<(), Fault> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Fault::os(&e, path)),
+        _ => Ok(()),
+    }
+}
+
+/// The file `path` removed; one that is not there is removed already, any other error is said.
+fn remove_file_if_there(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// `Path.mkdir(parents=True, exist_ok=exist_ok, mode=0o700)`: the last directory with mode 0700.
@@ -563,8 +623,10 @@ pub fn cannot_clone(directory: &Path) -> Result<Option<String>, std::io::Error> 
         .open(&source)
         .and_then(|mut f| std::io::Write::write_all(&mut f, &vec![0u8; 64 << 10]));
     let said = written.map(|()| clone_file(&source, &target).err());
-    let _ = std::fs::remove_file(&source);
-    let _ = std::fs::remove_file(&target);
+    // The probe's files are removed or the error is said: one left behind keeps a work
+    // directory from being empty, so it is never removed at exit.
+    remove_file_if_there(&source)?;
+    remove_file_if_there(&target)?;
     said
 }
 
@@ -617,7 +679,7 @@ pub fn work_dir(given: &str, prefix: &str) -> Result<PathBuf, Fault> {
             None => {
                 let made = base.join(unique(prefix));
                 std::fs::create_dir(&made).map_err(|e| Fault::os(&e, &made))?;
-                let path = std::fs::canonicalize(&made).unwrap_or(made);
+                let path = std::fs::canonicalize(&made).map_err(|e| Fault::os(&e, &made))?;
                 crate::remove_at_exit_if_empty(&path);
                 return Ok(path);
             }
@@ -635,14 +697,13 @@ pub fn work_dir(given: &str, prefix: &str) -> Result<PathBuf, Fault> {
 pub fn empty_home(home: &Path, keep_store: bool) -> Result<(), Fault> {
     let store = store_of(home);
     if !keep_store || !store.is_dir() {
-        let _ = std::fs::remove_dir_all(home);
-        return Ok(());
+        return remove_tree(home);
     }
     let name = home.file_name().map(|it| it.to_string_lossy().into_owned()).unwrap_or_default();
     let aside = home.with_file_name(format!("{name}.store-kept"));
-    let _ = std::fs::remove_dir_all(&aside);
+    remove_tree(&aside)?;
     std::fs::rename(&store, &aside).map_err(|e| Fault::os(&e, &store))?;
-    let _ = std::fs::remove_dir_all(home);
+    remove_tree(home)?;
     if let Some(parent) = store.parent() {
         make_dirs(parent, false).map_err(|e| Fault::os(&e, parent))?;
     }
@@ -662,7 +723,7 @@ pub fn build_dir_name(ws: &Path) -> String {
 }
 
 fn is_build_id(text: &str) -> bool {
-    text.len() == 32 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    blaze_hex::decode_lower_array::<16>(text.as_bytes()).is_ok()
 }
 
 /// The build directory the daemon of `home` gave the workspace at `ws` when no target directory
@@ -775,16 +836,15 @@ pub fn tree_digest(root: &Path, skip: &[String], proof: &Path) -> Result<String,
     if !proof.is_file() {
         return failed(format!("tree digest of {}: no `blaze-v2-proof` at {}", shown(root), shown(proof)));
     }
-    let mut given = Map::new();
-    given.insert("tree".to_owned(), Value::String(shown(root)));
-    given.insert("skip".to_owned(), Value::Array(skip.iter().cloned().map(Value::String).collect()));
+    let given = crate::json!({"tree": shown(root), "skip": skip});
     let step = format!("tree digest of {}", shown(root));
-    let ran = run(&step, &[shown(proof), dumps(&Value::Object(given))], root, &scrubbed(), 600.0, false)?;
+    let ran = run(&step, &[shown(proof), dumps(&given)], root, &scrubbed(), 600.0, false)?;
     if ran.returncode != 0 {
         return failed(format!("{step}: `blaze-v2-proof` exited {}:\n{}", ran.returncode, ran.said(3000)));
     }
-    match serde_json::from_str::<Value>(&ran.stdout).ok().and_then(|it| it.get("digest").cloned()) {
-        Some(Value::String(digest)) => Ok(digest),
+    let said = json::parse(&ran.stdout);
+    match said.as_ref().ok().and_then(|it| it.get("digest")) {
+        Some(Value::Text(digest)) => Ok(digest.as_str().to_owned()),
         _ => failed(format!("{step}: `blaze-v2-proof` printed no digest:\n{}", ran.said(3000))),
     }
 }
@@ -796,17 +856,16 @@ pub fn first_difference_by(proof: &Path, a: &Path, b: &Path) -> Result<String, F
     if !proof.is_file() {
         return failed(format!("{step}: no `blaze-v2-proof` at {}", shown(proof)));
     }
-    let mut given = Map::new();
-    given.insert("first".to_owned(), Value::String(shown(a)));
-    given.insert("second".to_owned(), Value::String(shown(b)));
+    let given = crate::json!({"first": shown(a), "second": shown(b)});
     let cwd = a.parent().unwrap_or(Path::new("."));
-    let ran = run(&step, &[shown(proof), dumps(&Value::Object(given))], cwd, &scrubbed(), 600.0, false)?;
+    let ran = run(&step, &[shown(proof), dumps(&given)], cwd, &scrubbed(), 600.0, false)?;
     if ran.returncode != 0 && ran.returncode != 1 {
         return failed(format!("{step}: `blaze-v2-proof` exited {}:\n{}", ran.returncode, ran.said(3000)));
     }
-    let at = match serde_json::from_str::<Value>(&ran.stdout).ok().and_then(|it| it.get("differs_at").cloned()) {
+    let said = json::parse(&ran.stdout);
+    let at = match said.as_ref().ok().and_then(|it| it.get("differs_at")) {
         Some(Value::Null) => return Ok("the same".to_owned()),
-        Some(Value::Number(n)) if n.is_u64() => n.as_u64().unwrap_or(0),
+        Some(Value::Int(n)) if n.as_u64().is_some() => n.as_u64().unwrap_or(0),
         _ => return failed(format!("{step}: `blaze-v2-proof` printed no `differs_at`:\n{}", ran.said(3000))),
     };
     let byte_at = |path: &Path| -> Result<Option<u8>, Fault> {
@@ -886,37 +945,33 @@ pub struct BlazeStatus {
 
 pub const STATUS_FORMAT: i64 = 1;
 
-fn is_int(value: &Value) -> bool {
-    matches!(value, Value::Number(n) if n.is_i64() || n.is_u64())
-}
-
 /// storelib's `field_of(message, field, int|str, where)`.
-fn field_of(message: &Map<String, Value>, field: &str, kind: &str, where_: &str) -> Result<Value, Fault> {
+fn field_of(message: &Map, field: &str, kind: &str, where_: &str) -> Result<Value, Fault> {
     let value = message.get(field).cloned().unwrap_or(Value::Null);
     let fits = match kind {
-        "int" => is_int(&value),
-        _ => value.is_string(),
+        "int" => json::is_int(&value),
+        _ => matches!(value, Value::Text(_)),
     };
     if !fits {
         return failed(format!(
             "{where_}'s `{field}` is {}, not {kind}: {}",
             repr(&value),
-            repr(&Value::Object(message.clone()))
+            repr(&Value::Map(message.clone()))
         ));
     }
     Ok(value)
 }
 
-fn int_of(message: &Map<String, Value>, field: &str, where_: &str) -> Result<i64, Fault> {
+fn int_of(message: &Map, field: &str, where_: &str) -> Result<i64, Fault> {
     Ok(field_of(message, field, "int", where_)?.as_i64().unwrap_or(i64::MAX))
 }
 
-fn str_of(message: &Map<String, Value>, field: &str, where_: &str) -> Result<String, Fault> {
+fn str_of(message: &Map, field: &str, where_: &str) -> Result<String, Fault> {
     Ok(field_of(message, field, "str", where_)?.as_str().unwrap_or("").to_owned())
 }
 
-fn only(where_: &str, value: &Map<String, Value>, names: &[&str]) -> Result<(), Fault> {
-    let mut unknown: Vec<&str> = value.keys().map(String::as_str).filter(|k| !names.contains(k)).collect();
+fn only(where_: &str, value: &Map, names: &[&str]) -> Result<(), Fault> {
+    let mut unknown: Vec<&str> = value.iter().map(|(k, _)| k).filter(|k| !names.contains(k)).collect();
     unknown.sort_unstable();
     if !unknown.is_empty() {
         return failed(format!("{where_} has fields this harness does not know: {}", unknown.join(", ")));
@@ -927,13 +982,13 @@ fn only(where_: &str, value: &Map<String, Value>, names: &[&str]) -> Result<(), 
 /// What `blaze status --json` printed, read (storelib's `blaze_status_of`).
 pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
     let where_ = "`blaze status --json`";
-    let parsed: Value = match serde_json::from_str(text) {
+    let parsed: Value = match json::parse(text) {
         Ok(it) => it,
         Err(e) => {
             return failed(format!("{where_} is not JSON ({e}): {}", first_chars(&repr_str(text), 300)));
         }
     };
-    let Value::Object(value) = &parsed else {
+    let Value::Map(value) = &parsed else {
         return failed(format!("{where_} is not a JSON object: {}", repr_cut(&parsed, 200)));
     };
     only(where_, value, &["format", "version", "api_schema", "home", "state", "socket", "daemon"])?;
@@ -944,7 +999,7 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
     let mut daemon = None;
     if let Some(raw) = value.get("daemon").filter(|it| !it.is_null()) {
         let inner = format!("{where_}'s `daemon`");
-        let Value::Object(it) = raw else {
+        let Value::Map(it) = raw else {
             return failed(format!("{inner} is not a JSON object: {}", repr_cut(raw, 200)));
         };
         only(
@@ -952,16 +1007,16 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
             it,
             &["pid", "build", "exe", "uptime_ms", "memory_bytes", "budget_bytes", "bugs", "requests", "views", "history", "settings"],
         )?;
-        let (Some(Value::Array(requests_raw)), Some(Value::Object(settings_raw))) = (it.get("requests"), it.get("settings"))
+        let (Some(Value::List(requests_raw)), Some(Value::Map(settings_raw))) = (it.get("requests"), it.get("settings"))
         else {
             return failed(format!("{inner}'s `requests` is no list or its `settings` no object: {}", repr_cut(raw, 300)));
         };
-        let requests: Vec<i64> = requests_raw.iter().filter(|r| is_int(r)).map(|r| r.as_i64().unwrap_or(i64::MAX)).collect();
+        let requests: Vec<i64> = requests_raw.iter().filter(|r| json::is_int(r)).map(|r| r.as_i64().unwrap_or(i64::MAX)).collect();
         let mut settings: Vec<(String, Option<String>)> = settings_raw
             .iter()
             .filter_map(|(k, v)| match v {
-                Value::Null => Some((k.clone(), None)),
-                Value::String(s) => Some((k.clone(), Some(s.clone()))),
+                Value::Null => Some((k.to_owned(), None)),
+                Value::Text(s) => Some((k.to_owned(), Some(s.as_str().to_owned()))),
                 _ => None,
             })
             .collect();
@@ -1006,7 +1061,8 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
 pub fn blaze_status(blaze: &str, env: &Env, cwd: &Path, timeout: f64) -> Result<BlazeStatus, (&'static str, String)> {
     let words = vec![blaze.to_owned(), "status".to_owned(), "--json".to_owned()];
     match run_to_end(&words, cwd, env, timeout) {
-        Err(e) => Err((os_error_name(&e), crate::os_error(&e, blaze))),
+        Err(Unran::Start(e)) => Err((os_error_name(&e), crate::os_error(&e, blaze))),
+        Err(Unran::After { what, error }) => Err(("Failed", format!("`{blaze} status --json`: {what} failed: {error}"))),
         Ok(Ended::TimedOut { .. }) => {
             let listed: Vec<String> = words.iter().map(|it| repr_str(it)).collect();
             // The timeout as the caller wrote it: every caller gives a whole number of seconds.
@@ -1074,19 +1130,17 @@ pub fn dev_backend_args(dev_backend: &str, command: &str, args: &[String]) -> Ve
 /// The JSON a command printed, after checking it exited 0.
 pub fn json_answer(step: &str, ran: Ran) -> Result<Value, Fault> {
     let ran = ran.checked(step)?;
-    serde_json::from_str(&ran.stdout)
+    json::parse(&ran.stdout)
         .or_else(|e| failed(format!("{step}: `{}` printed no JSON ({e}):\n{}", ran.argv.join(" "), ran.said(3000))))
 }
 
 /// The `blaze-work` lines of a command's `--message-format=json` output.
-pub fn worked_lines(stdout: &str) -> Vec<Map<String, Value>> {
+pub fn worked_lines(stdout: &str) -> Vec<Map> {
     pystr::splitlines(stdout)
         .into_iter()
         .filter(|text| text.starts_with('{') && text.contains("\"blaze-work\""))
-        .filter_map(|text| match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(line)) if line.get("reason").and_then(Value::as_str) == Some("blaze-work") => Some(line),
-            _ => None,
-        })
+        .filter_map(|text| json::parse(text).ok().and_then(Value::into_map))
+        .filter(|line| line.get("reason").and_then(Value::as_str) == Some("blaze-work"))
         .collect()
 }
 
@@ -1097,15 +1151,15 @@ pub fn report_lines(stdout: &str) -> Vec<String> {
         .into_iter()
         .filter(|text| text.starts_with('{') && text.contains("\"blaze-report\"") && text.contains("\"why:"))
         .filter(|text| {
-            matches!(serde_json::from_str::<Value>(text),
-                Ok(Value::Object(line)) if line.get("reason").and_then(Value::as_str) == Some("blaze-report"))
+            matches!(json::parse(text),
+                Ok(Value::Map(ref line)) if line.get("reason").and_then(Value::as_str) == Some("blaze-report"))
         })
         .map(str::to_owned)
         .collect()
 }
 
 /// `line`, checked whole; a request without one is a `Failed` naming it.
-pub fn required<'a>(label: &str, line: Option<&'a Map<String, Value>>) -> Result<&'a Map<String, Value>, Fault> {
+pub fn required<'a>(label: &str, line: Option<&'a Map>) -> Result<&'a Map, Fault> {
     let Some(line) = line else {
         return failed(format!(
             "{label}: no `blaze-work` line, so what it did is not known (it is printed only under `--message-format=json`, and every build, test and run that runs reports it)"
@@ -1115,42 +1169,31 @@ pub fn required<'a>(label: &str, line: Option<&'a Map<String, Value>>) -> Result
         work_count(label, line, field)?;
     }
     let link = line.get("link");
-    if !matches!(link, Some(Value::String(it)) if it == "patched" || it == "placed") {
+    if !matches!(link, Some(Value::Text(it)) if it == "patched" || it == "placed") {
         return failed(format!(
             "{label}: `blaze-work` has link {}, not \"patched\" or \"placed\": {}",
             repr(link.unwrap_or(&Value::Null)),
-            repr(&Value::Object(line.clone()))
+            repr(&Value::Map(line.clone()))
         ));
     }
     Ok(line)
 }
 
 /// The count `field` of a `blaze-work` line: an int, not a bool, not below 0.
-pub fn work_count(label: &str, line: &Map<String, Value>, field: &str) -> Result<u64, Fault> {
+pub fn work_count(label: &str, line: &Map, field: &str) -> Result<u64, Fault> {
     match line.get(field) {
-        Some(Value::Number(n)) if n.is_u64() => Ok(n.as_u64().unwrap_or(0)),
+        Some(Value::Int(n)) if n.as_u64().is_some() => Ok(n.as_u64().unwrap_or(0)),
         value => failed(format!(
             "{label}: `blaze-work` has {field} {}, not a count: {}",
             repr(value.unwrap_or(&Value::Null)),
-            repr(&Value::Object(line.clone()))
+            repr(&Value::Map(line.clone()))
         )),
     }
 }
 
 /// `json.dumps(value, sort_keys=True)`.
 pub fn dumps_sorted(value: &Value) -> String {
-    fn sorted(value: &Value) -> Value {
-        match value {
-            Value::Object(fields) => {
-                let mut keys: Vec<&String> = fields.keys().collect();
-                keys.sort();
-                Value::Object(keys.into_iter().map(|k| (k.clone(), sorted(&fields[k]))).collect())
-            }
-            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
-            other => other.clone(),
-        }
-    }
-    dumps(&sorted(value))
+    crate::pyjson::dumps_sort_keys(value)
 }
 
 pub fn platform_name() -> &'static str {
@@ -1166,7 +1209,7 @@ pub fn platform_name() -> &'static str {
 #[derive(Debug, Default)]
 struct Records {
     /// Its label and its `blaze-work` line, or None where it printed none.
-    worked: BTreeMap<String, Vec<(String, Option<Map<String, Value>>)>>,
+    worked: BTreeMap<String, Vec<(String, Option<Map>)>>,
     /// Beside each of those, the `blaze-report` lines the command printed.
     reported: BTreeMap<String, Vec<Vec<String>>>,
     /// Every command through `build`, in order: its step and its seconds.
@@ -1187,15 +1230,26 @@ pub struct Engine {
     records: Mutex<Records>,
 }
 
-/// `Path(p).resolve()`: the real path where there is one, else the absolute path made normal.
-fn resolve(path: &str) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(crate::pypath::abspath(path)))
+/// `Path(p).resolve()`: the real path where there is one, else (nothing there) the absolute path
+/// made normal. Any other error reading the path (a permission, a link loop) is said: a lexical
+/// path for a path that is there would name another file than the one the run uses.
+fn resolve(path: &str) -> Result<PathBuf, Fault> {
+    real_or_lexical(Path::new(path))
+}
+
+/// [`resolve`] and [`real_path`]: the real path, or `abspath` of a path that is not there.
+fn real_or_lexical(path: &Path) -> Result<PathBuf, Fault> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PathBuf::from(crate::pypath::abspath(&shown(path)))),
+        Err(e) => Err(Fault::os(&e, path)),
+    }
 }
 
 impl Engine {
     /// The engine of `spec`, its assumptions about the binary checked (the preflight).
     pub fn of(spec: &EngineSpec) -> Result<Engine, Fault> {
-        let blaze = resolve(&spec.blaze);
+        let blaze = resolve(&spec.blaze)?;
         if !blaze.is_file() {
             return failed(format!("engine.blaze: no file {}", shown(&blaze)));
         }
@@ -1271,7 +1325,9 @@ impl Engine {
     }
 
     fn preflight_in(&mut self, tmp: &Path) -> Result<(), Fault> {
-        let home = std::fs::canonicalize(tmp).unwrap_or_else(|_| tmp.to_owned()).join("h");
+        // The directory was just made: a real path that cannot be read is said, never the
+        // path as given (the layout check below compares real paths).
+        let home = std::fs::canonicalize(tmp).map_err(|e| Fault::os(&e, tmp))?.join("h");
         let env = self.env(&home, None, &[])?;
         let blaze = shown(&self.blaze);
         let what = format!("preflight of {blaze}");
@@ -1301,7 +1357,7 @@ impl Engine {
         for (name, got, wanted) in
             [("home", &status.home, &want.home), ("state", &status.state, &want.state), ("socket", &status.socket, &want.socket)]
         {
-            if real_path(Path::new(got)) != real_path(wanted) {
+            if real_path(Path::new(got))? != real_path(wanted)? {
                 return failed(format!(
                     "{what} ({version}): with BLAZE_HOME={}, `blaze status --json` says its {name} is {got}, and the harness lays out {} (storelib.layout): the daemon's rule for where it keeps things moved, and the layout has to follow it",
                     shown(&home),
@@ -1381,7 +1437,7 @@ impl Engine {
         let key = shown(home);
         let from = mark.sizes.get("requests").copied().unwrap_or(0);
         let records = self.records();
-        let since: Vec<(String, Option<Map<String, Value>>)> =
+        let since: Vec<(String, Option<Map>)> =
             records.worked.get(&key).map(|all| all.iter().skip(from).cloned().collect()).unwrap_or_default();
         let reports: Vec<String> =
             records.reported.get(&key).map(|all| all.iter().skip(from).flatten().cloned().collect()).unwrap_or_default();
@@ -1389,7 +1445,7 @@ impl Engine {
         if since.is_empty() {
             return failed(format!("what the daemon of {key} did: no build, test or run since the mark"));
         }
-        let mut lines: Vec<(&str, &Map<String, Value>)> = Vec::new();
+        let mut lines: Vec<(&str, &Map)> = Vec::new();
         for (label, line) in &since {
             lines.push((label, required(label, line.as_ref())?));
         }
@@ -1403,26 +1459,26 @@ impl Engine {
         if lines.iter().any(|(_, line)| !line.contains_key("links")) {
             return failed(format!("what the daemon of {key} did: a `blaze-work` line without `links`"));
         }
-        let mut links: Vec<(&str, &Map<String, Value>)> = Vec::new();
+        let mut links: Vec<(&str, &Map)> = Vec::new();
         for (label, line) in &lines {
-            for it in line["links"].as_array().into_iter().flatten() {
-                if let Value::Object(it) = it {
+            for it in line.get("links").and_then(Value::as_list).into_iter().flatten() {
+                if let Value::Map(it) = it {
                     links.push((label, it));
                 }
             }
         }
-        let how = |it: &Map<String, Value>| it.get("how").and_then(Value::as_str).map(str::to_owned);
-        let path = |it: &Map<String, Value>| crate::pyfmt::py_str(it.get("path").unwrap_or(&Value::Null));
+        let how = |it: &Map| it.get("how").and_then(Value::as_str).map(str::to_owned);
+        let path = |it: &Map| crate::pyfmt::py_str(it.get("path").unwrap_or(&Value::Null));
         let link = if let Some((label, it)) = links.iter().find(|(_, it)| how(it).as_deref() == Some("full")) {
             let why: Vec<String> =
-                it.get("why").and_then(Value::as_array).into_iter().flatten().map(crate::pyfmt::py_str).collect();
+                it.get("why").and_then(Value::as_list).into_iter().flatten().map(crate::pyfmt::py_str).collect();
             format!("placed whole: {label}: {} ({})", path(it), why.join(", "))
         } else if let Some((label, it)) = links.iter().find(|(_, it)| how(it).as_deref() == Some("first")) {
             format!("first link: {label}: {}", path(it))
         } else {
             "patched in place".to_owned()
         };
-        let mut said: Vec<String> = lines.iter().map(|(_, line)| dumps_sorted(&Value::Object((*line).clone()))).collect();
+        let mut said: Vec<String> = lines.iter().map(|(_, line)| dumps_sorted(&Value::Map((*line).clone()))).collect();
         said.extend(reports.iter().cloned());
         Ok(Work {
             compiled: Some(total("compiled")?),
@@ -1441,12 +1497,18 @@ impl Engine {
     pub fn codegen_inputs(&self, ws: &Path, env: &Env) -> Result<BTreeMap<String, String>, Fault> {
         let ran = self.command("the codegen inputs", "codegen-inputs", &["--format=json".to_owned()], ws, env, 600.0)?;
         let said = ran.said(3000);
-        match json_answer("the codegen inputs", ran)? {
-            Value::Object(inputs) if inputs.values().all(Value::is_string) => {
-                Ok(inputs.into_iter().map(|(k, v)| (k, v.as_str().unwrap_or("").to_owned())).collect())
-            }
-            _ => failed(format!("`blaze codegen-inputs --format=json` printed no object of hex strings:\n{said}")),
+        let answer = json_answer("the codegen inputs", ran)?;
+        let mut out = BTreeMap::new();
+        let Value::Map(inputs) = &answer else {
+            return failed(format!("`blaze codegen-inputs --format=json` printed no object of hex strings:\n{said}"));
+        };
+        for (k, v) in inputs.iter() {
+            let Some(hex) = v.as_str() else {
+                return failed(format!("`blaze codegen-inputs --format=json` printed no object of hex strings:\n{said}"));
+            };
+            out.insert(k.to_owned(), hex.to_owned());
         }
+        Ok(out)
     }
 
     /// The length in seconds of the longest chain of work the last cold build of `ws` waited on.
@@ -1464,23 +1526,25 @@ impl Engine {
     pub fn tables(&self, ws: &Path, env: &Env) -> Result<BTreeMap<String, Table>, Fault> {
         let ran = self.command("the tables", "tables", &["--format=json".to_owned()], ws, env, 600.0)?;
         let said = ran.said(3000);
-        let Value::Object(answer) = json_answer("the tables", ran)? else {
+        let answer = json_answer("the tables", ran)?;
+        let Value::Map(answer) = &answer else {
             return failed(format!("`blaze tables --format=json` printed no object:\n{said}"));
         };
         let mut out = BTreeMap::new();
-        for (name, sizes) in answer {
+        for (name, sizes) in answer.iter() {
             let label = format!("`blaze tables` table {name}");
-            let Value::Object(sizes) = &sizes else {
-                return failed(format!("{label}: {} is not {{\"elements\": N, \"bytes\": N}}", repr(&sizes)));
+            let Value::Map(sizes) = sizes else {
+                return failed(format!("{label}: {} is not {{\"elements\": N, \"bytes\": N}}", repr(sizes)));
             };
-            out.insert(name, Table { elements: work_count(&label, sizes, "elements")?, bytes: work_count(&label, sizes, "bytes")? });
+            out.insert(name.to_owned(), Table { elements: work_count(&label, sizes, "elements")?, bytes: work_count(&label, sizes, "bytes")? });
         }
         Ok(out)
     }
 
     /// Writes to `to` what the last build of `ws` left in the query database (`blaze trace`).
     pub fn trace(&self, ws: &Path, env: &Env, to: &Path) -> Result<(), Fault> {
-        let _ = std::fs::remove_file(to);
+        // A trace left from before is removed, or said: else the check below finds it.
+        remove_file_if_there(to).map_err(|e| Fault::os(&e, to))?;
         self.command("the trace", "trace", &["--out".to_owned(), shown(to)], ws, env, 600.0)?.checked("the trace")?;
         if !to.is_file() {
             return failed(format!("`blaze trace --out {}` exited 0 and wrote no file", shown(to)));
@@ -1489,22 +1553,19 @@ impl Engine {
     }
 }
 
-/// `os.path.realpath`: the real path where the path is there, else as given.
-fn real_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(crate::pypath::abspath(&shown(path))))
+/// `os.path.realpath`: the real path where the path is there, else (nothing there) as given,
+/// made absolute; any other error is said ([`real_or_lexical`]).
+fn real_path(path: &Path) -> Result<PathBuf, Fault> {
+    real_or_lexical(path)
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+    use crate::{json, json::Put};
 
-    fn obj(value: Value) -> Map<String, Value> {
-        match value {
-            Value::Object(it) => it,
-            _ => Map::new(),
-        }
+    fn obj(value: Value) -> Map {
+        value.into_map().expect("an object")
     }
 
     #[test]
@@ -1542,13 +1603,13 @@ mod tests {
         let said = required("b", None).unwrap_err();
         assert!(said.said().starts_with("b: no `blaze-work` line"));
         let mut bad = good.clone();
-        bad.insert("reran".to_owned(), json!(true));
+        bad.put("reran", json!(true));
         assert_eq!(
             work_count("b", &bad, "reran").unwrap_err().said(),
             "b: `blaze-work` has reran True, not a count: {'reran': True, 'green': 0, 'compiled': 2, 'found': 3, 'critical_path_us': 9, 'link': 'placed'}"
         );
         let mut odd = good;
-        odd.insert("link".to_owned(), json!("full"));
+        odd.put("link", json!("full"));
         assert!(required("b", Some(&odd)).unwrap_err().said().contains("has link 'full', not \"patched\" or \"placed\""));
     }
 
@@ -1597,6 +1658,24 @@ mod tests {
         let killed = run("s", &argv(&["sh", "-c", "kill -9 $$"]), here, &env, 10.0, false).unwrap();
         assert_eq!(killed.returncode, -9);
         assert!(run("s", &argv(&["/nonexistent/x"]), here, &env, 10.0, false).unwrap_err().said().ends_with("did not start: [Errno 2] No such file or directory: '/nonexistent/x'"));
+    }
+
+    /// Not there is the one case answered by the lexical path; a path that cannot be read for
+    /// another cause (here through a file: ENOTDIR) is said, naming it. Fails with the old
+    /// `unwrap_or_else(|_| abspath)` in `real_or_lexical`. A home left behind for a cause other
+    /// than not being there is said by `remove_tree` the same way.
+    #[test]
+    fn a_path_that_cannot_be_read_is_said_not_taken_as_written() {
+        let dir = crate::TempDir::new("blaze-script-real-").unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"").unwrap();
+        let gone = dir.path().join("gone/x");
+        assert_eq!(real_path(&gone).unwrap(), PathBuf::from(crate::pypath::abspath(&shown(&gone))));
+        let through = file.join("x");
+        let said = real_path(&through).unwrap_err();
+        assert!(said.said().starts_with("NotADirectoryError: ") && said.said().contains(&shown(&through)), "{}", said.said());
+        assert!(remove_tree(&gone).is_ok(), "a tree that is not there is removed already");
+        assert!(remove_tree(&through).is_err(), "a tree under a file is no tree to remove: said");
     }
 
     #[test]

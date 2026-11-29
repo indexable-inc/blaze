@@ -4,10 +4,10 @@
 
 #![blaze::sans_io]
 
-use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use blaze_deflate::{Crc32 as Crc, Level, ZlibInto};
+use blaze_own::Vec;
 
 use super::{ChunkName, Color, Depth, Image, ImageError, Limits, decode_bytes, row_bytes};
 
@@ -367,7 +367,7 @@ pub(crate) fn encode<A: Allocator + Clone, B: Allocator>(image: &Image<B>, alloc
             raw.push(filtered(kind, row, up, i, bpp));
         }
     }
-    let mut z = blaze_own::Vec::new_in(alloc.clone());
+    let mut z = Vec::new_in(alloc.clone());
     blaze_deflate::zlib(&raw, Level::Fast, alloc.clone(), &mut z)
         .map_err(ImageError::Deflate)?;
     drop(raw);

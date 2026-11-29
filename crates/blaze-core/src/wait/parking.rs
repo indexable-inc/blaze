@@ -19,7 +19,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::time::Duration;
+use core::time::Duration;
 
 use super::{
     Clock, Deadline, WaitError, Waited,

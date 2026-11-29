@@ -1,8 +1,6 @@
 //! See [`Output`]
 
-use std::borrow::Cow;
-
-use crate::SyntaxKind;
+use crate::{Message, SyntaxKind};
 
 /// Output of the parser -- a DFS traversal of a concrete syntax tree.
 ///
@@ -24,7 +22,7 @@ pub struct Output {
     /// A lazy node's word is followed by one more, its number of input tokens.
     event: blaze_mem::scratch::Lent<Words>,
     /// The syntax errors: most are fixed text, borrowed, and only a formatted one is owned.
-    error: Vec<Cow<'static, str>>,
+    error: Vec<Message>,
 }
 
 crate::event::per_thread_buffer! {
@@ -101,7 +99,7 @@ impl Output {
     /// The steps of a full parse or of an outline.
     pub fn steps(&self) -> impl Iterator<Item = OutlineStep<'_>> {
         let mut at = 0;
-        std::iter::from_fn(move || {
+        core::iter::from_fn(move || {
             let (step, next) = self.step(at)?;
             at = next;
             Some(step)
@@ -239,7 +237,7 @@ impl Output {
         self.event.push(n_input_tokens);
     }
 
-    pub(crate) fn error(&mut self, error: Cow<'static, str>) {
+    pub(crate) fn error(&mut self, error: Message) {
         let idx = self.error.len();
         self.error.push(error);
         let e = (idx as u32) << Self::ERROR_SHIFT;

@@ -518,13 +518,16 @@ fn fault(row: u32, what: &str, state: u64) -> ! {
 }
 
 /// What the control thread says before it answers a slot's rows REFUSED or LOST: the line
-/// the process ends with. The control thread is no signal handler: it may lock stderr.
+/// the process ends with. Built on the stack and written at once ([`Line::say`]).
 pub fn say_no_code(slot: u32, why: &str) {
-    use std::io::Write;
-
-    let mut to = std::io::stderr().lock();
+    let mut line = Line::new();
+    line.text("blaze: the function of slot ")
+        .number(u64::from(slot))
+        .text(" was called and has no code: ")
+        .text(why)
+        .text("\n");
     // The process ends after this whether or not the words could be written.
-    drop(writeln!(to, "blaze: the function of slot {slot} was called and has no code: {why}"));
+    line.say();
 }
 
 /// Ends the process after the control thread said why a slot has no code ([`say_no_code`]):
@@ -577,15 +580,30 @@ impl Line {
 
     /// Writes the line to descriptor 2 and ends the process with status 101.
     pub(crate) fn stop(&self) -> ! {
+        self.say();
+        exit_now(STOPPED)
+    }
+
+    /// Writes the line to descriptor 2: no lock, no allocation (a stop's last words, or a
+    /// line the process goes on after). A failed or short-ended write is not tried again: the
+    /// line is said once, and what could not be written is lost (descriptor 2 is gone).
+    pub(crate) fn say(&self) {
         let mut done = 0;
         while done < self.len {
-            // A failed write is not tried again: the process ends either way.
             match write(Fd::STDERR, &self.bytes[done..self.len]) {
                 Ok(0) | Err(_) => break,
                 Ok(wrote) => done += wrote,
             }
         }
-        exit_now(STOPPED)
+    }
+}
+
+/// A value's `Display` form into the line (`write!(line, "{why}")`), cut as [`Line::text`]
+/// cuts: for an error type of another crate that has no other form yet. Never fails.
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.text(text);
+        Ok(())
     }
 }
 

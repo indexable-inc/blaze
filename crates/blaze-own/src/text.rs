@@ -306,17 +306,32 @@ impl<A: Allocator> AsRef<[u8]> for String<A> {
     }
 }
 
+// A bridge for callers still on std (the `std` feature; shipped crates turning it on:
+// blaze-mem, blaze-bstd-convert, blaze-ctx, blaze-file-items, blaze-ladder, blaze-launcher,
+// blaze-proc-macro, blaze-shell): a `String` handed to `std::fs`/`std::process` as a path. Only
+// this crate may write them (the orphan rule); they go when blaze-mem's `PathBuf<A>`/`OsStr`
+// views carry those calls.
 #[cfg(feature = "std")]
-impl<A: Allocator> AsRef<std::ffi::OsStr> for String<A> {
-    fn as_ref(&self) -> &std::ffi::OsStr {
-        self.as_str().as_ref()
-    }
-}
+#[allow(blaze::std_use, reason = "the `std` feature's bridge alone (above)")]
+mod std_paths {
+    // The bridge's own `std` (the crate root names it for tests alone).
+    extern crate std;
 
-#[cfg(feature = "std")]
-impl<A: Allocator> AsRef<std::path::Path> for String<A> {
-    fn as_ref(&self) -> &std::path::Path {
-        std::path::Path::new(self.as_str())
+    use core::alloc::Allocator;
+
+    use self::std::{ffi::OsStr, path::Path};
+    use super::String;
+
+    impl<A: Allocator> AsRef<OsStr> for String<A> {
+        fn as_ref(&self) -> &OsStr {
+            self.as_str().as_ref()
+        }
+    }
+
+    impl<A: Allocator> AsRef<Path> for String<A> {
+        fn as_ref(&self) -> &Path {
+            Path::new(self.as_str())
+        }
     }
 }
 

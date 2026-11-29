@@ -13,7 +13,7 @@
 //! of its line (`.line()`) kept in a value is absolute: it goes stale under the live patch and,
 //! hashed or stored, it moves with every edit above it.
 
-use std::{fmt, panic::Location};
+use core::{fmt, panic::Location};
 
 /// Where code was, as the link placed it: the `core::panic::Location` record of one span of
 /// one item, by reference ([the module](self)).
@@ -53,7 +53,7 @@ impl Site {
 /// spans, and two sites).
 impl PartialEq for Site {
     fn eq(&self, other: &Site) -> bool {
-        std::ptr::eq(self.0, other.0)
+        core::ptr::eq(self.0, other.0)
     }
 }
 

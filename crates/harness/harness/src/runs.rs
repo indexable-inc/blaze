@@ -16,19 +16,18 @@
 //! were written (`run_read` with stream "ordered"). Runs from before the index have no .idx and read as before.
 //! The caller-visible stdout ("final") is the last stage of each executed pipeline, in order;
 //! the caller-visible stderr is final.err (every stage's stderr, as it arrived).
+use crate::proto::{self, H, Map, RunReq};
 use crate::{archive, db, paths};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
-
-pub use harness_proto::msg::RunReq;
 
 struct Live {
     pid: u32,
@@ -218,7 +217,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                             }
                         } else {
                             push_stage(&mut stages, text)?;
-                            out.push((op, std::mem::take(&mut stages)));
+                            out.push((op, core::mem::take(&mut stages)));
                             op = k;
                         }
                     }
@@ -801,7 +800,7 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         let done = !store().live.lock().contains_key(id);
         let (mut data, total) = read_concat(&files, offset, max)?;
         // Don't split a UTF-8 character across reads.
-        let keep = match std::str::from_utf8(&data) {
+        let keep = match core::str::from_utf8(&data) {
             Ok(_) => data.len(),
             Err(e) if e.error_len().is_none() && !(done && offset + data.len() as u64 >= total) => e.valid_up_to(),
             Err(_) => data.len(),
@@ -851,29 +850,67 @@ async fn wait(id: &str, timeout_ms: Option<u64>) -> Result<Value> {
     status(id, false)
 }
 
-/// Called from the daemon's blocking request handler (inside the tokio runtime's blocking pool).
-pub fn handle(req: RunReq) -> Result<Value> {
-    let rt = tokio::runtime::Handle::current();
+/// Called from the daemon's blocking request handler (inside the tokio runtime's blocking pool): the answer as the
+/// record a `Reply::Record` carries, in `a`.
+pub fn handle(req: RunReq, a: H) -> Result<Map> {
+    let v = handle_json(req)?;
+    proto::record(&v, a)
+}
+
+/// [`handle`]'s answer as the JSON object the run's internals build.
+fn handle_json(req: RunReq) -> Result<Value> {
     match req {
-        RunReq::Run { cmd, cwd, mut env, clear_env, session, parent, stdin, repl } => {
+        RunReq::Run { cmd, cwd, env, clear_env, session, parent, stdin, repl } => {
+            let mut env: BTreeMap<String, String> = env.iter().map(|(k, v)| (proto::owned(k), proto::owned(v))).collect();
             if let Some(r) = repl {
-                env.insert("HARNESS_REPL".into(), r);
+                env.insert("HARNESS_REPL".into(), proto::owned(&r));
             }
-            let _g = rt.enter();
-            start(cmd, cwd, env, clear_env, session, parent, stdin, None, false)
+            let _g = tokio::runtime::Handle::current().enter();
+            start(
+                proto::owned(&cmd),
+                cwd.as_ref().map(proto::owned),
+                env,
+                clear_env,
+                session,
+                parent.as_ref().map(proto::owned),
+                stdin.as_ref().map(proto::owned),
+                None,
+                false,
+            )
         }
-        RunReq::RunStdin { id, data, close } => write_stdin(&id, data.as_deref(), close),
-        RunReq::RunStatus { id } => status(&id, true),
+        RunReq::RunStdin { id, data, close } => run_stdin(&id, data.as_deref(), close),
+        RunReq::RunStatus { id } => run_status(&id),
         RunReq::Runs { session, limit, before, q } => list(session, limit.unwrap_or(50), before, q.as_deref()),
         RunReq::RunRead { id, stage, stream, offset, max_bytes, wait_ms } => {
-            read(&id, stage, &stream, offset, max_bytes.unwrap_or(1 << 20).min(16 << 20), wait_ms.min(60_000))
+            run_read(&id, stage, stream.as_str(), offset, max_bytes, wait_ms)
         }
-        RunReq::RunKill { id } => {
-            let _g = rt.enter();
-            kill(&id)
-        }
-        RunReq::RunWait { id, timeout_ms } => rt.block_on(wait(&id, timeout_ms)),
+        RunReq::RunKill { id } => run_kill(&id),
+        RunReq::RunWait { id, timeout_ms } => run_wait(&id, timeout_ms),
     }
+}
+
+/// `run_status`: the run's meta with its live processes (object.rs's `info` reads it too).
+pub fn run_status(id: &str) -> Result<Value> { status(id, true) }
+
+/// `run_stdin`: write to a live run's stdin, then close it if asked.
+pub fn run_stdin(id: &str, data: Option<&str>, close: bool) -> Result<Value> { write_stdin(id, data, close) }
+
+/// `run_kill`: TERM the run's process group, KILL it 3 s later if it still runs. Call inside the runtime's blocking pool.
+pub fn run_kill(id: &str) -> Result<Value> {
+    let _g = tokio::runtime::Handle::current().enter();
+    kill(id)
+}
+
+/// `run_wait`: block until the run ends (or `timeout_ms` passes), then its status. Call inside the runtime's blocking
+/// pool.
+pub fn run_wait(id: &str, timeout_ms: Option<u64>) -> Result<Value> {
+    tokio::runtime::Handle::current().block_on(wait(id, timeout_ms))
+}
+
+/// `run_read`: up to `max_bytes` (1 MiB when None, at most 16 MiB) of a stream at `offset`, waiting up to `wait_ms`
+/// (at most a minute) for data.
+pub fn run_read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max_bytes: Option<usize>, wait_ms: u64) -> Result<Value> {
+    read(id, stage, stream, offset, max_bytes.unwrap_or(1 << 20).min(16 << 20), wait_ms.min(60_000))
 }
 
 /// `harness tee FILE`: copy stdin to FILE and stdout. When stdout's reader goes away (EPIPE),

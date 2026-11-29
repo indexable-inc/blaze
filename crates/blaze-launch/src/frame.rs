@@ -10,11 +10,10 @@
 //! Nothing here knows an unwinder: the driver tells the system's of the entry
 //! (`blaze-launch-rt`'s `unwind`).
 
-use alloc::vec::Vec;
-use core::alloc::Allocator;
 use core::fmt;
 
 use crate::record::Unwind;
+use crate::sink::Bytes;
 
 /// Why an unwind entry cannot be written: which part of the record's call frame information
 /// the version-1 CIE this module writes cannot hold.
@@ -54,32 +53,19 @@ pub struct Entry {
     pub lsda: Option<usize>,
 }
 
-fn uleb<A: Allocator>(out: &mut Vec<u8, A>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        out.push(if value == 0 { byte } else { byte | 0x80 });
-        if value == 0 {
-            return;
-        }
-    }
+fn uleb<O: Bytes>(out: &mut O, value: u64) {
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
-fn sleb<A: Allocator>(out: &mut Vec<u8, A>, mut value: i64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
-        out.push(if done { byte } else { byte | 0x80 });
-        if done {
-            return;
-        }
-    }
+fn sleb<O: Bytes>(out: &mut O, value: i64) {
+    let (bytes, len) = blaze_leb128::encode_i64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 /// Ends the record that began at `start` of `out`: pads it with `DW_CFA_nop` to a multiple
 /// of 8 bytes and writes its length.
-fn finish<A: Allocator>(out: &mut Vec<u8, A>, start: usize) {
+fn finish<O: Bytes>(out: &mut O, start: usize) {
     while (out.len() - start) % 8 != 0 {
         out.push(0);
     }
@@ -95,13 +81,13 @@ const ABSPTR: u8 = 0x00;
 /// Deprecated (D170 C4): call [`write_entry`], whose refusal is a [`FrameError`]. Kept only for
 /// its caller blaze-launch-rt unwind.rs:34 (`unwind::entry`, which returns `Result<usize,
 /// String>`), until that takes the typed error.
-pub fn entry<A: Allocator>(
+pub fn entry<O: Bytes>(
     unwind: &Unwind<'_>,
     start: u64,
     len: u64,
     personality: Option<u64>,
     lsda: Option<u64>,
-    out: &mut Vec<u8, A>,
+    out: &mut O,
 ) -> Result<Entry, alloc::string::String> {
     use alloc::string::ToString;
     write_entry(unwind, start, len, personality, lsda, out).map_err(|why| why.to_string())
@@ -110,13 +96,13 @@ pub fn entry<A: Allocator>(
 /// Clears `out` and writes the entry of a function at `start`, `len` bytes long: a CIE, its
 /// FDE, and the zero length that ends a run. `personality` and `lsda` are the addresses of
 /// the record's personality routine and data area. Gives where each part is.
-pub fn write_entry<A: Allocator>(
+pub fn write_entry<O: Bytes>(
     unwind: &Unwind<'_>,
     start: u64,
     len: u64,
     personality: Option<u64>,
     lsda: Option<u64>,
-    out: &mut Vec<u8, A>,
+    out: &mut O,
 ) -> Result<Entry, FrameError> {
     let Ok(return_address) = u8::try_from(unwind.return_address) else {
         return Err(FrameError::ReturnAddress { register: unwind.return_address });

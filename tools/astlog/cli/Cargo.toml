@@ -16,8 +16,16 @@ path = "src/main.rs"
 
 [dependencies]
 astlog-core.workspace = true
+# The `--json` output: values (paths through the `std` impls) written by blaze-json, in the
+# process heap's handle.
+blaze-data = { workspace = true, features = ["std"] }
+blaze-json.workspace = true
+blaze-own.workspace = true
 error-chain.workspace = true
-serde_json.workspace = true
+
+[dev-dependencies]
+# A test's allocator (`blaze_own::testing::heap()`).
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

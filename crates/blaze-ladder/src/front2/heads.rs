@@ -452,6 +452,10 @@ pub struct Maps {
     /// ([`super::anon::need_key`]); filled by `check::eval_len` beside `const_lens`, which
     /// holds only those that fit 64 bits.
     pub const_bits: HashMap<LibKey, u128, Alloc<'static>>,
+    /// The evaluated primitive type (`bool`, `char`, `Int`, `Uint`) of each constant in
+    /// `const_bits`, when known; used to stamp the concrete type onto inferred anonymous
+    /// constants (`const _: _ = ...`) rather than leaving `PNode::Infer`.
+    pub const_tys: HashMap<LibKey, PNode, Alloc<'static>>,
     /// The current body's defining-text reads. A store shared across body tasks
     /// also keeps the source reads of values it can hand to a subsequent task.
     pub(super) const_text_reads: Option<Recorder<'static>>,
@@ -531,6 +535,7 @@ impl Maps {
             trait_aliases: Rows::new_in(alloc),
             const_lens: HashMap::new_in(alloc),
             const_bits: HashMap::new_in(alloc),
+            const_tys: HashMap::new_in(alloc),
             const_text_reads: None,
             const_proofs: None,
             anon_asked: core::cell::RefCell::new(blaze_own::Vec::new_in(alloc)),
@@ -570,6 +575,7 @@ impl Maps {
             trait_aliases,
             const_lens,
             const_bits,
+            const_tys,
             const_text_reads,
             const_proofs,
             anon_asked,
@@ -603,6 +609,7 @@ impl Maps {
         trait_aliases.clear();
         const_lens.clear();
         const_bits.clear();
+        const_tys.clear();
         *const_text_reads = None;
         *const_proofs = None;
         anon_asked.get_mut().clear();
@@ -625,6 +632,7 @@ impl Maps {
     fn begin_body_reuse(&mut self, work: Alloc<'static>) {
         self.const_lens = HashMap::new_in(work);
         self.const_bits = HashMap::new_in(work);
+        self.const_tys = HashMap::new_in(work);
         self.const_text_reads = None;
         self.const_proofs = None;
         *self.anon_asked.get_mut() = blaze_own::Vec::new_in(work);
@@ -641,12 +649,14 @@ impl Maps {
     fn end_body_reuse(&mut self, heads_alloc: Alloc<'static>) -> bool {
         let tainted = !self.anon_asked.get_mut().is_empty()
             || !self.const_bits.is_empty()
+            || !self.const_tys.is_empty()
             || !self.const_lens.is_empty()
             || !self.anon_failed.is_empty()
             || !self.qpaths.get_mut().is_empty()
             || !self.inherents.get_mut().is_empty();
         self.const_lens = HashMap::new_in(heads_alloc);
         self.const_bits = HashMap::new_in(heads_alloc);
+        self.const_tys = HashMap::new_in(heads_alloc);
         self.const_text_reads = None;
         self.const_proofs = None;
         *self.anon_asked.get_mut() = blaze_own::Vec::new_in(heads_alloc);
@@ -717,6 +727,13 @@ impl Maps {
         self.const_bits.insert(key, value);
     }
 
+    pub(super) fn file_bits_with_ty(&mut self, key: LibKey, value: u128, ty: Option<PNode>) {
+        self.file_bits(key, value);
+        if let Some(ty) = ty {
+            self.const_tys.insert(key, ty);
+        }
+    }
+
     fn replay_const(&self, key: LibKey) {
         if let (Some(reads), Some(proofs)) = (&self.const_text_reads, &self.const_proofs)
             && let Some(&at) = proofs.by_key.get(&key)
@@ -759,6 +776,10 @@ impl Heads for Maps {
     fn const_bits(&self, key: LibKey) -> Option<u128> {
         self.replay_const(key);
         self.const_bits.get(&key).copied().or_else(|| self.const_lens.get(&key).map(|&v| u128::from(v)))
+    }
+    fn const_ty(&self, key: LibKey) -> Option<PNode> {
+        self.replay_const(key);
+        self.const_tys.get(&key).copied()
     }
     fn anon_failed(&self, key: LibKey) -> Option<&str> {
         let why = self.anon_failed.get(&key)?;
@@ -893,84 +914,6 @@ pub(crate) fn is_auto_copy_pub_view<'n, S: NamesSource<'n>>(
 ///   Rust edition it needs `#![feature(default_field_values)]` at the crate root (the crate
 ///   root record's `features`, `NamesSource::has_feature`), refused naming the feature
 ///   without it.
-/// Synthetic anonymous-member name for ADT field default `(variant, field)`.
-pub(crate) fn field_default_label<'a>(variant: usize, field: usize, ty_text: &str, value_text: &str, alloc: Alloc<'a>) -> blaze_own::String<Alloc<'a>> {
-    blaze_own::format_in!(alloc, "field default {variant}.{field}: {ty_text} = {value_text}")
-}
-
-/// Synthetic anonymous-member name for ADT field default `(variant, field)`, including its
-/// observable source placement when the default expression invokes a macro (`line!()`, `column!()`,
-/// `file!()`, etc.).
-pub(crate) fn field_default_label_with_site<'a>(
-    variant: usize,
-    field: usize,
-    ty_text: &str,
-    value_text: &str,
-    site: Option<super::anon::HeadSite<'_>>,
-    alloc: Alloc<'a>,
-) -> blaze_own::String<Alloc<'a>> {
-    match site {
-        Some(s) => blaze_own::format_in!(alloc, "field default {variant}.{field}: {ty_text} = {value_text} @{}:{}:{}", s.line, s.col, s.file.unwrap_or("")),
-        None => field_default_label(variant, field, ty_text, value_text, alloc),
-    }
-}
-
-/// Synthetic inline `const` declaration stored in `FnHead::text` for an ADT field default.
-pub(crate) fn field_default_decl<'a>(ty_text: &str, value_text: &str, alloc: Alloc<'a>) -> blaze_own::String<Alloc<'a>> {
-    blaze_own::format_in!(alloc, "const _: {ty_text} = {value_text};")
-}
-
-/// Reconstructs [`field_default_label`] from a frozen [`field_default_decl`] string.
-pub(crate) fn field_default_label_from_decl<'a>(variant: usize, field: usize, decl: &str, alloc: Alloc<'a>) -> Option<blaze_own::String<Alloc<'a>>> {
-    let body = decl.strip_prefix("const _: ")?.strip_suffix(';')?;
-    Some(blaze_own::format_in!(alloc, "field default {variant}.{field}: {body}"))
-}
-
-/// Reconstructs the anonymous-member label for a frozen ADT field default, falling back to the
-/// enclosing ADT's source placement when the default calls a macro and its key includes `HeadSite`.
-pub(crate) fn field_default_label_for_frozen<'n, 'a, S: NamesSource<'n>>(
-    names: S,
-    adt: LibKey,
-    container: ItemKey,
-    variant: usize,
-    field: usize,
-    decl: &str,
-    expected: ItemKey,
-    alloc: Alloc<'a>,
-) -> Option<blaze_own::String<Alloc<'a>>> {
-    let plain = field_default_label_from_decl(variant, field, decl, alloc)?;
-    if !decl.contains('!') {
-        return Some(plain);
-    }
-    let owner_text = super::locals::owner_scanned_text(names, adt)?;
-    let is_enum = matches!(names.detail_of(adt), Some(ItemDetail::Enum));
-    let situated = with_lowered(names, adt, owner_text, |v| {
-        let field_row = if is_enum {
-            let vn = v.rows(v.list(head::FIELDS)).ok()?.get(variant).copied()?;
-            let var = lf::Variant::decode(vn).ok()?;
-            v.rows(var.fields).ok()?.get(field).copied()?
-        } else {
-            if variant != 0 {
-                return None;
-            }
-            v.rows(v.list(head::FIELDS)).ok()?.get(field).copied()?
-        };
-        let f = lf::Field::decode(field_row).ok()?;
-        let c = f.default?;
-        let ty_text = v.text_at(v.type_range(f.ty).ok()?).ok()?.trim();
-        let value_text = v.text_at(v.const_range(c).ok()?).ok()?.trim();
-        let offset = blaze_scope::expansion_origins::offset_in(owner_text, value_text)?;
-        let site = super::anon::head_site_of(names, adt, offset, value_text);
-        Some(field_default_label_with_site(variant, field, ty_text, value_text, site, alloc))
-    })
-    .ok()
-    .flatten();
-    if let Some(label) = situated {
-        return Some(label);
-    }
-    (super::keys::member_key_of(container, MemberKind::Anon, plain.as_str()) == expected).then_some(plain)
-}
-
 pub(crate) fn field_default_allowed<'n, S: NamesSource<'n>>(names: S, adt: LibKey, kind: tc::AdtKind, ctor: tc::CtorKind, r: Range) -> Result<(), Why> {
     if kind == tc::AdtKind::Union {
         return Err(Why::Program(Box::from("a union's field may not have a default value (RFC 3681: unions cannot have default field values)"), r));
@@ -989,6 +932,32 @@ pub(crate) fn field_default_allowed<'n, S: NamesSource<'n>>(names: S, adt: LibKe
         )),
         (Some(blaze_unit_graph::StdIs::Rust), None) => Err(Why::Program(Box::from("a field default: the crate root's features are not answered"), r)),
         (None, _) => Err(Why::Program(Box::from("a field default: the crate's edition (which `std` it names) is not answered"), r)),
+    }
+}
+
+/// The member name of the field default of field `field` of variant `variant` of an ADT, whose
+/// anonymous constant's text is `text` (`const _: T = v;`, [`Store::adt`]): its key is
+/// `Keys::member(adt, MemberKind::Anon, name)`. A function of what the ADT's head record holds
+/// (the variant and field index, the default's fn head's text) and nothing else, so a store
+/// filed from that record (front2/tables/head.rs `file_keys`) files the same key with its
+/// origin, which a lowering of the default asks for (body.rs `lower_member`). The text holds
+/// the field's type and the default's expression (rule 21: the value's inputs).
+pub(crate) fn field_default_name(variant: usize, field: usize, text: &str, alloc: Alloc<'static>) -> blaze_own::String<Alloc<'static>> {
+    blaze_own::format_in!(alloc, "field default {variant}.{field}: {text}")
+}
+
+/// The text of a field default's anonymous constant ([`Store::adt`], the fn head's `text`, held
+/// in the ADT's head record): `const _: T = v;`, and, when the default's expression calls a
+/// macro that reads its place (`line!()`, `column!()`, `file!()`), that observable site as a
+/// trailing comment (` // at L:C of F`). The site is so in the record's text, and
+/// [`field_default_name`] of the text keys it (rule 21: a moved `line!()` default is a new key),
+/// while a store filed from the record still names the key from the record alone
+/// (tables/head.rs `file_field_defaults`). The comment comes after the `;`, so the offsets of
+/// the type and the value in the text (`const _: ` and ` = `) are unchanged.
+pub(crate) fn field_default_text(ty_text: &str, value_text: &str, site: Option<super::anon::HeadSite<'_>>, alloc: Alloc<'static>) -> blaze_own::String<Alloc<'static>> {
+    match site {
+        Some(s) => blaze_own::format_in!(alloc, "const _: {ty_text} = {value_text}; // at {}:{} of {}", s.line, s.col, s.file.unwrap_or("")),
+        None => blaze_own::format_in!(alloc, "const _: {ty_text} = {value_text};"),
     }
 }
 
@@ -1227,6 +1196,9 @@ pub struct AdtRow {
     /// checked by `blaze::capability_in_sans_io` (`blaze-typeck` `rules/capability.rs`). Answered
     /// as [`tc::TypeAttrs::SANS_IO`].
     pub sans_io: bool,
+    /// Its `#[blaze::linear]`, `#[blaze::must_handle]` and `#[blaze::holds]` marks, read by the
+    /// linearity check (borrow_linear.rs).
+    pub linear: LinearMarks,
 }
 
 /// Reads one `#[rustc_layout_scalar_valid_range_start(n)]` or `..._end(n)` (its path `path` as
@@ -1246,7 +1218,7 @@ pub(crate) fn valid_range_of(path: &str, args: &str, kind: tc::AdtKind, out: &mu
     if inner.starts_with('-') || inner.contains(',') {
         return Err("a `rustc_layout_scalar_valid_range_*` bound that is not one non-negative integer literal");
     }
-    let value = crate::front::int_value(inner).ok_or("a `rustc_layout_scalar_valid_range_*` bound that is not one integer literal")?;
+    let value = crate::front_words::int_value(inner).ok_or("a `rustc_layout_scalar_valid_range_*` bound that is not one integer literal")?;
     let slot = match which {
         Some("start") => &mut out.start,
         Some("end") => &mut out.end,
@@ -1257,6 +1229,70 @@ pub(crate) fn valid_range_of(path: &str, args: &str, kind: tc::AdtKind, out: &mu
     }
     *slot = Some(value);
     Ok(())
+}
+
+/// Whether `key` is the lang item `lang` of its crate (question 15, [`NamesSource::each_lang`]).
+fn is_lang_item<'n, S: NamesSource<'n>>(names: S, key: LibKey, lang: &str) -> bool {
+    let Some(krate) = names.crate_of(key) else { return false };
+    let mut found = false;
+    names.each_lang(krate, &mut |n, k| found |= n == lang && k == key);
+    found
+}
+
+/// Whether an attribute's path, as written, is `blaze::<name>` (spaces around `::` allowed).
+fn is_blaze_attr(path: &str, name: &str) -> bool {
+    path.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == name)
+}
+
+/// An ADT's linearity marks, read off its tool attributes once when its head is made and kept
+/// in the head record (`docs/v2/plan/design/linear.md` rules 1 and 7,
+/// `errors-must-be-handled.md`): what the linearity check (front2 borrow_linear.rs) reads of an
+/// ADT, never its spelling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinearMarks(u8);
+
+impl LinearMarks {
+    const LINEAR: u8 = 1;
+    const MUST_HANDLE: u8 = 1 << 1;
+    const HOLDS: u8 = 1 << 2;
+
+    /// The mark `path` (an attribute's path as written) adds, if any.
+    fn attribute(&mut self, path: &str) {
+        if is_blaze_attr(path, "linear") {
+            self.0 |= Self::LINEAR;
+        }
+        if is_blaze_attr(path, "must_handle") {
+            self.0 |= Self::MUST_HANDLE;
+        }
+        if is_blaze_attr(path, "holds") {
+            self.0 |= Self::HOLDS;
+        }
+    }
+
+    /// `#[blaze::linear]`: a value of it may not be dropped implicitly.
+    pub fn linear(self) -> bool {
+        self.0 & Self::LINEAR != 0
+    }
+
+    /// `#[blaze::must_handle]`: an error that is propagated, matched by variant or moved, never
+    /// dropped.
+    pub fn must_handle(self) -> bool {
+        self.0 & Self::MUST_HANDLE != 0
+    }
+
+    /// `#[blaze::holds]`: a value of it holds a value of each of its type arguments although
+    /// no field does (linear.md rule 7).
+    pub fn holds(self) -> bool {
+        self.0 & Self::HOLDS != 0
+    }
+
+    pub(super) fn byte(self) -> u8 {
+        self.0
+    }
+
+    pub(super) fn from_byte(byte: u8) -> Option<Self> {
+        (byte & !(Self::LINEAR | Self::MUST_HANDLE | Self::HOLDS) == 0).then_some(Self(byte))
+    }
 }
 
 /// Whether an attribute's path, as written, is `blaze::args` (spaces around `::` allowed).
@@ -1404,19 +1440,22 @@ fn legacy_positions<A: core::alloc::Allocator>(args: &str, r: Range, out: &mut b
 
 /// The `const` qualifier and the cfg-expanded attributes used when typing and binding calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FnQualifiers(u8);
+pub struct FnQualifiers(u16);
 
 impl FnQualifiers {
     // Bit zero is free in the function subset of TypeAttrs.
     pub const CONST: Self = Self(1);
     const ATTRS: u32 = tc::TypeAttrs::PROMOTABLE | tc::TypeAttrs::INTRINSIC | tc::TypeAttrs::TARGET_FEATURE;
-    const INTERNAL_SYMBOL: u8 = 1 << 1;
-    const RENAMED_INTERNAL: u8 = 1 << 3;
-    const WRITES_LIFETIMES: u8 = 1 << 6;
-    const DEPRECATED_SAFE_2024: u8 = 1 << 7;
+    const INTERNAL_SYMBOL: u16 = 1 << 1;
+    const RENAMED_INTERNAL: u16 = 1 << 3;
+    const WRITES_LIFETIMES: u16 = 1 << 6;
+    const DEPRECATED_SAFE_2024: u16 = 1 << 7;
+    /// `#[blaze::consumes]` (docs/v2/plan/design/linear.md): the fn ends the linear values it
+    /// takes by value, so its by-value parameters are not linear in its body.
+    const CONSUMES: u16 = 1 << 8;
 
     fn of_flags(flags: u32) -> Self {
-        Self(u8::from(flags & sig::CONST != 0))
+        Self(u16::from(flags & sig::CONST != 0))
     }
 
     /// Whether the declaration writes a lifetime (including `'_`). This is the borrow
@@ -1437,14 +1476,20 @@ impl FnQualifiers {
     fn attribute(&mut self, path: &str) {
         use super::fn_attrs::{COMPTIME, DEPRECATED_SAFE_2024, INTRINSIC, PROMOTABLE, TARGET_FEATURE};
         self.0 |= match path {
-            PROMOTABLE => tc::TypeAttrs::PROMOTABLE as u8,
-            INTRINSIC => tc::TypeAttrs::INTRINSIC as u8,
-            TARGET_FEATURE => tc::TypeAttrs::TARGET_FEATURE as u8,
+            PROMOTABLE => tc::TypeAttrs::PROMOTABLE as u16,
+            INTRINSIC => tc::TypeAttrs::INTRINSIC as u16,
+            TARGET_FEATURE => tc::TypeAttrs::TARGET_FEATURE as u16,
             COMPTIME => Self::CONST.0,
             DEPRECATED_SAFE_2024 => Self::DEPRECATED_SAFE_2024,
             super::internal_symbol::ATTR => Self::INTERNAL_SYMBOL,
+            _ if is_blaze_attr(path, "consumes") => Self::CONSUMES,
             _ => 0,
         };
+    }
+
+    /// Marked `#[blaze::consumes]`: its by-value parameters are not linear in its body.
+    pub fn consumes(self) -> bool {
+        self.0 & Self::CONSUMES != 0
     }
 
     fn of(v: &View<'_>) -> Result<Self, Why> {
@@ -1455,13 +1500,13 @@ impl FnQualifiers {
         Ok(qualifiers)
     }
 
-    pub(super) fn from_byte(byte: u8) -> Option<Self> {
-        let allowed = Self::CONST.0 | Self::ATTRS as u8 | Self::INTERNAL_SYMBOL | Self::RENAMED_INTERNAL | Self::WRITES_LIFETIMES | Self::DEPRECATED_SAFE_2024;
-        let valid_rename = byte & Self::RENAMED_INTERNAL == 0 || byte & Self::INTERNAL_SYMBOL != 0;
-        (byte & !allowed == 0 && valid_rename).then_some(Self(byte))
+    pub(super) fn from_bits(bits: u16) -> Option<Self> {
+        let allowed = Self::CONST.0 | Self::ATTRS as u16 | Self::INTERNAL_SYMBOL | Self::RENAMED_INTERNAL | Self::WRITES_LIFETIMES | Self::DEPRECATED_SAFE_2024 | Self::CONSUMES;
+        let valid_rename = bits & Self::RENAMED_INTERNAL == 0 || bits & Self::INTERNAL_SYMBOL != 0;
+        (bits & !allowed == 0 && valid_rename).then_some(Self(bits))
     }
 
-    pub(super) fn byte(self) -> u8 {
+    pub(super) fn bits(self) -> u16 {
         self.0
     }
 
@@ -1511,6 +1556,11 @@ pub struct FnHead<'n> {
     /// Opt-in checked complexity contract (`#[blaze::cost(...)]`), persisted in `K_FN` and
     /// exposed to `blaze-typeck` via `TypeAttrs::with_cost`.
     pub cost: tc::CostContract,
+    /// Its declared effect row (`#[blaze::pure]`, `#[blaze::expect(..)]`, `noalloc`, `nopanic`,
+    /// `nonblocking`), persisted in `K_FN` after `cost`: what the effect check holds the body
+    /// to (docs/v2/plan/design/effect-check.md). A head the front end makes with no text of
+    /// its own (a ctor, a synthesized default) is [`blaze_effects::ItemRow::Unmarked`].
+    pub effects: blaze_effects::ItemRow,
     /// `#[rustc_legacy_const_generics(i, ..)]`'s positions, as written: the call argument at
     /// each is the next own const generic argument (blaze-typeck rules/legacy_const.rs). Empty
     /// for every other fn.
@@ -1761,6 +1811,38 @@ pub enum RegionGap {
     /// The clauses', fields', header's or captures' columns refused (heads_regions.rs, piece
     /// L1b), by the language's error or a construct by name.
     Clauses(RegionsRefusal),
+    /// An associated type of a trait restored from a frozen head record whose regions could
+    /// not be laid here ([`Store::ensure_assoc_regions`]): the step's error.
+    Assoc(AssocRegionsFailed),
+}
+
+/// Why a restored trait's associated type has no regions ([`Store::ensure_assoc_regions`]):
+/// the error of the step that failed, filed as the type's [`RegionGap::Assoc`], never dropped.
+#[derive(Debug)]
+pub enum AssocRegionsFailed {
+    /// The trait's or the member's text did not lower, the trait's members did not list, or a
+    /// head a bound needs was not made.
+    Head(HeadError),
+    /// A written part (a generic, a bound, the marks, an interned type) did not build.
+    Built(Why),
+    /// The member's marks were not read.
+    Marks(super::item_site::MarksLost),
+    /// The member's key could not be made.
+    Key(KeyClash),
+    /// The trait's or the member's lifetime scope refused.
+    Scope(RegionsRefusal),
+    /// Still asking for heads after 16 rounds (rule 18).
+    Rounds,
+    /// Refused with its trait's failure, which is filed under the associated type `first`.
+    Trait { first: ItemKey },
+}
+
+/// One round of an associated type's regions ([`Store::ensure_assoc_regions`]).
+enum AssocRound {
+    /// Laid, or refused by the region walk (a soft gap, filed as made).
+    Made(Result<super::head_record::FiledRegions, RegionGap>),
+    /// A head to make before asking again.
+    Need(LibKey),
 }
 
 impl RegionGap {
@@ -2461,6 +2543,9 @@ impl RegionGap {
             },
             RegionGap::Record(_) => Unlaid::Form,
             RegionGap::Clauses(_) => Unlaid::Columns,
+            // The head (restored) is made and its regions are not: the kind a frozen cell's
+            // producer gap is told by (D148), its cause in this store's `region_gaps`.
+            RegionGap::Assoc(_) => Unlaid::NotMade,
         }
     }
 }
@@ -3283,7 +3368,7 @@ pub(super) fn own_generics<'n, S: NamesSource<'n>, P: Extend<(Name, u32)>, C: Ex
 fn ty_or_miss<'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId, text: &str, misses: &mut blaze_own::Vec<TypeMiss, Alloc<'static>>, sink: &mut RegionSink<'_>) -> Result<PTy, Why> {
     let mark = sink.mark();
     match b.ty_regions(tys, env, v, t, sink) {
-        Err(Why::Resolve(crate::resolve::ResolveError::Path(e), r)) => match TypeMiss::of(b.resolver.names, text, e, r) {
+        Err(Why::Resolve(crate::resolve::ResolveError::Path(e), r)) => match TypeMiss::of(b.resolver.names, text, e, r, tys.alloc()) {
             Some(miss) => {
                 misses.push(miss);
                 sink.reset(mark);
@@ -3929,7 +4014,7 @@ impl<'n> Store<'n> {
         site: Option<super::anon::HeadSite<'_>>,
         alloc: Alloc<'static>,
     ) -> blaze_own::String<Alloc<'static>> {
-        field_default_label_with_site(vi, j, ty_text, value_text, site, alloc)
+        field_default_name(vi, j, field_default_text(ty_text, value_text, site, alloc).as_str(), alloc)
     }
 
     fn record_default_member_name(
@@ -4048,6 +4133,7 @@ impl<'n> Store<'n> {
                 c_variadic: false,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                 cost: tc::CostContract::NONE,
+                effects: blaze_effects::ItemRow::Unmarked,
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
@@ -4215,6 +4301,7 @@ impl<'n> Store<'n> {
                 c_variadic: false,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(decl),
                 cost: tc::CostContract::NONE,
+                effects: blaze_effects::ItemRow::Unmarked,
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
@@ -4851,7 +4938,7 @@ impl<'n> Store<'n> {
                     ItemDetail::Mod { .. } => "a module",
                     ItemDetail::Use { .. } => "a `use`",
                     ItemDetail::ExternBlock { .. } => "an `extern` block",
-                    d => crate::front::detail_name(d),
+                    d => crate::front_words::detail_name(d),
                     },
                 };
                 return Err(HeadError::NotAHead(key, what));
@@ -5527,7 +5614,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(alloc);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let own = own_generics(&b, &mut self.tys, module, v, 1, &mut ps, &mut cs)?;
         let me = intern(&mut self.tys, PNode::Param(0))?;
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::Ty(me, None), self_assoc: &[], anon: &[], consts: &cs, body: None };
@@ -5564,7 +5651,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(a);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let generics = own_generics(&b, &mut self.tys, module, v, 0, &mut ps, &mut cs)?;
         // A free `type T;` with no type is an extern type (the Reference, "Type aliases": a
         // free alias without a type is an error, so the only accepted form is a foreign item:
@@ -5629,7 +5716,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(alloc);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let g = own_generics(&b, &mut self.tys, module, v, 0, &mut ps, &mut cs)?;
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &cs, body: None };
         let mut defaults = blaze_own::Vec::new_in(alloc);
@@ -5735,7 +5822,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(alloc);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let own = own_generics(&b, &mut self.tys, module, v, 1, &mut ps, &mut cs)?;
         // The trait's bounds are lowered after its head (they may name the trait): a default
         // written with `T::X` is refused as not yet readable, never as not found.
@@ -5789,9 +5876,17 @@ impl<'n> Store<'n> {
                         DynMember::Type
                     }
                     ItemDetail::Const { .. } => DynMember::Const,
-                    d => return Err(Why::Unsupported(crate::front::detail_name(d), whole)),
+                    d => return Err(Why::Unsupported(crate::front_words::detail_name(d), whole)),
                 };
-                let shape = super::dyn_ty::member(&b.resolver, module, self.sized, &self.pointers, b.marks, self.work_alloc(), kind, mv)?;
+                // The member's own marks, as `trait_members` reads its head by: a member is a
+                // slice of the text that wrote it (`written_by`'s expansion, or the trait's),
+                // never of the trait's text alone. objc2's `extern_protocol!` writes each
+                // method `where Self: $crate::__macro_helpers::Sized + $crate::Message` in the
+                // protocol's crate (objc2-metal's `MTLDevice`, objc2-foundation's
+                // `NSCopying`); read unmarked, `crate::__macro_helpers` was that crate's, named
+                // nothing, and the trait's head was refused (check-11, 2026-11-28).
+                let m_marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
+                let shape = super::dyn_ty::member(&b.resolver, module, self.sized, &self.pointers, m_marks, self.work_alloc(), kind, mv)?;
                 members.push(tc::dyn_compat::MemberFacts { name: Name::of(m.name), shape });
                 Ok(())
             })
@@ -5823,196 +5918,221 @@ impl<'n> Store<'n> {
     /// Lays and files region clauses for each associated type of a trait restored from a frozen
     /// head record (which stores `AssocSide::bounds` in `Store::preds` without `FiledRegions` for
     /// `AssocTyDef::item`). No-op if every associated type of `key` already has regions or a
-    /// recorded refusal.
+    /// recorded refusal. Every associated type it is asked for ends with its regions or a
+    /// refusal filed ([`RegionGap::Assoc`]): before, any failure on the way returned with
+    /// nothing filed, so a reader met "no head" and the cause was lost.
     pub fn ensure_assoc_regions<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey) {
         let ck = checker_of(key);
-        let needs_any = self.trait_defs.get(&ck).is_some_and(|def| {
-            def.assoc.iter().any(|a| {
-                self.regions.made(a.item).is_none()
-                    && self.regions.unread(a.item).why == tc::region_facts::UnreadWhy::NoHead
-            })
-        });
-        if !needs_any {
+        let alloc = self.tys.alloc();
+        let unfiled = |store: &Self, item: ItemKey| store.regions.made(item).is_none() && store.regions.unread(item).why == tc::region_facts::UnreadWhy::NoHead;
+        let mut needing: blaze_own::Vec<ItemKey, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        if let Some(def) = self.trait_defs.get(&ck) {
+            needing.extend(def.assoc.iter().map(|a| a.item).filter(|&item| unfiled(self, item)));
+        }
+        if needing.is_empty() {
             return;
         }
+        if let Err(failed) = self.lay_assoc_regions(names, keys, key) {
+            // The trait's own part failed: each associated type still unfiled is refused by
+            // it, the first with the error, the others naming the first.
+            let mut first = None;
+            let mut failed = Some(failed);
+            for &item in &needing {
+                if !unfiled(self, item) {
+                    continue;
+                }
+                let gap = match (failed.take(), first) {
+                    (Some(f), _) => f,
+                    (None, Some(first)) => AssocRegionsFailed::Trait { first },
+                    (None, None) => continue,
+                };
+                first.get_or_insert(item);
+                file_regions(self, item, Err(RegionGap::Assoc(gap)));
+            }
+        }
+    }
+
+    /// [`Store::ensure_assoc_regions`]'s work: the trait's generics, marks and bounds (`Err`:
+    /// the trait's part failed), then each associated type's regions or its own refusal, filed.
+    fn lay_assoc_regions<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey) -> Result<(), AssocRegionsFailed> {
+        let ck = checker_of(key);
         let mut lowered = None;
-        let Ok(frame) = self.lower_frame(names, key, &mut lowered) else { return };
+        let frame = self.lower_frame(names, key, &mut lowered).map_err(AssocRegionsFailed::Head)?;
         let module = frame.module;
         let v = frame.low.view();
         let alloc = self.tys.alloc();
+        let built = |e: lf::BadRow| AssocRegionsFailed::Built(Why::from(e));
         let mut ps: blaze_own::Vec<(Name, u32), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-        let mut own = 0u32;
-        if let Ok(rows) = v.rows(v.list(head::GENERICS)) {
-            let mut idx = 1u32;
-            for &n in rows {
-                match lf::GenericParam::decode(n) {
-                    Ok(lf::GenericParam::Lifetime { .. }) => {}
-                    Ok(lf::GenericParam::Type { name, .. }) | Ok(lf::GenericParam::Const { name, .. }) => {
-                        if let Ok(nm) = v.name(name) {
-                            ps.push((Name(nm), idx));
-                        }
-                        idx += 1;
-                    }
-                    Err(_) => return,
+        let mut idx = 1u32;
+        for &n in v.rows(v.list(head::GENERICS)).map_err(built)? {
+            match lf::GenericParam::decode(n).map_err(built)? {
+                lf::GenericParam::Lifetime { .. } => {}
+                lf::GenericParam::Type { name, .. } | lf::GenericParam::Const { name, .. } => {
+                    ps.push((Name(v.name(name).map_err(built)?), idx));
+                    idx += 1;
                 }
             }
-            own = idx.saturating_sub(1);
         }
+        let own = idx.saturating_sub(1);
         let mut cs: blaze_own::Vec<(u32, PTy), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         if let Some(existing) = self.maps.const_params.get(&key) {
             cs.extend_from_slice(existing);
         }
-        let Ok(marks) = self.marks(names, key, v.item()) else { return };
+        let marks = self.marks(names, key, v.item()).map_err(AssocRegionsFailed::Built)?;
         let trait_owner = Self::head_owner_item(names, key);
         let mut bounds: blaze_own::Vec<super::types::ParamBound, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let mut bound = false;
         for _ in 0..16u32 {
             bounds.clear();
             let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::Trait(key), self_assoc: &[], anon: &[], consts: &cs, body: None };
-            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner: trait_owner, owner_key: Some(checker_of(key)), expanded: None };
+            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner: trait_owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
             match b.param_bounds_in(&mut self.tys, &env, &v, 1, &mut bounds) {
-                Ok(()) => break,
-                Err(Why::Need(dep)) => {
-                    if self.ensure(names, keys, Want::Head(dep)).is_err() {
-                        return;
-                    }
+                Ok(()) => {
+                    bound = true;
+                    break;
                 }
-                Err(_) => return,
+                Err(Why::Need(dep)) => self.ensure(names, keys, Want::Head(dep)).map_err(AssocRegionsFailed::Head)?,
+                Err(why) => return Err(AssocRegionsFailed::Built(why)),
             }
         }
-        let Ok(scope) = Scope::item(&v, None, 0, alloc) else { return };
-        let Ok(mem_list) = members(names, key, alloc) else { return };
+        if !bound {
+            return Err(AssocRegionsFailed::Rounds);
+        }
+        let scope = Scope::item(&v, None, 0, alloc).map_err(AssocRegionsFailed::Scope)?;
+        let mem_list = members(names, key, alloc).map_err(AssocRegionsFailed::Head)?;
         for m in &mem_list {
             if !matches!(m.detail, ItemDetail::TypeAlias) {
                 continue;
             }
-            let Ok(item) = keys.member(ck, MemberKind::Type, m.name) else { continue };
+            let item = match keys.member(ck, MemberKind::Type, m.name) {
+                Ok(item) => item,
+                // No key to file under: the trait's def names the type's, so the refusal is
+                // filed there; a type the def does not name is the trait's failure.
+                Err(clash) => match self.trait_defs.get(&ck).and_then(|def| def.assoc.iter().find(|a| a.name == Name::of(m.name))).map(|a| a.item) {
+                    Some(item) => {
+                        file_regions(self, item, Err(RegionGap::Assoc(AssocRegionsFailed::Key(clash))));
+                        continue;
+                    }
+                    None => return Err(AssocRegionsFailed::Key(clash)),
+                },
+            };
             if self.regions.made(item).is_some() || self.regions.unread(item).why != tc::region_facts::UnreadWhy::NoHead {
                 continue;
             }
-            let Ok(low) = self.lower_alloc_in_context_here(names, key, m.text, blaze_lower::ItemContext::Trait, alloc) else { continue };
+            let refuse = |store: &Self, failed: AssocRegionsFailed| file_regions(store, item, Err(RegionGap::Assoc(failed)));
+            let low = match self.lower_alloc_in_context_here(names, key, m.text, blaze_lower::ItemContext::Trait, alloc) {
+                Ok(low) => low,
+                Err(e) => {
+                    refuse(self, AssocRegionsFailed::Head(e));
+                    continue;
+                }
+            };
             let mv = low.view();
+            // A member its `cfg` leaves out is no associated type: nothing to lay.
             if mv.cfg_out() {
                 continue;
             }
-            let Ok(m_marks) = super::item_site::member_marks(names, key, m.written_by, m.text) else { continue };
+            let m_marks = match super::item_site::member_marks(names, key, m.written_by, m.text) {
+                Ok(marks) => marks,
+                Err(lost) => {
+                    refuse(self, AssocRegionsFailed::Marks(lost));
+                    continue;
+                }
+            };
+            // `Some`: why this member's loop stopped without filing; `None` after the loop
+            // with nothing filed: the bound of rounds passed.
+            let mut failed: Option<AssocRegionsFailed> = None;
+            let mut filed = false;
             for _ in 0..16u32 {
-                let mut own_ps: blaze_own::Vec<(Name, u32), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-                own_ps.extend_from_slice(&ps);
-                let mut own_cs: blaze_own::Vec<(u32, PTy), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-                own_cs.extend_from_slice(&cs);
-                let mut of_type = 0u32;
-                let mut gen_need: Option<LibKey> = None;
-                let mut gen_err = false;
-                if let Ok(rows) = mv.rows(mv.list(head::GENERICS)) {
+                // One round: the regions made (or refused by the region walk, a soft gap), a
+                // head to make first, or this member's refusal.
+                let round = (|| -> Result<AssocRound, AssocRegionsFailed> {
+                    let built = |e: lf::BadRow| AssocRegionsFailed::Built(Why::from(e));
+                    let mut own_ps: blaze_own::Vec<(Name, u32), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+                    own_ps.extend_from_slice(&ps);
+                    let mut own_cs: blaze_own::Vec<(u32, PTy), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+                    own_cs.extend_from_slice(&cs);
                     let base = own + 1;
                     let mut idx = base;
                     let cenv = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                     let m_owner = Self::head_owner_member(m.lib, m.detail, m.text);
-                    let cb = Builder { resolver: Paths { names }, heads: &self.maps, marks: m_marks, owner: m_owner, owner_key: Some(checker_of(m.lib)), expanded: None };
-                    for &n in rows {
-                        match lf::GenericParam::decode(n) {
-                            Ok(lf::GenericParam::Lifetime { .. }) => {}
-                            Ok(lf::GenericParam::Type { name, .. }) => {
-                                if let Ok(nm) = mv.name(name) {
-                                    own_ps.push((Name(nm), idx));
-                                }
+                    let cb = Builder { resolver: Paths { names }, heads: &self.maps, marks: m_marks, owner: m_owner, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
+                    for &n in mv.rows(mv.list(head::GENERICS)).map_err(built)? {
+                        match lf::GenericParam::decode(n).map_err(built)? {
+                            lf::GenericParam::Lifetime { .. } => {}
+                            lf::GenericParam::Type { name, .. } => {
+                                own_ps.push((Name(mv.name(name).map_err(built)?), idx));
                                 idx += 1;
                             }
-                            Ok(lf::GenericParam::Const { name, ty, default: _ }) => {
-                                if let Ok(nm) = mv.name(name) {
-                                    own_ps.push((Name(nm), idx));
-                                }
+                            lf::GenericParam::Const { name, ty, default: _ } => {
+                                own_ps.push((Name(mv.name(name).map_err(built)?), idx));
                                 match cb.ty(&mut self.tys, &cenv, &mv, ty) {
                                     Ok(t) => own_cs.push((idx, t)),
-                                    Err(Why::Need(dep)) => {
-                                        gen_need = Some(dep);
-                                        break;
-                                    }
-                                    Err(_) => {
-                                        gen_err = true;
-                                        break;
-                                    }
+                                    Err(Why::Need(dep)) => return Ok(AssocRound::Need(dep)),
+                                    Err(why) => return Err(AssocRegionsFailed::Built(why)),
                                 }
                                 idx += 1;
                             }
-                            Err(_) => {
-                                gen_err = true;
-                                break;
-                            }
                         }
                     }
-                    of_type = idx.saturating_sub(base);
-                }
-                if let Some(dep) = gen_need {
-                    if self.ensure(names, keys, Want::Head(dep)).is_err() {
+                    // The trait's `Self` and parameters, then the type's own.
+                    let mut arg_nodes: blaze_own::Vec<PTy, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+                    for i in 0..idx {
+                        let n = if own_cs.iter().any(|(c, _)| *c == i) { PNode::ConstParam(i) } else { PNode::Param(i) };
+                        arg_nodes.push(intern(&mut self.tys, n).map_err(AssocRegionsFailed::Built)?);
+                    }
+                    let alias_args = intern_list(&mut self.tys, &arg_nodes).map_err(AssocRegionsFailed::Built)?;
+                    let alias = intern(&mut self.tys, PNode::Alias { trait_: ck, name: Name::of(m.name), args: alias_args }).map_err(AssocRegionsFailed::Built)?;
+                    let assoc_scope = Scope::item(&mv, Some(&scope), scope.params(), alloc).map_err(AssocRegionsFailed::Scope)?;
+                    let ap_scope = Scope::item(&mv, Some(&scope), scope.params(), alloc).map_err(AssocRegionsFailed::Scope)?;
+                    let mut ap = Preds::new_in(ap_scope);
+                    let own_env = Env { module, params: &own_ps, bounds: Bounds::Done(&bounds), self_: SelfTy::Trait(key), self_assoc: &[], anon: &[], consts: &own_cs, body: None };
+                    let b = Builder { resolver: Paths { names }, heads: &self.maps, marks: m_marks, owner: m_owner, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
+                    match b.assoc_ty_bounds(&mut self.tys, &own_env, &mv, alias, self.sized, &mut ap) {
+                        Ok(()) => {}
+                        Err(Why::Need(dep)) => return Ok(AssocRound::Need(dep)),
+                        Err(why) => return Err(AssocRegionsFailed::Built(why)),
+                    }
+                    let laid = match lay_listed(&b, &mut self.tys, &own_env, &mv, (&ap, &[]), SelfGiven::NONE, Captures::NONE, alloc) {
+                        Ok(l) => l,
+                        Err(Why::Need(dep)) => return Ok(AssocRound::Need(dep)),
+                        Err(why) => return Err(AssocRegionsFailed::Built(why)),
+                    };
+                    let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
+                    let pcount = assoc_scope.params();
+                    let mut ident: blaze_own::Vec<Region, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+                    for i in 0..pcount {
+                        ident.push(Region::Param(i));
+                    }
+                    let made = [(alias, &ident[..])];
+                    let cx = hreg::Cx { v: &mv, facts: &arity, written: &laid, scope: &assoc_scope, made: &made, alloc };
+                    let head = hreg::clause_regions(&cx, &mut self.tys, &ap, pcount, None).map_err(RegionGap::Clauses);
+                    let view = self.tys.view();
+                    Ok(AssocRound::Made(head.and_then(|h| super::head_record::FiledRegions::new(h, &arity, view, alloc).map_err(RegionGap::Record))))
+                })();
+                match round {
+                    Ok(AssocRound::Made(regions)) => {
+                        file_regions(self, item, regions);
+                        filed = true;
                         break;
                     }
-                    continue;
-                }
-                if gen_err {
-                    break;
-                }
-                let total = own + 1 + of_type;
-                let Ok(total_cap) = usize::try_from(total) else { break };
-                let mut arg_nodes: blaze_own::Vec<PTy, Alloc<'static>> = blaze_own::Vec::with_capacity_in(total_cap, alloc);
-                let mut intern_ok = true;
-                for i in 0..total {
-                    let n = if own_cs.iter().any(|(c, _)| *c == i) { PNode::ConstParam(i) } else { PNode::Param(i) };
-                    match intern(&mut self.tys, n) {
-                        Ok(t) => arg_nodes.push(t),
-                        Err(_) => {
-                            intern_ok = false;
+                    Ok(AssocRound::Need(dep)) => {
+                        if let Err(e) = self.ensure(names, keys, Want::Head(dep)) {
+                            failed = Some(AssocRegionsFailed::Head(e));
                             break;
                         }
                     }
-                }
-                if !intern_ok {
-                    break;
-                }
-                let Ok(alias_args) = intern_list(&mut self.tys, &arg_nodes) else { break };
-                let Ok(alias) = intern(&mut self.tys, PNode::Alias { trait_: ck, name: Name::of(m.name), args: alias_args }) else { break };
-                let Ok(assoc_scope) = Scope::item(&mv, Some(&scope), scope.params(), alloc) else { break };
-                let Ok(ap_scope) = Scope::item(&mv, Some(&scope), scope.params(), alloc) else { break };
-                let mut ap = Preds::new_in(ap_scope);
-                let own_env = Env { module, params: &own_ps, bounds: Bounds::Done(&bounds), self_: SelfTy::Trait(key), self_assoc: &[], anon: &[], consts: &own_cs, body: None };
-                let m_owner = Self::head_owner_member(m.lib, m.detail, m.text);
-                let b = Builder { resolver: Paths { names }, heads: &self.maps, marks: m_marks, owner: m_owner, owner_key: Some(checker_of(m.lib)), expanded: None };
-                match b.assoc_ty_bounds(&mut self.tys, &own_env, &mv, alias, self.sized, &mut ap) {
-                    Ok(()) => {
-                        let laid = match lay_listed(&b, &mut self.tys, &own_env, &mv, (&ap, &[]), SelfGiven::NONE, Captures::NONE, alloc) {
-                            Ok(l) => l,
-                            Err(Why::Need(dep)) => {
-                                if self.ensure(names, keys, Want::Head(dep)).is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            Err(_) => break,
-                        };
-                        let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
-                        let pcount = assoc_scope.params();
-                        let Ok(pcap) = usize::try_from(pcount) else { break };
-                        let mut ident: blaze_own::Vec<Region, Alloc<'static>> = blaze_own::Vec::with_capacity_in(pcap, alloc);
-                        for i in 0..pcount {
-                            ident.push(Region::Param(i));
-                        }
-                        let made = [(alias, &ident[..])];
-                        let cx = hreg::Cx { v: &mv, facts: &arity, written: &laid, scope: &assoc_scope, made: &made, alloc };
-                        let head = hreg::clause_regions(&cx, &mut self.tys, &ap, pcount, None).map_err(RegionGap::Clauses);
-                        let view = self.tys.view();
-                        let filed = head.and_then(|h| super::head_record::FiledRegions::new(h, &arity, view, alloc).map_err(RegionGap::Record));
-                        file_regions(self, item, filed);
+                    Err(f) => {
+                        failed = Some(f);
                         break;
                     }
-                    Err(Why::Need(dep)) => {
-                        if self.ensure(names, keys, Want::Head(dep)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
                 }
             }
+            if !filed {
+                refuse(self, failed.unwrap_or(AssocRegionsFailed::Rounds));
+            }
         }
+        Ok(())
     }
 
     /// A trait's predicates (its supertraits and where clauses on its generics, `Self` =
@@ -6031,7 +6151,7 @@ impl<'n> Store<'n> {
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::Trait(key), self_assoc: &[], anon: &[], consts: &cs, body: None };
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let mut bounds = blaze_own::Vec::new_in(alloc);
         b.param_bounds_in(&mut self.tys, &env, v, 1, &mut bounds)?;
         let env = Env { bounds: Bounds::Done(&bounds), ..env };
@@ -6213,7 +6333,7 @@ impl<'n> Store<'n> {
                         let item = keys.member(ck, MemberKind::Type, m.name).map_err(&why_key)?;
                         let marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
                         let owner = Self::head_owner_member(m.lib, m.detail, m.text);
-                        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m.lib)), expanded: None };
+                        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
                         let default = match mv.head_opt(head::TY) {
                             Some(t) => Some(b.ty(&mut self.tys, &env, mv, lf::TypeId(t))?),
                             None => None,
@@ -6281,7 +6401,7 @@ impl<'n> Store<'n> {
                         consts.push((Name::of(m.name), mk));
                         let marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
                         let owner = Self::head_owner_member(m.lib, m.detail, m.text);
-                        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m.lib)), expanded: None };
+                        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
                         let mut cp = Preds::new_in(scope.clone_in(alloc));
                         cp.inherit(&inherited);
                         let ra = self.tys.alloc();
@@ -6309,6 +6429,7 @@ impl<'n> Store<'n> {
                         let row = FnHead {
                             qualifiers: FnQualifiers::of(mv)?,
                             cost: tc::CostContract::NONE,
+                            effects: blaze_effects::ItemRow::Unmarked,
                             lib: key, text: m.text, text_prefix: None, text_inline: false, container: Some(ck), parent: own + 1, own: 0, declared: 0, self_param: false,
                             header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
                             module, params: exact_in(&ps, head_alloc), consts: exact_in(&cs, head_alloc), bounds: exact_in(&bounds, head_alloc), self_: env.self_, self_assoc: blaze_own::Vec::new_in(head_alloc),
@@ -6359,7 +6480,7 @@ impl<'n> Store<'n> {
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::Ty(self_ty, None), self_assoc: &[], anon: &[], consts: &cs, body: None };
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let mut bounds = blaze_own::Vec::new_in(alloc);
         b.param_bounds_in(&mut self.tys, &env, v, 0, &mut bounds)?;
         let env = Env { bounds: Bounds::Done(&bounds), ..env };
@@ -6435,14 +6556,17 @@ impl<'n> Store<'n> {
                     blaze_scope::expansion_origins::offset_in(owner_text, value_text).map(|offset| (owner_item, offset))
                 });
                 let site = located.and_then(|(owner_item, offset)| super::anon::head_site_of(names, owner_item, offset, value_text));
-                // Keyed by the ADT, the field's place, the default's text, and (when it calls a
-                // macro) its observable source site (rule 21: the text and site are its inputs).
-                let label = Self::field_default_member_name(vi, j, ty_text, value_text, site, alloc);
+                // The text holds the default's observable site when it calls a macro that reads
+                // it ([`field_default_text`]).
+                let src = field_default_text(ty_text, value_text, site, alloc);
+                let text: &'n str = self.locals.keep_text(src.as_str());
+                // Keyed by the ADT, the field's place and the default's text with its site
+                // (rule 21: the text and site are the value's inputs; the ADT's generics are its
+                // head's), by the one name a store filed from this head's record files too.
+                let label = field_default_name(vi, j, text, alloc);
                 let dk = keys
                     .member(ck, MemberKind::Anon, label.as_str())
                     .map_err(|c| Why::Program(format!("{c}").into_boxed_str(), r))?;
-                let src = field_default_decl(ty_text, value_text, alloc);
-                let text: &'n str = self.locals.keep_text(src.as_str());
                 let ty_prefix = "const _: ".len();
                 let val_prefix = ty_prefix + ty_text.len() + " = ".len();
                 super::anon::file_parts_marks(&mut self.anon_marks, dk, text, marks, &[(ty_prefix, ty_text), (val_prefix, value_text)], alloc)
@@ -6556,6 +6680,7 @@ impl<'n> Store<'n> {
                 text,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                 cost: tc::CostContract::NONE,
+                effects: blaze_effects::ItemRow::Unmarked,
                 text_prefix: None,
                 text_inline: true,
                 container: None,
@@ -6591,6 +6716,7 @@ impl<'n> Store<'n> {
         let mut capability = false;
         let mut handle = false;
         let mut sans_io = false;
+        let mut linear = LinearMarks::default();
         let coherence = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?.marks;
         let attrs = v.list(head::ATTRS);
         for (i, &n) in v.rows(attrs)?.iter().enumerate() {
@@ -6598,12 +6724,12 @@ impl<'n> Store<'n> {
             let path = v.text_at(a.path)?.trim();
             if path == "repr" {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
-                crate::front::repr_parts(v.text_at(a.args)?, &mut repr).map_err(|what| Why::Unsupported(what, r))?;
+                crate::front_words::repr_parts(v.text_at(a.args)?, &mut repr).map_err(|what| Why::Unsupported(what, r))?;
             }
             // `UnsafeCell` and `UnsafePinned` hide their field's niche (core/src/cell.rs: "the
             // niche of `T` is not visible", `UnsafeCell<NonZero<u8>>` has none) and are not
             // `Freeze`: what layout and a static's place read (layout.rs `interior_mut`).
-            if path == "lang" && matches!(crate::front::unquote(v.text_at(a.args)?), "unsafe_cell" | "unsafe_pinned") {
+            if path == "lang" && matches!(crate::front_words::unquote(v.text_at(a.args)?), "unsafe_cell" | "unsafe_pinned") {
                 repr.hide_niche = true;
             }
             if path.starts_with("rustc_layout_scalar_valid_range") {
@@ -6614,6 +6740,7 @@ impl<'n> Store<'n> {
             capability |= is_capability_attr(path);
             handle |= is_handle_attr(path);
             sans_io |= is_sans_io_attr(path);
+            linear.attribute(path);
         }
         sans_io |= names.in_sans_io_scope(key, module);
         let discrs = discriminants(&b, &mut self.tys, &env, v, repr, &written)?;
@@ -6622,7 +6749,7 @@ impl<'n> Store<'n> {
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.tys.alloc());
         let auto_copy = is_auto_copy_pub_view(names, key, module, kind, v)?;
         self.auto_copy_pub.insert(ck, auto_copy);
-        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, marks: coherence, lifetimes, field_regions });
+        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, linear, marks: coherence, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);
         Ok(())
     }
@@ -6729,7 +6856,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(alloc);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let generics = own_generics(&b, &mut self.tys, module, v, 0, &mut ps, &mut cs)?;
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &cs, body: None };
         // The self type FIRST, then the bounds with `Self` known: the Reference, "Paths",
@@ -6773,6 +6900,22 @@ impl<'n> Store<'n> {
             }
             None => (None, tc::ArgsAfterSelf::NONE, None),
         };
+        // linear.md rule 9: a `Copy` impl (written or derived) of a `#[blaze::linear]` or
+        // `#[blaze::must_handle]` type is refused at its definition: each read of a `Copy` value
+        // makes a second one, so nothing holds it to being ended once. The body check's
+        // `LinearKind::CopyMarked` stays as the backstop for a self type whose head is not made
+        // before this impl's.
+        if let Some(&(tk, _)) = written.as_ref()
+            && matches!(polarity, tc::ImplPolarity::Positive)
+            && let Ok(PNode::Adt(sk, _)) = self.tys.view().node(self_ty)
+            && self.adts.get(&sk).is_some_and(|row| row.linear.linear() || row.linear.must_handle())
+            && is_lang_item(names, tk, "copy")
+        {
+            return Err(Why::Program(
+                Box::from("`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type: each read of it makes a second value, so no check can hold it to being ended once; remove `Copy` (and a derived `Clone`, if nothing needs it) from the type (linear.md \"Copy\")"),
+                whole,
+            ));
+        }
         // The where clauses' and the members' `Self::X` read the impl's trait (types.rs
         // `SelfTy::Ty`); an inherent impl's (`written` `None`) names none (types.rs: "names no
         // associated type of the impl").
@@ -6871,7 +7014,7 @@ impl<'n> Store<'n> {
                         let t = mv.head_opt(head::TY).ok_or(Why::Unsupported("an associated type with no type", whole))?;
                         let marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
                         let owner = Self::head_owner_member(m.lib, m.detail, m.text);
-                        let mb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m.lib)), expanded: None };
+                        let mb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
                         let written_t = lf::TypeId(t);
                         let mut own_ps = blaze_own::Vec::new_in(alloc);
                         let mut own_cs = blaze_own::Vec::new_in(alloc);
@@ -6914,7 +7057,7 @@ impl<'n> Store<'n> {
                         let mk = keys.member(ck, MemberKind::Const, m.name).map_err(|c| Why::Program(format!("{c}").into_boxed_str(), whole))?;
                         const_texts.push((Name::of(m.name), mk, m.lib, m.detail, m.text, m.written_by));
                     }
-                    d => return Err(Why::Unsupported(crate::front::detail_name(d), whole)),
+                    d => return Err(Why::Unsupported(crate::front_words::detail_name(d), whole)),
                 }
                 Ok(())
             })
@@ -6923,7 +7066,7 @@ impl<'n> Store<'n> {
         self.put_parse_scratch(scratch);
         let env = Env { self_assoc: &assoc, ..env };
         let mut preds = Preds::new_in(scope.clone_in(alloc));
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(ck), expanded: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(ck), expanded: None, expanded_marks: None };
         b.predicates(&mut self.tys, &env, v, 0, None, self.sized, &mut preds)?;
         for (cond_key, head_owner, prefix) in Self::file_where_consts(names, &mut self.tys, &self.locals, &mut self.anon_marks, &self.fns, &self.preds, ck, key, owner, b.marks, module, v, &env, &bounds, generics, keys, &mut preds)? {
             self.locals.file_head_anon(cond_key, head_owner, None, &[], prefix);
@@ -6975,7 +7118,7 @@ impl<'n> Store<'n> {
                             let t = mv.head_opt(head::TY).ok_or(Why::Unsupported("an associated type with no type", whole))?;
                             let marks = super::item_site::member_marks(names, key, m_written_by, m_text).map_err(MarksLost::why)?;
                             let owner = Self::head_owner_member(m_lib, ItemDetail::TypeAlias, m_text);
-                            let mb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m_lib)), expanded: None };
+                            let mb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m_lib)), expanded: None, expanded_marks: None };
                             let written_t = lf::TypeId(t);
                             let mut own_lifetimes = false;
                             for &row in mv.rows(mv.list(head::GENERICS))? {
@@ -7108,7 +7251,7 @@ impl<'n> Store<'n> {
             let t = cv.head_opt(head::TY).ok_or(Why::Unsupported("an associated constant with no type", at))?;
             let marks = super::item_site::member_marks(names, key, written_by, text).map_err(MarksLost::why)?;
             let owner = Self::head_owner_member(member_lib, member_detail, text);
-            let cb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(member_lib)), expanded: None };
+            let cb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(member_lib)), expanded: None, expanded_marks: None };
             // An associated constant has no generics of its own: the impl's lifetimes.
             let mut cp = Preds::new_in(scope.clone_in(scope.alloc()));
             cp.inherit(clauses);
@@ -7128,6 +7271,7 @@ impl<'n> Store<'n> {
             let row = FnHead {
                 qualifiers: FnQualifiers::of(cv)?,
                 cost: tc::CostContract::NONE,
+                effects: blaze_effects::ItemRow::Unmarked,
                 lib: key, text, text_prefix: None, text_inline: false, container: Some(ck), parent: generics, own: 0, declared: 0, self_param: false,
                 header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
                 module: env.module, params: exact_in(env.params, head_alloc), consts: exact_in(env.consts, head_alloc), bounds: exact_in(bounds, head_alloc), self_: env.self_, self_assoc: exact_in(env.self_assoc, head_alloc),
@@ -7294,7 +7438,7 @@ impl<'n> Store<'n> {
             if !has_default && !has_spread {
                 continue;
             }
-            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(tag_owner), expanded: None };
+            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(tag_owner), expanded: None, expanded_marks: None };
             let mut merged: blaze_own::Vec<(&str, Name, DefaultEntry), Alloc<'_>> = blaze_own::Vec::with_capacity_in(rows.len(), alloc);
             let mut inherited_any = false;
             let mut spread_ok = true;
@@ -7419,6 +7563,7 @@ impl<'n> Store<'n> {
                     text,
                     qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                     cost: tc::CostContract::NONE,
+                    effects: blaze_effects::ItemRow::Unmarked,
                     text_prefix: None,
                     text_inline: true,
                     container: None,
@@ -7462,7 +7607,7 @@ impl<'n> Store<'n> {
             None => Self::head_owner_member(owner_lib, detail, text),
         };
         let declared = {
-            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(key), expanded: None };
+            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(key), expanded: None, expanded_marks: None };
             own_generics(&b, &mut self.tys, outer.module, v, parent, &mut ps, &mut cs)?
         };
         // Each `impl Trait` parameter type is one more own type parameter, after the declared
@@ -7509,7 +7654,7 @@ impl<'n> Store<'n> {
                 let r = v.site(v.type_range(t)?)?;
                 let ret_text = v.text_at(v.type_range(t)?)?;
                 let x = super::type_expand::expand_type_text(names, outer.module, ret_text, marks, r, alloc)?;
-                let mut macro_rets = Vec::new_in(Global);
+                let mut macro_rets = Vec::new_in(alloc);
                 x.impls(ret_text, r, &mut macro_rets)?;
                 rets.extend_from_slice(&macro_rets);
                 Some((ret_text, x))
@@ -7533,25 +7678,34 @@ impl<'n> Store<'n> {
             return Err(Why::Program("a fn's container's bounds were not lowered before the fn".into(), Range::new(0, 0)));
         };
         let mut bounds = exact_in(outer_bounds, alloc);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(key), expanded: None };
-        // The return type's builder: an expanded return type is a text of its own, read at the
-        // fn's module; the item's marks are not its tokens', while enclosing head ownership is
-        // carried through `ExpandedOwner` so item-declaring const blocks in the expansion resolve
-        // to the `blaze-scope` expansion block modules created under the direct head call.
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(key), expanded: None, expanded_marks: None };
+        // The return type's builder: keep `marks` strictly for `rv`'s non-expansion buffer
+        // (`ret_text` when expanded, which is inside `marks.text` for macro-written fns and
+        // unmarked for file items), and carry `exp_marks` over `x.view().expanded` in
+        // `expanded_marks` so non-expansion paths (`Option`, `Result`) never query the expansion
+        // buffer's column while constant expressions inside the expansion keep `$crate` marks.
+        // Enclosing head ownership is carried through `ExpandedOwner` so item-declaring const
+        // blocks in the expansion resolve to the `blaze-scope` expansion block modules created
+        // under the direct head call.
         let exp_marks = expanded.as_ref().and_then(|(_, x)| x.expansion_marks());
+        let ret_marks = match &expanded {
+            Some((ret_text, _)) => marks.filter(|m| blaze_scope::expansion_origins::offset_in(m.text, ret_text).is_some()),
+            None => marks,
+        };
         let ret_expanded = match (&expanded, owner) {
             (Some((ret_text, x)), Some((item, owner_text))) => blaze_scope::expansion_origins::offset_in(owner_text, ret_text).map(|base_offset| {
-                super::types::ExpandedOwner { item, owner_text, base_offset, view: x.view(), marks: exp_marks }
+                super::types::ExpandedOwner { item, owner_text, base_offset, view: x.view() }
             }),
             _ => None,
         };
         let rb = Builder {
             resolver: Paths { names },
             heads: &self.maps,
-            marks: if expanded.is_some() { exp_marks } else { marks },
+            marks: ret_marks,
             owner,
             owner_key: Some(key),
             expanded: ret_expanded,
+            expanded_marks: exp_marks,
         };
         // A LOCAL fn's, const's or static's signature stands in the block it is declared in
         // (the Reference, "Statements", "Item declarations": its scope is the block's), so a
@@ -7574,7 +7728,7 @@ impl<'n> Store<'n> {
         let has_own_bounds = !v.rows(v.list(head::GENERICS))?.is_empty() || !v.rows(v.list(head::WHERE))?.is_empty();
         if has_own_bounds {
             if says_misses {
-                let mut tmp_bounds = Vec::with_capacity_in(outer_bounds.len(), Global);
+                let mut tmp_bounds = Vec::with_capacity_in(outer_bounds.len(), alloc);
                 tmp_bounds.extend_from_slice(outer_bounds);
                 b.param_bounds_kept(&mut self.tys, &env, v, parent, &mut tmp_bounds, Some(&mut bound_misses))?;
                 if let Some(added) = tmp_bounds.get(outer_bounds.len()..) {
@@ -7919,7 +8073,7 @@ impl<'n> Store<'n> {
         bound_misses.sort_by_key(|m| (m.1.start, m.1.end));
         bound_misses.dedup_by_key(|m| (m.1.start, m.1.end));
         for &(e, at) in bound_misses.iter() {
-            let miss = TypeMiss::of_trait(names, text, e, at).ok_or(Why::Resolve(crate::resolve::ResolveError::Path(e), at))?;
+            let miss = TypeMiss::of_trait(names, text, e, at, alloc).ok_or(Why::Resolve(crate::resolve::ResolveError::Path(e), at))?;
             kept.push(miss.kept_as(MissOf::Trait));
         }
         kept.sort_by_key(|m| (m.at.start, m.at.end));
@@ -7945,6 +8099,9 @@ impl<'n> Store<'n> {
         let mut qualifiers = FnQualifiers::of_flags(flags).note_lifetimes(text);
         let mut cost = tc::CostContract::NONE;
         let mut saw_cost = false;
+        // Its declared effect row (effect-check.md, "Rows and marks"): a wrong form is kept as
+        // the error the effect check names, never as unmarked.
+        let mut effect_marks = blaze_effects::MarksReader::new();
         if container_const {
             qualifiers.0 |= FnQualifiers::CONST.0;
         }
@@ -7953,6 +8110,12 @@ impl<'n> Store<'n> {
             let a = v.attr(n)?;
             let path = v.text_at(a.path)?.trim();
             qualifiers.attribute(path);
+            let mark_args = match a.meta {
+                lf::AttrMeta::Path => blaze_effects::Args::None,
+                lf::AttrMeta::Tokens => blaze_effects::Args::Tokens(v.text_at(a.args)?),
+                lf::AttrMeta::KeyValue | lf::AttrMeta::Unsafe => blaze_effects::Args::Other,
+            };
+            effect_marks.read(path, mark_args);
             if path == "rustc_legacy_const_generics" {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
                 legacy_positions(v.text_at(a.args)?, r, &mut legacy_const_generics)?;
@@ -8113,6 +8276,7 @@ impl<'n> Store<'n> {
                 c_variadic,
                 qualifiers,
                 cost,
+                effects: effect_marks.finish(),
                 legacy_const_generics,
                 inputs,
                 output,
@@ -8193,7 +8357,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
         let (names, sized, frame) = world_of(app);
         let (w, key) = want(names);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         store.ensure(names, &mut keys, w).map_err(|e| format!("ensure: {e:?}"))?;
         if let Some(why) = store.fn_gaps.get(&key) {
             return Err(format!("{why:?}"));
@@ -8287,6 +8451,21 @@ pub fn p(q: fn(&u8) -> &u8) {}
         assert!(refused.contains("E0106"), "ORACLE: `h`'s refusal names E0106: {refused}");
         let (sig, _) = sig_of("pub fn h(x: &u8) -> &u8 { x }\n", free("h")).unwrap_or_else(|e| panic!("CONTROL: one input refused: {e}"));
         assert_eq!(sig, [Region::Param(0), Region::Param(0)], "CONTROL: one input's lifetime is the output's");
+    }
+
+    /// A `'static` inside a type alias's definition is no input lifetime of a signature that
+    /// names the alias (`harness::client::ordered`'s `&[SessionInfo]`): the one elided `&` is
+    /// the output's. Control: the same `'static` written in the signature itself is a second
+    /// input lifetime, E0106. Flips if `AliasSlot::Static` is laid `Slot::written` again.
+    #[test]
+    fn an_aliass_own_static_is_no_input_lifetime() {
+        const ALIAS: &str = "pub struct Foo<'a>(pub &'a u8);\npub type S = Foo<'static>;\npub fn h(x: &u8, s: S) -> &u8 { let _ = s; x }\n";
+        const DIRECT: &str = "pub struct Foo<'a>(pub &'a u8);\npub fn h(x: &u8, s: Foo<'static>) -> &u8 { let _ = s; x }\n";
+        if let Err(e) = sig_of(ALIAS, free("h")) {
+            panic!("ORACLE: an alias's own `'static` was counted as an input lifetime: {e}");
+        }
+        let refused = sig_of(DIRECT, free("h")).expect_err("CONTROL: a written `'static` beside an elided `&` was laid");
+        assert!(refused.contains("E0106"), "CONTROL: the refusal names E0106: {refused}");
     }
 
     /// Smart-pointer reference receivers (`self: &Arc<Self>`, `self: Pin<&mut Self>` — as in
@@ -8387,7 +8566,7 @@ impl<'x> S<'x> {
             }
             let (w, key) = found.expect("`S::g`'s cell");
             let mut store = Store::new(sized, frame, a());
-            let mut keys = Keys::new();
+            let mut keys = Keys::new_in(a());
             store.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure: {e:?}"));
             assert!(store.fn_gaps.get(&key).is_none(), "`g` refused: {:?}", store.fn_gaps.get(&key));
             (store, key)
@@ -8455,7 +8634,7 @@ pub trait Deserializer<'de> {
         };
         // A fresh store asked for the member first.
         let mut fresh = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         fresh.ensure(names, &mut keys, Want::Members(deserializer)).unwrap_or_else(|e| panic!("ensure the members: {e:?}"));
         let first = laid(&fresh).unwrap_or_else(|e| panic!("ORACLE: asked first, `deserialize_seq`'s regions: {e}"));
         // `self: Self` and `v: V` hold none; `V::Value`'s one is the bound's `'de`, the
@@ -8463,13 +8642,13 @@ pub trait Deserializer<'de> {
         assert_eq!(first, [Region::Param(0)], "ORACLE: `V::Value`'s one slot is `Visitor<'de>`'s `'de`");
         // `Visitor`'s head alone, as its own cell freezes it: its record.
         let mut own = Store::new(sized, frame, a());
-        let mut own_keys = Keys::new();
+        let mut own_keys = Keys::new_in(a());
         own.ensure(names, &mut own_keys, Want::Head(visitor)).unwrap_or_else(|e| panic!("ensure `Visitor`'s head: {e:?}"));
         let bytes = head_record::encode(head_record::from_store(&own, HeadAt::Trait(visitor)).unwrap_or_else(|e| panic!("from the store: {e}")), own.tys.view(), a())
             .unwrap_or_else(|e| panic!("encode: {e}"));
         // A store seeded with that record, then asked for the member.
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         let opened = head_record::decode(&bytes, None, &store.tys, a()).unwrap_or_else(|e| panic!("decode: {e}"));
         assert!(matches!(opened, Head::Trait { .. }), "`Visitor`'s record is not a trait's");
         store.file_heads(Want::Head(visitor), [(HeadAt::Trait(visitor), opened)]).unwrap_or_else(|e| panic!("file `Visitor`'s head: {e:?}"));
@@ -8480,7 +8659,7 @@ pub trait Deserializer<'de> {
         // CONTROL: the names answer no count for `Visitor`; a fresh store refuses the column.
         names.plant_no_lifetimes(visitor);
         let mut planted = Store::new(sized, frame, a());
-        let mut planted_keys = Keys::new();
+        let mut planted_keys = Keys::new_in(a());
         let refused = match planted.ensure(names, &mut planted_keys, Want::Members(deserializer)) {
             Ok(()) => laid(&planted).expect_err("CONTROL: with `Visitor`'s count unanswered the member's regions were laid"),
             Err(e) => format!("ensure the members: {e:?}"),
@@ -8550,7 +8729,7 @@ impl<'a> Dup for Named<'a> {
         names.plant_no_lifetimes(item(names, "Named"));
         let (w, key) = the_impl(names);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         let ensured = store.ensure(names, &mut keys, w);
         assert!(store.regions.made(key).is_none(), "CONTROL: with `Named`'s count unanswered `dup`'s column was laid ({ensured:?})");
         // The refusal is the count's: the member's own walk (`Counts`), or the impl's header
@@ -8634,7 +8813,7 @@ impl<T: ?Sized> Mutex<T> {
         let (names, sized, frame) = world_of(two);
         let (w, key) = the_lock(names);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         let ensured = store.ensure(names, &mut keys, w);
         assert!(store.regions.made(key).is_none(), "CONTROL: `MutexGuard<'_, '_, T>` was laid ({ensured:?})");
         let gap = store.region_gaps.get(&key).unwrap_or_else(|| panic!("CONTROL: no gap filed for `lock` ({ensured:?})"));
@@ -8676,7 +8855,7 @@ impl<T: AsULE> AsRef2<ZeroSlice<T>> for &[T::ULE] {}
         let lib = lib.expect("the impl's cell");
         let ck = checker_of(lib);
         let mut fresh = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         fresh.ensure(names, &mut keys, Want::Impl(lib)).unwrap_or_else(|e| panic!("ensure the impl: {e:?}"));
         fresh.make_lives(names, &keys, &[HeadAt::Impl(ck)]);
         let made = fresh.regions.made(ck).unwrap_or_else(|| panic!("ORACLE: the impl's regions were not made fresh: {:?}", fresh.region_gaps.get(&ck)));
@@ -8735,7 +8914,7 @@ pub fn p<'a>(x: &u8) -> impl Tr + '_ { loop {} }
         use blaze_typeck::PClause;
         let (names, sized, frame) = world_of(ELIDED_BOUNDS);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         // A fn's return opaques are numbered from 0, from 1 in an `async fn` (opaque 0 is its
         // future): `fn_head`'s `first`. These fns are not async.
         let opaque_of = |name: &str| -> (ItemKey, ItemKey) {
@@ -8792,7 +8971,7 @@ impl<T> r#return<T> {
 ";
         let (names, sized, frame) = world_of(RAW);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         let mut impls = 0;
         for w in cells(names).iter() {
             if let Want::Impl(k) = *w {
@@ -8832,7 +9011,7 @@ pub struct B;
 ";
         let (names, sized, frame) = world_of(SRC);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         for name in ["A", "B"] {
             let lib = item(names, name);
             store.ensure(names, &mut keys, Want::Adt(lib)).unwrap_or_else(|e| panic!("ensure `{name}`: {e:?}"));
@@ -8857,7 +9036,7 @@ pub struct B;
             let row = v.rows(v.list(head::PARAMS)).expect("params")[0];
             let p = lf::Param::decode(row).expect("param");
             let ty_id = p.ty.expect("param type");
-            let b = Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: None, expanded: None };
+            let b = Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: None, expanded: None, expanded_marks: None };
             b.ty(&mut store.tys, &env, &v, ty_id).unwrap_or_else(|e| panic!("Builder::ty `{sig_text}`: {e:?}"))
         };
 
@@ -8963,7 +9142,7 @@ pub fn use_named<'a>(a: NamedActor<'a>) -> &'a str { a.name }
         };
         let sized = Some(find("Sized"));
         let mut store = Store::new(sized, &frame, g);
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
 
         for name in ["Actor", "FlatActor", "Boss", "FlatBoss", "NamedActor"] {
             let lib = find(name);
@@ -9009,7 +9188,7 @@ pub fn use_named<'a>(a: NamedActor<'a>) -> &'a str { a.name }
     #[test]
     fn record_spread_defaults_and_nested_elision_end_to_end() {
         use crate::refusal::SourceFile;
-        use crate::run::{FrontChoice, NewFront, run_with};
+        use crate::run::{NewFront, run};
 
         const NEW: NewFront<'static> = NewFront {
             package: "ladder",
@@ -9040,7 +9219,7 @@ impl Copy for bool {}
             text.push_str(HEAD);
             text.push_str(body);
             let files = [SourceFile { path: "src/main.rs", text: text.as_str() }];
-            run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).map_err(|e| {
+            run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(alloc);
                 let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("{e}"));
                 msg
@@ -9218,7 +9397,7 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
         let solved = resolve_crates(&[input], Sysroot::default(), &Mem(SRC), &blaze_scope::task::Serial, bump)
             .unwrap_or_else(|e| panic!("resolve fixture: {e:?}"));
         let c = &solved.crates()[0];
-        let names_bytes = blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(c, g).expect("names record"), bump);
+        let names_bytes = blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(blaze_own::Arena::of(bump), c).expect("names record"), bump);
         let items_bytes = blaze_scope::resolve::aligned(&blaze_scope::items_record::encode(c, g).expect("items record"), bump);
         let load: &MissingExpansionsLoad<'_> = frame.alloc(MissingExpansionsLoad { names: names_bytes, items: items_bytes });
         let crate_keys: &[blaze_id::CrateItemKey] = frame.alloc_slice_copy(&[crate_key]);

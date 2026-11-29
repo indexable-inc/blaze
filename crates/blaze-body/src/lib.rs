@@ -17,9 +17,7 @@
 #![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-
-#[cfg(test)]
-extern crate std;
+#![deny(blaze::std_use)]
 
 pub mod body;
 pub mod build;

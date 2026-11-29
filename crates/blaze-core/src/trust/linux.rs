@@ -5,8 +5,8 @@
 //! distributions' standard bundles are read, the first that exists, then `/etc/ssl/certs` when
 //! none does. A place that is there but broken is an error, never passed over.
 
+use core::alloc::Allocator;
 use std::{
-    alloc::{Allocator, Global},
     ffi::OsStr,
     io::Read as _,
     os::unix::ffi::OsStrExt as _,
@@ -34,26 +34,28 @@ const MOST_ENTRIES: usize = 100_000;
 
 /// The roots of `places`, or of the standard places when neither is set.
 pub fn roots<A: Allocator + Clone>(places: Places<'_>, alloc: A) -> Result<Roots<A>, TrustError> {
-    let mut roots = Roots::new_in(alloc);
+    // The asker's allocator holds the roots and is the scratch of each file read.
+    let mut roots = Roots::new_in(alloc.clone());
+    let alloc = &alloc;
     let mut looked = Vec::new();
     let named = places.cert_file.is_some() || places.cert_dir.is_some();
     if named {
         if let Some(file) = places.cert_file {
             let path = PathBuf::from(file);
-            let why = read_file(&path, &mut roots);
+            let why = read_file(&path, &mut roots, alloc);
             looked.push(Looked { place: Place::File { path, from: Some("SSL_CERT_FILE") }, why });
         }
         if let Some(dirs) = places.cert_dir {
             for dir in dirs.as_bytes().split(|it| *it == b':').filter(|it| !it.is_empty()) {
                 let path = PathBuf::from(OsStr::from_bytes(dir));
-                let why = read_dir(&path, &mut roots);
+                let why = read_dir(&path, &mut roots, alloc);
                 looked.push(Looked { place: Place::Dir { path, from: Some("SSL_CERT_DIR") }, why });
             }
         }
     } else {
         for bundle in BUNDLES {
             let path = PathBuf::from(bundle);
-            let why = read_file(&path, &mut roots);
+            let why = read_file(&path, &mut roots, alloc);
             let found = !matches!(why, Why::Absent);
             looked.push(Looked { place: Place::File { path, from: None }, why });
             if found {
@@ -62,7 +64,7 @@ pub fn roots<A: Allocator + Clone>(places: Places<'_>, alloc: A) -> Result<Roots
         }
         if looked.iter().all(|it| it.why == Why::Absent) {
             let path = PathBuf::from(DIR);
-            let why = read_dir(&path, &mut roots);
+            let why = read_dir(&path, &mut roots, alloc);
             looked.push(Looked { place: Place::Dir { path, from: None }, why });
         }
     }
@@ -74,20 +76,30 @@ pub fn roots<A: Allocator + Clone>(places: Places<'_>, alloc: A) -> Result<Roots
     Ok(roots)
 }
 
-/// One bundle's certificates into `roots`.
-fn read_file<A: Allocator>(path: &Path, roots: &mut Roots<A>) -> Why {
+/// One bundle's certificates into `roots`, its text read into `scratch`.
+fn read_file<A: Allocator, S: Allocator>(path: &Path, roots: &mut Roots<A>, scratch: &S) -> Why {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Why::Absent,
         Err(e) => return Why::Unreadable(e.kind()),
     };
-    let mut text = Vec::new_in(Global);
-    match file.take(MOST_FILE + 1).read_to_end(&mut text) {
-        Ok(_) if text.len() as u64 > MOST_FILE => return Why::TooBig { len: text.len() as u64 },
-        Ok(_) => {}
-        Err(e) => return Why::Unreadable(e.kind()),
+    // `read_to_end`'s loop, into the scratch allocator's buffer (std's takes a global `Vec`):
+    // an interrupted read is asked again, as there.
+    let mut text = Vec::new_in(scratch);
+    let mut file = file.take(MOST_FILE + 1);
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => text.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Why::Unreadable(e.kind()),
+        }
     }
-    match pem::certificates(&text, roots, Global) {
+    if text.len() as u64 > MOST_FILE {
+        return Why::TooBig { len: text.len() as u64 };
+    }
+    match pem::certificates(&text, roots, scratch) {
         Ok(0) => Why::NoCertificate,
         Ok(n) => Why::Gave(n),
         Err(e) => Why::Pem(e),
@@ -97,13 +109,13 @@ fn read_file<A: Allocator>(path: &Path, roots: &mut Roots<A>) -> Why {
 /// Every PEM file of one directory into `roots`. Entries that are not regular files once
 /// links are followed (a dangling hash link) and files with no certificate are passed over,
 /// as OpenSSL does; a broken certificate is not.
-fn read_dir<A: Allocator>(path: &Path, roots: &mut Roots<A>) -> Why {
+fn read_dir<A: Allocator, S: Allocator>(path: &Path, roots: &mut Roots<A>, scratch: &S) -> Why {
     let entries = match std::fs::read_dir(path) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Why::Absent,
         Err(e) => return Why::Unreadable(e.kind()),
     };
-    let mut names = Vec::new_in(Global);
+    let mut names = Vec::new_in(scratch);
     for entry in entries {
         match entry {
             Ok(entry) => names.push(entry.path()),
@@ -120,7 +132,7 @@ fn read_dir<A: Allocator>(path: &Path, roots: &mut Roots<A>) -> Why {
         if !std::fs::metadata(name).is_ok_and(|it| it.is_file()) {
             continue;
         }
-        match read_file(name, roots) {
+        match read_file(name, roots, scratch) {
             Why::Gave(n) => gave += n,
             Why::NoCertificate | Why::Absent => {}
             other => return other,

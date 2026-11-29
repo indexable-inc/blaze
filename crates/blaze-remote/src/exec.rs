@@ -27,11 +27,13 @@
 //! action key 32, status u32 (0 made, 1 not an input, 2 failed), segments u32, log length u32,
 //! zero u32, cpu ns u64, peak bytes u64, then segments of 56 bytes (as a bundle's), the log,
 //! and for status 1 the record asked (36 bytes).
+//!
+//! Everything owned is in the allocator `'a` its caller names.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::collections::BTreeMap;
+use core::fmt;
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
@@ -40,6 +42,7 @@ use blaze_keyed::{
     kind::{ActionInputs, ActionResult, Kind, Tag, ToolId},
     store::StoreError,
 };
+use blaze_own::{Alloc, BTreeMap, Vec};
 
 use crate::{
     bundle::SEGMENTS_MOST,
@@ -58,14 +61,67 @@ pub const BATCH_MOST: u64 = 64 << 20;
 /// The most bytes an action's log may be.
 pub const LOG_MOST: usize = 1 << 20;
 
-/// An action as owned and sent: at most [`INPUTS_MOST`] inputs, by construction.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Sent {
-    pub made: RecordRef,
-    pub inputs: Bounded<RecordRef, INPUTS_MOST>,
+/// Why a batch or an outcome is refused: by its bound or its form.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExecRefused {
+    /// A batch of more actions than [`ACTIONS_MOST`].
+    TooManyActions,
+    /// A batch larger than [`BATCH_MOST`] encoded.
+    BatchTooLarge,
+    /// Not a batch of format 1.
+    NotABatch,
+    /// A batch or an outcome cut short.
+    CutShort,
+    /// An action of more inputs than [`INPUTS_MOST`] or than the batch holds.
+    TooManyInputs,
+    /// A batch with bytes past its last action.
+    BatchTrailing,
+    /// Not an outcome of format 1.
+    NotAnOutcome,
+    /// An outcome for another action than the one asked.
+    OtherAction,
+    /// An outcome past its bounds (its log, its segments, its reserved field).
+    OutcomePastBounds,
+    /// An outcome naming segments for an action that made nothing.
+    SegmentsForNothing,
+    /// An outcome naming a malformed segment.
+    MalformedSegment,
+    /// An outcome of an unknown status.
+    UnknownStatus(u32),
+    /// An outcome with bytes past its end.
+    OutcomeTrailing,
 }
 
-impl Sent {
+impl fmt::Display for ExecRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExecRefused::TooManyActions => f.write_str("a batch of more actions than a batch holds"),
+            ExecRefused::BatchTooLarge => f.write_str("a batch larger than a batch may be"),
+            ExecRefused::NotABatch => f.write_str("not a batch of format 1"),
+            ExecRefused::CutShort => f.write_str("a batch or an outcome cut short"),
+            ExecRefused::TooManyInputs => f.write_str("an action of more inputs than an action names or the batch holds"),
+            ExecRefused::BatchTrailing => f.write_str("a batch with bytes past its last action"),
+            ExecRefused::NotAnOutcome => f.write_str("not an outcome of format 1"),
+            ExecRefused::OtherAction => f.write_str("an outcome for another action"),
+            ExecRefused::OutcomePastBounds => f.write_str("an outcome past its bounds"),
+            ExecRefused::SegmentsForNothing => f.write_str("an outcome naming segments for an action that made nothing"),
+            ExecRefused::MalformedSegment => f.write_str("an outcome naming a malformed segment"),
+            ExecRefused::UnknownStatus(status) => write!(f, "an outcome of an unknown status {status}"),
+            ExecRefused::OutcomeTrailing => f.write_str("an outcome with bytes past its end"),
+        }
+    }
+}
+
+impl core::error::Error for ExecRefused {}
+
+/// An action as owned and sent: at most [`INPUTS_MOST`] inputs, by construction.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Sent<'a> {
+    pub made: RecordRef,
+    pub inputs: Bounded<RecordRef, INPUTS_MOST, Alloc<'a>>,
+}
+
+impl Sent<'_> {
     pub fn as_action(&self) -> Action<'_> {
         Action { made: self.made, inputs: &self.inputs }
     }
@@ -79,13 +135,13 @@ impl Sent {
 /// A batch: at most [`ACTIONS_MOST`] actions and [`BATCH_MOST`] bytes encoded. Made only by
 /// [`Batch::new`], so every batch that exists decodes back to itself.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Batch {
+pub struct Batch<'a> {
     namespace: Namespace,
     toolchain: ContentId,
-    actions: Vec<Sent>,
+    actions: Vec<Sent<'a>, Alloc<'a>>,
 }
 
-fn put_ref(out: &mut Vec<u8>, it: &RecordRef) {
+fn put_ref(out: &mut Vec<u8, Alloc<'_>>, it: &RecordRef) {
     out.extend_from_slice(&it.tag.0.to_le_bytes());
     out.extend_from_slice(&[0, 0]);
     out.extend_from_slice(&it.key.0);
@@ -96,15 +152,15 @@ fn ref_at(bytes: &[u8], at: usize) -> Option<RecordRef> {
     (field[2..4] == [0, 0]).then(|| RecordRef { tag: Tag(u16::from_le_bytes([field[0], field[1]])), key: id_at(field, 4) })
 }
 
-impl Batch {
+impl<'a> Batch<'a> {
     /// The batch, or why not: more actions than [`ACTIONS_MOST`] or more bytes encoded than
     /// [`BATCH_MOST`], the bounds its decoder holds it to.
-    pub fn new(namespace: Namespace, toolchain: ContentId, actions: Vec<Sent>) -> Result<Batch, &'static str> {
+    pub fn new(namespace: Namespace, toolchain: ContentId, actions: Vec<Sent<'a>, Alloc<'a>>) -> Result<Batch<'a>, ExecRefused> {
         if actions.len() > ACTIONS_MOST {
-            return Err("a batch of more actions than a batch holds");
+            return Err(ExecRefused::TooManyActions);
         }
         if 56 + actions.iter().map(Sent::wire_len).sum::<u64>() > BATCH_MOST {
-            return Err("a batch larger than a batch may be");
+            return Err(ExecRefused::BatchTooLarge);
         }
         Ok(Batch { namespace, toolchain, actions })
     }
@@ -117,12 +173,12 @@ impl Batch {
         self.toolchain
     }
 
-    pub fn actions(&self) -> &[Sent] {
+    pub fn actions(&self) -> &[Sent<'a>] {
         &self.actions
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+    pub fn encode<'o>(&self, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+        let mut out = Vec::with_capacity_in(56 + self.actions.iter().map(Sent::wire_len).sum::<u64>() as usize, alloc);
         out.extend_from_slice(b"BLRA");
         put_u32(&mut out, 1);
         put_u64(&mut out, self.namespace.0);
@@ -139,37 +195,37 @@ impl Batch {
         out
     }
 
-    /// The batch in `bytes`, within its bounds. Why not, as a fixed phrase.
-    pub fn decode(bytes: &[u8]) -> Result<Batch, &'static str> {
+    /// The batch in `bytes`, within its bounds, in `alloc`.
+    pub fn decode(bytes: &[u8], alloc: Alloc<'a>) -> Result<Batch<'a>, ExecRefused> {
         if bytes.len() as u64 > BATCH_MOST {
-            return Err("a batch larger than a batch may be");
+            return Err(ExecRefused::BatchTooLarge);
         }
         if bytes.len() < 56 || bytes[0..4] != *b"BLRA" || u32_at(bytes, 4) != 1 {
-            return Err("not a batch of format 1");
+            return Err(ExecRefused::NotABatch);
         }
         let count = u32_at(bytes, 48) as usize;
         if count > ACTIONS_MOST {
-            return Err("a batch of more actions than a batch holds");
+            return Err(ExecRefused::TooManyActions);
         }
         let mut at = 56;
-        let mut actions = Vec::with_capacity(count);
+        let mut actions = Vec::with_capacity_in(count, alloc);
         for _ in 0..count {
-            let made = ref_at(bytes, at).ok_or("a batch cut short")?;
-            let n = bytes.get(at + 36..at + 40).map(|it| u32_at(it, 0) as usize).ok_or("a batch cut short")?;
+            let made = ref_at(bytes, at).ok_or(ExecRefused::CutShort)?;
+            let n = bytes.get(at + 36..at + 40).map(|it| u32_at(it, 0) as usize).ok_or(ExecRefused::CutShort)?;
             if n > INPUTS_MOST || n > (bytes.len() - at - 40) / 36 {
-                return Err("an action of more inputs than an action names or the batch holds");
+                return Err(ExecRefused::TooManyInputs);
             }
             at += 40;
-            let mut inputs = Vec::with_capacity(n);
+            let mut inputs = Vec::with_capacity_in(n, alloc);
             for _ in 0..n {
-                inputs.push(ref_at(bytes, at).ok_or("a batch cut short")?);
+                inputs.push(ref_at(bytes, at).ok_or(ExecRefused::CutShort)?);
                 at += 36;
             }
-            let inputs = Bounded::new(inputs).map_err(|_| "an action of more inputs than an action names")?;
+            let inputs = Bounded::new(inputs).map_err(|_| ExecRefused::TooManyInputs)?;
             actions.push(Sent { made, inputs });
         }
         if at != bytes.len() {
-            return Err("a batch with bytes past its last action");
+            return Err(ExecRefused::BatchTrailing);
         }
         Batch::new(Namespace(u64_at(bytes, 8)), id_at(bytes, 16), actions)
     }
@@ -183,25 +239,25 @@ pub struct Usage {
 
 /// What became of one action.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Status {
+pub enum Status<'a> {
     /// Its records are in these segments.
-    Made(Bounded<SegmentRef, SEGMENTS_MOST>),
+    Made(Bounded<SegmentRef, SEGMENTS_MOST, Alloc<'a>>),
     NotAnInput(NotAnInput),
     Failed,
 }
 
 /// An action's outcome; every bounded field is bounded by its type, so it decodes back.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Outcome {
+pub struct Outcome<'a> {
     pub action: ContentId,
-    pub status: Status,
-    pub logs: Bounded<u8, LOG_MOST>,
+    pub status: Status<'a>,
+    pub logs: Bounded<u8, LOG_MOST, Alloc<'a>>,
     pub usage: Usage,
 }
 
-impl Outcome {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+impl<'a> Outcome<'a> {
+    pub fn encode<'o>(&self, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+        let mut out = Vec::new_in(alloc);
         out.extend_from_slice(b"BLRO");
         put_u32(&mut out, 1);
         out.extend_from_slice(&self.action.0);
@@ -226,101 +282,109 @@ impl Outcome {
         out
     }
 
-    /// The outcome in `bytes` for the action making `action`.
-    pub fn decode(bytes: &[u8], action: RecordRef) -> Result<Outcome, &'static str> {
+    /// The outcome in `bytes` for the action making `action`, in `alloc`.
+    pub fn decode(bytes: &[u8], action: RecordRef, alloc: Alloc<'a>) -> Result<Outcome<'a>, ExecRefused> {
         if bytes.len() < 72 || bytes[0..4] != *b"BLRO" || u32_at(bytes, 4) != 1 {
-            return Err("not an outcome of format 1");
+            return Err(ExecRefused::NotAnOutcome);
         }
         if id_at(bytes, 8) != action.key {
-            return Err("an outcome for another action");
+            return Err(ExecRefused::OtherAction);
         }
         let (status, segments, log) = (u32_at(bytes, 40), u32_at(bytes, 44) as usize, u32_at(bytes, 48) as usize);
         if log > LOG_MOST || segments > SEGMENTS_MOST || u32_at(bytes, 52) != 0 {
-            return Err("an outcome past its bounds");
+            return Err(ExecRefused::OutcomePastBounds);
         }
         if status != 0 && segments != 0 {
-            return Err("an outcome naming segments for an action that made nothing");
+            return Err(ExecRefused::SegmentsForNothing);
         }
         let mut at = 72;
-        let mut refs = Vec::with_capacity(segments);
+        let mut refs = Vec::with_capacity_in(segments, alloc);
         for _ in 0..segments {
-            let row = bytes.get(at..at + ROW).ok_or("an outcome cut short")?;
-            refs.push(SegmentRef::decode(row).map_err(|_| "an outcome naming a malformed segment")?);
+            let row = bytes.get(at..at + ROW).ok_or(ExecRefused::CutShort)?;
+            refs.push(SegmentRef::decode(row).map_err(|_| ExecRefused::MalformedSegment)?);
             at += ROW;
         }
-        let logs = bytes.get(at..at + log).ok_or("an outcome cut short")?.to_vec();
-        let logs = Bounded::new(logs).map_err(|_| "an outcome past its bounds")?;
+        let logs = Vec::from_slice_in(bytes.get(at..at + log).ok_or(ExecRefused::CutShort)?, alloc);
+        let logs = Bounded::new(logs).map_err(|_| ExecRefused::OutcomePastBounds)?;
         at += log;
-        let refs = Bounded::new(refs).map_err(|_| "an outcome past its bounds")?;
+        let refs = Bounded::new(refs).map_err(|_| ExecRefused::OutcomePastBounds)?;
         let status = match status {
             0 => Status::Made(refs),
             1 => {
-                let asked = ref_at(bytes, at).ok_or("an outcome cut short")?;
+                let asked = ref_at(bytes, at).ok_or(ExecRefused::CutShort)?;
                 at += 36;
                 Status::NotAnInput(NotAnInput { asked, action })
             }
             2 => Status::Failed,
-            _ => return Err("an outcome of an unknown status"),
+            other => return Err(ExecRefused::UnknownStatus(other)),
         };
         if at != bytes.len() {
-            return Err("an outcome with bytes past its end");
+            return Err(ExecRefused::OutcomeTrailing);
         }
         Ok(Outcome { action: action.key, status, logs, usage: Usage { cpu_ns: u64_at(bytes, 56), peak_bytes: u64_at(bytes, 64) } })
     }
 
     /// The outcome as the record the store files it under: of the core's `ActionResult` kind,
     /// keyed by `tool`, the record `sent` makes and its inputs; its bytes this outcome's
-    /// encoding. Filed once its segments are known (the outcome names them, so it is never in
-    /// the segment of the records it names).
-    pub fn record(&self, tool: ToolId, sent: &Sent) -> (RecordRef, Vec<u8>) {
+    /// encoding, in `alloc`. Filed once its segments are known (the outcome names them, so it is
+    /// never in the segment of the records it names).
+    pub fn record<'o>(&self, tool: ToolId, sent: &Sent<'_>, alloc: Alloc<'o>) -> (RecordRef, Vec<u8, Alloc<'o>>) {
         let key = <ActionResult as Kind>::key(&ActionInputs { tool, made: sent.made, inputs: &sent.inputs });
-        (RecordRef::of(&key), self.encode())
+        (RecordRef::of(&key), self.encode(alloc))
     }
 }
 
+/// The records a worker holds: each record's bytes by its reference.
+pub type Records<'a> = BTreeMap<RecordRef, Vec<u8, Alloc<'a>>, Alloc<'a>>;
+
 /// What a task reads: its action's inputs and nothing else.
-pub struct Inputs<'a> {
-    action: Action<'a>,
-    records: &'a BTreeMap<RecordRef, Vec<u8>>,
+pub struct Inputs<'r, 'a> {
+    action: Action<'r>,
+    records: &'r Records<'a>,
 }
 
-impl<'a> Inputs<'a> {
+impl<'r, 'a> Inputs<'r, 'a> {
     /// `records` must hold every input of `action`; it may hold more, never readable here.
-    pub fn new(action: Action<'a>, records: &'a BTreeMap<RecordRef, Vec<u8>>) -> Inputs<'a> {
+    pub fn new(action: Action<'r>, records: &'r Records<'a>) -> Inputs<'r, 'a> {
         Inputs { action, records }
     }
 
-    pub fn read(&self, asked: RecordRef) -> Result<&'a [u8], NotAnInput> {
+    pub fn read(&self, asked: RecordRef) -> Result<&'r [u8], NotAnInput> {
         let refused = NotAnInput { asked, action: self.action.made };
         if !self.action.inputs.contains(&asked) {
             return Err(refused);
         }
-        self.records.get(&asked).map(Vec::as_slice).ok_or(refused)
+        self.records.get(&asked).map(|it| it.as_slice()).ok_or(refused)
     }
 }
 
-/// A task: an action's records made from its inputs.
-pub type Task<'t> = &'t dyn Fn(&Inputs<'_>) -> Result<Vec<u8>, NotAnInput>;
+/// A task: an action's records made from its inputs, in the allocator it is handed.
+pub type Task<'t, 'a> = &'t dyn Fn(&Inputs<'_, 'a>, Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, NotAnInput>;
 
 /// Runs a batch's actions with `task`, each over its own inputs. Each record made is filed under
 /// its own kind and key (the action's `made`), all in one segment of the batch's namespace,
 /// written by the store's own writer. With the segment it answers an outcome per action, the
 /// segment's place left for the caller to fill once it is written. The same code a local run
 /// uses. Why not, as the store's writer says it.
-pub fn run(batch: &Batch, records: &BTreeMap<RecordRef, Vec<u8>>, task: Task<'_>) -> Result<(Vec<u8>, Vec<Outcome>), StoreError> {
-    let mut made = Vec::new();
-    let mut outcomes = Vec::with_capacity(batch.actions.len());
+///
+/// Only under `sign` or a test, as [`crate::segment::make`] it calls.
+#[cfg(any(feature = "sign", test))]
+pub fn run<'a>(batch: &Batch<'_>, records: &Records<'a>, task: Task<'_, 'a>, alloc: Alloc<'a>) -> Result<(Vec<u8, Alloc<'a>>, Vec<Outcome<'a>, Alloc<'a>>), StoreError> {
+    let mut made = Vec::with_capacity_in(batch.actions.len(), alloc);
+    let mut outcomes = Vec::with_capacity_in(batch.actions.len(), alloc);
     for sent in &batch.actions {
         let inputs = Inputs::new(sent.as_action(), records);
-        let status = match task(&inputs) {
+        let status = match task(&inputs, alloc) {
             Ok(bytes) => {
                 made.push((sent.made, bytes));
-                Status::Made(Bounded::empty())
+                Status::Made(Bounded::empty(alloc))
             }
             Err(not) => Status::NotAnInput(not),
         };
-        outcomes.push(Outcome { action: sent.made.key, status, logs: Bounded::empty(), usage: Usage::default() });
+        outcomes.push(Outcome { action: sent.made.key, status, logs: Bounded::empty(alloc), usage: Usage::default() });
     }
-    let segment = crate::segment::make(batch.namespace, &made)?;
-    Ok((segment, outcomes))
+    // blaze-cas's `seal_segment` writes a std vector (see `segment::make`); its bytes are copied
+    // into this crate's vector until it writes a blaze-own one.
+    let sealed = crate::segment::make(batch.namespace, &made, alloc)?;
+    Ok((Vec::from_slice_in(&sealed, alloc), outcomes))
 }

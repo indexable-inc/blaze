@@ -1,38 +1,56 @@
 //! Lints every `.rs` file under a directory item by item, as a driver will: each file outlined,
 //! the root linted with its items as holes, each item in the scope its parent's pass gave it.
 //! Prints the files, items and findings per rule and kind, the fixes there are, the time on one
-//! thread and on every core beside one lex of the same bytes (the floor), and the time to lint
+//! worker and on every worker beside one lex of the same bytes (the floor), and the time to lint
 //! again after one item changes (only the units whose key changed).
 //!
-//! `cargo run --release -p blaze-lint --example run -- crates`
+//! `run crates [dump]` (the example `run` of blaze-lint, built in release): the directory is
+//! beneath the folder it starts in (`root`, granted read and write; `.` is that folder itself);
+//! with a second argument, every finding is also written to that file beneath it.
 
-#![feature(allocator_api)]
+#![feature(allocator_api, macro_attr)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use core::num::{NonZeroU32, NonZeroUsize};
 
 use blaze_file_items::outline;
+use blaze_hash::{HashMap, HashSet};
 use blaze_lint::{Findings, Rule, RuleSet, Scope, Span, TestBits, Unit, Variants, lex_floor, lint_in};
-use blaze_own::Alloc;
+use blaze_own::{AString, AVec, Alloc, BTreeMap, CollectIn, SharedAlloc, format_in, format_into, vec_in};
 use blaze_surface::{Edition, ItemDetail, ItemIndex};
+use bstd::{
+    Cx,
+    args::Args,
+    clock::{Clock, Instant},
+    entry::Error,
+    fs::{Content, Dir, Durable, EntryKind, ReadWrite},
+    mem::Heap,
+    out::Out,
+    par::{self, Grain},
+    path::Path,
+    task::Class,
+};
+
+/// What the files are held in: the heap's handle that crosses threads, since every worker
+/// reads them.
+type Text = blaze_own::String<SharedAlloc<'static>>;
+type List<T> = blaze_own::Vec<T, SharedAlloc<'static>>;
 
 /// One unit of a file: its range, its children's ranges (item-relative), which units they are.
 struct UnitPlan {
     base: u32,
     end: u32,
-    holes: Vec<Span>,
-    children: Vec<usize>,
+    holes: List<Span>,
+    children: List<usize>,
 }
 
 struct File {
-    path: PathBuf,
-    parts: Vec<String>,
-    text: String,
-    units: Vec<UnitPlan>,
+    /// The file's path beneath the folder the program starts in: `parts` joined by `/`.
+    path: Text,
+    parts: List<Text>,
+    text: Text,
+    units: List<UnitPlan>,
     /// The out-of-line `mod name;` declarations: unit index and name.
-    mods: Vec<(usize, String)>,
+    mods: List<(usize, Text)>,
     bin_root: bool,
     build_script: bool,
     test: bool,
@@ -43,12 +61,25 @@ const TEST_FILES: [&str; 2] = ["tests.rs", "test.rs"];
 const BIN_DIRS: [&str; 2] = ["bin", "examples"];
 const ROOT_FILES: [&str; 4] = ["lib.rs", "main.rs", "mod.rs", "build.rs"];
 
-fn plan(path: PathBuf, parts: Vec<String>, text: String, heap: &'static blaze_own::Heap) -> File {
+/// `parts` joined by `/`.
+fn joined(parts: &[Text], shared: SharedAlloc<'static>) -> Text {
+    let mut path = Text::new_in(shared);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            path.push_str("/");
+        }
+        path.push_str(part);
+    }
+    path
+}
+
+fn plan(parts: List<Text>, text: Text, heap: Heap) -> File {
     let alloc = heap.alloc();
+    let shared = heap.shared();
     let lines = outline(&text, Edition::E2024, alloc);
     let items = lines.items();
-    let mut units = Vec::with_capacity(items.len() + 1);
-    let mut mods = Vec::new();
+    let mut units = List::with_capacity_in(items.len() + 1, shared);
+    let mut mods = List::new_in(shared);
     // Unit 0 is the root; unit `i + 1` is entry `i`.
     for at in 0..=items.len() {
         let (base, end, parent) = match at {
@@ -59,20 +90,20 @@ fn plan(path: PathBuf, parts: Vec<String>, text: String, heap: &'static blaze_ow
                     && let Some(name) = item.name
                 {
                     let name = &text[(item.range.start + name.start) as usize..(item.range.start + name.end) as usize];
-                    mods.push((at, name.trim_start_matches("r#").to_string()));
+                    mods.push((at, Text::from_str_in(name.trim_start_matches("r#"), shared)));
                 }
                 (item.range.start, item.range.end, Some(ItemIndex(at as u32 - 1)))
             }
         };
-        let mut holes = Vec::new();
-        let mut children = Vec::new();
+        let mut holes = List::new_in(shared);
+        let mut children = List::new_in(shared);
         for (index, child) in lines.children(parent) {
             holes.push(Span::new(child.range.start - base, child.range.end - base));
             children.push(index.at() + 1);
         }
         units.push(UnitPlan { base, end, holes, children });
     }
-    let name = parts.last().map_or("", String::as_str);
+    let name = parts.last().map_or("", Text::as_str);
     let dirs = &parts[..parts.len().saturating_sub(1)];
     let test = dirs.iter().any(|d| TEST_DIRS.contains(&d.as_str())) || TEST_FILES.contains(&name);
     let build_script = name == "build.rs" && dirs.last().is_some_and(|d| d != "src");
@@ -82,6 +113,7 @@ fn plan(path: PathBuf, parts: Vec<String>, text: String, heap: &'static blaze_ow
         [.., dir, _] => BIN_DIRS.contains(&dir.as_str()),
         _ => false,
     };
+    let path = joined(&parts, shared);
     File { path, parts, text, units, mods, bin_root, build_script, test }
 }
 
@@ -98,18 +130,18 @@ impl File {
         out: &mut Findings<'a>,
         alloc: Alloc<'a>,
         mut each: impl FnMut(usize, Scope, &Findings<'a>, blaze_lint::Run, blaze_lint::TestBits),
-    ) -> Vec<Scope> {
-        let mut scopes = vec![self.scope(); self.units.len()];
+    ) -> AVec<'a, Scope> {
+        let mut scopes = vec_in![alloc; self.scope(); self.units.len()];
         // `variant-count`'s fact of the file, gathered once (one lex where the file has `enum`).
         let variants = match rules.runs(Rule::VariantCount) {
-            true => Variants::gather(&self.text, alloc).unwrap_or_else(|error| panic!("{}: {error:?}", self.path.display())),
+            true => Variants::gather(&self.text, alloc).unwrap_or_else(|error| panic!("{}: {error:?}", self.path)),
             false => Variants::new_in(alloc),
         };
         for (at, unit) in self.units.iter().enumerate() {
             let input = Unit { text: &self.text[unit.base as usize..unit.end as usize], holes: &unit.holes, scope: scopes[at] };
             let linted = match lint_in(rules, &input, &variants, unit.base, alloc, out) {
                 Ok(linted) => linted,
-                Err(error) => panic!("{}: unit {at}: {error:?}", self.path.display()),
+                Err(error) => panic!("{}: unit {at}: {error:?}", self.path),
             };
             for (child, scope) in unit.children.iter().zip(linted.children.iter()) {
                 scopes[*child] = *scope;
@@ -120,109 +152,150 @@ impl File {
     }
 }
 
-fn module_files(parts: &[String], name: &str) -> [Vec<String>; 2] {
+/// The two files `mod name;` in the file at `parts` may be, as paths joined by `/`.
+fn module_files(parts: &[Text], name: &str, shared: SharedAlloc<'static>) -> [Text; 2] {
     let (file, dirs) = parts.split_last().map_or(("", &[][..]), |(f, d)| (f.as_str(), d));
-    let mut base: Vec<String> = dirs.to_vec();
+    let mut base = joined(dirs, shared);
     if !(ROOT_FILES.contains(&file) || dirs.last().is_some_and(|d| d == "bin")) {
-        base.push(file.trim_end_matches(".rs").to_string());
+        if !base.is_empty() {
+            base.push_str("/");
+        }
+        base.push_str(file.trim_end_matches(".rs"));
     }
-    let mut one = base.clone();
-    one.push(format!("{name}.rs"));
-    let mut two = base;
-    two.push(name.to_string());
-    two.push("mod.rs".to_string());
-    [one, two]
+    let sep = if base.is_empty() { "" } else { "/" };
+    [format_in!(shared, "{base}{sep}{name}.rs"), format_in!(shared, "{base}{sep}{name}/mod.rs")]
 }
 
-fn walk(root: &Path) -> Vec<(PathBuf, Vec<String>)> {
-    let mut out = Vec::new();
-    let start: Vec<String> = root.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    let mut todo = vec![(root.to_path_buf(), start)];
+/// Every `.rs` file beneath `start` (`None`: the folder `root` is itself), with its path's
+/// parts; folders named `target` are left out. Sorted by parts.
+fn walk(cx: &Cx, root: &Dir<ReadWrite>, start: Option<&Path>, shared: SharedAlloc<'static>) -> Result<List<List<Text>>, Error> {
+    let mut found = List::new_in(shared);
+    let first: List<Text> = match start {
+        Some(path) => path.as_str().split('/').map(|part| Text::from_str_in(part, shared)).collect_in(shared),
+        None => List::new_in(shared),
+    };
+    let mut todo = List::new_in(shared);
+    todo.push((start.cloned(), first));
     // Bounded: each directory is listed once; links are not followed.
     while let Some((dir, parts)) = todo.pop() {
-        let Ok(listed) = std::fs::read_dir(&dir) else { continue };
-        for entry in listed.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let mut sub = parts.clone();
-            sub.push(name.clone());
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            if is_dir && name != "target" {
-                todo.push((entry.path(), sub));
-            } else if !is_dir && name.ends_with(".rs") {
-                out.push((entry.path(), sub));
+        let listed = match &dir {
+            Some(path) => match root.entries(cx, path)? {
+                Some(listed) => listed,
+                None => continue,
+            },
+            None => root.own_entries(cx)?,
+        };
+        for i in 0..listed.len() {
+            let name = listed.name(i);
+            let mut sub = List::with_capacity_in(parts.len() + 1, shared);
+            for part in parts.iter() {
+                sub.push(Text::from_str_in(part, shared));
+            }
+            sub.push(Text::from_str_in(name, shared));
+            match listed.kind(i) {
+                EntryKind::Dir if name != "target" => todo.push((Some(listed.path(i)?), sub)),
+                EntryKind::File if name.ends_with(".rs") => found.push(sub),
+                _ => {}
             }
         }
     }
-    out.sort();
-    out
+    found.sort_unstable();
+    Ok(found)
 }
 
-/// Runs `work` over every file on `threads` threads taking files from one counter; best of 3.
-fn timed(files: &[File], threads: usize, work: &(dyn Fn(&File) -> usize + Sync)) -> (f64, usize) {
+/// `bytes` as text, as the driver reads a file: a byte that is not UTF-8 is U+FFFD, and a
+/// `\r\n` is `\n`.
+fn text_of(bytes: &[u8], shared: SharedAlloc<'static>) -> Text {
+    let mut text = Text::new_in(shared);
+    for chunk in bytes.utf8_chunks() {
+        for (i, line) in chunk.valid().split("\r\n").enumerate() {
+            if i > 0 {
+                text.push_str("\n");
+            }
+            text.push_str(line);
+        }
+        if !chunk.invalid().is_empty() {
+            text.push_str("\u{FFFD}");
+        }
+    }
+    text
+}
+
+/// Seconds from `from` to now on the monotonic clock.
+fn seconds_since(clock: &Clock, from: Instant) -> f64 {
+    clock.now().since(from).expect("the monotonic clock does not go back").as_secs_f64()
+}
+
+/// Runs `work` over every file, one file a task, on one worker (`one`) or on every worker of
+/// the scope; best of 3, and the sum of what `work` counted.
+fn timed(cx: &Cx, clock: &Clock, files: &[File], one: bool, work: &(dyn Fn(&File) -> usize + Sync)) -> Result<(f64, usize), Error> {
     let mut fastest = f64::MAX;
     let mut total = 0;
+    // One file a chunk, each chunk's task with a small frame: `work` allocates on the heap.
+    let grain = Grain::new(NonZeroUsize::MIN, 1 << 20);
     for _ in 0..3 {
-        let next = AtomicUsize::new(0);
-        let counted = AtomicUsize::new(0);
-        let start = Instant::now();
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    let mut mine = 0;
-                    while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        mine += work(file);
-                    }
-                    counted.fetch_add(mine, Ordering::Relaxed);
-                });
+        let start = clock.now();
+        let counted = cx.scope_with(|scope| {
+            if one {
+                scope.narrow_workers(NonZeroU32::MIN, Class::Foreground);
             }
-        });
-        fastest = fastest.min(start.elapsed().as_secs_f64());
-        total = counted.load(Ordering::Relaxed);
+            par::reduce(cx, scope, files, grain, || 0, |sum, chunk: &[File]| sum + chunk.iter().map(work).sum::<usize>(), |a, b| a + b)
+        })??;
+        fastest = fastest.min(seconds_since(clock, start));
+        total = counted;
     }
-    (fastest, total)
+    Ok((fastest, total))
 }
 
-fn lint_file(file: &File, heap: &'static blaze_own::Heap) -> usize {
+fn lint_file(file: &File, heap: Heap) -> usize {
     let alloc = heap.alloc();
     let mut out = Findings::new_in(alloc);
     file.lint_all(&RuleSet::ALL, &mut out, alloc, |_, _, _, _, _| {});
     out.list.len()
 }
 
-fn ms(seconds: f64) -> String {
-    format!("{:.1} ms", seconds * 1e3)
+/// `seconds` as milliseconds, for a line of `out`.
+struct Ms(f64);
+
+impl core::fmt::Display for Ms {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:.1} ms", self.0 * 1e3)
+    }
 }
 
-fn main() {
-    let heap = blaze_own::Heap::process();
-    let root = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "crates".to_string()));
-    let mut files: Vec<File> = walk(&root)
-        .into_iter()
-        .filter_map(|(path, parts)| {
-            let bytes = std::fs::read(&path).ok()?;
-            let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-            Some(plan(path, parts, text, heap))
-        })
-        .collect();
+#[bstd::main(root = dir("."))]
+fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWrite>) -> Result<(), Error> {
+    let alloc = heap.alloc();
+    let shared = heap.shared();
+    let start = args.get(1).unwrap_or("crates");
+    let start = if start == "." { None } else { Some(Path::new(start)?) };
+    let mut held = cx.bytes();
+    let mut files: AVec<'static, File> = AVec::new_in(alloc);
+    for parts in walk(cx, &root, start.as_ref(), shared)? {
+        held.clear();
+        let path = joined(&parts, shared);
+        root.read_all(cx, &Path::new(&path)?, &mut held)?;
+        files.push(plan(parts, text_of(held.as_slice(), shared), heap));
+    }
 
     // Which files are test code: a test path, or a module declared in test code (to a fixed
     // point, as the scripts' worklist does). No rule runs: only the test regions are read.
-    let index: HashMap<Vec<String>, usize> = files.iter().enumerate().map(|(i, f)| (f.parts.clone(), i)).collect();
+    let index: HashMap<Text, usize, Alloc<'static>> =
+        HashMap::from_iter_in(files.iter().enumerate().map(|(i, f)| (Text::from_str_in(&f.path, shared), i)), alloc);
     let none = RuleSet::only(&[]);
     for _round in 0..16 {
-        let mut marked = HashSet::new();
+        let mut marked: HashSet<usize, Alloc<'static>> = HashSet::new_in(alloc);
         for file in &files {
-            let alloc = heap.alloc();
-            let mut out = Findings::new_in(alloc);
-            let mut test_mods = HashSet::new();
-            file.lint_all(&none, &mut out, alloc, |at, scope, _, _, at_end| {
+            let mut found = Findings::new_in(alloc);
+            let mut test_mods: HashSet<usize, Alloc<'static>> = HashSet::new_in(alloc);
+            file.lint_all(&none, &mut found, alloc, |at, scope, _, _, at_end| {
                 if file.test || scope.test != TestBits::NONE || at_end != TestBits::NONE {
                     test_mods.insert(at);
                 }
             });
-            for (at, name) in &file.mods {
+            for (at, name) in file.mods.iter() {
                 if test_mods.contains(at) {
-                    for candidate in module_files(&file.parts, name) {
+                    for candidate in module_files(&file.parts, name, shared) {
                         if let Some(&i) = index.get(&candidate)
                             && !files[i].test
                         {
@@ -243,106 +316,95 @@ fn main() {
     // The findings, counted per rule and kind; the per-line counts are what the scripts count.
     // With a second argument, every finding is also written there as `rule kind file line` (the
     // line 1-based, as the scripts give it), to compare with them line by line.
-    let mut dump = std::env::args().nth(2).map(|_| String::new());
-    let mut per_kind: BTreeMap<(u16, &'static str, &'static str), (usize, HashSet<(usize, usize)>)> = BTreeMap::new();
+    let dump_to = args.get(2);
+    let mut dump = dump_to.map(|_| AString::new_in(alloc));
+    let mut per_kind: BTreeMap<(u16, &'static str, &'static str), (usize, HashSet<(usize, usize), Alloc<'static>>), Alloc<'static>> =
+        BTreeMap::new_in(alloc);
     let (mut units, mut fixes, mut bytes) = (0usize, 0usize, 0usize);
     for (number, file) in files.iter().enumerate() {
         bytes += file.text.len();
         units += file.units.len();
-        let alloc = heap.alloc();
-        let mut out = Findings::new_in(alloc);
-        file.lint_all(&RuleSet::ALL, &mut out, alloc, |at, _, out, run, _| {
+        let mut found = Findings::new_in(alloc);
+        file.lint_all(&RuleSet::ALL, &mut found, alloc, |at, _, found, run, _| {
             let base = file.units[at].base as usize;
-            for finding in &out.list[run.from as usize..run.to as usize] {
+            for finding in &found.list[run.from as usize..run.to as usize] {
                 let line = file.text[..base + finding.range.start as usize].matches('\n').count();
                 let rule = finding.rule();
-                let row = per_kind.entry((rule.id(), rule.name(), finding.template.kind())).or_default();
+                let row = per_kind.entry((rule.id(), rule.name(), finding.template.kind())).or_insert_with(|| (0, HashSet::new_in(alloc)));
                 row.0 += 1;
                 row.1.insert((number, line));
-                fixes += out.fixes_of(finding).len();
+                fixes += found.fixes_of(finding).len();
                 if let Some(dump) = &mut dump {
-                    dump.push_str(&format!("{} {} {} {}\n", rule.name(), finding.template.kind(), file.parts.join("/"), line + 1));
+                    format_into!(dump, "{} {} {} {}\n", rule.name(), finding.template.kind(), file.path, line + 1);
                 }
             }
         });
     }
-    if let (Some(dump), Some(to)) = (&dump, std::env::args().nth(2))
-        && let Err(error) = std::fs::write(&to, dump)
-    {
-        panic!("writing {to}: {error}");
+    if let (Some(dump), Some(to)) = (&dump, dump_to) {
+        root.publish(cx, &Path::new(to)?, Content::bytes(dump.as_bytes()), Durable::No)?;
     }
-    println!("files {}  items (units) {}  bytes {}", files.len(), units, bytes);
-    println!("findings per rule and kind (all, and distinct lines):");
-    let mut per_rule: BTreeMap<&str, usize> = BTreeMap::new();
-    for ((_, rule, kind), (all, lines)) in &per_kind {
-        println!("  {rule:<15} {kind:<18} {all:>6} {:>6}", lines.len());
+    out.line(cx, format_args!("files {}  items (units) {}  bytes {}", files.len(), units, bytes))?;
+    out.line(cx, "findings per rule and kind (all, and distinct lines):")?;
+    let mut per_rule: BTreeMap<&str, usize, Alloc<'static>> = BTreeMap::new_in(alloc);
+    for ((_, rule, kind), (all, lines)) in per_kind.iter() {
+        out.line(cx, format_args!("  {rule:<15} {kind:<18} {all:>6} {:>6}", lines.len()))?;
         *per_rule.entry(rule).or_default() += all;
     }
     for rule in Rule::ALL {
-        println!("  {:<15} total {:>6}", rule.name(), per_rule.get(rule.name()).copied().unwrap_or(0));
+        out.line(cx, format_args!("  {:<15} total {:>6}", rule.name(), per_rule.get(rule.name()).copied().unwrap_or(0)))?;
     }
-    println!("fixes available {fixes}");
+    out.line(cx, format_args!("fixes available {fixes}"))?;
 
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let (lex_one, tokens) = timed(&files, 1, &|f: &File| lex_floor(&f.text));
-    let (lint_one, found) = timed(&files, 1, &|f: &File| lint_file(f, heap));
-    let (lex_all, _) = timed(&files, cores, &|f: &File| lex_floor(&f.text));
-    let (lint_all, _) = timed(&files, cores, &|f: &File| lint_file(f, heap));
+    let workers = cx.workers();
+    let (lex_one, tokens) = timed(cx, &clock, &files, true, &|f: &File| lex_floor(&f.text))?;
+    let (lint_one, found) = timed(cx, &clock, &files, true, &|f: &File| lint_file(f, heap))?;
+    let (lex_all, _) = timed(cx, &clock, &files, false, &|f: &File| lex_floor(&f.text))?;
+    let (lint_all, _) = timed(cx, &clock, &files, false, &|f: &File| lint_file(f, heap))?;
     // The pass with no rule: the lex of every unit's own runs, the block and test tracking, the
     // children's scopes. What the rules add is the rest.
-    let (bare_one, _) = timed(&files, 1, &|f: &File| {
+    let (bare_one, _) = timed(cx, &clock, &files, true, &|f: &File| {
         let alloc = heap.alloc();
-        let mut out = Findings::new_in(alloc);
-        f.lint_all(&none, &mut out, alloc, |_, _, _, _, _| {});
+        let mut found = Findings::new_in(alloc);
+        f.lint_all(&none, &mut found, alloc, |_, _, _, _, _| {});
         0
-    });
-    println!("1 thread, no rule enabled: {}", ms(bare_one));
-    println!("tokens {tokens}  findings {found}");
-    println!(
-        "1 thread:  lint {}  lex (floor) {}  ratio {:.2}",
-        ms(lint_one),
-        ms(lex_one),
-        lint_one / lex_one
-    );
-    println!(
-        "{cores} threads: lint {}  lex (floor) {}  ratio {:.2}",
-        ms(lint_all),
-        ms(lex_all),
-        lint_all / lex_all
-    );
+    })?;
+    out.line(cx, format_args!("1 worker, no rule enabled: {}", Ms(bare_one)))?;
+    out.line(cx, format_args!("tokens {tokens}  findings {found}"))?;
+    out.line(cx, format_args!("1 worker:  lint {}  lex (floor) {}  ratio {:.2}", Ms(lint_one), Ms(lex_one), lint_one / lex_one))?;
+    out.line(cx, format_args!("{workers} workers: lint {}  lex (floor) {}  ratio {:.2}", Ms(lint_all), Ms(lex_all), lint_all / lex_all))?;
 
     // One edit: a statement added at the end of a leaf item in the middle of the largest file.
     // The file is outlined again; a unit is linted again only when its key (its bytes' hash and
     // its scope's key) is not one the first run kept.
     // (Vendored generated bindings are left out: one item per line, not the code people edit.)
     let Some(largest) = files.iter().filter(|f| !f.parts.iter().any(|p| p == "vendor")).max_by_key(|f| f.text.len()) else {
-        return;
+        return Ok(());
     };
-    let alloc = heap.alloc();
     let before = outline(&largest.text, Edition::E2024, alloc);
-    let mut kept: HashSet<(_, u64)> = HashSet::new();
-    let mut out = Findings::new_in(alloc);
-    let scopes = largest.lint_all(&RuleSet::ALL, &mut out, alloc, |_, _, _, _, _| {});
+    let mut kept: HashSet<(_, u128), Alloc<'static>> = HashSet::new_in(alloc);
+    let mut found = Findings::new_in(alloc);
+    let scopes = largest.lint_all(&RuleSet::ALL, &mut found, alloc, |_, _, _, _, _| {});
     for (at, item) in before.items().iter().enumerate() {
         kept.insert((item.hash, scopes[at + 1].key()));
     }
-    let leaves: Vec<usize> = (1..largest.units.len())
+    let leaves: AVec<'static, usize> = (1..largest.units.len())
         .filter(|u| largest.units[*u].children.is_empty() && largest.text[..largest.units[*u].end as usize].ends_with('}'))
-        .collect();
-    let Some(&target) = leaves.get(leaves.len() / 2) else { return };
+        .collect_in(alloc);
+    let Some(&target) = leaves.get(leaves.len() / 2) else { return Ok(()) };
     let at = largest.units[target].end as usize - 1;
-    let edited = format!("{}    let edit = x.clone();\n{}", &largest.text[..at], &largest.text[at..]);
-    let start = Instant::now();
-    let after = plan(largest.path.clone(), largest.parts.clone(), edited, heap);
-    let outlined = start.elapsed().as_secs_f64();
+    let edited = format_in!(shared, "{}    let edit = x.clone();\n{}", &largest.text[..at], &largest.text[at..]);
+    let start = clock.now();
+    let parts: List<Text> = largest.parts.iter().map(|p| Text::from_str_in(p, shared)).collect_in(shared);
+    let after = plan(parts, edited, heap);
+    let outlined = seconds_since(&clock, start);
     let new_outline = outline(&after.text, Edition::E2024, alloc);
-    let hashes: Vec<_> = new_outline.items().iter().map(|item| item.hash).collect();
-    let mut out = Findings::new_in(alloc);
+    let hashes: AVec<'static, _> = new_outline.items().iter().map(|item| item.hash).collect_in(alloc);
+    let mut found = Findings::new_in(alloc);
     // The edit adds no item, so unit `u` is the same entry before and after: a hit's children
     // start from the scopes the first run gave them, and a linted parent overwrites them.
     let mut scopes = scopes;
     let mut relinted = 0;
-    let start = Instant::now();
+    let start = clock.now();
     // The file's `variant-count` fact is gathered again: an edit's cost includes it.
     let variants = Variants::gather(&after.text, alloc).unwrap_or_else(|error| panic!("{error:?}"));
     for (u, unit) in after.units.iter().enumerate() {
@@ -352,7 +414,7 @@ fn main() {
         }
         relinted += 1;
         let input = Unit { text: &after.text[unit.base as usize..unit.end as usize], holes: &unit.holes, scope: scopes[u] };
-        match lint_in(&RuleSet::ALL, &input, &variants, unit.base, alloc, &mut out) {
+        match lint_in(&RuleSet::ALL, &input, &variants, unit.base, alloc, &mut found) {
             Ok(linted) => {
                 for (child, scope) in unit.children.iter().zip(linted.children.iter()) {
                     scopes[*child] = *scope;
@@ -361,15 +423,19 @@ fn main() {
             Err(error) => panic!("{error:?}"),
         }
     }
-    let relint = start.elapsed().as_secs_f64();
-    println!(
-        "one edit in {} ({} units): outline again {}, lint {} of {} units again in {:.1} us, findings now {}",
-        largest.path.display(),
-        largest.units.len(),
-        ms(outlined),
-        relinted,
-        after.units.len(),
-        relint * 1e6,
-        out.list.len()
-    );
+    let relint = seconds_since(&clock, start);
+    out.line(
+        cx,
+        format_args!(
+            "one edit in {} ({} units): outline again {}, lint {} of {} units again in {:.1} us, findings now {}",
+            largest.path,
+            largest.units.len(),
+            Ms(outlined),
+            relinted,
+            after.units.len(),
+            relint * 1e6,
+            found.list.len()
+        ),
+    )?;
+    Ok(())
 }

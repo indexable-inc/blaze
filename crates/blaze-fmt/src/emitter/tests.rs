@@ -9,7 +9,7 @@ fn config(mode: EmitMode) -> Config {
     config
 }
 
-fn emit(emitter: &mut Emitter, original: &str, formatted: &str) -> (EmitterResult, String) {
+fn emit(emitter: &mut Emitter<'_>, original: &str, formatted: &str) -> (EmitterResult, String) {
     let filename = FileName::Real(PathBuf::from("/blaze-fmt-emitter-test/a.rs"));
     let mut out = Vec::new();
     emitter.emit_header(&mut out).unwrap();
@@ -29,7 +29,7 @@ fn emit(emitter: &mut Emitter, original: &str, formatted: &str) -> (EmitterResul
 
 #[test]
 fn files_unchanged_writes_nothing() {
-    let mut emitter = Emitter::new(&config(EmitMode::Files));
+    let mut emitter = Emitter::new(&config(EmitMode::Files), blaze_own::testing::heap().alloc());
     assert!(matches!(emitter, Emitter::Files(_)));
     let (result, out) = emit(&mut emitter, "fn f() {}\n", "fn f() {}\n");
     assert!(!result.has_diff);
@@ -40,7 +40,7 @@ fn files_unchanged_writes_nothing() {
 fn files_with_backup_unchanged_writes_nothing() {
     let mut config = config(EmitMode::Files);
     config.set().make_backup(true);
-    let mut emitter = Emitter::new(&config);
+    let mut emitter = Emitter::new(&config, blaze_own::testing::heap().alloc());
     assert!(matches!(emitter, Emitter::FilesWithBackup(_)));
     let (result, out) = emit(&mut emitter, "fn f() {}\n", "fn f() {}\n");
     assert!(!result.has_diff);
@@ -52,7 +52,7 @@ fn stdout_and_coverage_print_the_text() {
     for mode in [EmitMode::Stdout, EmitMode::Coverage] {
         let mut config = config(mode);
         config.set().verbose(Verbosity::Quiet);
-        let mut emitter = Emitter::new(&config);
+        let mut emitter = Emitter::new(&config, blaze_own::testing::heap().alloc());
         assert!(matches!(emitter, Emitter::Stdout(_)));
         let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
         assert!(!result.has_diff);
@@ -62,17 +62,32 @@ fn stdout_and_coverage_print_the_text() {
 
 #[test]
 fn json_collects_until_the_footer() {
-    let mut emitter = Emitter::new(&config(EmitMode::Json));
+    let mut emitter = Emitter::new(&config(EmitMode::Json), blaze_own::testing::heap().alloc());
     assert!(matches!(emitter, Emitter::Json(_)));
     let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
     assert!(result.has_diff);
-    assert!(out.starts_with(r#"[{"name":"/blaze-fmt-emitter-test/a.rs","mismatches":[{"#));
-    assert!(out.ends_with("}]\n"));
+    // Byte for byte rustfmt's (serde_json's) output: keys in declaration order, no blanks,
+    // newlines in strings as `\n`.
+    let expected = concat!(
+        r#"[{"name":"/blaze-fmt-emitter-test/a.rs","mismatches":[{"original_begin_line":1,"#,
+        r#""original_end_line":1,"expected_begin_line":1,"expected_end_line":1,"#,
+        r#""original":"fn f(){}\n","expected":"fn f() {}\n"}]}]"#,
+        "\n",
+    );
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn json_of_no_mismatch_is_an_empty_list() {
+    let mut emitter = Emitter::new(&config(EmitMode::Json), blaze_own::testing::heap().alloc());
+    let (result, out) = emit(&mut emitter, "fn f() {}\n", "fn f() {}\n");
+    assert!(!result.has_diff);
+    assert_eq!(out, "[]\n");
 }
 
 #[test]
 fn modified_lines_reports_the_change() {
-    let mut emitter = Emitter::new(&config(EmitMode::ModifiedLines));
+    let mut emitter = Emitter::new(&config(EmitMode::ModifiedLines), blaze_own::testing::heap().alloc());
     assert!(matches!(emitter, Emitter::ModifiedLines(_)));
     let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
     assert!(result.has_diff);
@@ -81,7 +96,7 @@ fn modified_lines_reports_the_change() {
 
 #[test]
 fn checkstyle_wraps_in_header_and_footer() {
-    let mut emitter = Emitter::new(&config(EmitMode::Checkstyle));
+    let mut emitter = Emitter::new(&config(EmitMode::Checkstyle), blaze_own::testing::heap().alloc());
     assert!(matches!(emitter, Emitter::Checkstyle(_)));
     let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
     assert!(!result.has_diff);
@@ -95,7 +110,7 @@ fn checkstyle_wraps_in_header_and_footer() {
 fn diff_names_the_misformatted_file() {
     let mut config = config(EmitMode::Diff);
     config.set().print_misformatted_file_names(true);
-    let mut emitter = Emitter::new(&config);
+    let mut emitter = Emitter::new(&config, blaze_own::testing::heap().alloc());
     assert!(matches!(emitter, Emitter::Diff(_)));
     let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
     assert!(result.has_diff);

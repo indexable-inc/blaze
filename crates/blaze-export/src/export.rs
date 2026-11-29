@@ -49,10 +49,6 @@ pub struct Exported {
     pub panics: Panics,
 }
 
-fn hex(f: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
-    bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
-}
-
 impl Exported {
     /// The lines `blaze export` prints, each ending in a newline. The tier line never claims a
     /// tier the records were not made at.
@@ -77,9 +73,7 @@ impl Exported {
         match self.profile {
             None => writeln!(f, "profile: none; functions in call-graph order from the entry")?,
             Some(digest) => {
-                write!(f, "profile: ")?;
-                hex(f, &digest[..6])?;
-                writeln!(f, "; its hot functions first")?;
+                writeln!(f, "profile: {}; its hot functions first", blaze_hex::Hex(&digest[..6]))?;
             }
         }
         let form = match self.platform {
@@ -87,9 +81,13 @@ impl Exported {
             Platform::LinuxArm64 => "ELF for arm64 Linux",
             Platform::Wasm64 => "WebAssembly memory64 for Wasmtime 64 (blaze_host_v1)",
         };
-        write!(f, "wrote {} bytes ({form}), {} C names bound at start, identity ", self.len, self.imports)?;
-        hex(f, &self.identity)?;
-        writeln!(f)
+        writeln!(
+            f,
+            "wrote {} bytes ({form}), {} C names bound at start, identity {}",
+            self.len,
+            self.imports,
+            blaze_hex::Hex(&self.identity)
+        )
     }
 }
 

@@ -31,6 +31,8 @@
 //!   from a [`Seed`] made by its spawner (std.md, "A `Seed`"): what of a context may cross,
 //!   grown into the task's `Cx` on the thread that runs it.
 
+#![blaze::bound_root = "the task's context: a task's lazy frame and a `Cx::scratch` frame are roots made at the size the task's scheduler or its caller names, the bound each allocation of the task is a share of"]
+
 use alloc::{rc::Rc, sync::Arc};
 use core::{
     cell::{Cell, OnceCell},
@@ -975,7 +977,14 @@ impl Cx {
                 return Err(stopped);
             }
             match io.take_or_poll(tag, deadline) {
-                Ok(done) => return Ok(done),
+                // A completion this poll made is a resume like any other: the placement is
+                // updated (and, under the plant, moved) before the task goes on. Returning
+                // before `resumed` (84f2a75157) left a timer's wait unseen by it, so
+                // tests::placement's control never saw a task move.
+                Ok(done) => {
+                    self.resumed();
+                    return Ok(done);
+                }
                 Err(0) => idle += 1,
                 Err(_) => idle = 0,
             }
@@ -1163,6 +1172,21 @@ impl Cx {
     #[blaze::nonblocking]
     pub(crate) fn here(&self) -> Here {
         self.placed().here
+    }
+
+    /// Which worker of its pool this context's task runs on, which it keeps to its end (std.md,
+    /// "Layouts"); [`crate::task::PoolWorker::thread_name`] is its thread's name. Off the pool
+    /// (the entry's thread, an `Inline` root and what is under it, a joiner that runs a task
+    /// itself) it is [`crate::task::NotAWorker::Outside`] naming the span, never a made-up
+    /// index. Free: one read of the task's placement.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn worker_id(&self) -> Result<crate::task::PoolWorker, crate::task::NotAWorker> {
+        match self.here() {
+            Here::Worker(at) => Ok(crate::task::PoolWorker::new(at)),
+            Here::Outside => Err(crate::task::NotAWorker::Outside { span: self.span }),
+        }
     }
 
     /// How many workers its scopes run tasks on: the pool's count, one under `Inline`. What a

@@ -1139,7 +1139,7 @@ impl App {
     pub(in crate::app) fn genui_pointer_down(&mut self, clicks: isize) -> bool {
         let w = self.world.world_ref();
         let Some(h) = w.entity_named(APP).target(Hovered::id(), 0) else { return false };
-        let spec = std::iter::successors(Some(h), |n| n.parent()).take(4).find_map(Spec::of);
+        let spec = core::iter::successors(Some(h), |n| n.parent()).take(4).find_map(Spec::of);
         let Some(spec) = spec.filter(|s| s.k.typed()) else { return false };
         self.genui_begin(&spec);
         let unit = Unit::of_clicks(clicks);
@@ -1282,7 +1282,7 @@ impl App {
                 && let Some(sel) = live.open
             {
                 let inside = hovered.is_some_and(|h| {
-                    std::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(8).any(|n| *n.id() == sel)
+                    core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(8).any(|n| *n.id() == sel)
                 });
                 if !inside {
                     live.open = None;
@@ -1293,7 +1293,7 @@ impl App {
             prune(w, &mut live);
             if went_down {
                 let inside = |el: u64| {
-                    hovered.is_some_and(|h| std::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(64).any(|n| *n.id() == el))
+                    hovered.is_some_and(|h| core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(64).any(|n| *n.id() == el))
                 };
                 let off: Vec<u64> = live.floats.iter().filter(|(el, f)| !f.modal && !inside(**el)).map(|(el, _)| *el).collect();
                 for el in off {
@@ -1304,7 +1304,7 @@ impl App {
                 }
             }
             out.extend(live.pending.drain(..).map(|(cell, handler, value)| Out { cell, handler, value }));
-            busy |= std::mem::take(&mut live.anim);
+            busy |= core::mem::take(&mut live.anim);
             busy |= live.field.is_some() && live.blink;
         }
         flush(&self.link, out);
@@ -1322,7 +1322,7 @@ impl App {
         let out = {
             let mut live = self.genui.borrow_mut();
             prune(w, &mut live);
-            let found = std::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| live.regions.get(&*n.id()).map(|r| (n, r.clone())));
+            let found = core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| live.regions.get(&*n.id()).map(|r| (n, r.clone())));
             let Some((region, r)) = found else { return false };
             let at = region.try_cloned::<&Laid>().unwrap_or_default();
             live.context.insert(r.menu, [x - at.x, y - at.y]);
@@ -1384,7 +1384,7 @@ impl App {
         let (down, across) = (view::prefab(w, "hn.GenScroll"), view::prefab(w, "hn.GenScrollAcross"));
         let question = view::prefab(w, "hn.GenQuestionOptions");
         let is = |e: EntityView<'_>, p: Option<EntityView<'_>>| p.is_some_and(|p| e.owns((flecs::IsA::ID, *p.id())));
-        for e in std::iter::successors(Some(h), |n| n.parent()).take(64) {
+        for e in core::iter::successors(Some(h), |n| n.parent()).take(64) {
             let sideways = is(e, across);
             if !sideways && !is(e, down) && !is(e, question) {
                 continue;
@@ -1618,7 +1618,7 @@ mod tests {
             "recommended":"Staging", "allowText":true, "value":"old",
             "onChoose":"choose", "onChange":"change", "onSubmit":"submit"
         }, "children":[]});
-        let live = std::cell::RefCell::new(Live::default());
+        let live = core::cell::RefCell::new(Live::default());
         let mut measure = |s: &str, style: &TextStyle, _md: bool| s.chars().count() as f32 * style.size.max(1.0) * 0.55;
         fill(row, &ui, "test.question", Some(&live), false, &mut measure);
         let question = row.part("body").unwrap().part("g0").unwrap();
@@ -1675,7 +1675,7 @@ mod tests {
         let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
         let w = world.world_ref();
         let row = View::root(w, "hn.ChatUi");
-        let live = std::cell::RefCell::new(Live::default());
+        let live = core::cell::RefCell::new(Live::default());
         let mut measure = |s: &str, style: &TextStyle, _md: bool| s.chars().count() as f32 * style.size.max(1.0) * 0.55;
         for kind in ["Input", "TextArea"] {
             let mut ui = serde_json::json!({"type":kind, "props":{"value":"old", "onChange":"change"}, "children":[]});

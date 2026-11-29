@@ -24,9 +24,8 @@
 //!
 //! Each slot is padded to its own cache line ([`super::threads::LINE`]).
 
-use alloc::alloc::Global;
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     cell::{Cell, UnsafeCell},
     fmt,
     marker::PhantomData,
@@ -87,7 +86,7 @@ struct Slot<T> {
 }
 
 /// One slot per worker of the pool (the module's doc).
-pub struct PerWorker<T, A: Allocator + Clone = Global, S = Exclusive> {
+pub struct PerWorker<T, A: Allocator + Clone, S = Exclusive> {
     slots: Vec<Padded<Slot<T>>, A>,
     alloc: A,
     form: PhantomData<S>,
@@ -308,7 +307,8 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
             return Ok(acc);
         }
         let tally = Tally::new(cx.canceller());
-        let mut visits = Vec::with_capacity_in(workers as usize, Global);
+        // alloc: the fold's scratch, in the calling task's frame: freed when the task ends.
+        let mut visits = Vec::with_capacity_in(workers as usize, cx.frame());
         for at in 0..workers {
             let (this, visit) = (self, &visit);
             let body = move |here: Here| -> Ran<Option<V>> {
@@ -340,7 +340,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
             }
             visits.push(queued);
         }
-        let mut read = Vec::with_capacity_in(visits.len(), Global);
+        let mut read = Vec::with_capacity_in(visits.len(), cx.frame());
         for queued in &visits {
             outlast(cx, pool, &tally, "bstd.per_worker.fold", cx.deadline(), || queued.done());
             read.push(queued.take());

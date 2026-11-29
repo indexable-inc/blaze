@@ -73,15 +73,35 @@ fn parse_line(line: &str) -> Option<(String, Entry)> {
     Some((key, Entry { version, kind, size, align, fields }))
 }
 
-fn golden_of(key: &str) -> Result<Entry, String> {
-    let path = lock_path().ok_or("layouts.lock not found above this crate")?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+/// Why a type has no golden in its crate's `layouts.lock`.
+enum NoGolden {
+    /// The crate has no `layouts.lock` beside its manifest.
+    NoLock,
+    /// The lock is there but could not be read.
+    Unreadable { path: std::path::PathBuf, error: std::io::Error },
+    /// The lock has no line for the type's key.
+    NoLine,
+}
+
+impl core::fmt::Display for NoGolden {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            NoGolden::NoLock => f.write_str("layouts.lock not found beside this crate's manifest"),
+            NoGolden::Unreadable { path, error } => write!(f, "cannot read {}: {error}", path.display()),
+            NoGolden::NoLine => f.write_str("no line in layouts.lock"),
+        }
+    }
+}
+
+fn golden_of(key: &str) -> Result<Entry, NoGolden> {
+    let path = lock_path().ok_or(NoGolden::NoLock)?;
+    let text = std::fs::read_to_string(&path).map_err(|error| NoGolden::Unreadable { path, error })?;
     text.lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .filter_map(parse_line)
         .find(|(k, _)| k == key)
         .map(|(_, e)| e)
-        .ok_or_else(|| "no line in layouts.lock".to_owned())
+        .ok_or(NoGolden::NoLine)
 }
 
 /// `world` for `src/world.rs`, `ui::prefs` for `src/ui/prefs/mod.rs`, empty for `src/lib.rs` and `src/main.rs`: what tells apart two
@@ -154,7 +174,10 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
         }
     }
     let p = quote!(::harness_native_flecs::__private);
-    let krate = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
+    // The golden's key is `crate::Name`: without the crate's name two crates' types would share keys, so its absence stops here.
+    let Ok(krate) = std::env::var("CARGO_PKG_NAME") else {
+        return Err(syn::Error::new_spanned(&di.ident, "den layout: CARGO_PKG_NAME is not set, so the layout's golden has no crate to key by"));
+    };
     let module = module_of(file);
     let key = if module.is_empty() { format!("{krate}::{n}") } else { format!("{krate}::{module}::{n}") };
     let fields_data = items.iter().map(|(fname, fty, at)| quote!(#p::GoldenField { name: #fname, ty: #fty, at: #at }));

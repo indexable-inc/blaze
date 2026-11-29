@@ -268,6 +268,19 @@ impl<'a, A: Allocator> Decoder<'a, A> {
     }
 }
 
+/// `Ok` when `bytes` are exactly one value in this crate's encoding within `limits`: every
+/// rule of the crate's docs held, keys text in their order and none twice, nothing after the
+/// value. Otherwise the first offence and its offset, the [`Error`] [`crate::read_in`] gives
+/// for the same bytes. Reads as [`Decoder`] does and builds nothing: only the decoder's stack
+/// of open containers, in `alloc`. The check a test or a peer holds bytes written by hand to
+/// (blaze-launch's wire), with no type to read them into.
+pub fn check<A: Allocator>(bytes: &[u8], limits: Limits, alloc: A) -> Result<(), Error> {
+    let mut decoder = Decoder::new_in(bytes, limits, alloc)?;
+    // The decoder answers `None` only once the one value has ended where the input does.
+    while decoder.next()?.is_some() {}
+    Ok(())
+}
+
 /// A misuse of the [`Encoder`]: the event's 0-based index and what.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StreamError {

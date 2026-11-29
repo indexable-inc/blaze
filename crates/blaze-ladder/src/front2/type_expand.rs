@@ -16,7 +16,6 @@
 //! and are never compared with the item's ([`blaze_lower::View::site`] refuses a range of another
 //! view; a type id carries no view, so callers keep each view's ids in their own list).
 
-use std::alloc::Global;
 use std::format;
 use std::vec::Vec;
 
@@ -63,7 +62,7 @@ impl<'a, 't> Expanded<'a, 't> {
     /// an `impl` before those in its bounds' arguments), appended to `out`. An expansion that is
     /// no type, or that leaves a macro call, is refused naming `text` (the written type): a
     /// signature's type is expanded once, never again (bounded, as `macro_ty` was).
-    pub(super) fn impls(&self, text: &str, r: Range, out: &mut Vec<lf::TypeId, Global>) -> Result<(), Why> {
+    pub(super) fn impls<A: core::alloc::Allocator>(&self, text: &str, r: Range, out: &mut Vec<lf::TypeId, A>) -> Result<(), Why> {
         let v = self.view();
         if let lf::TypeRef::Error = v.ty(self.root)? {
             return Err(Why::TypeMacro(format!("`{text}` (its expansion is no type)").into_boxed_str(), r));
@@ -82,19 +81,43 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
     names: S,
     module: LibKey,
     text: &'t str,
-    marks: Option<blaze_scope::crate_roots::TextMarks<'_>>,
+    marks: Option<blaze_scope::crate_roots::TextMarks<'t>>,
     r: Range,
     alloc: Alloc<'a>,
 ) -> Result<Expanded<'a, 't>, Why> {
     let krate = names.crate_of(module).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let atoms = names.cfg_atoms(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the cfg of the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let edition = names.edition_of(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the edition of the crate of module {module:x} is not read").into_boxed_str(), r))?;
-    // A path an expansion wrote is read by its token's mark (`$crate` in the defining crate):
-    // front2/type_marks.rs.
-    let scoped = super::type_marks::Marked { scoped: ScopedBy { names, module, prepared: None, blocks: None }, marks };
+    let scoped = ScopedBy { names, module, prepared: None, blocks: None };
     let mut expand = ByName::with_names(&scoped, NoHost, alloc);
-    let lowered = blaze_lower::lower_type_text_expanding(text, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc)
-        .map_err(|e| Why::TypeMacro(format!("`{text}`: {e}").into_boxed_str(), r))?;
+    // Each word of the type keeps the mark the item's text gives it (drive.md, "A token keeps
+    // its mark"; blaze-lower `lower_type_text_expanding_marked`): a macro call's path is read
+    // where its first word's mark says (pin-project-lite's `pin_project!` writes
+    // `$crate::__pin_project_make_proj_field_mut!(..)` in the calling crate, spelled `crate`
+    // there), and so is every path of the expansion made of words the call's input passed on
+    // (objc2's `define_class!` writes `$crate::__fallback_if_not_set! { (<NSView as
+    // $crate::ClassType>::__SubclassingType) (..) }`: the expansion's `crate::ClassType` is
+    // objc2's). The expansion's view holds those marks (`View::mark_of_path`), which its reader
+    // (pattern_ty.rs `macro_ty`, heads.rs `fn_head`) resolves by.
+    let marked = match marks {
+        // A type written in a file: no word of it carries a mark.
+        None => None,
+        Some(marks) => match blaze_lower::mark_site::ItemMarks::of(text, marks) {
+            Ok(item) => Some(item),
+            // The type is a copy out of an expansion its view lowered in place (a body's type
+            // a call there wrote), not a slice of the item's text: its words' marks are that
+            // view's own column, read by the view's paths (`View::mark_of_path`), and they do
+            // not reach this copy. OWED: carry them (`View::marks_in` + `column_of_copy`, as
+            // locals.rs does for a local item's copied text). Until then its words are read
+            // unmarked, exactly as before this change.
+            Err(blaze_scope::crate_roots::MarkMiss::NotInText { .. }) => None,
+        },
+    };
+    let lowered = match marked {
+        Some(item) => blaze_lower::lower_type_text_expanding_marked(item, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc),
+        None => blaze_lower::lower_type_text_expanding(text, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc),
+    }
+    .map_err(|e| Why::TypeMacro(format!("`{text}`: {e}").into_boxed_str(), r))?;
     let root = lowered.view().type_root().ok_or_else(|| Why::TypeMacro(format!("`{text}` expanded to no type").into_boxed_str(), r))?;
     let marks_bytes = lowered
         .view()

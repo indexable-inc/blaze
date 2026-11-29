@@ -1,4 +1,4 @@
-//! Properties of the arena, the tables, relating, folding, canonicalization and export, each
+//! Properties of the arena, the tables, relating and folding, each
 //! against a slow model over plain trees, and a planted-bug control for snapshots (rule 53):
 //! an int table whose writes are not logged, which the rollback oracle must catch.
 
@@ -13,8 +13,7 @@ use crate::effect_ty::{
 };
 use crate::infer::Plant;
 use crate::{
-    AllInvariant, CanonBuf, DefaultNames, IntTy, Mode, Mutability, Node, Out, PTys, Region, Ty, TyCx, Tys, UintTy,
-    VarKind, decimal, print,
+    AllInvariant, DefaultNames, IntTy, Mutability, Node, Out, Region, Ty, TyCx, Tys, UintTy, VarKind, decimal, print,
 };
 
 /// A model type: a plain tree over a vector.
@@ -91,41 +90,6 @@ impl Model {
             }
             (M::Ref(x), M::Ref(y)) | (M::Slice(x), M::Slice(y)) => self.eq(*x, *y),
             (x, y) => x == y,
-        }
-    }
-
-    /// The term with its variables renamed in pre-order first-visit order.
-    fn renamed(&self, a: usize, names: &mut Vec<usize>, out: &mut String) {
-        match &self.nodes[a] {
-            M::Var(v) => {
-                let i = match names.iter().position(|x| x == v) {
-                    Some(i) => i,
-                    None => {
-                        names.push(*v);
-                        names.len() - 1
-                    }
-                };
-                out.push_str(&format!("v{i} "));
-            }
-            M::Tuple(k) | M::Adt(_, k) => {
-                out.push_str(&format!("{:?}[", core::mem::discriminant(&self.nodes[a])));
-                if let M::Adt(d, _) = &self.nodes[a] {
-                    out.push_str(&format!("{d}"));
-                }
-                for c in k {
-                    self.renamed(*c, names, out);
-                }
-                out.push_str("] ");
-            }
-            M::Ref(k) => {
-                out.push_str("& ");
-                self.renamed(*k, names, out);
-            }
-            M::Slice(k) => {
-                out.push_str("[] ");
-                self.renamed(*k, names, out);
-            }
-            m => out.push_str(&format!("{m:?} ")),
         }
     }
 }
@@ -398,135 +362,6 @@ fn reaches(m: &Model, from: usize, to: usize) -> bool {
     false
 }
 
-/// Canonicalizes a model term in a fresh context whose variables are made in the order
-/// `order` (with `junk` unrelated variables first), returning the key.
-fn canon_key(m: &Model, t: usize, nvars: usize, order: &[usize], junk: usize) -> Vec<u32> {
-    let mut cx = TyCx::new_in(blaze_own::testing::heap().alloc());
-    for _ in 0..junk {
-        cx.next_ty_var();
-    }
-    let mut vars = vec![Ty::BOOL; nvars];
-    for &i in order {
-        vars[i] = cx.next_ty_var();
-    }
-    let term = build(&mut cx.tys, m, t, &vars, None);
-    let mut buf = CanonBuf::new_in(blaze_own::testing::heap().alloc());
-    let c = cx.canonicalize(term.node(), Mode::Input { param_env: false }, &mut buf);
-    let Ok(c) = c else { panic!("canonicalizing a plain term refused: {c:?}") };
-    let key: Vec<u32> = buf.key.iter().copied().collect();
-    // The one walk wrote the term's words from the canonical nodes as it made them: they are
-    // the words of the finished canonical term written alone (canonicalizing it changes
-    // nothing, so its walk only writes).
-    let mut again = CanonBuf::new_in(blaze_own::testing::heap().alloc());
-    let c2 = cx.canonicalize(c.value, Mode::Input { param_env: false }, &mut again);
-    assert!(matches!(c2, Ok(x) if x.value == c.value && x.vars == 0), "a canonical term canonicalized changed: {c2:?}");
-    let words = key.len() - 2 * buf.vars.len() - 2;
-    assert_eq!(key[..words], again.key[..again.key.len() - 2], "the one walk's key is not the canonical term's");
-    key
-}
-
-#[test]
-fn canonical_keys_are_equal_exactly_up_to_renaming() {
-    blaze_sim::check(Config::cases(400), |tape| {
-        let nvars = 1 + tape.index(4, "vars");
-        let mut m = Model::default();
-        let a = m.draw(tape, 3, nvars, 2);
-        let b = if tape.coin("rename") {
-            // `a` with its variables permuted.
-            let perm: Vec<usize> = {
-                let mut p: Vec<usize> = (0..nvars).collect();
-                tape.shuffle(&mut p, "perm");
-                p
-            };
-            rename(&mut m, a, &perm)
-        } else {
-            m.draw(tape, 3, nvars, 2)
-        };
-        let mut order: Vec<usize> = (0..nvars).collect();
-        tape.shuffle(&mut order, "order");
-        let ka = canon_key(&m, a, nvars, &(0..nvars).collect::<Vec<_>>(), 0);
-        let kb = canon_key(&m, b, nvars, &order, tape.index(3, "junk"));
-        let (mut sa, mut sb) = (String::new(), String::new());
-        m.renamed(a, &mut Vec::new(), &mut sa);
-        m.renamed(b, &mut Vec::new(), &mut sb);
-        let same = sa == sb;
-        oracle((ka == kb) == same, || format!("keys equal: {}, equal up to renaming: {same} ({sa} / {sb})", ka == kb))
-    });
-}
-
-fn rename(m: &mut Model, t: usize, perm: &[usize]) -> usize {
-    let n = m.nodes[t].clone();
-    let r = match n {
-        M::Var(v) => M::Var(perm[v]),
-        M::Tuple(k) => M::Tuple(k.iter().map(|c| rename(m, *c, perm)).collect()),
-        M::Adt(d, k) => M::Adt(d, k.iter().map(|c| rename(m, *c, perm)).collect()),
-        M::Ref(k) => M::Ref(rename(m, k, perm)),
-        M::Slice(k) => M::Slice(rename(m, k, perm)),
-        other => other,
-    };
-    m.push(r)
-}
-
-fn export_bytes(tys: &Tys<'_>, n: Node) -> Vec<u8> {
-    let mut p = PTys::new_in(blaze_own::testing::heap().alloc());
-    p.export(tys, n);
-    let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-    p.to_bytes(&mut out);
-    out.iter().copied().collect()
-}
-
-#[test]
-fn export_import_round_trips() {
-    blaze_sim::check(Config::cases(400), |tape| {
-        let mut m = Model::default();
-        let t = m.draw(tape, 4, 0, 3);
-        let mut a = Tys::new_in(blaze_own::testing::heap().alloc());
-        let ta = build(&mut a, &m, t, &[], None);
-        // Another arena, with unrelated rows made first: other ids, the same bytes.
-        let mut b = Tys::new_in(blaze_own::testing::heap().alloc());
-        let junk = m.draw(tape, 3, 0, 3);
-        build(&mut b, &m, junk, &[], None);
-        let tb = build(&mut b, &m, t, &[], None);
-        let (ba, bb) = (export_bytes(&a, ta.node()), export_bytes(&b, tb.node()));
-        oracle(ba == bb, || "one type exported from two arenas gave different bytes".into())?;
-
-        let p = PTys::from_bytes(&ba, blaze_own::testing::heap().alloc()).map_err(|e| Broke::Oracle(format!("re-reading refused: {e}")))?;
-        let mut c = Tys::new_in(blaze_own::testing::heap().alloc());
-        let mut map = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-        let mut hole = |_: &mut Tys<'_>, _: VarKind| -> Node { Ty::ERROR.node() };
-        p.import(&mut c, &mut hole, &mut map).map_err(|e| Broke::Oracle(format!("import refused: {e}")))?;
-        let last = crate::PTy(u32::try_from(p.len().saturating_sub(1)).unwrap_or(0));
-        let n = PTys::node_of(&map, last).map_err(|e| Broke::Oracle(format!("{e}")))?;
-        let bc = export_bytes(&c, n);
-        oracle(bc == ba, || "export, import, export changed the bytes".into())?;
-        // The imported type is the one built directly.
-        let direct = build(&mut c, &m, t, &[], None);
-        oracle(direct.node() == n, || "the imported type is not the type built in that arena".into())
-    });
-}
-
-#[test]
-fn malformed_bytes_are_refused() {
-    blaze_sim::check(Config::cases(300), |tape| -> Result<(), Broke> {
-        let mut m = Model::default();
-        let t = m.draw(tape, 3, 0, 2);
-        let mut a = Tys::new_in(blaze_own::testing::heap().alloc());
-        let ta = build(&mut a, &m, t, &[], None);
-        let mut bytes = export_bytes(&a, ta.node());
-        let i = tape.index(bytes.len(), "byte");
-        bytes[i] ^= 1 << tape.index(8, "bit");
-        // Reading may refuse or accept; an accepted table either imports or refuses, never
-        // panics.
-        if let Ok(p) = PTys::from_bytes(&bytes, blaze_own::testing::heap().alloc()) {
-            let mut c = Tys::new_in(blaze_own::testing::heap().alloc());
-            let mut map = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-            let mut hole = |_: &mut Tys<'_>, _: VarKind| -> Node { Ty::ERROR.node() };
-            let _ = p.import(&mut c, &mut hole, &mut map);
-        }
-        Ok(())
-    });
-}
-
 struct Count(usize);
 
 impl Out for Count {
@@ -607,8 +442,8 @@ fn aliases_defer_unless_structural() {
 /// A million nested references: every walk runs on its own stack, so none grows the thread's.
 #[test]
 fn a_shared_dag_is_walked_once_per_node() {
-    // `T(k) = (T(k-1), T(k-1))`: 64 levels, 2^64 paths and 129 distinct nodes. Substitution,
-    // canonicalization and resolution must each visit a node a bounded number of times: a
+    // `T(k) = (T(k-1), T(k-1))`: 64 levels, 2^64 paths and 129 distinct nodes. Substitution
+    // and resolution must each visit a node a bounded number of times: a
     // fold that lost the memo, or a deferred intern that kept a sibling's result from it,
     // would not finish.
     const LEVELS: usize = 64;
@@ -622,9 +457,6 @@ fn a_shared_dag_is_walked_once_per_node() {
     }
     let args = cx.tys.mk_ty_list(&[Ty::BOOL]);
     assert_eq!(cx.subst_ty(with_param, args), Ok(plain));
-    let mut buf = CanonBuf::new_in(blaze_own::testing::heap().alloc());
-    let c = cx.canonicalize(with_var.node(), Mode::Input { param_env: false }, &mut buf);
-    assert!(matches!(c, Ok(c) if c.vars == 1), "{c:?}");
     assert_eq!(cx.eq(v.arg(), Ty::BOOL.arg(), &mut AllInvariant), Ok(true));
     assert_eq!(cx.resolve_ty(with_var), plain);
 }
@@ -654,12 +486,6 @@ fn a_million_deep_chain_walks_without_stack_growth() {
         deep_w = cx.tys.reference(Region::STATIC, deep_w, Mutability::Not);
     }
     assert!(cx.eq(w.arg(), deep_w.arg(), &mut AllInvariant).is_err(), "a variable equated with a type containing it");
-    let mut buf = CanonBuf::new_in(blaze_own::testing::heap().alloc());
-    let c = cx.canonicalize(deep_w.node(), Mode::Input { param_env: false }, &mut buf);
-    assert!(c.is_ok());
-    let bytes = export_bytes(&cx.tys, plain.node());
-    let pt = PTys::from_bytes(&bytes, blaze_own::testing::heap().alloc());
-    assert!(pt.is_ok());
     let mut count = Count(0);
     print(&cx.tys, plain.node(), &mut DefaultNames, &mut count);
     assert_eq!(count.0, DEPTH * "&'static ".len() + "bool".len());

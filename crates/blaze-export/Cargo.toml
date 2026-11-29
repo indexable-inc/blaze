@@ -20,11 +20,15 @@ blaze-code.workspace = true
 blaze-own.workspace = true
 # O(1) symbol, data, and import index tables (`FixedState` SwissTable, `#![no_std]`).
 blaze-hash.workspace = true
+# The report's profile and identity digits; a pinned dylib's digest checked as lowercase hex.
+blaze-hex.workspace = true
 # The domain-separated BLAKE3 `Hasher`: fold digests, the file's identity (`LC_UUID`, build id).
 # By path, as blaze-code takes it: the workspace entry turns on its `serde` adapter.
 blaze-ids.workspace = true
 # The code directory's page hashes (Mach-O's ad-hoc signature is SHA-256 by its format).
 blaze-sha256.workspace = true
+# LEB128 of `.eh_frame`, Mach-O's dyld opcodes and export trie, and wasm: the one home.
+blaze-leb128.workspace = true
 # The `bzcode02` code record (`RecordView`, `read`, `from_v1`) and its placer's two shared rules
 # (`page_offset`, `calls`): export at the optimized tier (optimized.rs).
 blaze-tier.workspace = true
@@ -35,7 +39,7 @@ blaze-native.workspace = true
 blaze-lir.workspace = true
 
 [dev-dependencies]
-# `Alloc::global()`, the handle the tests hand every function.
+# `blaze_own::testing::heap()` and `TestHeap`: the tests' root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # LIR evaluator (`blaze_lir::eval`) for cross-checking `lir_wasm64` tests.
 blaze-lir = { workspace = true, features = ["eval"] }

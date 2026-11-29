@@ -67,14 +67,14 @@ installed release), in dev and with `--release`, which v2's `run` and `test` do 
   equals what the program computes at run time, and prints the values. `expected.txt` has the
   same values computed independently (Python's `hashlib` and `tomllib`, and the same
   arithmetic).
-- **projects** (real repositories at pinned commits): ripgrep and blaze itself (whose entry
-  names `--bin blaze-engine`, which no crate has).
+- **projects** (real repositories at pinned commits): ripgrep and blaze itself (its `blaze` binary's
+  `--version`, from `-p blaze-cli`).
 - **apps** (large applications at pinned commits, with the system libraries each builds with
   in its entry): cargo 0.92.0 (which says `cargo 1.91.0`), zed v1.24.4 (a window it does not open: `--help`; its tests are
   those of the crates below gpui, since the whole suite with both builds is longer than a
   hosted runner's six hours), servo v0.7.0 (`--version`; the tests of crates without a window
-  or a GPU), bun's Rust port (bun-v1.4.3, after `harness/bunprep.py` built its C and C++ in
-  `nix develop .#bench-bun`), NVIDIA Dynamo v1.6.1 (the workspace, on macOS `dynamo-llm`
+  or a GPU), bun's Rust port (bun-v1.4.3, after `harness/bunprep.py` built its C and C++ with
+  the tools bun's own build lists on PATH), NVIDIA Dynamo v1.6.1 (the workspace, on macOS `dynamo-llm`
   without its Linux-only default feature; its Python bindings built and imported; the CPU-only
   vLLM mocker server's `--help`; its tests that need no GPU), Dmitriy Kovalenko's fff v0.11.0
   (the file finder formerly fff.nvim: its MCP server's `--version` and health check; the tests

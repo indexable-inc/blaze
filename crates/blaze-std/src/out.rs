@@ -459,6 +459,34 @@ impl fmt::Write for Held<'_> {
     }
 }
 
+/// The writer as a blaze-text sink puts on the stream what [`Out::write`] puts for the same
+/// value, and a writer whose context stopped writes nothing and says why at `finish`.
+#[cfg(test)]
+#[test]
+fn the_writer_is_a_put_sink_that_keeps_its_first_failure() {
+    use blaze_text::Writes as _;
+
+    let budget = core::time::Duration::from_secs(60);
+    let (sunk, said) = (Io::sim(3), Io::sim(3));
+    let (Ok(cx_sunk), Ok(cx_said)) = (sunk.cx(budget, crate::mem::TASK_FRAME), said.cx(budget, crate::mem::TASK_FRAME)) else {
+        panic!("a test's root frame is made");
+    };
+    let (Some(out_sunk), Some(out_said)) = (sunk.out(), said.out()) else { panic!("Io::sim offers out") };
+    let mut writer = out_sunk.with(&cx_sunk);
+    writer.str("n = ").int(42u32).byte(b'\n');
+    assert!(writer.finish().is_ok(), "a simulated stream takes every piece");
+    assert!(out_said.write(&cx_said, format_args!("n = {}\n", 42u32)).is_ok());
+    let written = |io: &Io| io.script(|host| host.out.clone());
+    assert!(written(&sunk).is_some() && written(&sunk) == written(&said), "the sink and Out::write put the same bytes");
+
+    let stopped = Io::sim(4);
+    let Ok(cx_stopped) = stopped.cx(core::time::Duration::ZERO, crate::mem::TASK_FRAME) else { panic!("a root frame") };
+    let Some(out_stopped) = stopped.out() else { panic!("Io::sim offers out") };
+    let mut writer = out_stopped.with(&cx_stopped);
+    writer.str("never");
+    assert!(matches!(writer.finish(), Err(OutError { why: OutWhy::Stopped(_), .. })), "a stopped context's write is refused, and said");
+}
+
 /// Invariant: a chain through `line_with` and `write_with` puts on the stream exactly what
 /// `line` and `write` put for the same values through `format_args!`, for lines shorter and
 /// longer than [`HELD`].
@@ -538,15 +566,40 @@ impl Writer<'_> {
 
 impl fmt::Write for Writer<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        if self.failed.is_some() {
-            return Err(fmt::Error);
+        match self.take(text.as_bytes()) {
+            true => Ok(()),
+            false => Err(fmt::Error),
         }
-        match self.out.hand(self.cx, text.as_bytes(), true) {
-            Ok(()) => Ok(()),
+    }
+}
+
+impl Writer<'_> {
+    /// `bytes` appended as [`Out::write_all`] appends; `false` once a write of this writer
+    /// failed (the first failure is kept, [`Writer::failed`]), and nothing more is written.
+    fn take(&mut self, bytes: &[u8]) -> bool {
+        if self.failed.is_some() {
+            return false;
+        }
+        match self.out.hand(self.cx, bytes, true) {
+            Ok(()) => true,
             Err(error) => {
                 self.failed = Some(error);
-                Err(fmt::Error)
+                false
             }
         }
+    }
+}
+
+/// The stream as a blaze-text sink, with no `core::fmt` between: a chain
+/// (`out.with(cx).str("x = ").int(x)`) or any [`Show`] (`show.show(&mut writer)`) writes
+/// straight into the world's buffer, each piece appended as [`Out::write_all`] appends (one
+/// copy into the buffer; a terminal written at each piece). A `Put` cannot fail at the call:
+/// the first refusal is kept and every later piece dropped, and [`Writer::finish`] (or
+/// [`Writer::failed`]) gives the [`OutError`]. For a call that says one value, [`Out::line`]
+/// and [`Out::write`] stage it on the stack first and append it once.
+impl blaze_text::Put for Writer<'_> {
+    #[inline]
+    fn put_str(&mut self, text: &str) {
+        let _ = self.take(text.as_bytes());
     }
 }

@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! Operand order within one statement (lane B13, for lane B11's `twice_p`; NEVER COMPILED when
 //! written, 2026-11-18). The Reference, "Evaluation order of operands": a tuple's, an array's
 //! and a call's operands are evaluated left to right, so in `(p, p)` and `h(p, p)` of a

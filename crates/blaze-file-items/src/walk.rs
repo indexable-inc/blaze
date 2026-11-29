@@ -35,23 +35,27 @@ const PLACEHOLDER: Item = Item {
     flags: ItemFlags::NONE,
 };
 
-/// What an outline's making grows and no caller keeps, one set per worker at the most it ever
-/// held (`blaze_mem::scratch`, docs/v2/plan/design/memory.md, "Scratch buffers reused per
-/// worker"), like the lexer's tokens: the outline as the sink appends to it and the sink's
-/// working vectors. In a bump frame two vectors that grow by turns copy each other at every
-/// step, and a working vector is never freed while a kept one is above it, so the frame would
-/// hold twice the outline and the working set beside it; here the frame takes the outline
-/// once, at its exact size ([`Outline::copy_in`]), and the worker's set stops growing once
-/// warm. The heap is `Alloc::global`'s, named here and nowhere else in the crate.
-struct Buffers {
-    out: Outline<'static>,
-    working: Working<'static>,
+/// What an outline's making grows and no caller keeps, owned by the caller (one per worker,
+/// made once in the worker's allocator and handed to every outline it makes; D170 C1 and C3:
+/// the allocator is named by the caller, nothing is per-thread): the outline as the sink
+/// appends to it and the sink's working vectors. In a bump frame two vectors that grow by
+/// turns copy each other at every step, and a working vector is never freed while a kept one
+/// is above it, so the frame would hold twice the outline and the working set beside it; here
+/// the caller's frame takes the outline once, at its exact size ([`Outline::copy_in`]), and the
+/// scratch stops growing once warm, at the most one outline ever needed.
+///
+/// Each outline starts by emptying it ([`OutlineScratch::empty`]), so what an earlier outline
+/// left is never read; its capacity is kept.
+pub struct OutlineScratch<'s> {
+    pub(crate) out: Outline<'s>,
+    pub(crate) working: Working<'s>,
 }
 
-impl Default for Buffers {
-    fn default() -> Buffers {
-        let alloc = Alloc::global();
-        Buffers {
+impl<'s> OutlineScratch<'s> {
+    /// Empty, in `alloc` (the worker's allocator, which it grows in for its whole life): nothing
+    /// is allocated until the first outline.
+    pub fn new_in(alloc: Alloc<'s>) -> OutlineScratch<'s> {
+        OutlineScratch {
             out: Outline {
                 items: Vec::new_in(alloc),
                 attrs: Vec::new_in(alloc),
@@ -68,16 +72,11 @@ impl Default for Buffers {
             working: Working::new_in(alloc),
         }
     }
-}
 
-std::thread_local! {
-    /// The thread's [`Buffers`], when none is lent.
-    static BUFFERS: core::cell::Cell<Option<Buffers>> = const { core::cell::Cell::new(None) };
-}
-
-impl blaze_mem::scratch::Shelved for Buffers {
-    fn empty(&mut self) {
-        let Buffers { out, working } = self;
+    /// Empties the outline it grows, keeping every capacity. The working vectors are cleared
+    /// by the next outline, each as it starts.
+    pub(crate) fn empty(&mut self) {
+        let OutlineScratch { out, working } = self;
         let Outline { items, attrs, file_attrs, errors, messages, keys, names, file_names, own_flags, flags, extensions } = out;
         items.clear();
         attrs.clear();
@@ -90,12 +89,40 @@ impl blaze_mem::scratch::Shelved for Buffers {
         *own_flags = ItemFlags::NONE;
         *flags = ItemFlags::NONE;
         *extensions = parser::Extensions::NONE;
-        // The working vectors are cleared by the next outline, each as it starts.
         let Working { rows: _, columns: _, digest: _ } = working;
     }
 
-    fn held(&self) -> usize {
+    /// What it holds without growing: the outline's item column and the token columns.
+    pub fn held(&self) -> usize {
         self.out.items.capacity() + self.working.columns.held()
+    }
+}
+
+/// THE OLD FORM, kept only while outside callers use the scratch-less `outline*` functions
+/// (tools/switches.txt): a per-thread [`OutlineScratch`] on `Alloc::global`'s heap, lent by
+/// `blaze_mem::scratch`. It goes, with `extern crate std`, the `thread_local!` and blaze-own's
+/// `std` feature, when the last caller passes its own [`OutlineScratch`].
+pub(crate) struct Buffers(pub(crate) OutlineScratch<'static>);
+
+impl Default for Buffers {
+    fn default() -> Buffers {
+        // OLD FORM: the ambient heap (D170 C1 forbids it in new code).
+        Buffers(OutlineScratch::new_in(Alloc::global()))
+    }
+}
+
+std::thread_local! {
+    /// OLD FORM: the thread's [`Buffers`], when none is lent.
+    static BUFFERS: core::cell::Cell<Option<Buffers>> = const { core::cell::Cell::new(None) };
+}
+
+impl blaze_mem::scratch::Shelved for Buffers {
+    fn empty(&mut self) {
+        self.0.empty();
+    }
+
+    fn held(&self) -> usize {
+        self.0.held()
     }
 
     fn unshelve() -> Option<Buffers> {
@@ -106,6 +133,12 @@ impl blaze_mem::scratch::Shelved for Buffers {
         // A thread that is ending: the buffers are freed.
         let _ = BUFFERS.try_with(|shelf| shelf.set(Some(self)));
     }
+}
+
+/// OLD FORM: `f` with the calling thread's shelved [`OutlineScratch`].
+pub(crate) fn with_shelved<R>(f: impl FnOnce(&mut OutlineScratch<'static>) -> R) -> R {
+    let mut buffers = blaze_mem::scratch::lend::<Buffers>();
+    f(&mut buffers.0)
 }
 
 /// The working vectors of an outline's making, which no outline keeps: the token columns the

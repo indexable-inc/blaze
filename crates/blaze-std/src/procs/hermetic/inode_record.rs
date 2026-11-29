@@ -198,24 +198,7 @@ impl InodeStamp {
         h.update(&self.mtime_nsec.to_le_bytes());
         h.update(&self.ctime_sec.to_le_bytes());
         h.update(&self.ctime_nsec.to_le_bytes());
-        let dig = h.finalize();
-        let mut hex = [0u8; 64];
-        for (i, &b) in dig.iter().enumerate() {
-            if let Some(hi) = hex.get_mut(i * 2) {
-                *hi = hex_digit(b >> 4);
-            }
-            if let Some(lo) = hex.get_mut(i * 2 + 1) {
-                *lo = hex_digit(b & 0x0f);
-            }
-        }
-        hex
-    }
-}
-
-const fn hex_digit(nibble: u8) -> u8 {
-    match nibble & 0x0f {
-        d @ 0..=9 => b'0' + d,
-        d => b'a' + (d - 10),
+        blaze_hex::encode_array(&h.finalize())
     }
 }
 
@@ -691,9 +674,9 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
             return Ok(());
         }
         let target = ((max_entries.saturating_mul(3)) / 4).max(1).min(max_entries);
-        let shared = SharedAlloc::global();
-        let mut victims: OwnVec<(u64, crate::path::Path), SharedAlloc<'static>> =
-            OwnVec::with_capacity_in(live_count, shared);
+        // The list lives for this call only: the task's frame.
+        let mut victims: OwnVec<(u64, crate::path::Path), &crate::mem::Frame> =
+            OwnVec::with_capacity_in(live_count, self.cx.frame());
         for i in 0..scan_len {
             if entries.kind(i) != crate::fs::EntryKind::File {
                 continue;
@@ -754,7 +737,7 @@ fn read_i64(buf: &[u8], at: usize) -> Option<i64> {
 mod tests {
     use core::time::Duration;
 
-    use blaze_own::{SharedAlloc, Vec as OwnVec};
+    use blaze_own::Vec as OwnVec;
 
     use super::{
         DirInodeRecordIo, ELF_INODE_RECORD_SUBDIR, InodeRecord, InodeRecordPlant, InodeStamp,
@@ -788,7 +771,7 @@ mod tests {
 
     fn record_for(idx: usize) -> InodeRecord {
         let st = stamp_for(idx);
-        let shared = SharedAlloc::global();
+        let shared = blaze_own::testing::heap().shared();
         let mut interp = OwnVec::new_in(shared);
         interp.extend_from_slice(b"/lib/ld-linux-aarch64.so.1");
         let mut runpath = OwnVec::new_in(shared);

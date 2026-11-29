@@ -435,31 +435,6 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
 /// `cc-probe\n<answerer 64-hex>\n<clang pin 64-hex>\n<probe key 64-hex>`.
 pub const CC_PROBE_HEAD: &str = "cc-probe";
 
-fn hex_nibble(n: u8) -> char {
-    match n & 15 {
-        d @ 0..=9 => char::from(b'0' + d),
-        d => char::from(b'a' + (d - 10)),
-    }
-}
-
-fn push_hex32(bytes: &[u8; 32], out: &mut AString<'_>) {
-    for byte in bytes {
-        out.push(hex_nibble(byte >> 4));
-        out.push(hex_nibble(byte & 15));
-    }
-}
-
-fn parse_hex32(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    let mut bytes = [0u8; 32];
-    for (i, slot) in bytes.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(bytes)
-}
-
 /// Stable 32-byte digest of a probe's SDK / sysroot identity (empty string on Linux with no
 /// sysroot, or the macOS SDK identity hex).
 pub fn sdk_id_digest(sdk_id: &str) -> [u8; 32] {
@@ -487,13 +462,13 @@ pub fn cc_probe_subject<'a>(
 ) -> AString<'a> {
     let mut out = String::from_str_in(CC_PROBE_HEAD, alloc);
     out.push('\n');
-    push_hex32(&answerer.0, &mut out);
+    blaze_hex::encode_append(&answerer.0, &mut out);
     out.push('\n');
-    push_hex32(clang, &mut out);
+    blaze_hex::encode_append(clang, &mut out);
     out.push('\n');
-    push_hex32(sdk, &mut out);
+    blaze_hex::encode_append(sdk, &mut out);
     out.push('\n');
-    push_hex32(&key.0.0, &mut out);
+    blaze_hex::encode_append(&key.0.0, &mut out);
     out
 }
 
@@ -509,10 +484,10 @@ pub fn parse_cc_probe_subject(subject: &str) -> Option<CcProbeSubject> {
         return None;
     }
     Some(CcProbeSubject {
-        answerer: blaze_ids::ContentId(parse_hex32(answerer_hex)?),
-        clang: parse_hex32(clang_hex)?,
-        sdk: parse_hex32(sdk_hex)?,
-        key: crate::c_tasks_probe::ProbeKey(blaze_ids::ContentId(parse_hex32(key_hex)?)),
+        answerer: blaze_ids::ContentId(blaze_hex::decode_lower_array(answerer_hex.as_bytes()).ok()?),
+        clang: blaze_hex::decode_lower_array(clang_hex.as_bytes()).ok()?,
+        sdk: blaze_hex::decode_lower_array(sdk_hex.as_bytes()).ok()?,
+        key: crate::c_tasks_probe::ProbeKey(blaze_ids::ContentId(blaze_hex::decode_lower_array(key_hex.as_bytes()).ok()?)),
     })
 }
 

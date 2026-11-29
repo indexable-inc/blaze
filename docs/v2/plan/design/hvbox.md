@@ -5,7 +5,7 @@ date: 2026-11-21
 ---
 # hvbox: a kernel-less sandbox for macOS build steps
 
-Experimental, in its own workspace (`crates/blaze-hvbox`, excluded from the root and kept out of
+Experimental, in its own workspace (crates/blaze-hvbox, excluded from the root and kept out of
 the public repo, so not in this tree). Nothing in
 blaze depends on it or selects it. Leads marked UNVERIFIED are from memory, to be checked by a
 test before anything rests on them.
@@ -255,7 +255,7 @@ what blaze keys the step by (`blaze_core::Traced`).
 ## Environment reads by name
 
 After `exec` the environment is plain memory; `getenv` never crosses the boundary. Two choices:
-lend variables the way `blaze-usercode/src/confine.rs` does (`GIVEN` and the walk set: the
+lend variables the way the deleted blaze-usercode's `confine.rs` did (`GIVEN` and the walk set: the
 program's environment holds only the given variables, every other one is read by name from
 outside, traced), or interpose `getenv` in the guest. **Decision: lend.** The guest's initial
 stack carries only the given names; a lent variable is reached through an interposed `getenv`

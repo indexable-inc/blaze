@@ -3,6 +3,8 @@
 //! corrupt, make a read panic or leave the column; and each oracle catches the bug its
 //! control plants.
 
+use std::{format, string::String, vec};
+
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_sim::{Broke, Config, Tape};
 

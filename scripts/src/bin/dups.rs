@@ -119,7 +119,7 @@ type FxSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_script::{
-    Map, TempDir, Value, fail, fan_out,
+    Put, TempDir, Value, fail, fan_out,
     finding::{self, Finding},
     input::{self, Fields, Input, InputError},
     json,
@@ -528,11 +528,7 @@ fn is_prelude(s: &str) -> bool {
 }
 
 fn hex_short(digest: &[u8; 32], bytes: usize) -> String {
-    let mut out = String::with_capacity(bytes * 2);
-    for b in &digest[..bytes] {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    blaze_hex::Hex(&digest[..bytes]).to_string()
 }
 
 fn hash_token_strings(tokens: &[String]) -> [u8; 32] {
@@ -575,14 +571,10 @@ fn group_id_for(member_ids: &[&str], extra: Option<&str>) -> String {
     hex_short(&h.finish(), 6)
 }
 
-/// Deterministic 64-bit hash of a slice of interned token IDs (for in-run windowing).
+/// Deterministic 64-bit hash of a slice of interned token IDs (for in-run windowing): FNV-1a
+/// with each id one word.
 fn hash_u32_slice(slice: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &id in slice {
-        h ^= u64::from(id);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+    slice.iter().fold(blaze_hash::Fnv1a64::new(), |h, &id| h.word(u64::from(id))).get()
 }
 
 fn compute_line_starts(text: &str) -> Vec<usize> {
@@ -833,7 +825,7 @@ fn tok_str_opt<'a>(text: &'a str, tokens: &[SrcTok], idx: usize) -> Option<&'a s
 fn normalize_tokens(
     text: &str,
     tokens: &[SrcTok],
-    range: std::ops::Range<usize>,
+    range: core::ops::Range<usize>,
     own_name_idx: Option<usize>,
     locals: &HashSet<String>,
     body_start: usize,
@@ -1225,7 +1217,7 @@ fn collect_sources(root: &Path, dirs: &[String], skip: &HashSet<String>, include
     }
 
     // Parallel file read + test-line scan across cores (`Tests::of` runs regexes per line).
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+    let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
     let mut test_files: BTreeSet<String> = BTreeSet::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut loaded: Vec<(Vec<String>, String, String, Vec<bool>)> = Vec::with_capacity(work.len());
@@ -1450,9 +1442,9 @@ fn sorted_jaccard(a: &[u32], b: &[u32]) -> f64 {
     let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
+            core::cmp::Ordering::Less => i += 1,
+            core::cmp::Ordering::Greater => j += 1,
+            core::cmp::Ordering::Equal => {
                 inter += 1;
                 i += 1;
                 j += 1;
@@ -1511,7 +1503,7 @@ fn lcs_dp(a: &[u32], b: &[u32]) -> usize {
                 prev[j + 1].max(curr[j])
             };
         }
-        std::mem::swap(&mut prev, &mut curr);
+        core::mem::swap(&mut prev, &mut curr);
     }
     prev[short.len()] as usize
 }
@@ -1529,7 +1521,7 @@ fn lcs_dp_u64(a: &[u64], b: &[u64]) -> usize {
                 prev[j + 1].max(curr[j])
             };
         }
-        std::mem::swap(&mut prev, &mut curr);
+        core::mem::swap(&mut prev, &mut curr);
     }
     prev[short.len()] as usize
 }
@@ -1726,7 +1718,7 @@ fn detect_near(
         cand_list.sort_unstable();
 
         let chunks: Vec<&[(usize, usize)]> = cand_list.chunks(64).collect();
-        let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+        let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
         let threshold = args.threshold;
         let ident_threshold = args.ident_threshold;
         let mut verified: Vec<(usize, usize, f64, f64)> = Vec::new();
@@ -1791,7 +1783,7 @@ fn detect_blocks(
         .enumerate()
         .filter_map(|(idx, item)| (item.kind == ItemKind::Fn && item.block_ids.len() >= k + win).then_some(idx))
         .collect();
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+    let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
     let idx_chunks: Vec<&[usize]> = fn_indices.chunks(64).collect();
     let mut index: FxMap<u64, Vec<(usize, usize)>> = FxMap::default();
     fan_out(
@@ -1843,8 +1835,8 @@ fn detect_blocks(
                 let (mut a, mut pa) = list[x];
                 let (mut b, mut pb) = list[y];
                 if a > b || (a == b && pa > pb) {
-                    std::mem::swap(&mut a, &mut b);
-                    std::mem::swap(&mut pa, &mut pb);
+                    core::mem::swap(&mut a, &mut b);
+                    core::mem::swap(&mut pa, &mut pb);
                 }
                 if a == b || item_comp.find(a) == item_comp.find(b) || items_overlap(&items[a], &items[b]) {
                     continue;
@@ -2034,13 +2026,8 @@ fn detect_semantic(
         );
         let mut done = 0usize;
         for chunk in missing.chunks(64) {
-            let mut body = Map::new();
-            body.insert("model".to_owned(), Value::from(model));
-            body.insert(
-                "input".to_owned(),
-                Value::Array(chunk.iter().map(|(_, t)| Value::from(t.as_str())).collect()),
-            );
-            let payload = Value::Object(body).to_string();
+            let input = json::list(chunk.iter().map(|(_, t)| json::text(t)));
+            let payload = json::to_string(&json!({"model": model, "input": input}));
             let tmp = TempDir::new("dups-embed")
                 .unwrap_or_else(|e| fail(SCRIPT, &format!("failed to create temp dir: {e}")));
             let req_path = tmp.path().join("req.json");
@@ -2060,19 +2047,27 @@ fn detect_semantic(
             if ran.status != 0 {
                 fail(SCRIPT, &format!("embedding request to {url} exited {}: {}", ran.status, ran.err().trim()));
             }
-            let parsed: Value = json::from_str(&ran.out())
-                .unwrap_or_else(|e| fail(SCRIPT, &format!("invalid JSON from {url}: {e}")));
-            let Some(data) = parsed.get("data").and_then(Value::as_array) else {
+            let parsed = json::parse(&ran.out()).unwrap_or_else(|e| fail(SCRIPT, &format!("invalid JSON from {url}: {e}")));
+            let Some(data) = parsed.get("data").and_then(Value::as_list) else {
                 fail(SCRIPT, &format!("embedding response from {url} missing `data` array"));
             };
             if data.len() != chunk.len() {
                 fail(SCRIPT, &format!("embedding response returned {} vectors for {} inputs", data.len(), chunk.len()));
             }
             for ((key, _), row) in chunk.iter().zip(data.iter()) {
-                let Some(arr) = row.get("embedding").and_then(Value::as_array) else {
+                let Some(arr) = row.get("embedding").and_then(Value::as_list) else {
                     fail(SCRIPT, "embedding row missing `embedding` array");
                 };
-                let mut vec: Vec<f32> = arr.iter().filter_map(Value::as_f64).map(|v| v as f32).collect();
+                // Every entry a number: one that is not ends the run (it was dropped quietly).
+                let mut vec: Vec<f32> = arr
+                    .iter()
+                    .enumerate()
+                    .map(|(at, it)| {
+                        it.as_f64().map(|v| v as f32).unwrap_or_else(|| {
+                            fail(SCRIPT, &format!("embedding response from {url}: entry {at} is {}, not a number", json::to_string(it)))
+                        })
+                    })
+                    .collect();
                 let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
                 if norm > 0.0 {
                     for x in &mut vec {
@@ -2094,7 +2089,7 @@ fn detect_semantic(
     let thresh = args.embed_threshold as f32;
     let cross_only = args.cross_crate_only;
     let indices: Vec<usize> = (0..items.len()).collect();
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+    let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
     let mut found: Vec<(usize, usize, f32)> = Vec::new();
     fan_out(
         jobs,
@@ -2301,8 +2296,8 @@ fn build_groups(args: &Args, items: &[Item], pairs: &[MatchPair], dismissed: &Ha
             true
         } else {
             // Count how many cross-edges exist between component `ra` and component `rb`.
-            let members_a: &[usize] = if ma.is_empty() { std::slice::from_ref(&ra) } else { ma };
-            let members_b: &[usize] = if mb.is_empty() { std::slice::from_ref(&rb) } else { mb };
+            let members_a: &[usize] = if ma.is_empty() { core::slice::from_ref(&ra) } else { ma };
+            let members_b: &[usize] = if mb.is_empty() { core::slice::from_ref(&rb) } else { mb };
             let mut cross = 0usize;
             for &u in members_a {
                 for &v in members_b {
@@ -2461,29 +2456,75 @@ fn load_dismissals(path: &Path) -> HashMap<String, Dismissal> {
     let Ok(text) = fs::read_to_string(path) else {
         fail(SCRIPT, &format!("{} could not be read", path.display()));
     };
-    let parsed: Value = json::from_str(&text)
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("{} is not valid JSON: {e}", path.display())));
-    let Some(schema) = parsed.get("schema").and_then(Value::as_str) else {
-        fail(SCRIPT, &format!("{} missing `schema`", path.display()));
-    };
-    if schema != DISMISSALS_SCHEMA {
-        fail(SCRIPT, &format!("{} has schema {schema:?}, expected {DISMISSALS_SCHEMA:?}", path.display()));
+    match parse_dismissals(&text) {
+        Ok(out) => out,
+        Err(e) => fail(SCRIPT, &format!("{}: {e}", path.display())),
     }
-    let Some(arr) = parsed.get("dismissed").and_then(Value::as_array) else {
-        fail(SCRIPT, &format!("{} missing `dismissed` array", path.display()));
-    };
+}
+
+/// What is wrong with a dismissals file: its text, then what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DismissalsError {
+    NotJson(json::ParseError),
+    NotAnObject,
+    Schema(Option<String>),
+    NoList,
+    /// A key the file or a row does not have: where (`dismissed[3]` or the file), and the key.
+    Unknown { at: String, key: String },
+    /// A row's field missing or not a string.
+    Field { row: usize, key: &'static str },
+}
+
+impl core::fmt::Display for DismissalsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            DismissalsError::NotJson(e) => write!(f, "is not valid JSON: {e}"),
+            DismissalsError::NotAnObject => write!(f, "is not a JSON object"),
+            DismissalsError::Schema(None) => write!(f, "missing `schema`"),
+            DismissalsError::Schema(Some(schema)) => write!(f, "has schema {schema:?}, expected {DISMISSALS_SCHEMA:?}"),
+            DismissalsError::NoList => write!(f, "missing `dismissed` array"),
+            DismissalsError::Unknown { at, key } => write!(f, "{at} has the key `{key}`, which a dismissals file does not"),
+            DismissalsError::Field { row, key } => write!(f, "dismissed[{row}] missing string `{key}`"),
+        }
+    }
+}
+
+/// The dismissals of `text`, strictly: a key twice, or one but `schema`/`dismissed` (and in a
+/// row `id`/`a`/`b`/`reason`), is refused by name.
+fn parse_dismissals(text: &str) -> Result<HashMap<String, Dismissal>, DismissalsError> {
+    let parsed = json::parse(text).map_err(DismissalsError::NotJson)?;
+    let Some(top) = parsed.as_map() else { return Err(DismissalsError::NotAnObject) };
+    if let Some((key, _)) = top.iter().find(|(key, _)| !["schema", "dismissed"].contains(key)) {
+        return Err(DismissalsError::Unknown { at: "the file".to_owned(), key: key.to_owned() });
+    }
+    let schema = top.get("schema").and_then(Value::as_str);
+    if schema != Some(DISMISSALS_SCHEMA) {
+        return Err(DismissalsError::Schema(schema.map(str::to_owned)));
+    }
+    let Some(arr) = top.get("dismissed").and_then(Value::as_list) else { return Err(DismissalsError::NoList) };
     let mut out = HashMap::with_capacity(arr.len());
     for (idx, row) in arr.iter().enumerate() {
-        let get_str = |k: &str| {
-            row.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| fail(SCRIPT, &format!("{}: dismissed[{idx}] missing string `{k}`", path.display())))
-                .to_owned()
+        if let Some((key, _)) = row.as_map().into_iter().flat_map(|it| it.iter()).find(|(key, _)| !["id", "a", "b", "reason"].contains(key)) {
+            return Err(DismissalsError::Unknown { at: format!("dismissed[{idx}]"), key: key.to_owned() });
+        }
+        let get_str = |key: &'static str| {
+            row.get(key).and_then(Value::as_str).map(str::to_owned).ok_or(DismissalsError::Field { row: idx, key })
         };
-        let d = Dismissal { id: get_str("id"), a: get_str("a"), b: get_str("b"), reason: get_str("reason") };
+        let d = Dismissal { id: get_str("id")?, a: get_str("a")?, b: get_str("b")?, reason: get_str("reason")? };
         out.insert(d.id.clone(), d);
     }
-    out
+    Ok(out)
+}
+
+/// The text of `tools/ratchets/dups-not.json`: `dismissed` sorted by `id`, two-space pretty,
+/// a newline last (the bytes it always was: no float is in it).
+fn dismissals_text(dismissed: &HashMap<String, Dismissal>) -> String {
+    let mut rows: Vec<&Dismissal> = dismissed.values().collect();
+    rows.sort_by(|x, y| x.id.cmp(&y.id));
+    let arr = json::list(rows.into_iter().map(|d| json!({"id": d.id, "a": d.a, "b": d.b, "reason": d.reason})));
+    let mut pretty = json::to_string_pretty(&json!({"schema": DISMISSALS_SCHEMA, "dismissed": arr}));
+    pretty.push('\n');
+    pretty
 }
 
 /// Save `tools/ratchets/dups-not.json` deterministically sorted by `id`.
@@ -2493,26 +2534,7 @@ fn save_dismissals(path: &Path, dismissed: &HashMap<String, Dismissal>) {
             fail(SCRIPT, &format!("could not create {}: {e}", parent.display()));
         }
     }
-    let mut rows: Vec<&Dismissal> = dismissed.values().collect();
-    rows.sort_by(|x, y| x.id.cmp(&y.id));
-    let arr: Vec<Value> = rows
-        .into_iter()
-        .map(|d| {
-            let mut m = Map::new();
-            m.insert("id".to_owned(), Value::from(d.id.as_str()));
-            m.insert("a".to_owned(), Value::from(d.a.as_str()));
-            m.insert("b".to_owned(), Value::from(d.b.as_str()));
-            m.insert("reason".to_owned(), Value::from(d.reason.as_str()));
-            Value::Object(m)
-        })
-        .collect();
-    let mut doc = Map::new();
-    doc.insert("schema".to_owned(), Value::from(DISMISSALS_SCHEMA));
-    doc.insert("dismissed".to_owned(), Value::Array(arr));
-    let mut pretty = json::to_string_pretty(&Value::Object(doc))
-        .unwrap_or_else(|e| fail(SCRIPT, &format!("failed to format JSON: {e}")));
-    pretty.push('\n');
-    if let Err(e) = fs::write(path, pretty) {
+    if let Err(e) = fs::write(path, dismissals_text(dismissed)) {
         fail(SCRIPT, &format!("could not write {}: {e}", path.display()));
     }
 }
@@ -2733,61 +2755,55 @@ fn print_scan_table(args: &Args, items: &[Item], groups: &[DupGroup], dismissed_
 
 fn scan_json(items: &[Item], groups: &[DupGroup], dismissed_count: usize) -> Value {
     let total_removable: usize = groups.iter().map(|g| g.removable_lines).sum();
-    let mut doc = Map::new();
-    doc.insert("schema".to_owned(), Value::from(REPORT_SCHEMA));
-    doc.insert("items_scanned".to_owned(), Value::from(items.len() as u64));
-    doc.insert("groups_count".to_owned(), Value::from(groups.len() as u64));
-    doc.insert("removable_lines".to_owned(), Value::from(total_removable as u64));
-    doc.insert("dismissed_pairs".to_owned(), Value::from(dismissed_count as u64));
-    let jgroups: Vec<Value> = groups
-        .iter()
-        .map(|g| {
-            let mut gm = Map::new();
-            gm.insert("id".to_owned(), Value::from(g.group_id.as_str()));
-            gm.insert("tier".to_owned(), Value::from(g.tier.as_str()));
-            gm.insert("score".to_owned(), Value::from((g.score * 1000.0).round() / 1000.0));
-            gm.insert("removable_lines".to_owned(), Value::from(g.removable_lines as u64));
-            gm.insert("cross_crate".to_owned(), Value::from(g.crates.len() >= 2));
-            gm.insert("crates".to_owned(), Value::Array(g.crates.iter().map(|c| Value::from(c.as_str())).collect()));
-            let members: Vec<Value> = g
-                .members
-                .iter()
-                .enumerate()
-                .map(|(mi, &m)| {
-                    let it = &items[m];
-                    let (sl, el) = match (&g.block, mi) {
-                        (Some(b), 0) => (b.a_start_line, b.a_end_line),
-                        (Some(b), 1) => (b.b_start_line, b.b_end_line),
-                        _ => (it.start_line, it.end_line),
-                    };
-                    let mut mm = Map::new();
-                    mm.insert("canonical_id".to_owned(), Value::from(it.canonical_id.as_str()));
-                    mm.insert("crate".to_owned(), Value::from(it.krate.as_str()));
-                    mm.insert("path".to_owned(), Value::from(it.path.as_str()));
-                    mm.insert("start_line".to_owned(), Value::from(sl as u64));
-                    mm.insert("end_line".to_owned(), Value::from(el as u64));
-                    mm.insert("kind".to_owned(), Value::from(it.kind.as_str()));
-                    mm.insert("name".to_owned(), Value::from(it.name.as_str()));
-                    Value::Object(mm)
-                })
-                .collect();
-            gm.insert("members".to_owned(), Value::Array(members));
-            let pair_ids: Vec<Value> = g.pairs.iter().map(|p| Value::from(p.pair_id.as_str())).collect();
-            gm.insert("pair_ids".to_owned(), Value::Array(pair_ids));
-            let ident_sim = if g.pairs.is_empty() {
-                1.0
-            } else {
-                g.pairs.iter().map(|p| p.ident_sim).sum::<f64>() / g.pairs.len() as f64
+    let jgroups = json::list(groups.iter().map(|g| {
+        let members = json::list(g.members.iter().enumerate().map(|(mi, &m)| {
+            let it = &items[m];
+            let (sl, el) = match (&g.block, mi) {
+                (Some(b), 0) => (b.a_start_line, b.a_end_line),
+                (Some(b), 1) => (b.b_start_line, b.b_end_line),
+                _ => (it.start_line, it.end_line),
             };
-            gm.insert("ident_sim".to_owned(), Value::from((ident_sim * 1000.0).round() / 1000.0));
-            if let Some(ref blk) = g.block {
-                gm.insert("block_tokens".to_owned(), Value::from(blk.tokens as u64));
-            }
-            Value::Object(gm)
-        })
-        .collect();
-    doc.insert("groups".to_owned(), Value::Array(jgroups));
-    Value::Object(doc)
+            json!({
+                "canonical_id": it.canonical_id,
+                "crate": it.krate,
+                "path": it.path,
+                "start_line": sl,
+                "end_line": el,
+                "kind": it.kind.as_str(),
+                "name": it.name,
+            })
+        }));
+        let pair_ids = json::list(g.pairs.iter().map(|p| json::text(&p.pair_id)));
+        let ident_sim = if g.pairs.is_empty() {
+            1.0
+        } else {
+            g.pairs.iter().map(|p| p.ident_sim).sum::<f64>() / g.pairs.len() as f64
+        };
+        // Both floats are rounded to thousandths, so neither is in `1e-5 <= |x| < 1e-4`, the one
+        // range blaze-json writes otherwise than the old writer did: the bytes are as they were.
+        let mut gm = json::map();
+        gm.put("id", json::of(&g.group_id));
+        gm.put("tier", json::text(g.tier.as_str()));
+        gm.put("score", json::of(&((g.score * 1000.0).round() / 1000.0)));
+        gm.put("removable_lines", json::of(&g.removable_lines));
+        gm.put("cross_crate", json::of(&(g.crates.len() >= 2)));
+        gm.put("crates", json::list(g.crates.iter().map(|c| json::text(c))));
+        gm.put("members", members);
+        gm.put("pair_ids", pair_ids);
+        gm.put("ident_sim", json::of(&((ident_sim * 1000.0).round() / 1000.0)));
+        if let Some(ref blk) = g.block {
+            gm.put("block_tokens", json::of(&blk.tokens));
+        }
+        Value::Map(gm)
+    }));
+    json!({
+        "schema": REPORT_SCHEMA,
+        "items_scanned": items.len(),
+        "groups_count": groups.len(),
+        "removable_lines": total_removable,
+        "dismissed_pairs": dismissed_count,
+        "groups": jgroups,
+    })
 }
 
 fn html_escape(s: &str) -> String {
@@ -2946,7 +2962,7 @@ fn run_pipeline(args: &Args, root: &Path) -> (Vec<Item>, HashMap<String, String>
         .collect();
 
     let files = collect_sources(root, &args.dirs, &skip, args.include_examples, args.skip_generated, &tests);
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+    let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
     let mut raw_items = Vec::new();
     fan_out(
         jobs,
@@ -3015,7 +3031,7 @@ fn cmd_main(args: Args) {
                 write_html_report(&html_path, &items, &groups, &sources, dismissed.len());
             }
             if args.format == "json" {
-                write_stdout_line(&scan_json(&items, &groups, dismissed.len()).to_string());
+                write_stdout_line(&json::to_string(&scan_json(&items, &groups, dismissed.len())));
             } else {
                 print_scan_table(&args, &items, &groups, dismissed.len(), elapsed_ms);
             }
@@ -3144,7 +3160,7 @@ fn cmd_main(args: Args) {
                 DupTier::Block.finding_kind(),
                 DupTier::Semantic.finding_kind(),
             ];
-            write_stdout_line(&finding::document(SCRIPT, &kinds, out).to_string());
+            write_stdout_line(&finding::line(SCRIPT, &kinds, out));
         }
         "write" | "check" => {
             let hits = per_crate_counts(&items, &groups);
@@ -3166,7 +3182,12 @@ fn cmd_main(args: Args) {
                 base: args.base.as_deref(),
                 summary: &summary,
             };
-            ratchet::write_or_check(&run, &hits, |h| format!("{}:{} ({})", h.path, h.line, h.what));
+            // The base's count: the same scan of a checkout at `at`, with that checkout's
+            // dismissals, so a file moved whole between crates is credited (`ratchet::Moves`).
+            ratchet::write_or_check(&run, &hits, |h| format!("{}:{} ({})", h.path, h.line, h.what), |at| {
+                let (items, _, _, groups, _, _) = run_pipeline(&args, at);
+                per_crate_counts(&items, &groups)
+            });
         }
         other => fail(SCRIPT, &format!("unexpected command {other:?}")),
     }
@@ -3500,6 +3521,83 @@ pub fn generated_table_lookup(key: u32, salt: u32) -> Option<u32> {
                 && g.members.iter().filter(|&&m| items_keep[m].name == "generated_table_lookup").count() == 2
         }),
         "generated.rs should be scanned when skip_generated is false"
+    );
+
+    // The bytes `scan` json prints, of one block group: the compact form, floats rounded to
+    // thousandths as they were.
+    let item = |krate: &str, line: usize| Item {
+        krate: krate.to_owned(),
+        path: format!("crates/{krate}/src/lib.rs"),
+        kind: ItemKind::Fn,
+        name: "f".to_owned(),
+        canonical_id: format!("{krate}::f"),
+        start_line: line,
+        end_line: line + 9,
+        start_byte: 0,
+        end_byte: 0,
+        raw_ids: Vec::new(),
+        alpha_ids: Vec::new(),
+        block_ids: Vec::new(),
+        alpha_lines: Vec::new(),
+        domain_ids: Vec::new(),
+        raw_hash: [0; 32],
+        alpha_hash: [0; 32],
+        shingles: Vec::new(),
+        diversity: 1.0,
+    };
+    let span = BlockSpan { a_start_line: 2, a_end_line: 6, b_start_line: 12, b_end_line: 16, tokens: 40 };
+    let pair = |ident_sim: f64| MatchPair {
+        pair_id: "p1".to_owned(),
+        tier: DupTier::Block,
+        a: 0,
+        b: 1,
+        score: 0.9,
+        ident_sim,
+        block: Some(span.clone()),
+    };
+    let group = DupGroup {
+        group_id: "g1".to_owned(),
+        tier: DupTier::Block,
+        members: vec![0, 1],
+        pairs: vec![pair(0.8), pair(0.9)],
+        crates: vec!["alpha".to_owned(), "beta".to_owned()],
+        score: 0.912_345,
+        removable_lines: 5,
+        block: Some(span.clone()),
+    };
+    let printed = json::to_string(&scan_json(&[item("alpha", 1), item("beta", 11)], &[group], 3));
+    let want = "{\"schema\":\"blaze-dups/1\",\"items_scanned\":2,\"groups_count\":1,\"removable_lines\":5,\"dismissed_pairs\":3,\
+                \"groups\":[{\"id\":\"g1\",\"tier\":\"block\",\"score\":0.912,\"removable_lines\":5,\"cross_crate\":true,\
+                \"crates\":[\"alpha\",\"beta\"],\"members\":[{\"canonical_id\":\"alpha::f\",\"crate\":\"alpha\",\
+                \"path\":\"crates/alpha/src/lib.rs\",\"start_line\":2,\"end_line\":6,\"kind\":\"fn\",\"name\":\"f\"},\
+                {\"canonical_id\":\"beta::f\",\"crate\":\"beta\",\"path\":\"crates/beta/src/lib.rs\",\"start_line\":12,\
+                \"end_line\":16,\"kind\":\"fn\",\"name\":\"f\"}],\"pair_ids\":[\"p1\",\"p1\"],\"ident_sim\":0.85,\
+                \"block_tokens\":40}]}";
+    assert_eq!(printed, want, "the bytes of `scan` json");
+
+    // The bytes of dups-not.json, and they read back; a key the file does not have, or one
+    // given twice, is refused by name.
+    let one = Dismissal { id: "d1".to_owned(), a: "alpha::f".to_owned(), b: "beta::f".to_owned(), reason: "a \"test\"".to_owned() };
+    let dismissed = HashMap::from([(one.id.clone(), one.clone())]);
+    let text = dismissals_text(&dismissed);
+    let want = "{\n  \"schema\": \"blaze-dups-not/1\",\n  \"dismissed\": [\n    {\n      \"id\": \"d1\",\n      \
+                \"a\": \"alpha::f\",\n      \"b\": \"beta::f\",\n      \"reason\": \"a \\\"test\\\"\"\n    }\n  ]\n}\n";
+    assert_eq!(text, want, "the bytes of dups-not.json");
+    assert_eq!(parse_dismissals(&text), Ok(dismissed), "dups-not.json reads back as written");
+    let extra = text.replace("\"reason\":", "\"why\": \"x\",\n      \"reason\":");
+    assert_eq!(
+        parse_dismissals(&extra),
+        Err(DismissalsError::Unknown { at: "dismissed[0]".to_owned(), key: "why".to_owned() }),
+        "a row's unknown key"
+    );
+    let twice = text.replace("\"id\": \"d1\",", "\"id\": \"d1\", \"id\": \"d2\",");
+    assert!(matches!(parse_dismissals(&twice), Err(DismissalsError::NotJson(_))), "a key twice is refused");
+
+    // An unknown input field is refused, naming it.
+    let refused = input::read(r#"{"command": "scan", "colour": 1}"#).and_then(|it| input::of::<Args>(&it, "")).err().map(|it| it.0);
+    assert!(
+        refused.as_deref().is_some_and(|it| it.starts_with("no field colour (the fields are ")),
+        "an unknown field: {refused:?}"
     );
 
     println!("dups selftest: ok (exact, alpha, near, block, negative-control, dismiss, prune, undismiss, skip_generated verified)");

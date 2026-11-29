@@ -123,7 +123,7 @@ fn shared(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, o
     // The lang index is read before any cell is entered (once a job, as the engine's): through
     // a plain recorder of its own, or its reads would be no one's.
     let lang = Recorder::new(RecorderOpts { alloc: g });
-    let index = Index::from_source(eval_view.reading_into(&lang), LANG).unwrap_or_else(|_| panic!("the fixture's lang index"));
+    let index = Index::from_source_in(eval_view.reading_into(&lang), LANG, a()).unwrap_or_else(|_| panic!("the fixture's lang index"));
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let mut consts = Counted { names: eval_view, index: &index, bump, asked: AVec::new_in(g) };
     // No receiver pointers looked up (as `plain`'s): the lookup's names reads are a job's, not a
@@ -177,7 +177,7 @@ fn plain(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, w:
     let evals = Recorder::new(RecorderOpts { alloc: g });
     let view = Tables::new(TablesOpts { records: names, impls: None, lang_crates: LANG, reads: &rec });
     let eval_view = Tables::new(TablesOpts { records: names, impls: None, lang_crates: LANG, reads: &evals });
-    let index = Index::from_source(eval_view, LANG).unwrap_or_else(|_| panic!("the fixture's lang index"));
+    let index = Index::from_source_in(eval_view, LANG, a()).unwrap_or_else(|_| panic!("the fixture's lang index"));
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let mut consts = Counted { names: eval_view, index: &index, bump, asked: AVec::new_in(g) };
     let mut source = SeededHeads::new(SeededHeadsOpts { names: view, sized, pointers: crate::front2::receiver::Pointers::NOT_LOOKED_UP, frame, scratch: g, alloc: g, consts: Some(&mut consts), known: None, owners: None });

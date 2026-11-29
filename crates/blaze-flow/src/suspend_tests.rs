@@ -7,7 +7,6 @@
 //! drop the future while parked there).
 #![cfg(test)]
 
-use std::alloc::Global;
 use std::format;
 use std::string::String;
 
@@ -16,14 +15,14 @@ use crate::suspend::{SavedPlant, saved, saved_planted};
 
 const S: Span = Span { lo: 0, hi: 0 };
 
-fn finish(b: FlowBuilder<Global>) -> Flow<Global> {
+fn finish(b: FlowBuilder<blaze_own::Alloc<'static>>) -> Flow<blaze_own::Alloc<'static>> {
     let flow = b.finish().expect("a well-formed suspend fixture");
     crate::loans::assert_tiers_equal_for_fixture(&flow);
     flow
 }
 
 /// The first `Suspend` statement of the flow.
-fn first_suspend(flow: &Flow<Global>) -> Stmt {
+fn first_suspend(flow: &Flow<blaze_own::Alloc<'static>>) -> Stmt {
     match flow.stmts.iter().position(|r| matches!(r.kind, StmtKind::Suspend { .. })) {
         Some(s) => Stmt(s as u32),
         None => panic!("the flow has no suspend"),
@@ -40,7 +39,7 @@ fn first_suspend(flow: &Flow<Global>) -> Stmt {
 /// Expected: passes (one of the four `suspend` tests in `test blaze-flow: exit 0; N passed`).
 #[test]
 fn a_local_used_after_the_suspension_is_saved() {
-    let mut b = FlowBuilder::new_in(3, 0, Global);
+    let mut b = FlowBuilder::new_in(3, 0, crate::test_alloc());
     let (bb0, resume, cancel) = (b.block(), b.block(), b.block());
     b.start(bb0);
     b.stmt(StmtKind::StorageLive(Local(1)), S);
@@ -55,7 +54,7 @@ fn a_local_used_after_the_suspension_is_saved() {
     b.ret(S);
     let flow = finish(b);
     let s = first_suspend(&flow);
-    let got = match saved(&flow, Global) {
+    let got = match saved(&flow, crate::test_alloc()) {
         Ok(g) => g,
         Err(e) => panic!("{e:?}"),
     };
@@ -76,7 +75,7 @@ fn a_local_used_after_the_suspension_is_saved() {
 /// Expected: passes.
 #[test]
 fn a_local_dead_before_the_suspension_is_not_saved() {
-    let mut b = FlowBuilder::new_in(3, 0, Global);
+    let mut b = FlowBuilder::new_in(3, 0, crate::test_alloc());
     let o = b.origin(false);
     b.mentions(2, o);
     let (bb0, resume, cancel) = (b.block(), b.block(), b.block());
@@ -92,7 +91,7 @@ fn a_local_dead_before_the_suspension_is_not_saved() {
     b.ret(S);
     let flow = finish(b);
     let s = first_suspend(&flow);
-    let got = match saved(&flow, Global) {
+    let got = match saved(&flow, crate::test_alloc()) {
         Ok(g) => g,
         Err(e) => panic!("{e:?}"),
     };
@@ -101,8 +100,8 @@ fn a_local_dead_before_the_suspension_is_not_saved() {
 
 /// The flow of the borrowed-local case: `s0 live _1; s1 _1 = const; s2 _2 = &_1; s3 suspend;
 /// return` on both paths.
-fn borrowed_flow() -> Flow<Global> {
-    let mut b = FlowBuilder::new_in(3, 0, Global);
+fn borrowed_flow() -> Flow<blaze_own::Alloc<'static>> {
+    let mut b = FlowBuilder::new_in(3, 0, crate::test_alloc());
     let o = b.origin(false);
     b.mentions(2, o);
     let (bb0, resume, cancel): (Block, Block, Block) = (b.block(), b.block(), b.block());
@@ -121,7 +120,7 @@ fn borrowed_flow() -> Flow<Global> {
 fn borrowed_case(plant: SavedPlant) -> Result<(), String> {
     let flow = borrowed_flow();
     let s = first_suspend(&flow);
-    let got = match saved_planted(&flow, plant, Global) {
+    let got = match saved_planted(&flow, plant, crate::test_alloc()) {
         Ok(g) => g,
         Err(e) => return Err(format!("{e:?}")),
     };
@@ -168,7 +167,7 @@ fn a_borrowed_local_is_saved_even_if_unused_after() {
 /// Expected: passes.
 #[test]
 fn a_local_used_only_on_the_cancel_path_is_saved() {
-    let mut b = FlowBuilder::new_in(2, 0, Global);
+    let mut b = FlowBuilder::new_in(2, 0, crate::test_alloc());
     let (bb0, resume, cancel) = (b.block(), b.block(), b.block());
     b.start(bb0);
     b.stmt(StmtKind::StorageLive(Local(1)), S);
@@ -183,13 +182,13 @@ fn a_local_used_only_on_the_cancel_path_is_saved() {
     b.ret(S);
     let flow = finish(b);
     let s = first_suspend(&flow);
-    let got = match saved(&flow, Global) {
+    let got = match saved(&flow, crate::test_alloc()) {
         Ok(g) => g,
         Err(e) => panic!("{e:?}"),
     };
     assert!(got.is_saved(Local(1)), "local _1 must be saved: the cancel path of suspend {s} drops it");
 
-    let mut b = FlowBuilder::new_in(3, 0, Global);
+    let mut b = FlowBuilder::new_in(3, 0, crate::test_alloc());
     let (bb0, resume, cancel) = (b.block(), b.block(), b.block());
     b.start(bb0);
     b.stmt(StmtKind::StorageLive(Local(1)), S);
@@ -209,7 +208,7 @@ fn a_local_used_only_on_the_cancel_path_is_saved() {
     b.ret(S);
     let flow = finish(b);
     let s = first_suspend(&flow);
-    let got = match saved(&flow, Global) {
+    let got = match saved(&flow, crate::test_alloc()) {
         Ok(g) => g,
         Err(e) => panic!("{e:?}"),
     };
@@ -225,7 +224,7 @@ fn saved_plan_disjoint_suspends_have_no_storage_conflict() {
     // `_3` lives across both suspends; `_1` lives only across suspend 0; `_2` lives only across
     // suspend 1 after `StorageDead(_1)`. `_1` and `_2` must NOT conflict, while `_3` conflicts
     // with both.
-    let mut b = FlowBuilder::new_in(4, 0, Global);
+    let mut b = FlowBuilder::new_in(4, 0, crate::test_alloc());
     let (bb0, r0, c0, r1, c1) = (b.block(), b.block(), b.block(), b.block(), b.block());
     b.start(bb0);
     b.stmt(StmtKind::StorageLive(Local(3)), S);
@@ -259,7 +258,7 @@ fn saved_plan_disjoint_suspends_have_no_storage_conflict() {
     b.ret(S);
 
     let flow = finish(b);
-    let plan = crate::suspend::saved_plan(&flow, Global).expect("saved_plan");
+    let plan = crate::suspend::saved_plan(&flow, crate::test_alloc()).expect("saved_plan");
     assert_eq!(plan.locals.as_slice(), &[Local(1), Local(2), Local(3)]);
     let conflicts = |i: usize, j: usize| plan.conflicts[i] & (1u64 << j) != 0;
     assert!(!conflicts(0, 1) && !conflicts(1, 0), "_1 and _2 are storage-disjoint and must not conflict");

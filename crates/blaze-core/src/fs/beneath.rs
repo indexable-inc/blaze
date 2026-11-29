@@ -1,6 +1,7 @@
-//! Kernel-enforced capability confinement (`openat` + `O_NOFOLLOW` component walk on Unix,
-//! `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux) and zero-memset uninitialized
-//! `pread` directly into a caller's `Vec<u8, A>`.
+//! Kernel-enforced capability confinement (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
+//! where the kernel has it and allows it, else an `openat` + `O_NOFOLLOW` component walk: one
+//! [`BeneathRoute`] chosen once per process, never switched on a failure) and zero-memset uninitialized
+//! `pread` directly into a caller's `blaze_own::Vec<u8, A>`.
 
 use core::{alloc::Allocator, mem::MaybeUninit};
 use std::{
@@ -74,75 +75,250 @@ fn open_dir_fd(path: &Path) -> io::Result<OwnedFd> {
     })
 }
 
+/// How an open beneath a driver's root ([`open_beneath_readonly`], [`open_beneath_dir`]) keeps
+/// to the root on this system: chosen once per process ([`beneath_route`]) from a stated fact,
+/// said once under a span, and never switched on a failure (rules 3 and 78). The chosen
+/// route's failure is the error, naming the file ([`BeneathRefused`]).
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BeneathRoute {
+    /// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (Linux 5.6): the kernel resolves the
+    /// whole path in one call.
+    #[cfg(target_os = "linux")]
+    Openat2,
+    /// `openat(O_NOFOLLOW)` a component at a time from the root's descriptor, because of `why`.
+    Walk { why: WalkWhy },
+}
+
+/// Why [`BeneathRoute::Walk`] is the route here: the fact it was chosen from.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalkWhy {
+    /// Not Linux: the system has no `openat2` (macOS).
+    #[cfg(not(target_os = "linux"))]
+    NotLinux,
+    /// The kernel lacks `openat2`: its probe answered `ENOSYS` (a kernel before 5.6).
+    #[cfg(target_os = "linux")]
+    KernelLacksOpenat2,
+    /// `openat2` is denied in this process: its probe answered `EPERM` or `EACCES` (a seccomp
+    /// filter or a sysctl), whether or not the kernel has it. A different fact from
+    /// [`WalkWhy::KernelLacksOpenat2`], said apart.
+    #[cfg(target_os = "linux")]
+    Openat2Denied,
+}
+
+#[cfg(unix)]
+impl BeneathRoute {
+    /// The route and why, as its span and its errors say it.
+    const fn name(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "linux")]
+            BeneathRoute::Openat2 => "openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)",
+            #[cfg(not(target_os = "linux"))]
+            BeneathRoute::Walk { why: WalkWhy::NotLinux } => {
+                "openat(O_NOFOLLOW) a component at a time (no openat2 on this system)"
+            }
+            #[cfg(target_os = "linux")]
+            BeneathRoute::Walk { why: WalkWhy::KernelLacksOpenat2 } => {
+                "openat(O_NOFOLLOW) a component at a time (the kernel lacks openat2: ENOSYS)"
+            }
+            #[cfg(target_os = "linux")]
+            BeneathRoute::Walk { why: WalkWhy::Openat2Denied } => {
+                "openat(O_NOFOLLOW) a component at a time (openat2 is denied here: EPERM/EACCES, a seccomp filter or a sysctl)"
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl core::fmt::Display for BeneathRoute {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// What the system says of `openat2`: the one input of [`choose_route`].
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Openat2Fact {
+    /// Not Linux.
+    #[cfg(not(target_os = "linux"))]
+    NotThisOs,
+    /// Present and allowed (`KernelFacts`' probe: `EINVAL` for a too-short `how`).
+    #[cfg(target_os = "linux")]
+    Present,
+    /// `ENOSYS`.
+    #[cfg(target_os = "linux")]
+    Absent,
+    /// `EPERM` or `EACCES`.
+    #[cfg(target_os = "linux")]
+    Denied,
+}
+
+/// The route a system with `openat2` as `fact` says takes: `openat2` where it is there and
+/// allowed, else the walk with the reason kept apart (absent is not denied).
+#[cfg(unix)]
+const fn choose_route(fact: Openat2Fact) -> BeneathRoute {
+    match fact {
+        #[cfg(not(target_os = "linux"))]
+        Openat2Fact::NotThisOs => BeneathRoute::Walk { why: WalkWhy::NotLinux },
+        #[cfg(target_os = "linux")]
+        Openat2Fact::Present => BeneathRoute::Openat2,
+        #[cfg(target_os = "linux")]
+        Openat2Fact::Absent => BeneathRoute::Walk { why: WalkWhy::KernelLacksOpenat2 },
+        #[cfg(target_os = "linux")]
+        Openat2Fact::Denied => BeneathRoute::Walk { why: WalkWhy::Openat2Denied },
+    }
+}
+
+/// Why the system's facts could not be had: blaze-sys's [`KernelFacts`] probe answered
+/// something it should not (Linux); nothing elsewhere.
+///
+/// [`KernelFacts`]: blaze_sys::linux::probe::KernelFacts
+#[cfg(target_os = "linux")]
+type FactsError = blaze_sys::linux::probe::ProbeError;
+#[cfg(all(unix, not(target_os = "linux")))]
+type FactsError = core::convert::Infallible;
+
+/// The system's `openat2` fact. On Linux, blaze-sys's one probe home, [`KernelFacts::probe`]
+/// (`openat2(-1, NULL, NULL, 0)`: `EINVAL` present, `ENOSYS` absent, `EPERM`/`EACCES` denied).
+///
+/// The end state: the top-level process's `KernelFacts`, probed before its second thread, is
+/// handed down to the driver and its [`crate::threads::inline::Inline`] (rule 75), and this
+/// process-wide probe goes. Nothing makes one at the top yet; only `presence(Openat2)` is read
+/// here, which the probe answers truly in a process with threads too.
+///
+/// [`KernelFacts::probe`]: blaze_sys::linux::probe::KernelFacts::probe
+#[cfg(unix)]
+fn openat2_fact() -> Result<Openat2Fact, FactsError> {
+    #[cfg(target_os = "linux")]
+    {
+        use blaze_sys::linux::probe::{Fact, KernelFacts, Presence};
+        let facts = KernelFacts::probe()?;
+        Ok(match facts.presence(Fact::Openat2) {
+            Presence::Present => Openat2Fact::Present,
+            Presence::Absent => Openat2Fact::Absent,
+            Presence::Denied => Openat2Fact::Denied,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(Openat2Fact::NotThisOs)
+    }
+}
+
+/// The route of this process, decided once.
+#[cfg(unix)]
+static ROUTE: std::sync::OnceLock<Result<BeneathRoute, FactsError>> = std::sync::OnceLock::new();
+
+/// This process's [`BeneathRoute`]: decided the first time from [`openat2_fact`] and said once
+/// under a span naming the route and why; the facts' probe failing is the error, every time.
+#[cfg(unix)]
+pub(crate) fn beneath_route() -> io::Result<BeneathRoute> {
+    let mut decided_now = false;
+    let decided = *ROUTE.get_or_init(|| {
+        decided_now = true;
+        openat2_fact().map(choose_route)
+    });
+    // alloc: an error path.
+    let route = decided.map_err(io::Error::other)?;
+    if decided_now && crate::lock::installed().is_some() {
+        crate::lock::io_wait("opens beneath a root by", route.name(), || ());
+    }
+    Ok(route)
+}
+
+/// An open beneath the driver's root that its route refused: the route, the file, and the
+/// kernel's answer (whose kind the `io::Error` carrying it keeps).
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct BeneathRefused {
+    pub(crate) route: BeneathRoute,
+    pub(crate) rel: FileName,
+    pub(crate) error: io::Error,
+}
+
+#[cfg(unix)]
+impl core::fmt::Display for BeneathRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "opening {} beneath the driver's root by {}: {}", self.rel, self.route, self.error)
+    }
+}
+
+#[cfg(unix)]
+impl core::error::Error for BeneathRefused {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// `error` of `route` opening `rel`, as an `io::Error` of the same kind naming them.
+#[cfg(unix)]
+fn refused(route: BeneathRoute, rel: &FileName, error: io::Error) -> io::Error {
+    let kind = error.kind();
+    // alloc: an error path.
+    io::Error::new(kind, BeneathRefused { route, rel: rel.share(), error })
+}
+
 /// Opens `rel` beneath `root` strictly without following any symbolic link in any intermediate
-/// directory or at the final leaf (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` component-by-component
-/// via `openat`, or `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux).
+/// directory or at the final leaf, by this process's [`BeneathRoute`]
+/// (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, or `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`
+/// component-by-component via `openat`).
 #[cfg(unix)]
 pub(crate) fn open_beneath_readonly(root_dir: &RootDir, root: &Path, rel: &FileName) -> io::Result<File> {
-    let owned_fallback;
+    let route = beneath_route()?;
+    let owned_root;
     let base_fd: BorrowedFd<'_> = match root_dir.as_fd() {
         Some(fd) => fd,
         None => {
-            owned_fallback = open_dir_fd(root)?;
-            use std::os::fd::AsFd as _;
-            owned_fallback.as_fd()
+            owned_root = open_dir_fd(root)?;
+            owned_root.as_fd()
         }
     };
-
-    #[cfg(target_os = "linux")]
-    if let Some(res) = try_openat2_beneath(base_fd, rel) {
-        return res;
-    }
-
-    walk_openat_nofollow(base_fd, rel)
+    let opened = match route {
+        #[cfg(target_os = "linux")]
+        BeneathRoute::Openat2 => {
+            use blaze_sys::linux::OpenFlags;
+            openat2_beneath(base_fd, rel, OpenFlags::READ | OpenFlags::NONBLOCK).map(File::from)
+        }
+        BeneathRoute::Walk { .. } => walk_openat_nofollow(base_fd, rel),
+    };
+    opened.map_err(|error| refused(route, rel, error))
 }
 
+/// [`BeneathRoute::Openat2`]: `rel` opened beneath `base_fd` with `flags`, close-on-exec, in
+/// one `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`. Every answer but `EINTR` is the
+/// error, `ENOSYS` and `EPERM` too: the route was chosen from the facts before the call.
 #[cfg(target_os = "linux")]
-fn try_openat2_beneath(base_fd: BorrowedFd<'_>, rel: &FileName) -> Option<io::Result<File>> {
-    // Linux openat2(2) `struct open_how` (u64 flags, u64 mode, u64 resolve).
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    const RESOLVE_BENEATH: u64 = 0x08;
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-
-    let how = OpenHow {
-        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+fn openat2_beneath(
+    base_fd: BorrowedFd<'_>,
+    rel: &FileName,
+    flags: blaze_sys::linux::OpenFlags,
+) -> io::Result<OwnedFd> {
+    use blaze_sys::{
+        Errno,
+        linux::{OpenFlags, OpenHow, Resolve},
     };
-    let res = super::with_c_path(Path::new(rel.as_str()), |cpath| {
+    let how = OpenHow::new(flags | OpenFlags::CLOSE_ON_EXEC, 0, Resolve::BENEATH | Resolve::NO_SYMLINKS);
+    super::with_c_path(Path::new(rel.as_str()), |cpath| {
         let mut interrupted = 0;
         loop {
-            #[expect(unsafe_code, reason = "Linux openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) kernel-enforced confinement")]
-            let raw = unsafe {
-                libc::syscall(
-                    libc::SYS_openat2,
-                    base_fd.as_raw_fd(),
-                    cpath.as_ptr(),
-                    (&raw const how).cast::<libc::c_void>(),
-                    core::mem::size_of::<OpenHow>(),
-                )
-            };
-            if raw >= 0 {
-                #[expect(unsafe_code, reason = "raw >= 0 is a freshly opened kernel file descriptor")]
-                return Ok(unsafe { File::from_raw_fd(raw as libc::c_int) });
+            let opened = blaze_sys::linux::openat2(
+                blaze_sys::Fd::new(base_fd.as_raw_fd()),
+                blaze_sys::Path::new(cpath),
+                &how,
+            );
+            match opened {
+                #[expect(unsafe_code, reason = "a freshly opened kernel file descriptor, handed from blaze-sys's owner")]
+                // SAFETY: the call opened it for this caller alone; owned once from here.
+                Ok(fd) => return Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) }),
+                Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
+                    interrupted += 1;
+                }
+                Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
             }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) && interrupted < INTERRUPTS_MOST {
-                interrupted += 1;
-                continue;
-            }
-            return Err(err);
         }
-    });
-    match res {
-        Err(ref e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
-        other => Some(other),
-    }
+    })
 }
 
 #[cfg(unix)]
@@ -239,7 +415,7 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
 /// `fstat` for length, `try_reserve(len + 1)` (NO zero-fill!), `pread` directly into spare
 /// capacity, and `set_len` once the full `stated` bytes land. On `NoRoom`, `Moved`, or `Err`,
 /// `into.len()` stays untouched.
-pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut Vec<u8, A>) -> io::Result<LentRead> {
+pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut blaze_own::Vec<u8, A>) -> io::Result<LentRead> {
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -277,7 +453,7 @@ pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut Vec<u8, A
 
 /// [`crate::Effect::ReadAll`] straight into `into`'s uninitialized spare capacity (zero
 /// `memset(0)`, zero intermediate `Vec`, zero copy). A missing file reads as 0 bytes.
-pub(crate) fn read_whole_into_vec<A: Allocator>(path: &Path, into: &mut Vec<u8, A>) -> io::Result<LentRead> {
+pub(crate) fn read_whole_into_vec<A: Allocator>(path: &Path, into: &mut blaze_own::Vec<u8, A>) -> io::Result<LentRead> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LentRead::Read { len: 0 }),
@@ -295,7 +471,7 @@ pub(crate) fn read_confined_into_vec<A: Allocator>(
     root: &Path,
     rel: &FileName,
     range: Option<(u64, usize)>,
-    into: &mut Vec<u8, A>,
+    into: &mut blaze_own::Vec<u8, A>,
 ) -> io::Result<LentRead> {
     let file = match open_beneath_readonly(root_dir, root, rel) {
         Ok(file) => file,
@@ -339,22 +515,33 @@ pub(crate) fn read_confined_into_vec<A: Allocator>(
 }
 
 /// Opens directory `rel` strictly beneath `root_dir` without following any symbolic link in any
-/// component (Linux `openat2(O_DIRECTORY | RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` or Unix
-/// component-by-component `openat(O_DIRECTORY | O_NOFOLLOW)`).
+/// component, by this process's [`BeneathRoute`] (`openat2(O_DIRECTORY | RESOLVE_BENEATH |
+/// RESOLVE_NO_SYMLINKS)`, or component-by-component `openat(O_DIRECTORY | O_NOFOLLOW)`).
 #[cfg(unix)]
 fn open_beneath_dir(root_dir: &RootDir, root: &Path, rel: &FileName) -> io::Result<OwnedFd> {
-    let owned_fallback;
+    let route = beneath_route()?;
+    let owned_root;
     let base_fd: BorrowedFd<'_> = match root_dir.as_fd() {
         Some(fd) => fd,
         None => {
-            owned_fallback = open_dir_fd(root)?;
-            owned_fallback.as_fd()
+            owned_root = open_dir_fd(root)?;
+            owned_root.as_fd()
         }
     };
-    #[cfg(target_os = "linux")]
-    if let Some(res) = try_openat2_beneath_dir(base_fd, rel) {
-        return res;
-    }
+    let opened = match route {
+        #[cfg(target_os = "linux")]
+        BeneathRoute::Openat2 => {
+            use blaze_sys::linux::OpenFlags;
+            openat2_beneath(base_fd, rel, OpenFlags::READ | OpenFlags::DIRECTORY)
+        }
+        BeneathRoute::Walk { .. } => walk_dir_nofollow(base_fd, rel),
+    };
+    opened.map_err(|error| refused(route, rel, error))
+}
+
+/// [`BeneathRoute::Walk`] for a directory: each component `openat(O_DIRECTORY | O_NOFOLLOW)`.
+#[cfg(unix)]
+fn walk_dir_nofollow(base_fd: BorrowedFd<'_>, rel: &FileName) -> io::Result<OwnedFd> {
     let mut owned_cur: Option<OwnedFd> = None;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     for part in rel.as_str().split('/') {
@@ -368,55 +555,6 @@ fn open_beneath_dir(root_dir: &RootDir, root: &Path, rel: &FileName) -> io::Resu
         owned_cur = Some(openat_one(dir_raw, part, flags)?);
     }
     owned_cur.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty relative directory"))
-}
-
-#[cfg(target_os = "linux")]
-fn try_openat2_beneath_dir(base_fd: BorrowedFd<'_>, rel: &FileName) -> Option<io::Result<OwnedFd>> {
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    const RESOLVE_BENEATH: u64 = 0x08;
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-    let raw_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    let Ok(flags) = u64::try_from(raw_flags) else {
-        return None;
-    };
-    let how = OpenHow { flags, mode: 0, resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS };
-    let res = super::with_c_path(Path::new(rel.as_str()), |cpath| {
-        let mut interrupted = 0;
-        loop {
-            #[expect(unsafe_code, reason = "Linux openat2(O_DIRECTORY | RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) confined directory open")]
-            let raw = unsafe {
-                libc::syscall(
-                    libc::SYS_openat2,
-                    base_fd.as_raw_fd(),
-                    cpath.as_ptr(),
-                    (&raw const how).cast::<libc::c_void>(),
-                    core::mem::size_of::<OpenHow>(),
-                )
-            };
-            if raw >= 0 {
-                let Ok(fd) = libc::c_int::try_from(raw) else {
-                    return Err(io::Error::other("openat2 returned out-of-range fd"));
-                };
-                #[expect(unsafe_code, reason = "fd >= 0 is a freshly opened kernel directory descriptor")]
-                return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) && interrupted < INTERRUPTS_MOST {
-                interrupted += 1;
-                continue;
-            }
-            return Err(err);
-        }
-    });
-    match res {
-        Err(ref e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
-        other => Some(other),
-    }
 }
 
 /// Kernel-confined directory listing: opens `rel` strictly beneath `root_dir` without following
@@ -659,4 +797,50 @@ pub(crate) fn sweep_parts_confined(
         }
     }
     Ok(removed)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io;
+
+    use crate::FileName;
+
+    use super::{BeneathRoute, Openat2Fact, WalkWhy, beneath_route, choose_route, refused};
+
+    /// The route is decided from the stated fact of `openat2`, never from a failed open:
+    /// `openat2` where it is present and allowed, the walk where it is absent (`ENOSYS`) or
+    /// denied (`EPERM`/`EACCES`), each said with its own reason; and the process's route is
+    /// decided once. Fails with `choose_route` folding denied into absent (the old
+    /// `ENOSYS | EPERM` match) or taking `openat2` for either.
+    #[test]
+    fn the_beneath_route_is_decided_from_the_openat2_fact() {
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(choose_route(Openat2Fact::Present), BeneathRoute::Openat2);
+            let absent = choose_route(Openat2Fact::Absent);
+            let denied = choose_route(Openat2Fact::Denied);
+            assert_eq!(absent, BeneathRoute::Walk { why: WalkWhy::KernelLacksOpenat2 });
+            assert_eq!(denied, BeneathRoute::Walk { why: WalkWhy::Openat2Denied });
+            assert_ne!(absent.name(), denied.name());
+            assert!(absent.name().contains("ENOSYS"), "{absent}");
+            assert!(denied.name().contains("EPERM"), "{denied}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(choose_route(Openat2Fact::NotThisOs), BeneathRoute::Walk { why: WalkWhy::NotLinux });
+        let first = beneath_route().expect("the system's facts");
+        assert_eq!(beneath_route().expect("the system's facts"), first);
+    }
+
+    /// The chosen route's refusal is the error, naming the file and the route and keeping the
+    /// kernel's kind (a `NotFound` stays one: the readers make it `LentRead::NotFound`).
+    #[test]
+    fn a_refused_open_names_the_file_and_the_route() {
+        let rel = FileName::new("dir/missing").expect("a file name");
+        let route = beneath_route().expect("the system's facts");
+        let error = refused(route, &rel, io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let said = error.to_string();
+        assert!(said.contains("dir/missing"), "{said}");
+        assert!(said.contains(route.name()), "{said}");
+    }
 }

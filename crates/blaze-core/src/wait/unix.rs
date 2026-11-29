@@ -10,16 +10,13 @@ use super::{Clock, Deadline, Once, WaitError, Waited, until};
 /// exactly one `poll` with a timeout of 0, which looks and never blocks.
 pub fn readable(
     what: &'static str,
-    fds: &mut [libc::pollfd],
+    fds: &mut [PollFd],
     deadline: Option<Deadline>,
     clock: &impl Clock,
 ) -> Result<Waited<usize>, WaitError> {
     nfds_t::try_from(fds.len()).map_err(|_| {
         WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "too many descriptors"))
     })?;
-    // SAFETY: both pollfd types are repr(C) with the same int fd and short events and
-    // revents, in order. Every bit pattern is valid. The slice stays exclusively borrowed.
-    let fds = unsafe { core::slice::from_raw_parts_mut(fds.as_mut_ptr().cast::<PollFd>(), fds.len()) };
     until(what, clock, deadline, |left| {
         let timeout = left.map(|left| {
             // Rounded up, so a wait shorter than a millisecond is not a spin.

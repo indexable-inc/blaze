@@ -14,11 +14,9 @@
 //! `std`, `alloy`, `account-ext` and `test-utils = ["std", "alloy"]`, and (in the real crate)
 //! an item a dependent's test reaches only where `feature = "test-utils"` holds on `codecs`.
 
-use std::borrow::ToOwned;
-use std::string::ToString;
-use std::vec;
+use blaze_own::CollectIn as _;
 
-use super::{Opts, P, a, dep, features_of, lines, ok, opts, pkg, solve, solve_by};
+use super::{Opts, Own as _, P, a, dep, features_of, lines, ok, opts, pkg, solve, solve_by};
 use crate::input::{CfgAtom, Resolver};
 use crate::{Plant, UnitGraph, UnitKind};
 
@@ -56,7 +54,7 @@ fn has_cfg(graph: &UnitGraph<'_>, name: &str, kind: &UnitKind<'_>, atom: &CfgAto
 }
 
 fn with(tests: bool, no_default_features: bool, features: &[&str], plant: Plant) -> Opts {
-    Opts { tests, no_default_features, features: features.iter().map(|f| (*f).to_owned()).collect(), plant, ..opts(Resolver::V2) }
+    Opts { tests, no_default_features, features: features.iter().map(|f| (*f).own()).collect_in(a()), plant, ..opts(Resolver::V2) }
 }
 
 /// Rule 6 (resolver 2, "Feature resolver version 2": "Dev-dependencies do not activate features
@@ -79,13 +77,13 @@ fn a_test_unit_sees_the_dev_dependencys_features_and_the_library_build_does_not(
     let w = world();
     assert_eq!(
         ok(&w, &with(false, false, &[], Plant::None)),
-        vec!["codecs 1.0.0 lib target [account-ext,alloy] -> ".to_string(), "prim 1.0.0 lib target [codec,default] -> codecs=codecs".to_string()]
+        vec_t!["codecs 1.0.0 lib target [account-ext,alloy] -> ".own(), "prim 1.0.0 lib target [codec,default] -> codecs=codecs".own()]
     );
     let tests = with(true, false, &[], Plant::None);
-    let want = vec![
-        "codecs 1.0.0 lib target [account-ext,alloy,std,test-utils] -> ".to_string(),
-        "prim 1.0.0 lib target [codec,default] -> codecs=codecs".to_string(),
-        "prim 1.0.0 test target [codec,default] -> codecs=codecs".to_string(),
+    let want = vec_t![
+        "codecs 1.0.0 lib target [account-ext,alloy,std,test-utils] -> ".own(),
+        "prim 1.0.0 lib target [codec,default] -> codecs=codecs".own(),
+        "prim 1.0.0 test target [codec,default] -> codecs=codecs".own(),
     ];
     assert_eq!(ok(&w, &tests), want);
     // The fixpoint is the same whichever order the work is taken in.
@@ -111,13 +109,13 @@ fn a_test_unit_sees_the_dev_dependencys_features_and_the_library_build_does_not(
 #[test]
 fn the_optional_entry_off_leaves_the_library_without_it_and_the_harness_with_it() {
     let w = world();
-    assert_eq!(ok(&w, &with(false, true, &[], Plant::None)), vec!["prim 1.0.0 lib target [] -> ".to_string()]);
+    assert_eq!(ok(&w, &with(false, true, &[], Plant::None)), vec_t!["prim 1.0.0 lib target [] -> ".own()]);
     assert_eq!(
         ok(&w, &with(true, true, &[], Plant::None)),
-        vec![
-            "codecs 1.0.0 lib target [account-ext,alloy,std,test-utils] -> ".to_string(),
-            "prim 1.0.0 lib target [] -> ".to_string(),
-            "prim 1.0.0 test target [] -> codecs=codecs".to_string(),
+        vec_t![
+            "codecs 1.0.0 lib target [account-ext,alloy,std,test-utils] -> ".own(),
+            "prim 1.0.0 lib target [] -> ".own(),
+            "prim 1.0.0 test target [] -> codecs=codecs".own(),
         ]
     );
 }
@@ -131,11 +129,11 @@ fn the_optional_entry_off_leaves_the_library_without_it_and_the_harness_with_it(
 #[test]
 fn a_weak_feature_waits_for_dep_colon() {
     let w = world();
-    assert_eq!(ok(&w, &with(false, true, &["test-utils"], Plant::None)), vec!["prim 1.0.0 lib target [test-utils] -> ".to_string()]);
+    assert_eq!(ok(&w, &with(false, true, &["test-utils"], Plant::None)), vec_t!["prim 1.0.0 lib target [test-utils] -> ".own()]);
     let on = with(false, false, &["test-utils"], Plant::None);
-    let want = vec![
-        "codecs 1.0.0 lib target [account-ext,alloy,std,test-utils] -> ".to_string(),
-        "prim 1.0.0 lib target [codec,default,test-utils] -> codecs=codecs".to_string(),
+    let want = vec_t![
+        "codecs 1.0.0 lib target [account-ext,alloy,std,test-utils] -> ".own(),
+        "prim 1.0.0 lib target [codec,default,test-utils] -> codecs=codecs".own(),
     ];
     assert_eq!(ok(&w, &on), want);
     let first = match solve_by(&w, &on, &mut |_| 0) {
@@ -157,10 +155,10 @@ fn control_without_dev_unification_the_harness_loses_the_feature() {
     let planted = with(true, false, &[], Plant::DevIgnored);
     assert_eq!(
         ok(&w, &planted),
-        vec![
-            "codecs 1.0.0 lib target [account-ext,alloy] -> ".to_string(),
-            "prim 1.0.0 lib target [codec,default] -> codecs=codecs".to_string(),
-            "prim 1.0.0 test target [codec,default] -> codecs=codecs".to_string(),
+        vec_t![
+            "codecs 1.0.0 lib target [account-ext,alloy] -> ".own(),
+            "prim 1.0.0 lib target [codec,default] -> codecs=codecs".own(),
+            "prim 1.0.0 test target [codec,default] -> codecs=codecs".own(),
         ]
     );
     let g = graph(&w, &planted);
@@ -182,7 +180,7 @@ fn two_members_unify_one_dependency() {
     ];
     assert_eq!(
         ok(&w, &opts(Resolver::V2)),
-        vec!["m1 1.0.0 lib target [] -> s=s".to_string(), "m2 1.0.0 lib target [] -> s=s".to_string(), "s 1.0.0 lib target [a,b] -> ".to_string()]
+        vec_t!["m1 1.0.0 lib target [] -> s=s".own(), "m2 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [a,b] -> ".own()]
     );
 }
 
@@ -201,12 +199,12 @@ fn build_and_dev_dependency_features_do_not_cross() {
     ];
     assert_eq!(
         ok(&w, &Opts { tests: true, ..opts(Resolver::V2) }),
-        vec![
-            "app 1.0.0 lib target [] -> s=s".to_string(),
-            "app 1.0.0 build host [] -> s=s".to_string(),
-            "app 1.0.0 test target [] -> s=s".to_string(),
-            "s 1.0.0 lib target [dev] -> ".to_string(),
-            "s 1.0.0 lib host [host-only] -> ".to_string(),
+        vec_t![
+            "app 1.0.0 lib target [] -> s=s".own(),
+            "app 1.0.0 build host [] -> s=s".own(),
+            "app 1.0.0 test target [] -> s=s".own(),
+            "s 1.0.0 lib target [dev] -> ".own(),
+            "s 1.0.0 lib host [host-only] -> ".own(),
         ]
     );
 }
@@ -220,6 +218,6 @@ fn a_dev_dependency_for_another_platform_takes_no_part() {
     let w = [pkg("app").member().dep(dep("s")).dep(dep("s").dev().on("cfg(windows)").features(&["win"])), pkg("s").feature("win", &[])];
     assert_eq!(
         features_of(&ok(&w, &Opts { tests: true, ..opts(Resolver::V2) }), "s "),
-        vec!["s 1.0.0 lib target [] -> ".to_string()]
+        vec_t!["s 1.0.0 lib target [] -> ".own()]
     );
 }

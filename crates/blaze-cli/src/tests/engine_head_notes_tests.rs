@@ -243,3 +243,27 @@ fn one_member_fails_alone_and_its_reason_is_printed() {
     }
     assert_eq!(answers[0], answers[1], "nothing changed prints the same note and group");
 }
+
+/// A HEAD STOPPED BY A PATH THAT DOES NOT RESOLVE NAMES THAT PATH AND WHERE IT WAS LOOKED UP:
+/// `Held`'s field is `inner::Missing` and module `inner` holds no `Missing`, so `Held`'s head
+/// cannot be frozen; `reads` (which reads the field) is refused with a note quoting the path as
+/// written and the module it was looked up in, and the closing lines group by that path. Before
+/// (check-11, 2026-11-28): "heads: 1322 head(s) failed: a path did not resolve (Path): first
+/// .." named no path and no module, so 1,322 heads behind objc2's macros could not be told
+/// apart. Removing the `Why::Resolve` arm of engine_head_notes.rs `Cause::from_reason` makes
+/// the note say "(Path)" alone and this test fail.
+#[test]
+fn a_head_stopped_by_an_unresolved_path_names_the_path_and_its_module() {
+    let io = Io::simulated(SimWorld::new(23, Limits::USUAL));
+    write(&io, "Cargo.toml", "[package]\nname = \"heads\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write(&io, "src/lib.rs", "pub mod inner {\n    pub struct There;\n}\n\npub struct Held {\n    pub f: inner::Missing,\n}\n\npub fn reads(h: &Held) {\n    let _ = &h.f;\n}\n");
+    let (_, lines, checked) = said(&io, false);
+    let text = lines.join("\n");
+    println!("{}\n{text}", entries(&checked));
+    let grouped: std::vec::Vec<&std::string::String> = lines.iter().filter(|line| line.contains("heads: ") && line.contains("did not resolve")).collect();
+    assert_eq!(grouped.len(), 1, "one unresolved path grouped:\n{text}");
+    assert!(grouped[0].contains("`inner::Missing`"), "the group quotes the path as written: {}", grouped[0]);
+    // The crate's root module, by its path as a finding shows it.
+    assert!(grouped[0].contains("looked up in `heads"), "the group names the module it was looked up in: {}", grouped[0]);
+    assert!(grouped[0].contains("segment 1"), "the group names the segment that did not resolve: {}", grouped[0]);
+}

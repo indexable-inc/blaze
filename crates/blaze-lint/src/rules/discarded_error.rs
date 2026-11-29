@@ -1,0 +1,514 @@
+//! `discarded-error` (`blaze::discarded_error`; docs/v2/plan/design/errors-must-be-handled.md,
+//! class 1 of the 2026-11-27 cleanup): an error dropped where nothing says so. An error is
+//! propagated (`?`, returned), matched by variant, turned into `None` for named variants only
+//! (`bstd::error::Absent::absent_if`), or given to the one sink, `bstd::error::ignored(err,
+//! why)`, which counts it on the profile ring by reason. The token shapes below are the forms
+//! that dropped one about 5,100 times in blaze's own code (tools/ratchets/discarded-errors.txt).
+//!
+//! A token rule has no types, so it cannot know that a call returns a `Result`. It reports only
+//! shapes whose spelling is a `Result`'s and nothing else's, and says what it misses; the
+//! checker's rule on `#[blaze::must_handle]` error types (the spec, "The checker rule") is the
+//! typed, flow-sensitive form that replaces it crate by crate.
+//!
+//! | kind | shape | why it is a `Result` |
+//! |---|---|---|
+//! | `ok` | `.ok()`, not then `.ok_or(`/`.ok_or_else(` | only `Result` (and a few user types) have `ok()`; `Option` has none. `.ok()?` counts: the error becomes "absent" |
+//! | `let-underscore` | `let _ = <expr>;` or `_ = <expr>;` whose expression ends in a call's `)` | not known: the one shape here that also fires on a non-`Result` call (see below) |
+//! | `closure-wildcard` | `.unwrap_or_else(\|_\| ..)`, `.map_or_else(\|_\| ..`, `.or_else(\|_\| ..)` | `Option`'s three take a closure of no argument |
+//! | `err-wildcard` | a pattern `Err(_)`, `Err(..)`, `Err(_name)` | `Err` is `Result`'s |
+//! | `if-let-ok` | `if let Ok(..) = <expr> { .. }` with no `else` | `Ok` is `Result`'s |
+//! | `is-ok-statement` | `.is_ok();` or `.is_err();` as a statement | a test whose answer is thrown away |
+//! | `conversion` | `try_from(..)`, `try_into()`, `parse(..)`, `from_str_radix(..)`, `from_utf8(..)` then `.unwrap_or(`, `.unwrap_or_default()` or `.map_or(` | the five return `Result` by their traits' and core's definitions |
+//!
+//! Not reported, on purpose:
+//! - a `Result` whose `Err` is no error: the receiver or scrutinee is a call of
+//!   `binary_search`, `binary_search_by`, `binary_search_by_key` (the insertion point),
+//!   `compare_exchange`, `compare_exchange_weak` (the value found);
+//! - a discard whose replacement is a stop or another error: a wildcard closure or arm whose
+//!   body starts with `panic!`, `unreachable!`, `todo!`, `unimplemented!`, `return Err` or `Err(`
+//!   (the cause is lost, which `map_err` keeps, but nothing goes on as if it had succeeded);
+//! - `.map_err(|_| ..)`: the error is replaced by another one and still propagated;
+//! - `let _ = <expr>?;` (the error is propagated; the value dropped), `let _ = name;`,
+//!   `let _: T = ..`.
+//!
+//! Missed (a type would tell): `unwrap_or(..)`, `unwrap_or_default()` and `map_or(..)` on a
+//! `Result` from any other call (`Option` has all three, so the shape alone says nothing);
+//! `let Ok(..) = .. else`, `while let Ok(..)`, a `Result` bound to a name and never used; a
+//! `Result`-returning call written as a bare statement (`f();`), which rustc's `unused_must_use`
+//! already reports.
+//!
+//! False positives: `let-underscore` on a call that returns no `Result` (a `bool`, an
+//! `Option`): write the call as a statement, or `drop(..)` when the value must drop there; the
+//! other kinds only on a user type that names a method `ok`, `or_else` or a variant `Err`.
+//!
+//! No kind has a mechanical fix: which of `?`, a variant match, `absent_if` or `ignored` is
+//! right is the author's decision, so the message names all four.
+
+use super::{Kind, Module, Sink, View};
+use crate::engine::K;
+use crate::{Rule, Template, TestBits};
+
+pub(crate) const RULE: Module = Module {
+    rule: Rule::DiscardedError,
+    template: Template::DiscardedError,
+    name: "discarded-error",
+    lint: "discarded_error",
+    version: 1,
+    exempt: TestBits::ANY,
+    kinds: &KINDS,
+    check,
+};
+
+const OK: u8 = 0;
+const LET_UNDERSCORE: u8 = 1;
+const CLOSURE_WILDCARD: u8 = 2;
+const ERR_WILDCARD: u8 = 3;
+const IF_LET_OK: u8 = 4;
+const IS_OK_STATEMENT: u8 = 5;
+const CONVERSION: u8 = 6;
+
+/// What to write instead, the same for every kind but `conversion`.
+const INSTEAD: &str = "propagate it (`?`), match it by variant, keep it for named variants only \
+                       (`bstd::error::Absent::absent_if(|e| matches!(e, E::NotFound { .. }))`), or drop it on \
+                       purpose with a reason (`bstd::error::ignored(err, Why::..)`, counted in the profile)";
+
+const KINDS: [Kind; 7] = [
+    Kind {
+        name: "ok",
+        message: "turns any error into `None`: propagate it (`?`), match it by variant, `absent_if` its named \
+                  variants (`bstd::error::Absent`), or `bstd::error::ignored(err, Why::..)` (errors-must-be-handled.md)",
+    },
+    Kind {
+        name: "let-underscore",
+        message: "drops what the call returns: if it is a `Result`, propagate it (`?`), match it by variant, \
+                  `absent_if` its named variants, or `bstd::error::ignored(err, Why::..)`; if it is not, write \
+                  the call as a statement (or `drop(..)` where the value must drop)",
+    },
+    Kind {
+        name: "closure-wildcard",
+        message: "replaces any error by a value, unread: propagate it (`?`), match it by variant, `absent_if` its \
+                  named variants, or `bstd::error::ignored(err, Why::..)` (errors-must-be-handled.md)",
+    },
+    Kind {
+        name: "err-wildcard",
+        message: "an arm that matches every error and reads none: match the variants it means and propagate the \
+                  rest, or `bstd::error::ignored(err, Why::..)` (errors-must-be-handled.md)",
+    },
+    Kind {
+        name: "if-let-ok",
+        message: "goes on as if nothing happened when it fails (no `else`): propagate the error (`?`), match it by \
+                  variant, `absent_if` its named variants, or `bstd::error::ignored(err, Why::..)`",
+    },
+    Kind {
+        name: "is-ok-statement",
+        message: "asks whether it failed and throws the answer away: propagate the error (`?`), match it, or \
+                  `bstd::error::ignored(err, Why::..)` (errors-must-be-handled.md)",
+    },
+    Kind {
+        name: "conversion",
+        message: "replaces a failed conversion by a value: for integers say what happens with blaze-int \
+                  (`widen_to` where nothing is lost, `saturate`, `truncate_to`, `narrow()?`, `narrow_or_stop()` \
+                  with its invariant); otherwise propagate the error (`?`) or match it by variant",
+    },
+];
+
+// `INSTEAD` is the words every message above spells out; kept as one constant for the spec.
+const _: &str = INSTEAD;
+
+/// The calls whose `Err` is no error: a `Result` of them may be dropped or matched loosely.
+const NOT_ERRORS: [&str; 5] = ["binary_search", "binary_search_by", "binary_search_by_key", "compare_exchange", "compare_exchange_weak"];
+/// The calls that return a `Result` by definition (a trait's or core's), for `conversion`.
+const CONVERSIONS: [&str; 5] = ["try_from", "try_into", "parse", "from_str_radix", "from_utf8"];
+/// What replaces a conversion's failure by a value.
+const DEFAULTS: [&str; 3] = ["unwrap_or", "unwrap_or_default", "map_or"];
+/// The closure-taking methods whose `|_|` reads no error.
+const CLOSURE_TAKERS: [&str; 3] = ["unwrap_or_else", "map_or_else", "or_else"];
+/// The first words of a body that stops or is another error: not a silent discard.
+const STOPS: [&str; 4] = ["panic", "unreachable", "todo", "unimplemented"];
+/// How far back a `match`'s scrutinee is looked for from its `{` (rule 18).
+const MOST_SCRUTINEE: usize = 64;
+
+fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
+    let n = v.len();
+    let mut i = 0;
+    // Bounded: one turn per token.
+    while i < n {
+        if let Some(word) = v.ident(i) {
+            match word {
+                "ok" => ok(v, i, sink),
+                "let" => let_underscore(v, i, sink),
+                "_" => bare_underscore(v, i, sink),
+                "Err" => err_wildcard(v, i, sink),
+                "if" => if_let_ok(v, i, sink),
+                "is_ok" | "is_err" => is_ok_statement(v, i, sink),
+                w if CLOSURE_TAKERS.contains(&w) => closure_wildcard(v, i, sink),
+                w if CONVERSIONS.contains(&w) => conversion(v, i, sink),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+}
+
+/// The name of the call whose `)` is at `close`: the identifier before its `(`, a turbofish
+/// (`f::<T>(`) passed over.
+fn callee(v: &View<'_>, close: usize) -> Option<&'static str> {
+    let open = v.opening(close)?;
+    let mut at = open.checked_sub(1)?;
+    if v.punct(at, b'>') {
+        // `name::<..>(`: back over the generic arguments to the `::`.
+        let mut depth = 0usize;
+        // Bounded: each turn moves `at` back, to the first token at most.
+        loop {
+            match v.kind(at)? {
+                K::P(b'>') => depth += 1,
+                K::P(b'<') => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            at = at.checked_sub(1)?;
+        }
+        at = at.checked_sub(3)?;
+        if !v.colons(at + 1) {
+            return None;
+        }
+    }
+    let name = v.ident(at)?;
+    NOT_ERRORS.iter().chain(CONVERSIONS.iter()).copied().find(|it| *it == name)
+}
+
+/// Whether the call ending at `close` is one whose `Err` is no error.
+fn not_an_error(v: &View<'_>, close: usize) -> bool {
+    v.punct(close, b')') && callee(v, close).is_some_and(|name| NOT_ERRORS.contains(&name))
+}
+
+/// Whether the tokens `from..to` name a call of one whose `Err` is no error.
+fn names_not_an_error(v: &View<'_>, from: usize, to: usize) -> bool {
+    (from..to).any(|j| v.ident(j).is_some_and(|w| NOT_ERRORS.contains(&w)) && v.punct(j + 1, b'('))
+}
+
+/// Whether the body starting at `at` (a `{` passed over) stops or is another error.
+fn stops_or_errs(v: &View<'_>, mut at: usize) -> bool {
+    if v.punct(at, b'{') {
+        at += 1;
+    }
+    match v.ident(at) {
+        Some(w) if STOPS.contains(&w) => v.punct(at + 1, b'!'),
+        Some("return") => v.is_ident(at + 1, "Err"),
+        Some("Err") => v.punct(at + 1, b'('),
+        _ => false,
+    }
+}
+
+/// `.ok()`, not then `.ok_or(`/`.ok_or_else(`, on a receiver that is not a non-error call.
+fn ok(v: &View<'_>, i: usize, sink: &mut Sink<'_, '_>) {
+    if !(i > 0 && v.punct(i - 1, b'.') && v.punct(i + 1, b'(') && v.punct(i + 2, b')')) {
+        return;
+    }
+    if v.punct(i + 3, b'.') && (v.is_ident(i + 4, "ok_or") || v.is_ident(i + 4, "ok_or_else")) {
+        return;
+    }
+    if i >= 2 && not_an_error(v, i - 2) {
+        return;
+    }
+    sink.report(v.span(i - 1, i + 2), OK);
+}
+
+/// The `;` that ends the statement whose expression starts at `from`, brackets passed over.
+fn statement_end(v: &View<'_>, from: usize) -> Option<usize> {
+    let mut j = from;
+    // Bounded: each turn moves `j` forward, to the last token at most.
+    while let Some(k) = v.kind(j) {
+        match k {
+            K::P(b';') => return Some(j),
+            K::P(b'(' | b'[' | b'{') => j = v.closing(j)?,
+            K::P(b')' | b']' | b'}') => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The expression from `from` to the statement's `;` drops a call's value: it ends in `)`, not
+/// in `?`, and is not a non-error call.
+fn report_dropped_call(v: &View<'_>, start: usize, from: usize, sink: &mut Sink<'_, '_>) {
+    let Some(end) = statement_end(v, from) else { return };
+    let last = end.saturating_sub(1);
+    if last < from || !v.punct(last, b')') || not_an_error(v, last) {
+        return;
+    }
+    sink.report(v.span(start, last), LET_UNDERSCORE);
+}
+
+/// `=` at `at` is an assignment: not `==` or `=>`.
+fn assigns(v: &View<'_>, at: usize) -> bool {
+    v.punct(at, b'=') && !v.pair(at, b'=', b'=') && !v.pair(at, b'=', b'>')
+}
+
+/// `let _ = <call>;`.
+fn let_underscore(v: &View<'_>, i: usize, sink: &mut Sink<'_, '_>) {
+    if v.is_ident(i + 1, "_") && assigns(v, i + 2) {
+        report_dropped_call(v, i, i + 3, sink);
+    }
+}
+
+/// `_ = <call>;` at the start of a statement.
+fn bare_underscore(v: &View<'_>, i: usize, sink: &mut Sink<'_, '_>) {
+    let starts = i == 0 || matches!(v.kind(i - 1), Some(K::P(b';' | b'{' | b'}')));
+    if starts && assigns(v, i + 1) {
+        report_dropped_call(v, i, i + 2, sink);
+    }
+}
+
+/// `.unwrap_or_else(|_| ..)` and its two kin, whose body neither stops nor is an error.
+fn closure_wildcard(v: &View<'_>, i: usize, sink: &mut Sink<'_, '_>) {
+    let shaped = i > 0
+        && v.punct(i - 1, b'.')
+        && v.punct(i + 1, b'(')
+        && v.punct(i + 2, b'|')
+        && v.is_ident(i + 3, "_")
+        && v.punct(i + 4, b'|');
+    if !shaped || stops_or_errs(v, i + 5) {
+        return;
+    }
+    if i >= 2 && not_an_error(v, i - 2) {
+        return;
+    }
+    sink.report(v.span(i - 1, i + 4), CLOSURE_WILDCARD);
+}
+
+/// The scrutinee of the `match` whose arms the token at `at` is among names a non-error call.
+fn in_match_of_not_an_error(v: &View<'_>, at: usize) -> bool {
+    // The `{` of the arms: the nearest unclosed one before `at`.
+    let mut depth = 0usize;
+    let mut j = at;
+    let open = loop {
+        let Some(prev) = j.checked_sub(1) else { return false };
+        j = prev;
+        match v.kind(j) {
+            Some(K::P(b'}' | b')' | b']')) => depth += 1,
+            Some(K::P(b'(' | b'[')) if depth > 0 => depth -= 1,
+            Some(K::P(b'{')) if depth > 0 => depth -= 1,
+            Some(K::P(b'{')) => break j,
+            Some(_) => {}
+            None => return false,
+        }
+    };
+    let from = open.saturating_sub(MOST_SCRUTINEE);
+    let Some(word) = (from..open).rev().find(|k| v.is_ident(*k, "match")) else { return false };
+    names_not_an_error(v, word + 1, open)
+}
+
+/// A pattern `Err(_)`, `Err(..)` or `Err(_name)`: followed by `=>`, `|`, `if` (a guard) or the
+/// `=` of an `if let`/`let .. else`.
+fn err_wildcard(v: &View<'_>, i: usize, sink: &mut Sink<'_, '_>) {
+    if !v.punct(i + 1, b'(') {
+        return;
+    }
+    let close = if v.ident(i + 2).is_some_and(|w| w.starts_with('_')) && v.punct(i + 3, b')') {
+        i + 3
+    } else if v.pair(i + 2, b'.', b'.') && v.punct(i + 4, b')') {
+        i + 4
+    } else {
+        return;
+    };
+    let after = close + 1;
+    if v.pair(after, b'=', b'>') {
+        if stops_or_errs(v, after + 2) || in_match_of_not_an_error(v, i) {
+            return;
+        }
+    } else if assigns(v, after) {
+        // `if let Err(_) = <expr> {`: the scrutinee is up to the block.
+        let to = (after..v.len()).find(|k| v.punct(*k, b'{')).unwrap_or(after);
+        if names_not_an_error(v, after, to) {
+            return;
+        }
+    } else if !(v.punct(after, b'|') || v.is_ident(after, "if")) {
+        return;
+    } else if in_match_of_not_an_error(v, i) {
+        return;
+    }
+    sink.report(v.span(i, close), ERR_WILDCARD);
+}
+
+/// `if let Ok(..) = <expr> { .. }` with no `else`.
+fn if_let_ok(v: &View<'_>, i: usize, sink: &mut Sink<'_, '_>) {
+    if !(v.is_ident(i + 1, "let") && v.is_ident(i + 2, "Ok") && v.punct(i + 3, b'(')) {
+        return;
+    }
+    let Some(close) = v.closing(i + 3) else { return };
+    if !assigns(v, close + 1) {
+        return;
+    }
+    // The block: the first `{` after the `=` outside brackets.
+    let mut j = close + 2;
+    let block = loop {
+        match v.kind(j) {
+            Some(K::P(b'{')) => break j,
+            Some(K::P(b'(' | b'[')) => match v.closing(j) {
+                Some(end) => j = end + 1,
+                None => return,
+            },
+            Some(K::P(b';' | b')' | b']' | b'}')) | None => return,
+            Some(_) => j += 1,
+        }
+    };
+    if names_not_an_error(v, close + 2, block) {
+        return;
+    }
+    let Some(end) = v.closing(block) else { return };
+    if v.is_ident(end + 1, "else") {
+        return;
+    }
+    sink.report(v.span(i, close), IF_LET_OK);
+}
+
+/// `.is_ok();` / `.is_err();`.
+fn is_ok_statement(v: &View<'_>, i: usize, sink: &mut Sink<'_, '_>) {
+    if i > 0 && v.punct(i - 1, b'.') && v.punct(i + 1, b'(') && v.punct(i + 2, b')') && v.punct(i + 3, b';') {
+        if i >= 2 && not_an_error(v, i - 2) {
+            return;
+        }
+        sink.report(v.span(i - 1, i + 3), IS_OK_STATEMENT);
+    }
+}
+
+/// `try_from(..)` and kin, then `.unwrap_or(`, `.unwrap_or_default()` or `.map_or(`.
+fn conversion(v: &View<'_>, i: usize, sink: &mut Sink<'_, '_>) {
+    // `parse::<T>(`: the call's `(` after the turbofish.
+    let mut open = i + 1;
+    if v.colons(open) && v.punct(open + 2, b'<') {
+        let mut depth = 0usize;
+        let mut j = open + 2;
+        // Bounded: each turn moves `j` forward, to the last token at most.
+        loop {
+            match v.kind(j) {
+                Some(K::P(b'<')) => depth += 1,
+                Some(K::P(b'>')) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Some(K::P(b';' | b'{' | b'}')) | None => return,
+                Some(_) => {}
+            }
+            j += 1;
+        }
+        open = j + 1;
+    }
+    if !v.punct(open, b'(') {
+        return;
+    }
+    let Some(close) = v.closing(open) else { return };
+    if v.punct(close + 1, b'.') && v.ident(close + 2).is_some_and(|w| DEFAULTS.contains(&w)) && v.punct(close + 3, b'(') {
+        sink.report(v.span(i, close + 2), CONVERSION);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{found, kinds, none, FILE};
+    use crate::{Rule, Template};
+
+    const R: Rule = Rule::DiscardedError;
+
+    #[test]
+    fn names_and_registration() {
+        assert_eq!(R.name(), "discarded-error");
+        assert_eq!(Rule::from_lint("discarded_error"), Some(R));
+        assert_eq!(Template::DiscardedError.rule(), R);
+    }
+
+    /// Each kind fires on its shape; the control beside it (one token changed) does not. The
+    /// comment names the line of the rule whose removal flips the pair.
+    #[test]
+    fn ok_and_its_controls() {
+        assert_eq!(found(R, "fn f() { let m = fs.stat(p).ok(); }", FILE), [("ok", ".ok()")]);
+        assert_eq!(kinds(R, "fn f() -> Option<u8> { Some(u8::from_str_radix(s, 16).ok()?) }"), ["ok"]);
+        // `ok`'s `ok_or` check: the error is replaced by another and propagated.
+        none(R, &["fn f() -> Result<u8, E> { r.ok().ok_or(E::Gone) }"]);
+        // `ok`'s `not_an_error`: the insertion point is no error.
+        none(R, &["fn f() -> Option<usize> { v.binary_search(&k).ok() }"]);
+        // `exempt: TestBits::ANY`: test code.
+        none(R, &["#[test]\nfn t() { let m = fs.stat(p).ok(); }"]);
+    }
+
+    #[test]
+    fn let_underscore_and_its_controls() {
+        assert_eq!(found(R, "fn f() { let _ = fs.remove(p); }", FILE), [("let-underscore", "let _ = fs.remove(p)")]);
+        assert_eq!(kinds(R, "fn f() { _ = write!(out, \"x\"); }"), ["let-underscore"]);
+        // `report_dropped_call`'s `)` check: the error is propagated; a name is no call.
+        none(R, &["fn f() -> R { let _ = fs.remove(p)?; Ok(()) }", "fn f() { let _ = pid; }", "fn f() { let _: u8 = g(); }"]);
+        // `assigns`: a comparison is no binding.
+        none(R, &["fn f() { if x == _ {} }"]);
+    }
+
+    #[test]
+    fn closure_wildcard_and_its_controls() {
+        assert_eq!(found(R, "fn f() { let t = r.unwrap_or_else(|_| 0); }", FILE), [("closure-wildcard", ".unwrap_or_else(|_|")]);
+        assert_eq!(kinds(R, "fn f() { r.or_else(|_| Ok(1)) }"), ["closure-wildcard"]);
+        // `stops_or_errs`: a stop or another error goes on as nothing.
+        none(R, &[
+            "fn f() { r.unwrap_or_else(|_| unreachable!(\"two holders\")) }",
+            "fn f() { r.or_else(|_| Err(E::Other)) }",
+            // A closure that reads the error.
+            "fn f() { r.unwrap_or_else(|e| fail(e)) }",
+            // `Option`'s takes no argument.
+            "fn f() { o.unwrap_or_else(|| 0) }",
+        ]);
+    }
+
+    #[test]
+    fn err_wildcard_and_its_controls() {
+        assert_eq!(found(R, "fn f() { match r { Ok(v) => v, Err(_) => 0 } }", FILE), [("err-wildcard", "Err(_)")]);
+        assert_eq!(kinds(R, "fn f() { match r { Ok(v) => v, Err(_e) => 0 } }"), ["err-wildcard"]);
+        assert_eq!(kinds(R, "fn f() { if let Err(..) = r { g() } }"), ["err-wildcard"]);
+        none(R, &[
+            // `stops_or_errs` after `=>`.
+            "fn f() { match r { Ok(v) => v, Err(_) => panic!(\"no\") } }",
+            "fn f() { match r { Ok(v) => v, Err(_) => return Err(E::Gone) } }",
+            // `in_match_of_not_an_error`.
+            "fn f() { match v.binary_search(&k) { Ok(i) => i, Err(_) => 0 } }",
+            // A named error is read.
+            "fn f() { match r { Ok(v) => v, Err(e) => return Err(e) } }",
+            // An expression, not a pattern.
+            "fn f() { g(Err(_x)); }",
+        ]);
+    }
+
+    #[test]
+    fn if_let_ok_and_its_controls() {
+        assert_eq!(found(R, "fn f() { if let Ok(t) = clock.now() { use_it(t); } next(); }", FILE), [("if-let-ok", "if let Ok(t)")]);
+        // The `else` check: the failure has a branch.
+        none(R, &[
+            "fn f() { if let Ok(t) = clock.now() { use_it(t); } else { return Err(E::Clock); } }",
+            // `names_not_an_error`.
+            "fn f() { if let Ok(at) = v.binary_search(&k) { v.remove(at); } }",
+            "fn f() { if let Some(t) = o { use_it(t); } }",
+        ]);
+    }
+
+    #[test]
+    fn is_ok_statement_and_its_controls() {
+        assert_eq!(found(R, "fn f() { fs.sync(d).is_ok(); }", FILE), [("is-ok-statement", ".is_ok();")]);
+        // The `;` check: the answer is read.
+        none(R, &["fn f() -> bool { fs.sync(d).is_ok() }", "fn f() { if r.is_err() { g() } }"]);
+    }
+
+    #[test]
+    fn conversion_and_its_controls() {
+        assert_eq!(found(R, "fn f() { let n = u32::try_from(len).unwrap_or(u32::MAX); }", FILE), [("conversion", "try_from(len).unwrap_or")]);
+        assert_eq!(kinds(R, "fn f() { let n = s.parse::<u16>().unwrap_or_default(); }"), ["conversion"]);
+        assert_eq!(kinds(R, "fn f() { let n = s.trim().parse::<Vec<u8>>().map_or(0, |v| v.len()); }"), ["conversion"]);
+        // `DEFAULTS`: `?` and `map_err` propagate.
+        none(R, &["fn f() -> R { let n = u32::try_from(len)?; Ok(()) }", "fn f() -> R { u32::try_from(len).map_err(E::from) }"]);
+        // An `Option`'s `unwrap_or` from any other call is not known to be a `Result`'s.
+        none(R, &["fn f() { let n = v.first().copied().unwrap_or(0); }"]);
+    }
+}

@@ -68,9 +68,9 @@ fn the_oracle_catches_a_descent_one_child_left() {
 
 #[test]
 fn unsorted_keys_are_refused_by_place() {
-    let set = StaticSearch::<u32, _>::try_new_in(&[1, 5, 5, 9], &std::alloc::System);
+    let set = StaticSearch::<u32, _>::try_new_in(&[1, 5, 5, 9], &blaze_own::testing::TestHeap);
     assert!(matches!(set, Err(SearchError::Unsorted { at: 2 })));
-    let set = StaticSearch::<u32, _>::try_new_in(&[3, 2], &std::alloc::System);
+    let set = StaticSearch::<u32, _>::try_new_in(&[3, 2], &blaze_own::testing::TestHeap);
     assert!(matches!(set, Err(SearchError::Unsorted { at: 1 })));
 }
 

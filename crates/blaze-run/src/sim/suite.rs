@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::{Alloc, Vec as Own};
+use blaze_own::Vec as Own;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{key, oracle};
@@ -18,7 +18,7 @@ fn body(n: u64) -> CodeId {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let mut tests = Tests::new(Alloc::global());
+    let mut tests = Tests::new(blaze_own::testing::heap().alloc());
     tests.plant = plant;
     let mut model: BTreeMap<TestId, BTreeSet<CodeId>> = BTreeMap::new();
     let mut known: BTreeSet<TestId> = BTreeSet::new();
@@ -42,7 +42,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             _ => {
                 let changed: Vec<CodeId> =
                     (0..BODIES).filter(|_| tape.one_in(3, "changed")).map(body).collect();
-                let mut got = Own::new_in(Alloc::global());
+                let mut got = Own::new_in(blaze_own::testing::heap().alloc());
                 tests.affected(&changed, &mut got);
                 let want: Vec<TestId> = known
                     .iter()
@@ -87,7 +87,7 @@ fn entered_reads_the_bitmaps_and_what_optimized_bodies_inlined() {
         let inlined: Vec<Vec<CodeId>> = (0..slots)
             .map(|_| (0..BODIES).filter(|_| tape.one_in(4, "inlined")).map(body).collect())
             .collect();
-        let mut got = Own::new_in(Alloc::global());
+        let mut got = Own::new_in(blaze_own::testing::heap().alloc());
         entered(&marked, &ids, |slot: SlotId| inlined[slot.index()].as_slice(), &mut got);
         let mut want = BTreeSet::new();
         for at in 0..slots {

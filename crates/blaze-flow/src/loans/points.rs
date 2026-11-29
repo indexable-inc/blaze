@@ -194,13 +194,13 @@ impl<A: Allocator + Copy> Points<A> {
 #[cfg(test)]
 mod tests {
     use super::Ready;
-    use std::{alloc::Global, vec::Vec};
+    use std::vec::Vec;
 
     #[test]
     fn changed_points_run_once_in_reverse_postorder_across_word_boundaries() {
         let postorder: Vec<_> = (0..4097).rev().collect();
         let offsets = std::vec![0; postorder.len() + 1];
-        let mut ready = Ready::new(&postorder, &offsets, &[], Global);
+        let mut ready = Ready::new(&postorder, &offsets, &[], crate::test_alloc());
         for rank in 0..4097 { assert_eq!(ready.pop(), Some(rank)); }
         assert_eq!(ready.pop(), None);
         for point in [4096, 64, 63, 4095, 0, 64, 4096] { ready.schedule(point); }

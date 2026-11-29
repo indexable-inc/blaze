@@ -200,8 +200,7 @@ struct Folder {
 
 impl Records<'static> for Folder {
     fn record(&mut self, source: &SourceId<'_>) -> Option<&'static [u8]> {
-        let name: String = source.key().0.iter().map(|b| format!("{b:02x}")).collect();
-        let path = self.records.join(name);
+        let path = self.records.join(blaze_hex::Hex(&source.key().0).to_string());
         match map(&path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -219,8 +218,8 @@ impl Shelf for DirShelf {
     type Error = std::io::Error;
     type Bytes = Vec<u8>;
 
-    fn place(&self) -> &str {
-        &self.place
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        blaze_toolchain::shelf::ShelfAt::Home
     }
 
     fn size(&mut self, name: &str) -> Result<Option<u64>, std::io::Error> {

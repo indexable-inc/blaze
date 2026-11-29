@@ -12,9 +12,9 @@
 //! the JSON: it starts no cargo itself.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use core::fmt;
 
-use serde_json::Value;
+use blaze_script::{Value, json};
 
 use super::{DepsError, Fixture, Tree, expect, get_table, line_of, read_toml};
 
@@ -157,7 +157,7 @@ impl fmt::Display for ReachError {
     }
 }
 
-impl std::error::Error for ReachError {}
+impl core::error::Error for ReachError {}
 
 fn field<'v>(value: &'v Value, key: &str, path: &str, what: &'static str, at: &str) -> Result<&'v Value, ReachError> {
     value.get(key).ok_or_else(|| ReachError::Shape { path: path.to_owned(), what, at: at.to_owned() })
@@ -167,13 +167,16 @@ fn string<'v>(value: &'v Value, key: &str, path: &str, what: &'static str, at: &
     field(value, key, path, what, at)?.as_str().ok_or_else(|| ReachError::Shape { path: path.to_owned(), what, at: at.to_owned() })
 }
 
-fn array<'v>(value: &'v Value, key: &str, path: &str, what: &'static str, at: &str) -> Result<&'v Vec<Value>, ReachError> {
-    field(value, key, path, what, at)?.as_array().ok_or_else(|| ReachError::Shape { path: path.to_owned(), what, at: at.to_owned() })
+fn array<'v>(value: &'v Value, key: &str, path: &str, what: &'static str, at: &str) -> Result<&'v [Value], ReachError> {
+    field(value, key, path, what, at)?.as_list().ok_or_else(|| ReachError::Shape { path: path.to_owned(), what, at: at.to_owned() })
 }
 
-/// The resolve in `text`, the metadata at `path` (named in errors).
+/// The resolve in `text`, the metadata at `path` (named in errors). Read strictly
+/// (`blaze_script::json`): a key given twice or an integer past `u64` is refused where
+/// serde_json kept the last key and rounded the integer; cargo writes neither. Fields cargo adds
+/// are not refused: the metadata is cargo's document, not this script's input.
 pub(super) fn graph(path: &str, text: &str) -> Result<Graph, ReachError> {
-    let doc: Value = serde_json::from_str(text).map_err(|e| ReachError::NotJson { path: path.to_owned(), why: e.to_string() })?;
+    let doc: Value = json::parse(text).map_err(|e| ReachError::NotJson { path: path.to_owned(), why: e.to_string() })?;
     let mut pkgs = BTreeMap::new();
     let mut binaries = Vec::new();
     for pkg in array(&doc, "packages", path, "`packages` array", "the top level")? {
@@ -182,7 +185,7 @@ pub(super) fn graph(path: &str, text: &str) -> Result<Graph, ReachError> {
         let version = string(pkg, "version", path, "string `version`", &id)?.to_owned();
         let source = match field(pkg, "source", path, "`source`", &id)? {
             Value::Null => None,
-            Value::String(it) => Some(it.clone()),
+            Value::Text(it) => Some(it.as_str().to_owned()),
             _ => return Err(ReachError::Shape { path: path.to_owned(), what: "`source` string or null", at: id }),
         };
         let manifest = string(pkg, "manifest_path", path, "string `manifest_path`", &id)?.replace('\\', "/");
@@ -217,8 +220,8 @@ pub(super) fn graph(path: &str, text: &str) -> Result<Graph, ReachError> {
             for kind in array(dep, "dep_kinds", path, "`dep_kinds` array", id)? {
                 match field(kind, "kind", path, "`kind`", id)? {
                     Value::Null => kinds.built = true,
-                    Value::String(it) if it.as_str() == "build" => kinds.built = true,
-                    Value::String(it) if it.as_str() == "dev" => kinds.dev = true,
+                    Value::Text(it) if it.as_str() == "build" => kinds.built = true,
+                    Value::Text(it) if it.as_str() == "dev" => kinds.dev = true,
                     _ => return Err(ReachError::Shape { path: path.to_owned(), what: "`kind` of null, \"build\" or \"dev\"", at: id.to_owned() }),
                 }
             }
@@ -740,8 +743,8 @@ fn metadata(edges: &[(&str, &str, Option<&str>)]) -> String {
         .iter()
         .filter(|(name, _, _, member, _)| used(name, *member))
         .map(|(name, source, dir, _, bin)| {
-            let targets = if *bin { serde_json::json!([{"kind": ["bin"], "name": BINARY}]) } else { serde_json::json!([{"kind": ["lib"], "name": name}]) };
-            serde_json::json!({"id": id(name), "name": name, "version": "1.0.0", "source": source, "manifest_path": format!("{dir}/Cargo.toml"), "targets": targets})
+            let targets = if *bin { json!([{"kind": ["bin"], "name": BINARY}]) } else { json!([{"kind": ["lib"], "name": name}]) };
+            json!({"id": id(name), "name": name, "version": "1.0.0", "source": source, "manifest_path": (format!("{dir}/Cargo.toml")), "targets": targets})
         })
         .collect();
     let members: Vec<String> = PKGS.iter().filter(|it| it.3).map(|it| id(it.0)).collect();
@@ -752,12 +755,12 @@ fn metadata(edges: &[(&str, &str, Option<&str>)]) -> String {
             let deps: Vec<Value> = edges
                 .iter()
                 .filter(|(from, ..)| from == name)
-                .map(|(_, to, kind)| serde_json::json!({"name": to, "pkg": id(to), "dep_kinds": [{"kind": kind, "target": null}]}))
+                .map(|(_, to, kind)| json!({"name": to, "pkg": (id(to)), "dep_kinds": [{"kind": kind, "target": null}]}))
                 .collect();
-            serde_json::json!({"id": id(name), "deps": deps})
+            json!({"id": (id(name)), "deps": deps})
         })
         .collect();
-    serde_json::json!({"packages": packages, "workspace_members": members, "resolve": {"nodes": nodes, "root": null}}).to_string()
+    json::to_string(&json!({"packages": packages, "workspace_members": members, "resolve": {"nodes": nodes, "root": null}}))
 }
 
 fn lists(held: &str, tests: &str, vendored: Option<&str>) -> Fixture {
@@ -854,6 +857,12 @@ pub(super) fn selftest() {
 
     // Refusals of the input.
     expect(matches!(graph("m.json", "{"), Err(ReachError::NotJson { .. })), "metadata that is no JSON is refused");
+    expect(
+        matches!(graph("m.json", r#"{"packages": [], "packages": [], "workspace_members": [], "resolve": {"nodes": []}}"#), Err(ReachError::NotJson { .. })),
+        "metadata giving a key twice is refused",
+    );
+    let extra = blaze_script::input::read(r#"{"command": "reach-check", "metadta": "m.json"}"#).and_then(|it| blaze_script::input::of::<super::Args>(&it, ""));
+    expect(extra.as_ref().is_err_and(|e| e.0.starts_with("no field metadta ")), "an unknown input field is refused naming it");
     expect(
         matches!(graph("m.json", r#"{"packages": [], "workspace_members": []}"#), Err(ReachError::Shape { what: "`resolve`", .. })),
         "metadata without the resolve (`--no-deps`) is refused",

@@ -135,10 +135,7 @@ pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, produc
             DepMount::Tree { .. } => match &producer.tree {
                 Tree::Mem { files, submodules, .. } => {
                     if let Some((sub, commit)) = submodules.first() {
-                        let mut hex = AString::new_in(alloc);
-                        for byte in commit {
-                            let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-                        }
+                        let hex = blaze_hex::Hex(&commit[..]);
                         return Err(LayError::Files {
                             folder: sub.as_str().to_owned(),
                             why: format!("dependency `links = \"{links}\"` contains unpopulated git submodule `{sub}` at commit {hex}"),
@@ -178,17 +175,20 @@ pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, produc
             let at = format!("{under}/{name}");
             let path = bstd::path::Path::new(&at).map_err(|_| failed(format!("{name}: not a relative path")))?;
             let file = world.create(&cx, &path).map_err(|e| failed(format!("{name}: {e}")))?;
-            file.write_at(&cx, 0, bytes, Durable::No).map_err(|e| failed(format!("{name}: {e}")))?;
+            // A failed write closes the file before its error is told: the handle is linear,
+            // and `?` on the write left it open, dropped.
+            if let Err(e) = file.write_at(&cx, 0, bytes, Durable::No) {
+                return Err(match file.close(&cx, Durable::No) {
+                    Ok(_) => failed(format!("{name}: {e}")),
+                    Err(closed) => failed(format!("{name}: {e}; and its close: {closed}")),
+                });
+            }
             file.close(&cx, Durable::No).map_err(|e| failed(format!("{name}: {e}")))?;
         }
         if let Some(area) = file_area {
             for (name, digest) in stored {
-                let mut hex = String::with_capacity(64);
-                for b in digest {
-                    use core::fmt::Write;
-                    let _ = write!(&mut hex, "{b:02x}");
-                }
-                let src = area.join(&hex);
+                let mut digits = [0u8; 64];
+                let src = area.join(blaze_hex::encode_into(&digest[..], &mut digits).map_err(|e| failed(format!("{name}: {e}")))?);
                 let dst = Path::new(folder).join(name);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| failed(format!("{name}: {e}")))?;

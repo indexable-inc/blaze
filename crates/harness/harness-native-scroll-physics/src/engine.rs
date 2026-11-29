@@ -3,14 +3,14 @@
 //! Pure `f64` code with no GPUI types, so its tests run anywhere; the GPUI
 //! adapter is `scroll_physics.rs`.
 use super::animator::{
-    AxisModePolicy, Geometry, MomentumCalculator, Phase, Rect, ScrollAnimator, State, Vec2,
+    AxisModePolicy, Geometry, Phase, Rect, ScrollAnimator, State, Vec2,
     WheelEvent,
 };
 use super::momentum::CatesCalculator;
 
 /// One configuration of a scroll container, in AppKit's flipped clip
 /// coordinates (points).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct SurfaceConfig {
     pub viewport: Vec2,
     /// Laid-out content extent (may be smaller than the viewport).
@@ -88,25 +88,14 @@ fn same_geometry(a: &Geometry, b: &Geometry) -> bool {
         && a.axis_mode == b.axis_mode
 }
 
-fn new_animator(geometry: Geometry, origin: Vec2) -> ScrollAnimator {
-    ScrollAnimator::new(
-        geometry,
-        origin,
-        Box::new(|init| Box::new(CatesCalculator::new(init)) as Box<dyn MomentumCalculator>),
-    )
-}
-
-/// `GPUI_SCROLL_PHYSICS_TRACE=1` prints every event and tick to stderr
-/// (`SCROLL_ENGINE ...` lines) for the parity harness's diagnostics.
-fn tracing() -> bool {
-    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TRACE.get_or_init(|| std::env::var_os("GPUI_SCROLL_PHYSICS_TRACE").is_some())
+fn new_animator(geometry: Geometry, origin: Vec2) -> ScrollAnimator<CatesCalculator> {
+    ScrollAnimator::new(geometry, origin)
 }
 
 /// Deliberate breakage for the parity gate's rejection control: past an edge
 /// each frame's move is multiplied by 4, a far softer rubber band than
 /// AppKit's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mutation {
     None,
     SoftRubberBand,
@@ -115,7 +104,7 @@ pub enum Mutation {
 pub struct Engine {
     geometry: Geometry,
     command_revision: usize,
-    animator: ScrollAnimator,
+    animator: ScrollAnimator<CatesCalculator>,
     /// An event arrived since the last frame: its delta or its effect on the
     /// velocity is consumed at the next frame.
     event_pending: bool,
@@ -223,20 +212,6 @@ impl Engine {
         };
         self.animator.on_wheel(&event, now);
         self.event_pending = true;
-        if tracing() {
-            let velocity = self.animator.last_filtered_velocity();
-            eprintln!(
-                "SCROLL_ENGINE event now={now:.6} ts={:.6} dy={} precise={} direct={:?} momentum={:?} state={:?} origin={:.3} velocity={:.3}",
-                input.timestamp,
-                input.delta.y,
-                input.precise,
-                input.direct,
-                input.momentum,
-                self.animator.state(),
-                self.animator.origin().y,
-                velocity.y
-            );
-        }
     }
 
     /// One display frame at vsync time `t`. Monotonic: a `t` at or before the
@@ -295,14 +270,6 @@ impl Engine {
         let before = self.animator.origin();
         let after = self.animator.on_frame(t);
         self.event_pending = false;
-        if tracing() && after != before {
-            eprintln!(
-                "SCROLL_ENGINE tick t={t:.6} origin={:.3} state={:?} velocity={:.3}",
-                after.y,
-                self.animator.state(),
-                self.animator.last_filtered_velocity().y
-            );
-        }
         if self.mutation == Mutation::SoftRubberBand && after != before {
             let maximum = self.maximum();
             if after.y < 0. || after.y > maximum.y {

@@ -1,0 +1,155 @@
+//! `#[linkage = ".."]` read once (program.rs `linkage_of`) and never taken as absent: a value
+//! blaze's records carry is honoured, any other is refused naming the item and the value.
+//!
+//! Before (feature-requests 2026-11-27, "`#[linkage = \"..\"]` other than `extern_weak` is
+//! accepted silently by front2"): `symbols_of` and statics.rs `static_attrs_of` matched the one
+//! string `extern_weak` and read every other value as no attribute, so a `weak` fn was built as
+//! an ordinary strong definition. The old front's `linkage_extern_weak_refused_in_front` died
+//! with it; `a_fn_s_linkage_is_read_by_symbols_of` restores its property against front2.
+//!
+//! Tests, one per value class:
+//! - `carried_values_are_honoured`: `external` and `extern_weak` read as themselves, written
+//!   plain or raw.
+//! - `values_blaze_does_not_carry_are_refused_by_name`: the seven definition linkages.
+//! - `unknown_and_malformed_values_are_refused`: a string none of the nine (`private`, removed
+//!   from Rust; a typo), and a form that is no `= "<string>"`.
+//! - `a_fn_s_linkage_is_read_by_symbols_of`: over solved names, `#[linkage = "weak"]` on a fn is
+//!   `Front2Refusal::Linkage` naming the fn and `weak`; `extern_weak` is reported (the fn forms
+//!   refuse it: tabled.rs `row`, lazy/fill.rs), CONTROL: `#[link_name]` and `external` read.
+//!
+//! Removing the `"linkage"` arm of `symbols_of` fails the fourth (the `weak` fn reads clean);
+//! making `Linkage::carried` true for every value fails the second.
+
+use blaze_expand::seen::SeenRoot;
+use blaze_id::{ContentId, CrateItemKey};
+use blaze_own::Alloc;
+use blaze_scope::crate_env::{CrateEnv, EnvFacts};
+use blaze_scope::graph::Sysroot;
+use blaze_scope::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
+use blaze_scope::task::Serial;
+use blaze_surface::Edition;
+use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+use super::{Front2Refusal, Linkage, LinkageRefused, linkage_of};
+
+#[test]
+fn carried_values_are_honoured() {
+    assert_eq!(linkage_of(" = \"external\""), Ok(Linkage::External));
+    assert_eq!(linkage_of("= \"extern_weak\""), Ok(Linkage::ExternWeak));
+    assert_eq!(linkage_of("= r\"extern_weak\""), Ok(Linkage::ExternWeak));
+    assert_eq!(linkage_of("= r#\"external\"#"), Ok(Linkage::External));
+    std::println!("linkage: external and extern_weak are read");
+}
+
+#[test]
+fn values_blaze_does_not_carry_are_refused_by_name() {
+    let refused = [Linkage::AvailableExternally, Linkage::Common, Linkage::Internal, Linkage::LinkOnce, Linkage::LinkOnceOdr, Linkage::Weak, Linkage::WeakOdr];
+    assert!(Linkage::ALL.into_iter().filter(|l| !l.carried()).eq(refused), "the values blaze does not carry");
+    for value in refused {
+        let args = std::format!("= \"{}\"", value.written());
+        assert_eq!(linkage_of(&args), Err(LinkageRefused::Unsupported { value }), "{args}");
+    }
+    let said = std::format!("{}", LinkageRefused::Unsupported { value: Linkage::Weak });
+    assert!(said.starts_with("`#[linkage = \"weak\"]` is not supported yet"), "{said}");
+    std::println!("linkage: the seven definition linkages are refused by name");
+}
+
+#[test]
+fn unknown_and_malformed_values_are_refused() {
+    assert_eq!(linkage_of("= \"private\""), Err(LinkageRefused::Unknown { written: "private".into() }));
+    assert_eq!(linkage_of("= \"wek\""), Err(LinkageRefused::Unknown { written: "wek".into() }));
+    for bad in ["(\"weak\")", "= weak", "= \"weak", "", "= r#\"weak\"", "= \""] {
+        assert!(matches!(linkage_of(bad), Err(LinkageRefused::Malformed { .. })), "{bad:?}: {:?}", linkage_of(bad));
+    }
+    std::println!("linkage: unknown and malformed values are refused");
+}
+
+const ROOT: &str = "/linkage/src/lib.rs";
+
+struct OneCrate {
+    text: &'static str,
+    env: CrateEnv<'static>,
+}
+
+impl SourceTexts<'static> for OneCrate {
+    fn read(&self, krate: usize, path: &str) -> Option<&'static str> {
+        (krate == 0 && path == ROOT).then_some(self.text)
+    }
+
+    fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'static>> {
+        (krate == 0).then_some(&self.env)
+    }
+}
+
+fn a() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+/// `text` solved as a `no_core` crate `linkage` (as ring_in_body_tests.rs `solved` does ring).
+fn solved(text: &str) -> &'static Names<'static> {
+    let text: &'static str = std::boxed::Box::leak(std::format!("#![no_core]\n{text}").into_boxed_str());
+    let facts = EnvFacts {
+        crate_name: "linkage",
+        package: Some(("linkage", "0.1.0")),
+        bin: None,
+        seen: SeenRoot::Package,
+        read_folder: "/linkage/",
+        build_script: false,
+        script: None,
+        test_or_bench: false,
+        bin_exes: blaze_scope::crate_env::BinNames::NONE,
+        meta: None,
+    };
+    let sources = OneCrate { text, env: CrateEnv::of(facts, a()).unwrap_or_else(|e| panic!("the crate's environment: {e:?}")) };
+    let input = CrateInput {
+        name: "linkage",
+        key: CrateItemKey(ContentId::of("blaze-ladder linkage test crate", b"linkage")),
+        edition: Edition::E2021,
+        implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+        root: ROOT,
+        shown_from: "/linkage/",
+        features: &[],
+        deps: &[],
+        cfg: &[],
+        script: None,
+    };
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+    let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, a()));
+    let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
+    let names = resolve_crates(&[input], Sysroot::default(), &sources, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    blaze_own::Box::leak_static(blaze_own::Box::new_in(names, a()))
+}
+
+/// `symbols_of` of the item named `name`, as tabled.rs and lazy/fill.rs ask it of a library fn.
+fn symbols(names: &'static Names<'static>, name: &str) -> Result<super::Symbols, Front2Refusal> {
+    let item = names.crates()[0].tables.texts.values().find(|(t, _)| t.name == Some(name)).map(|(t, _)| *t).unwrap_or_else(|| panic!("no item `{name}`"));
+    super::symbols_of(names, item.key, item.key, item.text, name, blaze_own::testing::heap().alloc())
+}
+
+#[test]
+fn a_fn_s_linkage_is_read_by_symbols_of() {
+    let names = solved(
+        "#[linkage = \"weak\"] pub fn weak_def() {}\n\
+         #[linkage = \"linkonce_odr\"] pub fn once_def() {}\n\
+         #[linkage = \"extern_weak\"] pub fn weak_ref() {}\n\
+         #[linkage = \"external\"] pub fn plain_def() {}\n\
+         extern \"C\" { #[link_name = \"c_opt_fn\"] fn opt_fn(); }\n",
+    );
+    for (name, value) in [("weak_def", Linkage::Weak), ("once_def", Linkage::LinkOnceOdr)] {
+        match symbols(names, name) {
+            Err(Front2Refusal::Linkage { item, refused: LinkageRefused::Unsupported { value: v } }) => {
+                assert_eq!((&*item, v), (name, value));
+            }
+            Err(other) => panic!("`{name}`: {other:?}"),
+            Ok(_) => panic!("`{name}`: `#[linkage = \"{}\"]` read as no attribute", value.written()),
+        }
+    }
+    let weak_ref = symbols(names, "weak_ref").unwrap_or_else(|e| panic!("weak_ref: {e:?}"));
+    assert!(weak_ref.extern_weak, "`extern_weak` is reported for the fn forms to refuse");
+    let plain = symbols(names, "plain_def").unwrap_or_else(|e| panic!("plain_def: {e:?}"));
+    assert!(!plain.extern_weak, "`external` is what the fn already is");
+    // CONTROL: `#[link_name = ".."]` stays read on a foreign fn.
+    let opt = symbols(names, "opt_fn").unwrap_or_else(|e| panic!("opt_fn: {e:?}"));
+    assert_eq!(opt.link_name.as_deref(), Some("c_opt_fn"));
+    std::println!("linkage: symbols_of refuses weak and linkonce_odr by name, reports extern_weak, reads external and link_name");
+}

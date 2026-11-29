@@ -22,56 +22,122 @@
 //! that is no trait's method resolves to itself and is returned unchanged; a fn pointer has no
 //! item and is returned unchanged.
 
-use blaze_build::{Adts, Instance};
-use blaze_typeck::{PNode, PortableTys, ResolveError};
+use blaze_build::{Adts, BuildError, Instance};
+use blaze_typeck::{ItemKey, PNode, PortableTys, ResolveError};
 
+use crate::clone_shim::NoteError;
 use crate::seam::FrontEnd;
 
 /// `called` with its fn item self resolved to the body that runs (module doc); `called` itself
 /// when it is no fn item's `Fn*` method instance, or its item already names that body. In fn
-/// `caller`'s world, as a call in `caller`'s body is resolved.
+/// `caller`'s world, as a call in `caller`'s body is resolved. `Err`: the selection's refusal
+/// ([`NoteError::Resolve`]) or a shim instance whose arguments are past the ground table
+/// ([`NoteError::Build`], clone_shim.rs and fn_shim.rs), never "not a shim".
 pub(crate) fn resolved_shim_self<P: FrontEnd>(
     program: &P,
     adts: &dyn Adts,
     caller: usize,
     called: Instance,
     ground: &mut PortableTys<'_>,
-) -> Result<Instance, ResolveError> {
+) -> Result<Instance, NoteError> {
     shim_self_resolved_by(program, adts, caller, called, ground, |item, args, ground| program.resolve(caller, item, args, ground))
 }
 
+/// What the LANGUAGE gives a call of a fn at its ground arguments where no written impl item is
+/// selected (the Reference, "Special types and traits"; core's function.rs and clone.rs: no impl
+/// item): [`language_body`]'s answer, THE ONE LIST of those rules for every reader that asks
+/// which body a call runs before (or instead of) impl selection: a shim's fn item self
+/// ([`resolve_fn_item`]) and a call's `#[track_caller]` (run.rs `track_caller_item`).
+///
+/// The class (dedup-1127, 3585c56945, hello world on the real std): "`catch_unwind::do_call`:
+/// selecting an impl: resolving `FnOnce::call_once`: no impl of trait `FnOnce` holds". Selection
+/// finds WRITTEN impls only (blaze-typeck instance.rs `resolve_instance`), so for a body the
+/// language gives its `NoImpl` is the expected answer, not a failure; a reader that asks
+/// selection first and refuses its `NoImpl` refuses every closure call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LanguageBody {
+    /// The fn's own body at its own key: a ctor; the trait's provided `clone_from` at a `Self`
+    /// whose `Clone` the language gives (clone_shim.rs `language_clone_from_unconditional`,
+    /// `language_clone_from_adt`), a body checked and built as any fn's.
+    OwnKey,
+    /// A body the BUILDER makes at the fn's own key, never `#[track_caller]`: a builtin
+    /// `Clone::clone` (clone_fn.rs), a structural union's `From::from`, a fn pointer's `FnPtr`
+    /// method (clone_shim.rs).
+    Built,
+    /// A callable's `Fn*` method (a closure's body tabled at its owner, a fn item's or fn
+    /// pointer's shim: fn_shim.rs `language_callable`) or a coroutine's poll, resume or drop
+    /// (front2/coroutines.rs `part_of`): tabled at ANOTHER row (run.rs `language_owner`) and
+    /// built with no hidden location (blaze-build walk/track_caller.rs: a closure's body, a
+    /// shim and a coroutine's entries are `Track::No`).
+    Callable,
+}
+
+/// The body the language gives a call of `called` (its arguments in `ground`), asked BEFORE
+/// impl selection; `Ok(None)`: no rule of the language covers it, so impl selection answers
+/// (then, at its `NoImpl`, [`language_body_past_no_impl`]). `Err`: an instance whose arguments
+/// are past the ground table (fn_shim.rs `past_ground`), never "not the language's".
+pub(crate) fn language_body<P: FrontEnd>(program: &P, adts: &dyn Adts, called: Instance, ground: &PortableTys<'_>) -> Result<Option<LanguageBody>, BuildError> {
+    if program.ctor_of(called.item).is_some() || crate::clone_shim::language_clone_from_unconditional(program, called, ground)?.is_some() {
+        return Ok(Some(LanguageBody::OwnKey));
+    }
+    if crate::clone_shim::language_clone_unconditional(program, called, ground)?.is_some()
+        || crate::clone_shim::language_from(program, called, ground)?.is_some()
+        || crate::clone_shim::language_fn_ptr(program, called, ground)?.is_some()
+    {
+        return Ok(Some(LanguageBody::Built));
+    }
+    if crate::fn_shim::language_callable(adts, called, ground)? || crate::front2::coroutines::part_of(adts, called, ground).is_some() {
+        return Ok(Some(LanguageBody::Callable));
+    }
+    Ok(None)
+}
+
+/// The body the language gives a call of `called` that impl selection answered `NoImpl` (of
+/// `trait_`) for: a Blaze-edition `AUTO_COPY_PUB` struct's `Clone` (an explicit impl wins, so
+/// it is asked only after selection, in fn `caller`'s world: clone_shim.rs
+/// `language_clone_adt`, `language_clone_from_adt`). `Ok(None)`: the `NoImpl` stands.
+pub(crate) fn language_body_past_no_impl<P: FrontEnd>(
+    program: &P,
+    caller: usize,
+    called: Instance,
+    trait_: ItemKey,
+    ground: &mut PortableTys<'_>,
+) -> Result<Option<LanguageBody>, ResolveError> {
+    if crate::clone_shim::language_clone_adt(program, caller, called, trait_, ground)?.is_some() {
+        return Ok(Some(LanguageBody::Built));
+    }
+    if crate::clone_shim::language_clone_from_adt(program, caller, called, trait_, ground)?.is_some() {
+        return Ok(Some(LanguageBody::OwnKey));
+    }
+    Ok(None)
+}
+
 /// Resolves a fn item `target` that stands as a shim's target (a `reify_shim` or `fn_shim`
-/// `Self`): a language-given `Clone::clone` (tuple, fn item/ptr, closure, record, union, or
-/// `AUTO_COPY_PUB` ADT), a language-given `From::from` (structural union), or a constructor
-/// has no written impl item to select and runs at its own key; any other trait method resolves
-/// to the selected impl's fn via `resolve`.
+/// `Self`): a body the language gives at the fn's own key ([`LanguageBody::OwnKey`],
+/// [`LanguageBody::Built`]: a ctor, a language-given `Clone::clone`/`clone_from`, `From::from`
+/// or `FnPtr` method) has no written impl item to select and runs at its own key; any other
+/// trait method resolves to the selected impl's fn via `resolve`. A callable's `Fn*` method or
+/// a coroutine's part as a fn item ([`LanguageBody::Callable`]) is tabled at another row, which
+/// this rewrite does not name, so it is asked of selection as before.
 fn resolve_fn_item<'g, P: FrontEnd>(
     program: &P,
+    adts: &dyn Adts,
     caller: usize,
     target: Instance,
     ground: &mut PortableTys<'g>,
-    resolve: impl FnOnce(blaze_typeck::ItemKey, blaze_typeck::List, &mut PortableTys<'g>) -> Result<(blaze_typeck::ItemKey, blaze_typeck::List), ResolveError>,
-) -> Result<(blaze_typeck::ItemKey, blaze_typeck::List), ResolveError> {
-    if program.ctor_of(target.item).is_some()
-        || crate::clone_shim::language_clone_unconditional(program, target, ground).is_some()
-        || crate::clone_shim::language_clone_from_unconditional(program, target, ground).is_some()
-        || crate::clone_shim::language_from(program, target, ground).is_some()
-        || crate::clone_shim::language_fn_ptr(program, target, ground).is_some()
-    {
-        return Ok((target.item, target.args));
+    resolve: impl FnOnce(ItemKey, blaze_typeck::List, &mut PortableTys<'g>) -> Result<(ItemKey, blaze_typeck::List), ResolveError>,
+) -> Result<(ItemKey, blaze_typeck::List), NoteError> {
+    match language_body(program, adts, target, ground)? {
+        Some(LanguageBody::OwnKey | LanguageBody::Built) => return Ok((target.item, target.args)),
+        Some(LanguageBody::Callable) | None => {}
     }
     match resolve(target.item, target.args, ground) {
         Ok(resolved) => Ok(resolved),
-        Err(ResolveError::NoImpl { trait_, .. }) => {
-            if crate::clone_shim::language_clone_adt(program, caller, target, trait_, ground)?.is_some()
-                || crate::clone_shim::language_clone_from_adt(program, caller, target, trait_, ground)?.is_some()
-            {
-                Ok((target.item, target.args))
-            } else {
-                Err(ResolveError::NoImpl { trait_, item: target.item })
-            }
-        }
-        Err(error) => Err(error),
+        Err(ResolveError::NoImpl { trait_, .. }) => match language_body_past_no_impl(program, caller, target, trait_, ground)? {
+            Some(_) => Ok((target.item, target.args)),
+            None => Err(NoteError::Resolve(ResolveError::NoImpl { trait_, item: target.item })),
+        },
+        Err(error) => Err(NoteError::Resolve(error)),
     }
 }
 
@@ -85,12 +151,12 @@ pub(crate) fn shim_self_resolved_by<'g, P: FrontEnd>(
     called: Instance,
     ground: &mut PortableTys<'g>,
     resolve: impl FnOnce(blaze_typeck::ItemKey, blaze_typeck::List, &mut PortableTys<'g>) -> Result<(blaze_typeck::ItemKey, blaze_typeck::List), ResolveError>,
-) -> Result<Instance, ResolveError> {
+) -> Result<Instance, NoteError> {
     if blaze_build::vtable_shim_of(called, ground.view()).is_some() {
         return Ok(called);
     }
     if let Some(target) = blaze_build::reify_shim_of(called, ground.view()) {
-        let (runs, runs_args) = resolve_fn_item(program, caller, target, ground, resolve)?;
+        let (runs, runs_args) = resolve_fn_item(program, adts, caller, target, ground, resolve)?;
         if runs == target.item && runs_args == target.args {
             return Ok(called);
         }
@@ -98,9 +164,9 @@ pub(crate) fn shim_self_resolved_by<'g, P: FrontEnd>(
         let list = ground.intern_list(&[callee]).map_err(ResolveError::Check)?;
         return Ok(Instance { item: blaze_build::REIFY_SHIM_ITEM, args: list });
     }
-    let Some(shim) = crate::fn_shim::fn_shim_of(adts, called, ground) else { return Ok(called) };
+    let Some(shim) = crate::fn_shim::fn_shim_of(adts, called, ground)? else { return Ok(called) };
     let Some((item, args)) = shim.item else { return Ok(called) };
-    let (runs, runs_args) = resolve_fn_item(program, caller, Instance { item, args }, ground, resolve)?;
+    let (runs, runs_args) = resolve_fn_item(program, adts, caller, Instance { item, args }, ground, resolve)?;
     if runs == item && runs_args == args {
         return Ok(called);
     }

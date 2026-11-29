@@ -13,8 +13,7 @@
 //! (freed stack after the first suspension). The plant is crate-private to blaze-flow, so the
 //! control runs there; here the recipe is asserted to hold `x`.
 
-use std::alloc::Global;
-
+use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
 use blaze_typeck::{ExprId, Mutbl, PNode, PTy, UintTy};
 
@@ -23,10 +22,10 @@ use crate::identity::{Identity, Role};
 use crate::state_recipe::{StateRecipe, state_recipe};
 
 /// The recipe of case `k`'s block.
-fn recipe_of(k: &Case) -> StateRecipe<Global> {
+fn recipe_of(k: &Case) -> StateRecipe<Alloc<'static>> {
     let l = lowered(k);
     let view = k.b.view(k.it.owner, k.block);
-    state_recipe(&view, &l, Global).unwrap_or_else(|r| panic!("state_recipe refused: {r:?}"))
+    state_recipe(&view, &l, blaze_own::testing::heap().alloc()).unwrap_or_else(|r| panic!("state_recipe refused: {r:?}"))
 }
 
 /// The record's type whose node is `Uint(U8)`.

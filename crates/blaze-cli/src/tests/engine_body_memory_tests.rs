@@ -304,7 +304,10 @@ fn a_check_only_guard_loses_the_command_at_widening() {
     PLANT_CHECK_ONLY_GUARD.set(true);
     let result = with_fault(BodyFault::WidenPanic, || checked(&io, crate::engine_status::Asking::NONE));
     PLANT_CHECK_ONLY_GUARD.set(false);
-    assert!(matches!(result, Err(CliError::Pool(_))), "the old guard let the worker fail the phase");
+    match result {
+        Err(CliError::Pool(_)) => {}
+        other => panic!("the old guard let the worker fail the phase, not {:?}", other.map(|_| "an answer")),
+    }
     let report = profile(&io);
     assert!(report.contains("failed in phase Bodies wave 0:"), "{report}");
     assert_eq!(on_stderr(&io, "failed in phase Bodies wave 0:"), 1);
@@ -713,7 +716,7 @@ fn the_read_grains_are_a_stored_row_and_an_edit_reads_no_crate_facts() {
     let run_auto = |io: &Io| {
         let before = stdout(io).len();
         let mut o = opts(io, 2, false);
-        o.driver = crate::engine_ready_edit::Driver::Auto;
+        o.driver = None;
         let (ids, checked) = engine_opts(io, o);
         let text = stdout(io).split_off(before);
         let mut lines: std::vec::Vec<std::string::String> = text.lines().map(str::to_owned).collect();

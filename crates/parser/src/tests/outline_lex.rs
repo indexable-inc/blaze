@@ -69,25 +69,14 @@ pub(crate) const CORPUS: &[&str] = &[
 fn outline_steps(lexed: &LexedStr<'_>, edition: Edition) -> (u64, usize) {
     let input = lexed.to_input(edition);
     let output = Reparser::top_level_item().parse_outline(input.tokens());
-    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    // FNV-1a over what is written to it.
+    let mut hash = blaze_hash::Fnv1a64::new();
     let mut steps = 0usize;
     lexed.intersperse_trivia_outline(&output, &mut |step: OutlineStrStep<'_>| {
         steps += 1;
         write!(hash, "{step:?};").expect("a hash takes every byte");
     });
-    (hash.0, steps)
-}
-
-/// FNV-1a over what is written to it.
-struct Fnv(u64);
-
-impl Write for Fnv {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        for &b in s.as_bytes() {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-        Ok(())
-    }
+    (hash.get(), steps)
 }
 
 fn lazy_bodies(lexed: &LexedStr<'_>) -> usize {

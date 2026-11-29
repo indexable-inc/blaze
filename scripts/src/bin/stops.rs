@@ -24,7 +24,9 @@ const DOC: &str = r#"stops: the places a library can stop the program only go do
     command   check     each crate's count equals its row's in the list: one over its row is
                         refused (its new sites named given `base`), one under it must be lowered
                         with `write`; a crate with no row is held to 0; with `base`, no row is
-                        above the base's (CI); the ten crates with the most are printed
+                        above the base's, but for the sites of files moved in whole from other
+                        crates as they stood at the base, less those moved out, and no moved
+                        file holds more than it did (CI); the ten crates with the most are printed
               write     write the list from the tree as it is, the ten crates printed
               findings  print every site, with its kind, as a `blaze_script::finding` document
     root      the checkout (".")
@@ -56,7 +58,7 @@ use blaze_script::{
     TempDir, fail,
     finding::{self, Finding},
     input::{self, Fields, Input, InputError},
-    ratchet::{self, Hit, Policy, Run, Tests, close_of, comment_end, ident_len, is_ident, quote_end, string_end, word_end},
+    ratchet::{self, Hit, Moves, Policy, Run, Tests, close_of, comment_end, ident_len, is_ident, quote_end, string_end, word_end},
 };
 
 const SCRIPT: &str = "stops";
@@ -110,7 +112,8 @@ impl Kind {
 const HEADER: &str = "# The places a library can stop the program, outside test code, by crate (its directory under\n\
                       # crates/): `.unwrap()`, `.expect(..)`, `panic!`, `unreachable!`, `todo!`, `unimplemented!` and\n\
                       # an index that is no literal, read from the text. Only shrinks; a crate with no row is held to\n\
-                      # 0 (AGENTS.md panics-fail-one-job). Written by scripts/src/bin/stops.rs (`{\"command\":\n\
+                      # 0, except by a file moved in whole from another crate, counted as it stood at the base\n\
+                      # (AGENTS.md panics-fail-one-job). Written by scripts/src/bin/stops.rs (`{\"command\":\n\
                       # \"write\"}`), checked in CI.\n\
                       # crate\tstops\n";
 
@@ -259,7 +262,7 @@ fn main_with(tests: &Tests, it: &Args) {
     }
     let summary = summary(&counts);
     let run = Run { script: SCRIPT, policy: &POLICY, header: HEADER, root: &root, write: it.command == "write", base: it.base.as_deref(), summary: &summary };
-    ratchet::write_or_check(&run, &counts, named);
+    ratchet::write_or_check(&run, &counts, named, |at| ratchet::walk(SCRIPT, at, tests, stops));
 }
 
 fn expect(holds: bool, what: &str) {
@@ -333,11 +336,15 @@ fn selftest(tests: &Tests) {
     let counts = ratchet::walk(SCRIPT, tmp.path(), tests, stops);
     expect(counts.get("a").is_some_and(|it| it.len() == 10) && counts.len() == 1, &format!("the tree's stops: {counts:?}"));
     let rows = ratchet::parse_rows(LIST, &ratchet::render(HEADER, &counts, &[])).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    expect(ratchet::problems(&POLICY, &counts, &rows, Some(&rows), None, named).is_empty(), "the tree as recorded is right");
+    expect(ratchet::problems(&POLICY, &counts, &rows, Some(&rows), None, &Moves::none(), named).is_empty(), "the tree as recorded is right");
     let fewer = BTreeMap::from([("a".to_owned(), 9)]);
     let added = BTreeMap::from([("crates/a/src/lib.rs".to_owned(), std::collections::BTreeSet::from([1]))]);
-    let said = ratchet::problems(&POLICY, &counts, &fewer, None, Some(&added), named);
+    let said = ratchet::problems(&POLICY, &counts, &fewer, None, Some(&added), &Moves::none(), named);
     expect(said.len() == 1 && said[0].contains("over its row's 9") && said[0].contains("new: crates/a/src/lib.rs:1 (unwrap)"), &format!("a rise: {said:?}"));
+    // A file moved whole between crates: credited as it stood at the base.
+    for failed in ratchet::move_cases(&POLICY, Kind::Unwrap) {
+        expect(false, &failed);
+    }
     expect(summary(&counts).contains("(most: a 10)"), "the crates with the most");
     println!("{SCRIPT} selftest: ok");
 }

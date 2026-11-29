@@ -28,7 +28,7 @@ use crate::check_adt_capabilities;
 use super::check_body;
 
 fn alloc() -> Alloc<'static> {
-    Alloc::global()
+    blaze_own::testing::heap().alloc()
 }
 
 fn names_of<'a>(xs: &'a [Name]) -> std::vec::Vec<Name> {

@@ -27,6 +27,8 @@ blaze-toml.workspace = true
 blaze-data.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true
+# A locked commit's 40 or 64 lowercase digits checked (`pins::is_commit`).
+blaze-hex.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true

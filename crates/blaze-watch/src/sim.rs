@@ -14,72 +14,42 @@ mod ring;
 mod since;
 mod viewer;
 
-use std::cell::Cell;
-use std::fmt::Display;
-use std::sync::atomic::Ordering;
+// blaze-sim's `Broke::Harness` holds Rust's `alloc` `String` (blaze-sim has no text form for
+// the harness's fault yet, as `Broke::oracle` is for a finding): the one line of `alloc` here,
+// in [`harness`], until it has one.
+extern crate alloc;
 
+use core::cell::Cell;
+use core::fmt::Display;
+use core::sync::atomic::Ordering;
+
+use blaze_own::testing::TestHeap;
+use blaze_own::{CollectIn, String as Text, Vec as Own, format_in};
 use blaze_sim::{Broke, Tape};
 
 use crate::Random;
 use crate::ring::Cells;
 
-/// One simulation test's lap, printed as one line on standard error when the test ends (passed
-/// or failed: it prints from `Drop`, so a failing test's unwind prints it too; `cargo test --
-/// --nocapture` shows it): the test's name, the cases it ran (a control's clean run and its
-/// planted one together), its wall time, and the virtual time its cases' clocks advanced in
-/// all (`not clocked` for a simulation with no clock). The profile of a slow suite: which test
-/// took the time, and whether by many cases or long ones.
-pub(crate) struct Lap {
-    name: &'static str,
-    born: std::time::Instant,
-    cases: Cell<u64>,
-    virtual_ns: Cell<u64>,
-    clocked: Cell<bool>,
-}
+/// A list a simulation keeps, in the test heap (blaze-own's `Vec`).
+pub(crate) type List<T> = Own<T, TestHeap>;
 
-impl Lap {
-    pub(crate) fn new(name: &'static str) -> Lap {
-        Lap { name, born: std::time::Instant::now(), cases: Cell::new(0), virtual_ns: Cell::new(0), clocked: Cell::new(false) }
-    }
-
-    /// One case ran; `result` is passed through.
-    pub(crate) fn case<R>(&self, result: R) -> R {
-        self.cases.set(self.cases.get() + 1);
-        result
-    }
-
-    /// One case ran, its clock having advanced `ns`; `result` is passed through.
-    pub(crate) fn clocked<R>(&self, ns: u64, result: R) -> R {
-        self.clocked.set(true);
-        self.virtual_ns.set(self.virtual_ns.get().saturating_add(ns));
-        self.case(result)
-    }
-}
-
-impl Drop for Lap {
-    #[expect(clippy::print_stderr, reason = "a simulation test's lap is one line on the test's own standard error, which cargo's harness captures and `--nocapture` shows")]
-    fn drop(&mut self) {
-        let wall = self.born.elapsed();
-        let cases = self.cases.get();
-        let per_case_us = if cases == 0 { 0 } else { wall.as_micros() / u128::from(cases) };
-        let virtual_time = match self.clocked.get() {
-            true => format!("{:.1} s virtual in all", self.virtual_ns.get() as f64 / 1e9),
-            false => "not clocked".to_string(),
-        };
-        eprintln!("blaze-watch sim lap: {}: {cases} cases, {:.1} ms wall ({per_case_us} us a case), {virtual_time}", self.name, wall.as_secs_f64() * 1e3);
-    }
+/// An empty [`List`].
+pub(crate) const fn list<T>() -> List<T> {
+    Own::new_in(TestHeap)
 }
 
 /// The harness went wrong: a machine refused a call the simulation should not have made.
 pub(crate) fn harness(error: impl Display) -> Broke {
-    Broke::Harness(error.to_string())
+    let text: Text<TestHeap> = format_in!(TestHeap, "{error}");
+    Broke::Harness(alloc::string::String::from(text.as_str()))
 }
 
-/// An oracle's finding when `holds` is false.
-pub(crate) fn oracle(holds: bool, why: impl FnOnce() -> String) -> Result<(), Broke> {
+/// An oracle's finding when `holds` is false: its text written in the test heap
+/// (`format_in!(TestHeap, ..)`) or a `&str`.
+pub(crate) fn oracle<T: AsRef<str>>(holds: bool, why: impl FnOnce() -> T) -> Result<(), Broke> {
     match holds {
         true => Ok(()),
-        false => Err(Broke::Oracle(why())),
+        false => Err(Broke::oracle(why())),
     }
 }
 
@@ -92,12 +62,12 @@ pub(crate) fn key(n: u64) -> [u8; 32] {
 
 /// Words the simulation runs every operation on, one at a time, in the order it draws.
 pub(crate) struct SimCells {
-    words: std::vec::Vec<Cell<u64>>,
+    words: List<Cell<u64>>,
 }
 
 impl SimCells {
     pub(crate) fn new(len: usize) -> SimCells {
-        SimCells { words: (0..len).map(|_| Cell::new(0)).collect() }
+        SimCells { words: (0..len).map(|_| Cell::new(0)).collect_in(TestHeap) }
     }
 }
 
@@ -134,23 +104,10 @@ impl Random for Fixed {
 }
 
 /// A key as a page sends it: base64url without padding.
-pub(crate) fn base64url(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    let mut bits = 0u32;
-    let mut held = 0u32;
-    for byte in bytes {
-        bits = (bits << 8) | u32::from(*byte);
-        held += 8;
-        while held >= 6 {
-            held -= 6;
-            out.push(DIGITS[((bits >> held) & 63) as usize] as char);
-        }
-    }
-    if held > 0 {
-        out.push(DIGITS[((bits << (6 - held)) & 63) as usize] as char);
-    }
-    out
+pub(crate) fn base64url(key: &[u8; 32]) -> Text<TestHeap> {
+    let mut text = [0u8; 43];
+    let n = blaze_base64::URL_SAFE_NO_PAD.encode_into(key, &mut text).expect("32 bytes are 43 symbols");
+    Text::from_str_in(core::str::from_utf8(&text[..n]).expect("base64 symbols are ASCII"), TestHeap)
 }
 
 /// blaze-run's wire forms as run.md lays them out: the entry's fields at their offsets, and the
@@ -168,7 +125,7 @@ fn blaze_runs_wire_forms_keep_their_layout() {
     assert_eq!(bytes[48..80], [7; 32]);
     assert_eq!(bytes[80..88], 8u64.to_le_bytes());
     assert_eq!(Entry::decode(&bytes), Ok(entry));
-    let mut out = blaze_own::Vec::new_in(std::alloc::Global);
+    let mut out = Own::new_in(TestHeap);
     toggle(&[3, 300], 5, true, &mut out);
     // [1, 0, 5, true, [3, 300]]
     assert_eq!(out[..], [0x85, 0x01, 0x00, 0x05, 0xf5, 0x82, 0x03, 0x19, 0x01, 0x2c]);
@@ -176,11 +133,10 @@ fn blaze_runs_wire_forms_keep_their_layout() {
 
 #[test]
 fn a_key_survives_base64url() {
-    let lap = Lap::new("a key survives base64url");
     blaze_sim::check(blaze_sim::Config::cases(500), |tape| {
         let mut key = [0u8; 32];
         TapeRandom(tape).fill(&mut key);
         let text = base64url(&key);
-        lap.case(oracle(crate::http::key_from_base64url(&text) == Some(key), || format!("{text} did not decode to its key")))
+        oracle(crate::http::key_from_base64url(&text) == Some(key), || format_in!(TestHeap, "{text} did not decode to its key"))
     });
 }

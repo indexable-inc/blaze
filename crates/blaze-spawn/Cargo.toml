@@ -20,8 +20,8 @@ blaze-own.workspace = true
 blaze-ids.workspace = true
 
 [dev-dependencies]
-# `Alloc::global()`, which the tests hand down (blaze-own's `std` feature).
-blaze-own = { workspace = true, features = ["std", "testing"] }
+# `blaze_own::testing::heap()`, the tests' root allocator (D102), never `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
 # `check`: the round-trip and order properties.
 blaze-sim.workspace = true
 

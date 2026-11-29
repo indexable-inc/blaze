@@ -76,7 +76,7 @@ impl RunDirs {
             self.wide.push(0);
             // SAFETY: a NUL-terminated path; no security attributes.
             let made =
-                sys::check(unsafe { CreateDirectoryW(self.wide.as_ptr(), std::ptr::null()) });
+                sys::check(unsafe { CreateDirectoryW(self.wide.as_ptr(), core::ptr::null()) });
             self.wide.pop();
             let error = match made {
                 Ok(()) => return Ok(path),
@@ -125,7 +125,7 @@ impl RunDirs {
         let at = self.wide.len();
         self.wide.extend_from_slice(&[BACKSLASH, b'*' as u16, 0]);
         // SAFETY: all zeros is a valid buffer for the call to fill.
-        let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        let mut found: WIN32_FIND_DATAW = unsafe { core::mem::zeroed() };
         // SAFETY: a NUL-terminated pattern and a buffer to fill.
         let find = unsafe { FindFirstFileW(self.wide.as_ptr(), &mut found) };
         self.wide.truncate(at);
@@ -205,7 +205,7 @@ fn name_of(pid: u32, n: u64, into: &mut [u8; 48]) -> &str {
         into[len..len + digits.len() - first].copy_from_slice(&digits[first..]);
         len += digits.len() - first;
     }
-    std::str::from_utf8(&into[..len]).expect("ASCII digits and a dash")
+    core::str::from_utf8(&into[..len]).expect("ASCII digits and a dash")
 }
 
 #[cfg(test)]

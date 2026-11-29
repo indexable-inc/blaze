@@ -1,16 +1,30 @@
 // Follows `src/tools/rustfmt/src/emitter/json.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
+use core::alloc::Allocator;
+
+use blaze_data::{Map, ToValue, Value};
+use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions};
+use blaze_own::Alloc;
+
 use super::*;
 use crate::rustfmt_diff::{DiffLine, Mismatch, make_diff};
-use serde::Serialize;
-use serde_json::to_writer as to_json_writer;
 
-#[derive(Debug, Default)]
-pub(crate) struct JsonEmitter {
+/// rustfmt's JSON (serde_json's `to_writer` over serde's derive): one line, no blanks, each
+/// struct's keys in declaration order. blaze-json escapes a string as serde_json does (`\"`,
+/// `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, any other byte below 0x20 as `\u00xx` in lowercase hex,
+/// nothing else) and writes integers in decimal, so the bytes are rustfmt's.
+const JSON: WriteOptions =
+    WriteOptions { style: Style::Compact, keys: KeyOrder::Insertion, bytes: BytesAs::Refuse };
+
+/// The mismatches of a run, written as one JSON array by the footer.
+#[derive(Debug)]
+pub(crate) struct JsonEmitter<'a> {
     mismatched_files: Vec<MismatchedFile>,
+    /// What the footer builds and writes the JSON in: the session's, handed to `Session::new`.
+    alloc: Alloc<'a>,
 }
 
-#[derive(Debug, Default, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq)]
 struct MismatchedBlock {
     original_begin_line: u32,
     original_end_line: u32,
@@ -20,15 +34,59 @@ struct MismatchedBlock {
     expected: String,
 }
 
-#[derive(Debug, Default, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq)]
 struct MismatchedFile {
     name: String,
     mismatches: Vec<MismatchedBlock>,
 }
 
-impl JsonEmitter {
+/// `fields` as a map, in their order, in `alloc`.
+fn map_of<A: Allocator + Clone, const N: usize>(fields: [(&str, Value<A>); N], alloc: A) -> Value<A> {
+    let mut map = Map::with_capacity_in(N, alloc.clone());
+    for (key, value) in fields {
+        map.insert(blaze_own::String::from_str_in(key, alloc.clone()), value);
+    }
+    Value::Map(map)
+}
+
+impl<A: Allocator + Clone> ToValue<A> for MismatchedBlock {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        let a = || alloc.clone();
+        map_of(
+            [
+                ("original_begin_line", self.original_begin_line.to_value(a())),
+                ("original_end_line", self.original_end_line.to_value(a())),
+                ("expected_begin_line", self.expected_begin_line.to_value(a())),
+                ("expected_end_line", self.expected_end_line.to_value(a())),
+                ("original", self.original.to_value(a())),
+                ("expected", self.expected.to_value(a())),
+            ],
+            a(),
+        )
+    }
+}
+
+impl<A: Allocator + Clone> ToValue<A> for MismatchedFile {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        let a = || alloc.clone();
+        map_of([("name", self.name.to_value(a())), ("mismatches", self.mismatches.to_value(a()))], a())
+    }
+}
+
+impl<'a> JsonEmitter<'a> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> JsonEmitter<'a> {
+        JsonEmitter {
+            mismatched_files: Vec::new(),
+            alloc,
+        }
+    }
+
     pub(crate) fn emit_footer(&self, output: &mut impl Write) -> Result<(), io::Error> {
-        to_json_writer(&mut *output, &self.mismatched_files)?;
+        let text = match blaze_json::to_string_of_in(&self.mismatched_files, JSON, self.alloc) {
+            Ok(text) => text,
+            Err(error) => unreachable!("a mismatch holds no bytes and no float, so JSON says all of it: {error}"),
+        };
+        output.write_all(text.as_str().as_bytes())?;
         writeln!(output)
     }
 
@@ -53,7 +111,7 @@ impl JsonEmitter {
     }
 }
 
-impl JsonEmitter {
+impl JsonEmitter<'_> {
     fn add_misformatted_file(
         &mut self,
         filename: &FileName,

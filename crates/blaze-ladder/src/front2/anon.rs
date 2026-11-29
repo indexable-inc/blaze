@@ -645,7 +645,7 @@ fn file_marks<'n>(
 /// An expression whose type is unknown or is not `bool`, `char` or an integer is
 /// [`Why::ConstPath`] naming its text.
 #[expect(clippy::too_many_arguments, reason = "self-typed anonymous constant lookup with head owner, substitution edits, and token marks")]
-pub fn self_value<H: super::types::Heads + ?Sized>(
+pub fn self_value_typed<H: super::types::Heads + ?Sized>(
     heads: &H,
     module: LibKey,
     ty: Option<PNode>,
@@ -657,7 +657,7 @@ pub fn self_value<H: super::types::Heads + ?Sized>(
     head_owner: Option<(HeadOwner, Option<&str>, Option<HeadSite<'_>>)>,
     edits: Option<AVec<'static, TextEdit>>,
     r: blaze_surface::Range,
-) -> Result<u128, Why> {
+) -> Result<(u128, Option<PNode>), Why> {
     let source = text.trim();
     let Some(mut ask) = ty.and_then(|ty| Ask::of_self(module, ty, source, self_ty, self_node)) else { return Err(Why::ConstPath(source.into(), r)) };
     if let Some(alloc) = heads.mark_alloc() {
@@ -685,7 +685,7 @@ pub fn self_value<H: super::types::Heads + ?Sized>(
         }
     }
     if let Some(bits) = heads.const_bits(ask.need) {
-        return Ok(bits);
+        return Ok((bits, heads.const_ty(ask.need)));
     }
     if let Some(why) = heads.anon_failed(ask.need) {
         return Err(Why::ConstPath(format!("{source}: {why}").into_boxed_str(), r));
@@ -797,9 +797,9 @@ pub fn body_value<H: super::types::Heads + ?Sized>(heads: &H, ask: Ask, r: blaze
 /// filed is left as it is (its key says its type and text). Returns the head probes
 /// eligible for batch evaluation, in asking order (e.g. enum discriminants).
 /// A mandatory body need is evaluated by the driver that requested it.
-pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibKey, Global>, FileFail> {
+pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibKey, Alloc<'static>>, FileFail> {
     let asked = core::mem::replace(&mut *store.maps.anon_asked.borrow_mut(), blaze_own::Vec::new_in(store.tys.alloc()));
-    let mut needs = Vec::with_capacity_in(asked.len(), Global);
+    let mut needs = Vec::with_capacity_in(asked.len(), store.tys.alloc());
     for a in asked.iter() {
         if a.body.is_none() {
             needs.push(a.need);
@@ -850,6 +850,7 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
                 c_variadic: false,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                 cost: tc::CostContract::NONE,
+                effects: blaze_effects::ItemRow::Unmarked,
                 legacy_const_generics: AVec::new_in(alloc),
                 inputs: AVec::new_in(alloc),
                 output,

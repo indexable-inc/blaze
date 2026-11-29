@@ -5,8 +5,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use core::num::{NonZeroU32, NonZeroUsize};
+
 use ast::{HasModuleItem, HasName};
-use blaze_graph::par;
+use bstd::{
+    io::{Io, Limits, SimWorld},
+    par::{self, Grain},
+};
 use test_utils::expect_file;
 use parser::Edition;
 use stdx::format_to_acc;
@@ -15,6 +20,31 @@ use test_utils::{bench, bench_fixture, project_root};
 mod uniq;
 
 use crate::{AstNode, SourceFile, SyntaxError, Text, TextRange, TextSize, ast, fuzz};
+
+/// The test pool's workers: a fixed count, so a test's split does not read the machine.
+const WORKERS: NonZeroU32 = NonZeroU32::new(8).expect("eight workers");
+/// Items a chunk of a test's loop takes at least: a file each is parsed in whole.
+const GRAIN_ITEMS: NonZeroUsize = NonZeroUsize::new(4).expect("four items");
+/// Each chunk's task's frame: the work allocates nothing in it.
+const CHUNK_FRAME: usize = 1 << 16;
+
+/// `make` of every item, the items at once on a pool of [`WORKERS`] test workers
+/// (`bstd::par::map_into`): the results in the items' order. An item that panics fails the
+/// loop, and this panics naming the chunk's failure.
+pub(crate) fn par_map<T: Sync, O: Send>(items: &[T], make: impl Fn(&T) -> O + Sync) -> Vec<O> {
+    let io = Io::simulated(SimWorld::new(0, Limits::USUAL));
+    io.with_test_workers(WORKERS, |cx| {
+        let mut out: Vec<Option<O>> = items.iter().map(|_| None).collect();
+        let grain = Grain::new(GRAIN_ITEMS, CHUNK_FRAME);
+        // A scope is linear: it is joined before either result is looked at.
+        let scope = cx.scope();
+        let mapped = par::map_into(cx, &scope, items, &mut out, grain, |item| Some(make(item)));
+        let joined = scope.join(cx);
+        mapped.unwrap_or_else(|error| panic!("a test's parallel loop: {error}"));
+        joined.unwrap_or_else(|error| panic!("a test's parallel loop's scope: {error}"));
+        out.into_iter().map(|it| it.expect("map_into writes every item's result")).collect()
+    })
+}
 
 #[test]
 fn parse_smoke_test() {
@@ -164,14 +194,17 @@ fn self_hosting_parsing() {
         "self_hosting_parsing found too few files - is it running in the right directory?"
     );
 
-    let errors = par::filter_map(files, |file| {
-        let text = read_text(&file);
+    let errors: Vec<(PathBuf, Vec<SyntaxError>)> = par_map(&files, |file| {
+        let text = read_text(file);
         match SourceFile::parse_shared_with(text.as_str(), Edition::CURRENT, own_gates(&text)).ok()
         {
             Ok(_) => None,
-            Err(err) => Some((file, err)),
+            Err(err) => Some((file.clone(), err)), // clone: the path of a file that failed
         }
-    });
+    })
+    .into_iter()
+    .flatten()
+    .collect();
 
     if !errors.is_empty() {
         let errors = errors.into_iter().fold(String::new(), |mut acc, (path, err)| {
@@ -200,7 +233,7 @@ fn outline_is_the_full_parse() {
     }));
     assert!(files.len() > 100, "the parser's test data and the sources of syntax and parser");
 
-    let lazies: usize = par::map(files, |(path, text)| {
+    let lazies: usize = par_map(&files, |(path, text)| {
         let full = SourceFile::parse(&text, Edition::CURRENT);
         let outline = SourceFile::parse_outline(Text::from(text.as_str()), Edition::CURRENT);
         let tree = outline.tree.as_ref().unwrap().flat().clone();
@@ -407,12 +440,12 @@ fn exact_errors_allocate_only_their_box() {
     assert!(!want.is_empty());
     assert_eq!(parse.errors_exact().as_deref(), Some(&want[..]));
     blaze_alloc_count::assert_at_most(1 + want.len() as u64, "exact errors", || {
-        std::hint::black_box(parse.errors_exact());
+        core::hint::black_box(parse.errors_exact());
     });
     let clean = SourceFile::parse("fn f() {}", Edition::CURRENT);
     assert_eq!(clean.errors_exact(), None);
     blaze_alloc_count::assert_at_most(0, "no errors", || {
-        std::hint::black_box(clean.errors_exact());
+        core::hint::black_box(clean.errors_exact());
     });
 
     let outline = SourceFile::parse_outline(text, Edition::CURRENT);

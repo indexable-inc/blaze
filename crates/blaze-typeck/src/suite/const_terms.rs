@@ -15,8 +15,6 @@
 
 use std::vec::Vec;
 
-use blaze_own::Alloc;
-
 use super::{Want, check_body, expect};
 use crate::diag::DiagCode;
 use crate::error::{CheckError, Malformed};
@@ -40,7 +38,7 @@ fn usize_(cx: &mut InferCtx<'_>, n: u128) -> Ty {
 /// or the same bits at another type, is a different one.
 #[test]
 fn const_values_unify_by_type_and_value() {
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let (four, four_again, five) = (usize_(&mut cx, 4), usize_(&mut cx, 4), usize_(&mut cx, 5));
     let four_u8 = value(&mut cx, TyView::Uint(UintTy::U8), 4);
     assert_eq!(cx.unify(four, four_again), Ok(true));
@@ -54,7 +52,7 @@ fn const_values_unify_by_type_and_value() {
 /// value and no other parameter.
 #[test]
 fn a_const_parameter_equals_only_itself() {
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let n = cx.mk(TyView::ConstParam(0)).expect("interns");
     let n_again = cx.mk(TyView::ConstParam(0)).expect("interns");
     let m = cx.mk(TyView::ConstParam(1)).expect("interns");
@@ -69,7 +67,7 @@ fn a_const_parameter_equals_only_itself() {
 /// unbinds it.
 #[test]
 fn a_const_variable_takes_one_value() {
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let v = cx.fresh(VarKind::Const).expect("a const variable");
     assert!(matches!(cx.view(v), TyView::ConstInfer(var) if var.kind == VarKind::Const));
     let (four, five) = (usize_(&mut cx, 4), usize_(&mut cx, 5));
@@ -87,7 +85,7 @@ fn a_const_variable_takes_one_value() {
 /// `S<u8, 5>` differ; `S<u8, ?N>` against `S<u8, 4>` infers `?N = 4`.
 #[test]
 fn const_arguments_in_a_list() {
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let s = ItemKey(0x5);
     let u8_ = cx.mk(TyView::Uint(UintTy::U8)).expect("interns");
     let (four, five) = (usize_(&mut cx, 4), usize_(&mut cx, 5));
@@ -112,7 +110,7 @@ fn const_arguments_in_a_list() {
 /// type is refused as malformed input, by the handle of its type.
 #[test]
 fn a_const_value_of_a_float_type_is_refused() {
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let f = cx.mk(TyView::Float(FloatTy::F32)).expect("interns");
     assert_eq!(
         cx.mk(TyView::ConstValue { ty: f, bits: 0 }),

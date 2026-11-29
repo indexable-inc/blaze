@@ -2,7 +2,7 @@
 //! once (decision 18, verify once by construction), at one of two places, never both:
 //!
 //! - For the plain store, the store checks: [`Remote`] is its [`Source`] and hands it the
-//!   unchecked bytes. [`Trusted::verifier`] of the namespace pulled is its
+//!   unchecked bytes. [`Remote::verifier`] of the namespace pulled is its
 //!   [`Verifier`](blaze_keyed::store::Verifier) (the statement). The store checks the digest and
 //!   layout, adopts the segment, and records it in its manifest, so no later process checks it
 //!   again.
@@ -21,29 +21,30 @@
 //!
 //! Call [`Remote::prepare`] before the store's `fetch_missing` or `pull`, so the verifier holds
 //! the namespace's key list.
+//!
+//! Everything owned is in the allocator `'a` its caller names; every check is counted in the
+//! caller's [`Ledger`].
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::{
-    collections::{BTreeMap, VecDeque},
-    ops::Range,
-};
+use core::ops::Range;
 
 use blaze_cas::plain::{Namespace, Source};
 use blaze_keyed::{
     exec::RecordRef,
     store::{Located, StoreError},
 };
+use blaze_own::{Alloc, BTreeMap, BTreeSet, CollectIn, Vec, VecDeque};
 
 use crate::{
-    bucket::{Asked, Bucket, Counts, Failure, Machine, Op, Pending, Reply, Step, Ticket, drive, failed},
+    bucket::{Asks, Bucket, Counts, Failure, Machine, Misuse, Op, Pending, Replies, Reply, Step, drive::drive, failed},
     bundle::{Bundle, BundleId},
-    find::{Answer, Cache, Find},
-    name,
+    find::{Answer, Cache, Find, Finding},
+    name::{self, ObjectName},
     segment::{self, SegmentId, SegmentRef},
     shard::Entry,
-    trust::{Refusal, Roles, Statement, Trusted, Why},
+    trust::{Bound, Ledger, Refusal, Roles, Statement, Trusted, Why},
 };
 
 /// Segments fetched at once (each with its statement: twice as many requests).
@@ -51,14 +52,14 @@ pub const IN_FLIGHT: usize = 8;
 
 /// A segment and its statement as fetched: not checked, and so not readable.
 #[derive(Debug)]
-pub struct Fetched {
+pub struct Fetched<'a> {
     namespace: Namespace,
     segment: SegmentRef,
-    bytes: Vec<u8>,
-    statement: Vec<u8>,
+    bytes: Vec<u8, Alloc<'a>>,
+    statement: Vec<u8, Alloc<'a>>,
 }
 
-impl Fetched {
+impl Fetched<'_> {
     pub fn segment(&self) -> &SegmentRef {
         &self.segment
     }
@@ -66,16 +67,16 @@ impl Fetched {
 
 /// A segment checked by [`Trusted::prove`]: the only way to make one.
 #[derive(Debug)]
-pub struct Proven {
+pub struct Proven<'a> {
     namespace: Namespace,
     segment: SegmentRef,
     statement: Statement,
-    bytes: Vec<u8>,
+    bytes: Vec<u8, Alloc<'a>>,
     /// Its records, as the one check read them: a taker reads these, never the bytes again.
-    read: segment::Read,
+    read: segment::Read<'a>,
 }
 
-impl Proven {
+impl Proven<'_> {
     /// Its records (key, place, tag, value digest), read by the check.
     pub fn records(&self) -> &[segment::Rec] {
         &self.read.records
@@ -103,18 +104,19 @@ impl Proven {
     }
 }
 
-impl Trusted {
+impl Trusted<'_> {
     /// The one check of a fetched segment: its statement (by the namespace's verifier), then
-    /// its bytes, by the store's own segment check.
-    pub fn prove(&self, fetched: Fetched) -> Result<Proven, Refusal> {
+    /// its bytes, by the store's own segment check. Its records are read into `alloc`; both
+    /// checks are counted in `ledger`.
+    pub fn prove<'p>(&self, fetched: Fetched<'p>, alloc: Alloc<'p>, ledger: &Ledger<'_>) -> Result<Proven<'p>, Refusal> {
         let Fetched { namespace, segment: want, bytes, statement } = fetched;
-        let object = name::segment(namespace, &self.toolchain, &want.digest().0).map_err(|it| Refusal::new("a segment", None, Why::Name(it.to_string())))?;
-        let st_object = format!("{object}.statement");
-        let statement = self.statement(&st_object, namespace, &want, &statement)?;
+        let object = name::segment(namespace, &self.toolchain, &want.digest().0).map_err(|it| Refusal::new("a segment", None, Why::Name(it)))?;
+        let st_object = name::statement(namespace, &self.toolchain, &want.digest().0).map_err(|it| Refusal::new("a segment's statement", None, Why::Name(it)))?;
+        let statement = self.statement(&st_object, namespace, &want, &statement, ledger)?;
         if bytes.len() as u64 != want.size() {
             return Err(Refusal::new(&object, None, Why::Length { len: bytes.len() as u64, wanted: want.size() }));
         }
-        let read = segment::read(&bytes).map_err(|why| Refusal::new(&object, None, Why::Segment(why)))?;
+        let read = segment::read(&bytes, alloc, ledger).map_err(|why| Refusal::new(&object, None, Why::Segment(why)))?;
         if read.segment.digest() != want.digest() && !crate::planted(crate::Plant::SkipSegmentDigest) {
             return Err(Refusal::new(&object, None, Why::Digest));
         }
@@ -135,35 +137,42 @@ enum Part {
 }
 
 #[derive(Default, Debug)]
-struct Arriving {
-    bytes: Option<Vec<u8>>,
-    statement: Option<Vec<u8>>,
+struct Arriving<'a> {
+    bytes: Option<Vec<u8, Alloc<'a>>>,
+    statement: Option<Vec<u8, Alloc<'a>>>,
 }
 
 /// Fetches named segments with their statements, at most [`IN_FLIGHT`] at once, and hands each
 /// on as [`Fetched`], unchecked.
-pub struct Fetch {
+pub struct Fetch<'a> {
     namespace: Namespace,
     toolchain: name::Toolchain,
-    wanted: VecDeque<SegmentRef>,
-    arriving: BTreeMap<SegmentId, (SegmentRef, Arriving)>,
-    pending: Pending<Part>,
-    ready: VecDeque<Fetched>,
+    alloc: Alloc<'a>,
+    wanted: VecDeque<SegmentRef, Alloc<'a>>,
+    arriving: BTreeMap<SegmentId, (SegmentRef, Arriving<'a>), Alloc<'a>>,
+    pending: Pending<'a, Part>,
+    ready: VecDeque<Fetched<'a>, Alloc<'a>>,
     handed: usize,
 }
 
-impl Fetch {
-    pub fn new(namespace: Namespace, toolchain: name::Toolchain, wanted: Vec<SegmentRef>) -> Fetch {
-        let mut seen = std::collections::BTreeSet::new();
-        let wanted = wanted.into_iter().filter(|it| seen.insert(it.digest())).collect();
-        Fetch { namespace, toolchain, wanted, arriving: BTreeMap::new(), pending: Pending::new(), ready: VecDeque::new(), handed: 0 }
+impl<'a> Fetch<'a> {
+    /// A fetch of `wanted` (each segment once, in the order first named), in `alloc`.
+    pub fn new(namespace: Namespace, toolchain: name::Toolchain, wanted: &[SegmentRef], alloc: Alloc<'a>) -> Fetch<'a> {
+        let mut seen = BTreeSet::new_in(alloc);
+        let mut queue = VecDeque::with_capacity_in(wanted.len(), alloc);
+        for it in wanted {
+            if seen.insert(it.digest()) {
+                queue.push_back(*it);
+            }
+        }
+        Fetch { namespace, toolchain, alloc, wanted: queue, arriving: BTreeMap::new_in(alloc), pending: Pending::new(alloc), ready: VecDeque::new_in(alloc), handed: 0 }
     }
 
-    fn names(&self, digest: &SegmentId) -> (String, String) {
+    fn names(&self, digest: &SegmentId) -> (ObjectName, ObjectName) {
         (name::segment(self.namespace, &self.toolchain, &digest.0).expect("a namespace already named"), name::statement(self.namespace, &self.toolchain, &digest.0).expect("a namespace already named"))
     }
 
-    fn on(&mut self, part: Part, reply: Reply) -> Result<(), Failure> {
+    fn on(&mut self, part: Part, reply: Reply<'a>) -> Result<(), Failure<'a>> {
         let (digest, is_bytes) = match part {
             Part::Bytes(d) => (d, true),
             Part::Statement(d) => (d, false),
@@ -171,9 +180,9 @@ impl Fetch {
         let (object, st_object) = self.names(&digest);
         let got = match reply {
             Reply::Got { bytes, .. } => bytes,
-            other => return Err(failed(if is_bytes { &object } else { &st_object }, other)),
+            other => return Err(failed(if is_bytes { object } else { st_object }, other)),
         };
-        let (_, arriving) = self.arriving.get_mut(&digest).ok_or_else(|| Failure::Misused(format!("{object}: an answer for a segment not asked")))?;
+        let (_, arriving) = self.arriving.get_mut(&digest).ok_or(Failure::Misused(Misuse::SegmentNotAsked { object }))?;
         if is_bytes {
             arriving.bytes = Some(got);
         } else {
@@ -181,14 +190,15 @@ impl Fetch {
         }
         if arriving.bytes.is_some() && arriving.statement.is_some() {
             let (want, arriving) = self.arriving.remove(&digest).expect("just seen");
-            self.ready.push_back(Fetched { namespace: self.namespace, segment: want, bytes: arriving.bytes.expect("both"), statement: arriving.statement.expect("both") });
+            let (bytes, statement) = arriving.bytes.zip(arriving.statement).expect("both just seen");
+            self.ready.push_back(Fetched { namespace: self.namespace, segment: want, bytes, statement });
         }
         Ok(())
     }
 
     /// Asks for the next segments. A reference's length is within the most a segment is by its
     /// type ([`SegmentRef::new`]), so no size is checked here.
-    fn refill(&mut self, now: u64, out: &mut Vec<Asked>) {
+    fn refill(&mut self, now: u64, out: &mut Asks<'a>) {
         while self.arriving.len() < IN_FLIGHT {
             let Some(want) = self.wanted.pop_front() else { break };
             let (object, st_object) = self.names(&want.digest());
@@ -199,11 +209,11 @@ impl Fetch {
     }
 }
 
-impl Machine for Fetch {
+impl<'a> Machine<'a> for Fetch<'a> {
     type Out = usize;
-    type Item = Fetched;
+    type Item = Fetched<'a>;
 
-    fn step(&mut self, now_ms: u64, replies: Vec<(Ticket, Reply)>) -> Step<usize> {
+    fn step(&mut self, now_ms: u64, replies: Replies<'a>) -> Step<'a, usize> {
         for (ticket, reply) in replies {
             let part = match self.pending.take(ticket) {
                 Ok(it) => it,
@@ -213,7 +223,7 @@ impl Machine for Fetch {
                 return Step::Done(Err(failure));
             }
         }
-        let mut out = Vec::new();
+        let mut out = Vec::new_in(self.alloc);
         self.refill(now_ms, &mut out);
         // What is ready is taken by the driver before it looks at the step, a last step too.
         if self.pending.is_empty() && self.wanted.is_empty() {
@@ -222,40 +232,44 @@ impl Machine for Fetch {
         Step::Ask(out)
     }
 
-    fn take(&mut self) -> Option<Fetched> {
+    fn take(&mut self) -> Option<Fetched<'a>> {
         let it = self.ready.pop_front()?;
         self.handed += 1;
         Some(it)
     }
 }
 
-/// Fetches one object, for the store's [`Source`] calls and a manifest.
-struct GetOne {
-    op: Option<Op>,
-    object: String,
-    got: Option<Vec<u8>>,
-    pending: Pending<()>,
+/// Where a [`GetOne`] is: its one ask not yet sent, or sent (its answer ends the machine).
+enum One<'a> {
+    ToAsk(Op<'a>),
+    Asked,
 }
 
-impl Machine for GetOne {
-    type Out = Vec<u8>;
+/// Fetches one object, for the store's [`Source`] calls and a manifest.
+struct GetOne<'a> {
+    alloc: Alloc<'a>,
+    state: One<'a>,
+    object: ObjectName,
+    pending: Pending<'a, ()>,
+}
+
+impl<'a> Machine<'a> for GetOne<'a> {
+    type Out = Vec<u8, Alloc<'a>>;
     type Item = ();
 
-    fn step(&mut self, now_ms: u64, replies: Vec<(Ticket, Reply)>) -> Step<Vec<u8>> {
-        for (ticket, reply) in replies {
+    fn step(&mut self, now_ms: u64, replies: Replies<'a>) -> Step<'a, Vec<u8, Alloc<'a>>> {
+        // One ask, so at most one answer: the first ends the machine.
+        if let Some((ticket, reply)) = replies.into_iter().next() {
             if let Err(failure) = self.pending.take(ticket) {
                 return Step::Done(Err(failure));
             }
-            match reply {
-                Reply::Got { bytes, .. } => self.got = Some(bytes),
-                other => return Step::Done(Err(failed(&self.object, other))),
-            }
+            return match reply {
+                Reply::Got { bytes, .. } => Step::Done(Ok(bytes)),
+                other => Step::Done(Err(failed(self.object, other))),
+            };
         }
-        if let Some(bytes) = self.got.take() {
-            return Step::Done(Ok(bytes));
-        }
-        let mut out = Vec::new();
-        if let Some(op) = self.op.take() {
+        let mut out = Vec::new_in(self.alloc);
+        if let One::ToAsk(op) = core::mem::replace(&mut self.state, One::Asked) {
             self.pending.ask(&mut out, now_ms, op, ());
         }
         Step::Ask(out)
@@ -270,41 +284,60 @@ pub struct Report {
     pub counts: Counts,
 }
 
-/// The bucket as the plain store's [`Source`].
-pub struct Remote<'b> {
-    bucket: &'b mut dyn Bucket,
-    root_name: String,
-    trusted: Option<Trusted>,
-    cache: Cache,
+/// The bucket as the plain store's [`Source`]. It holds what it trusts, what it has checked and
+/// where it counts its checks for its whole life: nothing is taken out and put back.
+pub struct Remote<'b, 'a> {
+    bucket: &'b mut dyn Bucket<'a>,
+    alloc: Alloc<'a>,
+    ledger: &'b Ledger<'a>,
+    root_name: ObjectName,
+    trusted: Trusted<'a>,
+    cache: Cache<'a>,
     /// The namespace each segment found was found in: [`Source::fetch_into`] names none.
-    located: BTreeMap<SegmentId, Namespace>,
+    located: BTreeMap<SegmentId, Namespace, Alloc<'a>>,
     /// Segments fetched ahead (a bundle), unchecked, until the store asks for them.
-    held: BTreeMap<SegmentId, Fetched>,
+    held: BTreeMap<SegmentId, Fetched<'a>, Alloc<'a>>,
     pub report: Report,
 }
 
-impl<'b> Remote<'b> {
-    pub fn new(bucket: &'b mut dyn Bucket, root_name: &str, trusted: Trusted) -> Remote<'b> {
-        Remote { bucket, root_name: root_name.to_owned(), trusted: Some(trusted), cache: Cache::default(), located: BTreeMap::new(), held: BTreeMap::new(), report: Report::default() }
+impl<'b, 'a> Remote<'b, 'a> {
+    /// The source over `bucket` reading the root `root_name`, trusting what `trusted` holds,
+    /// counting its checks in `ledger`, keeping what it reads in `alloc`.
+    pub fn new(bucket: &'b mut dyn Bucket<'a>, root_name: &str, trusted: Trusted<'a>, ledger: &'b Ledger<'a>, alloc: Alloc<'a>) -> Remote<'b, 'a> {
+        Remote {
+            bucket,
+            alloc,
+            ledger,
+            root_name: ObjectName::cut(root_name),
+            trusted,
+            cache: Cache::new(alloc),
+            located: BTreeMap::new_in(alloc),
+            held: BTreeMap::new_in(alloc),
+            report: Report::default(),
+        }
     }
 
-    /// What is trusted now: its [`Trusted::verifier`] of the namespace pulled is what to hand
+    /// What is trusted now.
+    pub fn trusted(&self) -> &Trusted<'a> {
+        &self.trusted
+    }
+
+    /// Where this source counts its checks.
+    pub fn ledger(&self) -> &'b Ledger<'a> {
+        self.ledger
+    }
+
+    /// The verifier of `namespace`'s statements, counting in this source's ledger: what to hand
     /// the store with this source.
-    pub fn trusted(&self) -> &Trusted {
-        self.trusted.as_ref().expect("held between calls")
-    }
-
-    fn toolchain(&self) -> name::Toolchain {
-        self.trusted().toolchain.clone()
+    pub fn verifier(&self, namespace: Namespace) -> Bound<'_, 'a> {
+        self.trusted.verifier(namespace, self.ledger)
     }
 
     /// Finds `keys` in `namespace`: the entries found, the root read.
-    pub fn find_entries(&mut self, namespace: Namespace, keys: Vec<[u8; 32]>) -> Result<Answer, Failure> {
-        let trusted = self.trusted.take().expect("held between calls");
-        let mut find = Find::new(namespace, &self.root_name, keys, trusted, std::mem::take(&mut self.cache))?;
-        let answer = drive(&mut find, &mut *self.bucket, &mut |()| Ok(()));
-        self.trusted = Some(find.trusted);
-        self.cache = find.cache;
+    pub fn find_entries(&mut self, namespace: Namespace, keys: Vec<[u8; 32], Alloc<'a>>) -> Result<Answer<'a>, Failure<'a>> {
+        let find = Find::new(namespace, &self.root_name, keys, self.trusted.toolchain.clone(), self.alloc)?;
+        let mut finding = Finding { find, trusted: &mut self.trusted, cache: &mut self.cache, ledger: self.ledger };
+        let answer = drive(&mut finding, &mut *self.bucket, &mut |()| Ok(()), self.alloc);
         self.report.counts = self.bucket.counts();
         let answer = answer?;
         for entry in &answer.found {
@@ -314,21 +347,20 @@ impl<'b> Remote<'b> {
         Ok(answer)
     }
 
-    /// Reads `namespace`'s root and key list, so [`Remote::trusted`] can verify its statements.
-    pub fn prepare(&mut self, namespace: Namespace) -> Result<Answer, Failure> {
-        self.find_entries(namespace, Vec::new())
+    /// Reads `namespace`'s root and key list, so [`Remote::verifier`] can verify its statements.
+    pub fn prepare(&mut self, namespace: Namespace) -> Result<Answer<'a>, Failure<'a>> {
+        self.find_entries(namespace, Vec::new_in(self.alloc))
     }
 
-    /// Fetches the segments holding `keys` in `namespace` and hands each to `sink` proven.
-    pub fn pull(&mut self, namespace: Namespace, keys: Vec<[u8; 32]>, sink: &mut dyn FnMut(Proven) -> Result<(), String>) -> Result<usize, Failure> {
+    /// Fetches the segments holding `keys` in `namespace` and hands each to `sink` proven. A
+    /// refusal by the proof ends the pull with it, typed.
+    pub fn pull(&mut self, namespace: Namespace, keys: Vec<[u8; 32], Alloc<'a>>, sink: &mut dyn FnMut(Proven<'a>) -> Result<(), Failure<'a>>) -> Result<usize, Failure<'a>> {
         let answer = self.find_entries(namespace, keys)?;
-        let wanted = answer.found.iter().map(|it| *it.segment()).collect();
-        let mut fetch = Fetch::new(namespace, self.toolchain(), wanted);
-        let trusted = self.trusted.take().expect("held between calls");
-        let done = drive(&mut fetch, &mut *self.bucket, &mut |fetched| sink(trusted.prove(fetched).map_err(|it| it.to_string())?));
-        self.trusted = Some(trusted);
+        let wanted: Vec<SegmentRef, Alloc<'a>> = answer.found.iter().map(|it| *it.segment()).collect_in(self.alloc);
+        let mut fetch = Fetch::new(namespace, self.trusted.toolchain.clone(), &wanted, self.alloc);
+        let (trusted, ledger, alloc) = (&self.trusted, self.ledger, self.alloc);
+        let done = drive(&mut fetch, &mut *self.bucket, &mut |fetched| sink(trusted.prove(fetched, alloc, ledger)?), alloc);
         self.report.counts = self.bucket.counts();
-        // A refusal by `prove` comes through the sink, as its text.
         let done = done?;
         self.report.segments += done;
         Ok(done)
@@ -338,26 +370,32 @@ impl<'b> Remote<'b> {
     /// list it names trusts), and every segment it names fetched ahead in parallel and held
     /// unchecked for the store, which checks each as it pulls it. The segments, as the store's
     /// `pull` takes them.
-    pub fn bundle_ahead(&mut self, namespace: Namespace, id: &BundleId) -> Result<(Bundle, Vec<SegmentRef>), Failure> {
-        let object = id.object(namespace).map_err(|it| Refusal::new(id.toolchain.as_str(), None, Why::Name(it.to_string())))?;
-        if self.trusted().toolchain != id.toolchain {
+    pub fn bundle_ahead(&mut self, namespace: Namespace, id: &BundleId) -> Result<(Bundle<'a>, Vec<SegmentRef, Alloc<'a>>), Failure<'a>> {
+        let alloc = self.alloc;
+        let object = id.object(namespace).map_err(|it| Refusal::new(id.toolchain.as_str(), None, Why::Name(it)))?;
+        if self.trusted.toolchain != id.toolchain {
             return Err(Refusal::new(&object, None, Why::Toolchain).into());
         }
-        let bytes = self.get(Op::Get { name: object.clone(), range: None, most: crate::bundle::MANIFEST_MOST }, &object)?;
-        let (bundle, signer) = Bundle::decode(&object, &bytes, namespace, id)?;
-        let held_serial = self.trusted().list(namespace).map(|it| it.serial);
+        let bytes = self.get(Op::Get { name: object, range: None, most: crate::bundle::MANIFEST_MOST }, object)?;
+        let (bundle, signer) = Bundle::decode(&object, &bytes, namespace, id, alloc, self.ledger)?;
+        let held_serial = self.trusted.list(namespace).map(|it| it.serial);
         if held_serial.is_none_or(|serial| serial < bundle.keys_serial) {
-            let keys_object = name::keys(namespace, bundle.keys_serial).map_err(|it| Failure::Misused(it.to_string()))?;
-            let keys = self.get(Op::Get { name: keys_object.clone(), range: None, most: crate::trust::KEY_LIST_MOST }, &keys_object)?;
-            self.trusted.as_mut().expect("held between calls").take_list(&keys_object, namespace, &keys)?;
+            let keys_object = name::keys(namespace, bundle.keys_serial).map_err(|it| Refusal::new("the key list a bundle names", None, Why::Name(it)))?;
+            let keys = self.get(Op::Get { name: keys_object, range: None, most: crate::trust::KEY_LIST_MOST }, keys_object)?;
+            self.trusted.take_list(&keys_object, namespace, &keys, self.ledger)?;
         }
-        self.trusted().list(namespace).expect("just taken").allows(&object, &signer, Roles::BUILD, bundle.issued)?;
-        let mut fetch = Fetch::new(namespace, self.toolchain(), bundle.segments.to_vec());
-        let mut held = Vec::new();
-        let done = drive(&mut fetch, &mut *self.bucket, &mut |fetched| {
-            held.push(fetched);
-            Ok(())
-        });
+        self.trusted.list(namespace).ok_or(Failure::Misused(Misuse::NoKeyList))?.allows(&object, &signer, Roles::BUILD, bundle.issued)?;
+        let mut fetch = Fetch::new(namespace, self.trusted.toolchain.clone(), &bundle.segments, alloc);
+        let mut held = Vec::new_in(alloc);
+        let done = drive(
+            &mut fetch,
+            &mut *self.bucket,
+            &mut |fetched| {
+                held.push(fetched);
+                Ok(())
+            },
+            alloc,
+        );
         self.report.counts = self.bucket.counts();
         done?;
         for fetched in held {
@@ -365,25 +403,25 @@ impl<'b> Remote<'b> {
             self.held.insert(fetched.segment.digest(), fetched);
         }
         self.report.segments += bundle.segments.len();
-        let segments = bundle.segments.to_vec();
+        let segments = Vec::from_slice_in(&bundle.segments, alloc);
         Ok((bundle, segments))
     }
 
     /// [`Remote::bundle_ahead`], each segment proven here and handed to `sink` (a taker that is
     /// not the plain store).
-    pub fn bundle(&mut self, namespace: Namespace, id: &BundleId, sink: &mut dyn FnMut(Proven) -> Result<(), String>) -> Result<Bundle, Failure> {
+    pub fn bundle(&mut self, namespace: Namespace, id: &BundleId, sink: &mut dyn FnMut(Proven<'a>) -> Result<(), Failure<'a>>) -> Result<Bundle<'a>, Failure<'a>> {
         let (bundle, _) = self.bundle_ahead(namespace, id)?;
         for it in &bundle.segments {
-            let fetched = self.held.remove(&it.digest()).ok_or_else(|| Failure::Misused("a bundle's segment not held".to_owned()))?;
-            let proven = self.trusted().prove(fetched)?;
-            sink(proven).map_err(Failure::Sink)?;
+            let fetched = self.held.remove(&it.digest()).ok_or(Failure::Misused(Misuse::BundleSegmentNotHeld))?;
+            let proven = self.trusted.prove(fetched, self.alloc, self.ledger)?;
+            sink(proven)?;
         }
         Ok(bundle)
     }
 
-    fn get(&mut self, op: Op, object: &str) -> Result<Vec<u8>, Failure> {
-        let mut one = GetOne { op: Some(op), object: object.to_owned(), got: None, pending: Pending::new() };
-        let got = drive(&mut one, &mut *self.bucket, &mut |()| Ok(()));
+    fn get(&mut self, op: Op<'a>, object: ObjectName) -> Result<Vec<u8, Alloc<'a>>, Failure<'a>> {
+        let mut one = GetOne { alloc: self.alloc, state: One::ToAsk(op), object, pending: Pending::new(self.alloc) };
+        let got = drive(&mut one, &mut *self.bucket, &mut |()| Ok(()), self.alloc);
         self.report.counts = self.bucket.counts();
         got
     }
@@ -396,7 +434,7 @@ impl<'b> Remote<'b> {
 }
 
 /// A name built from parts already validated: one that fails is a bug here, said as one.
-fn named(name: Result<String, name::BadName>) -> Result<String, StoreError> {
+fn named(name: Result<ObjectName, name::BadName>) -> Result<ObjectName, StoreError> {
     name.map_err(|_| StoreError::Other { what: "a bucket object's name from parts already validated" })
 }
 
@@ -404,7 +442,7 @@ fn named(name: Result<String, name::BadName>) -> Result<String, StoreError> {
 /// failure names is not carried: `StoreError::Remote` holds a fixed phrase and a status (0: the
 /// bucket gave none; 404: an object a signed object names is missing), and nothing else here
 /// fits (the report lists the variant this wants).
-pub fn store_error(failure: &Failure) -> StoreError {
+pub fn store_error(failure: &Failure<'_>) -> StoreError {
     let remote = |what| StoreError::Remote { what, status: 0 };
     match failure {
         Failure::Refused(refusal) => match &refusal.why {
@@ -451,7 +489,7 @@ fn refused(why: &Why) -> &'static str {
     }
 }
 
-impl Source for Remote<'_> {
+impl Source for Remote<'_, '_> {
     /// Asks `namespace`'s index alone (its root, key list and shards, each checked to be of
     /// `namespace`), and answers each key from that answer only: nothing found in another
     /// namespace is ever put in `found`. The shard entry carries no tag, so a key is matched by
@@ -461,8 +499,10 @@ impl Source for Remote<'_> {
             return Err(StoreError::Other { what: "a find whose answer is not one slot per key" });
         }
         found.fill(None);
-        let answer = self.find_entries(namespace, keys.iter().map(|it| it.key.0).collect()).map_err(|it| store_error(&it))?;
-        let by_key: BTreeMap<[u8; 32], &Entry> = answer.found.iter().map(|it| (it.key, it)).collect();
+        let alloc = self.alloc;
+        let answer = self.find_entries(namespace, keys.iter().map(|it| it.key.0).collect_in(alloc)).map_err(|it| store_error(&it))?;
+        let mut by_key: BTreeMap<[u8; 32], &Entry, Alloc<'_>> = BTreeMap::new_in(alloc);
+        by_key.extend(answer.found.iter().map(|it| (it.key, it)));
         for (slot, key) in found.iter_mut().zip(keys) {
             *slot = by_key.get(&key.key.0).map(|it| Located { segment: *it.segment(), at: it.at(), len: it.payload_len() });
         }
@@ -488,8 +528,8 @@ impl Source for Remote<'_> {
             }
             return Ok(());
         }
-        let object = named(name::segment(namespace, &self.toolchain(), &id.0))?;
-        let bytes = self.get(Op::Get { name: object.clone(), range: Some((range.start, len)), most: len }, &object).map_err(|it| store_error(&it))?;
+        let object = named(name::segment(namespace, &self.trusted.toolchain, &id.0))?;
+        let bytes = self.get(Op::Get { name: object, range: Some((range.start, len)), most: len }, object).map_err(|it| store_error(&it))?;
         if bytes.len() as u64 != len {
             return Err(StoreError::Fetched { segment: id, len: bytes.len() as u64, wanted: len });
         }
@@ -503,8 +543,8 @@ impl Source for Remote<'_> {
         let decoded = match self.held.get(&id) {
             Some(held) => Statement::decode(&held.statement),
             None => {
-                let object = named(name::statement(namespace, &self.toolchain(), &id.0))?;
-                let bytes = self.get(Op::Get { name: object.clone(), range: None, most: Statement::LEN as u64 }, &object).map_err(|it| store_error(&it))?;
+                let object = named(name::statement(namespace, &self.trusted.toolchain, &id.0))?;
+                let bytes = self.get(Op::Get { name: object, range: None, most: Statement::LEN as u64 }, object).map_err(|it| store_error(&it))?;
                 Statement::decode(&bytes)
             }
         };

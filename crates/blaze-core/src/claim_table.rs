@@ -587,7 +587,7 @@ mod tests {
     //! Run: `blaze test -p blaze-core claim_table` (or cargo's). Every test prints nothing on a
     //! pass; `cargo test` reports `test claim_table::tests::... ok` for each of the seven.
 
-    use std::alloc::Global;
+    use blaze_own::testing::TestHeap;
 
     use blaze_sim::{Broke, Config, Tape, check};
 
@@ -597,8 +597,8 @@ mod tests {
     const K: Key = Key([5, 6, 7, 8]);
     const L: Key = Key([5, 9, 9, 9]);
 
-    fn table(plant: ClaimPlant) -> ClaimTable<Global> {
-        ClaimTable::planted_in(8, 4, plant, Global).expect("a small table")
+    fn table(plant: ClaimPlant) -> ClaimTable<TestHeap> {
+        ClaimTable::planted_in(8, 4, plant, TestHeap).expect("a small table")
     }
 
     fn s(n: usize) -> impl Iterator<Item = Step> {
@@ -613,7 +613,7 @@ mod tests {
         (0..tape.int_in(0..=48u64, "steps")).map(|_| Step { second: tape.coin("the second goes"), pick: 0 }).collect()
     }
 
-    fn woken(w: Woken<'_, Global>) -> std::vec::Vec<TaskId> {
+    fn woken(w: Woken<'_, TestHeap>) -> std::vec::Vec<TaskId> {
         let mut out = std::vec::Vec::new();
         w.for_each(|task| out.push(task));
         out
@@ -629,7 +629,7 @@ mod tests {
     }
 
     /// `claimed` seen, its claim (if one) published with 0 so nothing is left unfinished.
-    fn seen_of(claimed: Claimed<'_, Global>) -> Seen {
+    fn seen_of(claimed: Claimed<'_, TestHeap>) -> Seen {
         match claimed {
             Claimed::Mine(claim) => {
                 let at = claim.at();
@@ -664,7 +664,7 @@ mod tests {
     #[test]
     fn an_unwound_claim_wakes_its_waiters_with_an_error() {
         let t = table(ClaimPlant::None);
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             let Ok(Claimed::Mine(_claim)) = t.claim(K, TaskId(0)) else { panic!("set-up claim") };
             let Ok(Seen::Running { at, .. }) = t.claim(K, TaskId(1)).map(seen_of) else { panic!("the second asker finds it running") };
             assert_eq!(t.wait(at, TaskId(1)), Ok(Waited::Parked));

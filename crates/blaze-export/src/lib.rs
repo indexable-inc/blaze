@@ -62,7 +62,7 @@ pub use optimized::{Function02, ProgramIn02, export_optimized, v1_to_v2};
 pub use wasm64::{
     HOST_IMPORT_COUNT, HOST_MODULE, ValType, Wasm64Check, Wasm64Data, Wasm64Error,
     Wasm64ExportGlobal, Wasm64Exported, Wasm64Func, Wasm64Import, Wasm64Opts, Wasm64Program,
-    check_wasm64, export_wasm64,
+    check_wasm64, export_wasm64, exports_func, imports_func,
 };
 
 #[cfg(test)]

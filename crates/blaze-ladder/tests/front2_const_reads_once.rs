@@ -107,7 +107,7 @@ fn a_constant_body_reads_the_same_in_any_order() {
         for at in order {
             let (name, key) = keys[at];
             let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-            let mut consts = Consts::default();
+            let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
             let got = consts.value(&mut records, prepared, key).map(|r| int_of(r));
             println!("order {order:?}: {name}: {got:?}");
             match got {

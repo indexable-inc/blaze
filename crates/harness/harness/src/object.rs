@@ -17,7 +17,7 @@
 //!     stages:   info, read {stream?, offset?, ...}
 //! The old ops (send, screen, resize, kill, run_kill, run_read, ...) stay as aliases.
 use crate::daemon::Daemon;
-use harness_proto::msg::{Reply, Request as Req, RunReq};
+use crate::proto::{self, H, List, Map, Reply, Request as Req};
 use crate::{db, messages, runs};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -84,7 +84,13 @@ fn session_num(v: &Value) -> Result<Option<u64>> {
     })
 }
 
-pub fn spawn(d: &Arc<Daemon>, v: &Value) -> Result<Value> {
+/// `spawn_object`: get-or-create the object `opts` describes; its `{id, kind, name, existing}` record in `a`.
+pub fn spawn(d: &Arc<Daemon>, opts: &Map, a: H) -> Result<Map> {
+    let v = serde_json::Value::Object(proto::map_to_json(opts));
+    proto::record(&spawn_json(d, &v)?, a)
+}
+
+fn spawn_json(d: &Arc<Daemon>, v: &Value) -> Result<Value> {
     let kind = v["kind"].as_str().context("spawn_object needs kind")?;
     let kind = if kind == "run" { "proc" } else { kind };
     let name = v["name"].as_str().map(str::to_string);
@@ -142,24 +148,29 @@ pub fn spawn(d: &Arc<Daemon>, v: &Value) -> Result<Value> {
     Ok(json!({ "id": id, "kind": kind, "name": name, "existing": false }))
 }
 
-/// One object's current record, live state first, else the index.
-pub fn info(d: &Daemon, id: &str) -> Result<Value> {
+/// One object's current record, live state first, else the index, in `a`.
+pub fn info(d: &Daemon, id: &str, a: H) -> Result<Map> {
+    proto::record(&info_json(d, id, a)?, a)
+}
+
+/// [`info`] as JSON. `a` holds the live session's row while it is read.
+fn info_json(d: &Daemon, id: &str, a: H) -> Result<Value> {
     let id = resolve(d, id)?;
     Ok(match parse(&id) {
         Some(Target::Session(n)) => match d.get(n) {
             Ok(s) => {
-                let i = s.info();
+                let i = s.info(a);
                 let exit = *s.exit.lock();
                 json!({
                     "id": id, "kind": s.kind, "name": s.name, "parent": s.parent.map(|p| format!("s{p}")), "cwd": s.cwd,
-                    "status": i.status, "exit_code": exit, "signal": null,
-                    "created_ms": s.created_ms, "title": i.title, "pid": s.pid(), "cols": i.cols, "rows": i.rows,
+                    "status": i.status.as_deref(), "exit_code": exit, "signal": null,
+                    "created_ms": s.created_ms, "title": i.title.as_str(), "pid": s.pid(), "cols": i.cols, "rows": i.rows,
                 })
             }
             Err(_) => known(&id)?,
         },
         Some(Target::Run(r)) => {
-            let m = runs::handle(RunReq::RunStatus { id: r.clone() })?;
+            let m = runs::run_status(&r)?;
             let parent = m["parent"].as_str().map(str::to_string).or(m["session"].as_u64().map(|s| format!("s{s}")));
             json!({
                 "id": r, "kind": "proc", "name": m["name"], "parent": parent, "cwd": m["cwd"], "cmd": m["cmd"],
@@ -169,7 +180,7 @@ pub fn info(d: &Daemon, id: &str) -> Result<Value> {
             })
         }
         Some(Target::Stage(r, k)) => {
-            let m = runs::handle(RunReq::RunStatus { id: r.clone() })?;
+            let m = runs::run_status(&r)?;
             let s = m["stages"].get(k).cloned().ok_or_else(|| anyhow!("run {r} has no stage {k}"))?;
             json!({
                 "id": id, "kind": "stage", "name": null, "parent": r, "cwd": m["cwd"], "cmd": s["text"], "status": s["status"],
@@ -210,26 +221,41 @@ fn sig_num(v: &Value) -> Result<i32> {
 
 /// Dispatch one RPC. `handle` runs an old-style socket request (so `prompt` goes through the same
 /// per-kind `send` path as every other client).
-pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req) -> Result<Reply>) -> Result<Reply> {
+/// `args` is the call's open record as the client sent it; the answer's texts are in `a`.
+pub fn rpc(d: &Daemon, id: &str, method: &str, args: &proto::Value, handle: impl Fn(Req) -> Result<Reply>, a: H) -> Result<Reply> {
+    let args = &proto::to_json(args);
     let id = resolve(d, id)?;
-    let a = |k: &str| args[k].as_str().map(str::to_string);
+    let arg = |k: &str| args[k].as_str().map(str::to_string);
+    let arg_text = |k: &str| args[k].as_str().map(|s| proto::text(s, a));
     match parse(&id) {
         Some(Target::Session(n)) => match method {
-            "prompt" | "send" => handle(Req::Send {
+            "prompt" | "send" => {
+                let mut images = List::new_in(a);
+                for s in args["images"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    images.push(proto::text(s, a));
+                }
+                handle(Req::Send {
+                    id: n,
+                    text: arg_text("text").context("prompt needs args.text")?,
+                    raw: false,
+                    submit: args["submit"].as_bool(),
+                    images,
+                })
+            }
+            "input" => handle(Req::Send {
                 id: n,
-                text: a("text").context("prompt needs args.text")?,
-                raw: false,
-                submit: args["submit"].as_bool(),
-                images: args["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+                text: arg_text("data").context("input needs args.data")?,
+                raw: true,
+                submit: None,
+                images: List::new_in(a),
             }),
-            "input" => handle(Req::Send { id: n, text: a("data").context("input needs args.data")?, raw: true, submit: None, images: Vec::new() }),
             "interrupt" => {
                 let s = d.get(n)?;
-                if s.chat.is_some() && a("key").is_none() {
+                if s.chat.is_some() && arg("key").is_none() {
                     s.chat_interrupt()?;
                     return Ok(Reply::Ok);
                 }
-                let key = a("key").unwrap_or_else(|| if s.kind == "shell" { "\x03".into() } else { "\x1b".into() });
+                let key = arg("key").unwrap_or_else(|| if s.kind == "shell" { "\x03".into() } else { "\x1b".into() });
                 s.write(key.as_bytes())?;
                 Ok(Reply::Ok)
             }
@@ -238,51 +264,58 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
             }),
             "kill" => handle(Req::Kill { id: n }),
             "forget" => handle(Req::Forget { id: n }),
-            "rename" => handle(Req::Rename { id: n, title: a("title").context("rename needs args.title (\"\": its name taken away)")? }),
+            "rename" => handle(Req::Rename { id: n, title: arg_text("title").context("rename needs args.title (\"\": its name taken away)")? }),
             "signal" => {
                 let pid = d.get(n)?.pid().ok_or_else(|| anyhow!("{id} has no pid"))?;
                 unsafe { libc::kill(pid as i32, sig_num(&args["sig"])?) };
                 Ok(Reply::Ok)
             }
             "screen" => handle(Req::Screen { id: n }),
-            "info" | "status" => info(d, &id).map(Reply::Record),
+            "info" | "status" => info(d, &id, a).map(Reply::Record),
             "sync" => {
                 messages::sync_object(&id)?;
                 Ok(Reply::Ok)
             }
             m => bail!("{id} ({}) has no method {m:?} (prompt input interrupt resize kill signal screen info sync forget rename)", kind_of(d, &id)),
         },
-        Some(Target::Run(r)) => match method {
-            "stdin" => runs::handle(RunReq::RunStdin { id: r, data: a("data"), close: args["close"].as_bool().unwrap_or(false) }).map(Reply::Record),
-            "close_stdin" => runs::handle(RunReq::RunStdin { id: r, data: None, close: true }).map(Reply::Record),
-            "kill" => runs::handle(RunReq::RunKill { id: r }).map(Reply::Record),
-            "interrupt" => runs::signal(&r, libc::SIGINT).map(Reply::Record),
-            "signal" => {
-                let sig = sig_num(&args["sig"])?;
-                if sig == libc::SIGTERM && args["sig"].is_null() { runs::handle(RunReq::RunKill { id: r }).map(Reply::Record) } else { runs::signal(&r, sig).map(Reply::Record) }
+        Some(Target::Run(r)) => {
+            let rec = |v: Value| proto::record(&v, a).map(Reply::Record);
+            match method {
+                "stdin" => rec(runs::run_stdin(&r, args["data"].as_str(), args["close"].as_bool().unwrap_or(false))?),
+                "close_stdin" => rec(runs::run_stdin(&r, None, true)?),
+                "kill" => rec(runs::run_kill(&r)?),
+                "interrupt" => rec(runs::signal(&r, libc::SIGINT)?),
+                "signal" => {
+                    let sig = sig_num(&args["sig"])?;
+                    if sig == libc::SIGTERM && args["sig"].is_null() { rec(runs::run_kill(&r)?) } else { rec(runs::signal(&r, sig)?) }
+                }
+                "info" | "status" => info(d, &id, a).map(Reply::Record),
+                "wait" => {
+                    runs::run_wait(&r, args["timeout_ms"].as_u64())?;
+                    info(d, &r, a).map(Reply::Record)
+                }
+                "read" => rec(read(&r, args["stage"].as_u64().map(|k| k as usize), args)?),
+                m => bail!("{id} (proc) has no method {m:?} (stdin close_stdin kill signal interrupt info wait read)"),
             }
-            "info" | "status" => info(d, &id).map(Reply::Record),
-            "wait" => {
-                runs::handle(RunReq::RunWait { id: r.clone(), timeout_ms: args["timeout_ms"].as_u64() })?;
-                info(d, &r).map(Reply::Record)
-            }
-            "read" => read(r, args["stage"].as_u64().map(|k| k as usize), args).map(Reply::Record),
-            m => bail!("{id} (proc) has no method {m:?} (stdin close_stdin kill signal interrupt info wait read)"),
-        },
+        }
         Some(Target::Stage(r, k)) => match method {
-            "info" | "status" => info(d, &id).map(Reply::Record),
-            "read" => read(r, Some(k), args).map(Reply::Record),
+            "info" | "status" => info(d, &id, a).map(Reply::Record),
+            "read" => proto::record(&read(&r, Some(k), args)?, a).map(Reply::Record),
             m => bail!("{id} (stage) has no method {m:?} (info read)"),
         },
         None => bail!("bad object id {id:?}"),
     }
 }
 
-fn read(id: String, stage: Option<usize>, args: &Value) -> Result<Value> {
-    runs::handle(RunReq::RunRead {
-        id, stage, stream: args["stream"].as_str().unwrap_or("out").to_string(), offset: args["offset"].as_u64().unwrap_or(0),
-        max_bytes: args["max_bytes"].as_u64().map(|n| n as usize), wait_ms: args["wait_ms"].as_u64().unwrap_or(0),
-    })
+fn read(id: &str, stage: Option<usize>, args: &Value) -> Result<Value> {
+    runs::run_read(
+        id,
+        stage,
+        args["stream"].as_str().unwrap_or(harness_proto::msg::DEFAULT_STREAM),
+        args["offset"].as_u64().unwrap_or(0),
+        args["max_bytes"].as_u64().map(|n| n as usize),
+        args["wait_ms"].as_u64().unwrap_or(0),
+    )
 }
 
 /// An agent another agent starts says what it is: a name (its row in the tree, and how it is found again), the model

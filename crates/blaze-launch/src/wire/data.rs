@@ -9,7 +9,7 @@
 //! message (a cycle of statics). The body is `{"Data": {"data": [{"record": bytes(32),
 //! "symbol": bytes(32)}, ..]}}`, its keys in the order of their encodings.
 
-use core::alloc::Allocator;
+use crate::sink::Bytes;
 
 use super::cbor::{Reader, Writer};
 use super::run::Symbol;
@@ -26,7 +26,7 @@ pub struct Datum {
 }
 
 impl Listed<'_> for Datum {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         // The keys in the order of their encodings: by length, then by bytes.
         to.map(2);
         to.text("record");
@@ -46,7 +46,7 @@ impl Listed<'_> for Datum {
 }
 
 /// Writes the variant's body: `{"Data": {"data": data}}`.
-pub(super) fn write<A: Allocator>(to: &mut Writer<'_, A>, data: List<'_, Datum>) {
+pub(super) fn write<O: Bytes>(to: &mut Writer<'_, O>, data: List<'_, Datum>) {
     variant(to, NAME, 1);
     to.text("data");
     data.write(to);

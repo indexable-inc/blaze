@@ -1,4 +1,5 @@
 use std::{
+    alloc::Global,
     cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
 };

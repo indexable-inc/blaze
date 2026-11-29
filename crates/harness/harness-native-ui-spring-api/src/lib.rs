@@ -1,4 +1,14 @@
 //! Springs: one clock, closed-form integration, velocity kept when the target changes (interruptible).
+//! The elementary functions are blaze-math's (bstd's `math`, fdlibm as musl writes it), the same bits on every machine.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
+
+use blaze_math::{expf, sin_cosf, sqrtf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, harness_native_flecs::Layout)]
 pub struct Spring {
@@ -7,7 +17,7 @@ pub struct Spring {
 }
 
 /// Stiffness (angular frequency, rad/s) and damping ratio, the two numbers a scene token carries.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Tune {
     pub omega: f32,
     pub zeta: f32,
@@ -25,23 +35,23 @@ impl Spring {
         let x0 = self.x - target;
         let v0 = self.v;
         let (x, v) = if z < 0.999 {
-            let wd = w * (1.0 - z * z).sqrt();
-            let e = (-z * w * dt).exp();
-            let (s, c) = (wd * dt).sin_cos();
+            let wd = w * sqrtf(1.0 - z * z);
+            let e = expf(-z * w * dt);
+            let (s, c) = sin_cosf(wd * dt);
             let b = (v0 + z * w * x0) / wd;
             let x = e * (x0 * c + b * s);
             let v = e * (-z * w * (x0 * c + b * s) + (-x0 * wd * s + b * wd * c));
             (x, v)
         } else if z <= 1.001 {
-            let e = (-w * dt).exp();
+            let e = expf(-w * dt);
             let b = v0 + w * x0;
             (e * (x0 + b * dt), e * (v0 - w * b * dt))
         } else {
-            let q = (z * z - 1.0).sqrt();
+            let q = sqrtf(z * z - 1.0);
             let (r1, r2) = (-w * (z - q), -w * (z + q));
             let c2 = (v0 - r1 * x0) / (r2 - r1);
             let c1 = x0 - c2;
-            let (e1, e2) = ((r1 * dt).exp(), (r2 * dt).exp());
+            let (e1, e2) = (expf(r1 * dt), expf(r2 * dt));
             (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
         };
         self.x = target + x;

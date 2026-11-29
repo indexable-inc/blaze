@@ -110,11 +110,11 @@ pub struct PathInst {
 }
 
 impl PathInst {
-    /// The fill of the closed `rings` (each a polygon in points; the last point joins the first), each ring's edges
-    /// appended to `edges`. None when there is nothing to fill.
+    /// The fill of the closed `rings` (each a polygon in points; the last point joins the first; whether it closed in
+    /// its path data does not matter), each ring's edges appended to `edges`. None when there is nothing to fill.
     #[must_use]
     pub fn fill(
-        rings: &[Vec<[f32; 2]>],
+        rings: &[crate::vector::Ring<'_>],
         even_odd: bool,
         ink: ([f32; 4], [f32; 4]),
         alpha: f32,
@@ -122,7 +122,7 @@ impl PathInst {
     ) -> Option<Self> {
         let first = edges.len();
         let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-        for ring in rings.iter().filter(|r| r.len() >= 3) {
+        for ring in rings.iter().map(|r| &r.pts[..]).filter(|r| r.len() >= 3) {
             for (i, a) in ring.iter().enumerate() {
                 let b = ring[(i + 1) % ring.len()];
                 if *a != b {
@@ -145,21 +145,25 @@ impl PathInst {
 }
 
 impl LineInst {
-    /// The pieces of a line `width` points thick through `points` (in order), in the colours `ink` (dark, light) at
-    /// `alpha`: round at its ends and at every bend. Repeated points count once; a single point is a dot that wide.
-    #[must_use]
+    /// The pieces of a line `width` points thick through `points` (in order, and back to the first when `closed`), in
+    /// the colours `ink` (dark, light) at `alpha`, each given to `out`: round at its ends and at every bend. Repeated
+    /// points count once; a single point is a dot that wide.
     pub fn stroke(
         points: &[[f32; 2]],
+        closed: bool,
         width: f32,
         ink: ([f32; 4], [f32; 4]),
         alpha: f32,
-    ) -> Vec<Self> {
-        let mut pts: Vec<[f32; 2]> = Vec::with_capacity(points.len());
-        for p in points {
-            if pts.last() != Some(p) {
-                pts.push(*p);
-            }
-        }
+        mut out: impl FnMut(Self),
+    ) {
+        // The distinct points in order (and the first again for a closed ring that does not end on it), read in place.
+        let back = closed && points.first() != points.last();
+        let mut last: Option<[f32; 2]> = None;
+        let mut pts = points.iter().chain(points.first().filter(|_| back)).copied().filter(move |p| {
+            let keep = last != Some(*p);
+            last = Some(*p);
+            keep
+        });
         let piece =
             |a: [f32; 2], b: [f32; 2], before: Option<[f32; 2]>, after: Option<[f32; 2]>| {
                 let (prev, next) = (before.unwrap_or(a), after.unwrap_or(b));
@@ -178,19 +182,19 @@ impl LineInst {
                     clipx: [0.0; 4],
                 }
             };
-        match pts.as_slice() {
-            [] => Vec::new(),
-            [only] => vec![piece(*only, *only, None, None)],
-            _ => (0..pts.len() - 1)
-                .map(|i| {
-                    piece(
-                        pts[i],
-                        pts[i + 1],
-                        i.checked_sub(1).map(|j| pts[j]),
-                        pts.get(i + 2).copied(),
-                    )
-                })
-                .collect(),
+        let Some(mut a) = pts.next() else { return };
+        let Some(mut b) = pts.next() else {
+            out(piece(a, a, None, None));
+            return;
+        };
+        // Each piece from `a` to `b`, with the point before `a` and the one after `b` for its round joins.
+        let mut before = None;
+        loop {
+            let after = pts.next();
+            out(piece(a, b, before, after));
+            let Some(c) = after else { break };
+            before = Some(a);
+            (a, b) = (b, c);
         }
     }
 }

@@ -556,12 +556,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         // (`field_bit`), which both `drop_owned` (on earlier whole-local assignments in a loop)
         // and `drop_tree` (`root_switch`) already test. Clearing that bit directly avoids
         // allocating a new `part_bit` past `base` and lets loops like `output = Some(v); if let
-        // Some(v) = output { break v; }` build cleanly without double-drop.
-        if matches!(cx.root.owner, Owner::Local(_))
-            && prefix.is_none()
-            && len == 1
+        // Some(v) = output { break v; }` build cleanly without double-drop. A whole local's own
+        // layout is asked once: its refusal is the error, never "not an enum" nor a base of 0
+        // (its parts' bits would land on its variants').
+        let own_l = match (cx.root.owner, prefix) {
+            (Owner::Local(_), None) => Some(self.layout(cx.root.g).map_err(|error| Self::pat_ty_err(p, error))?),
+            _ => None,
+        };
+        if len == 1
+            && let Some(l) = own_l
             && let Some(Step::Variant { v, row }) = self.moves.steps.get(start as usize).copied()
-            && let Ok(l) = self.layout(cx.root.g)
             && let Shape::Enum { first, .. } = self.layouts[l as usize].shape
             && let (ff, fl) = self.layout_variants[(first + v) as usize]
             && row >= ff
@@ -573,9 +577,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         // A local enum's switch owns its first `field_bit`s (a whole local's only: a local with
         // a field scrutinee is a struct or tuple, `field_path`'s `Shape::Fields`).
-        let base = match (cx.root.owner, prefix, self.layout(cx.root.g)) {
-            (Owner::Local(_), None, Ok(l)) => self.enum_field_base(l),
-            _ => 0u32,
+        // Another owner, or a part below a prefix, has no switch bits: its base is 0.
+        let base = match own_l {
+            Some(l) => self.enum_field_base(l),
+            None => 0u32,
         };
         let Some(bit) = self.part_bit(mask, start, len, base, Some(cx.root.expr))? else {
             return Err(BuildError::UnsupportedPat { pat: p, what: "a match moving out more than 256 parts of one value (its bitset)" });
@@ -794,75 +799,90 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// whole-local or parent assignments in the same loop (e.g. `ignore::walk::Worker::get_work`
     /// and `regex_automata::nfa::thompson::literal_trie::LiteralTrie::compile`) already test those
     /// parts' bits when dropping the overwritten value.
-    pub(super) fn preregister_local_parts(&mut self, p: PatId, g: PTy, mask: SlotId) {
-        let layout_id = self.layout(g).ok();
-        let base = layout_id.map_or(0, |l| self.enum_field_base(l));
+    ///
+    /// The local's own layout is asked first and its refusal returned: a guessed field base of 0
+    /// would place an enum's part bits over its variant bits.
+    #[must_use = "a refused layout of the local is the build's error"]
+    pub(super) fn preregister_local_parts(&mut self, p: PatId, g: PTy, mask: SlotId) -> Result<(), BuildError> {
+        let own_l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
+        let own_is_enum = matches!(self.layouts[own_l as usize].shape, Shape::Enum { .. });
+        let base = self.enum_field_base(own_l);
         let mut pat_stack: Vec<PatId, A> = Vec::new_in(self.alloc);
         let expr_count = self.body.exprs.len();
         for i in 0..expr_count {
             let eid = ExprId(i as u32);
-            let Ok(expr) = self.expr(eid) else { continue };
-            match expr {
+            match self.expr(eid)? {
                 Expr::Field { .. } | Expr::TupleField { .. } => {
                     let adj_kinds = self.checked.adjusts.column::<1>();
-                    let borrowed = self
-                        .adjust_rows(eid)
-                        .any(|r| matches!(adj_kinds[r], blaze_typeck::AdjustKind::Borrow { .. }))
-                        || self
-                            .expr_parent
-                            .get(i)
-                            .and_then(|&(up, _)| (up != NO_EXPR).then_some(ExprId(up)))
-                            .is_some_and(|up| match self.expr(up) {
-                                Ok(Expr::Ref { .. }) => true,
-                                Ok(Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. }) => lhs == eid,
-                                _ => false,
-                            });
+                    let mut borrowed = self.adjust_rows(eid).any(|r| matches!(adj_kinds[r], blaze_typeck::AdjustKind::Borrow { .. }));
+                    if !borrowed
+                        && let Some(&(up, _)) = self.expr_parent.get(i)
+                        && up != NO_EXPR
+                    {
+                        borrowed = match self.expr(ExprId(up))? {
+                            Expr::Ref { .. } => true,
+                            Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } => lhs == eid,
+                            _ => false,
+                        };
+                    }
                     if borrowed {
                         continue;
                     }
-                    let Ok(et) = self.expr_ty(eid) else { continue };
-                    let Ok(eg) = self.ground_ty(et) else { continue };
-                    if !matches!(self.needs_drop(eg), Ok(true)) {
+                    // A field of another local (its place's root, by syntax) is no part of `p`:
+                    // nothing of it is asked. A field of `p` that is moved: its type's facts
+                    // and its path are asked and each refusal is the build's error (a
+                    // `needs_drop` error is never "no drop": that part's bit would be missing
+                    // and its value leak).
+                    if self.place_root(eid)? != Some(p) {
                         continue;
                     }
-                    let Ok(el) = self.layout(eg) else { continue };
-                    if self.layouts[el as usize].size == 0 {
+                    let et = self.expr_ty(eid)?;
+                    let eg = self.ground_ty(et).map_err(|error| Self::ty_err(eid, error))?;
+                    let moved = self.needs_drop(eg).map_err(|error| Self::ty_err(eid, error))? && {
+                        let el = self.layout(eg).map_err(|error| Self::ty_err(eid, error))?;
+                        self.layouts[el as usize].size > 0
+                    };
+                    if !moved {
                         continue;
                     }
+                    // `None` from `field_path`: a base behind a pointer, a union or an unsized
+                    // tail ends the path, so no part of `p`'s word is moved (steps as they were).
                     let mark = self.moves.steps.len();
-                    if let Ok(Some((q, _, start, len, false))) = self.field_path(eid)
-                        && q == p
-                        && len > 0
-                    {
-                        if self.part_bit(mask, start, len, base, None).ok().flatten().is_none() {
-                            self.moves.steps.truncate(mark);
-                        }
-                    } else {
+                    let Some((q, _, start, len, drops)) = self.field_path(eid)? else { continue };
+                    if q != p || len == 0 || drops {
+                        self.moves.steps.truncate(mark);
+                        continue;
+                    }
+                    // `None`: past the bitset, the steps given back; the move itself is refused
+                    // by name when it is built (`move_field`).
+                    if self.part_bit(mask, start, len, base, None)?.is_none() {
                         self.moves.steps.truncate(mark);
                     }
                     continue;
                 }
                 Expr::Match { scrutinee, arms } => {
+                    // The scrutinee through its parentheses (a finite chain: at most every
+                    // expression of the body): only a match on `p` itself, unadjusted, moves
+                    // its parts.
                     let mut s = scrutinee;
-                    let mut ok = true;
-                    for _ in 0..16 {
+                    let mut on_p = false;
+                    for _ in 0..expr_count {
                         if !self.adjust_rows(s).is_empty() {
-                            ok = false;
                             break;
                         }
-                        match self.expr(s) {
-                            Ok(Expr::Paren(inner)) => s = inner,
-                            Ok(Expr::Local(q)) if q == p => break,
-                            _ => {
-                                ok = false;
+                        match self.expr(s)? {
+                            Expr::Paren(inner) => s = inner,
+                            Expr::Local(q) => {
+                                on_p = q == p;
                                 break;
                             }
+                            _ => break,
                         }
                     }
-                    if !ok {
+                    if !on_p {
                         continue;
                     }
-                    let Some(arm_list) = self.body.arms.get(arms.range()) else { continue };
+                    let arm_list = self.body.arms.get(arms.range()).ok_or(malformed("a match's arms past `arms`"))?;
                     for arm_idx in 0..arm_list.len() {
                         let arm_pat = self.body.arms[arms.start as usize + arm_idx].pat;
                         pat_stack.clear();
@@ -871,29 +891,31 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         while let Some(q) = pat_stack.pop() {
                             steps += 1;
                             if steps > self.body.pats.len() + 1 {
-                                break;
+                                return Err(malformed("an arm's pattern visits more patterns than the body has (a cycle)"));
                             }
-                            let Ok(pat) = self.pat(q) else { continue };
-                            match pat {
+                            match self.pat(q)? {
                                 Pat::Bind { ann, sub, .. } => {
-                                    if ann.by_ref.is_none()
-                                        && let Some(&bt) = self.checked.local_ty.get(q.ix())
-                                        && let Ok(bg) = self.ground_in(self.checked.types.view(), bt)
-                                        && matches!(self.needs_drop(bg), Ok(true))
-                                        && let Ok(bl) = self.layout(bg)
-                                        && self.layouts[bl as usize].size > 0
-                                    {
+                                    let moved = ann.by_ref.is_none() && {
+                                        let bt = *self.checked.local_ty.get(q.ix()).ok_or(malformed("a binding without a type in the record"))?;
+                                        let bg = self.ground_in(self.checked.types.view(), bt).map_err(|error| Self::pat_ty_err(q, error))?;
+                                        self.needs_drop(bg).map_err(|error| Self::pat_ty_err(q, error))? && {
+                                            let bl = self.layout(bg).map_err(|error| Self::pat_ty_err(q, error))?;
+                                            self.layouts[bl as usize].size > 0
+                                        }
+                                    };
+                                    if moved {
+                                        // A by-value binding that needs drop, in a match on `p`:
+                                        // a move out of `p`, whose path's refusal (behind a
+                                        // reference, E0509) is the error `move_out` would give.
                                         let mark = self.moves.steps.len();
-                                        if let Ok((start, len)) = self.move_path(arm_pat, g, q) {
-                                            let direct_enum_field = len == 1
-                                                && matches!(self.moves.steps.get(start as usize), Some(Step::Variant { .. }))
-                                                && layout_id.is_some_and(|l| matches!(self.layouts[l as usize].shape, Shape::Enum { .. }));
-                                            if len == 0 || direct_enum_field {
-                                                self.moves.steps.truncate(mark);
-                                            } else if self.part_bit(mask, start, len, base, None).ok().flatten().is_none() {
-                                                self.moves.steps.truncate(mark);
-                                            }
-                                        } else {
+                                        let (start, len) = self.move_path(arm_pat, g, q)?;
+                                        let direct_enum_field = len == 1
+                                            && matches!(self.moves.steps.get(start as usize), Some(Step::Variant { .. }))
+                                            && own_is_enum;
+                                        if len == 0 || direct_enum_field {
+                                            self.moves.steps.truncate(mark);
+                                        } else if self.part_bit(mask, start, len, base, None)?.is_none() {
+                                            // Past the bitset: refused by name in `move_out`.
                                             self.moves.steps.truncate(mark);
                                         }
                                     }
@@ -902,15 +924,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                     }
                                 }
                                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
-                                    if let Some(subs) = self.body.pat_lists.get(elems.range()) {
-                                        pat_stack.extend_from_slice(subs);
-                                    }
+                                    let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
+                                    pat_stack.extend_from_slice(subs);
                                 }
                                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                                    if let Some(fps) = self.body.field_pats.get(fields.range()) {
-                                        for fp in fps {
-                                            pat_stack.push(fp.pat);
-                                        }
+                                    let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
+                                    for fp in fps {
+                                        pat_stack.push(fp.pat);
                                     }
                                 }
                                 // Behind a reference pattern nothing moves out of `p`.
@@ -922,6 +942,26 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 _ => continue,
             }
         }
+        Ok(())
+    }
+
+    /// The local at the root of place expression `e` by syntax alone (through parentheses,
+    /// fields and dereferences: the chain `field_path` follows), `None` when the place is
+    /// rooted at anything else (a call, a temporary). Asks no type: `preregister_local_parts`
+    /// uses it to leave every other local's fields unasked.
+    fn place_root(&self, e: ExprId) -> Result<Option<PatId>, BuildError> {
+        let mut cur = e;
+        // A finite chain: at most every expression of the body.
+        for _ in 0..=self.body.exprs.len() {
+            match self.expr(cur)? {
+                Expr::Paren(inner) => cur = inner,
+                Expr::Field { base, .. } | Expr::TupleField { base, .. } => cur = base,
+                Expr::Unary { op: UnOp::Deref, operand } => cur = operand,
+                Expr::Local(x) => return Ok(Some(x)),
+                _ => return Ok(None),
+            }
+        }
+        Err(malformed("a place expression's chain longer than its body (a cycle)"))
     }
 
     /// Whether expressions `a` and `b` share an enclosing `loop` strictly inside `stop` (the

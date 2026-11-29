@@ -56,6 +56,7 @@ use std::{
 use blaze_script::{
     TempDir, fail,
     input::{self, Fields, Input, InputError},
+    json,
     os_error,
     pyfmt::{repr_str, repr_strs},
     pyjson::dumps_indent,
@@ -63,7 +64,6 @@ use blaze_script::{
     run,
     toml::{Table, Value as Toml},
 };
-use serde_json::json;
 
 const SCRIPT: &str = "changed.py";
 /// What every package's check reads besides its own files.
@@ -358,19 +358,22 @@ fn main_with(args: &Args) {
                 println!("{}", found.args().join(" "));
             }
         }
-        _ => {
-            let value = json!({
-                "changed": &found.changed,
-                "dependents": &found.dependents,
-                "order": &found.order,
-                "all": found.all,
-                "why_all": &found.why_all,
-                "args": found.args(),
-                "elsewhere": found.elsewhere,
-            });
-            println!("{}", dumps_indent(&value, 1));
-        }
+        _ => println!("{}", shown(&found)),
     }
+}
+
+/// `found` as the JSON `changed.py` printed: Python's `json.dumps(indent=1)` (no float in it).
+fn shown(found: &Found) -> String {
+    let value = json!({
+        "changed": found.changed,
+        "dependents": found.dependents,
+        "order": found.order,
+        "all": found.all,
+        "why_all": found.why_all,
+        "args": found.args(),
+        "elsewhere": found.elsewhere,
+    });
+    dumps_indent(&value, 1)
 }
 
 // The self-test: a workspace written to a temporary directory; no git, no blaze.
@@ -498,7 +501,18 @@ fn selftest() {
         Err(e) => expect(e.contains("a, b"), &format!("the cycle is named: {e}")),
     }
     let unknown = input::read(r#"{"base": "main", "since": "x"}"#).and_then(|it| input::of::<Args>(&it, ""));
-    expect(unknown.is_err(), "an unknown field is refused");
+    let said = unknown.err().map(|it| it.0);
+    expect(said.as_deref().is_some_and(|it| it.starts_with("no field since (the fields are ")), &format!("an unknown field is refused by name: {said:?}"));
+    let small = Found {
+        changed: vec!["a".to_owned()],
+        dependents: Vec::new(),
+        order: vec!["a".to_owned()],
+        all: false,
+        why_all: String::new(),
+        elsewhere: 2,
+    };
+    let want = "{\n \"changed\": [\n  \"a\"\n ],\n \"dependents\": [],\n \"order\": [\n  \"a\"\n ],\n \"all\": false,\n \"why_all\": \"\",\n \"args\": [\n  \"-p\",\n  \"a\"\n ],\n \"elsewhere\": 2\n}";
+    expect(shown(&small) == want, &format!("the printed JSON is its bytes: {:?}", shown(&small)));
     println!("{SCRIPT} selftest: ok");
 }
 

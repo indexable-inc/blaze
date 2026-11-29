@@ -293,6 +293,7 @@ crate::unbuilt! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::string::ToString;
 
     #[test]
     fn an_unbuilt_operation_names_itself() {

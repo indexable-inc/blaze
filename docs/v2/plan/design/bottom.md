@@ -311,8 +311,9 @@ Sources: the Rust Reference's expansion-time name resolution (`names.resolution.
   placeholder and a `Hole`, filled from the outermost call when printed or lowered.
 - **Hygiene** is by structure: a chain of marks over an edition root, in the record's own table,
   so `$crate` and def-site names resolve with no interned id.
-- **Declarative macros** run on mbe's matcher and transcriber. The old layer is still underneath
-  (mbe, tt, span, syntax-bridge, and through span `syntax` and `blaze-memo`): to cut.
+- **Declarative macros** run on blaze-expand's own matcher and transcriber
+  (`crates/blaze-expand/src/rules`); the old layer underneath them (mbe, tt, span,
+  syntax-bridge, blaze-memo) is deleted.
 - **Builtins** (derives and function-like macros) are written in blaze-expand, token to token.
 - **Proc macros**: blaze compiles each proc-macro crate itself to a wasm64 (memory64) module
   (`blaze-lir` to wasm64) and runs it in the process under Wasmtime (rule 10;
@@ -525,7 +526,7 @@ The exceptions, each dated 2026-11-15:
 | zstd (`vendor/zstd-sys`, C) | compression of stored records | stays vendored; first measure whether records should be compressed at all |
 | LLVM | the optimizing backend | the Rust bindings go (declared `extern "C"` from LLVM's headers); LLVM stays a C++ library until blaze's own backend is the top tier |
 | What third-party.md marks hard | TLS and signatures, zstd, the profile's file format, tree-sitter, Cargo's formats | the option third-party.md names for each |
-| `ring` for signing (2026-11-16) | blaze-remote's Ed25519 signer (builder and anchor seeds) and SigV4's SHA-256 and HMAC, linked only under its `sign` feature (and `bucket`); verification is blaze-ed25519 in every shape, and the `blaze` binary links no `ring` (remote-read.md, "Ed25519, written here") | signing stays on `ring`: code holding a secret needs constant time, and blaze writes no signer; SigV4 moves to `crates/blaze-sha2` |
+| `ring` for signing (2026-11-16) | blaze-remote's Ed25519 signer (builder and anchor seeds) and SigV4's SHA-256 and HMAC, linked only under its `sign` feature (and `bucket`); verification is blaze-ed25519 in every shape, and the `blaze` binary links no `ring` (remote-read.md, "Ed25519, written here") | signing stays on `ring`: code holding a secret needs constant time, and blaze writes no signer; SigV4 moves to `crates/blaze-sha256` |
 
 **No `std` and no `alloc` in blaze's own code** (Andrew: "can we not even depend on the std library
 for anything here? our own std library ... blaze-std"; "no alloc! we should have our own").

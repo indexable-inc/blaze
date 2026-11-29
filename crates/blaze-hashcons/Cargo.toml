@@ -1,6 +1,6 @@
 [package]
 name = "blaze-hashcons"
-description = "blaze v2's hash-consing of query values: equal values stored once in sharded append-only arenas, compared by ID, their content fingerprint computed once at intern, persisted by content and interned again on load"
+description = "blaze v2's values stored once by content: `Consed`, `content_of` (a value's BLAKE3 content ID under its type's domain) and `ContentMap`, the single-owner map of values by that id in an allocator its caller names; `no_std`, re-exported by bstd's `map`"
 publish = false
 
 version.workspace = true
@@ -14,19 +14,16 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-blaze-core.workspace = true
-blaze-format.workspace = true
 # `ContentMap`'s table: a `Map` on `BuildKeyHasher`, keyed by the content ID itself.
 blaze-hash.workspace = true
+# `ContentId`, `Domain` and the BLAKE3 `Hasher`.
 blaze-ids.workspace = true
-blaze-mem.workspace = true
-blaze-swiss.workspace = true
+# The debug print's sorted order, in the map's allocator.
+blaze-own.workspace = true
 
 [dev-dependencies]
-blaze-alloc-count.workspace = true
-# `testing::heap()`, the allocator `to_bytes` is handed in the tests (D170 C1: no `Global`).
+# `testing::{TestHeap, Counting}`: the tests' maps and the allocation count (D170 C1: no `Global`).
 blaze-own = { workspace = true, features = ["testing"] }
-blaze-sim.workspace = true
 
 [lints]
 workspace = true

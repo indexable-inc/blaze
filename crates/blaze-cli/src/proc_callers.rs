@@ -94,7 +94,7 @@ pub(crate) fn shown(
     place: Place<'static>,
     checkout: &str,
     alloc: blaze_own::SharedAlloc<'static>,
-) -> Result<blaze_proc_macro::sandbox::Files, blaze_expand::seen::MemberDirError<'static>> {
+) -> Result<blaze_proc_macro::sandbox::Files, ShownError> {
     use blaze_world::procs::files::{PackageAt, sandbox_files};
     match place {
         Place::Checkout { dir } => Ok(blaze_proc_macro::sandbox::Files::Member {
@@ -109,7 +109,36 @@ pub(crate) fn shown(
             let folder = if dir.is_empty() { base.to_path_buf() } else { base.join(dir) };
             Ok(blaze_proc_macro::sandbox::Files::Folder(folder))
         }
-        Place::Pack { view, dir } => Ok(sandbox_files(PackageAt::Pack { view, dir, alloc })),
+        Place::Pack { view, dir } => sandbox_files(PackageAt::Pack { view, dir, alloc }).map_err(ShownError::Files),
+    }
+}
+
+/// Why a package's files could not be shown to a macro ([`shown`]), each typed and naming the
+/// package's folder or file.
+#[cfg(feature = "sandbox")]
+#[derive(Debug)]
+pub(crate) enum ShownError {
+    /// A member's dir no sandbox can mount (D96).
+    MemberDir(blaze_expand::seen::MemberDirError<'static>),
+    /// A file of a fetched package's record could not be listed from it (blaze-world
+    /// `procs::files::sandbox_files`).
+    Files(blaze_world::procs::files::SandboxFilesError),
+}
+
+#[cfg(feature = "sandbox")]
+impl From<blaze_expand::seen::MemberDirError<'static>> for ShownError {
+    fn from(error: blaze_expand::seen::MemberDirError<'static>) -> ShownError {
+        ShownError::MemberDir(error)
+    }
+}
+
+#[cfg(feature = "sandbox")]
+impl core::fmt::Display for ShownError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ShownError::MemberDir(error) => write!(f, "{error}"),
+            ShownError::Files(error) => write!(f, "{error}"),
+        }
     }
 }
 
@@ -200,7 +229,8 @@ mod tests {
         assert!(matches!(placed.of(LockId(0)), Some(Place::Checkout { dir: "app" })), "the member's place was not kept");
         assert!(placed.of(LockId(2)).is_none(), "a package the world never placed has a place");
         let Some(Place::Pack { view, dir }) = placed.of(LockId(1)) else { panic!("the fetched package's place was not kept") };
-        let Files::Listed(files) = sandbox_files(PackageAt::Pack { view, dir, alloc: blaze_own::testing::heap().shared() }) else { panic!("a fetched package is not served from its record") };
+        let listed = sandbox_files(PackageAt::Pack { view, dir, alloc: blaze_own::testing::heap().shared() }).expect("the fetched package's record lists its files");
+        let Files::Listed(files) = listed else { panic!("a fetched package is not served from its record") };
         let shown: std::vec::Vec<(&str, &[u8])> = files.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
         assert_eq!(shown, [("Cargo.toml", MANIFEST.as_bytes()), ("abi/Token.json", ABI.as_bytes()), ("src/lib.rs", LIB.as_bytes())], "the macro is shown its own package's files");
         // The control: the old rule had no package for this crate (tree 1, the first fetched
@@ -236,7 +266,7 @@ mod tests {
         assert_eq!(root.seen().to_string(), "/workspace", "the root package is the workspace's folder");
         assert!(super::shown(Place::Checkout { dir: "../out" }, "/ws", alloc).is_err(), "a dir above the workspace was mounted");
         // The control: the old arm.
-        let old = sandbox_files(PackageAt::Disk(std::path::Path::new("/ws/crates/app")));
+        let old = sandbox_files(PackageAt::Disk(std::path::Path::new("/ws/crates/app"))).expect("a folder is listed as itself");
         assert_ne!(old.seen().to_string(), seen.to_string(), "the planted old arm mounted the member where D96 does");
         println!("member macro sees {seen}");
     }

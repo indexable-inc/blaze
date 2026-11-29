@@ -217,10 +217,8 @@ given.
 | `engine.status.at_end`, `.phase_mem`, `.slot` (an array), `.park`, `.failed`; `engine.bodies.largest`; `engine.names.output`; `scripts.completed-worker`; `run.line` | the status line's tables and slots; the largest body; a name task's output; a finished script; the run's output line | status tables and `largest`: GATHERED (merged at the tick, D157); `failed`, `names.output`, `completed-worker`: PUBLISHED; `run.line`: Lock (tried GATHERED: one terminal written by whoever finishes, becomes a queue to the line's owner) |
 | `scripts.jobserver`, `a crate's proc-macro results of this command` (blaze-proc-macro) | the jobserver's tokens and running count; a crate's pending results | jobserver: an atomic count and the pipe (not a lock); pending results: GATHERED |
 | `intern.arena.insert`, `hashcons.shard.writer` | inserting into an interner; a hash-cons shard's writer | CLAIMED (a value interned once, by whoever meets it first) |
-| `memo.ids`, `memo.alone.held`, `memo.arena.drops` | memo ids; a single-flight's held set; deferred drops | ids: CLAIMED; held: CLAIMED; drops: GATHERED |
 | `h3.tickets`, `http.mailbox.latch` | TLS session tickets; one reply handed over | tickets: Lock (tried GATHERED: a ticket taken by one connection must leave every worker's view; small and rare); mailbox: PUBLISHED |
 | `world.checkout.files`, `scope` `tables`/`made` (`RwLock`) | a checkout's files; the resolver's tables | checkout: GATHERED; resolver tables: CLAIMED, each table PUBLISHED |
-| `stdx.assert.sites` | assertion sites seen | GATHERED |
 
 ### Corrections to D179's last paragraph, from reading the code
 
@@ -237,6 +235,7 @@ given.
   The jobserver becomes an atomic count; the table is GATHERED.
 - **Not named in D179, and the most locks:** blaze-graph's scheduler (pool injection, domains,
   free ids, flight indexes); it is deleted when the engine runs on bstd's pool, and until then
-  injection and free ids move as the table says.
+  injection and free ids move as the table says. blaze-memo's ids, held set and deferred drops
+  went with blaze-memo on 2026-11-27.
 - **Interners are locks for insert today** (`intern.arena.insert`, `hashcons.shard.writer`):
   CLAIMED is their end, through the claim table.

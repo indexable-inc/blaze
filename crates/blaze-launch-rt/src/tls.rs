@@ -157,11 +157,10 @@ unsafe extern "C" fn get(var: *const Var) -> *mut u8 {
 
 /// Stops the process: a thread-local could not be given, for `why`.
 fn stop(why: &str) -> ! {
-    use std::io::Write;
-
-    // The process ends below whether or not its last words could be written.
-    drop(writeln!(std::io::stderr().lock(), "blaze: {why}"));
-    std::process::exit(101)
+    // One line on the stack, one `write`, then `_exit(101)`: no lock and no allocation, so a
+    // thread stopped mid-`malloc` cannot hang here. The process ends whether or not its last
+    // words could be written.
+    crate::stub_wait::Line::new().text("blaze: ").text(why).text("\n").stop()
 }
 
 /// What a thread-local's descriptor in a record's pool names as its function: called with

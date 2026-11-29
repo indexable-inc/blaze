@@ -10,18 +10,19 @@
 //! heavy ecosystem proc macros & C build scripts), this eliminates WebAssembly completely from
 //! Blaze's long-term compile-time execution architecture.
 
-use std::time::{Duration, Instant};
+use core::time::Duration;
 
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Symbol, Target};
+use blaze_core::wait::Clock;
 use blaze_emit::Sota;
 use blaze_inproc::exec::Executable;
-use blaze_lir::{func::View, verify};
+use blaze_lir::{VerifyError, func::View, verify};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::{
-    Arch, Machine, Names, Os, Outside, RoutinePlaces, Tier,
-    record::{encode, place, read, seal},
+    Arch, Machine, Names, Os, Outside, RoutinePlaces, Tier, TierError,
+    record::{FormError, encode, place, read, seal},
 };
 
 /// Result of compiling and directly executing a pure LIR comptime function natively.
@@ -42,24 +43,36 @@ pub struct DirectExecResult {
 pub enum DirectExecError {
     /// Current host architecture does not yet support direct in-process `Sota` execution.
     UnsupportedHost,
-    /// The LIR function uses features outside the direct pure-comptime leaf/loop subset
-    /// (e.g., external symbols / syscalls — route to Tier 1 `bstd::procs::hermetic` instead).
-    RequiresTier1(String),
-    /// Blaze's W^X `Executable` allocator or placer failed to seal the code page.
-    ExecSealFailed(String),
+    /// The LIR function failed verification, so it is outside the direct pure-comptime subset
+    /// (route to Tier 1 `bstd::procs::hermetic` instead).
+    Verify(VerifyError),
+    /// `Sota` made no code for the function (e.g., external symbols / syscalls).
+    Emit(TierError),
+    /// The emitted code was not sealed into a record.
+    Seal(FormError),
+    /// The sealed record did not read back.
+    Read(FormError),
+    /// The record was not placed into the code page.
+    Place(PlaceError),
+    /// Blaze's W^X `Executable` allocator failed to make the code page.
+    Exec(blaze_inproc::Error),
 }
 
 impl core::fmt::Display for DirectExecError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::UnsupportedHost => write!(f, "direct LIR JIT comptime requires an aarch64 host"),
-            Self::RequiresTier1(why) => write!(f, "LIR function requires Tier 1 hermetic execution: {why}"),
-            Self::ExecSealFailed(why) => write!(f, "blaze-inproc Executable failed: {why}"),
+            Self::Verify(e) => write!(f, "LIR function requires Tier 1 hermetic execution: LIR verify failed: {e:?}"),
+            Self::Emit(e) => write!(f, "LIR function requires Tier 1 hermetic execution: {e:?}"),
+            Self::Seal(e) => write!(f, "LIR function requires Tier 1 hermetic execution: seal failed: {e:?}"),
+            Self::Place(e) => write!(f, "LIR function requires Tier 1 hermetic execution: place failed: {e:?}"),
+            Self::Read(e) => write!(f, "blaze-inproc Executable failed: record read failed: {e:?}"),
+            Self::Exec(e) => write!(f, "blaze-inproc Executable failed: {e:?}"),
         }
     }
 }
 
-impl std::error::Error for DirectExecError {}
+impl core::error::Error for DirectExecError {}
 
 struct PureNoNames;
 impl Names for PureNoNames {
@@ -95,24 +108,19 @@ pub struct CompiledComptime {
 
 #[cfg(all(target_arch = "aarch64", unix))]
 impl CompiledComptime {
-    /// Compiles and places a pure `blaze_lir::View` through `Sota` into a sealed W^X [`Executable`].
-    pub fn compile(view: View<'_>) -> Result<Self, DirectExecError> {
-        let start = Instant::now();
-        let alloc = Alloc::global();
+    /// Compiles and places a pure `blaze_lir::View` through `Sota` into a sealed W^X [`Executable`],
+    /// timing the compile on `clock`; the emitted code and its record live in `alloc` until placed.
+    pub fn compile(view: View<'_>, clock: &dyn Clock, alloc: Alloc<'_>) -> Result<Self, DirectExecError> {
+        let start = clock.now();
         let os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
         let machine = Machine { arch: Arch::Arm64, os, features: Machine::LSE };
-        let verified = verify(view)
-            .map_err(|e| DirectExecError::RequiresTier1(format!("LIR verify failed: {e:?}")))?;
-        let emitted = Sota::standalone()
-            .emit(verified, &PureNoNames, machine, alloc)
-            .map_err(|e| DirectExecError::RequiresTier1(format!("{e:?}")))?;
+        let verified = verify(view).map_err(DirectExecError::Verify)?;
+        let emitted = Sota::standalone().emit(verified, &PureNoNames, machine, alloc).map_err(DirectExecError::Emit)?;
 
-        let sealed = seal(emitted)
-            .map_err(|e| DirectExecError::RequiresTier1(format!("seal failed: {e:?}")))?;
-        let mut bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        let sealed = seal(emitted).map_err(DirectExecError::Seal)?;
+        let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
         encode(&sealed, &mut bytes);
-        let rec_view = read(&bytes)
-            .map_err(|e| DirectExecError::ExecSealFailed(format!("record read failed: {e:?}")))?;
+        let rec_view = read(&bytes).map_err(DirectExecError::Read)?;
         let code_bytes = rec_view.code().len();
         let relro_len = rec_view.relro().len();
         let align = 1usize << rec_view.relro_align();
@@ -126,14 +134,14 @@ impl CompiledComptime {
             let mut words = PureLeafWords;
             place_res = place(&rec_view, sym, at, &mut words, code, relro);
         })
-        .map_err(|e| DirectExecError::ExecSealFailed(format!("{e:?}")))?;
+        .map_err(DirectExecError::Exec)?;
 
-        place_res.map_err(|e| DirectExecError::RequiresTier1(format!("place failed: {e:?}")))?;
+        place_res.map_err(DirectExecError::Place)?;
 
         Ok(Self {
             exec,
             code_bytes,
-            compile_time: start.elapsed(),
+            compile_time: clock.now().saturating_sub(start),
         })
     }
 
@@ -167,14 +175,15 @@ impl CompiledComptime {
     }
 }
 
-/// Compiles and executes a 1-argument pure LIR comptime kernel in one shot (zero Wasm, zero `libc`!).
-pub fn exec_lir_u64_1(view: View<'_>, arg0: u64) -> Result<DirectExecResult, DirectExecError> {
+/// Compiles and executes a 1-argument pure LIR comptime kernel in one shot (zero Wasm, zero `libc`!),
+/// timing both on `clock`.
+pub fn exec_lir_u64_1(view: View<'_>, arg0: u64, clock: &dyn Clock, alloc: Alloc<'_>) -> Result<DirectExecResult, DirectExecError> {
     #[cfg(all(target_arch = "aarch64", unix))]
     {
-        let compiled = CompiledComptime::compile(view)?;
-        let exec_start = Instant::now();
+        let compiled = CompiledComptime::compile(view, clock, alloc)?;
+        let exec_start = clock.now();
         let value = compiled.call1(arg0);
-        let exec_time = exec_start.elapsed();
+        let exec_time = clock.now().saturating_sub(exec_start);
         Ok(DirectExecResult {
             value,
             code_bytes: compiled.code_bytes(),
@@ -184,15 +193,13 @@ pub fn exec_lir_u64_1(view: View<'_>, arg0: u64) -> Result<DirectExecResult, Dir
     }
     #[cfg(not(all(target_arch = "aarch64", unix)))]
     {
-        let _ = (view, arg0);
+        let _ = (view, arg0, clock, alloc);
         Err(DirectExecError::UnsupportedHost)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
     use super::*;
     use blaze_lir::{
         Flags, IntCond, Op, Ty,
@@ -206,7 +213,8 @@ mod tests {
         // Pure comptime kernel: sum(i * 8 + (n * 3)) for i in 0..n
         // Exercises SROA + Aegraph strength reduction (`* 8 -> shl 3`) + LICM (`n * 3` hoisted!)
         // + frameless AArch64 execution through `blaze_inproc::exec::Executable` (zero Wasm, zero libc!).
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
@@ -245,7 +253,8 @@ mod tests {
 
         let n_val: u64 = 10_000;
         let expected: u64 = (0..n_val).map(|k| k * 8 + n_val * 3).sum();
-        let res = exec_lir_u64_1(view, n_val).expect("direct LIR Sota execution");
+        let clock = blaze_core::wait::Monotonic::new();
+        let res = exec_lir_u64_1(view, n_val, &clock, alloc).expect("direct LIR Sota execution");
         assert_eq!(res.value, expected);
         assert!(
             res.code_bytes <= 256,

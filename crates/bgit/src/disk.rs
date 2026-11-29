@@ -33,18 +33,20 @@ use blaze_git::{
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, store as git_store};
 use blaze_own::{AVec, Alloc, Erased, String as OwnString, Vec as OwnVec};
 
+use crate::error::{BgitError, FsOp, GitOp, fs_err, git_err, remove_file_if_present};
+
 /// Atomic temp-file + fsync + rename helper so disk writes never leave torn `.bgit` files.
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(fs_err(FsOp::CreateDir, parent))?;
     }
     let tmp = path.with_extension("tmp.bgit");
     {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        let mut f = fs::File::create(&tmp).map_err(fs_err(FsOp::WriteTemp, &tmp))?;
+        f.write_all(bytes).map_err(fs_err(FsOp::WriteTemp, &tmp))?;
+        f.sync_all().map_err(fs_err(FsOp::SyncTemp, &tmp))?;
     }
-    fs::rename(&tmp, path)?;
+    fs::rename(&tmp, path).map_err(fs_err(FsOp::RenameIntoPlace, path))?;
     Ok(())
 }
 
@@ -329,10 +331,8 @@ impl<'a> BgitDiskStore<'a> {
     }
 
     /// Appends OIDs of all objects written into the in-memory overlay since the last `flush()`.
-    pub(crate) fn overlay_oids(&self, out: &mut AVec<'a, Oid>) -> io::Result<()> {
-        self.overlay
-            .list_oids(out)
-            .map_err(|e| io::Error::other(format!("{e}")))
+    pub(crate) fn overlay_oids(&self, out: &mut AVec<'a, Oid>) -> Result<(), GitError> {
+        self.overlay.list_oids(out)
     }
 
     /// Verifies the full CRC-32 checksum of `index.bgix` and every record across all slabs.
@@ -607,7 +607,7 @@ impl<'a> BgitDiskStore<'a> {
         }
 
         if self.dirty_refs {
-            let _ = self.ensure_refs_materialized();
+            self.ensure_refs_materialized().map_err(git_err(GitOp::MaterializeRefs))?;
             let head = self
                 .overlay
                 .read_head(self.alloc)
@@ -801,49 +801,57 @@ impl<'a> BgitDiskStore<'a> {
     }
 }
 
-/// Resolves the common `.git` directory for a normal repo or linked worktree, if `.git` exists.
-pub(crate) fn resolve_common_git_dir(repo_root: &Path) -> Option<PathBuf> {
+/// Resolves the common `.git` directory for a normal repo or linked worktree. `Ok(None)` means
+/// there is no `.git` at `repo_root` (a bare or `.bgit`-only repository); a `.git` file or
+/// `commondir` that cannot be read or parsed is an error, never "no `.git`".
+pub(crate) fn resolve_common_git_dir(repo_root: &Path) -> io::Result<Option<PathBuf>> {
     let dot_git = repo_root.join(".git");
     if dot_git.is_dir() {
-        return Some(dot_git);
+        return Ok(Some(dot_git));
     }
     if dot_git.is_file() {
-        let raw = fs::read(&dot_git).ok()?;
-        let target = parse_gitdir_file(&raw).ok()?;
+        let raw = fs::read(&dot_git).map_err(fs_err(FsOp::ReadGitdirFile, &dot_git))?;
+        let target = parse_gitdir_file(&raw).map_err(|source| {
+            io::Error::from(BgitError::Fs {
+                op: FsOp::ReadGitdirFile,
+                path: dot_git.clone(),
+                source: io::Error::new(io::ErrorKind::InvalidData, format!("{source}")),
+            })
+        })?;
         let gd = {
             let p = Path::new(target);
             if p.is_absolute() { p.to_path_buf() } else { repo_root.join(p) }
         };
         let common = gd.join("commondir");
         if common.is_file() {
-            let c = fs::read_to_string(&common).ok()?;
+            let c = fs::read_to_string(&common).map_err(fs_err(FsOp::ReadCommondirFile, &common))?;
             let c = c.trim();
             let p = Path::new(c);
-            return Some(if p.is_absolute() { p.to_path_buf() } else { gd.join(p) });
+            return Ok(Some(if p.is_absolute() { p.to_path_buf() } else { gd.join(p) }));
         }
-        return Some(gd);
+        return Ok(Some(gd));
     }
-    None
+    Ok(None)
 }
 
 /// Mirror newly written overlay objects into `.git/objects` as loose zlib objects so plain `git`
-/// commands immediately see objects written by `bgit`.
+/// commands immediately see objects written by `bgit`. A repository with no `.git` (or a `.git`
+/// without `objects/`) has nothing to mirror into; every other failure is an error naming the
+/// object and path, since `git` would otherwise miss an object bgit reported as written.
 pub(crate) fn mirror_overlay_objects_to_git<'a>(
     store: &BgitDiskStore<'a>,
     repo_root: &Path,
     alloc: Alloc<'a>,
-) {
-    let Some(git_dir) = resolve_common_git_dir(repo_root) else {
-        return;
+) -> io::Result<()> {
+    let Some(git_dir) = resolve_common_git_dir(repo_root)? else {
+        return Ok(());
     };
     let obj_root = git_dir.join("objects");
     if !obj_root.is_dir() {
-        return;
+        return Ok(());
     }
     let mut oids = OwnVec::new_in(alloc);
-    if store.overlay_oids(&mut oids).is_err() {
-        return;
-    }
+    store.overlay_oids(&mut oids).map_err(git_err(GitOp::ListOverlayObjects))?;
     let mut body = OwnVec::new_in(alloc);
     let mut loose = OwnVec::new_in(alloc);
     for oid in oids {
@@ -854,48 +862,58 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
         if dst.is_file() {
             continue;
         }
-        let Ok(Some(kind)) = store.read_object(&oid, &mut body) else {
-            continue;
-        };
-        if blaze_git::pack_write::encode_loose_object(kind, &body, alloc, &mut loose).is_err() {
-            continue;
-        }
-        let _ = fs::create_dir_all(&dir);
+        let kind = store
+            .read_object(&oid, &mut body)
+            .map_err(git_err(GitOp::ReadObject(oid)))?
+            .ok_or_else(|| io::Error::from(BgitError::OverlayObjectMissing { oid }))?;
+        blaze_git::pack_write::encode_loose_object(kind, &body, alloc, &mut loose)
+            .map_err(git_err(GitOp::EncodeLooseObject(oid)))?;
+        fs::create_dir_all(&dir).map_err(fs_err(FsOp::CreateDir, &dir))?;
         let tmp = dir.join(format!("tmp_bgit_{}", &hex_str[2..]));
-        if fs::write(&tmp, loose.as_slice()).is_ok() {
-            let _ = fs::rename(&tmp, &dst);
-        }
+        fs::write(&tmp, loose.as_slice()).map_err(fs_err(FsOp::WriteLooseObject, &tmp))?;
+        fs::rename(&tmp, &dst).map_err(fs_err(FsOp::RenameLooseObject, &dst))?;
     }
+    Ok(())
 }
 
-/// Mirror a branch/tag ref update into `.git/<ref>` when `.git` exists so `git` and `bgit` stay in sync.
-pub(crate) fn mirror_ref_to_git(repo_root: &Path, full_ref: &str, oid: Oid) {
-    let Some(git_dir) = resolve_common_git_dir(repo_root) else {
-        return;
+/// Mirror a branch/tag ref update into `.git/<ref>` when `.git` exists so `git` and `bgit` stay in
+/// sync. A name outside `refs/` (or with `..`) is not a file under `.git` and is not mirrored.
+pub(crate) fn mirror_ref_to_git(repo_root: &Path, full_ref: &str, oid: Oid) -> io::Result<()> {
+    let Some(git_dir) = resolve_common_git_dir(repo_root)? else {
+        return Ok(());
     };
     if !full_ref.starts_with("refs/") || full_ref.contains("..") {
-        return;
+        return Ok(());
     }
     let ref_path = git_dir.join(full_ref);
-    if let Some(parent) = ref_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = write_file_atomic(&ref_path, format!("{oid}\n").as_bytes());
+    write_file_atomic(&ref_path, format!("{oid}\n").as_bytes())
+        .map_err(|e| ref_write_error(FsOp::WriteRef, &ref_path, e))
+}
+
+/// Names the ref file in a failed [`write_file_atomic`] (whose own error names the temp file).
+fn ref_write_error(op: FsOp, ref_path: &Path, e: io::Error) -> io::Error {
+    BgitError::Fs { op, path: ref_path.to_path_buf(), source: e }.into()
 }
 
 /// Remove a loose/packed ref in `.git` when deleted through `bgit` so `git` sees the deletion.
-pub(crate) fn delete_ref_in_git(repo_root: &Path, full_ref: &str) {
-    let Some(git_dir) = resolve_common_git_dir(repo_root) else {
-        return;
+/// An absent loose ref or `packed-refs` is the normal case; every other failure is an error.
+pub(crate) fn delete_ref_in_git(repo_root: &Path, full_ref: &str) -> io::Result<()> {
+    let Some(git_dir) = resolve_common_git_dir(repo_root)? else {
+        return Ok(());
     };
     if !full_ref.starts_with("refs/") || full_ref.contains("..") {
-        return;
+        return Ok(());
     }
     let ref_path = git_dir.join(full_ref);
-    let _ = fs::remove_file(&ref_path);
+    remove_file_if_present(&ref_path, FsOp::RemoveRef)?;
     // Also strip from `.git/packed-refs` if present.
     let packed = git_dir.join("packed-refs");
-    if let Ok(raw) = fs::read_to_string(&packed) {
+    let raw = match fs::read_to_string(&packed) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(fs_err(FsOp::ReadPackedRefs, &packed)(e)),
+    };
+    if let Some(raw) = raw {
         let mut changed = false;
         let mut out = String::with_capacity(raw.len());
         let mut skip_peel = false;
@@ -917,21 +935,26 @@ pub(crate) fn delete_ref_in_git(repo_root: &Path, full_ref: &str) {
             out.push('\n');
         }
         if changed {
-            let _ = write_file_atomic(&packed, out.as_bytes());
+            write_file_atomic(&packed, out.as_bytes())
+                .map_err(|e| ref_write_error(FsOp::WritePackedRefs, &packed, e))?;
         }
     }
+    Ok(())
 }
 
 /// Mirror a `HEAD` update into `.git/HEAD` (worktree-local git dir) when `.git` exists.
-pub(crate) fn mirror_head_to_git(repo_root: &Path, target: &RefTarget<'_>) {
-    let Ok(git_dir) = locate_git_dir(repo_root) else {
-        return;
+pub(crate) fn mirror_head_to_git(repo_root: &Path, target: &RefTarget<'_>) -> io::Result<()> {
+    let git_dir = match locate_git_dir(repo_root) {
+        Ok(git_dir) => git_dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
     let line = match target {
         RefTarget::Symbolic(sym) => format!("ref: {}\n", sym.as_str()),
         RefTarget::Direct(oid) => format!("{oid}\n"),
     };
-    let _ = write_file_atomic(&git_dir.join("HEAD"), line.as_bytes());
+    let head = git_dir.join("HEAD");
+    write_file_atomic(&head, line.as_bytes()).map_err(|e| ref_write_error(FsOp::WriteHead, &head, e))
 }
 
 impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
@@ -1088,6 +1111,29 @@ impl<'a> RefStore<'a> for BgitDiskStore<'a> {
     }
 }
 
+/// Applies `updates` (non-atomically) and requires every one to land: a refused update (an
+/// invalid name, a compare-and-swap mismatch) is an error naming the ref, never a ref silently
+/// left at its old value while the command reports success.
+pub(crate) fn apply_ref_updates_all<'a>(
+    store: &mut BgitDiskStore<'a>,
+    updates: &[RefUpdate<'_>],
+    alloc: Alloc<'a>,
+) -> io::Result<()> {
+    let statuses = store
+        .apply_ref_updates(updates, false, alloc)
+        .map_err(|e| io::Error::other(format!("{e}")))?;
+    for (u, status) in updates.iter().zip(statuses.iter()) {
+        if *status != RefUpdateStatus::Ok {
+            return Err(BgitError::RefUpdateRefused {
+                name: u.name.as_str().to_owned(),
+                status: *status,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Converts an existing `.git` repository at `repo_root` into a native `.bgit` store on disk,
 /// inflating loose objects and Zstd-compressing `BGOB` slab records **in parallel across all
 /// available CPU cores** with byte-for-byte deterministic output!
@@ -1097,7 +1143,8 @@ pub(crate) fn infect_repo_on_disk<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<InfectStats> {
     let git_dir = locate_git_dir(repo_root)?;
-    let common_dir = resolve_common_git_dir(repo_root).unwrap_or_else(|| git_dir.clone());
+    // No `.git` at `repo_root` means a bare repository: its git dir is its common dir.
+    let common_dir = resolve_common_git_dir(repo_root)?.unwrap_or_else(|| git_dir.clone());
     let workers = thread::available_parallelism().map_or(1, |n| n.get()).min(16);
 
     // Local disk `.git` repositories (e.g. monorepos with dozens of packfiles) can exceed the 2 GiB
@@ -1409,7 +1456,7 @@ pub(crate) fn infect_repo_on_disk<'a>(
     ensure_bgit_excluded_in_git(&git_dir)?;
     // Install lightweight `.git/hooks/reference-transaction` hook so plain `git merge`/`git pull`
     // automatically updates tracking worktrees and deletes merged worktrees (no-op if no worktrees).
-    let _ = crate::worktree_driver::install_git_worktree_hooks(repo_root);
+    crate::worktree_driver::install_git_worktree_hooks(repo_root)?;
 
     Ok(InfectStats {
         loose_objects_in: loose_count,
@@ -1435,7 +1482,8 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
     let git_dir = locate_git_dir(repo_root)?;
-    let common_dir = resolve_common_git_dir(repo_root).unwrap_or_else(|| git_dir.clone());
+    // No `.git` at `repo_root` means a bare repository: its git dir is its common dir.
+    let common_dir = resolve_common_git_dir(repo_root)?.unwrap_or_else(|| git_dir.clone());
     let bgit_dir = repo_root.join(".bgit");
     let bgref_path = bgit_dir.join("refs.bgref");
     let cutoff = fs::metadata(&bgref_path)
@@ -1815,4 +1863,42 @@ pub(crate) fn open_or_infect<'a>(repo_root: &Path, alloc: Alloc<'a>) -> io::Resu
         io::ErrorKind::NotFound,
         format!("no .bgit or .git repository at {}", repo_root.display()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Oid, delete_ref_in_git, fs, mirror_ref_to_git};
+    use crate::error::{BgitError, FsOp, bgit_error};
+
+    /// Class: a write into `.git` that fails surfaces as a typed error naming the ref file.
+    /// Plant: `.git/refs/heads` is a file, so `refs/heads/main` can be neither written nor removed.
+    /// Removing the `?`/`map_err` in `mirror_ref_to_git` (back to `let _ =`) makes the first
+    /// assertion fail; matching `Err(_)` instead of `NotFound` in `remove_file_if_present` makes
+    /// the last one fail.
+    #[test]
+    fn failed_git_ref_writes_are_typed_errors() {
+        let root = std::env::temp_dir().join(format!("bgit-mirror-ref-{}", std::process::id()));
+        if root.exists() {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        fs::create_dir_all(root.join(".git/refs")).unwrap();
+        fs::write(root.join(".git/refs/heads"), b"planted").unwrap();
+        let ref_path = root.join(".git/refs/heads/main");
+
+        let err = mirror_ref_to_git(&root, "refs/heads/main", Oid([7; 20])).unwrap_err();
+        match bgit_error(&err) {
+            Some(BgitError::Fs { op: FsOp::WriteRef, path, .. }) => assert_eq!(path, &ref_path),
+            other => panic!("expected Fs {{ WriteRef }} for {}, got {other:?}", ref_path.display()),
+        }
+
+        let err = delete_ref_in_git(&root, "refs/heads/main").unwrap_err();
+        match bgit_error(&err) {
+            Some(BgitError::Fs { op: FsOp::RemoveRef, path, .. }) => assert_eq!(path, &ref_path),
+            other => panic!("expected Fs {{ RemoveRef }} for {}, got {other:?}", ref_path.display()),
+        }
+
+        // An absent ref (and absent packed-refs) is the normal case for a delete, not an error.
+        delete_ref_in_git(&root, "refs/tags/never-existed").unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

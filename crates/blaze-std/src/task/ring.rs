@@ -35,7 +35,8 @@
 use blaze_check::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use core::{alloc::Allocator, cell::Cell, fmt, ptr::NonNull};
+use core::alloc::Allocator;
+use core::{cell::Cell, fmt, ptr::NonNull};
 
 use blaze_own::Vec;
 
@@ -240,13 +241,12 @@ mod model {
         sync::atomic::{AtomicU32, AtomicU64, Ordering},
         thread,
     };
-    use blaze_own::{Arc, Vec};
+    use blaze_own::{Arc, Vec, testing::TestHeap};
 
     use super::{EndRing, PoolPlant, end_task};
     use crate::{
         rt::catch_unwind,
         task::{
-            Global,
             claim::{Claim, ClaimPlant, Start},
             help::{HelpPlant, Helped, Joining, drive},
         },
@@ -263,7 +263,7 @@ mod model {
 
     struct World {
         jobs: [Job; TASKS],
-        ring: EndRing<Job, Global>,
+        ring: EndRing<Job, TestHeap>,
         /// `Joins::ended`.
         ended: AtomicU64,
     }
@@ -292,10 +292,10 @@ mod model {
     /// The batch join, as help.rs `Run` does it: deliver what the ring holds, help never (the
     /// worker runs both tasks), park on the count.
     struct Sim {
-        world: Arc<World, Global>,
+        world: Arc<World, TestHeap>,
         read: u32,
         open: usize,
-        delivered: Vec<u32, Global>,
+        delivered: Vec<u32, TestHeap>,
     }
 
     impl Joining for Sim {
@@ -335,8 +335,8 @@ mod model {
 
     fn batch(plant: PoolPlant) {
         let job = |index| Job { claim: Claim::new(Start::Open, ClaimPlant::None), index, ran: AtomicU32::new(0) };
-        let ring = EndRing::try_new_in(u32::try_from(TASKS).expect("two tasks"), Global).expect("room for two slots");
-        let world = Arc::new_in(World { jobs: [job(0), job(1)], ring, ended: AtomicU64::new(0) }, Global);
+        let ring = EndRing::try_new_in(u32::try_from(TASKS).expect("two tasks"), TestHeap).expect("room for two slots");
+        let world = Arc::new_in(World { jobs: [job(0), job(1)], ring, ended: AtomicU64::new(0) }, TestHeap);
         let joiner = thread::current();
         let worker = {
             let world = Arc::clone(&world);
@@ -348,7 +348,7 @@ mod model {
                 }
             })
         };
-        let mut sim = Sim { world: Arc::clone(&world), read: 0, open: TASKS, delivered: Vec::new_in(Global) };
+        let mut sim = Sim { world: Arc::clone(&world), read: 0, open: TASKS, delivered: Vec::new_in(TestHeap) };
         drive(&mut sim, HelpPlant::None);
         worker.join().expect("the worker ends");
         for at in 0..TASKS {
@@ -384,14 +384,15 @@ mod model {
 mod tests {
     use core::ptr::NonNull;
 
+    use blaze_own::testing::TestHeap;
+
     use super::{EndRing, RingFull};
-    use crate::task::Global;
 
     /// Prints `test task::ring::tests::a_ring_gives_ends_in_order_and_refuses_one_past_its_capacity ... ok`.
     #[test]
     fn a_ring_gives_ends_in_order_and_refuses_one_past_its_capacity() {
         let items = [10u32, 20, 30];
-        let ring: EndRing<u32, Global> = EndRing::try_new_in(2, Global).expect("room for two slots");
+        let ring: EndRing<u32, TestHeap> = EndRing::try_new_in(2, TestHeap).expect("room for two slots");
         let end = ring.end();
         let mut read = 0;
         let done = |_: NonNull<u32>| true;

@@ -44,7 +44,7 @@ fn sig<'t>(types: PTys<'t>, inputs: &'t [PTy], output: PTy) -> FnSig<'t> {
 }
 
 fn digest(s: &FnSig<'_>) -> u64 {
-    let mut h = Hashes::new_in(Alloc::global());
+    let mut h = Hashes::new_in(blaze_own::testing::heap().alloc());
     h.rooted(s).unwrap_or_else(|e| panic!("the digest of a well-formed head: {e:?}"))
 }
 
@@ -84,7 +84,7 @@ fn one_head_in_two_tables_has_one_digest() {
     assert_ne!(a, c, "`Box<T, A>` and `Box<A, T>` gave one digest");
 
     // The input count is content: `fn(Box<T, A>, Box<T, A>) -> &mut T` differs too.
-    let mut twice: Vec<PTy, Alloc<'_>> = Vec::new_in(Alloc::global());
+    let mut twice: Vec<PTy, Alloc<'_>> = Vec::new_in(blaze_own::testing::heap().alloc());
     twice.push(PTy(2));
     twice.push(PTy(2));
     let d = digest(&sig(one, &twice, PTy(3)));

@@ -140,16 +140,16 @@ impl fmt::Display for HeadError {
                 write!(f, "suite head read {read} is not after the read before it: sorted by name and each once (rule 25)")
             }
             HeadError::TwoRows { test } => {
-                write!(f, "two suite head rows for test {} (rule 21: two values under one key)", Hex(&test.0))
+                write!(f, "two suite head rows for test {} (rule 21: two values under one key)", Hex(&test.0[..8]))
             }
             HeadError::TwoDigests { read } => {
-                write!(f, "two digests for read {} in one suite head (rule 21: two values under one key)", Hex(&read.0))
+                write!(f, "two digests for read {} in one suite head (rule 21: two values under one key)", Hex(&read.0[..8]))
             }
             HeadError::Unanswered { test, read } => write!(
                 f,
                 "test {} asks read {}, which the suite head's reads do not answer",
-                Hex(&test.0),
-                Hex(&read.0)
+                Hex(&test.0[..8]),
+                Hex(&read.0[..8])
             ),
             HeadError::TooMany { what, count } => write!(f, "{count} suite head {what}: more than a u32 counts"),
         }
@@ -531,7 +531,7 @@ pub(crate) fn le64(bytes: &[u8], at: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, Vec as Own};
+    use blaze_own::Vec as Own;
 
     use super::{Head, HeadError, HeadRow, ReadDigest, encode};
     use crate::plan::{Address, Asked, Basis, Config, Effect, Filter, Ignored, Kept, Last, NotKept, Outcome, Plan, ShouldPanic};
@@ -562,12 +562,12 @@ mod tests {
         let b = HeadRow { test: t1, last: Last::Unsettled { address: Address(key(301)) }, micros: 7, asks: &[f1] };
         let c = HeadRow { test: t2, last: Last::Failed, micros: 9, asks: &[Ask::Read(r0), f1, f1] };
         let d = HeadRow { test: t3, last: Last::NotKept(NotKept::Clock), micros: 0, asks: &[] };
-        let bytes = encode(&[a, b, c, d], &reads, Alloc::global()).expect("four rows encode");
+        let bytes = encode(&[a, b, c, d], &reads, blaze_own::testing::heap().alloc()).expect("four rows encode");
         // Another insertion order, asks reordered and repeated, reads reordered and repeated.
         let c2 = HeadRow { asks: &[f1, Ask::Read(r0)], ..c };
         let a2 = HeadRow { asks: &[Ask::Read(r1), f0, f2, f0], ..a };
         let reads2 = [(r0, ReadDigest(key(50))), (r1, ReadDigest(key(51))), (r0, ReadDigest(key(50)))];
-        let again = encode(&[d, c2, a2, b], &reads2, Alloc::global()).expect("the same rows encode");
+        let again = encode(&[d, c2, a2, b], &reads2, blaze_own::testing::heap().alloc()).expect("the same rows encode");
         assert_eq!(bytes.as_slice(), again.as_slice(), "equal rows in another order give equal bytes");
 
         // Open, then read back equals the input.
@@ -576,19 +576,19 @@ mod tests {
         for (row, asks) in [(a, &[f0, f2, Ask::Read(r1)][..]), (b, &[f1][..]), (c, &[f1, Ask::Read(r0)][..]), (d, &[][..])] {
             let found = head.row(row.test).expect("every written test has a row");
             assert_eq!(found.kept, Kept { test: row.test, last: row.last, micros: row.micros });
-            let mut back = Own::new_in(Alloc::global());
+            let mut back = Own::new_in(blaze_own::testing::heap().alloc());
             for ask in head.asks(found) {
                 back.push(ask);
             }
             assert_eq!(back.as_slice(), asks, "asks of {:?} sorted and each once", row.test);
         }
         assert!(head.row(TestId(key(250))).is_none());
-        let mut table = Own::new_in(Alloc::global());
+        let mut table = Own::new_in(blaze_own::testing::heap().alloc());
         for read in head.reads() {
             table.push(read);
         }
         assert_eq!(table.as_slice(), &[(r0, ReadDigest(key(50))), (r1, ReadDigest(key(51)))]);
-        let mut moved = Own::new_in(Alloc::global());
+        let mut moved = Own::new_in(blaze_own::testing::heap().alloc());
         let now = |name: ReadName| -> Result<ReadDigest, HeadError> {
             Ok(if name == r1 { ReadDigest(key(52)) } else { ReadDigest(key(50)) })
         };
@@ -609,12 +609,12 @@ mod tests {
         bad[failed_row + 40] = 1;
         assert_eq!(Head::open(&bad).map(|h| h.len()), Err(HeadError::Outcome { row: 2 }));
         // Two values under one key are refused at the boundary.
-        assert_eq!(encode(&[a, a2], &reads, Alloc::global()).map(|v| v.len()), Err(HeadError::TwoRows { test: t0 }));
+        assert_eq!(encode(&[a, a2], &reads, blaze_own::testing::heap().alloc()).map(|v| v.len()), Err(HeadError::TwoRows { test: t0 }));
         assert_eq!(
-            encode(&[a], &[(r1, ReadDigest(key(51))), (r1, ReadDigest(key(9)))], Alloc::global()).map(|v| v.len()),
+            encode(&[a], &[(r1, ReadDigest(key(51))), (r1, ReadDigest(key(9)))], blaze_own::testing::heap().alloc()).map(|v| v.len()),
             Err(HeadError::TwoDigests { read: r1 }),
         );
-        assert_eq!(encode(&[c], &[], Alloc::global()).map(|v| v.len()), Err(HeadError::Unanswered { test: t2, read: r0 }));
+        assert_eq!(encode(&[c], &[], blaze_own::testing::heap().alloc()).map(|v| v.len()), Err(HeadError::Unanswered { test: t2, read: r0 }));
 
         // The plan, started from the head with nothing moved: the pass stands, the unsettled pass
         // is looked up, the failure and the not-kept run again.
@@ -627,11 +627,11 @@ mod tests {
             filter: Filter::All,
             skip: &[],
         };
-        let mut kept = Own::new_in(Alloc::global());
+        let mut kept = Own::new_in(blaze_own::testing::heap().alloc());
         head.kept_into(&mut kept);
         let asked = [t0, t1, t2, t3].map(|test| Asked { test, path: "m::t", ignore: None, should_panic: ShouldPanic::No, bench: false });
-        let mut plan = Plan::new(config, Alloc::global()).expect("width 4");
-        let mut out = Own::new_in(Alloc::global());
+        let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).expect("width 4");
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
         plan.decide(&asked, kept.as_slice(), &[], &Postings::EMPTY, Nanos(0), &mut out).expect("the head's rows are sorted");
         let effects = out.as_slice();
         assert!(effects.contains(&Effect::Report { test: t0, outcome: Outcome::Cached(Basis::Unchanged) }), "{effects:?}");

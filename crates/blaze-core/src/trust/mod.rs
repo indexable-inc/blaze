@@ -214,7 +214,7 @@ impl fmt::Display for TrustError {
     }
 }
 
-impl std::error::Error for TrustError {}
+impl core::error::Error for TrustError {}
 
 /// Where the driver's environment points for roots: `SSL_CERT_FILE` and `SSL_CERT_DIR`, as
 /// given (rule 75). Read on Linux only; macOS's store is its keychains.

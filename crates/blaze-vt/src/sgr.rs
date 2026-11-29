@@ -290,7 +290,7 @@ pub fn apply_all(csi: &Csi<'_>, style: &mut Style) {
 mod tests {
     use super::Attribute as A;
     use super::*;
-    use std::vec::Vec;
+    use alloc::vec::Vec;
 
     /// Bits 0..n.
     fn colons(bits: &[usize]) -> u32 {

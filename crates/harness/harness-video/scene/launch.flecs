@@ -1,7 +1,7 @@
 // blaze's launch video: 10 seconds, 1920 by 1080 at 60 fps with sound, for X/Twitter. The words are the post's; the video
 // is the mark alone, and starts and ends on the dark ground, so it loops.
 //
-//   cd crates/harness && cargo run --release -p harness-video -- harness-video/scene/launch.flecs blaze-launch.mp4
+//   cargo run --release -p harness-video -- crates/harness/harness-video/scene/launch.flecs blaze-launch.mp4   (from the repository root)
 //
 // The mark (harness-native-blaze, the same mark and soundtrack as indexable-inc/anim):
 //   0.35 to 1.5   the letters drop in from the top of the frame, one by one, each landing on a note climbing A B C# E G#

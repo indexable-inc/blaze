@@ -21,6 +21,7 @@
 use core::fmt::Write as _;
 
 use blaze_build::type_name::MAX_TEXT;
+use blaze_lower::{form as lf, head};
 use blaze_own::{AVec, String as OwnString};
 use blaze_surface::ItemKind;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, UintTy};
@@ -71,6 +72,44 @@ pub(crate) fn variant_name<'n, S: NamesSource<'n>>(
     let text = v.name.strip_prefix("r#").unwrap_or(v.name);
     out(text);
     true
+}
+
+/// Writes the identifier of field `field` of variant `variant` (a struct's or union's one
+/// variant is 0) of `adt` into `out` (leading `r#` stripped) and returns `true`; returns `false`
+/// without calling `out` when `adt` has no text, an index is out of range or the field has no
+/// name (a tuple field). The ADT's own written text, lowered (the rows `heads.rs` `adt` reads):
+/// typeck's `Field::name` is a hash, which holds no text.
+pub(crate) fn field_name<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    adt: ItemKey,
+    variant: u32,
+    field: u32,
+    out: &mut dyn FnMut(&str),
+) -> bool {
+    let Some(lib) = keys.library_in(names, adt) else {
+        return false;
+    };
+    let Some(it) = names.signature_text_of(lib) else {
+        return false;
+    };
+    let is_enum = names.variants(lib).is_some();
+    let found = super::heads::with_lowered(names, lib, it.text, |v| -> Option<()> {
+        let rows = if is_enum {
+            let row = *v.rows(v.list(head::FIELDS)).ok()?.get(usize::try_from(variant).ok()?)?;
+            lf::Variant::decode(row).ok()?.fields
+        } else {
+            if variant != 0 {
+                return None;
+            }
+            v.list(head::FIELDS)
+        };
+        let row = *v.rows(rows).ok()?.get(usize::try_from(field).ok()?)?;
+        let text = v.name_text(lf::Field::decode(row).ok()?.name?).ok()?;
+        out(text.strip_prefix("r#").unwrap_or(text));
+        Some(())
+    });
+    matches!(found, Ok(Some(())))
 }
 
 /// Writes `item`'s full path into `out` and returns `true`; returns `false` without calling

@@ -1,0 +1,13 @@
+# The program facts read from the host's cfg in the compiler crates and blaze-cli's engine
+# modules, outside test code, by crate (its directory under crates/): blaze-lint's
+# `host-target-fact` findings (identity-not-spelling.md). Only shrinks; a crate with no row is
+# held to 0. Written by scripts/src/bin/spelling.rs (`{"command": "write"}`), checked in CI.
+# crate	sites
+blaze-build	9
+blaze-cli	4
+blaze-emit	206
+blaze-ladder	59
+blaze-lir	1
+blaze-proc-macro	94
+blaze-scope	31
+blaze-solve	2

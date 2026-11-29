@@ -18,10 +18,23 @@ use blaze_ids::{ContentId, rng::SplitMix64};
 /// blaze's, as `blaze_ids` calls it.
 mod ours {
     pub use blaze_ids::b3::{Hasher, context_key, derive_key_with, hash};
-    use blaze_ids::ContentId;
+    use blaze_ids::{ContentId, ManyScratch};
+    use blaze_own::testing::TestHeap;
 
-    pub fn of_many_into(domain: &'static str, inputs: &[&[u8]], out: &mut Vec<ContentId>) {
-        ContentId::of_many_into(domain, inputs, out);
+    /// The IDs and the scratch they are made in, kept from call to call, on the test heap.
+    pub struct Many {
+        pub out: blaze_own::Vec<ContentId, TestHeap>,
+        scratch: ManyScratch<TestHeap>,
+    }
+
+    impl Many {
+        pub fn new() -> Many {
+            Many { out: blaze_own::Vec::new_in(TestHeap), scratch: ManyScratch::new_in(TestHeap) }
+        }
+    }
+
+    pub fn of_many_into(domain: &'static str, inputs: &[&[u8]], into: &mut Many) {
+        ContentId::of_many_into(domain, inputs, &mut into.out, &mut into.scratch);
     }
 }
 
@@ -227,11 +240,11 @@ fn main() {
             })
             .collect();
         let total: usize = lens.iter().sum();
-        let (mut mine, mut official) = (Vec::new(), Vec::new());
+        let (mut mine, mut official) = (ours::Many::new(), Vec::new());
         ours::of_many_into("blaze v2 a 1", &inputs, &mut mine);
         theirs::of_many_into("blaze v2 a 1", &inputs, &mut official);
-        assert_eq!(mine, official, "{shape}");
-        assert_eq!(mine[0], ContentId::of("blaze v2 a 1", inputs[0]));
+        assert_eq!(mine.out.as_slice(), official.as_slice(), "{shape}");
+        assert_eq!(mine.out[0], ContentId::of("blaze v2 a 1", inputs[0]));
         let times = pair(
             || ours::of_many_into("blaze v2 a 1", black_box(&inputs), &mut mine),
             || theirs::of_many_into("blaze v2 a 1", black_box(&inputs), &mut official),

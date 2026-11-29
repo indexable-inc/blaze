@@ -141,7 +141,7 @@ fn fixture(text: &str) -> Fixture {
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the fixture's one solve: {e}"));
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, a).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.items.push(aligned(&items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -215,7 +215,7 @@ fn try_walk(f: &Fixture) -> Result<String, String> {
 fn run_whole(text: &str) -> u8 {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("the whole program's run: {e}"))
 }
 
@@ -294,7 +294,7 @@ fn runs_to_three(label: &str, items: &str, ret: &str) {
 
 /// [`runs_to_three`] without the whole-program run: walked over the records with no refusal
 /// and nothing filed. For a program whose fact the whole-program walk cannot reach by design:
-/// that walk (`run_with` over `Front2Program::new`, run.rs `build_from`) checks only what it
+/// that walk (`run::run` over `Front2Program::new`, run.rs `build_from`) checks only what it
 /// foresees from `main`'s bodies, and no binary runs it (`blaze run` and `blaze test` make
 /// each fn on demand, run/make_one.rs); D159 and D197 (8) delete it (audit F12), and D197
 /// refuses a fix that adds a planner's scan to it. The record walk builds the same fns, so a
@@ -338,6 +338,65 @@ fn a_static_mut_in_a_fn_body_is_written_then_read() {
     }
 }",
         "write_then_read()",
+    );
+}
+
+/// dedup-1127 (blaze-own's four drop-count tests, `thin_arc::tests::zst_drop_count` and the
+/// rest, each "left: 0"): a `static` declared in a fn body is ONE static to every body in its
+/// block's scope (the Reference, "Item declarations": "otherwise identical in meaning to
+/// declaring the item outside the statement block"). Each failing test declares the counter
+/// static in the test fn, bumps it from a `Drop` impl declared beside it, and reads it in the
+/// test fn; the module-level counter of `tests.rs` (`UNIT_DROPS`) and a counter handed in
+/// through an `Arc` (`thin_vec::tests::drop_counts_and_panic_safety`) both pass. Here a nested
+/// fn item writes the static and the outer fn reads it: a key of the static made relative to
+/// the body that names it gives the nested fn a static of its own and the run status 0.
+#[test]
+fn a_static_in_a_fn_body_written_by_a_nested_fn_is_the_one_read() {
+    runs_to_three(
+        "written by a nested fn",
+        "fn outer() -> i32 {
+    static mut N: i32 = 0;
+    fn set() {
+        unsafe {
+            let p = &raw mut N;
+            *p = 3;
+        }
+    }
+    set();
+    unsafe {
+        let p = &raw mut N;
+        *p
+    }
+}",
+        "outer()",
+    );
+}
+
+/// The same written by a method of an impl declared in the same body (the drop-count tests'
+/// shape: `struct ZstDrop; impl Drop for ZstDrop { fn drop(&mut self) { ZST_DROPS... } }`),
+/// called on a unit struct of that body.
+#[test]
+fn a_static_in_a_fn_body_written_by_a_nested_impls_method_is_the_one_read() {
+    runs_to_three(
+        "written by a nested impl's method",
+        "fn outer() -> i32 {
+    static mut N: i32 = 0;
+    struct Setter;
+    impl Setter {
+        fn set(self) {
+            unsafe {
+                let p = &raw mut N;
+                *p = 3;
+            }
+        }
+    }
+    Setter.set();
+    unsafe {
+        let p = &raw mut N;
+        *p
+    }
+}",
+        "outer()",
     );
 }
 

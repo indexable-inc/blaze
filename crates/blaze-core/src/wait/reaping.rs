@@ -15,11 +15,9 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-// `std::io` is imported only for its pure error/result data types (`Error`, `Result`) carried
-// across the `Children` capability boundary; this module performs no IO.
-use std::{io as os_io, time::Duration};
+use core::time::Duration;
 
-use super::{Clock, Deadline, WaitError, Waited, parking::Still};
+use super::{CallError, Clock, Deadline, WaitError, Waited, parking::Still};
 use crate::world::children::{Child, Life, NoChild};
 
 /// The kernel's children.
@@ -29,7 +27,7 @@ pub(crate) trait Children {
 
     /// Reaps `pid` if it has exited, without blocking (`wait4(WNOHANG)`): `None` while it
     /// runs; an error (`ECHILD`) for a pid that is no child, or one reaped already.
-    fn reap_now(&mut self, pid: i32) -> os_io::Result<Option<Self::Reaped>>;
+    fn reap_now(&mut self, pid: i32) -> Result<Option<Self::Reaped>, CallError>;
 
     /// Waits until `pid` has exited, by `deadline` on `clock` (forever for `None`); with
     /// `keep`, leaves it unreaped (`WNOWAIT`).
@@ -63,7 +61,7 @@ pub(crate) fn reap<K: Children, C: Clock>(
     clock: &C,
     plant: ReapPlant,
 ) -> Result<Waited<K::Reaped>, WaitError> {
-    if let Some(reaped) = kernel.reap_now(pid).map_err(|error| WaitError::io(what, error))? {
+    if let Some(reaped) = kernel.reap_now(pid).map_err(|error| WaitError::call(what, error))? {
         return Ok(Waited::Ready(reaped));
     }
     let keep = plant == ReapPlant::None;
@@ -71,7 +69,7 @@ pub(crate) fn reap<K: Children, C: Clock>(
         Waited::Deadline => return Ok(Waited::Deadline),
         Waited::Ready(()) => {}
     }
-    match kernel.reap_now(pid).map_err(|error| WaitError::io(what, error))? {
+    match kernel.reap_now(pid).map_err(|error| WaitError::call(what, error))? {
         Some(reaped) => Ok(Waited::Ready(reaped)),
         None => Err(WaitError::ran(what, pid)),
     }
@@ -98,17 +96,17 @@ struct Script {
 
 /// What a call about no child fails with. `ECHILD` is opaque to a proof: no run the theorem
 /// claims reaches it.
-fn no_child() -> os_io::Error {
-    os_io::Error::other("no child")
+fn no_child(pid: i32) -> CallError {
+    CallError::NoChild { pid }
 }
 
 impl Script {
     /// The wait looks, after the child exited: told it exited, and (without `keep`) reaping
     /// it, as a call made after the event is ready.
-    fn looked(&mut self, what: &'static str, keep: bool) -> Result<Waited<()>, WaitError> {
+    fn looked(&mut self, what: &'static str, pid: i32, keep: bool) -> Result<Waited<()>, WaitError> {
         match self.child.waited(keep) {
             Ok(_) => Ok(Waited::Ready(())),
-            Err(NoChild) => Err(WaitError::io(what, no_child())),
+            Err(NoChild) => Err(WaitError::call(what, no_child(pid))),
         }
     }
 }
@@ -116,17 +114,17 @@ impl Script {
 impl Children for Script {
     type Reaped = i32;
 
-    fn reap_now(&mut self, _pid: i32) -> os_io::Result<Option<i32>> {
+    fn reap_now(&mut self, pid: i32) -> Result<Option<i32>, CallError> {
         match self.child.reap_now() {
             Ok(reaped) => Ok(reaped),
-            Err(NoChild) => Err(no_child()),
+            Err(NoChild) => Err(no_child(pid)),
         }
     }
 
     fn exited<C: Clock>(
         &mut self,
         what: &'static str,
-        _pid: i32,
+        pid: i32,
         keep: bool,
         deadline: Option<Deadline>,
         _clock: &C,
@@ -139,13 +137,13 @@ impl Children for Script {
             None => {}
         }
         match self.child.life {
-            Life::Reaped => Err(WaitError::io(what, no_child())),
-            Life::Exited(_) => self.looked(what, keep),
+            Life::Reaped => Err(WaitError::call(what, no_child(pid))),
+            Life::Exited(_) => self.looked(what, pid, keep),
             Life::Running => match self.during {
                 Some(status) => {
                     self.child.exit(status);
                     if deadline.is_none() || self.told {
-                        self.looked(what, keep)
+                        self.looked(what, pid, keep)
                     } else {
                         // Told its deadline: the child stays a zombie.
                         Ok(Waited::Deadline)

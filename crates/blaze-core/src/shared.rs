@@ -91,7 +91,7 @@ impl Shared {
         // alloc: the path the file's errors name, once it is opened
         let shared = Shared { words, len, path: path.to_path_buf() };
         for (word, &want) in initial.iter().enumerate().take(identity) {
-            let found = shared.words()[word].load(std::sync::atomic::Ordering::SeqCst);
+            let found = shared.words()[word].load(core::sync::atomic::Ordering::SeqCst);
             if found != want {
                 return Err(error(SharedWhy::Identity { word, found, want }));
             }
@@ -102,7 +102,7 @@ impl Shared {
     /// The mapped words.
     pub fn words(&self) -> &[AtomicU64] {
         // SAFETY: `len` atomics mapped readable and writable until `Drop`, aligned to a page.
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr(), self.len) }
+        unsafe { core::slice::from_raw_parts(self.words.as_ptr(), self.len) }
     }
 
     pub fn path(&self) -> &Path {
@@ -147,7 +147,7 @@ fn open(path: &Path) -> io::Result<File> {
 fn create(path: &Path, initial: &[u64], len: usize) -> io::Result<()> {
     let mut temp = OsString::from(path.as_os_str());
     // alloc: a file name, once the file is made
-    temp.push(format!(".{}.new", std::process::id()));
+    temp.push(format!(".{}.new", blaze_sys::posix::thread::getpid()));
     let temp = PathBuf::from(temp);
     let written = (|| {
         let mut file =
@@ -172,21 +172,20 @@ fn create(path: &Path, initial: &[u64], len: usize) -> io::Result<()> {
 fn map(file: &File, len: usize) -> io::Result<NonNull<AtomicU64>> {
     use std::os::fd::AsRawFd as _;
     // SAFETY: a new shared mapping of the whole file, readable and writable; the kernel picks
-    // the address. The descriptor may close after: the mapping holds the file.
+    // the address (no `FIXED`, so nothing is replaced). The descriptor may close after: the
+    // mapping holds the file.
     let at = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
+        blaze_sys::posix::io::mmap(
+            None,
             len * WORD,
-            (Prot::READ | Prot::WRITE).bits() as core::ffi::c_int,
-            MapFlags::SHARED.bits() as core::ffi::c_int,
-            file.as_raw_fd(),
+            Prot::READ | Prot::WRITE,
+            MapFlags::SHARED,
+            Some(blaze_sys::Fd::new(file.as_raw_fd())),
             0,
         )
-    };
-    if at == libc::MAP_FAILED {
-        return Err(io::Error::last_os_error());
     }
-    NonNull::new(at.cast()).ok_or_else(|| io::Error::other("mmap returned the null address"))
+    .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    Ok(at.cast())
 }
 
 // --- Errors ----------------------------------------------------------------------------------
@@ -235,8 +234,8 @@ impl fmt::Display for SharedError {
     }
 }
 
-impl std::error::Error for SharedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for SharedError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.why {
             SharedWhy::Io { source, .. } => Some(source),
             _ => None,

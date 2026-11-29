@@ -82,14 +82,14 @@ fn push_arg(line: &mut Vec<u16>, arg: &[u16]) -> io::Result<()> {
             slashes += 1;
         } else {
             if unit == QUOTE {
-                line.extend(std::iter::repeat_n(SLASH, slashes + 1));
+                line.extend(core::iter::repeat_n(SLASH, slashes + 1));
             }
             slashes = 0;
         }
         line.push(unit);
     }
     if quoted {
-        line.extend(std::iter::repeat_n(SLASH, slashes));
+        line.extend(core::iter::repeat_n(SLASH, slashes));
         line.push(QUOTE);
     }
     Ok(())
@@ -196,13 +196,13 @@ mod tests {
             if unit == SLASH {
                 let n = rest[at..].iter().take_while(|&&it| it == SLASH).count();
                 if rest.get(at + n) == Some(&QUOTE) {
-                    arg.extend(std::iter::repeat_n(SLASH, n / 2));
+                    arg.extend(core::iter::repeat_n(SLASH, n / 2));
                     if n % 2 == 1 {
                         arg.push(QUOTE);
                         at += 1;
                     }
                 } else {
-                    arg.extend(std::iter::repeat_n(SLASH, n));
+                    arg.extend(core::iter::repeat_n(SLASH, n));
                 }
                 at += n;
                 started = true;
@@ -212,7 +212,7 @@ mod tests {
                 at += 1;
             } else if !quoted && (unit == u16::from(b' ') || unit == u16::from(b'\t')) {
                 if started {
-                    args.push(std::mem::take(&mut arg));
+                    args.push(core::mem::take(&mut arg));
                     started = false;
                 }
                 at += 1;
@@ -244,13 +244,13 @@ mod tests {
                     backslashes += 1;
                 } else {
                     if c == QUOTE {
-                        line.extend(std::iter::repeat_n(SLASH, backslashes + 1));
+                        line.extend(core::iter::repeat_n(SLASH, backslashes + 1));
                     }
                     backslashes = 0;
                 }
                 line.push(c);
             }
-            line.extend(std::iter::repeat_n(SLASH, backslashes));
+            line.extend(core::iter::repeat_n(SLASH, backslashes));
             line.push(QUOTE);
         }
         let mut line = Vec::new();
@@ -362,7 +362,7 @@ mod tests {
     fn units(
         tape: &Tape,
         alphabet: &'static str,
-        len: std::ops::Range<usize>,
+        len: core::ops::Range<usize>,
         label: &'static str,
     ) -> Vec<u16> {
         let alphabet: Vec<u16> = alphabet.encode_utf16().collect();

@@ -39,12 +39,8 @@ use blaze_own::Vec;
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
 use crate::area::Area;
+use crate::sink::Items;
 use crate::{CodeId, Error, Frame, Range, Slot, Thread, Tier, Txn};
-
-/// The driver's list of writes: `alloc`'s vector, in whatever allocator the driver names. Its
-/// type is the drivers' (blaze-launch-rt drive.rs fills a `std` one) until the vector seam
-/// moves them to blaze-own's (D170).
-type Out<B> = alloc::vec::Vec<Write, B>;
 
 /// What a core is made for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -340,7 +336,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// Declares `count` more slots, each on its stub, and gives the first. A new function's
     /// slot is declared before the edit that binds or calls it is staged; a slot an aborted
     /// edit declared stays a stub nothing calls.
-    pub fn declare<B: Allocator>(&mut self, count: u32, out: &mut Out<B>) -> Result<Slot, Error> {
+    pub fn declare<O: Items<Write>>(&mut self, count: u32, out: &mut O) -> Result<Slot, Error> {
         let declared = self.declared();
         match declared.checked_add(count) {
             Some(all) if all <= self.config.slots => {}
@@ -359,7 +355,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     ///
     /// The driver fills and checks every range, then calls [`Launch::commit`]; when it cannot
     /// (a record is missing, a hash differs), [`Launch::abort`].
-    pub fn stage<B: Allocator>(&mut self, edit: &Edit<'_>, out: &mut Out<B>) -> Result<(), Error> {
+    pub fn stage<O: Items<Write>>(&mut self, edit: &Edit<'_>, out: &mut O) -> Result<(), Error> {
         let txn = edit.txn;
         if let Some(open) = &self.staged {
             return Err(Error::Open { open: open.txn, asked: txn });
@@ -455,7 +451,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// clear, so each still runs the old body), the flag (from this store on every call
     /// through a gate runs the new), every word to its new body. The epoch comes last, so a
     /// thread that loads it loaded it after every unlinking store.
-    pub fn commit<B: Allocator>(&mut self, txn: Txn, out: &mut Out<B>) -> Result<Committed, Error> {
+    pub fn commit<O: Items<Write>>(&mut self, txn: Txn, out: &mut O) -> Result<Committed, Error> {
         let staged = match self.staged.take() {
             Some(staged) if staged.txn == txn => staged,
             other => {
@@ -513,7 +509,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
 
     /// Gives up the staged edit `txn`: its ranges are freed at once, since no word ever named
     /// them. The table is as it was before [`Launch::stage`].
-    pub fn abort<B: Allocator>(&mut self, txn: Txn, out: &mut Out<B>) -> Result<(), Error> {
+    pub fn abort<O: Items<Write>>(&mut self, txn: Txn, out: &mut O) -> Result<(), Error> {
         let staged = match self.staged.take() {
             Some(staged) if staged.txn == txn => staged,
             other => {
@@ -627,7 +623,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// Frees every batch that every thread cleared: a [`Write::Forget`] for each range, and a
     /// [`Write::Decommit`] for the whole pages that leaves empty. Gives how many batches it
     /// freed. The driver calls [`Launch::thread_began`] for every announced birth first.
-    pub fn collect<B: Allocator>(&mut self, out: &mut Out<B>) -> usize {
+    pub fn collect<O: Items<Write>>(&mut self, out: &mut O) -> usize {
         let mut freed = 0;
         let mut at = 0;
         while at < self.batches.len() {
@@ -648,13 +644,13 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         freed
     }
 
-    fn free_body<B: Allocator>(&mut self, index: usize, out: &mut Out<B>) {
+    fn free_body<O: Items<Write>>(&mut self, index: usize, out: &mut O) {
         self.bodies[index].life = Life::Freed;
         let range = self.bodies[index].range;
         self.free_range(range, out);
     }
 
-    fn free_range<B: Allocator>(&mut self, range: Range, out: &mut Out<B>) {
+    fn free_range<O: Items<Write>>(&mut self, range: Range, out: &mut O) {
         out.push(Write::Forget { range });
         self.area.free(range, |pages| out.push(Write::Decommit { range: pages }));
     }

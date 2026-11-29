@@ -61,11 +61,6 @@ tagged release moves both. End the line with
 `--help` says what else it takes.
 Over a blaze from before 2026-10-28 it removes the programs with their old names and says so.
 
-## With Nix
-
-Not today: `flake.nix`'s package builds `dist`, which runs .github/scripts/build_release.py, a
-script not in the tree. Use the installer.
-
 ## The old names
 
 blaze had another name and another command before 2026-10-28, and no longer answers to either:

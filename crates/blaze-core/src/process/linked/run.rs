@@ -208,9 +208,10 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         Err(error) => {
             // Not left running: killed (with its group where it has one) and reaped.
             let target = if link.own_group { -spawned.pid } else { spawned.pid };
-            // SAFETY: no pointers; `spawned.pid` is this process's child, not yet reaped, so
-            // it and the group it leads are no one else's.
-            unsafe { libc::kill(target, libc::SIGKILL) };
+            // `spawned.pid` is this process's child, not yet reaped, so it and the group it
+            // leads are no one else's. The watch's error is the one returned; the reap below
+            // says whether the kill ended it.
+            _ = blaze_sys::posix::signal::kill(target, blaze_sys::posix::signal::SIGKILL);
             _ = super::super::reap(spawned.pid);
             drop(listed);
             return Err(refuse(LinkOp::Watch, os_of(&error)));
@@ -275,14 +276,12 @@ impl LinkedChild {
     /// before the kill is a zombie the kill finds, and its reap reads its own end). For a child
     /// started without a group of its own, which [`LinkedChild::kill_group`] refuses.
     pub fn kill_now(self) -> Result<Exit, LinkError> {
-        // SAFETY: no pointers; the pid is unreaped (this value lives), so it is this process's
-        // child and no one else's.
-        let sent = unsafe { libc::kill(self.pid, libc::SIGKILL) };
-        if sent != 0 {
-            let os = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        // The pid is unreaped (this value lives), so it is this process's child and no one
+        // else's.
+        if let Err(errno) = blaze_sys::posix::signal::kill(self.pid, blaze_sys::posix::signal::SIGKILL) {
             // An unreaped child is a zombie at worst, which `kill` still finds; ESRCH would
             // mean the pid is not ours, which the unreaped state rules out.
-            return Err(self.error(LinkOp::KillGroup, os));
+            return Err(self.error(LinkOp::KillGroup, i32::from(errno.raw())));
         }
         self.reap_now()
     }
@@ -293,14 +292,10 @@ impl LinkedChild {
     /// this on, so nothing is ever sent to a pid that may be another's.
     pub fn terminate(&self) -> Result<(), LinkError> {
         let target = if self.own_group { -self.pid } else { self.pid };
-        // SAFETY: no pointers; the pid is unreaped (this value lives), so it, and the group it
-        // leads where `own_group`, is this process's child and no one else's.
-        let sent = unsafe { libc::kill(target, libc::SIGTERM) };
-        if sent != 0 {
-            let os = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            return Err(self.error(LinkOp::Terminate, os));
-        }
-        Ok(())
+        // The pid is unreaped (this value lives), so it, and the group it leads where
+        // `own_group`, is this process's child and no one else's.
+        blaze_sys::posix::signal::kill(target, blaze_sys::posix::signal::SIGTERM)
+            .map_err(|errno| self.error(LinkOp::Terminate, i32::from(errno.raw())))
     }
 }
 
@@ -361,12 +356,12 @@ mod tests {
         assert_eq!(ended(started.child, bound), Exit::Exited(7));
 
         let started = start_run(&sh("kill -s KILL $$"), &link(&[], null)).expect("sh starts");
-        assert_eq!(ended(started.child, bound), Exit::Signaled(libc::SIGKILL));
+        assert_eq!(ended(started.child, bound), Exit::Signaled(blaze_sys::posix::signal::SIGKILL));
 
         let child = start_run(&sh("exec sleep 30"), &link(&[], null)).expect("sh starts").child;
         let soon = Deadline::after(child.clock().now(), Duration::from_millis(100));
         let Waited::Running(child) = child.wait_until(soon).expect("a wait") else { panic!("it still runs") };
-        assert_eq!(child.kill_now().expect("a kill"), Exit::Signaled(libc::SIGKILL));
+        assert_eq!(child.kill_now().expect("a kill"), Exit::Signaled(blaze_sys::posix::signal::SIGKILL));
 
         // A two-byte message "hi" behind its four-byte big-endian length, on descriptor 3.
         let (mut parent, end) = channel::pair().expect("a socket pair");
@@ -398,14 +393,14 @@ mod tests {
     fn start_detached_starts_child_in_new_session_with_null_stdio() {
         let pid = start_detached(&sh("exec sleep 30")).expect("detached child starts");
         assert!(pid > 0, "detached child has a positive pid: {pid}");
-        let child_pid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        let child_pid = blaze_sys::posix::types::pid_t::try_from(pid).expect("pid fits pid_t");
         // SAFETY: POSIX `getsid(pid)` reads the session id of our live child process.
         let sid = unsafe { libc::getsid(child_pid) };
         // SAFETY: POSIX `getsid(0)` reads this process's own session id.
         let own_sid = unsafe { libc::getsid(0) };
         // Clean up the test child immediately before asserting so no process is leaked on failure.
-        // SAFETY: `child_pid` is our unreaped child process.
-        unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        // `child_pid` is our unreaped child process.
+        _ = blaze_sys::posix::signal::kill(child_pid, blaze_sys::posix::signal::SIGKILL);
         let _ = super::super::super::reap(child_pid);
         assert_eq!(sid, child_pid, "detached child leads its own session (sid == pid)");
         assert_ne!(sid, own_sid, "detached child is in a different session from its parent");
@@ -413,8 +408,8 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn open_fd_count() -> usize {
-        // SAFETY: `F_GETFD` inspects descriptor existence without side effects; closed fds return -1/EBADF.
-        (0..1024).filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0).count()
+        // `F_GETFD` inspects descriptor existence without side effects; a closed number is EBADF.
+        (0..1024).filter(|&fd| blaze_sys::posix::io::close_on_exec(blaze_sys::Fd::new(fd)).is_ok()).count()
     }
 
     /// Spawning many linked children (piped stdout/stderr, channel on fd 3, own process group)
@@ -455,7 +450,7 @@ mod tests {
         missing.env.clear();
         let err = start_run(&missing, &link(&[], Streams::PIPED)).err().expect("missing binary must fail");
         assert_eq!(err.op, LinkOp::Spawn);
-        assert_eq!(err.os, libc::ENOENT, "expected ENOENT, got {err}");
+        assert_eq!(err.os, i32::from(blaze_sys::Errno::NoEnt.raw()), "expected ENOENT, got {err}");
     }
 }
 

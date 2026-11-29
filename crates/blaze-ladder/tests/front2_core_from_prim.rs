@@ -132,7 +132,7 @@ fn core_from_prim_alone_with_the_trace() {
     let mut front = Front2::new(&names, frame, &sources, a).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, a);
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     // `impl ErrorKind`, the inherent impl that holds `from_prim` (io/error.rs).
     let imp = names
         .items(core)

@@ -8,8 +8,8 @@
  *   {
  *     "format": "blaze-graph", "version": 1,
  *     "tree": { "commit": "1d96f77a9f", "dirty": false },          optional: the exact tree it was indexed from
- *     "nodes": [ { "id": "<SCIP symbol>", "kind": "struct", "crate": "blaze-query", "name": "Db",
- *                  "path": "blaze_query::db::Db", "file": "crates/blaze-query/src/db.rs", "line": 41, "doc": "..." } ],
+ *     "nodes": [ { "id": "<SCIP symbol>", "kind": "struct", "crate": "blaze-engine", "name": "Engine",
+ *                  "path": "blaze_engine::engine::Engine", "file": "crates/blaze-engine/src/engine.rs", "line": 1352, "doc": "..." } ],
  *     "edges": [ { "from": "<id>", "to": "<id>", "kind": "calls", "count": 3 } ],
  *     "facts": [ { "kind": "call", "roles": { "caller": "<id>", "callee": "<id>" }, "file": "...", "line": 88 },
  *                { "kind": "impl", "roles": { "type": "<id>", "trait": "<id>", "impl": "<id>" } } ]
@@ -63,7 +63,7 @@ export interface GraphNode {
 	kind: NodeKind;
 	crate: string;
 	name: string;
-	/** The Rust path, `blaze_query::db::Db`. */
+	/** The Rust path, `blaze_engine::engine::Engine`. */
 	path?: string;
 	/** Repository-relative. */
 	file?: string;

@@ -25,7 +25,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_ids::ContentId;
 use super::core::Placed;
@@ -56,14 +56,18 @@ impl<A: Allocator> PartialEq for StartupImage<A> {
     }
 }
 
-impl<A: Allocator> std::fmt::Debug for StartupImage<A> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<A: Allocator> core::fmt::Debug for StartupImage<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("StartupImage").field("manifest", &self.manifest).field("placed", &&self.placed[..]).finish()
     }
 }
 
-/// Why bytes are not a startup image: what is wrong and the byte it is at.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Why bytes are not a startup image: what is wrong and the byte it is at. Not `Copy`: a copy
+/// of a must-handle error is a second obligation, and the copied-from one is dropped (each
+/// `return Err(ImageError::..)` of `decode_in` was a finding while it was `Copy`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+// An error of this type is propagated, matched by variant, or given to bstd::error::ignored (errors-must-be-handled.md).
+#[blaze::must_handle]
 pub enum ImageError {
     /// Shorter than its header or than the rows it says it holds.
     Short { len: u64, wanted: u64 },
@@ -78,8 +82,8 @@ pub enum ImageError {
     Manifest { found: ContentId, wanted: ContentId },
 }
 
-impl std::fmt::Display for ImageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ImageError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ImageError::Short { len, wanted } => write!(f, "a startup image of {len} bytes, which needs {wanted}"),
             ImageError::Magic => write!(f, "a record under the startup image's tag that does not start with `BLSI`"),

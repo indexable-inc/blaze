@@ -20,6 +20,8 @@ blaze-own.workspace = true
 [dev-dependencies]
 # `check`, `control`: the simulations and their planted-bug controls.
 blaze-sim.workspace = true
+# `blaze_own::testing::heap()`, the tests' root allocator (lib.rs `test_alloc`).
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

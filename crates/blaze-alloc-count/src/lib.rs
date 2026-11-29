@@ -23,6 +23,14 @@
 //! [`measure`]'s count itself gets them too: a panic on a thread prints the traces of that
 //! thread's last measurement after the panic message, so a budget assertion right after its
 //! measurement shows where the allocations it counted came from.
+//!
+//! What it takes from `std` is its subject, and stays (decision D170: the allocation counter is
+//! a test tool, exempt from C1): `std::alloc::System`, the allocator it wraps and forwards to;
+//! the per-thread counts (`thread_local!`), since a `#[global_allocator]` is called with no
+//! context to hand them in; `Backtrace`, the panic hook that prints the traces, and the
+//! `BLAZE_ALLOC_TRACE` setting, read once per process (`OnceLock`, `Once`); and the trace list
+//! and reports as std's `Vec`, `String` and `Box`, which it allocates with its own counting
+//! switched off (`own`). Everything else is `core`'s.
 
 // `#[expect(blaze::..)]` names blaze's own lints; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
@@ -32,13 +40,11 @@
     reason = "a `GlobalAlloc` is an `unsafe impl`: `Counting` counts each call and forwards it unchanged to `System`, with the caller's own layout and pointer"
 )]
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    backtrace::Backtrace,
-    cell::{Cell, RefCell},
-    fmt::Write as _,
-    sync::{Once, OnceLock},
-};
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::{Cell, RefCell};
+use core::fmt::Write as _;
+use std::alloc::System;
+use std::{backtrace::Backtrace, sync::{Once, OnceLock}};
 
 /// The system allocator, counting each thread's allocations while [`measure`] runs on it.
 pub struct Counting;
@@ -235,7 +241,7 @@ fn traces_since(start: usize) -> String {
 /// Whether this binary's global allocator is [`Counting`]: without it every measurement is
 /// zero, which a budget test must not read as a pass.
 pub fn installed() -> bool {
-    let (_, used) = measure(|| std::hint::black_box(Box::new(0u8)));
+    let (_, used) = measure(|| core::hint::black_box(Box::new(0u8)));
     used.allocations == 1
 }
 

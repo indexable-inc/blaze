@@ -29,7 +29,10 @@ fn every_hosted_rung_writes_its_expected_output_through_the_table() {
         let hosting = Hosting::holding(Io::sim(1), Vec::new(), Vec::new(), 4096, Holding::of(Hold::Record), shared);
         let table = hosting.table();
         let host = NonNull::from(&table).cast::<c_void>();
-        let got = match blaze_ladder::run::run(&views, "src/main.rs", Some(host), rungs::x::overflow_of(&dir), shared) {
+        let edition = rungs::x::edition_of(&dir);
+        let shelf = rungs::x::on_shelf(&edition).then(rungs::x::shelf);
+        let new = blaze_ladder::run::NewFront { package: "ladder", edition: &edition, shelf: shelf.as_deref(), overflow: rungs::x::overflow_of(&dir) };
+        let got = match blaze_ladder::run::run(&views, "src/main.rs", Some(host), new, shared) {
             Ok(got) => got,
             Err(error) => panic!("{rung}: {error}"),
         };

@@ -412,49 +412,84 @@ pub struct StateFiles<'a> {
     pub bisect_log: bool,
 }
 
-fn parse_u32_line(bytes: Option<&[u8]>) -> Option<u32> {
-    let text = core::str::from_utf8(bytes?).ok()?;
-    text.trim().parse::<u32>().ok()
+/// A rebase/am progress counter (`msgnum`, `end`, `next`, `last`). `Ok(None)` when the file does
+/// not exist; a file that exists but is not one decimal line is an error naming it (it used to
+/// read as "no counter").
+fn parse_u32_line(bytes: Option<&[u8]>) -> Result<Option<u32>, GitError> {
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    core::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .map(Some)
+        .ok_or(GitError { file: GitFile::RepoStateFile, at: 0, kind: ErrorKind::Malformed })
 }
 
-/// Determine the repository's active operation state in Git's exact precedence order.
-pub fn detect_repo_state(files: &StateFiles<'_>) -> RepoState {
+/// Determine the repository's active operation state in Git's exact precedence order. A
+/// progress counter file that exists but does not hold a number is an error.
+pub fn detect_repo_state(files: &StateFiles<'_>) -> Result<RepoState, GitError> {
     if files.rebase_merge_msgnum.is_some()
         || files.rebase_merge_end.is_some()
         || files.rebase_merge_interactive
     {
-        return RepoState::Rebase {
+        return Ok(RepoState::Rebase {
             interactive: files.rebase_merge_interactive,
-            step: parse_u32_line(files.rebase_merge_msgnum),
-            total: parse_u32_line(files.rebase_merge_end),
-        };
+            step: parse_u32_line(files.rebase_merge_msgnum)?,
+            total: parse_u32_line(files.rebase_merge_end)?,
+        });
     }
     if files.rebase_apply_rebasing
         || files.rebase_apply_applying
         || files.rebase_apply_next.is_some()
         || files.rebase_apply_last.is_some()
     {
-        let step = parse_u32_line(files.rebase_apply_next);
-        let total = parse_u32_line(files.rebase_apply_last);
-        return if files.rebase_apply_rebasing {
+        let step = parse_u32_line(files.rebase_apply_next)?;
+        let total = parse_u32_line(files.rebase_apply_last)?;
+        return Ok(if files.rebase_apply_rebasing {
             RepoState::Rebase { interactive: false, step, total }
         } else if files.rebase_apply_applying {
             RepoState::Am { step, total }
         } else {
             RepoState::AmOrRebase { step, total }
-        };
+        });
     }
-    if files.merge_head {
-        return RepoState::Merge;
+    Ok(if files.merge_head {
+        RepoState::Merge
+    } else if files.cherry_pick_head {
+        RepoState::CherryPick
+    } else if files.revert_head {
+        RepoState::Revert
+    } else if files.bisect_log {
+        RepoState::Bisect
+    } else {
+        RepoState::Clean
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StateFiles, detect_repo_state};
+    use crate::{ErrorKind, GitFile, RepoState};
+
+    /// Class: a state file that exists but cannot be read as its format is an error naming it,
+    /// not "absent". Removing the cause (a numeric line, or no file) removes the error.
+    #[test]
+    fn corrupt_rebase_counters_are_errors() {
+        let ok = StateFiles { rebase_apply_next: Some(b"3\n"), rebase_apply_last: Some(b"7\n"), ..StateFiles::default() };
+        assert_eq!(
+            detect_repo_state(&ok),
+            Ok(RepoState::AmOrRebase { step: Some(3), total: Some(7) })
+        );
+        let absent = StateFiles { rebase_apply_rebasing: true, ..StateFiles::default() };
+        assert_eq!(
+            detect_repo_state(&absent),
+            Ok(RepoState::Rebase { interactive: false, step: None, total: None })
+        );
+        let corrupt = StateFiles { rebase_apply_next: Some(b"three\n"), ..StateFiles::default() };
+        let err = detect_repo_state(&corrupt).unwrap_err();
+        assert_eq!((err.file, err.kind), (GitFile::RepoStateFile, ErrorKind::Malformed));
+        let corrupt_merge = StateFiles { rebase_merge_end: Some(b"\xff"), ..StateFiles::default() };
+        assert!(detect_repo_state(&corrupt_merge).is_err());
     }
-    if files.cherry_pick_head {
-        return RepoState::CherryPick;
-    }
-    if files.revert_head {
-        return RepoState::Revert;
-    }
-    if files.bisect_log {
-        return RepoState::Bisect;
-    }
-    RepoState::Clean
 }

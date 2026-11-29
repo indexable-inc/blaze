@@ -1,8 +1,9 @@
 //! Geometry and draw order shared by layout, drawing and hit testing. Component names stay stable across the host and module images.
+use blaze_own::{AVec, Alloc};
 use harness_native_flecs::prelude::*;
 
 /// Where a node was drawn last frame (view points) and its opacity: the hit-test truth.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -25,20 +26,20 @@ pub struct Z {
 }
 
 /// Marks an entity as a UI node: laid out, drawn and hit-tested by the generic systems. Every primitive prefab carries it.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Node;
 
 /// On the root of a node tree whose geometry and paint belong to a host that lays it out inside something else (the
 /// transcript's generated UI sits in its message's flow): the generic layout and draw passes skip the tree, so it holds
 /// the primitives' components without being solved against the window. Remove it and the tree is an ordinary root.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Hosted;
 
 /// A node whose `Laid` is written by someone else (the host's typesetter bridge puts a code view's squiggles on the glyphs they
 /// underline, a card's rectangle on its code document): layout does not flow it into its parent but lays it out as a root of
 /// its own. Without `(AnchoredTo, node)` it keeps the `Laid` position and size it has, and its children are laid out inside;
 /// with one it opens against the anchor, as any overlay does. Draw still paints it with its parent's tree. A tag.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Placed;
 
 /// On a floating node (a menu, a popover's plate, a hover card: an anchored or `Placed` node with a `Layer` of its own): it
@@ -53,7 +54,7 @@ pub struct Windowed;
 
 /// On the root of a node tree that is out of the frame (a code card scrolled out of view, or one a definition made for a file
 /// it is not showing): layout, draw and hit testing skip the whole tree. A tag.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Offscreen;
 
 /// Where layout put a node, in window points (written by `harness-native-ui-layout`, read by draw and input). Hot per frame, so a
@@ -75,7 +76,7 @@ impl Laid {
 
 /// A node layout left out this frame (a `ViewThatFits` variant that was not chosen): draw and hit testing skip it and
 /// everything under it. Written by layout. A tag.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Hidden;
 
 /// Children are cut to this node's `Laid` (a `Scroll`, a rounded plate). A tag.
@@ -126,6 +127,23 @@ hyperion_api_layouts::api_layouts! {
 /// The Node children of `e` in layout and paint order: flecs's own order when `e` carries `OrderedChildren`, else creation
 /// order (entity id), which is the order a script declares them in.
 #[must_use]
+pub fn children_in<'a, 'b>(e: EntityView<'a>, alloc: Alloc<'b>) -> AVec<'b, EntityView<'a>> {
+    let mut kids = AVec::new_in(alloc);
+    e.each_child(|c| {
+        if c.has(Node::id()) {
+            kids.push(c);
+        }
+    });
+    if !e.has(flecs::OrderedChildren::ID) {
+        // Entity ids are unique, so the unstable sort gives the stable one's order.
+        kids.sort_unstable_by_key(|c| *c.id());
+    }
+    kids
+}
+
+/// [`children_in`] into Rust's `Vec`, kept until its callers (harness-native-ui-draw, harness-native-ui-view) hand an
+/// allocator in; then deleted.
+#[must_use]
 pub fn children<'a>(e: EntityView<'a>) -> Vec<EntityView<'a>> {
     let mut kids = Vec::new();
     e.each_child(|c| {
@@ -134,7 +152,7 @@ pub fn children<'a>(e: EntityView<'a>) -> Vec<EntityView<'a>> {
         }
     });
     if !e.has(flecs::OrderedChildren::ID) {
-        kids.sort_by_key(|c| *c.id());
+        kids.sort_unstable_by_key(|c| *c.id());
     }
     kids
 }

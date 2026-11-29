@@ -18,7 +18,7 @@
 //! through the main queue, so without a running main run loop (the offscreen shot) the item never becomes ready unless the
 //! caller pumps it ([`super::Media::pump`]).
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ptr::NonNull;
+use core::ptr::NonNull;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -60,7 +60,7 @@ pub(crate) struct Frame {
     /// from its light-level metadata (0: unknown), z 1 for BT.2020 primaries.
     pub(crate) hdr: [f32; 4],
     /// The window frame that last drew it (Media's serial).
-    sampled: std::cell::Cell<u64>,
+    sampled: core::cell::Cell<u64>,
     /// The CoreVideo texture and its pixel buffer: while these live, AVFoundation does not recycle the buffer `tex` reads.
     _cv: CFRetained<CVMetalTexture>,
     _buf: Retained<CVPixelBuffer>,
@@ -127,7 +127,7 @@ fn words(e: Option<Retained<objc2_foundation::NSError>>) -> String {
 /// A CoreFoundation string constant as the NSString it is (toll-free bridged).
 fn bridged(s: &CFString) -> &NSString {
     // SAFETY: CFStringRef and NSString* are toll-free bridged: the same object, usable as either.
-    unsafe { &*std::ptr::from_ref(s).cast::<NSString>() }
+    unsafe { &*core::ptr::from_ref(s).cast::<NSString>() }
 }
 
 impl Player {
@@ -296,12 +296,12 @@ impl Player {
             if !self.output.hasNewPixelBufferForItemTime(at) {
                 return;
             }
-            self.output.copyPixelBufferForItemTime_itemTimeForDisplay(at, std::ptr::null_mut())
+            self.output.copyPixelBufferForItemTime_itemTimeForDisplay(at, core::ptr::null_mut())
         };
         // A null buffer means nothing is to be shown for that time: keep the last frame.
         let Some(buf) = buf else { return };
         let (w, h) = (CVPixelBufferGetWidth(&buf), CVPixelBufferGetHeight(&buf));
-        let mut out: *mut CVMetalTexture = std::ptr::null_mut();
+        let mut out: *mut CVMetalTexture = core::ptr::null_mut();
         // SAFETY: a live cache and a live, Metal-compatible RGBA half-float pixel buffer (the output's attributes ask for one), mapped
         // whole as plane 0; `out` is a valid place for the result, which comes with +1 retain count (Create rule).
         let r = unsafe {
@@ -328,7 +328,7 @@ impl Player {
             return;
         };
         let hdr = encoding(&buf);
-        self.frames.push_back(Rc::new(Frame { tex, hdr, sampled: std::cell::Cell::new(0), _cv: cv, _buf: buf }));
+        self.frames.push_back(Rc::new(Frame { tex, hdr, sampled: core::cell::Cell::new(0), _cv: cv, _buf: buf }));
         self.version += 1;
     }
 
@@ -378,7 +378,7 @@ impl Videos {
     fn cache(&mut self) -> Result<&CVMetalTextureCache, &str> {
         let dev = &self.dev;
         let made = self.cache.get_or_insert_with(|| {
-            let mut out: *mut CVMetalTextureCache = std::ptr::null_mut();
+            let mut out: *mut CVMetalTextureCache = core::ptr::null_mut();
             // SAFETY: a live device, no attributes, and a valid place for the result (+1, Create rule).
             let r = unsafe { CVMetalTextureCache::create(None, None, dev, None, NonNull::from(&mut out)) };
             match NonNull::new(out).filter(|_| r == kCVReturnSuccess) {
@@ -496,7 +496,7 @@ fn encoding(buf: &CVPixelBuffer) -> [f32; 4] {
     // SAFETY: CoreVideo's attachment keys and values, static for the process; `attachment` takes a live buffer and a
     // null mode pointer (the mode is not wanted) and returns a +1 reference or None.
     let (transfer, primaries, cll, mastering) = unsafe {
-        let get = |key: &CFString| buf.attachment(key, std::ptr::null_mut());
+        let get = |key: &CFString| buf.attachment(key, core::ptr::null_mut());
         (
             get(kCVImageBufferTransferFunctionKey),
             get(kCVImageBufferColorPrimariesKey),

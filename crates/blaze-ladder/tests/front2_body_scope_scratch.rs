@@ -27,7 +27,7 @@ use core::fmt::Write as _;
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AVec, Alloc, Erased};
+use blaze_own::{AVec, Erased};
 use blaze_scope::body_scope::body_scope_scratch;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::prepares::Prepares;
@@ -61,11 +61,11 @@ impl Par for Bodies {
         BlockScopes::Bodies
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
         let mut frame = self.scratch.borrow_mut();
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         Scratch::Reset
     }
@@ -168,11 +168,11 @@ fn passes(modules: usize) -> (Pass, Pass) {
     let kept = pass(&Scratch::kept, &|| 0);
 
     let scratch = RefCell::new(Frame::with_reserve(1 << 30, Tag::Expand).expect("a scratch frame"));
-    let hook = |work: &mut dyn FnMut(Alloc<'_>)| {
+    let hook = |work: &mut dyn FnMut(blaze_own::Arena<'_>)| {
         let mut frame = scratch.try_borrow_mut().unwrap_or_else(|_| panic!("the scratch was asked inside its own use"));
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         Scratch::Reset
     };
@@ -258,11 +258,11 @@ fn home_growth(up: &Up, whole: bool) -> (usize, Vec<Vec<u8>>) {
     let alloc = blaze_own::testing::heap().alloc();
     let whole_tree = WholeTree(&up.inputs.texts);
     let scratch = RefCell::new(Frame::with_reserve(1 << 30, Tag::Expand).expect("a scratch frame"));
-    let hook = |work: &mut dyn FnMut(Alloc<'_>)| {
+    let hook = |work: &mut dyn FnMut(blaze_own::Arena<'_>)| {
         let mut frame = scratch.try_borrow_mut().unwrap_or_else(|_| panic!("the scratch was asked inside its own use"));
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         Scratch::Reset
     };

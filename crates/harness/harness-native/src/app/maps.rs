@@ -160,7 +160,7 @@ impl App {
     /// The map cards the last frame painted in the main window, for the host to cover with its maps.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn take_maps(&mut self) -> Vec<MapCard> {
-        std::mem::take(&mut self.maps)
+        core::mem::take(&mut self.maps)
     }
 }
 

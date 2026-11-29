@@ -36,13 +36,14 @@
 use core::alloc::Allocator;
 
 use blaze_borrow::{
-    Arg, Ask, Bad, Callee, ClauseIn, Columns, Constraints, Cx, GenericArgs, ImplHead, ImplValue, Kind, NotSelected, Owner, Refused,
-    RegionTypes, Selected, Selection, Sig, Slot, SlotCount, SlotRange, Typed, Variances,
+    Arg, Ask, Bad, Callee, ClauseIn, Columns, Constraints, Cx, FactRefused, GenericArgs, HeadNeed, ImplHead, ImplValue, Kind, NotSelected,
+    Owner, Refused, RegionTypes, Selected, Selection, Sig, Slot, SlotCount, SlotRange, Typed, Variances, head_read,
 };
+use blaze_query::Answer;
 use blaze_borrow::inst::{AskArgs, ImplWhere, Keyed, SelfHead, Unkeyed};
 use blaze_flow::{Origin, Place};
 use blaze_own::Vec;
-use blaze_typeck::region_facts::{ClauseView, Outlives};
+use blaze_typeck::region_facts::{ClauseView, Outlives, RegionsUnread};
 use blaze_typeck::regions::{Arity, Count, Region};
 use blaze_typeck::{ExprId, ItemKey, List, Name, PNode, PTy, PTys, Projected};
 
@@ -218,6 +219,13 @@ pub enum OneRuleWhy {
     /// one model): the two records disagree, so what the trait's lifetimes are at the call is
     /// not known. Never read as "no clause" (that would leave the lifetimes free).
     TieUnlaid { param: u32, trait_: ItemKey },
+    /// A clause fact the walk asked (a trait's, an associated type's or an opaque's clauses, an
+    /// RPITIT's target) reads the head of `item`, which is not filed: the need, named
+    /// (`blaze_borrow::Refused::Unmade`, query-answers.md). Never read as "no clause".
+    HeadUnmade { item: ItemKey },
+    /// A clause fact the walk asked has no answer: a refused head, a malformed input, two
+    /// answers (`blaze_borrow::Refused::Fact`).
+    FactRefused(blaze_borrow::FactRefused),
 }
 
 /// Which count of a call the one rule could not make ([`OneRuleWhy::Count`]).
@@ -421,6 +429,8 @@ impl OneRuleWhy {
             Refused::HigherRanked { node, binder, .. } => OneRuleWhy::HigherRanked { node, binder },
             Refused::Unselected { node, trait_, why, .. } => OneRuleWhy::Unselected { node, trait_, why: Unselected::of(why) },
             Refused::Malformed { node, what, .. } => OneRuleWhy::Malformed { node, why: MalformedWhy::of(what) },
+            Refused::Unmade(need) => OneRuleWhy::HeadUnmade { item: need.item },
+            Refused::Fact(why) => OneRuleWhy::FactRefused(why),
         }
     }
 }
@@ -615,6 +625,26 @@ impl<F: Facts> CallSel<'_, F> {
         let Ok(types) = self.tys.list(args) else { return Selection::Not(NotSelected::Unanswered) };
         self.impl_at_count(ask, imp, u32::try_from(types.len()).unwrap_or(u32::MAX))
     }
+
+    /// An item's declared clauses and lifetime count from its head: both, or the head as the
+    /// need, or the refused read as the error ([`head_read`]).
+    fn item_clauses(&self, item: ItemKey) -> blaze_borrow::Clauses<'_> {
+        let regions = self.facts.regions();
+        let views = head_read(regions.clauses(item))?;
+        let both = and_head(views, regions.lifetime_params(item))?;
+        Ok(both.map(|(views, params)| (params.count(), views)))
+    }
+}
+
+/// `answer` zipped with the next head read of one question ([`head_read`]): the answers
+/// [`Answer::zip`]ped (the first need kept), or a refused `next` that outranks `answer` and its
+/// need ([`Answer::outranked_by`]). In order, as `?` on each read was, but the answer already
+/// read is not dropped on the refusal's exit (it may hold a linear `Needed`).
+fn and_head<T, U>(answer: Answer<T, HeadNeed>, next: Result<U, RegionsUnread>) -> Result<Answer<(T, U), HeadNeed>, FactRefused> {
+    match head_read(next) {
+        Ok(next) => Ok(answer.zip(next)),
+        Err(refused) => Err(answer.outranked_by(refused)),
+    }
 }
 
 impl<F: Facts> Selected for CallSel<'_, F> {
@@ -648,35 +678,36 @@ impl<F: Facts> Selected for CallSel<'_, F> {
         self.facts.is_into_future_trait(trait_)
     }
     fn fn_def_sig(&self, item: ItemKey) -> Result<(blaze_typeck::region_facts::ParamsView<'_>, blaze_typeck::region_facts::ColView<'_>, ImplWhere<'_>), NotSelected> {
+        // Not read: `HeadUnread`, passed up by blaze-borrow (relate.rs `builtin_fn_trait`).
+        // Never an empty where-clause list: its outlives bounds are enforced at the proof, and
+        // dropping them would accept a call that breaks one.
         let regions = self.facts.regions();
-        let Ok(sig) = regions.sig(item) else { return Err(NotSelected::Builtin) };
-        let where_ = match (regions.clauses(item), regions.outlives(item)) {
-            (Ok(views), Ok(outlives)) => ImplWhere { params: sig.params.outlives(), outlives, views },
-            _ => ImplWhere::NONE,
+        let Ok(sig) = regions.sig(item) else { return Err(NotSelected::HeadUnread) };
+        let (Ok(views), Ok(outlives)) = (regions.clauses(item), regions.outlives(item)) else {
+            return Err(NotSelected::HeadUnread);
         };
-        Ok((sig.params, sig.col, where_))
+        Ok((sig.params, sig.col, ImplWhere { params: sig.params.outlives(), outlives, views }))
     }
-    fn trait_clauses(&self, trait_: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-        let regions = self.facts.regions();
-        let views = regions.clauses(trait_).ok()?;
-        let lts = regions.lifetime_params(trait_).ok().map(|p| p.count()).or_else(|| self.facts.trait_lifetimes(trait_))?;
-        Some((lts, views))
+    /// The trait's head: its clauses and its lifetime count, both from the regions (the old
+    /// `Facts::trait_lifetimes` second source is gone: one head answers both, or it is the need).
+    fn trait_clauses(&self, trait_: ItemKey) -> blaze_borrow::Clauses<'_> {
+        self.item_clauses(trait_)
     }
-    fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Option<(u32, &[ClauseView<'_>])> {
-        let assoc_item = self.facts.assoc_item(trait_, name)?;
-        let regions = self.facts.regions();
-        let views = regions.clauses(assoc_item).ok()?;
-        let lts = regions.lifetime_params(assoc_item).ok()?.count();
-        Some((lts, views))
+    /// Absent where the lowering's facts name no such associated item: `Facts::assoc_item`'s
+    /// `None` is "no such item" and "not known" at once until `Facts` is ported
+    /// (tools/switches.txt), so this one absence is as good as that answer.
+    fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> blaze_borrow::Clauses<'_> {
+        let Some(assoc_item) = self.facts.assoc_item(trait_, name) else { return Ok(Answer::absent()) };
+        self.item_clauses(assoc_item)
     }
-    fn opaque_clauses(&self, opaque: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-        let regions = self.facts.regions();
-        let views = regions.clauses(opaque).ok()?;
-        let lts = regions.lifetime_params(opaque).ok()?.count();
-        Some((lts, views))
+    fn opaque_clauses(&self, opaque: ItemKey) -> blaze_borrow::Clauses<'_> {
+        self.item_clauses(opaque)
     }
-    fn rpitit_target(&self, opaque: ItemKey, args: &dyn AskArgs) -> Option<blaze_borrow::RpititTarget<'_>> {
-        let info = self.facts.rpitit_opaque(opaque)?;
+    /// Absent: no RPITIT opaque (`Facts::rpitit_opaque`, unported as `assoc_item` above), no
+    /// impl selected for its trait here, or no impl fn and no default body twin. Two rows that
+    /// disagree are an error (`TwoSources`), never a pick; a head not filed is the need.
+    fn rpitit_target(&self, opaque: ItemKey, args: &dyn AskArgs) -> blaze_borrow::Rpitit<'_> {
+        let Some(info) = self.facts.rpitit_opaque(opaque) else { return Ok(Answer::absent()) };
         let answers = |r: &&Projected| {
             r.trait_ == info.trait_
                 && (r.name == Some(info.name) || (r.name.is_none() && matches!(r.selected, blaze_typeck::Selected::Impl { .. })))
@@ -715,44 +746,56 @@ impl<F: Facts> Selected for CallSel<'_, F> {
                 Keyed::Same => match exact {
                     None => exact = Some(r),
                     Some(f) if same_selected(f.selected, r.selected) => {}
-                    Some(_) => return None,
+                    Some(_) => return Err(FactRefused::TwoSources { opaque }),
                 },
                 Keyed::Unknown => match loose {
                     None => loose = Some(r),
                     Some(f) if same_selected(f.selected, r.selected) => {}
-                    Some(_) => return None,
+                    Some(_) => return Err(FactRefused::TwoSources { opaque }),
                 },
             }
         }
-        let r = exact.or(loose)?;
+        let Some(r) = exact.or(loose) else { return Ok(Answer::absent()) };
         let blaze_typeck::Selected::Impl { imp, args: imp_args } = r.selected else {
-            return None;
+            return Ok(Answer::absent());
         };
         let Some(impl_fn) = self.facts.impl_fn(imp, info.fn_name) else {
-            return info.default_twin.map(|twin| blaze_borrow::RpititTarget::Twin { twin });
+            return Ok(match info.default_twin {
+                Some(twin) => Answer::have(blaze_borrow::RpititTarget::Twin { twin }),
+                None => Answer::absent(),
+            });
         };
-        let types = self.tys.list(imp_args).ok()?;
-        let ntypes = u32::try_from(types.len()).ok()?;
+        let Ok(types) = self.tys.list(imp_args) else { return Err(FactRefused::Malformed { item: imp }) };
+        let Ok(ntypes) = u32::try_from(types.len()) else { return Err(FactRefused::Malformed { item: imp }) };
         let regions = self.facts.regions();
-        let (_, Some(trait_col)) = regions.impl_header(imp).ok()? else { return None };
-        let params = regions.lifetime_params(imp).ok()?;
-        let impl_sig = regions.sig(impl_fn).ok()?;
-        let trait_sig = regions.sig(info.trait_fn).ok()?;
-        let head = ImplHead {
-            imp,
-            lifetimes: params.count(),
-            types: ntypes,
-            trait_ref: Typed { ty: trait_col.ty(), col: trait_col.as_slice() },
-        };
-        Some(blaze_borrow::RpititTarget::ImplFn {
-            trait_: info.trait_,
-            head,
-            trait_types: info.trait_types,
-            impl_fn,
-            impl_params: impl_sig.params,
-            impl_col: impl_sig.col,
-            trait_col: trait_sig.col,
-        })
+        // Every head read first, each an error or an answer; the first not filed is the need.
+        // Each read zipped into the one answer as it is read (`and_head`): a later refusal
+        // outranks the answer so far, never drops it.
+        let header = head_read(regions.impl_header(imp))?;
+        let header = and_head(header, regions.lifetime_params(imp))?;
+        let header = and_head(header, regions.sig(impl_fn))?;
+        let header = and_head(header, regions.sig(info.trait_fn))?;
+        header
+            .map(|((((_, trait_col), params), impl_sig), trait_sig)| {
+                // A selected TRAIT impl whose header has no trait reference: malformed.
+                let Some(trait_col) = trait_col else { return Err(FactRefused::Malformed { item: imp }) };
+                let head = ImplHead {
+                    imp,
+                    lifetimes: params.count(),
+                    types: ntypes,
+                    trait_ref: Typed { ty: trait_col.ty(), col: trait_col.as_slice() },
+                };
+                Ok(blaze_borrow::RpititTarget::ImplFn {
+                    trait_: info.trait_,
+                    head,
+                    trait_types: info.trait_types,
+                    impl_fn,
+                    impl_params: impl_sig.params,
+                    impl_col: impl_sig.col,
+                    trait_col: trait_sig.col,
+                })
+            })
+            .transpose()
     }
 
     fn is_rpitit_alias(&self, opaque: ItemKey, trait_: ItemKey, name: Name) -> bool {
@@ -1222,17 +1265,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 self.body_slots(v.ty.ty, &mut sc.bodies, e)?;
             }
             self.body_slots(site.ty.ty, &mut sc.bodies, e)?;
-            // Also collect any nested body types inside a closure's own signature type so
-            // `caller.count(sig_ty)` knows their slot counts.
+            // Also collect any nested body types inside a closure's own signature type or an
+            // async block's output type so `caller.count(...)` knows their slot counts.
             let mut bi = 0usize;
             while bi < sc.bodies.len() {
                 let bt = sc.bodies[bi].0;
                 bi += 1;
-                if let PNode::Closure { owner, ordinal, .. } = self.node(bt, e)?
-                    && owner == self.body.owner
-                    && let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize)
-                {
-                    self.body_slots(sig_ty, &mut sc.bodies, e)?;
+                match self.node(bt, e)? {
+                    PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
+                        if let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize) {
+                            self.body_slots(sig_ty, &mut sc.bodies, e)?;
+                        }
+                    }
+                    PNode::Future(_, out, _) => {
+                        self.body_slots(out, &mut sc.bodies, e)?;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1344,11 +1392,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             need_coarse_closure_tie = true;
             let row = ordinal as usize;
-            if let Some(&blaze_typeck::SigFrom::Clause { nth, output, .. }) = self.ck.closures.column::<4>().get(row)
+            if let Some(&blaze_typeck::SigFrom::Clause { nth, output, output_trait, .. }) = self.ck.closures.column::<4>().get(row)
                 && self.sig_from_call(row, e)?
             {
                 sc.sig_clauses.push(nth);
-                if let Some(o) = output {
+                if output_trait.is_none()
+                    && let Some(o) = output
+                {
                     sc.sig_clauses.push(o);
                 }
             }
@@ -1649,11 +1699,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             while bi < sc.bodies.len() {
                 let bt = sc.bodies[bi].0;
                 bi += 1;
-                if let PNode::Closure { owner, ordinal, .. } = self.node(bt, e)?
-                    && owner == self.body.owner
-                    && let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize)
-                {
-                    self.body_slots(sig_ty, &mut sc.bodies, e)?;
+                match self.node(bt, e)? {
+                    PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
+                        if let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize) {
+                            self.body_slots(sig_ty, &mut sc.bodies, e)?;
+                        }
+                    }
+                    PNode::Future(_, out, _) => {
+                        self.body_slots(out, &mut sc.bodies, e)?;
+                    }
+                    _ => {}
                 }
             }
             let caller_base = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
@@ -1823,16 +1878,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let regions = facts.regions();
             let static_ = self.universal(Region::Static);
             let owner = self.body.owner;
-            let own_opt = facts.sig(owner).ok();
-            if let Some(own) = own_opt {
-                for i in 0..own.params().count() {
-                    self.universal(Region::Param(i));
-                }
+            // The owner's head and bounds not read: refused by name (as `call_one_in`), never
+            // a proof without the owner's universals or with no bounds assumed.
+            let own = match facts.sig(owner) {
+                Ok(own) => own,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            for i in 0..own.params().count() {
+                self.universal(Region::Param(i));
             }
             for &p in sc.seen.iter() {
                 self.param_origin(p);
             }
-            let bounds: &[ClauseView<'_>] = regions.clauses(owner).unwrap_or(&[]);
+            let bounds: &[ClauseView<'_>] = match regions.clauses(owner) {
+                Ok(b) => b,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            let own_opt = Some(own);
             let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
             let mut buffered_subsets: Vec<(Origin, Origin), A> = Vec::new_in(self.alloc);
             let proven = {
@@ -1992,16 +2054,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let actual_arg = Arg { ty: field_ty.ty, at: actual_range };
             let static_ = self.universal(Region::Static);
             let owner = self.body.owner;
-            let own_opt = facts.sig(owner).ok();
-            if let Some(own) = own_opt {
-                for i in 0..own.params().count() {
-                    self.universal(Region::Param(i));
-                }
+            // The owner's head and bounds not read: refused by name (as `call_one_in`), never
+            // a proof without the owner's universals or with no bounds assumed.
+            let own = match facts.sig(owner) {
+                Ok(own) => own,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            for i in 0..own.params().count() {
+                self.universal(Region::Param(i));
             }
             for &p in sc.seen.iter() {
                 self.param_origin(p);
             }
-            let bounds: &[ClauseView<'_>] = facts.regions().clauses(owner).unwrap_or(&[]);
+            let bounds: &[ClauseView<'_>] = match facts.regions().clauses(owner) {
+                Ok(b) => b,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            let own_opt = Some(own);
             let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
             let field_typed = Typed { ty: col.ty(), col: col.as_slice() };
             let fields = [field_typed];

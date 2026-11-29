@@ -15,7 +15,7 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -29,7 +29,10 @@ use blaze_git::{
 use blaze_git_fetch::{Kind as ObjectKind, Oid};
 use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 
-use crate::index_io::{WritableIndexEntry, index_path_for, load_index};
+use crate::{
+    error::{BgitError, FsOp, MonitorLock, fs_err},
+    index_io::{WritableIndexEntry, index_path_for, load_index},
+};
 
 const MAX_WATCHED_REPOS: usize = 8;
 const WATCH_TAG: Tag = Tag(1);
@@ -54,16 +57,22 @@ pub(crate) struct FileSig {
     ino: u64,
 }
 
-fn file_sig(path: &Path) -> Option<FileSig> {
-    let m = fs::symlink_metadata(path).ok()?;
-    Some(FileSig {
+/// Stat signature of `path`; `Ok(None)` when it does not exist (an absent `MERGE_HEAD` is a
+/// state, not a failure). Any other stat failure is an error, never "absent".
+fn file_sig(path: &Path) -> io::Result<Option<FileSig>> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fs_err(FsOp::ReadStateFile, path)(e)),
+    };
+    Ok(Some(FileSig {
         mtime_sec: m.mtime(),
         mtime_nsec: m.mtime_nsec(),
         ctime_sec: m.ctime(),
         ctime_nsec: m.ctime_nsec(),
         size: m.size(),
         ino: m.ino(),
-    })
+    }))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -86,27 +95,43 @@ pub(crate) fn compute_meta_stamp(
     git_dir: &Path,
     common_dir: &Path,
     bgit_dir: Option<&Path>,
-) -> RepoMetaStamp {
+) -> io::Result<RepoMetaStamp> {
     let head_path = git_dir.join("HEAD");
-    let head_sig = file_sig(&head_path);
-    let head_ref_sig = fs::read_to_string(&head_path)
-        .ok()
-        .and_then(|s| s.trim().strip_prefix("ref:").map(|r| r.trim().to_owned()))
-        .and_then(|rel| file_sig(&common_dir.join(&rel)).or_else(|| file_sig(&git_dir.join(&rel))));
-    RepoMetaStamp {
-        index_sig: file_sig(&git_dir.join("index")),
+    let head_sig = file_sig(&head_path)?;
+    let head_text = match fs::read_to_string(&head_path) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(fs_err(FsOp::ReadStateFile, &head_path)(e)),
+    };
+    let head_ref = head_text
+        .as_deref()
+        .and_then(|s| s.trim().strip_prefix("ref:").map(|r| r.trim().to_owned()));
+    // A symbolic HEAD's branch lives in the common dir, or (per-worktree refs) in the git dir.
+    let head_ref_sig = match head_ref {
+        Some(rel) => match file_sig(&common_dir.join(&rel))? {
+            Some(sig) => Some(sig),
+            None => file_sig(&git_dir.join(&rel))?,
+        },
+        None => None,
+    };
+    let bgit_refs_sig = match bgit_dir {
+        Some(b) => file_sig(&b.join("refs.bgref"))?,
+        None => None,
+    };
+    Ok(RepoMetaStamp {
+        index_sig: file_sig(&git_dir.join("index"))?,
         head_sig,
         head_ref_sig,
-        packed_refs_sig: file_sig(&common_dir.join("packed-refs")),
-        logs_head_sig: file_sig(&git_dir.join("logs/HEAD")),
-        bgit_refs_sig: bgit_dir.and_then(|b| file_sig(&b.join("refs.bgref"))),
-        merge_head_sig: file_sig(&git_dir.join("MERGE_HEAD")),
-        rebase_merge_sig: file_sig(&git_dir.join("rebase-merge")),
-        rebase_apply_sig: file_sig(&git_dir.join("rebase-apply")),
-        cherry_pick_sig: file_sig(&git_dir.join("CHERRY_PICK_HEAD")),
-        revert_sig: file_sig(&git_dir.join("REVERT_HEAD")),
-        stash_log_sig: file_sig(&common_dir.join("logs/refs/stash")),
-    }
+        packed_refs_sig: file_sig(&common_dir.join("packed-refs"))?,
+        logs_head_sig: file_sig(&git_dir.join("logs/HEAD"))?,
+        bgit_refs_sig,
+        merge_head_sig: file_sig(&git_dir.join("MERGE_HEAD"))?,
+        rebase_merge_sig: file_sig(&git_dir.join("rebase-merge"))?,
+        rebase_apply_sig: file_sig(&git_dir.join("rebase-apply"))?,
+        cherry_pick_sig: file_sig(&git_dir.join("CHERRY_PICK_HEAD"))?,
+        revert_sig: file_sig(&git_dir.join("REVERT_HEAD"))?,
+        stash_log_sig: file_sig(&common_dir.join("logs/refs/stash"))?,
+    })
 }
 
 /// Owned snapshot of `PromptStatus<'a>` stored inside `RepoMonitor` across arena lifetimes.
@@ -381,6 +406,8 @@ impl Drop for RepoMonitor {
             self.driver.submit(&mut effects);
             let mut out = Vec::new();
             let until = Deadline::at(self.driver.now() + Duration::from_millis(50));
+            // Teardown: the driver closes its kernel handles when dropped right after, so a
+            // late or missing Unwatch completion changes nothing.
             let _ = self.driver.poll(&mut out, until);
             self.alive = false;
         }
@@ -587,52 +614,61 @@ impl RepoMonitor {
     }
 }
 
-fn canonical_root(repo_root: &Path) -> PathBuf {
-    fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf())
+fn canonical_root(repo_root: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(repo_root).map_err(fs_err(FsOp::Canonicalize, repo_root))
 }
 
-fn get_watch(repo_root: &Path) -> Option<Arc<Mutex<RepoMonitor>>> {
-    let reg = REGISTRY.get()?;
-    let canon = canonical_root(repo_root);
-    let guard = reg.lock().ok()?;
-    guard.watches.get(&canon).cloned()
+/// Locks a monitor mutex; a lock poisoned by a panicking holder is an error naming the lock.
+fn lock_named<T>(m: &Mutex<T>, lock: MonitorLock) -> io::Result<MutexGuard<'_, T>> {
+    m.lock().map_err(|_| BgitError::MonitorLockPoisoned { lock }.into())
+}
+
+/// The monitor for `repo_root`. `Ok(None)` means no monitor was started for it (one-shot CLI
+/// runs never start one): the designed answer then is the full scan, chosen by the caller up
+/// front. Every other `None` below (`Ok(None)` from a `try_*`) is likewise a stated "the
+/// monitor cannot answer this", never a swallowed error.
+fn get_watch(repo_root: &Path) -> io::Result<Option<Arc<Mutex<RepoMonitor>>>> {
+    let Some(reg) = REGISTRY.get() else {
+        return Ok(None);
+    };
+    let canon = canonical_root(repo_root)?;
+    let guard = lock_named(reg, MonitorLock::Registry)?;
+    Ok(guard.watches.get(&canon).cloned())
 }
 
 /// Ensures an in-process FSEvents / kernel journal monitor is running for `repo_root`.
 ///
-/// Safe to call repeatedly (O(1) hash lookup once started). Returns `true` if the monitor is
-/// active for this repository.
-pub(crate) fn ensure_watching(repo_root: &Path) -> bool {
-    let canon = canonical_root(repo_root);
+/// Safe to call repeatedly (O(1) hash lookup once started). A monitor that cannot be started
+/// (the kernel journal refused or timed out) is an error, not a silent "not watching".
+pub(crate) fn ensure_watching(repo_root: &Path) -> io::Result<()> {
+    let canon = canonical_root(repo_root)?;
     let reg = REGISTRY.get_or_init(|| Mutex::new(WatchRegistry::default()));
     {
-        let Ok(guard) = reg.lock() else {
-            return false;
-        };
+        let guard = lock_named(reg, MonitorLock::Registry)?;
         if let Some(existing) = guard.watches.get(&canon) {
-            if let Ok(mut mon) = existing.lock()
-                && mon.alive
-            {
+            let mut mon = lock_named(existing, MonitorLock::Repo)?;
+            if mon.alive {
                 mon.last_used = Instant::now();
-                return true;
+                return Ok(());
             }
         }
     }
 
-    let Ok(monitor) = RepoMonitor::start(canon.clone()) else {
-        return false;
-    };
+    let monitor = RepoMonitor::start(canon.clone())?;
     let arc = Arc::new(Mutex::new(monitor));
 
-    let Ok(mut guard) = reg.lock() else {
-        return false;
-    };
+    let mut guard = lock_named(reg, MonitorLock::Registry)?;
     if guard.watches.len() >= MAX_WATCHED_REPOS && !guard.watches.contains_key(&canon) {
-        // Evict least-recently-used watch to keep OS handles strictly bounded.
+        // Evict least-recently-used watch to keep OS handles strictly bounded. A watch in use
+        // right now (`WouldBlock`) is not a candidate; a poisoned one is evicted like any other.
         let oldest = guard
             .watches
             .iter()
-            .filter_map(|(k, v)| v.try_lock().ok().map(|m| (k.clone(), m.last_used)))
+            .filter_map(|(k, v)| match v.try_lock() {
+                Ok(m) => Some((k.clone(), m.last_used)),
+                Err(TryLockError::Poisoned(p)) => Some((k.clone(), p.into_inner().last_used)),
+                Err(TryLockError::WouldBlock) => None,
+            })
             .min_by_key(|(_, ts)| *ts)
             .map(|(k, _)| k);
         if let Some(evict) = oldest {
@@ -640,29 +676,33 @@ pub(crate) fn ensure_watching(repo_root: &Path) -> bool {
         }
     }
     guard.watches.insert(canon, arc);
-    true
+    Ok(())
 }
 
 /// Returns whether an in-process FSEvents monitor is currently active for `repo_root`.
-pub(crate) fn is_watching(repo_root: &Path) -> bool {
-    get_watch(repo_root)
-        .and_then(|w| w.lock().ok().map(|m| m.alive))
-        .unwrap_or(false)
+pub(crate) fn is_watching(repo_root: &Path) -> io::Result<bool> {
+    match get_watch(repo_root)? {
+        Some(w) => Ok(lock_named(&w, MonitorLock::Repo)?.alive),
+        None => Ok(false),
+    }
 }
 
 /// Flushes and snapshots the monitor's generation before starting a full scan so any writes that
 /// happen *during* the full scan are preserved in `pending_paths` instead of being lost.
-pub(crate) fn begin_full_scan(repo_root: &Path) -> Option<u64> {
-    let watch = get_watch(repo_root)?;
-    let mut mon = watch.lock().ok()?;
+/// `Ok(None)` when no monitor watches `repo_root`; a failed flush is an error.
+pub(crate) fn begin_full_scan(repo_root: &Path) -> io::Result<Option<u64>> {
+    let Some(watch) = get_watch(repo_root)? else {
+        return Ok(None);
+    };
+    let mut mon = lock_named(&watch, MonitorLock::Repo)?;
     // With no baseline yet there is nothing a late event could make stale, so the cookie round
     // trip (which a just-started stream can take up to FLUSH_TIMEOUT to answer) is skipped: an
     // event from before the scan heard afterwards only marks its path pending, which costs a
     // re-stat later, never a wrong answer.
     if mon.status_baseline.is_some() {
-        mon.flush().ok()?;
+        mon.flush()?;
     }
-    Some(mon.generation)
+    Ok(Some(mon.generation))
 }
 
 // ============================================================================
@@ -679,30 +719,38 @@ pub(crate) enum DiffFastPath {
 
 /// Attempts an O(dirty) `bgit diff` candidate lookup using the active FSEvents watch.
 ///
-/// Returns `None` when no watch is active, on the first scan before baseline priming, after an
-/// FSEvents overflow, or when the index file changed since the last scan.
+/// Returns `Ok(None)` when no watch is active, on the first scan before baseline priming, after
+/// an FSEvents overflow, when there is no index file, or when the index file changed since the
+/// last scan: each is "the monitor cannot answer", and the caller runs the full scan. A failed
+/// journal flush, index read or poisoned lock is an error.
 pub(crate) fn try_diff_candidates<'a>(
     repo_root: &Path,
     alloc: Alloc<'a>,
-) -> Option<DiffFastPath> {
-    let watch = get_watch(repo_root)?;
-    let mut mon = watch.lock().ok()?;
-    mon.flush().ok()?;
+) -> io::Result<Option<DiffFastPath>> {
+    let Some(watch) = get_watch(repo_root)? else {
+        return Ok(None);
+    };
+    let mut mon = lock_named(&watch, MonitorLock::Repo)?;
+    mon.flush()?;
 
-    let cur_sig = file_sig(&index_path_for(repo_root))?;
+    let Some(cur_sig) = file_sig(&index_path_for(repo_root))? else {
+        return Ok(None);
+    };
     let candidates: Vec<String> = {
-        let base = mon.diff_baseline.as_mut()?;
+        let Some(base) = mon.diff_baseline.as_mut() else {
+            return Ok(None);
+        };
         if base.needs_full || base.index_sig != cur_sig {
-            return None;
+            return Ok(None);
         }
         if base.known_dirty.is_empty() && base.pending_paths.is_empty() {
-            return Some(DiffFastPath::Clean);
+            return Ok(Some(DiffFastPath::Clean));
         }
-        let pending = std::mem::take(&mut base.pending_paths);
+        let pending = core::mem::take(&mut base.pending_paths);
         base.known_dirty.union(&pending).cloned().collect()
     };
 
-    let idx = mon.index_for_sig(cur_sig, alloc).ok()?;
+    let idx = mon.index_for_sig(cur_sig, alloc)?;
     let mut entries = Vec::with_capacity(candidates.len());
     for p in &candidates {
         if let Some(e) = idx.get(p) {
@@ -711,43 +759,41 @@ pub(crate) fn try_diff_candidates<'a>(
     }
     if entries.is_empty() {
         // Every FSEvents path was untracked (not in index) — working tree vs index is clean!
-        return Some(DiffFastPath::Clean);
+        return Ok(Some(DiffFastPath::Clean));
     }
-    Some(DiffFastPath::Candidates(entries))
+    Ok(Some(DiffFastPath::Candidates(entries)))
 }
 
 /// Updates `known_dirty` after checking the candidate paths returned by [`try_diff_candidates`],
 /// preserving any new FSEvents that arrived concurrently (zero extra cookie flush!).
-pub(crate) fn update_diff_known_dirty(repo_root: &Path, dirty_paths: BTreeSet<String>) {
-    let Some(watch) = get_watch(repo_root) else {
-        return;
+pub(crate) fn update_diff_known_dirty(repo_root: &Path, dirty_paths: BTreeSet<String>) -> io::Result<()> {
+    let Some(watch) = get_watch(repo_root)? else {
+        return Ok(());
     };
-    let Ok(mut mon) = watch.lock() else {
-        return;
-    };
+    let mut mon = lock_named(&watch, MonitorLock::Repo)?;
     mon.drain_ready();
     if let Some(base) = mon.diff_baseline.as_mut()
         && !base.needs_full
     {
         base.known_dirty = dirty_paths;
     }
+    Ok(())
 }
 
-/// Records the exact set of dirty tracked worktree paths after a full `bgit diff` scan.
+/// Records the exact set of dirty tracked worktree paths after a full `bgit diff` scan. With no
+/// monitor, or no index file to sign the baseline with, there is no baseline to record.
 pub(crate) fn record_diff_baseline(
     repo_root: &Path,
     dirty_paths: BTreeSet<String>,
     start_gen: Option<u64>,
-) {
-    let Some(watch) = get_watch(repo_root) else {
-        return;
+) -> io::Result<()> {
+    let Some(watch) = get_watch(repo_root)? else {
+        return Ok(());
     };
-    let Some(sig) = file_sig(&index_path_for(repo_root)) else {
-        return;
+    let Some(sig) = file_sig(&index_path_for(repo_root))? else {
+        return Ok(());
     };
-    let Ok(mut mon) = watch.lock() else {
-        return;
-    };
+    let mut mon = lock_named(&watch, MonitorLock::Repo)?;
     mon.drain_ready();
     // If new FSEvents arrived while the scan was in progress, preserve them as pending.
     let concurrent_pending = match (&mon.diff_baseline, start_gen) {
@@ -760,12 +806,16 @@ pub(crate) fn record_diff_baseline(
         pending_paths: concurrent_pending,
         needs_full: false,
     });
+    Ok(())
 }
 
 // ============================================================================
 // O(dirty) `bgit status`
 // ============================================================================
 
+/// Whether the index's stat data still matches the file. `false` only sends the caller on to
+/// hash the content (which reports its own errors), so a failed stat here can never produce a
+/// wrong status.
 fn index_entry_stat_clean(repo_root: &Path, e: &WritableIndexEntry) -> bool {
     if e.mtime_sec == 0 && e.file_size == 0 {
         return false;
@@ -783,35 +833,45 @@ fn index_entry_stat_clean(repo_root: &Path, e: &WritableIndexEntry) -> bool {
 }
 
 /// Evaluates the worktree-vs-index `FileStatus` for one tracked index entry.
-fn check_tracked_worktree_status(repo_root: &Path, e: &WritableIndexEntry) -> FileStatus {
+/// A file that is gone is `Deleted`; one that exists but cannot be read is an error naming it
+/// (it used to be reported as `Deleted`).
+fn check_tracked_worktree_status(repo_root: &Path, e: &WritableIndexEntry) -> io::Result<FileStatus> {
     let full = repo_root.join(&e.path);
-    let Ok(meta) = fs::symlink_metadata(&full) else {
-        return FileStatus::Deleted;
+    let gone_or_err = |err: io::Error| -> io::Result<FileStatus> {
+        if err.kind() == io::ErrorKind::NotFound {
+            Ok(FileStatus::Deleted)
+        } else {
+            Err(fs_err(FsOp::ReadWorktreeFile, &full)(err))
+        }
+    };
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(err) => return gone_or_err(err),
     };
     let is_link = meta.file_type().is_symlink();
     let expected_link = (e.mode & 0o170000) == 0o120000;
     if meta.is_dir() || is_link != expected_link {
-        return FileStatus::TypeChanged;
+        return Ok(FileStatus::TypeChanged);
     }
     if index_entry_stat_clean(repo_root, e) {
-        return FileStatus::Unmodified;
+        return Ok(FileStatus::Unmodified);
     }
     let bytes = if is_link {
         match fs::read_link(&full) {
             Ok(t) => t.as_os_str().as_encoded_bytes().to_vec(),
-            Err(_) => return FileStatus::Deleted,
+            Err(err) => return gone_or_err(err),
         }
     } else {
         match fs::read(&full) {
             Ok(b) => b,
-            Err(_) => return FileStatus::Deleted,
+            Err(err) => return gone_or_err(err),
         }
     };
-    if Oid::of(ObjectKind::Blob, &bytes) == e.oid {
+    Ok(if Oid::of(ObjectKind::Blob, &bytes) == e.oid {
         FileStatus::Unmodified
     } else {
         FileStatus::Modified
-    }
+    })
 }
 
 /// Attempts an O(dirty) `bgit status` lookup using the active FSEvents watch.
@@ -819,7 +879,10 @@ fn check_tracked_worktree_status(repo_root: &Path, e: &WritableIndexEntry) -> Fi
 /// - Case A (0 worktree events, unchanged `.git` metadata): returns cached snapshot in ~0.5 ms!
 /// - Case B (1..=64 touched paths, all tracked files in `.git/index`, `Detail::Full` baseline):
 ///   stats/hashes ONLY those `K` files, patches the cached snapshot in O(K), and returns in ~1 ms!
-/// - Otherwise returns `None` so the caller runs the full multi-core `StatusMachine` scan.
+/// - Otherwise returns `Ok(None)` (no monitor, no baseline, changed `.git` metadata, options the
+///   baseline cannot answer, an untracked or unmerged path) so the caller runs the full
+///   multi-core `StatusMachine` scan. A failed flush, stat, index read or poisoned lock is an
+///   error.
 pub(crate) fn try_cached_status<'a>(
     repo_root: &Path,
     git_dir: &Path,
@@ -827,21 +890,27 @@ pub(crate) fn try_cached_status<'a>(
     bgit_dir: Option<&Path>,
     opts: StatusOpts,
     alloc: Alloc<'a>,
-) -> Option<PromptStatus<'a>> {
-    let watch = get_watch(repo_root)?;
-    let mut mon = watch.lock().ok()?;
+) -> io::Result<Option<PromptStatus<'a>>> {
+    let Some(watch) = get_watch(repo_root)? else {
+        return Ok(None);
+    };
+    let mut mon = lock_named(&watch, MonitorLock::Repo)?;
     // No snapshot to answer from: the caller scans fully, so don't wait on the cookie first.
-    mon.status_baseline.as_ref()?;
-    mon.flush().ok()?;
+    if mon.status_baseline.is_none() {
+        return Ok(None);
+    }
+    mon.flush()?;
 
-    let cur_stamp = compute_meta_stamp(git_dir, common_dir, bgit_dir);
+    let cur_stamp = compute_meta_stamp(git_dir, common_dir, bgit_dir)?;
     let want_key = StatusOptsKey::from(opts);
 
     // First check whether the baseline is valid and compatible with `opts`.
     let (pending, can_patch_incremental) = {
-        let base = mon.status_baseline.as_ref()?;
+        let Some(base) = mon.status_baseline.as_ref() else {
+            return Ok(None);
+        };
         if base.needs_full || base.meta_stamp != cur_stamp {
-            return None;
+            return Ok(None);
         }
         let detail_ok = base.opts.detail == want_key.detail
             || (base.opts.detail == Detail::Full && want_key.detail != Detail::Full);
@@ -851,10 +920,10 @@ pub(crate) fn try_cached_status<'a>(
             || base.opts.tag != want_key.tag
             || base.opts.short_oid_len != want_key.short_oid_len
         {
-            return None;
+            return Ok(None);
         }
         if base.pending_paths.is_empty() {
-            return Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc));
+            return Ok(Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc)));
         }
         let can_inc = base.opts.detail == Detail::Full
             && base.pending_paths.len() <= MAX_INCREMENTAL_PATHS
@@ -863,40 +932,42 @@ pub(crate) fn try_cached_status<'a>(
     };
 
     if !can_patch_incremental {
-        return None;
+        return Ok(None);
     }
 
     // Case B: verify every touched path is a known tracked file in `.git/index` (not a new
     // untracked file or directory). If any path is untracked or a directory, do a full scan so
     // `.gitignore` rules are evaluated with 100% fidelity.
-    let index_sig = cur_stamp.index_sig?;
+    let Some(index_sig) = cur_stamp.index_sig else {
+        return Ok(None);
+    };
     let root = mon.root.clone();
     let updates: Vec<(String, FileStatus)> = {
-        let idx = mon.index_for_sig(index_sig, alloc).ok()?;
+        let idx = mon.index_for_sig(index_sig, alloc)?;
         let mut ups = Vec::with_capacity(pending.len());
         for p in &pending {
             let Some(entry) = idx.get(p) else {
-                // Newly created untracked file or directory -> fall through to full scan.
-                return None;
+                // Newly created untracked file or directory -> full scan.
+                return Ok(None);
             };
             // Reject newly created directories replacing a file (could contain untracked children).
-            if let Ok(m) = fs::symlink_metadata(root.join(p))
-                && m.is_dir()
-            {
-                return None;
+            if file_is_dir(&root.join(p))? {
+                return Ok(None);
             }
-            let st = check_tracked_worktree_status(&root, entry);
+            let st = check_tracked_worktree_status(&root, entry)?;
             ups.push((p.clone(), st));
         }
         ups
     };
 
-    let base = mon.status_baseline.as_mut()?;
+    let Some(base) = mon.status_baseline.as_mut() else {
+        return Ok(None);
+    };
     for (path, new_wt) in updates {
         if let Some(pos) = base.snapshot.entries.iter().position(|e| e.path == path) {
             let entry = &mut base.snapshot.entries[pos];
             if entry.unmerged {
-                return None;
+                return Ok(None);
             }
             entry.worktree = new_wt;
             if entry.index == FileStatus::Unmodified && entry.worktree == FileStatus::Unmodified {
@@ -922,7 +993,16 @@ pub(crate) fn try_cached_status<'a>(
     base.snapshot.recompute_summaries();
     base.pending_paths.clear();
 
-    Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc))
+    Ok(Some(base.snapshot.materialize(opts.detail == Detail::Full, alloc)))
+}
+
+/// Whether `path` is a directory now; a path that is gone is not.
+fn file_is_dir(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(m.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(fs_err(FsOp::ReadWorktreeFile, path)(e)),
+    }
 }
 
 /// Records a freshly computed `PromptStatus` snapshot into the active FSEvents monitor.
@@ -934,15 +1014,13 @@ pub(crate) fn record_status_baseline(
     opts: StatusOpts,
     status: &PromptStatus<'_>,
     start_gen: Option<u64>,
-) {
-    let Some(watch) = get_watch(repo_root) else {
-        return;
+) -> io::Result<()> {
+    let Some(watch) = get_watch(repo_root)? else {
+        return Ok(());
     };
-    let Ok(mut mon) = watch.lock() else {
-        return;
-    };
+    let mut mon = lock_named(&watch, MonitorLock::Repo)?;
     mon.drain_ready();
-    let meta_stamp = compute_meta_stamp(git_dir, common_dir, bgit_dir);
+    let meta_stamp = compute_meta_stamp(git_dir, common_dir, bgit_dir)?;
     // Changes heard while the scan ran may be missing from `status`. With an earlier baseline
     // they were recorded as its pending paths; without one they were heard by nothing, so the
     // new baseline is not trusted and the next status scans fully.
@@ -958,6 +1036,7 @@ pub(crate) fn record_status_baseline(
         pending_paths: concurrent_pending,
         needs_full,
     });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -979,5 +1058,43 @@ mod tests {
         assert_eq!(strip_watch_leaf("repo", leaf), None);
         assert_eq!(strip_watch_leaf("other/a.txt", leaf), None);
         assert!(named_watch_target(Path::new("/")).is_err());
+    }
+
+    /// Class: "the monitor could not answer" is decided up front (`Ok(None)` only when no monitor
+    /// or no state exists); a broken lock or an unreadable `.git` file is an error, not a quiet
+    /// full scan. Removing the cause (no poison, a readable file) removes the error.
+    #[test]
+    fn monitor_failures_are_errors_and_absence_is_none() {
+        use std::sync::Mutex;
+
+        use super::{MonitorLock, file_sig, lock_named};
+        use crate::error::{BgitError, bgit_error};
+
+        let healthy = Mutex::new(0u8);
+        assert!(lock_named(&healthy, MonitorLock::Repo).is_ok());
+        let poisoned = Mutex::new(0u8);
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = poisoned.lock().unwrap();
+                panic!("poison the repo lock");
+            })
+            .join()
+        });
+        let err = lock_named(&poisoned, MonitorLock::Repo).unwrap_err();
+        assert!(matches!(
+            bgit_error(&err),
+            Some(BgitError::MonitorLockPoisoned { lock: MonitorLock::Repo })
+        ));
+
+        let dir = std::env::temp_dir().join(format!("bgit-fsmon-sig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Absent: a state, not a failure.
+        assert!(file_sig(&dir.join("MERGE_HEAD")).unwrap().is_none());
+        std::fs::write(dir.join("MERGE_HEAD"), b"x").unwrap();
+        assert!(file_sig(&dir.join("MERGE_HEAD")).unwrap().is_some());
+        // A path through a regular file cannot be stat'ed (ENOTDIR): an error, not "absent".
+        let err = file_sig(&dir.join("MERGE_HEAD").join("child")).unwrap_err();
+        assert!(matches!(bgit_error(&err), Some(BgitError::Fs { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

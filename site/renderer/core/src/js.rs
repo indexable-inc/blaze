@@ -90,7 +90,10 @@ pub fn encode_uri_component(s: &str) -> String {
         if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let [high, low] = blaze_hex::byte_upper(b);
+            out.push('%');
+            out.push(char::from(high));
+            out.push(char::from(low));
         }
     }
     out

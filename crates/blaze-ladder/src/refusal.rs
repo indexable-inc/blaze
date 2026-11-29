@@ -1,6 +1,6 @@
 //! What `blaze run` takes in and what it refuses with: the program's files ([`SourceFile`]),
 //! a refusal as a finding ([`Refusal`] under a [`RefusalRule`]), and the plain Rust words for
-//! each syntax node a refusal names ([`syntax_name`]). The front end ([`crate::front`]) makes
+//! each syntax node a refusal names ([`syntax_name`]). The front end ([`crate::front2`]) makes
 //! the refusals; blaze-cli's findings path and the runner read the same ones (one home).
 
 use std::alloc::Global;

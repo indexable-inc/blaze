@@ -1,20 +1,23 @@
 //! Terminal queries (cursor position, device attributes, colours, ...) are answered by the daemon
 //! from its own emulator and stripped from the output stream. That way agents started with no
 //! client attached don't hang waiting for a reply, and attached terminals never answer twice.
+#![blaze::sans_io]
 
-pub struct Filtered {
+use blaze_own::{Alloc, AllocFailure, Vec};
+
+pub struct Filtered<'a> {
     /// Output with queries removed, to broadcast to clients.
-    pub out: Vec<u8>,
+    pub out: Vec<u8, Alloc<'a>>,
     /// Replies to write back to the PTY.
-    pub replies: Vec<u8>,
+    pub replies: Vec<u8, Alloc<'a>>,
 }
 
 /// Feed `chunk` through the emulator, splitting at each recognised query so it is answered with the cursor exactly
-/// where the app asked. libghostty answers each query itself (configured in harness-vt to give the replies the daemon
+/// where the app asked. blaze-vt answers each query itself (configured in harness-vt to give the replies the daemon
 /// always gave); anything it would answer that is not stripped here is left to the attached client, as before.
-pub fn filter(chunk: &[u8], term: &mut harness_vt::Term) -> Filtered {
-    let mut out = Vec::with_capacity(chunk.len());
-    let mut replies = Vec::new();
+pub fn filter<'a>(chunk: &[u8], term: &mut harness_vt::Term, alloc: Alloc<'a>) -> Result<Filtered<'a>, AllocFailure> {
+    let mut out = Vec::try_with_capacity_in(chunk.len(), alloc)?;
+    let mut replies = Vec::new_in(alloc);
     let mut start = 0;
     let mut i = 0;
     while i < chunk.len() {
@@ -22,12 +25,12 @@ pub fn filter(chunk: &[u8], term: &mut harness_vt::Term) -> Filtered {
             if let Some(len) = query_len(&chunk[i..]) {
                 let seg = &chunk[start..i];
                 term.feed(seg);
-                out.extend_from_slice(seg);
+                out.try_extend_from_slice(seg)?;
                 let q = &chunk[i..i + len];
                 let r = term.query(q);
                 // No kitty keyboard protocol: clients send legacy keys, so apps must fall back (after the DA1 reply).
                 if q != b"\x1b[?u" {
-                    replies.extend(r);
+                    replies.try_extend_from_slice(&r)?;
                 }
                 i += len;
                 start = i;
@@ -38,8 +41,8 @@ pub fn filter(chunk: &[u8], term: &mut harness_vt::Term) -> Filtered {
     }
     let seg = &chunk[start..];
     term.feed(seg);
-    out.extend_from_slice(seg);
-    Filtered { out, replies }
+    out.try_extend_from_slice(seg)?;
+    Ok(Filtered { out, replies })
 }
 
 const FIXED: &[&[u8]] = &[

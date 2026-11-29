@@ -374,7 +374,7 @@ fn round(v: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec::Vec;
+    use alloc::vec::Vec;
 
     fn test_size() -> Size {
         Size {
@@ -580,7 +580,7 @@ mod tests {
                 &opts(MouseEvents::Any, MouseFormat::Sgr),
                 &mut last,
             );
-            assert_eq!(out, std::format!("\x1B[<{code};1;1M").as_bytes());
+            assert_eq!(out, alloc::format!("\x1B[<{code};1;1M").as_bytes());
         }
     }
 

@@ -44,10 +44,18 @@ pub const STD_NOT_BSTD: u16 = 49;
 /// The workspace's lock, at its root.
 const LOCK: &str = "Cargo.lock";
 
-/// 5: includes the workspace `[workspace.metadata.blaze] std` policy flag (`require_bstd`) for
-/// the member (rule 21); 4: a member's units list the units of each workspace member it depends
-/// on (`member_units`).
-const UNITS_OUT_DOMAIN: &str = "blaze-cli units out 5";
+/// 8: a member named in `std-vendored-upstream` meets the gate as [`StdMet::VendoredUpstream`];
+/// 7: any Rust-edition library is decided by its root marks ([`StdMet::CoreOnly`] beside
+/// [`StdMet::BelowBstd`]), and a shipped `blaze::std_use` hatch in the root refuses it;
+/// 6: the member's [`StdGate`] (why it meets `[workspace.metadata.blaze] std = "bstd"`, or that
+/// it does not) in place of the bare policy flag, a crate below bstd its own answer (rule 21);
+/// 5: includes the workspace `std` policy flag for the member; 4: a member's units list the
+/// units of each workspace member it depends on (`member_units`).
+const UNITS_OUT_DOMAIN: &str = "blaze-cli units out 8";
+/// The package name of bstd: a workspace member of this name is the crate whose own dependency
+/// closure is "below bstd" ([`below_bstd`]). The spelling graph.rs `toolchain_line` knows bstd's
+/// package by.
+const BSTD_PACKAGE: &str = "blaze-std";
 const MEMBER_SOURCE_DOMAIN: &str = "blaze-cli member source 1";
 /// Passes the layout may ask for: the depth of its search (root, globs, path dependencies,
 /// target directories), far under this on any workspace (rule 18).
@@ -199,11 +207,29 @@ pub fn lay<'f, 'l>(
             listed.extend(units.members.iter().map(|_| None));
             let mut made_of: Vec<Option<Made<'f>>, &Frame> = Vec::with_capacity_in(units.members.len(), frame);
             made_of.extend(units.members.iter().map(|_| None));
+            let below = below_bstd(&units.members, frame);
             for k in deps_first(&units.members, frame).iter().copied() {
                 let member = &units.members[k];
                 let id = member.manifest.0 as usize;
-                let require_bstd = std_policy.requires_bstd(member.name.as_str());
-                let made = member_units(Name::manifest(paths.text(id).as_bytes()), member, texts.text(id), toolchain, require_bstd, (&units.members[..], &listed[..]), frame);
+                let gate = match std_look(&std_policy, member, below[k]) {
+                    StdLook::Decided(gate) => gate,
+                    // A Rust-edition library off the list: its root's inner attributes decide.
+                    // The root is one of the layout's reads (a row), so an edit to it moves the
+                    // units' source and this record is made again (rule 21): the cost is a
+                    // re-lay on an edit to such a root. Only these roots are read here, every
+                    // other file is the walk's.
+                    StdLook::Root { root: lib_root, below } => {
+                        let mut text = Bytes::new_in(frame, "the library root of a crate that meets the std gate by its root marks");
+                        match sweep::read_manifest(&cx, root, stamps, lib_root, rows, &mut text)? {
+                            false => StdGate::RootUnread(RootUnread::Absent),
+                            true => match core::str::from_utf8(text.as_slice()) {
+                                Ok(text) => root_marks_gate(text, below),
+                                Err(_) => StdGate::RootUnread(RootUnread::NotUtf8),
+                            },
+                        }
+                    }
+                };
+                let made = member_units(Name::manifest(paths.text(id).as_bytes()), member, texts.text(id), toolchain, gate, (&units.members[..], &listed[..]), frame);
                 listed[k] = Some((made.name, member_source(&made)));
                 made_of[k] = Some(made);
             }
@@ -520,6 +546,93 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
     rows: &mut Rows<'_>,
     frame: &'f Frame,
 ) -> Result<Vec<(ContentId, ContentId), &'f Frame>, CliError> {
+    let roots = proc_macros.map(|(package, version)| ClosureRoot { subject: crate::macros::subject_of(package, version), package, version, own: OwnDir::In });
+    let walked = closure_digests(cx, root, stamps, roots, lock, checkout_dirs, standing_followed, rows, frame)?;
+    let mut digests: Vec<(ContentId, ContentId), &'f Frame> = Vec::with_capacity_in(walked.len(), frame);
+    digests.extend(walked.iter().map(|one| (one.subject, one.digest)));
+    Ok(digests)
+}
+
+/// The lock-closure files digest of each build-script module (`modules`: subject, the script's
+/// package and version), as [`emit_proc_macro_lock_files`] digests a proc macro's: every checkout
+/// path package the script's package reaches in `Cargo.lock`, ITS OWN DIRECTORY LEFT OUT (its
+/// build script's files are in the units source, units.rs `lay`, and its library's files are no
+/// input of its build script; blaze-proc-macro script_unit.rs `script_deps_digest` leaves the
+/// root out too), read as post-graph rows. The content a module lookup compiles from that the
+/// graph's key does not cover: folded into the lookup's source (names.rs
+/// `script_module_source`), never into the crate list (rule 21). A package with no lock entry is
+/// the typed refusal [`crate::names::ScriptClosure::NoLockEntry`] (rule 3: no empty closure in
+/// its place). Sorted by subject, in `heap` (the names' own).
+#[expect(clippy::too_many_arguments, reason = "post-graph sweep handles, the modules, lock, checkout dirs, standing rows and the names' heap")]
+pub(crate) fn script_closure_digests<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    stamps: &impl Stamps,
+    modules: impl Iterator<Item = (ContentId, &'static str, &'static str)>,
+    lock: &blaze_manifest::lock::Lock<'_>,
+    checkout_dirs: &[crate::graph::CheckoutDir],
+    standing_followed: Option<&crate::sweep::Followed<'_>>,
+    rows: &mut Rows<'_>,
+    frame: &'f Frame,
+    heap: Alloc<'static>,
+) -> Result<Result<blaze_own::Vec<(ContentId, ContentId), Alloc<'static>>, crate::names::ScriptClosure>, CliError> {
+    let roots = modules.map(|(subject, package, version)| ClosureRoot { subject, package, version, own: OwnDir::Out });
+    let walked = closure_digests(cx, root, stamps, roots, lock, checkout_dirs, standing_followed, rows, frame)?;
+    let mut digests = blaze_own::Vec::with_capacity_in(walked.len(), heap);
+    for one in walked.iter() {
+        if !one.locked {
+            return Ok(Err(crate::names::ScriptClosure::NoLockEntry { package: one.package, version: one.version }));
+        }
+        digests.push((one.subject, one.digest));
+    }
+    Ok(Ok(digests))
+}
+
+/// One root of a lock walk ([`closure_digests`]): the module's subject and its package.
+#[derive(Clone, Copy)]
+struct ClosureRoot<'a> {
+    subject: ContentId,
+    package: &'a str,
+    version: &'a str,
+    own: OwnDir,
+}
+
+/// Whether a walk's root package's own directory is in its closure: a proc macro's is (its
+/// crate's files are what the module compiles), a build script's is not (its script's files are
+/// in the units source and its library is no input of it).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnDir {
+    In,
+    Out,
+}
+
+/// What one walk found: its root, whether the lock holds its package (`false`: no closure was
+/// walked, and `digest` is of no directory), and the digest of its closure's rows.
+struct Walked<'a> {
+    subject: ContentId,
+    package: &'a str,
+    version: &'a str,
+    locked: bool,
+    digest: ContentId,
+}
+
+/// The one lock walk of [`emit_proc_macro_lock_files`] and [`script_closure_digests`] (rule 30):
+/// for each root (first of a subject), the checkout path packages it reaches in `lock`; each such
+/// directory's rows read once (copied from `standing_followed` when it stood), tagged
+/// [`sweep::POST_GRAPH_MACRO`]; each root's digest of its directories' `MacroFiles` rows.
+/// Sorted by subject.
+#[expect(clippy::too_many_arguments, reason = "post-graph sweep handles, the roots, lock, checkout dirs and standing rows")]
+fn closure_digests<'a, 'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    stamps: &impl Stamps,
+    roots: impl Iterator<Item = ClosureRoot<'a>>,
+    lock: &blaze_manifest::lock::Lock<'_>,
+    checkout_dirs: &[crate::graph::CheckoutDir],
+    standing_followed: Option<&crate::sweep::Followed<'_>>,
+    rows: &mut Rows<'_>,
+    frame: &'f Frame,
+) -> Result<Vec<Walked<'a>, &'f Frame>, CliError> {
     let pkg_count = lock.packages.len();
     let mut dir_of_lock: Vec<Option<&str>, &Frame> = Vec::with_capacity_in(pkg_count, frame);
     dir_of_lock.resize(pkg_count, None);
@@ -535,9 +648,9 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
     let mut ver_buf = blaze_own::String::new_in(frame);
     let mut seen_subjects: blaze_own::BTreeSet<ContentId, &Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut needed_dirs: blaze_own::BTreeSet<&str, &Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut per_macro: Vec<(ContentId, Vec<&str, &Frame>), &Frame> = Vec::new_in(frame);
-    for (pkg_name, pkg_version) in proc_macros {
-        let subject = crate::macros::subject_of(pkg_name, pkg_version);
+    let mut per_macro: Vec<(ClosureRoot<'a>, bool, Vec<&str, &Frame>), &Frame> = Vec::new_in(frame);
+    for one in roots {
+        let ClosureRoot { subject, package: pkg_name, version: pkg_version, own } = one;
         if !seen_subjects.insert(subject) {
             continue;
         }
@@ -561,7 +674,8 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
                 lock_stack.push(root_id);
             }
             while let Some(id) = lock_stack.pop() {
-                if let Some(Some(dir)) = dir_of_lock.get(id.index()) {
+                let kept = own == OwnDir::In || id != root_id;
+                if kept && let Some(Some(dir)) = dir_of_lock.get(id.index()) {
                     closure_dirs.push(dir);
                     needed_dirs.insert(dir);
                 }
@@ -579,7 +693,7 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
             closure_dirs.sort_unstable();
             closure_dirs.dedup();
         }
-        per_macro.push((subject, closure_dirs));
+        per_macro.push((one, found.is_some(), closure_dirs));
     }
     let mut missing_dirs: Vec<&str, &Frame> = Vec::new_in(frame);
     for &dir in needed_dirs.iter() {
@@ -595,11 +709,11 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
         }
     }
     let present = crate::macro_files::present_macro_files(rows, frame);
-    let mut digests: Vec<(ContentId, ContentId), &'f Frame> = Vec::with_capacity_in(per_macro.len(), frame);
-    for (subject, closure_dirs) in per_macro.iter() {
-        digests.push((*subject, crate::macro_files::closure_digest(&present, closure_dirs)));
+    let mut digests: Vec<Walked<'a>, &'f Frame> = Vec::with_capacity_in(per_macro.len(), frame);
+    for (one, locked, closure_dirs) in per_macro.iter() {
+        digests.push(Walked { subject: one.subject, package: one.package, version: one.version, locked: *locked, digest: crate::macro_files::closure_digest(&present, closure_dirs) });
     }
-    digests.sort_unstable_by_key(|(subject, _)| *subject);
+    digests.sort_unstable_by_key(|one| one.subject);
     Ok(digests)
 }
 
@@ -707,22 +821,207 @@ fn deps_first<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Vec<usize
 
 /// Workspace-level standard library policy read from `[workspace.metadata.blaze]` in the root
 /// `Cargo.toml`:
-/// - `std = "bstd"` requires every internal workspace member (except pure proc-macro crates and
-///   members named in `std-allow-rust`) to use a blaze edition (`std` is `bstd`).
+/// - `std = "bstd"` requires every internal workspace member to have bstd as its `std`, or a
+///   reason it need not ([`StdMet`]: a pure proc-macro crate, a library whose root marks say it
+///   is core-only (below bstd or not), a member named in `std-vendored-upstream`, or one named in
+///   `std-allow-rust`).
 /// - `std = "rust"` (or absent) preserves ordinary Rust workspaces.
 struct StdPolicy<'f> {
     require_bstd: bool,
     allow_rust: Vec<&'f str, &'f Frame>,
+    vendored_upstream: Vec<&'f str, &'f Frame>,
 }
 
 impl<'f> StdPolicy<'f> {
     fn rust(frame: &'f Frame) -> StdPolicy<'f> {
-        StdPolicy { require_bstd: false, allow_rust: Vec::new_in(frame) }
+        StdPolicy { require_bstd: false, allow_rust: Vec::new_in(frame), vendored_upstream: Vec::new_in(frame) }
     }
 
-    fn requires_bstd(&self, member_name: &str) -> bool {
-        self.require_bstd && !self.allow_rust.iter().any(|allowed| *allowed == member_name)
+    fn allows_rust(&self, member_name: &str) -> bool {
+        self.allow_rust.iter().any(|allowed| *allowed == member_name)
     }
+
+    fn vendored_upstream(&self, member_name: &str) -> bool {
+        self.vendored_upstream.iter().any(|vendored| *vendored == member_name)
+    }
+}
+
+/// Why a member meets `[workspace.metadata.blaze] std = "bstd"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StdMet {
+    /// `std = "rust"`, or no `std`: nothing is asked of any member.
+    NotAsked,
+    /// Named in `std-allow-rust` (a list that only shrinks).
+    Allowed,
+    /// Named in `std-vendored-upstream`: a member whose source is upstream's, copied verbatim
+    /// (rustc_abi and rustc_lexer, which harness/toolchain_bump.py re-copies from rust-lang/rust's
+    /// `compiler/` at every toolchain bump). Its std use is upstream's, so a rewrite to core would
+    /// be undone by the next copy: it is not a debt of blaze's and is kept apart from the
+    /// shrinking `std-allow-rust`. A member leaves this list when blaze owns its source (a port,
+    /// which then meets the gate like any other) or upstream's own root is `#![no_std]`.
+    VendoredUpstream,
+    /// A pure proc-macro crate: its targets are host-side units by `blaze-unit-graph::implicit`.
+    ProcMacro,
+    /// A blaze edition: its `std` is bstd.
+    BlazeEdition,
+    /// Below bstd: a library in bstd's own dependency closure ([`below_bstd`]) whose root meets
+    /// [`root_marks_gate`]. A blaze edition would make its `std` name bstd, which depends on it
+    /// (a cycle), so the root marks are its one route off the list.
+    BelowBstd,
+    /// Core-only, anywhere else: a library (not a proc macro, no binary) outside bstd's closure
+    /// whose root meets [`root_marks_gate`]. Its shipped code names no Rust std; its tests may
+    /// still (`#[cfg(test)] extern crate std;`, test files, `tests/`, examples, benches), until
+    /// tests of the blaze edition exist (std.md row S5b), when it moves to the edition.
+    CoreOnly,
+}
+
+/// Why a below-bstd member's library root could not be read ([`StdGate::RootUnread`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootUnread {
+    /// No file is at the path the layout gave.
+    Absent,
+    /// Its bytes are not UTF-8.
+    NotUtf8,
+}
+
+/// What `[workspace.metadata.blaze] std = "bstd"` says of one member: met and why, not met (the
+/// finding [`STD_NOT_BSTD`]), or not decidable because the one fact it needs could not be read
+/// (the finding [`UNREAD`] naming it, rule 3). One byte of the member's units output
+/// ([`StdGate::key`], rule 21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StdGate {
+    Met(StdMet),
+    NotMet,
+    RootUnread(RootUnread),
+}
+
+impl StdGate {
+    /// The gate as one byte, for the units record's output: two gates with one byte are equal.
+    const fn key(self) -> u8 {
+        match self {
+            StdGate::Met(StdMet::NotAsked) => 0,
+            StdGate::Met(StdMet::Allowed) => 1,
+            StdGate::Met(StdMet::ProcMacro) => 2,
+            StdGate::Met(StdMet::BlazeEdition) => 3,
+            StdGate::Met(StdMet::BelowBstd) => 4,
+            StdGate::NotMet => 5,
+            StdGate::RootUnread(RootUnread::Absent) => 6,
+            StdGate::RootUnread(RootUnread::NotUtf8) => 7,
+            StdGate::Met(StdMet::CoreOnly) => 8,
+            StdGate::Met(StdMet::VendoredUpstream) => 9,
+        }
+    }
+}
+
+/// The gate's look from the manifests alone: decided, or a library whose root's text decides
+/// ([`root_marks_gate`]), at the root's checkout-relative path, `below` whether it is in bstd's
+/// closure (which only names the met kind).
+enum StdLook<'m> {
+    Decided(StdGate),
+    Root { root: &'m str, below: bool },
+}
+
+/// What the policy says of `member` from its manifest, `below` whether bstd's own dependency
+/// closure reaches it ([`below_bstd`]). A library on a Rust edition, wherever it sits (bstd
+/// itself too: [`below_bstd`] does not mark it), is decided by its root's marks; it must be a
+/// library and nothing else shipped (no binary: a binary of a Rust edition has Rust's `std`);
+/// its integration tests, examples and benches are its test side, as the lint's test code is.
+fn std_look<'m>(policy: &StdPolicy<'_>, member: &'m layout::Member<'_>, below: bool) -> StdLook<'m> {
+    if !policy.require_bstd {
+        return StdLook::Decided(StdGate::Met(StdMet::NotAsked));
+    }
+    if policy.vendored_upstream(member.name.as_str()) {
+        return StdLook::Decided(StdGate::Met(StdMet::VendoredUpstream));
+    }
+    if policy.allows_rust(member.name.as_str()) {
+        return StdLook::Decided(StdGate::Met(StdMet::Allowed));
+    }
+    let pure_proc_macro = member.lib.as_ref().is_some_and(|lib| lib.proc_macro) && member.bins.is_empty() && member.extras.is_empty();
+    if pure_proc_macro {
+        return StdLook::Decided(StdGate::Met(StdMet::ProcMacro));
+    }
+    if implicit(member.edition, &UnitKind::Lib).std != StdIs::Rust {
+        return StdLook::Decided(StdGate::Met(StdMet::BlazeEdition));
+    }
+    match &member.lib {
+        Some(lib) if !lib.proc_macro && member.bins.is_empty() => StdLook::Root { root: lib.root.as_str(), below },
+        _ => StdLook::Decided(StdGate::NotMet),
+    }
+}
+
+/// The gate of a library from its root's text, `below` whether it is in bstd's closure (the met
+/// kind: [`StdMet::BelowBstd`] or [`StdMet::CoreOnly`]). Met when the root's inner attributes
+/// say `#![no_std]` (not `#![cfg_attr(not(test), no_std)]`) and deny or forbid
+/// `blaze::std_use` (blaze-lint's [`blaze_lint::RootMarks`], the reader the lint stage takes a
+/// file's marks from, lints.rs `marks_of`), and the root opens no named hatch for shipped std
+/// ([`shipped_std_use_allow`]).
+///
+/// What the deny enforces, and where. Two guards, one of the language and one of the lint:
+/// (1) `#![no_std]` at the root leaves `std` and `alloc` out of the crate's extern prelude, so a
+/// `std::`/`alloc::` path in ANY file of the crate does not resolve (a compile error) unless
+/// some shipped item writes `extern crate std;` or `extern crate alloc;`; (2) the deny makes
+/// `Rule::Ambient` (engine.rs `ambient_head`) run at Error, test code exempt (`Rule::exempt`:
+/// `TestBits::ANY`), and it finds such an `extern crate` too. The lint's levels are Rust's,
+/// crate-wide: blaze-lint's `CrateMarks` carries a root's levels to every file of its module
+/// tree (lints.rs `FileIn`, `marks_in`). BUT the lint stage does not hand them on yet: work.rs
+/// `outline_file`, engine_lints.rs and print.rs give each file `FileIn::CrateRoot` (its own
+/// top), because no outline job carries what its declaring file gives it. Until that lands,
+/// guard (2) covers the root file only, and an `extern crate alloc;` in another shipped file
+/// is caught by neither guard here; a text scan of every member this gate admits found none on
+/// 2026-11-27 (140 crates, 1391 module-tree files, 0 shipped `std::`/`alloc::`/`extern crate`).
+fn root_marks_gate(root: &str, below: bool) -> StdGate {
+    let marks = blaze_lint::RootMarks::read(root);
+    match marks.no_std && marks.denies(blaze_lint::Rule::Ambient) && !shipped_std_use_allow(root) {
+        true => StdGate::Met(if below { StdMet::BelowBstd } else { StdMet::CoreOnly }),
+        false => StdGate::NotMet,
+    }
+}
+
+/// Whether the root holds an `allow` or `expect` of `blaze::std_use` that is not test-only: a
+/// named hatch for a shipped std bridge (blaze-own's and blaze-data's `std` feature). A line
+/// behind an opt-in feature is shipped when the workspace turns the feature on, so such a crate
+/// is not std-free and stays on `std-allow-rust`. Test-only means one of the attributes stacked
+/// on the same item, above the hatch, is `#[cfg(test)]` or `#[cfg(all(test, ..))]`. Read by
+/// lines: a hatch is one attribute line, as rustfmt writes it.
+fn shipped_std_use_allow(root: &str) -> bool {
+    // Whether the attributes stacked so far on the coming item say it is test-only.
+    let mut stack_is_test = false;
+    for line in root.lines().map(str::trim_start) {
+        if !line.starts_with("#[") && !line.starts_with("#![") {
+            stack_is_test = false;
+            continue;
+        }
+        let hatch = ["#[allow(", "#[expect(", "#![allow(", "#![expect("].iter().any(|open| line.starts_with(open));
+        if hatch && line.contains("blaze::std_use") && !stack_is_test {
+            return true;
+        }
+        stack_is_test |= line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test");
+    }
+    false
+}
+
+/// Each member, by its index in the layout: whether the dependency closure of bstd's own package
+/// ([`BSTD_PACKAGE`], a workspace member only in a workspace that builds bstd) reaches it, by
+/// [`member_deps`] (normal and build dependencies, an optional one and one under a
+/// `[target.'cfg(..)']` table too: a crate any feature of bstd can reach would close a cycle
+/// under a blaze edition). bstd itself is not below itself. All `false` when no member is bstd.
+fn below_bstd<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Vec<bool, &'f Frame> {
+    let mut below: Vec<bool, &'f Frame> = Vec::with_capacity_in(members.len(), frame);
+    below.extend(members.iter().map(|_| false));
+    let mut stack: Vec<usize, &Frame> = Vec::new_in(frame);
+    stack.extend(members.iter().enumerate().filter(|(_, member)| member.name.as_str() == BSTD_PACKAGE).map(|(at, _)| at));
+    // Bounded: a member is pushed only when it is marked, and marked once.
+    while let Some(at) = stack.pop() {
+        for (to, _) in member_deps(&members[at]) {
+            if let Some(slot) = below.get_mut(to)
+                && !*slot
+            {
+                *slot = true;
+                stack.push(to);
+            }
+        }
+    }
+    below
 }
 
 /// A TOML item's byte range narrowed to `(u32, u32)` for a finding's span.
@@ -730,7 +1029,8 @@ fn span_u32(span: core::ops::Range<usize>) -> (u32, u32) {
     (u32::try_from(span.start).unwrap_or(u32::MAX), u32::try_from(span.end).unwrap_or(u32::MAX))
 }
 
-/// Parse `[workspace.metadata.blaze]` `std` and `std-allow-rust` from the root `Cargo.toml` text.
+/// Parse `[workspace.metadata.blaze]` `std`, `std-allow-rust` and `std-vendored-upstream` from the
+/// root `Cargo.toml` text.
 /// Any malformed value emits a hard [`UNREAD`] finding on `root_made` at the TOML item's byte
 /// span (rules 3 and 19).
 fn parse_std_policy<'f>(manifest: &str, root_made: &mut Made<'f>, frame: &'f Frame) -> StdPolicy<'f> {
@@ -765,30 +1065,45 @@ fn parse_std_policy<'f>(manifest: &str, root_made: &mut Made<'f>, frame: &'f Fra
             }
         }
     }
-    let mut allow_rust = Vec::new_in(frame);
-    if let Some(allow) = blaze.get("std-allow-rust") {
-        if !allow.is_array() {
-            root_made.find(
-                UNREAD,
-                span_u32(allow.span()),
-                &["`[workspace.metadata.blaze] std-allow-rust` is not an array: write member package names, `std-allow-rust = [\"crate-a\"]`"],
-            );
-        } else {
-            for entry in allow.children() {
-                match entry.as_str() {
-                    Some(name) => allow_rust.push(&*frame.alloc_str(name)),
-                    None => {
-                        root_made.find(
-                            UNREAD,
-                            span_u32(entry.span()),
-                            &["an entry of `[workspace.metadata.blaze] std-allow-rust` is not a string: write a workspace member package name"],
-                        );
-                    }
-                }
+    let allow_rust = member_names(&blaze, "std-allow-rust", root_made, frame);
+    let vendored_upstream = member_names(&blaze, "std-vendored-upstream", root_made, frame);
+    StdPolicy { require_bstd, allow_rust, vendored_upstream }
+}
+
+/// The member package names of the array `key` in `[workspace.metadata.blaze]` (`std-allow-rust`,
+/// `std-vendored-upstream`), empty when absent. A value that is not an array, or an entry that is
+/// not a string, emits a hard [`UNREAD`] finding at its span (rule 3).
+fn member_names<'f, A: core::alloc::Allocator>(
+    blaze: &blaze_toml::Item<'_, '_, A>,
+    key: &str,
+    root_made: &mut Made<'f>,
+    frame: &'f Frame,
+) -> Vec<&'f str, &'f Frame> {
+    let mut names = Vec::new_in(frame);
+    let Some(list) = blaze.get(key) else {
+        return names;
+    };
+    if !list.is_array() {
+        let words = bstd::mem::format_in!(
+            frame,
+            "`[workspace.metadata.blaze] {key}` is not an array: write member package names, `{key} = [\"crate-a\"]`"
+        );
+        root_made.find(UNREAD, span_u32(list.span()), &[words.as_str()]);
+        return names;
+    }
+    for entry in list.children() {
+        match entry.as_str() {
+            Some(name) => names.push(&*frame.alloc_str(name)),
+            None => {
+                let words = bstd::mem::format_in!(
+                    frame,
+                    "an entry of `[workspace.metadata.blaze] {key}` is not a string: write a workspace member package name"
+                );
+                root_made.find(UNREAD, span_u32(entry.span()), &[words.as_str()]);
             }
         }
     }
-    StdPolicy { require_bstd, allow_rust }
+    names
 }
 
 /// The manifest spelling of a Rust edition (`2015`, `2018`, `2021`, `2024`).
@@ -813,7 +1128,8 @@ fn member_units<'f>(
     member: &layout::Member<'_>,
     text: &str,
     toolchain: blaze_toolchain::ToolchainId,
-    require_bstd: bool,
+    // What `[workspace.metadata.blaze] std` says of the member ([`std_look`]).
+    gate: StdGate,
     (members, listed): (&[layout::Member<'_>], &[Option<(Name, ContentId)>]),
     frame: &'f Frame,
 ) -> Made<'f> {
@@ -875,25 +1191,36 @@ fn member_units<'f>(
             made.find(TOOLCHAIN_NAMED, whole_line(text, dep.span), &[dep.name.as_str()]);
         }
     }
-    // Workspace-level `[workspace.metadata.blaze] std = "bstd"` gate: refuse any internal
-    // workspace member whose `std` is Rust's `std`, except pure proc-macro crates (whose targets
-    // are always host-side Rust/wasm units by `blaze-unit-graph::implicit`) and members listed in
-    // `std-allow-rust`.
-    let pure_proc_macro = member.lib.as_ref().is_some_and(|lib| lib.proc_macro) && member.bins.is_empty() && member.extras.is_empty();
-    if require_bstd && !pure_proc_macro && implicit(member.edition, &UnitKind::Lib).std == StdIs::Rust {
-        made.find(
+    // Workspace-level `[workspace.metadata.blaze] std = "bstd"` gate ([`StdGate`]): a member
+    // whose `std` is Rust's with no reason of [`StdMet`] is refused on its `[package]` line.
+    match gate {
+        StdGate::Met(_) => {}
+        StdGate::NotMet => made.find(
             STD_NOT_BSTD,
             (member.span.start, member.span.end),
             &[member.name.as_str(), "\x1f", rust_edition_name(member.edition.syntax)],
-        );
+        ),
+        StdGate::RootUnread(why) => {
+            let why = match why {
+                RootUnread::Absent => "no file is there",
+                RootUnread::NotUtf8 => "its bytes are not UTF-8",
+            };
+            let lib_root = member.lib.as_ref().map_or("", |lib| lib.root.as_str());
+            let words = bstd::mem::format_in!(
+                frame,
+                "the package `{}` is a Rust-edition library off `std-allow-rust`, so its library root `{lib_root}` decides whether it meets `[workspace.metadata.blaze] std = \"bstd\"` by its marks (`#![no_std]`, `#![deny(blaze::std_use)]`), and it could not be read: {why}",
+                member.name.as_str()
+            );
+            made.find(UNREAD, (member.span.start, member.span.end), &[words.as_str()]);
+        }
     }
     // What reads the units sees what each crate is given with nothing in the manifest, by the
     // one rule (blaze-unit-graph `implicit`), and from which toolchain: the toolchain's id is in
     // this record's output and in no other key (toolchain.md, section 1). The member's `std`
-    // policy flag is hashed too so toggling `std = "bstd"` or `std-allow-rust` moves the output
-    // (rule 21).
+    // gate is hashed too, so toggling `std = "bstd"` or `std-allow-rust`, or an edit to a
+    // below-bstd root's marks, moves the output (rule 21).
     let mut out = blaze_ids::Hasher::new(UNITS_OUT_DOMAIN);
-    out.update(&parts_out(&made.parts).0).update(&toolchain.0).update(&[u8::from(require_bstd)]);
+    out.update(&parts_out(&made.parts).0).update(&toolchain.0).update(&[gate.key()]);
     // A binary, an integration test, an example and a bench are given what a library is.
     let like_lib = member.bins.len() + member.extras.len();
     let kinds = member.lib.iter().map(|lib| if lib.proc_macro { UnitKind::ProcMacro } else { UnitKind::Lib }).chain((0..like_lib).map(|_| UnitKind::Lib));
@@ -966,6 +1293,22 @@ mod tests {
 
     use super::*;
     use crate::sweep::FromMeta;
+
+    /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        /// The layout's refusal is asserted by its words (`refused.contains("gone.toml")`): it is
+        /// formatted into the test's answer and ended.
+        AssertedByWords,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::AssertedByWords => "asserted-by-words: the test formats the layout's refusal into its answer and asserts the words",
+            }
+        }
+    }
 
     /// The owner's /Volumes/Projects/tmp/hello-world/Cargo.toml, as written.
     const HELLO: &str = "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nbstd = { package = \"blaze-std\", path = \"/Volumes/Projects/blaze-macbuild-1112/crates/blaze-std\" }\n";
@@ -1175,7 +1518,11 @@ mod tests {
         }
         let erased = blaze_own::Erased::new(frame);
         let mut rows = Rows::new_in(frame);
-        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).map_err(|error| format!("{error:?}"))?;
+        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).map_err(|error| {
+            let words = format!("{error:?}");
+            bstd::error::ignored(error, TestIgnore::AssertedByWords);
+            words
+        })?;
         let unit = blaze_manifest::rustflags::Unit { target_given: false, host_unit: true };
         let atoms = [("unix", None), ("target_vendor", Some("apple"))];
         let chosen = blaze_manifest::rustflags::choose(&laid.rustflags, blaze_manifest::rustflags::RustflagsEnv::default(), "aarch64-apple-darwin", &atoms, unit, blaze_own::testing::heap().alloc()).map_err(|error| error.to_string())?;
@@ -1467,6 +1814,146 @@ version = \"0.1.0\"
         );
     }
 
+    /// A member named in `std-vendored-upstream` meets the gate whatever its root says, and with a
+    /// gate byte of its own: the same member, root and manifest named in `std-allow-rust` instead
+    /// has another units output. The control, named in neither, is refused.
+    #[test]
+    fn std_bstd_vendored_upstream_meets_the_gate_apart_from_allow_rust() {
+        const UPSTREAM: &str = "[package]\nname = \"upstream\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        const ROOT_TEXT: &str = "use std::fmt;\npub fn f(_: &dyn fmt::Debug) {}\n";
+        let under = |list: &str| {
+            let root = format!("[workspace]\nmembers = [\"upstream\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\n{list}");
+            let mut got = None;
+            laid_of(&[("Cargo.toml", root.as_str()), ("upstream/Cargo.toml", UPSTREAM), ("upstream/src/lib.rs", ROOT_TEXT)], |laid| {
+                assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
+                let (_, member) = laid.members.iter().find(|(name, _)| *name == Name::manifest(b"upstream/Cargo.toml")).expect("upstream member");
+                got = Some((member.findings.iter().map(|finding| finding.0).collect::<std::vec::Vec<u16>>(), member.out));
+            });
+            got.expect("laid")
+        };
+        let (vendored_rules, vendored_out) = under("std-vendored-upstream = [\"upstream\"]\n");
+        let (allowed_rules, allowed_out) = under("std-allow-rust = [\"upstream\"]\n");
+        let (bare_rules, _) = under("");
+        assert!(vendored_rules.is_empty(), "a vendored upstream member is met: {vendored_rules:?}");
+        assert!(allowed_rules.is_empty(), "an allowed member is met: {allowed_rules:?}");
+        assert_ne!(vendored_out, allowed_out, "the two lists are two gate bytes in the units output (rule 21)");
+        assert_eq!(bare_rules, [STD_NOT_BSTD], "control: named in neither list, a std-naming root is refused");
+    }
+
+    /// A core-only root: `#![no_std]` and the deny that makes the lint's `std`/`alloc` counter
+    /// an error in the root (a module file is under its own top: [`root_marks_gate`]'s doc).
+    const BELOW: &str = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(test)]\nextern crate std;\n\npub fn f() {}\n";
+
+    /// A `std = "bstd"` workspace whose bstd (the member `blaze-std`, itself on `std-allow-rust`)
+    /// depends on `mid` (an optional dependency, root [`BELOW`]), `mid` on `leaf`, and nothing on
+    /// `far`; `leaf` and `far` are Rust-edition libraries whose root is `root`, and `far` has a
+    /// `src/main.rs` beside it when `far_bin`. Each of `leaf` and `far`: its findings' rules, its
+    /// units output, and whether its root was a read of the layout (a row).
+    fn below_bstd_laid(root: &str, far_bin: bool) -> [(std::vec::Vec<u16>, ContentId, bool); 2] {
+        let bstd = package("blaze-std", "\n[dependencies]\nmid = { path = \"../mid\", optional = true }\n");
+        let mid = package("mid", "\n[dependencies]\nleaf = { path = \"../leaf\" }\n");
+        let (leaf, far) = (package("leaf", ""), package("far", ""));
+        let bin = [("far/src/main.rs", "fn main() {}\n")];
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"bstd\", \"mid\", \"leaf\", \"far\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\nstd-allow-rust = [\"blaze-std\"]\n"),
+            ("bstd/Cargo.toml", bstd.as_str()),
+            ("bstd/src/lib.rs", ""),
+            ("mid/Cargo.toml", mid.as_str()),
+            ("mid/src/lib.rs", BELOW),
+            ("leaf/Cargo.toml", leaf.as_str()),
+            ("leaf/src/lib.rs", root),
+            ("far/Cargo.toml", far.as_str()),
+            ("far/src/lib.rs", root),
+        ];
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let frame = cx.frame();
+        let dir = io.need_fs().expect("files").open_dir(&cx, &Path::new("data").expect("a path")).expect("open");
+        for &(path, text) in files.iter().chain(bin.iter().take(usize::from(far_bin))) {
+            dir.publish(&cx, &Path::new(path).expect("a path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+        }
+        let erased = blaze_own::Erased::new(frame);
+        let mut rows = Rows::new_in(frame);
+        let laid = lay(&cx, &dir, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
+        assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
+        for name in ["bstd/Cargo.toml", "mid/Cargo.toml"] {
+            let (_, member) = laid.members.iter().find(|(at, _)| *at == Name::manifest(name.as_bytes())).expect("a member");
+            assert!(member.findings.is_empty(), "{name}: {:?}", core::str::from_utf8(&member.messages));
+        }
+        let read = |path: &str| rows.rows.iter().any(|leaf| leaf.kind == sweep::LeafKind::Manifest && rows.path(leaf) == path);
+        let of = |name: &str, lib: &str| {
+            let (_, member) = laid.members.iter().find(|(at, _)| *at == Name::manifest(name.as_bytes())).expect("a member");
+            (member.findings.iter().map(|finding| finding.0).collect::<std::vec::Vec<u16>>(), member.out, read(lib))
+        };
+        [of("leaf/Cargo.toml", "leaf/src/lib.rs"), of("far/Cargo.toml", "far/src/lib.rs")]
+    }
+
+    /// ORACLE: `leaf`, `#![no_std]` and denying `blaze::std_use`, reached from bstd through an
+    /// optional dependency and a member between, meets `std = "bstd"` with no `std-allow-rust`
+    /// row (below bstd), and so does `far`, the same root outside bstd's closure (core-only, the
+    /// met kind apart: its units output differs from `leaf`'s by the gate byte alone); each root
+    /// is a read of the layout (rule 21). CONTROLS, each refused with `std-not-bstd`, and the
+    /// line whose removal makes it pass:
+    /// (a) the root without `#![no_std]`: `marks.no_std &&` in [`root_marks_gate`];
+    /// (b) a root that names `alloc` or `std` with no deny: `&& marks.denies(..Ambient)` in
+    ///     [`root_marks_gate`];
+    /// (c) `far` with a `src/main.rs` beside its library: `member.bins.is_empty()` in
+    ///     [`std_look`] (a binary of a Rust edition has Rust's `std`); its root is not read;
+    /// (d) a root with both marks and a shipped hatch, `#[cfg(feature = "std")]` over
+    ///     `#[allow(blaze::std_use)]` (blaze-data's and blaze-own's bridge): `&&
+    ///     !shipped_std_use_allow(root)` in [`root_marks_gate`].
+    #[test]
+    fn std_bstd_accepts_a_core_only_library_by_its_root_marks_and_refuses_the_controls() {
+        let [(leaf, met_out, leaf_read), (far, far_out, far_read)] = below_bstd_laid(BELOW, false);
+        assert_eq!(leaf, std::vec::Vec::<u16>::new(), "a no_std, core-only crate below bstd meets the rule");
+        assert!(leaf_read, "the below-bstd root is a row of the layout, so its edit moves the units' source");
+        assert_eq!(far, std::vec::Vec::<u16>::new(), "a core-only library above bstd meets the rule by its root marks");
+        assert!(far_read, "a core-only root outside bstd's closure is a row of the layout too");
+        assert_ne!(met_out, far_out, "below bstd and core-only are two gate bytes (rule 21)");
+
+        let [(leaf, not_met_out, _), (far, _, _)] = below_bstd_laid("#![deny(blaze::std_use)]\n\npub fn f() {}\n", false);
+        assert_eq!(leaf, [STD_NOT_BSTD], "(a) a root that is not #![no_std]");
+        assert_eq!(far, [STD_NOT_BSTD], "(a) a root that is not #![no_std], above bstd");
+        assert_ne!(met_out, not_met_out, "the gate is in the member's units output (rule 21)");
+
+        let [(leaf, _, _), (far, _, _)] = below_bstd_laid("#![no_std]\n\nextern crate alloc;\n\npub use alloc::vec::Vec;\n", false);
+        assert_eq!(leaf, [STD_NOT_BSTD], "(b) a root that may name alloc, with no deny of blaze::std_use");
+        assert_eq!(far, [STD_NOT_BSTD], "(b) the same above bstd");
+        let [(leaf, _, _), (far, _, _)] = below_bstd_laid("#![no_std]\n\npub fn f() -> std::vec::Vec<u8> { todo!() }\n", false);
+        assert_eq!(leaf, [STD_NOT_BSTD], "(b) a root that names std, with no deny of blaze::std_use");
+        assert_eq!(far, [STD_NOT_BSTD], "(b) the same above bstd");
+
+        let [(leaf, _, _), (far, _, far_read)] = below_bstd_laid(BELOW, true);
+        assert_eq!(leaf, std::vec::Vec::<u16>::new(), "(c) the library without a binary still meets the rule");
+        assert_eq!(far, [STD_NOT_BSTD], "(c) a crate with a binary on a Rust edition is not met by its library's marks");
+        assert!(!far_read, "(c) a crate with a binary is decided from its manifest; its root is not read");
+
+        const BRIDGED: &str = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(feature = \"std\")]\n#[allow(blaze::std_use, reason = \"the std feature's bridge\")]\nextern crate std;\n";
+        let [(leaf, _, _), (far, _, _)] = below_bstd_laid(BRIDGED, false);
+        assert_eq!(leaf, [STD_NOT_BSTD], "(d) a shipped std bridge under a named allow, below bstd");
+        assert_eq!(far, [STD_NOT_BSTD], "(d) the same above bstd");
+    }
+
+    /// The gate's reader alone: `#![forbid(blaze::std_use)]` is a deny too; a deny of another
+    /// lint, or `#![cfg_attr(not(test), no_std)]` (not `#![no_std]` by the marks, kept refused),
+    /// is not; the met kind is `below`'s; a `blaze::std_use` hatch is refused unless an attribute
+    /// stacked above it on the same item is `cfg(test)`. bstd itself is never `below` (it is not
+    /// below itself), so its root, with the marks, would meet the gate as core-only.
+    #[test]
+    fn root_marks_gate_reads_no_std_the_std_use_deny_and_shipped_hatches() {
+        assert_eq!(root_marks_gate(BELOW, true), StdGate::Met(StdMet::BelowBstd));
+        assert_eq!(root_marks_gate(BELOW, false), StdGate::Met(StdMet::CoreOnly));
+        assert_eq!(root_marks_gate("#![no_std]\n#![forbid(blaze::std_use)]\n", true), StdGate::Met(StdMet::BelowBstd));
+        assert_eq!(root_marks_gate("#![no_std]\n#![deny(blaze::process_static)]\n", false), StdGate::NotMet);
+        assert_eq!(root_marks_gate("#![cfg_attr(not(test), no_std)]\n#![deny(blaze::std_use)]\n", false), StdGate::NotMet);
+        let test_only = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(test)]\n#[allow(blaze::std_use, reason = \"the tests' models\")]\nextern crate std;\n";
+        assert_eq!(root_marks_gate(test_only, false), StdGate::Met(StdMet::CoreOnly), "a test-only hatch is the test side");
+        let not_test = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(all(not(test), feature = \"std\"))]\n#[allow(blaze::std_use, reason = \"the bridge\")]\nextern crate std;\n";
+        assert_eq!(root_marks_gate(not_test, false), StdGate::NotMet, "`all(not(test), ..)` is shipped");
+        let apart = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(test)]\nmod tests;\n\n#[allow(blaze::std_use, reason = \"the bridge\")]\nextern crate std;\n";
+        assert_eq!(root_marks_gate(apart, false), StdGate::NotMet, "a `cfg(test)` on another item does not reach the hatch");
+    }
+
     #[test]
     fn std_policy_malformed_values_emit_unread_on_root_manifest() {
         const APP: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n";
@@ -1490,6 +1977,16 @@ version = \"0.1.0\"
                 "[workspace]\nmembers = [\"app\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\nstd-allow-rust = [\"ok\", 99]\n",
                 "99",
                 "[workspace.metadata.blaze] std-allow-rust",
+            ),
+            (
+                "[workspace]\nmembers = [\"app\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\nstd-vendored-upstream = \"rustc_abi\"\n",
+                "\"rustc_abi\"",
+                "[workspace.metadata.blaze] std-vendored-upstream",
+            ),
+            (
+                "[workspace]\nmembers = [\"app\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\nstd-vendored-upstream = [7]\n",
+                "7",
+                "[workspace.metadata.blaze] std-vendored-upstream",
             ),
         ];
 
@@ -2126,8 +2623,22 @@ dev-dep = { path = \"../dev-dep\" }
                 frame,
             )
             .expect("deps without wg");
-            let sub_wg = crate::script_modules::subject(crate::scripts::RanAs::Wasm, "app", "0.1.0", &[], files, deps_wg.as_deref());
-            let sub_no_wg = crate::script_modules::subject(crate::scripts::RanAs::Wasm, "app", "0.1.0", &[], files, deps_no_wg.as_deref());
+            // The branch's `subject` names the script by package, version and features only; its
+            // files and dependencies reach the key through the closure digest. So this test keys
+            // the module by the subject together with the files and deps digests it was about.
+            let key = |deps: Option<&str>| {
+                let subject = crate::script_modules::subject(crate::scripts::RanAs::Wasm, "app", "0.1.0", &[]);
+                let mut hasher = blaze_ids::Hasher::new("units test: script module subject + files + deps");
+                hasher.update(&subject.0);
+                for part in [files, deps] {
+                    let part = part.unwrap_or("");
+                    hasher.update(&(part.len() as u64).to_le_bytes());
+                    hasher.update(part.as_bytes());
+                }
+                hasher.finish()
+            };
+            let sub_wg = key(deps_wg.as_deref());
+            let sub_no_wg = key(deps_no_wg.as_deref());
             (source, sub_wg, sub_no_wg)
         };
 

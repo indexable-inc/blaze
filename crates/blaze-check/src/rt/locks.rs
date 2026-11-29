@@ -49,19 +49,19 @@ pub(crate) enum Found {
 }
 
 impl Runtime {
-    pub(crate) fn mutex(&mut self, id: &std::sync::atomic::AtomicU64) -> u32 {
+    pub(crate) fn mutex(&mut self, id: &core::sync::atomic::AtomicU64) -> u32 {
         self.object(id, |_| Object::Mutex(Mutex { holder: None, sync: Clock::ZERO }))
     }
 
-    pub(crate) fn rwlock(&mut self, id: &std::sync::atomic::AtomicU64) -> u32 {
+    pub(crate) fn rwlock(&mut self, id: &core::sync::atomic::AtomicU64) -> u32 {
         self.object(id, |_| Object::RwLock(RwLock { readers: 0, writer: None, sync: Clock::ZERO }))
     }
 
-    pub(crate) fn condvar(&mut self, id: &std::sync::atomic::AtomicU64) -> u32 {
+    pub(crate) fn condvar(&mut self, id: &core::sync::atomic::AtomicU64) -> u32 {
         self.object(id, |_| Object::Condvar(Condvar { waiters: [0; MAX_THREADS], len: 0 }))
     }
 
-    pub(crate) fn once(&mut self, id: &std::sync::atomic::AtomicU64, set: bool) -> u32 {
+    pub(crate) fn once(&mut self, id: &core::sync::atomic::AtomicU64, set: bool) -> u32 {
         let state = if set { OnceState::Done } else { OnceState::Empty };
         self.object(id, |_| Object::Once(Once { state, sync: Clock::ZERO }))
     }

@@ -125,15 +125,7 @@ impl fmt::Display for DriverError<'_> {
 
 impl core::error::Error for DriverError<'_> {}
 
-fn errno() -> i32 {
-    // SAFETY: reads this thread's errno.
-    #[cfg(target_os = "macos")]
-    let at = unsafe { *libc::__error() };
-    // SAFETY: reads this thread's errno.
-    #[cfg(target_os = "linux")]
-    let at = unsafe { *libc::__errno_location() };
-    at
-}
+use crate::sys::errno;
 
 fn call<'s>(name: &'static str, row: Option<u32>) -> DriverError<'s> {
     DriverError::Call { call: name, errno: errno(), row }

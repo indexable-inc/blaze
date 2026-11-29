@@ -35,6 +35,7 @@
 use alloc::string::String;
 use core::{alloc::Allocator, fmt, ops::{Deref, Range}};
 
+use blaze_hex::Hex;
 use blaze_ids::ContentId;
 
 use crate::{
@@ -847,15 +848,6 @@ impl Source for NoSource {
 
     fn statement(&mut self, _segment: &SegmentRef) -> Result<Statement, StoreError> {
         Err(StoreError::Other { what: "a statement from no shared cache, whose find found nothing" })
-    }
-}
-
-/// A key's bytes in lowercase hex, for a message.
-struct Hex<'a>(&'a [u8; 32]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
     }
 }
 

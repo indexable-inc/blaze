@@ -96,7 +96,7 @@ struct Case<'c> {
     replay: Tape,
     /// What the first start drew.
     record: RefCell<Record>,
-    values: RefCell<alloc::vec::Vec<u64>>,
+    values: RefCell<Vec<u64, LaunchAlloc>>,
     starts: Cell<u32>,
     shown: Option<&'c RefCell<String<LaunchAlloc>>>,
     again: Again,
@@ -191,7 +191,7 @@ where
             tape,
             replay: Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES),
             record: RefCell::new(Record::new()),
-            values: RefCell::new(alloc::vec::Vec::new()),
+            values: RefCell::new(Vec::new_in(self.alloc)),
             starts: Cell::new(0),
             shown,
             again: self.again,
@@ -381,24 +381,26 @@ where
         let seed = first.wrapping_add(u64::from(at));
         let (verdict, did) = runner.search(seed, tape.as_deref());
         effects += did;
+        // alloc: once per failure, blaze-sim's form of the values (`values_into` takes it).
         let mut values = alloc::vec::Vec::new();
-        let how = match &verdict {
+        let mut how = String::new_in(runner.alloc);
+        match &verdict {
             Verdict::Passed(_) => continue,
             Verdict::Failed(failed) => {
                 failed.least.values_into(&mut values);
-                // alloc: once per failure, the line above the values.
-                alloc::format!(
+                let _ = write!(
+                    how,
                     "drawn (case {} of {}, shrunk from {} to {} choices in {} runs):\n",
                     failed.case,
                     failed.cases,
                     failed.first_len,
                     values.len(),
                     failed.shrink_runs
-                )
+                );
             }
             Verdict::NotAFunction { tape, .. } => {
                 values.extend_from_slice(tape);
-                Text::from("drawn: THE SHRUNK TAPE DOES NOT FAIL AGAIN: the case reads something outside its seed and tape\n")
+                how.str("drawn: THE SHRUNK TAPE DOES NOT FAIL AGAIN: the case reads something outside its seed and tape\n");
             }
             Verdict::Misfit { clamped, unused, .. } => {
                 out.str("bstd::test: the given tape does not fit the test's draws: ").int(*clamped).str(" values lowered, ");
@@ -409,8 +411,8 @@ where
                 out.str("bstd::test: `").str(&listed).str("` drew nothing from its tape in any case: its drawn parameters are all `()`");
                 return Err(out);
             }
-        };
-        runner.report(seed, &values, (at + 1, count), &how, &mut out);
+        }
+        runner.report(seed, &values, (at + 1, count), how.as_str(), &mut out);
         return Err(out);
     }
     if !one_world && effects == 0 {
@@ -428,7 +430,7 @@ where
     B: Fn(&mut Given<'_>, &Draws<'_>) -> Result<R, Refused>,
     R: Outcome,
 {
-    let mut refused = alloc::vec::Vec::new();
+    let mut refused = Vec::new_in(runner.alloc);
     for line in file.lines() {
         let line = match line {
             Ok(line) => line,

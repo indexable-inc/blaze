@@ -4,6 +4,7 @@
 //! the principal and its supertraits sets the solver's `DYN_COMPATIBLE`, and a `dyn` written in
 //! a body reports [`DynRule`] once per trait per body.
 
+use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, Vec};
 
 use crate::error::{CheckError, Limit, Malformed, Stop};
@@ -128,19 +129,30 @@ pub enum MemberVerdict {
     Gap(Unread),
 }
 
-#[cfg(test)]
-std::thread_local! {
-    /// Planted bug for the test's control: every member compatible (today's state before the
-    /// rule: nothing set `NOT_DYN_COMPATIBLE`).
-    pub(crate) static PLANT_ALL_COMPATIBLE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+/// The bugs a control can plant in the rule, taken through the plant seam
+/// (`blaze_own::planted`, D165): shipped code passes [`NoPlant`] or [`DynPlant::None`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DynPlant {
+    /// The rule as it is.
+    None,
+    /// Every member and every trait compatible: the state before the rule (nothing set
+    /// `NOT_DYN_COMPATIBLE`); `tests::control_dyn_compat_all_compatible` and
+    /// suite/dyn_objects.rs `control_dyn_incompatible_unreported` must catch it.
+    AllCompatible,
 }
+
+impl Plants for DynPlant {}
 
 /// One member's verdict (the Reference, "Dyn compatibility"). "Explicitly non-dispatchable
 /// functions require: Have a `where Self: Sized` bound (receiver type of `Self` (i.e. `self`)
 /// implies this)": such a function is allowed and not callable on the object.
 pub fn member_verdict(m: &MemberFacts) -> MemberVerdict {
-    #[cfg(test)]
-    if PLANT_ALL_COMPATIBLE.with(core::cell::Cell::get) {
+    member_verdict_planted(m, NoPlant)
+}
+
+/// [`member_verdict`] with its plant taken through the seam.
+pub(crate) fn member_verdict_planted(m: &MemberFacts, plant: impl Planted<DynPlant>) -> MemberVerdict {
+    if plant.has(DynPlant::AllCompatible) {
         return MemberVerdict::Compatible;
     }
     let f = match m.shape {
@@ -226,9 +238,7 @@ mod tests {
     /// cases that must be refused are accepted, so `dyn_compat_each_rule` catches it.
     #[test]
     fn control_dyn_compat_all_compatible() {
-        PLANT_ALL_COMPATIBLE.with(|p| p.set(true));
-        let missed = cases().into_iter().filter(|(ms, sized, want)| own_verdict(*sized, ms) != *want).count();
-        PLANT_ALL_COMPATIBLE.with(|p| p.set(false));
+        let missed = cases().into_iter().filter(|(ms, sized, want)| own_verdict_planted(*sized, ms, DynPlant::AllCompatible) != *want).count();
         assert_eq!(missed, 10, "the plant must break every refusing case");
     }
 }
@@ -237,15 +247,23 @@ mod tests {
 /// `sized_supertrait`: its supertraits include the `Sized` lang item. Supertraits are walked by
 /// the caller (each must be compatible too: "All supertraits must also be dyn compatible").
 pub fn own_verdict(sized_supertrait: bool, members: &[MemberFacts]) -> Result<(), (Option<Name>, MemberVerdict)> {
+    own_verdict_planted(sized_supertrait, members, NoPlant)
+}
+
+/// [`own_verdict`] with its plant taken through the seam.
+pub(crate) fn own_verdict_planted(
+    sized_supertrait: bool,
+    members: &[MemberFacts],
+    plant: impl Planted<DynPlant>,
+) -> Result<(), (Option<Name>, MemberVerdict)> {
     if sized_supertrait {
-        #[cfg(test)]
-        if PLANT_ALL_COMPATIBLE.with(core::cell::Cell::get) {
+        if plant.has(DynPlant::AllCompatible) {
             return Ok(());
         }
         return Err((None, MemberVerdict::Not(DynRule::SizedSupertrait)));
     }
     for m in members {
-        match member_verdict(m) {
+        match member_verdict_planted(m, plant) {
             MemberVerdict::Compatible => {}
             v => return Err((Some(m.name), v)),
         }
@@ -281,6 +299,15 @@ pub enum Verdict {
 /// [`MAX_SUPERTRAITS`] traits (a supertrait is a `PClause::Trait` on `Param(0)`); a supertrait
 /// that is the `Sized` lang item is [`DynRule::SizedSupertrait`].
 pub(crate) fn verdict<W: World>(reads: &mut Reads<'_, '_, W>, trait_: ItemKey) -> Result<Verdict, Stop> {
+    verdict_planted(reads, trait_, NoPlant)
+}
+
+/// [`verdict`] with its plant taken through the seam (the machine's `Plant::DynAllCompatible`).
+pub(crate) fn verdict_planted<W: World>(
+    reads: &mut Reads<'_, '_, W>,
+    trait_: ItemKey,
+    plant: impl Planted<DynPlant>,
+) -> Result<Verdict, Stop> {
     let alloc = reads.alloc();
     let mut list = [ItemKey(0); MAX_SUPERTRAITS];
     list[0] = trait_;
@@ -325,7 +352,7 @@ pub(crate) fn verdict<W: World>(reads: &mut Reads<'_, '_, W>, trait_: ItemKey) -
             TraitMembers::Known(ms) => ms,
             TraitMembers::NotKnown => return Ok(Verdict::Gap { trait_, by: t, why: GapWhy::MembersNotKnown }),
         };
-        match own_verdict(sized, members) {
+        match own_verdict_planted(sized, members, plant) {
             Ok(()) => {}
             Err((member, MemberVerdict::Not(rule))) => return Ok(Verdict::Not { trait_, by: t, member, rule }),
             Err((Some(name), MemberVerdict::Gap(u))) => return Ok(Verdict::Gap { trait_, by: t, why: GapWhy::Member(name, u) }),

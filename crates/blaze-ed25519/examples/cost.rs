@@ -11,7 +11,9 @@
 //!
 //! Each number is the best of seven timed runs of about 20 ms each, hot in cache.
 
-use std::hint::black_box;
+use core::hint::black_box;
+// The clock is std's: bstd's facade depends on blaze-ed25519 (`bstd::crypto::ed25519`), so an
+// example on bstd would link two copies of this crate.
 use std::time::Instant;
 
 use blaze_ed25519::cost::{Element as Fe, digits, order_digits};
@@ -91,7 +93,7 @@ fn main() {
     });
 
     // One field multiplication and squaring, 8 independent chains (throughput) and 1 (latency).
-    let seeds: [Fe; 8] = std::array::from_fn(|i| {
+    let seeds: [Fe; 8] = core::array::from_fn(|i| {
         let mut bytes = [0x5au8; 32];
         bytes[0] = i as u8;
         bytes[31] = 0x3f;
@@ -179,10 +181,15 @@ fn main() {
         );
     }
 
+    // One buffer of the longest input on the stack (1 MiB): nothing is allocated.
+    let mut buffer = [0u8; 1 << 20];
+    for (i, byte) in buffer.iter_mut().enumerate() {
+        *byte = (i * 31 + 7) as u8;
+    }
     for len in [64usize, 1024, 1 << 20] {
-        let input: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+        let input = &buffer[..len];
         let seconds = seconds_a_call(|| {
-            black_box(sha512::hash(black_box(&input)));
+            black_box(sha512::hash(black_box(input)));
         });
         println!("sha512 {len:>8} B: {:>8.0} ns, {:>7.0} MB/s", ns(seconds), len as f64 / seconds / 1e6);
     }

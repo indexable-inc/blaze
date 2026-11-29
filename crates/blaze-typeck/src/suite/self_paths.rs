@@ -375,9 +375,9 @@ impl StructBody {
 
 /// [`check_body`] over a view the caller completed.
 fn check_view(fx: &Fx, v: &crate::body::BodyView<'_>) -> crate::columns::Checked<'static> {
-    let mut cx = crate::infer::InferCtx::new_in(blaze_own::Alloc::global());
-    let hints = crate::world::Needs::new_in(blaze_own::Alloc::global());
-    match crate::check_with(v, fx, &mut cx, &hints, Plant::None, blaze_own::Alloc::global()) {
+    let mut cx = crate::infer::InferCtx::new_in(blaze_own::testing::heap().alloc());
+    let hints = crate::world::Needs::new_in(blaze_own::testing::heap().alloc());
+    match crate::check_with(v, fx, &mut cx, &hints, Plant::None, blaze_own::testing::heap().alloc()) {
         Ok(crate::Outcome::Done(c)) => c,
         Ok(crate::Outcome::Need(n)) => panic!("`{}`: the world missed {:?}", fx.name_of(v.owner), n.questions),
         Err(e) => panic!("`{}`: {e:?}", fx.name_of(v.owner)),

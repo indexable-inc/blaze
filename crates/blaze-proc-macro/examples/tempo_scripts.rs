@@ -69,8 +69,8 @@ struct DirShelf(String);
 impl blaze_toolchain::Shelf for DirShelf {
     type Error = std::io::Error;
     type Bytes = &'static [u8];
-    fn place(&self) -> &str {
-        &self.0
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        blaze_toolchain::shelf::ShelfAt::Home
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, std::io::Error> {
         match std::fs::metadata(format!("{}/{name}", self.0)) {
@@ -185,11 +185,7 @@ struct Folder {
 
 impl Records<'static> for Folder {
     fn record(&mut self, source: &SourceId<'_>) -> Option<&'static [u8]> {
-        let mut name = String::with_capacity(64);
-        for b in source.key().0 {
-            name.push_str(&format!("{b:02x}"));
-        }
-        let path = self.records.join(name);
+        let path = self.records.join(blaze_hex::Hex(&source.key().0).to_string());
         match std::fs::read(&path) {
             Ok(bytes) => Some(Box::leak(bytes.into_boxed_slice())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -502,7 +498,7 @@ fn export_record(dir: &Path, store: &Path, unit: &blaze_unit_graph::Unit<'_>, fo
     let files = dir.join("files");
     std::fs::create_dir_all(&files).unwrap_or_else(|e| panic!("{}: {e}", files.display()));
     for file in outputs.stored.iter() {
-        let hex: String = file.sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex = blaze_hex::Hex(&file.sha256).to_string();
         let to = files.join(&hex);
         if !to.exists() {
             let from = area.join(&hex);

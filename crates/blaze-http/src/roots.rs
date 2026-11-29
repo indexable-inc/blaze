@@ -1,10 +1,17 @@
-//! The TLS every `https` connection of blaze's HTTP client makes: rustls on ring at its safe
-//! default versions, checking servers against the roots it is given (rule 75), with no client
-//! certificate and no ALPN (this client speaks HTTP/1.1 only). The roots are the operating
-//! system's, read when a client first connects ([`system`]), or a configured bundle's
-//! ([`with_der`]); never a list built in.
+//! Third-party boundary, and a driver call: the TLS every `https` connection of blaze's HTTP
+//! client makes, rustls on ring at its safe default versions, checking servers against the
+//! roots it is given (rule 75), with no client certificate and no ALPN (this client speaks
+//! HTTP/1.1 only). It names `std` by path for rustls's `Arc`'d provider and config, and
+//! [`system`] reads the machine's store. The roots are the operating system's, read when a
+//! client first connects ([`system`]), or a configured bundle's ([`with_der`]); never a list
+//! built in.
 
-use std::{fmt, sync::Arc};
+use core::fmt;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use blaze_own::Alloc;
+
+use crate::tls::Tls;
 
 /// Where [`system`] looks on Linux, from the caller's environment (rule 75).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -19,9 +26,9 @@ pub enum TlsSetup {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Untrusted(blaze_core::trust::TrustError),
     /// rustls on ring refused its safe default TLS versions: why.
-    Versions(String),
+    Versions(rustls::Error),
     /// The root at `at` of the list given was refused by rustls: why.
-    BadRoot { at: usize, why: String },
+    BadRoot { at: usize, why: rustls::Error },
 }
 
 impl fmt::Display for TlsSetup {
@@ -38,16 +45,16 @@ impl fmt::Display for TlsSetup {
     }
 }
 
-impl std::error::Error for TlsSetup {}
+impl core::error::Error for TlsSetup {}
 
 /// rustls on ring with the machine's roots, read now from the operating system's store
 /// ([`blaze_core::trust::system`]: Security.framework opened at this call on macOS, the PEM
-/// bundles `places` and the standard paths name on Linux). Call it when a client first
-/// connects, never at start; a store that gives no root is [`TlsSetup::Untrusted`] naming every
-/// place looked.
+/// bundles `places` and the standard paths name on Linux), the roots as read held in `alloc`
+/// until rustls has taken them (then freed). Call it when a client first connects, never at
+/// start; a store that gives no root is [`TlsSetup::Untrusted`] naming every place looked.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn system(places: blaze_core::trust::Places<'_>) -> Result<Arc<rustls::ClientConfig>, TlsSetup> {
-    let roots = blaze_core::trust::system(places, std::alloc::Global).map_err(TlsSetup::Untrusted)?;
+pub fn system(places: blaze_core::trust::Places<'_>, alloc: Alloc<'_>) -> Result<Tls, TlsSetup> {
+    let roots = blaze_core::trust::system(places, alloc).map_err(TlsSetup::Untrusted)?;
     with_der(roots.each())
 }
 
@@ -55,13 +62,12 @@ pub fn system(places: blaze_core::trust::Places<'_>) -> Result<Arc<rustls::Clien
 /// as `blaze_core::trust` read them on first use, or a configured bundle's. A DER rustls
 /// cannot take is [`TlsSetup::BadRoot`] naming its place in the list, never skipped; none is
 /// [`TlsSetup::NoRoots`].
-pub fn with_der<'d>(ders: impl Iterator<Item = &'d [u8]>) -> Result<Arc<rustls::ClientConfig>, TlsSetup> {
+pub fn with_der<'d>(ders: impl Iterator<Item = &'d [u8]>) -> Result<Tls, TlsSetup> {
     let mut roots = rustls::RootCertStore::empty();
     for (at, der) in ders.enumerate() {
         roots
             .add(rustls::pki_types::CertificateDer::from_slice(der))
-            // alloc: an error's message, made only when it fails.
-            .map_err(|e| TlsSetup::BadRoot { at, why: e.to_string() })?;
+            .map_err(|why| TlsSetup::BadRoot { at, why })?;
     }
     if roots.is_empty() {
         return Err(TlsSetup::NoRoots);
@@ -76,16 +82,14 @@ pub fn empty_roots() -> rustls::RootCertStore {
 }
 
 /// rustls on ring at its safe default versions, checking servers against `roots`, with no
-/// client certificate and no ALPN.
-pub fn with_roots(roots: rustls::RootCertStore) -> Result<Arc<rustls::ClientConfig>, TlsSetup> {
-    // alloc: the client's TLS setup, made once with it.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+/// client certificate and no ALPN. rustls's provider and config are in its heap (the third
+/// party's, std's `Arc`), made once per client.
+pub fn with_roots(roots: rustls::RootCertStore) -> Result<Tls, TlsSetup> {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        // alloc: an error's message, made only when it fails.
-        .map_err(|e| TlsSetup::Versions(e.to_string()))?
+        .map_err(TlsSetup::Versions)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    // alloc: the client's TLS setup, made once with it.
-    Ok(Arc::new(config))
+    Ok(Tls(std::sync::Arc::new(config)))
 }

@@ -1,4 +1,12 @@
 //! Visibility and transition components shared by native views and motion systems. Component names stay stable across the host and module images.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
+
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{Padding, Size};
 use harness_native_ui_look_api::Fill;
@@ -13,7 +21,7 @@ pub struct Motion {
 
 /// How a node appears as its group's spring goes 0 to 1: alpha at 0, offset at 0, scale at 0 (about its middle; 0 or less
 /// is no scale). The draw pass folds all three into the node and everything under it. A `Transition` writes it.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Reveal {
     pub alpha0: f32,
     pub dx: f32,
@@ -26,7 +34,7 @@ pub struct Reveal {
 /// share `cut` of their glyphs from the end not drawn yet (typed on). Every field is 0 at rest, so a script that writes
 /// only some of them leaves the rest still. Layout never reads it: posing a node never moves its neighbours. A timeline's
 /// `Cue`s animate it.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Pose {
     pub dx: f32,
     pub dy: f32,
@@ -50,7 +58,7 @@ pub enum PoseAxis {
 /// `omega`, `zeta` (omega 0: the node's `Motion`, else the `ui.spring.pose` token). Draw folds it after [`Pose`], which other
 /// owners write and which never springs, and mixes it toward a [`HoverPose`] by the node's `HoverAmt`. Layout never reads
 /// it: posing a node never moves its neighbours.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, PartialEq)]
 pub struct Posed {
     pub x: f32,
     pub y: f32,
@@ -76,7 +84,7 @@ impl Default for Posed {
 /// The springs a [`Posed`] node is drawn at, chasing its `Posed`; none moves before clock time `hold` (an entrance's
 /// delay). A writer that wants a node to come in from somewhere sets this at that pose as it makes the node
 /// ([`Posing::at`], den's `enter`); a node with none lands on its `Posed`.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Posing {
     pub x: Spring,
     pub y: Spring,
@@ -103,7 +111,7 @@ impl Posing {
 /// A [`Posed`] node that glides from where it was laid to where it is laid now instead of jumping (FLIP, Svelte's
 /// `animate:flip`): when its place in its parent moves, motion pushes its `Posing` back by the move, and it springs home.
 /// `x`, `y` are where it was last laid in its parent (points from the parent's top left); `seen` is false until then.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Flip {
     pub x: f32,
     pub y: f32,
@@ -112,7 +120,7 @@ pub struct Flip {
 
 /// What a node's pose becomes under the pointer, mixed in by its `HoverAmt` (0 off it, 1 on it): each field `set` names
 /// ([`HoverPose::X`], `Y`, `SCALE`, `OPACITY`) eased toward its value here, the rest left as its pose has them.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct HoverPose {
     pub x: f32,
     pub y: f32,
@@ -136,13 +144,13 @@ impl HoverPose {
 }
 
 /// The width (points) a node with a Motion widens to as it shows: its Place `w` eased to this by how shown it is.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Expand {
     pub w: f32,
 }
 
 /// Relationship: a node is shown while the app is in the target state (any of several pairs).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct ShownWhen;
 
 /// The spring of a node with Motion: 0 hidden to 1 shown (the composer's: its height). `started` is false until the
@@ -158,7 +166,7 @@ pub struct Shown {
 /// scene's `ui.selection` `CopyLook`, drawn over the selection plate by harness-native-render's select.rs. `age` is the
 /// seconds since the copy; harness-native-ui-motion steps it and puts the pulse back at rest at its end, so nothing more is
 /// drawn and the frame goes idle.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct CopyFlash {
     pub age: f32,
     /// How long the pulse lasts (0: at rest): its look's `CopyLook::length`.
@@ -183,7 +191,7 @@ impl CopyFlash {
 }
 
 /// The host's target for a node's spring when no state decides it (the composer's height, the scroller's fade).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Target(pub f32);
 
 /// A node whose frame animates from wherever the last node with the same `id` was drawn to where layout puts it (SwiftUI's
@@ -192,7 +200,7 @@ pub struct Target(pub f32);
 /// [`Settling`] node it holds until that node's frame is its own. The springs live on an
 /// entity of their own per id (`Matched`), so the old node may be gone; the tune is the node's `Motion`, else the
 /// `ui.spring.matched` token.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct MatchedGeometry {
     pub id: ScriptString,
     /// From rest, a move of more than this many of its own heights (rows, for a selection pill) lands at once instead
@@ -204,13 +212,13 @@ pub struct MatchedGeometry {
 /// from no height), so what is laid inside it is squeezed. A `MatchedGeometry` node in it holds its slide where it was
 /// going (and, with nowhere it was going, is drawn nowhere) instead of chasing a frame smaller than what it highlights;
 /// once the tag goes, it slides to its node's frame from there.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Settling;
 
 /// The springs of one `MatchedGeometry` id (on `ui_matched::<id>`): the drawn frame chasing its node's `Laid`, in its
 /// scroll content's space (the `Laid` plus every scrolling ancestor's `ScrollState`), so a scroll under a slide carries
 /// the frame with its rows instead of fighting it.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Matched {
     pub x: Spring,
     pub y: Spring,
@@ -245,7 +253,7 @@ pub struct Drawn {
 }
 
 /// What a `Transition` does to a node coming in or going out.
-#[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum TransitionKind {
     /// Fades.
@@ -263,7 +271,7 @@ pub enum TransitionKind {
 }
 
 /// The edge a `Move` transition comes from.
-#[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FromEdge {
     #[default]
@@ -276,7 +284,7 @@ pub enum FromEdge {
 /// How a node comes in when it is made and goes out when it is removed with `harness_native_ui_view::leave` (or by a
 /// `for_each` that no longer has its key), on its `Motion` spring (else the `ui.spring.transition` token). `fade` fades it
 /// as well; `scale` is where a `Scale` starts. Motion drives it through `Shown`, `Target` and `Reveal`.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Transition {
     pub kind: TransitionKind,
     pub from: FromEdge,
@@ -286,17 +294,17 @@ pub struct Transition {
 
 /// A node on its way out: out of the flow (it keeps its last place, `Placed`), its `Transition` running back to 0, then
 /// deleted by motion. A tag.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Leaving;
 
 /// Changes to this node's `Size`, `Padding` and `Fill` animate on its `Motion` spring (else the `ui.spring.layout` token)
 /// instead of jumping: whatever writes the new value, motion eases what layout and draw see to it (SwiftUI's implicit
 /// `.animation`). Layout follows, so siblings move with it. A tag.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Animate;
 
 /// An `Animate` node's `Size` easing `from` to `to`, `shown` the last value written, `t` 0 to 1.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct SizeTween {
     pub from: Size,
     pub to: Size,
@@ -305,7 +313,7 @@ pub struct SizeTween {
 }
 
 /// An `Animate` node's `Padding` easing `from` to `to`.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct PadTween {
     pub from: Padding,
     pub to: Padding,
@@ -314,7 +322,7 @@ pub struct PadTween {
 }
 
 /// An `Animate` node's `Fill` easing `from` to `to`.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct FillTween {
     pub from: Fill,
     pub to: Fill,
@@ -325,7 +333,7 @@ pub struct FillTween {
 /// How text that arrives in bursts (a model's reply: a sentence at once, then nothing for a second) is shown: at an even
 /// pace about `lag` seconds behind what came, never slower than `min` units a second nor faster than `max` (so a whole
 /// reply that lands at once still reads as written), but never more than `most` seconds behind. [`Paced`] steps it.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Pace {
     pub lag: f32,
     pub min: f32,
@@ -334,7 +342,7 @@ pub struct Pace {
 }
 
 /// How much of a growing text shows, on a [`Pace`]: sans IO, stepped by the frame's time.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Paced {
     shown: f32,
 }
@@ -370,7 +378,7 @@ impl Paced {
 
 /// A scroll kept at its content's end as the content grows (a transcript following its agent): it glides to the end on a
 /// spring instead of jumping there each time a line comes. Sans IO, stepped by the frame's time.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Follow {
     spring: Spring,
 }

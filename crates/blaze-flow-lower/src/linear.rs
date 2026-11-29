@@ -1,0 +1,2691 @@
+//! The linearity check: a value of a `#[blaze::linear]` type, or an error of a
+//! `#[blaze::must_handle]` type, is never dropped implicitly (docs/v2/plan/design/linear.md,
+//! errors-must-be-handled.md phase 2). It runs once per checked body, after the borrow check
+//! lowered it, from front2's borrow_linear.rs, and its findings refuse the item as a borrow
+//! error does.
+//!
+//! **Gate.** The body's expression and pattern types are asked first ([`Types::holds`], each
+//! ADT's summary from [`LinearFacts`]); a body none of whose types holds a marked value is
+//! [`LinearOutcome::NoLinear`] and is not lowered again: a program with no mark pays one walk of
+//! its types and nothing else.
+//!
+//! **Flow.** Otherwise the body is lowered once more with the lowering's [`Hooks`] on (each place
+//! row's type, each aggregate's expression, each switch's arms), and a forward may-analysis runs
+//! over the flow's place rows with four bits a row (`OWN_*`: the row is itself a marked value,
+//! live and whole; `REST_*`: a part of it no row covers may hold one). A move clears the moved
+//! rows and the `OWN` of every row above them (a destructured value is consumed, rule 2); a
+//! write sets the written rows from the value (a call's result: everything its type holds; a
+//! move: the moved rows' bits; a constant: only its own mark; an aggregate: each operand into
+//! its field); a switch edge applies what its arm's pattern proves ([`Pass::narrow`], the whole
+//! pattern, nested: rows of other variants hold nothing at every level, a part no row covers
+//! holds what its subpattern lets through, an or-pattern proves what one of its alternatives
+//! does, and a variant test of a must-handle error consumes it); a failed unguarded arm proves
+//! its `Not` facts to the later arms. A `StorageDead`, a `Drop`, an overwrite or a `Return`
+//! that meets a set bit is a finding.
+//!
+//! **Async.** An `async fn`'s root block is lowered as the borrow check lowers it (coroutine.rs
+//! `lower_async_linear`) and checked like any body, with rule 5 at each `Suspend`: a linear
+//! value live there is a finding ([`LinearKind::InCoroutine`]); an `.await`'s own result is
+//! made at the resumption (its poll's `Pending` edge holds nothing, `EdgeFact::Pending`), so
+//! only a value made before the `.await` and ended after it is live there; the cancel edge (the future
+//! dropped there) is followed holding nothing, as unwinding is not walked (rule 3; a must-handle
+//! error dropped by a cancellation is not the body's drop, errors-must-be-handled.md phase 2).
+//!
+//! **Closures** (linear.md rule 8). Each closure of the body that names a marked value (an
+//! expression or pattern of a holding type inside its range) is its own flow, as it is for the
+//! borrow check (closure.rs `lower_closure_linear`): its arguments (the captures the body owns,
+//! then its parameters) are live on entry and must be consumed on every exit, exactly as a fn's
+//! parameters are; its return place hands what it holds to the caller. In the owner, a closure
+//! type of this body holds what its by-value captures hold ([`Types::holds`]), so the closure
+//! value made at the expression (an aggregate of its captures) carries them: calling an `FnOnce`
+//! closure moves it (consumed), giving it to a call moves it (consumed, the rule 4 hole), and
+//! dropping it uncalled is the finding. A by-value capture of an `Fn`/`FnMut` closure is reached
+//! through `&self` in the body, so nothing can consume it: a finding at the closure,
+//! [`LinearKind::HeldByFnClosure`].
+//!
+//! **Not built** (each named in linear.md "Status"): generic admission (rule 4: a type
+//! parameter's `#[blaze::linear]` mark is not in the heads, so a parameter is linear nowhere
+//! and a move into any call consumes); the error-exit abandonment of rule 6 (the stricter
+//! reading: a `?` with a live linear value is a finding); `DropWith` elaboration (a finding
+//! like any other); `async` closures (a marked value named anywhere inside one is a finding,
+//! [`LinearKind::InAsyncBlock`]).
+//!
+//! **Async blocks nested in a body** (2026-11-28 round 4, uncompiled) are checked as closures
+//! are: each that names a marked value is lowered again as its own flow (coroutine.rs
+//! `lower_async_linear` of the block) with its captures live on entry, rule 5 at each of its
+//! suspensions (a linear value held across one is a finding; a must-handle one is not); in the
+//! owner, its future holds what its by-value captures hold ([`Types::futs`]), so a future
+//! holding a linear capture must be awaited, run or handed on like any linear value.
+//!
+//! **Inline const blocks** (2026-11-28 round 5, uncompiled): each that names a marked value is
+//! lowered again as its own flow (const_block.rs `lower_const_block_linear`), with no arguments
+//! (it names none of the owner's locals); its value, which the owner takes as a constant, is a
+//! new value at each evaluation, so a block whose type holds a marked value is
+//! [`LinearKind::FromConst`], as a `const` item's read is.
+//!
+//! **Proved empty behind a reference** ([`OPEN`]): a place behind a reference is untracked,
+//! but a switch that proves it holds nothing (`if self.x.is_none()`, `if let None = &self.x`,
+//! a tuple scrutinee `(&due, ..)` matched `(None, ..)`) lets the next write to it overwrite
+//! nothing, until a call, a drop, a suspension or a write through a reference.
+//!
+//! **Rows shown.** With a `show` sink ([`check_linear`]), each flow checked writes its place
+//! rows (local, parent, projection, the bits its type gives) and, per statement of the last
+//! pass, the rows whose bits are set after it ([`Pass::show_rows`]): what the pass saw.
+
+use blaze_flow::{Block, Flow, Local, Operand, Place, Proj, Stmt, StmtKind, Value};
+use blaze_own::Vec;
+use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Def, Expr, ExprId, ItemKey, PNode, PTy, PTys, Pat, PatId};
+use core::alloc::Allocator;
+use core::fmt::Write as _;
+
+use crate::{Facts, Form, Refusal};
+
+/// The two kinds of marked value, as bits.
+const L: u8 = 1;
+const M: u8 = 2;
+/// A row's state: `OWN` bits are `L`/`M`, `REST` bits are the same shifted by two.
+const OWN: u8 = L | M;
+const REST_SHIFT: u8 = 2;
+
+/// An ADT's own mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    None,
+    /// `#[blaze::linear]`.
+    Linear,
+    /// `#[blaze::must_handle]`.
+    MustHandle,
+}
+
+/// What a part (a field, or an ADT as a whole) holds: `fixed` the marked kinds it holds at every
+/// instantiation (bits `1` linear, `2` must-handle), `args` the type arguments (bit `i`, the
+/// ADT's `i`th generic) whose marked values it holds.
+/// `args_m` (within `args`): the arguments whose must-handle values it holds too. A struct
+/// holds none (errors-must-be-handled.md phase 2: a move into a struct's field consumes the
+/// error; the struct is ordinary); an enum, a tuple and a `#[blaze::holds]` type hold them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Holds {
+    pub fixed: u8,
+    pub args: u64,
+    pub args_m: u64,
+}
+
+impl Holds {
+    /// Every argument, linear and must-handle values alike (a `#[blaze::holds]` type).
+    pub const ALL_ARGS: Holds = Holds { fixed: 0, args: u64::MAX, args_m: u64::MAX };
+
+    pub fn union(self, o: Holds) -> Holds {
+        Holds { fixed: self.fixed | o.fixed, args: self.args | o.args, args_m: self.args_m | o.args_m }
+    }
+
+    /// The same, holding no must-handle value (a struct's field).
+    pub fn without_must_handle(self) -> Holds {
+        Holds { fixed: self.fixed & !M, args: self.args, args_m: 0 }
+    }
+}
+
+/// The kind bits of a [`Holds::fixed`]: a linear value.
+pub const HOLDS_LINEAR: u8 = L;
+/// The kind bits of a [`Holds::fixed`]: a must-handle value.
+pub const HOLDS_MUST_HANDLE: u8 = M;
+
+/// What the check reads of an ADT ([`LinearFacts::adt`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinearAdt {
+    pub mark: Mark,
+    /// What its fields hold, all variants together, and a holder's arguments.
+    pub holds: Holds,
+    pub is_enum: bool,
+    pub variants: u32,
+    /// `Box` (`owned_box`): its content is argument 0, behind `DerefBox`.
+    pub boxed: bool,
+    /// `#[blaze::holds]` (rule 7): it holds each of its type arguments, though no field does.
+    pub holder: bool,
+}
+
+/// What a call does to a marked value it is given by value, beyond moving it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Callee {
+    Plain,
+    /// `mem::forget`, `mem::drop`, `ManuallyDrop::new`, `Box::leak`: drops or leaks the value
+    /// on purpose (linear.md "What it is").
+    Forgets,
+    /// A library method that may drop some of what it is given by value without returning it,
+    /// by a state the check does not follow (an `Option`'s or a `Result`'s variant): `recv`,
+    /// the part of the receiver (argument 0) it may drop; `args`, bit `j` set when argument `j`
+    /// (`1..8`) may be dropped. What is not named is handed on (returned, or given to a
+    /// callable whose body is checked). Each named part holding a marked value is
+    /// [`LinearKind::Discarded`] (linear.md rule 4, "Library callees"; the per-method table is
+    /// front2 borrow_linear.rs `MAY_DROP`).
+    MayDrop { recv: Part, args: u8 },
+    /// `Result::unwrap_or_else`, `Result::map_or_else`: the `Err` is handed to the callable in
+    /// argument 1 (after the receiver). A closure expression of this body there has its body
+    /// checked (the error is its parameter), so the call hands the error on; anything else there
+    /// (a path, a local) is taken as `MayDrop { recv: Part::Err, args: 0 }`.
+    ErrorToClosure,
+    /// A library method that drops elements behind its `&mut` receiver (`Option::insert`'s old
+    /// value, `truncate`, `clear`): when the receiver's element type (its type arguments, not
+    /// the receiver's own mark) holds a marked value, that is [`LinearKind::Discarded`].
+    DropsHeld,
+    /// A test of its `&` receiver's variant (`Option::is_none`, `Option::is_some`): given nothing
+    /// by value; when its `bool` is switched on right after, the receiver is variant `on_true`
+    /// on the `true` edge and `on_false` on the other (variant indices of the receiver's enum),
+    /// so `if x.is_none() { x = Some(e) }` overwrites nothing ([`Pass::new`]'s tests).
+    Discriminates { on_true: u32, on_false: u32 },
+}
+
+/// The part of a receiver a [`Callee::MayDrop`] method may drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Nothing: the receiver's content is handed on (`ok_or`'s `Some` payload, `map_or`'s to `f`).
+    Nothing,
+    /// A `Result`'s `Err` (`ok`, `unwrap_or`): a must-handle error in it.
+    Err,
+    /// A `Result`'s `Ok` payload (`err`, `and`): a linear value in it.
+    Ok,
+    /// Any of it (`Option::and`, `xor`, `zip`, `filter`).
+    Whole,
+}
+
+impl Part {
+    /// The kinds of marked value the part may be.
+    fn bits(self) -> u8 {
+        match self {
+            Part::Nothing => 0,
+            Part::Err => M,
+            Part::Ok => L,
+            Part::Whole => L | M,
+        }
+    }
+}
+
+/// The check's questions (front2 borrow_linear.rs answers them from the head records). `None`:
+/// not read, and the body is not checked ([`NotChecked::Fact`]), never taken as unmarked.
+pub trait LinearFacts {
+    fn adt(&self, adt: ItemKey) -> Option<LinearAdt>;
+    fn field(&self, adt: ItemKey, variant: u32, field: u32) -> Option<Holds>;
+    fn field_count(&self, adt: ItemKey, variant: u32) -> Option<u32>;
+    fn callee(&self, callee: ItemKey) -> Callee;
+    /// The body's owner is `#[blaze::consumes]`: its by-value parameters are not linear in it.
+    fn owner_consumes(&self) -> bool;
+}
+
+/// Why a value is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LinearKind {
+    /// Dropped where its scope, a temporary or an early exit (`return`, `?`, `break`) ends.
+    Dropped,
+    /// Overwritten while it held one.
+    Overwritten,
+    /// Written over or dropped behind a reference: the old value is dropped untracked.
+    BehindRef,
+    /// Given to `mem::forget`, `mem::drop`, `ManuallyDrop::new` or `Box::leak`.
+    Forgotten,
+    /// A must-handle error given to a `Result` method that drops it.
+    Discarded,
+    /// Captured by value into an `Fn` or `FnMut` closure (rule 8): its body reaches the value
+    /// through `&self` and cannot move it, so the closure value's drop is the only end it has.
+    HeldByFnClosure,
+    /// A linear value live at a suspension of an `async` body (rule 5): the future may be
+    /// dropped there, where no code of the body runs.
+    InCoroutine,
+    /// Named inside an `async` closure: its body is not checked yet (a nested `async` block's
+    /// is, as its own flow).
+    InAsyncBlock,
+    /// Read from a `const` or `static` (a copy of a marked value), or the value of an inline
+    /// `const { .. }` block (an anonymous `const`: each evaluation site makes a new one).
+    FromConst,
+    /// A marked type that is `Copy` (linear.md "Copy"): every read of it makes a second value
+    /// that must be ended, where no move is, so "ended once" means nothing for it.
+    CopyMarked,
+}
+
+/// One finding, at an item-relative range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LinearFinding {
+    pub lo: u32,
+    pub hi: u32,
+    pub kind: LinearKind,
+    /// The value is a must-handle error (`#[blaze::must_handle]`), not a linear value.
+    pub must_handle: bool,
+}
+
+/// What the check found.
+pub enum LinearOutcome<A: Allocator> {
+    /// No type of the body holds a marked value: there was nothing to check.
+    NoLinear,
+    /// The check ran to the end of the body's flow; empty findings is a clean body.
+    Checked(Vec<LinearFinding, A>),
+}
+
+/// Why the check did not run to the end: the body is "not checked", never a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotChecked {
+    Lowering(Refusal),
+    /// ADT `adt`'s summary was not read where the check met it (`at`): the facts hold no
+    /// answer for it (front2 borrow_linear.rs gathers every ADT the body's types and the
+    /// gathered ADTs' fields reach in owned positions, so an ADT asked past those is a bug of
+    /// the asking or the gathering, named by both).
+    Fact { adt: ItemKey, at: MetAt },
+    /// A table or a pass bound was reached (rule 18): which, and its limit.
+    Bound { what: &'static str, limit: u64 },
+    /// A place row the lowering made without naming its type (none should exist: every row
+    /// comes from `set_local` or `project_mark`); refused, never taken as holding nothing.
+    Untyped(Place),
+}
+
+/// Where the check met an ADT it asked about ([`NotChecked::Fact`], rule 19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetAt {
+    /// At an expression, a pattern or a statement: its item-relative range.
+    Range { lo: u32, hi: u32 },
+    /// Laying out the place rows of local `local` (before any statement is walked).
+    Row { local: u32 },
+}
+
+/// A place row's type as the lowering named it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Unset,
+    /// A reference the lowering made (an overloaded deref's or index's temporary): owns nothing.
+    Ref,
+    Ty(PTy),
+}
+
+/// The lowering's tables for the check, filled only when [`check_linear`] lowers.
+pub(crate) struct Hooks<A: Allocator + Copy> {
+    place_ty: Vec<Slot, A>,
+    aggs: Vec<(Stmt, ExprId, bool), A>,
+    arms: Vec<(Stmt, ExprId), A>,
+    lets: Vec<(Stmt, PatId), A>,
+    /// The switch an or-pattern that binds makes to bind each alternative (pattern_forms.rs
+    /// `or_alternatives`), and the or-pattern: edge `i` is alternative `i`.
+    ors: Vec<(Stmt, PatId), A>,
+}
+
+impl<A: Allocator + Copy> Hooks<A> {
+    pub(crate) fn new_in(alloc: A) -> Self {
+        Hooks { place_ty: Vec::new_in(alloc), aggs: Vec::new_in(alloc), arms: Vec::new_in(alloc), lets: Vec::new_in(alloc), ors: Vec::new_in(alloc) }
+    }
+
+    /// Row `p`'s type (`None`: a reference the lowering made).
+    pub(crate) fn place_ty(&mut self, p: Place, t: Option<PTy>) {
+        let i = p.index();
+        if self.place_ty.len() <= i {
+            self.place_ty.resize(i + 1, Slot::Unset);
+        }
+        self.place_ty[i] = match t {
+            Some(t) => Slot::Ty(t),
+            None => Slot::Ref,
+        };
+    }
+
+    pub(crate) fn aggregate(&mut self, s: Stmt, e: ExprId, fmt: bool) {
+        self.aggs.push((s, e, fmt));
+    }
+
+    pub(crate) fn match_arms(&mut self, s: Stmt, e: ExprId) {
+        self.arms.push((s, e));
+    }
+
+    pub(crate) fn let_branch(&mut self, s: Stmt, pat: PatId) {
+        self.lets.push((s, pat));
+    }
+
+    pub(crate) fn or_branch(&mut self, s: Stmt, pat: PatId) {
+        self.ors.push((s, pat));
+    }
+}
+
+/// The most nested type steps one `holds` question takes (rule 18).
+const MOST_TY_DEPTH: u32 = 128;
+/// The most row-states (blocks times rows) the analysis keeps (rule 18).
+const MOST_STATES: usize = 1 << 24;
+const TY_BOUND: NotChecked = NotChecked::Bound { what: "the linearity check's type walk (nesting)", limit: MOST_TY_DEPTH as u64 };
+/// The most projections a path between two rows has (rule 18).
+const MOST_PATH: usize = 32;
+/// The edge index of a suspension's cancel edge ([`Pass::succs`]).
+const CANCEL: u32 = u32::MAX;
+
+/// Each type's marked kinds, asked once.
+struct Types<'t, 'l, A: Allocator + Copy> {
+    tys: PTys<'t>,
+    lin: &'l dyn LinearFacts,
+    memo: Vec<(PTy, u8), A>,
+    /// The first ADT asked and not answered, and where.
+    unread: Option<(ItemKey, MetAt)>,
+    /// Where the check is now (what an unread ADT is met at).
+    here: MetAt,
+    bound: bool,
+    /// The body's owner: a closure type of it (`PNode::Closure { owner, .. }`) holds what its
+    /// by-value captures hold.
+    owner: ItemKey,
+    /// Per closure of the body, by ordinal (`Checked::closures` row), each by-value capture's
+    /// type: `(ordinal, type)`, sorted. A closure of another item (reached through a call's
+    /// result) holds nothing here, as before (its captures are not this body's facts).
+    caps: Vec<(u32, PTy), A>,
+    /// Per `async` block of the body (not an `async fn`'s root), each by-value capture's type:
+    /// `(block, coroutine ordinal, type)`. Its future (`PNode::Future(block, ..)`, or
+    /// `PNode::Coroutine { owner, ordinal, .. }` of this owner) holds what they hold: a future
+    /// holding a linear capture is linear until it is run or handed on (linear.md rule 5).
+    futs: Vec<(ExprId, u32, PTy), A>,
+}
+
+impl<A: Allocator + Copy> Types<'_, '_, A> {
+    fn note_unread(&mut self, k: ItemKey) {
+        if self.unread.is_none() {
+            self.unread = Some((k, self.here));
+        }
+    }
+
+    /// The refusal for the first unread ADT, if any.
+    fn unread_refusal(&self) -> Option<NotChecked> {
+        self.unread.map(|(adt, at)| NotChecked::Fact { adt, at })
+    }
+
+    fn adt(&mut self, k: ItemKey) -> Option<LinearAdt> {
+        let a = self.lin.adt(k);
+        if a.is_none() {
+            self.note_unread(k);
+        }
+        a
+    }
+
+    fn mark_bits(m: Mark) -> u8 {
+        match m {
+            Mark::None => 0,
+            Mark::Linear => L,
+            Mark::MustHandle => M,
+        }
+    }
+
+    /// The kinds of marked value `t` itself is (its ADT's mark).
+    fn own(&mut self, t: PTy) -> u8 {
+        match self.tys.node(t) {
+            Ok(PNode::Adt(k, _)) => self.adt(k).map_or(0, |a| Self::mark_bits(a.mark)),
+            _ => 0,
+        }
+    }
+
+    /// The kinds of marked value `t` holds, itself or in a part.
+    fn holds(&mut self, t: PTy) -> u8 {
+        self.holds_at(t, 0)
+    }
+
+    /// What the by-value captures of the `async` block `is` picks out of [`Types::futs`] hold.
+    fn future_holds(&mut self, is: impl Fn(&(ExprId, u32, PTy)) -> bool, depth: u32) -> u8 {
+        let mut b = 0;
+        let mut i = 0;
+        while let Some(&row) = self.futs.get(i) {
+            if is(&row) {
+                b |= self.holds_at(row.2, depth + 1);
+            }
+            i += 1;
+        }
+        b
+    }
+
+    fn holds_at(&mut self, t: PTy, depth: u32) -> u8 {
+        if let Some(&(_, b)) = self.memo.iter().find(|(m, _)| *m == t) {
+            return b;
+        }
+        if depth > MOST_TY_DEPTH {
+            self.bound = true;
+            return 0;
+        }
+        let tys = self.tys;
+        let bits = match tys.node(t) {
+            Ok(PNode::Adt(k, args)) => match self.adt(k) {
+                Some(a) => {
+                    let args = tys.list(args).unwrap_or(&[]);
+                    Self::mark_bits(a.mark) | self.apply(a.holds, args, depth)
+                }
+                None => 0,
+            },
+            Ok(PNode::Tuple(l) | PNode::Record(_, l)) => {
+                let mut b = 0;
+                for &e in tys.list(l).unwrap_or(&[]) {
+                    b |= self.holds_at(e, depth + 1);
+                }
+                b
+            }
+            Ok(PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _)) => self.holds_at(e, depth + 1),
+            // A closure of this body: what its by-value captures hold (rule 1, "captures of a
+            // closure"), must-handle errors included (a closure is not a struct the error is
+            // moved into: it hands the error to its body, which must handle it).
+            Ok(PNode::Closure { owner, ordinal, .. }) if owner == self.owner => {
+                let mut b = 0;
+                let mut i = self.caps.partition_point(|&(o, _)| o < ordinal);
+                while let Some(&(o, ct)) = self.caps.get(i) {
+                    if o != ordinal {
+                        break;
+                    }
+                    b |= self.holds_at(ct, depth + 1);
+                    i += 1;
+                }
+                b
+            }
+            // An `async` block's future of this body: what its by-value captures hold.
+            Ok(PNode::Future(block, _, _)) => self.future_holds(|&(e, _, _)| e == block, depth),
+            Ok(PNode::Coroutine { owner, ordinal, .. }) if owner == self.owner => self.future_holds(|&(_, o, _)| o == ordinal, depth),
+            _ => 0,
+        };
+        self.memo.push((t, bits));
+        bits
+    }
+
+    /// `h` at the type arguments `args`.
+    fn apply(&mut self, h: Holds, args: &[PTy], depth: u32) -> u8 {
+        let mut b = h.fixed;
+        for (i, &a) in args.iter().enumerate().take(64) {
+            let bit = 1u64 << i;
+            if h.args & bit != 0 {
+                let sub = self.holds_at(a, depth + 1);
+                b |= if h.args_m & bit != 0 { sub } else { sub & !M };
+            }
+        }
+        b
+    }
+
+    fn field_count(&mut self, k: ItemKey, v: u32) -> u32 {
+        match self.lin.field_count(k, v) {
+            Some(n) => n,
+            None => {
+                self.note_unread(k);
+                0
+            }
+        }
+    }
+
+    fn field_bits(&mut self, k: ItemKey, args: &[PTy], v: u32, f: u32) -> u8 {
+        match self.lin.field(k, v, f) {
+            Some(h) => self.apply(h, args, 0),
+            None => {
+                self.note_unread(k);
+                0
+            }
+        }
+    }
+}
+
+/// A body lowered for the check ([`prepare_linear`]): each flow it checks (the owner's, then
+/// each closure's that names a marked value) and the gate's findings.
+struct Prepared<'b, 'c, F: Facts, A: Allocator + Copy> {
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    facts: &'b F,
+    flows: Vec<Checkable<'b, 'c, F, A>, A>,
+    /// The gate's findings (`InAsyncBlock`, `FromConst`).
+    gate: Vec<LinearFinding, A>,
+    /// Per closure of the body, by ordinal, each by-value capture's type ([`Types::caps`]).
+    caps: Vec<(u32, PTy), A>,
+    /// Per nested `async` block, each by-value capture's type ([`Types::futs`]).
+    futs: Vec<(ExprId, u32, PTy), A>,
+}
+
+/// One flow of a [`Prepared`] body.
+struct Checkable<'b, 'c, F: Facts, A: Allocator + Copy> {
+    lower: blaze_own::Box<crate::Lower<'b, 'c, F, A, crate::one_call::Production>, A>,
+    flow: Flow<A>,
+    hooks: Hooks<A>,
+    of: Of,
+}
+
+/// Whose flow a [`Checkable`] is.
+#[derive(Clone, Copy)]
+enum Of {
+    /// The owner's (an `async fn`'s root block's included).
+    Owner,
+    /// Closure `e`'s, of the kind the type check settled.
+    Closure(ExprId, ClosureKind),
+    /// Nested `async` block `e`'s: its captures are its arguments.
+    AsyncBlock(ExprId),
+    /// Inline const block `e`'s (const_block.rs): no arguments, its value its return place.
+    ConstBlock(ExprId),
+}
+
+/// What [`prepare_linear`] made.
+enum Prepare<P> {
+    /// No type of the body holds a marked value: nothing to check, nothing lowered.
+    NoLinear,
+    Ready(P),
+}
+
+/// The check of one body: [`prepare_linear`] (the gate, then each flow lowered), then
+/// [`check_prepared`] (each flow checked to its end). `lin` answers for every ADT the body's
+/// types reach, behind references included (front2 borrow_linear.rs gathers them): a place row
+/// the lowering made, an auto-deref copy `*r` into an owned temporary among them, has a type
+/// whose ADTs are in owned or pointee positions of an expression's or pattern's type. One
+/// asked past that is [`NotChecked::Fact`], never an answer. `show`: each flow checked writes
+/// its rows there, and its bits after each statement ([`Pass::show_rows`]).
+pub fn check_linear<A: Allocator + Copy, F: Facts>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    facts: &F,
+    lin: &dyn LinearFacts,
+    show: Option<&mut (dyn core::fmt::Write + '_)>,
+    alloc: A,
+) -> Result<LinearOutcome<A>, NotChecked> {
+    match prepare_linear(body, ck, facts, lin, alloc)? {
+        Prepare::NoLinear => Ok(LinearOutcome::NoLinear),
+        Prepare::Ready(p) => check_prepared(p, lin, show, alloc),
+    }
+}
+
+/// The first half of the check of one body: the gate over its expression and pattern types,
+/// then the owner's flow (or an `async fn`'s root block's) and the flow of each closure that
+/// names a marked value (rule 8, the module doc) lowered with their tables kept. A marked value
+/// named inside a nested async block or an `async` closure is the gate's finding by kind.
+fn prepare_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    facts: &'b F,
+    lin: &dyn LinearFacts,
+    alloc: A,
+) -> Result<Prepare<Prepared<'b, 'c, F, A>>, NotChecked> {
+    // Each closure's by-value captures, by ordinal: what its type holds in the owner.
+    let closures = ck.closures.column::<0>();
+    let mut caps: Vec<(u32, PTy), A> = Vec::new_in(alloc);
+    for (ordinal, &ce) in closures.iter().enumerate() {
+        for f in ck.env_fields_by::<blaze_typeck::Places>(ce) {
+            if f.how != CaptureKind::ByValue {
+                continue;
+            }
+            let Some(t) = f.place_ty(ck) else {
+                return Err(NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, ce) }));
+            };
+            caps.push((ordinal as u32, t));
+        }
+    }
+    // Each nested `async` block's by-value captures: what its future holds in the owner.
+    let mut futs: Vec<(ExprId, u32, PTy), A> = Vec::new_in(alloc);
+    for (i, x) in body.exprs.iter().enumerate() {
+        let e = ExprId(i as u32);
+        if !matches!(x, Expr::AsyncBlock { .. }) || (body.coroutine.is_some() && e == body.root) {
+            continue;
+        }
+        let Some(ordinal) = blaze_typeck::coroutine_id::async_ordinal(body, e) else {
+            return Err(NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, e) }));
+        };
+        for f in ck.env_fields_by::<blaze_typeck::Places>(e) {
+            if f.how != CaptureKind::ByValue {
+                continue;
+            }
+            let Some(t) = f.place_ty(ck) else {
+                return Err(NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, e) }));
+            };
+            futs.push((e, ordinal, t));
+        }
+    }
+    // The checked types' table, as the lowering reads it (`Lower::new`).
+    let mut types = Types {
+        tys: ck.types.view(),
+        lin,
+        memo: Vec::new_in(alloc),
+        unread: None,
+        here: MetAt::Range { lo: 0, hi: 0 },
+        bound: false,
+        owner: body.owner,
+        caps,
+        futs,
+    };
+    // The gate, and the kinds the flow does not follow.
+    let mut out: Vec<LinearFinding, A> = Vec::new_in(alloc);
+    let mut any = false;
+    // The nested bodies, by their expression's range: each closure, each inline const block and
+    // each async block but an `async fn`'s root block (its flow is the owner's, below), each its
+    // own flow below; `true`: an `async` closure, refused by kind.
+    let mut nested: Vec<(u32, u32, ExprId, bool), A> = Vec::new_in(alloc);
+    for (i, x) in body.exprs.iter().enumerate() {
+        let is_async = match *x {
+            Expr::Closure { is_async, .. } => is_async,
+            Expr::ConstBlock { .. } => false,
+            Expr::AsyncBlock { .. } if !(body.coroutine.is_some() && ExprId(i as u32) == body.root) => false,
+            _ => continue,
+        };
+        if let Some(r) = body.expr_ranges.get(i) {
+            nested.push((r.start, r.end, ExprId(i as u32), is_async));
+        }
+    }
+    // Per nested body: a marked value is named inside it (a closure's flow is checked).
+    let mut wanted: Vec<bool, A> = Vec::new_in(alloc);
+    wanted.resize(nested.len(), false);
+    for (i, &t) in ck.expr_ty.iter().enumerate() {
+        if let Some(r) = body.expr_ranges.get(i) {
+            types.here = MetAt::Range { lo: r.start, hi: r.end };
+        }
+        let bits = types.holds(t);
+        if bits == 0 {
+            continue;
+        }
+        any = true;
+        let e = ExprId(i as u32);
+        let Some(r) = body.expr_ranges.get(i) else { continue };
+        let must_handle = bits & L == 0;
+        let at = |kind| LinearFinding { lo: r.start, hi: r.end, kind, must_handle };
+        // Inside any `async` closure (not only the innermost): its body is not checked as a flow.
+        let mut in_async = false;
+        for (j, &(lo, hi, _, is_async)) in nested.iter().enumerate() {
+            if lo <= r.start && r.end <= hi {
+                in_async |= is_async;
+                wanted[j] = true;
+            }
+        }
+        if in_async {
+            out.push(at(LinearKind::InAsyncBlock));
+        }
+        if let Some(Expr::Path(..)) = body.exprs.get(i)
+            && let Some(row) = crate::first_row(ck.expr_defs.column::<0>(), e)
+            && matches!(ck.expr_defs.column::<1>()[row], Def::Const(_) | Def::Static(..))
+        {
+            out.push(at(LinearKind::FromConst));
+        }
+        // An inline const block's value, a constant in the owner (const_block.rs: an anonymous
+        // `const`), is a new value at each evaluation, as a `const` item's read is.
+        if let Some(Expr::ConstBlock { .. }) = body.exprs.get(i) {
+            out.push(at(LinearKind::FromConst));
+        }
+    }
+    for (i, &t) in ck.pat_ty.iter().enumerate() {
+        let Some(r) = body.pat_ranges.get(i) else {
+            any |= types.holds(t) != 0;
+            continue;
+        };
+        types.here = MetAt::Range { lo: r.start, hi: r.end };
+        if types.holds(t) == 0 {
+            continue;
+        }
+        any = true;
+        // A closure parameter of a marked type (`|e| ..`, `|_| ..`) names one in its closure.
+        for (j, &(lo, hi, _, _)) in nested.iter().enumerate() {
+            if lo <= r.start && r.end <= hi {
+                wanted[j] = true;
+            }
+        }
+    }
+    if let Some(why) = types.unread_refusal() {
+        return Err(why);
+    }
+    if types.bound {
+        return Err(TY_BOUND);
+    }
+    if !any {
+        return Ok(Prepare::NoLinear);
+    }
+    // The body lowered again, its tables kept (the same lowering the borrow check ran); an
+    // `async fn`'s root block as borrows.rs lowers it (coroutine.rs `lower_async`).
+    let (mut l, flow) = if body.coroutine.is_some() {
+        crate::coroutine::lower_async_linear(body, ck, body.root, facts, alloc).map_err(NotChecked::Lowering)?
+    } else {
+        let mut l: blaze_own::Box<crate::Lower<'_, '_, F, A, crate::one_call::Production>, A> = crate::Lower::new(body, ck, facts, alloc);
+        l.lin = Some(Hooks::new_in(alloc));
+        let ran = l.run();
+        l.finish_held(ran).map_err(NotChecked::Lowering)?;
+        let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(blaze_flow::FlowBuilder::new_in(1, 0, alloc)));
+        let flow = b
+            .finish()
+            .map_err(|_| NotChecked::Lowering(Refusal { form: Form::Builder, range: crate::range_of(body, body.root) }))?;
+        (l, flow)
+    };
+    let Some(hooks) = l.lin.take() else {
+        return Err(NotChecked::Bound { what: "the lowering's linearity tables (not kept)", limit: 0 });
+    };
+    let mut flows: Vec<Checkable<'b, 'c, F, A>, A> = Vec::new_in(alloc);
+    flows.push(Checkable { lower: l, flow, hooks, of: Of::Owner });
+    // Each closure and each nested `async` block that names a marked value, lowered as its own
+    // flow (rule 8; an `async` block as an `async fn`'s root is, coroutine.rs
+    // `lower_async_linear`: its captures are its arguments, live on entry).
+    for j in 0..nested.len() {
+        let (lo, hi, ce, is_async) = nested[j];
+        if is_async || !wanted[j] {
+            continue;
+        }
+        // Inside an `async` closure: what it names there is that body's refusal by kind already.
+        if nested.iter().any(|&(a, b, _, asy)| asy && a <= lo && hi <= b) {
+            continue;
+        }
+        if let Some(Expr::AsyncBlock { .. }) = body.exprs.get(ce.ix()) {
+            let (mut al, aflow) = crate::coroutine::lower_async_linear(body, ck, ce, facts, alloc).map_err(NotChecked::Lowering)?;
+            let Some(ah) = al.lin.take() else {
+                return Err(NotChecked::Bound { what: "the async block lowering's linearity tables (not kept)", limit: 0 });
+            };
+            flows.push(Checkable { lower: al, flow: aflow, hooks: ah, of: Of::AsyncBlock(ce) });
+            continue;
+        }
+        if let Some(Expr::ConstBlock { .. }) = body.exprs.get(ce.ix()) {
+            let (mut kl, kflow) = crate::const_block::lower_const_block_linear(body, ck, ce, facts, alloc).map_err(NotChecked::Lowering)?;
+            let Some(kh) = kl.lin.take() else {
+                return Err(NotChecked::Bound { what: "the const block lowering's linearity tables (not kept)", limit: 0 });
+            };
+            flows.push(Checkable { lower: kl, flow: kflow, hooks: kh, of: Of::ConstBlock(ce) });
+            continue;
+        }
+        let malformed = NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, ce) });
+        let Some(row) = closures.iter().position(|&c| c == ce) else { return Err(malformed) };
+        let Some(&kind) = ck.closures.column::<1>().get(row) else { return Err(malformed) };
+        let (mut cl, cflow) = crate::closure::lower_closure_linear(body, ck, ce, facts, alloc).map_err(NotChecked::Lowering)?;
+        let Some(ch) = cl.lin.take() else {
+            return Err(NotChecked::Bound { what: "the closure lowering's linearity tables (not kept)", limit: 0 });
+        };
+        flows.push(Checkable { lower: cl, flow: cflow, hooks: ch, of: Of::Closure(ce, kind) });
+    }
+    if let Some(why) = types.unread_refusal() {
+        return Err(why);
+    }
+    if types.bound {
+        return Err(TY_BOUND);
+    }
+    let (caps, futs) = (types.caps, types.futs);
+    Ok(Prepare::Ready(Prepared { body, ck, facts, flows, gate: out, caps, futs }))
+}
+
+/// The second half of the check of one body ([`prepare_linear`] made `p`): each flow checked to
+/// its end, its arguments live on entry (a closure's always; the owner's unless it is
+/// `#[blaze::consumes]`). Also:
+/// - an `Fn`/`FnMut` closure's by-value marked capture: [`LinearKind::HeldByFnClosure`];
+/// - an expression or pattern of a marked type that is `Copy` ([`LinearKind::CopyMarked`]),
+///   once per type, at its first one.
+fn check_prepared<F: Facts, A: Allocator + Copy>(
+    p: Prepared<'_, '_, F, A>,
+    lin: &dyn LinearFacts,
+    mut show: Option<&mut (dyn core::fmt::Write + '_)>,
+    alloc: A,
+) -> Result<LinearOutcome<A>, NotChecked> {
+    let (body, ck) = (p.body, p.ck);
+    let mut types = Types {
+        tys: ck.types.view(),
+        lin,
+        memo: Vec::new_in(alloc),
+        unread: None,
+        here: MetAt::Range { lo: 0, hi: 0 },
+        bound: false,
+        owner: body.owner,
+        caps: p.caps,
+        futs: p.futs,
+    };
+    let mut out = p.gate;
+    // A marked type that is `Copy`: a copy is a second value that must be ended, made where no
+    // move is (linear.md "Copy"), so no flow can hold it to one end.
+    let mut copied: Vec<ItemKey, A> = Vec::new_in(alloc);
+    let sites = ck.expr_ty.iter().zip(body.expr_ranges.iter()).chain(ck.pat_ty.iter().zip(body.pat_ranges.iter()));
+    for (&t, r) in sites {
+        let Ok(PNode::Adt(k, _)) = types.tys.node(t) else { continue };
+        if copied.contains(&k) {
+            continue;
+        }
+        types.here = MetAt::Range { lo: r.start, hi: r.end };
+        let own = types.own(t);
+        if own != 0 && p.facts.adt(k).is_some_and(|a| a.copy) {
+            copied.push(k);
+            out.push(LinearFinding { lo: r.start, hi: r.end, kind: LinearKind::CopyMarked, must_handle: own & L == 0 });
+        }
+    }
+    for c in p.flows.iter() {
+        let args_live = match c.of {
+            // A `#[blaze::consumes]` owner's parameters are not linear in it.
+            Of::Owner => !lin.owner_consumes(),
+            // An `async` block's captures by value are its to end: it is polled to its end
+            // once, so no `Fn`-like reuse arises (a future dropped part-way is the
+            // suspension's finding, rule 5).
+            Of::AsyncBlock(_) => true,
+            // A const block has no arguments (it names none of the owner's locals).
+            Of::ConstBlock(_) => false,
+            // A closure's arguments (the captures it owns, then its parameters) are live on
+            // entry, whatever the owner is.
+            Of::Closure(ce, kind) => {
+                // An `Fn`/`FnMut` closure's by-value capture: its body reaches it through `&self`
+                // and cannot move it out (E0507), so only the closure value's drop ends it.
+                if kind != ClosureKind::FnOnce {
+                    let r = body.expr_ranges.get(ce.ix()).copied().unwrap_or_default();
+                    for f in ck.env_fields_by::<blaze_typeck::Places>(ce) {
+                        if f.how != CaptureKind::ByValue {
+                            continue;
+                        }
+                        let Some(t) = f.place_ty(ck) else {
+                            return Err(NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, ce) }));
+                        };
+                        types.here = MetAt::Range { lo: r.start, hi: r.end };
+                        let bits = types.holds(t);
+                        if bits != 0 {
+                            out.push(LinearFinding { lo: r.start, hi: r.end, kind: LinearKind::HeldByFnClosure, must_handle: bits & L == 0 });
+                        }
+                    }
+                }
+                true
+            }
+        };
+        let of = match c.of {
+            Of::Owner => None,
+            Of::Closure(e, _) | Of::AsyncBlock(e) | Of::ConstBlock(e) => Some(e),
+        };
+        check_flow(&c.flow, &c.hooks, &*c.lower, &mut types, args_live, &mut out, show.as_deref_mut(), of, alloc)?;
+    }
+    if let Some(why) = types.unread_refusal() {
+        return Err(why);
+    }
+    if types.bound {
+        return Err(TY_BOUND);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(LinearOutcome::Checked(out))
+}
+
+/// One flow of the body checked to its end, its findings into `out`: `of` names it in `show`
+/// (`None`: the owner's; `Some(e)`: closure `e`'s); `args_live`: its arguments hold what their
+/// types hold on entry.
+#[expect(clippy::too_many_arguments, reason = "the flow, its lowering and tables, the types, the entry rule, the two outputs, the flow's name and the allocator")]
+fn check_flow<A: Allocator + Copy, F: Facts>(
+    flow: &Flow<A>,
+    hooks: &Hooks<A>,
+    lower: &crate::Lower<'_, '_, F, A, crate::one_call::Production>,
+    types: &mut Types<'_, '_, A>,
+    args_live: bool,
+    out: &mut Vec<LinearFinding, A>,
+    show: Option<&mut (dyn core::fmt::Write + '_)>,
+    of: Option<ExprId>,
+    alloc: A,
+) -> Result<(), NotChecked> {
+    let mut pass = Pass::new(flow, hooks, lower, types, alloc)?;
+    pass.run(args_live, out, show, of)
+}
+
+/// The kinds `b` (two bits, `L` and `M`) as the rows dump writes them.
+fn kinds(b: u8) -> &'static str {
+    match b & OWN {
+        0 => "-",
+        L => "L",
+        M => "M",
+        _ => "LM",
+    }
+}
+
+/// A statement's kind, one word, for the rows dump.
+fn stmt_word(k: &StmtKind) -> &'static str {
+    match k {
+        StmtKind::Assign { .. } => "assign",
+        StmtKind::Call { .. } => "call",
+        StmtKind::StorageLive(_) => "live",
+        StmtKind::StorageDead(_) => "dead",
+        StmtKind::Drop(_) => "drop",
+        StmtKind::Suspend { .. } => "suspend",
+        StmtKind::Return => "return",
+        StmtKind::Switch { .. } => "switch",
+        StmtKind::Goto(_) => "goto",
+        StmtKind::Activate(_) => "activate",
+        StmtKind::Mention(_) => "mention",
+        StmtKind::Unreachable => "unreachable",
+    }
+}
+
+/// Whether argument `n` (the receiver is 0) of call `x` is a closure expression of the body (not
+/// `async`): its body is checked as a flow ([`check_linear`]).
+fn closure_arg(body: &BodyView<'_>, x: &Expr, n: usize) -> bool {
+    let arg = match *x {
+        Expr::MethodCall { args, .. } => n.checked_sub(1).and_then(|j| body.expr_lists.get(args.range())?.get(j).copied()),
+        Expr::Call { args, .. } => body.expr_lists.get(args.range()).and_then(|l| l.get(n).copied()),
+        _ => None,
+    };
+    arg.is_some_and(|a| matches!(body.exprs.get(a.ix()), Some(Expr::Closure { is_async: false, .. })))
+}
+
+/// What one switch edge proves of its scrutinee row.
+#[derive(Clone, Copy, Debug)]
+enum EdgeFact {
+    /// The row matched pattern `pat` ([`Pass::narrow`]); `unguarded`: no guard follows, so a
+    /// variant test of a must-handle error in it consumes the error.
+    Is { at: Place, pat: PatId, unguarded: bool },
+    /// The row is not variant `v`.
+    Not { at: Place, v: u32 },
+    /// The row is an `.await`'s poll result on its `Pending` edge: `Poll::Pending` holds
+    /// nothing (core/src/task/poll.rs), so the row is empty there (rule 5, "the awaited call's
+    /// own result is made at the resumption").
+    Pending { at: Place },
+    /// The row is variant `v` of its enum, by a test that is no pattern (`x.is_none()` switched
+    /// on; [`Callee::Discriminates`]).
+    Variant { at: Place, v: u32 },
+}
+
+struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
+    flow: &'p Flow<A>,
+    lower: &'p crate::Lower<'b, 'c, F, A, crate::one_call::Production>,
+    types: &'p mut Types<'t, 'l, A>,
+    /// Per row: its type, whether it is behind a `Deref`, its own and its uncovered bits.
+    ty: Vec<Option<PTy>, A>,
+    deref: Vec<bool, A>,
+    own: Vec<u8, A>,
+    rest: Vec<u8, A>,
+    /// Per row, the bits it may carry: a row under a struct's field carries no must-handle bit
+    /// (errors-must-be-handled.md phase 2: the move into the field consumed the error).
+    mmask: Vec<u8, A>,
+    /// Per local, its rows.
+    rows: Vec<Vec<u32, A>, A>,
+    /// Per switch statement and target index, its facts: `(stmt, target, fact)`, sorted.
+    edges: Vec<(Stmt, u32, EdgeFact), A>,
+    /// Per aggregate statement: its variant (an enum's) and each operand's field.
+    aggs: Vec<(Stmt, Option<u32>, Vec<u32, A>), A>,
+    /// Per call range: what its callee does.
+    calls: Vec<(u32, u32, Callee), A>,
+    /// Per `&mut` borrow into a whole local (`l = &mut q`, two-phase included): `(l, q)`,
+    /// sorted. A call given `l` may store into `q` anything `q`'s type holds
+    /// (`first.get_or_insert(e)`, `v.push(e)` through an autoref), so `q` is filled after it.
+    lends: Vec<(u32, Place), A>,
+    /// What a row of reference type refers to, when the flow says so for its whole life: the
+    /// local is assigned once, a shared borrow `l = &q` (or a copy of such a local, or a tuple
+    /// field built from one: `(&due, ..)`): `(row, None, q)`, or `(tuple row, Some(j), q)` for
+    /// a field with no row of its own. A shared borrow lives to its last use, and nothing
+    /// writes or moves `q` while it lives, so a pattern proved through the reference at a
+    /// switch is proved of `q` there ([`Pass::narrow`]).
+    refs: Vec<(u32, Option<u32>, Place), A>,
+    /// Per row: behind a reference, every `Deref` on its path is through a `&mut` (`DerefBox`
+    /// is owned), so while the owner's flow still uses its root local no other path to it is
+    /// usable (the borrow check), and only code given a way to that local can write it
+    /// ([`Pass::touched`]). A row through a `&`, a raw pointer or an overloaded deref's
+    /// reference is reached by any code ([`Pass::reopen_reached`]).
+    unique: Vec<bool, A>,
+    /// Per row: its path names one place (no `Index` or `Subslice`: `Proj::Index` is any
+    /// index, so `a[i]` and `a[j]` share the row), so a proof about it is a proof about the
+    /// place written later ([`Pass::shut`]).
+    exact: Vec<bool, A>,
+    /// Per call and drop statement, `(stmt, local)` for each local whose referents the code it
+    /// runs may reach (the locals it is given, and every local those may have taken a way to:
+    /// [`Pass::find_reach`]), sorted; a lone `(stmt, u32::MAX)`: every local (past
+    /// [`MOST_TOUCHED`]).
+    touched: Vec<(u32, u32), A>,
+    alloc: A,
+}
+
+/// The most `(stmt, local)` rows [`Pass::touched`] holds; past it, a statement reaches every
+/// local (stricter, never a pass).
+const MOST_TOUCHED: usize = 1 << 20;
+
+/// The second half of a state (`st[m + q]` for row `q`, `m` the row count): for a row behind a
+/// reference (untracked), nonzero when it may hold what its type holds. It is set for every such
+/// row at entry, after any suspension or write through a reference, and on a cancel edge; after
+/// a call or a drop, for the rows that code may reach ([`Pass::reopen_reached`]: a row through
+/// `&mut`s only is reached only by code given a way to its root local); a drop of the place
+/// itself leaves it holding nothing (the assignment's own drop); a proof that the place holds nothing (`if let None = &self.x`, `if
+/// self.x.is_none()` switched on, a matched `None` behind a reference) clears it until then,
+/// so `self.x = Some(e)` there overwrites nothing ([`Pass::write_dest`]). Joined by OR, as the
+/// rows are: a place is shut only when every path into the block proved it empty.
+const OPEN: u8 = 1;
+
+impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l, A, F> {
+    fn new(
+        flow: &'p Flow<A>,
+        hooks: &Hooks<A>,
+        lower: &'p crate::Lower<'b, 'c, F, A, crate::one_call::Production>,
+        types: &'p mut Types<'t, 'l, A>,
+        alloc: A,
+    ) -> Result<Self, NotChecked> {
+        let m = flow.places.len();
+        if m.saturating_mul(2).saturating_mul(flow.blocks.len()) > MOST_STATES {
+            return Err(NotChecked::Bound { what: "the linearity check's states (blocks times place rows, two bytes a row)", limit: MOST_STATES as u64 });
+        }
+        let mut p = Pass {
+            flow,
+            lower,
+            types,
+            ty: Vec::new_in(alloc),
+            deref: Vec::new_in(alloc),
+            own: Vec::new_in(alloc),
+            rest: Vec::new_in(alloc),
+            mmask: Vec::new_in(alloc),
+            rows: Vec::new_in(alloc),
+            edges: Vec::new_in(alloc),
+            aggs: Vec::new_in(alloc),
+            calls: Vec::new_in(alloc),
+            lends: Vec::new_in(alloc),
+            refs: Vec::new_in(alloc),
+            unique: Vec::new_in(alloc),
+            exact: Vec::new_in(alloc),
+            touched: Vec::new_in(alloc),
+            alloc,
+        };
+        for _ in 0..flow.locals {
+            p.rows.push(Vec::new_in(alloc));
+        }
+        for q in 0..m {
+            let row = flow.places[q];
+            let ty = match hooks.place_ty.get(q).copied().unwrap_or(Slot::Unset) {
+                Slot::Ty(t) => Some(t),
+                Slot::Ref => None,
+                Slot::Unset if row.local == Local(0) => None,
+                Slot::Unset => return Err(NotChecked::Untyped(Place(q as u32))),
+            };
+            p.ty.push(ty);
+            let up = row.parent.is_some_and(|u| p.deref.get(u.index()).copied().unwrap_or(true));
+            p.deref.push(up || row.proj == Some(Proj::Deref));
+            if let Some(list) = p.rows.get_mut(row.local.index()) {
+                list.push(q as u32);
+            }
+            // Parents come first, so theirs are known.
+            let (up_unique, up_exact) = match row.parent {
+                Some(u) => (p.unique.get(u.index()).copied().unwrap_or(false), p.exact.get(u.index()).copied().unwrap_or(false)),
+                None => (true, true),
+            };
+            let here_unique = match (row.proj, row.parent) {
+                (Some(Proj::Deref), Some(u)) => {
+                    matches!(p.ty.get(u.index()).copied().flatten().map(|t| p.types.tys.node(t)), Some(Ok(PNode::Ref(blaze_typeck::Mutbl::Mut, _))))
+                }
+                _ => true,
+            };
+            p.unique.push(up_unique && here_unique);
+            p.exact.push(up_exact && !matches!(row.proj, Some(Proj::Index | Proj::Subslice { .. })));
+        }
+        // Rows are made parent first, so a parent's mask is known before its children's.
+        for q in 0..m {
+            let row = flow.places[q];
+            p.types.here = MetAt::Row { local: row.local.index() as u32 };
+            let mask = match row.parent {
+                None => u8::MAX,
+                Some(up) => {
+                    let above = p.mmask.get(up.index()).copied().unwrap_or(u8::MAX);
+                    let in_struct = matches!(row.proj, Some(Proj::Field(_))) && p.is_struct(up);
+                    if in_struct { above & !(M | (M << REST_SHIFT)) } else { above }
+                }
+            };
+            p.mmask.push(mask);
+        }
+        for q in 0..m {
+            p.types.here = MetAt::Row { local: flow.places[q].local.index() as u32 };
+            let (o, r) = p.row_bits(Place(q as u32));
+            let mask = p.mmask[q];
+            p.own.push(o & mask);
+            p.rest.push(r & (mask >> REST_SHIFT));
+        }
+        for &(s, e, fmt) in hooks.aggs.iter() {
+            p.at_stmt(s);
+            p.agg_row(s, e, fmt);
+        }
+        for &(s, e) in hooks.arms.iter() {
+            p.at_stmt(s);
+            p.arm_facts(s, e);
+        }
+        for &(s, pat) in hooks.lets.iter() {
+            p.at_stmt(s);
+            if let Some(on) = p.switch_on(s) {
+                p.edges.push((s, 0, EdgeFact::Is { at: on, pat, unguarded: true }));
+                let mut nots: Vec<EdgeFact, A> = Vec::new_in(alloc);
+                p.not_facts(on, pat, 0, &mut nots);
+                for &f in nots.iter() {
+                    p.edges.push((s, 1, f));
+                }
+            }
+        }
+        // An or-pattern's binding switch: edge `i` proves alternative `i` (guarded or not is
+        // the arm's, unknown here: taken as guarded, so it consumes nothing).
+        for &(s, pat) in hooks.ors.iter() {
+            let (Some(on), Some(&Pat::Or { alts })) = (p.switch_on(s), lower.body.pats.get(pat.ix())) else { continue };
+            for (i, &a) in lower.body.pat_lists.get(alts.range()).unwrap_or(&[]).iter().enumerate() {
+                p.edges.push((s, i as u32, EdgeFact::Is { at: on, pat: a, unguarded: false }));
+            }
+        }
+        // Each `&mut` borrow into a whole local ([`Pass::lends`]).
+        for row in flow.stmts.iter() {
+            if let StmtKind::Assign { dest, value: Value::Borrow { kind: blaze_flow::BorrowKind::Mut | blaze_flow::BorrowKind::TwoPhase, place, .. } } = row.kind
+                && flow.places[dest.index()].parent.is_none()
+            {
+                p.lends.push((flow.places[dest.index()].local.index() as u32, place));
+            }
+        }
+        p.lends.sort_unstable_by_key(|&(l, q)| (l, q.index()));
+        // Each `.await`'s poll switch (coroutine.rs `await_done`: `Switch r -> [Ready, Pending]`,
+        // `r` the temporary of role `Result`): on the `Pending` edge `r` holds nothing, so its
+        // `StorageDead` there before the `Suspend` drops nothing.
+        for (i, row) in flow.stmts.iter().enumerate() {
+            let StmtKind::Switch { on, .. } = row.kind else { continue };
+            let pr = flow.places[on.index()];
+            if pr.parent.is_some() {
+                continue;
+            }
+            let Some(&crate::identity::Identity::Temp(e, crate::identity::Role::Result)) = lower.identity.get(pr.local.index()) else { continue };
+            if matches!(lower.body.exprs.get(e.ix()), Some(Expr::Await(_))) {
+                p.edges.push((Stmt(i as u32), 1, EdgeFact::Pending { at: on }));
+            }
+        }
+        p.edges.sort_unstable_by_key(|&(s, k, _)| (s, k));
+        let body = lower.body;
+        for (i, x) in body.exprs.iter().enumerate() {
+            if !matches!(x, Expr::Call { .. } | Expr::MethodCall { .. }) {
+                continue;
+            }
+            let Some((k, _)) = lower.callee_of(ExprId(i as u32)) else { continue };
+            let c = match p.types.lin.callee(k) {
+                // The error goes to a closure whose body is checked: handed on, not dropped.
+                Callee::ErrorToClosure if closure_arg(body, x, 1) => Callee::Plain,
+                Callee::ErrorToClosure => Callee::MayDrop { recv: Part::Err, args: 0 },
+                c => c,
+            };
+            if c != Callee::Plain
+                && let Some(r) = body.expr_ranges.get(i)
+            {
+                p.calls.push((r.start, r.end, c));
+            }
+        }
+        p.find_refs();
+        p.find_reach();
+        // Each `bool` switch on a variant test's result (`x.is_none()`, `!x.is_some()`: the
+        // `!` swaps the targets, not the switched value): edge 0 is `true` (lib.rs `BranchOn`,
+        // `switch(p, &[t, f])`), so the receiver is `on_true` there and `on_false` on edge 1.
+        for (i, row) in flow.stmts.iter().enumerate() {
+            let StmtKind::Switch { on, .. } = row.kind else { continue };
+            let s = Stmt(i as u32);
+            let Some((call, arg)) = p.tested(s, on) else { continue };
+            let span = flow.stmt(call).span;
+            let Some(&(_, _, Callee::Discriminates { on_true, on_false })) = p.calls.iter().find(|&&(lo, hi, _)| lo == span.lo && hi == span.hi) else { continue };
+            let Some(q) = p.referent(arg) else { continue };
+            // Nothing between the test and the switch writes the receiver's local.
+            let ql = flow.places[q.index()].local;
+            let written = (call.0 + 1..s.0).any(|j| matches!(flow.stmt(Stmt(j)).kind, StmtKind::Assign { dest, .. } if flow.places[dest.index()].local == ql));
+            if written {
+                continue;
+            }
+            p.edges.push((s, 0, EdgeFact::Variant { at: q, v: on_true }));
+            p.edges.push((s, 1, EdgeFact::Variant { at: q, v: on_false }));
+        }
+        p.edges.sort_unstable_by_key(|&(s, k, _)| (s, k));
+        Ok(p)
+    }
+
+    /// [`Pass::refs`]: each reference row that, for its local's whole life, refers to one place.
+    fn find_refs(&mut self) {
+        let flow = self.flow;
+        let mut writes: Vec<u32, A> = Vec::new_in(self.alloc);
+        writes.resize(flow.locals as usize, 0);
+        for row in flow.stmts.iter() {
+            let dest = match row.kind {
+                StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } => dest,
+                _ => continue,
+            };
+            if let Some(w) = writes.get_mut(flow.places[dest.index()].local.index()) {
+                *w = w.saturating_add(1);
+            }
+        }
+        for row in flow.stmts.iter() {
+            let StmtKind::Assign { dest, value } = row.kind else { continue };
+            let d = flow.places[dest.index()];
+            if d.parent.is_some() || writes.get(d.local.index()).copied() != Some(1) {
+                continue;
+            }
+            match value {
+                Value::Borrow { kind: blaze_flow::BorrowKind::Shared, place, .. } => self.refs.push((dest.index() as u32, None, place)),
+                Value::Use(Operand::Copy(src) | Operand::Move(src)) => {
+                    if let Some(q) = self.referent(src) {
+                        self.refs.push((dest.index() as u32, None, q));
+                    }
+                }
+                // A tuple built in place (`(&due, self.exited)`): its field `j` is operand `j`.
+                Value::Aggregate(ops) => {
+                    let Some(t) = self.ty.get(dest.index()).copied().flatten() else { continue };
+                    if !matches!(self.types.tys.node(t), Ok(PNode::Tuple(_))) {
+                        continue;
+                    }
+                    for (j, &o) in flow.ops(ops).iter().enumerate() {
+                        let (Operand::Copy(src) | Operand::Move(src)) = o else { continue };
+                        let Some(q) = self.referent(src) else { continue };
+                        // The field's row when the flow names one; else the field of the tuple
+                        // (a pattern tests it with no row: `(None, false)`).
+                        match self.child(dest, Proj::Field(j as u32)) {
+                            Some(c) => self.refs.push((c.index() as u32, None, q)),
+                            None => self.refs.push((dest.index() as u32, Some(j as u32), q)),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// [`Pass::touched`]. Over the whole flow (in no order, so sound for any path): local `a`
+    /// may take a way to local `b`'s referents when a write to `a` or behind it reads `b`
+    /// (`a = b`, `a = &b.f`, `(*a).f = b`, an aggregate of `b`), when a call writing `a` is given
+    /// `b`, and between any two operands of one call (`v.push(r)`: `v` may keep `r`). A call
+    /// reaches what its operands reach, transitively; a drop of `p` what `p`'s local does.
+    fn find_reach(&mut self) {
+        let flow = self.flow;
+        let local = |p: Place| flow.places[p.index()].local.index() as u32;
+        let mut edges: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
+        let mut ops: Vec<u32, A> = Vec::new_in(self.alloc);
+        for row in flow.stmts.iter() {
+            ops.clear();
+            let to = match row.kind {
+                StmtKind::Assign { dest, value } => {
+                    match value {
+                        Value::Use(Operand::Copy(p) | Operand::Move(p)) | Value::Borrow { place: p, .. } => ops.push(local(p)),
+                        Value::Use(Operand::Const) => {}
+                        Value::Aggregate(o) => {
+                            for &x in flow.ops(o).iter() {
+                                if let Operand::Copy(p) | Operand::Move(p) = x {
+                                    ops.push(local(p));
+                                }
+                            }
+                        }
+                    }
+                    local(dest)
+                }
+                StmtKind::Call { args, dest } => {
+                    for &x in flow.ops(args).iter() {
+                        if let Operand::Copy(p) | Operand::Move(p) = x {
+                            ops.push(local(p));
+                        }
+                    }
+                    for &a in ops.iter() {
+                        for &b in ops.iter() {
+                            if a != b {
+                                edges.push((a, b));
+                            }
+                        }
+                    }
+                    local(dest)
+                }
+                _ => continue,
+            };
+            for &b in ops.iter() {
+                if b != to {
+                    edges.push((to, b));
+                }
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        let n = flow.locals as usize;
+        let mut seen: Vec<u32, A> = Vec::new_in(self.alloc);
+        seen.resize(n, 0);
+        let mut stack: Vec<u32, A> = Vec::new_in(self.alloc);
+        let mut reached: Vec<u32, A> = Vec::new_in(self.alloc);
+        for (i, row) in flow.stmts.iter().enumerate() {
+            stack.clear();
+            match row.kind {
+                StmtKind::Call { args, .. } => {
+                    for &x in flow.ops(args).iter() {
+                        if let Operand::Copy(p) | Operand::Move(p) = x {
+                            stack.push(local(p));
+                        }
+                    }
+                }
+                StmtKind::Drop(p) => stack.push(local(p)),
+                _ => continue,
+            }
+            let stamp = i as u32 + 1;
+            reached.clear();
+            while let Some(l) = stack.pop() {
+                let Some(s) = seen.get_mut(l as usize) else { continue };
+                if *s == stamp {
+                    continue;
+                }
+                *s = stamp;
+                reached.push(l);
+                let lo = edges.partition_point(|&(a, _)| a < l);
+                let hi = edges.partition_point(|&(a, _)| a <= l);
+                stack.extend(edges[lo..hi].iter().map(|&(_, b)| b));
+            }
+            if self.touched.len() + reached.len() > MOST_TOUCHED {
+                self.touched.push((i as u32, u32::MAX));
+                continue;
+            }
+            reached.sort_unstable();
+            self.touched.extend(reached.iter().map(|&l| (i as u32, l)));
+        }
+    }
+
+    /// After call or drop `s`: each row behind a reference that the code it ran may have written
+    /// may hold what its type holds again ([`OPEN`]): a row not [`Pass::unique`], or one whose
+    /// local `s` reached ([`Pass::touched`]).
+    fn reopen_reached(&self, st: &mut [u8], s: Stmt) {
+        let lo = self.touched.partition_point(|&(x, _)| x < s.0);
+        let hi = self.touched.partition_point(|&(x, _)| x <= s.0);
+        let reached = &self.touched[lo..hi];
+        let all = reached.last().is_some_and(|&(_, l)| l == u32::MAX);
+        for q in 0..self.flow.places.len() {
+            if !self.deref[q] {
+                continue;
+            }
+            let l = self.flow.places[q].local.index() as u32;
+            if all || !self.unique[q] || reached.binary_search_by_key(&l, |&(_, x)| x).is_ok() {
+                st[self.open_at(q)] = OPEN;
+            }
+        }
+    }
+
+    /// The place reference row `r` refers to ([`Pass::refs`]).
+    fn referent(&self, r: Place) -> Option<Place> {
+        self.refs.iter().find(|&&(x, f, _)| x as usize == r.index() && f.is_none()).map(|&(_, _, q)| q)
+    }
+
+    /// The place field `j` of tuple row `r`, a reference with no row of its own, refers to.
+    fn field_referent(&self, r: Place, j: u32) -> Option<Place> {
+        self.refs.iter().find(|&&(x, f, _)| x as usize == r.index() && f == Some(j)).map(|&(_, _, q)| q)
+    }
+
+    /// The call whose `bool` result switch `s` switches on, in the same block with nothing
+    /// between them but copies of it, storage markers, mentions, activations and writes to
+    /// places not behind a reference (a call, a drop or a write through a reference may change
+    /// the tested place): the call and its first argument's place.
+    fn tested(&self, s: Stmt, on: Place) -> Option<(Stmt, Place)> {
+        let flow = self.flow;
+        let b = flow.stmt_block[s.index()];
+        let start = flow.blocks[b.index()].start;
+        let mut want = on;
+        let mut j = s.0;
+        while j > start {
+            j -= 1;
+            match flow.stmt(Stmt(j)).kind {
+                StmtKind::Assign { dest, value: Value::Use(Operand::Copy(src) | Operand::Move(src)) } if dest == want && flow.places[src.index()].parent.is_none() => want = src,
+                StmtKind::Call { args, dest } if dest == want => {
+                    let (Operand::Copy(a) | Operand::Move(a)) = *flow.ops(args).first()? else { return None };
+                    return Some((Stmt(j), a));
+                }
+                StmtKind::Assign { dest, .. } if dest == want || self.deref[dest.index()] => return None,
+                StmtKind::Assign { .. } | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Mention(_) | StmtKind::Activate(_) => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Row `q`'s [`OPEN`] byte.
+    fn open_at(&self, q: usize) -> usize {
+        self.flow.places.len() + q
+    }
+
+    /// Every row behind a reference may hold what its type holds again ([`OPEN`]).
+    fn reopen_all(&self, st: &mut [u8]) {
+        for q in 0..self.flow.places.len() {
+            if self.deref[q] {
+                st[self.open_at(q)] = OPEN;
+            }
+        }
+    }
+
+    /// The rows behind a reference under `p` (a reference local written anew) may hold what
+    /// their types hold again.
+    fn reopen_under(&self, st: &mut [u8], p: Place) {
+        for q in self.subtree(p) {
+            if self.deref[q] {
+                st[self.open_at(q)] = OPEN;
+            }
+        }
+    }
+
+    /// Row `at` behind a reference, and every row under it, proved to hold nothing; a row that
+    /// is not [`Pass::exact`] (`a[i]`, standing for every element) is not.
+    fn shut(&self, st: &mut [u8], at: Place) {
+        for q in self.subtree(at) {
+            if self.deref[q] && self.exact[q] {
+                st[self.open_at(q)] = 0;
+            }
+        }
+    }
+
+    /// Row `at` behind a reference just dropped, and every row under it: nothing is there until
+    /// the write that follows the drop (an assignment's), exact or not, since that write is to
+    /// the same place.
+    fn shut_dropped(&self, st: &mut [u8], at: Place) {
+        for q in self.subtree(at) {
+            if self.deref[q] {
+                st[self.open_at(q)] = 0;
+            }
+        }
+    }
+
+    /// Whether variant `v` of enum `k` (at `args`) holds no marked value: the enum unmarked and
+    /// no holder, and no field of `v` holding one (`Option::None`).
+    fn variant_empty(&mut self, k: ItemKey, args: &[PTy], v: u32) -> bool {
+        let Some(a) = self.types.adt(k) else { return false };
+        if !a.is_enum || a.boxed || a.holder || Types::<A>::mark_bits(a.mark) != 0 {
+            return false;
+        }
+        for f in 0..self.types.field_count(k, v) {
+            if self.types.field_bits(k, args, v, f) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether matching `pat` proves row `at` (of an enum type, never a reference) holds no
+    /// marked value: a constructor pattern of `at`'s own enum naming a variant that holds none
+    /// ([`Pass::variant_empty`]), or an or-pattern of such.
+    fn proves_empty(&mut self, at: Place, pat: PatId, depth: u32) -> bool {
+        if depth > MOST_PATH as u32 {
+            return false;
+        }
+        let Some((k, args)) = self.adt_of(at) else { return false };
+        let body = self.lower.body;
+        let p = self.strip(pat);
+        match body.pats.get(p.ix()).copied() {
+            Some(Pat::Or { alts }) => {
+                let alts = body.pat_lists.get(alts.range()).unwrap_or(&[]);
+                if alts.is_empty() {
+                    return false;
+                }
+                for &a in alts {
+                    if !self.proves_empty(at, a, depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Some(Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Path(_)) => {
+                let Some((adt, v, _)) = self.ctor_fields(p) else { return false };
+                adt == k && self.variant_empty(k, args, v)
+            }
+            _ => false,
+        }
+    }
+
+    /// The check is at statement `s`: an ADT asked about now is met at its range ([`MetAt`]).
+    fn at_stmt(&mut self, s: Stmt) {
+        let span = self.flow.stmt(s).span;
+        self.types.here = MetAt::Range { lo: span.lo, hi: span.hi };
+    }
+
+    /// Row `p`'s type is a struct (not an enum, not `Box`): what a move into its field puts there
+    /// is no must-handle value of it. A row behind a reference (`*self`, `*key` of `key.0`) is
+    /// none: it and every row under it hold nothing the check follows ([`Pass::row_bits`],
+    /// [`Pass::untracked`]), so its mask is never read, and its ADT, reached only through a
+    /// reference, is not one the facts gather (owned positions only): asking it was the
+    /// `NotChecked::Fact` of every body naming a marked type that read a field through a
+    /// reference.
+    fn is_struct(&mut self, p: Place) -> bool {
+        if self.deref[p.index()] {
+            return false;
+        }
+        let Some(t) = self.ty.get(p.index()).copied().flatten() else { return false };
+        match self.types.tys.node(t) {
+            Ok(PNode::Adt(k, _)) => self.types.adt(k).is_some_and(|a| !a.is_enum && !a.boxed && !a.holder),
+            _ => false,
+        }
+    }
+
+    /// Each row of `p` kept to the bits it may carry ([`Pass::mmask`]).
+    fn masked(&self, st: &mut [u8], p: Place) {
+        for q in self.collect(p) {
+            st[q] &= self.mmask[q];
+        }
+    }
+
+    fn child(&self, q: Place, proj: Proj) -> Option<Place> {
+        let row = self.flow.places[q.index()];
+        self.rows.get(row.local.index())?.iter().map(|&r| Place(r)).find(|&r| {
+            let rr = self.flow.places[r.index()];
+            rr.parent == Some(q) && rr.proj == Some(proj)
+        })
+    }
+
+    /// `q`'s own bits and the bits of the parts of it no row covers.
+    fn row_bits(&mut self, q: Place) -> (u8, u8) {
+        if self.deref[q.index()] {
+            return (0, 0);
+        }
+        let Some(t) = self.ty.get(q.index()).copied().flatten() else { return (0, 0) };
+        let row = self.flow.places[q.index()];
+        let downcast = match row.proj {
+            Some(Proj::Downcast(v)) => Some(v),
+            _ => None,
+        };
+        let tys = self.types.tys;
+        match tys.node(t) {
+            Ok(PNode::Adt(k, args)) => {
+                let Some(a) = self.types.adt(k) else { return (0, 0) };
+                let args = tys.list(args).unwrap_or(&[]);
+                let own = if downcast.is_some() { 0 } else { Types::<A>::mark_bits(a.mark) };
+                let mut rest = 0;
+                if a.boxed {
+                    if self.child(q, Proj::DerefBox).is_none()
+                        && let Some(&c) = args.first()
+                    {
+                        rest |= self.types.holds(c);
+                    }
+                    return (own, rest);
+                }
+                if a.holder && downcast.is_none() {
+                    rest |= self.types.apply(Holds::ALL_ARGS, args, 0);
+                }
+                // Variant `v`'s fields that no row under `base` covers (`None`: no row at all).
+                let uncovered = |this: &mut Self, v: u32, base: Option<Place>| -> u8 {
+                    let n = this.types.field_count(k, v);
+                    let mut b = 0;
+                    for f in 0..n {
+                        if base.and_then(|base| this.child(base, Proj::Field(f))).is_some() {
+                            continue;
+                        }
+                        b |= this.types.field_bits(k, args, v, f);
+                    }
+                    b
+                };
+                match (a.is_enum, downcast) {
+                    // A whole enum: the variants without a `Downcast` row are uncovered here;
+                    // each `Downcast` row answers for its own.
+                    (true, None) => {
+                        for v in 0..a.variants {
+                            if self.child(q, Proj::Downcast(v)).is_none() {
+                                rest |= uncovered(self, v, None);
+                            }
+                        }
+                    }
+                    (_, Some(v)) => rest |= uncovered(self, v, Some(q)),
+                    (false, None) => rest |= uncovered(self, 0, Some(q)),
+                }
+                (own, rest)
+            }
+            Ok(PNode::Tuple(l) | PNode::Record(_, l)) => {
+                let mut rest = 0;
+                for (i, &e) in tys.list(l).unwrap_or(&[]).iter().enumerate() {
+                    if self.child(q, Proj::Field(i as u32)).is_none() {
+                        rest |= self.types.holds(e);
+                    }
+                }
+                (0, rest)
+            }
+            Ok(PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _)) => (0, self.types.holds(e)),
+            // A closure value: its captures are parts no row covers (`Types::holds`).
+            // So is an `async` block's future (`Types::futs`).
+            Ok(PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }) => (0, self.types.holds(t)),
+            _ => (0, 0),
+        }
+    }
+
+    fn switch_on(&self, s: Stmt) -> Option<Place> {
+        match self.flow.stmt(s).kind {
+            StmtKind::Switch { on, .. } => Some(on),
+            _ => None,
+        }
+    }
+
+    fn agg_row(&mut self, s: Stmt, e: ExprId, fmt: bool) {
+        let mut fields: Vec<u32, A> = Vec::new_in(self.alloc);
+        let StmtKind::Assign { value: Value::Aggregate(ops), .. } = self.flow.stmt(s).kind else { return };
+        let n = (ops.end - ops.start) as usize;
+        if fmt {
+            return;
+        }
+        let Ok(t) = self.lower.expr_ty(e) else { return };
+        match self.types.tys.node(t) {
+            Ok(PNode::Tuple(_) | PNode::Record(..)) => {
+                for j in 0..n {
+                    fields.push(j as u32);
+                }
+                self.aggs.push((s, None, fields));
+            }
+            Ok(PNode::Adt(k, _)) => {
+                let Ok(Some((v, fs))) = self.lower.literal_fields(e, crate::TyD::of(t), n) else { return };
+                fields.extend_from_slice(&fs);
+                let is_enum = self.types.adt(k).is_some_and(|a| a.is_enum);
+                self.aggs.push((s, is_enum.then_some(v), fields));
+            }
+            _ => {}
+        }
+    }
+
+    /// `pat` with its `x @` bindings taken off.
+    fn strip(&self, pat: PatId) -> PatId {
+        let body = self.lower.body;
+        let mut p = pat;
+        for _ in 0..MOST_PATH {
+            match body.pats.get(p.ix()) {
+                Some(Pat::Bind { sub: Some(s), .. }) => p = *s,
+                _ => break,
+            }
+        }
+        p
+    }
+
+    /// The constructor pattern `p` (already [`Pass::strip`]ped): its ADT, variant and each
+    /// subpattern with the field it matches. `None`: not a constructor's pattern (a constant's
+    /// path, a literal), more subpatterns than fields, or a field the facts do not name: no
+    /// narrowing by it (stricter).
+    fn ctor_fields(&mut self, p: PatId) -> Option<(ItemKey, u32, Vec<(u32, PatId), A>)> {
+        let body = self.lower.body;
+        let shape = *body.pats.get(p.ix())?;
+        let (adt, v) = match self.lower.pat_def(p) {
+            Some(Def::Ctor { adt, variant, .. }) => (adt, variant),
+            _ => return None,
+        };
+        let mut list: Vec<(u32, PatId), A> = Vec::new_in(self.alloc);
+        match shape {
+            Pat::TupleStruct { elems, rest, .. } => {
+                let subs = body.pat_lists.get(elems.range()).unwrap_or(&[]);
+                let n = self.types.field_count(adt, v) as usize;
+                if subs.len() > n {
+                    return None;
+                }
+                for (j, &sp) in subs.iter().enumerate() {
+                    list.push((crate::field_index(j, subs.len(), n, rest), sp));
+                }
+            }
+            Pat::Struct { fields, .. } => {
+                for fp in body.field_pats.get(fields.range()).unwrap_or(&[]) {
+                    match self.lower.facts.field(adt, v, fp.name) {
+                        Some(i) => list.push((i, fp.pat)),
+                        // Unnamed by the facts: refused by its type check's ADT, and here taken
+                        // as no pattern at all (no narrowing, no `Not`).
+                        None => return None,
+                    }
+                }
+            }
+            Pat::Path(_) => {}
+            _ => return None,
+        }
+        Some((adt, v, list))
+    }
+
+    /// The tuple pattern `p`'s subpatterns, each with its element index, for a tuple of `n`
+    /// elements (the `..` left out).
+    fn tuple_fields(&self, p: PatId, n: usize) -> Option<Vec<(u32, PatId), A>> {
+        let body = self.lower.body;
+        let Some(&Pat::Tuple { elems, rest }) = body.pats.get(p.ix()) else { return None };
+        let subs = body.pat_lists.get(elems.range()).unwrap_or(&[]);
+        if subs.len() > n {
+            return None;
+        }
+        let mut list: Vec<(u32, PatId), A> = Vec::new_in(self.alloc);
+        for (j, &sp) in subs.iter().enumerate() {
+            list.push((crate::field_index(j, subs.len(), n, rest), sp));
+        }
+        Some(list)
+    }
+
+    /// What a value matched by `pat` may still hold, from the pattern alone (for a part no row
+    /// covers): the type's kinds, less the variants the pattern rules out, less the
+    /// must-handle mark of an error an unguarded variant test consumes. Unknown: everything.
+    fn residual(&mut self, pat: PatId, unguarded: bool, depth: u32) -> u8 {
+        let body = self.lower.body;
+        let p = self.strip(pat);
+        let Some(&t) = self.lower.ck.pat_ty.get(p.ix()) else { return L | M };
+        if depth > MOST_PATH as u32 {
+            return self.types.holds(t);
+        }
+        let tys = self.types.tys;
+        match body.pats.get(p.ix()).copied() {
+            Some(Pat::Or { alts }) => {
+                let mut b = 0;
+                for &a in body.pat_lists.get(alts.range()).unwrap_or(&[]) {
+                    b |= self.residual(a, unguarded, depth + 1);
+                }
+                b
+            }
+            Some(Pat::Tuple { .. }) => {
+                let Ok(PNode::Tuple(l)) = tys.node(t) else { return self.types.holds(t) };
+                let elems = tys.list(l).unwrap_or(&[]);
+                let Some(list) = self.tuple_fields(p, elems.len()) else { return self.types.holds(t) };
+                let mut b = 0;
+                for (i, &e) in elems.iter().enumerate() {
+                    b |= match list.iter().find(|&&(f, _)| f as usize == i) {
+                        Some(&(_, sp)) => self.residual(sp, unguarded, depth + 1) & self.types.holds(e),
+                        None => self.types.holds(e),
+                    };
+                }
+                b
+            }
+            Some(Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Path(_)) => {
+                let Ok(PNode::Adt(k, args)) = tys.node(t) else { return self.types.holds(t) };
+                let args = tys.list(args).unwrap_or(&[]);
+                let Some(a) = self.types.adt(k) else { return self.types.holds(t) };
+                let Some((adt, v, list)) = self.ctor_fields(p) else { return self.types.holds(t) };
+                if adt != k || a.boxed {
+                    return self.types.holds(t);
+                }
+                let mut b = Types::<A>::mark_bits(a.mark);
+                if unguarded && a.mark == Mark::MustHandle && a.is_enum {
+                    b &= !M;
+                }
+                if a.holder {
+                    b |= self.types.apply(Holds::ALL_ARGS, args, 0);
+                }
+                for f in 0..self.types.field_count(k, v) {
+                    let fb = self.types.field_bits(k, args, v, f);
+                    b |= match list.iter().find(|&&(g, _)| g == f) {
+                        Some(&(_, sp)) => self.residual(sp, unguarded, depth + 1) & fb,
+                        None => fb,
+                    };
+                }
+                b
+            }
+            _ => self.types.holds(t),
+        }
+    }
+
+    /// What a failed unguarded `pat` at row `on` proves to the later arms, into `out`: a
+    /// variant of an enum ruled out when the pattern is that variant with irrefutable
+    /// subpatterns; each alternative's when it is an or-pattern; at a tuple's element row when
+    /// one element alone is refutable.
+    fn not_facts(&mut self, on: Place, pat: PatId, depth: u32, out: &mut Vec<EdgeFact, A>) {
+        if depth > MOST_PATH as u32 || self.untracked(on) {
+            return;
+        }
+        let body = self.lower.body;
+        let p = self.strip(pat);
+        match body.pats.get(p.ix()).copied() {
+            Some(Pat::Or { alts }) => {
+                for &a in body.pat_lists.get(alts.range()).unwrap_or(&[]) {
+                    self.not_facts(on, a, depth + 1, out);
+                }
+            }
+            Some(Pat::Tuple { elems, .. }) => {
+                let n = body.pat_lists.get(elems.range()).map_or(0, |l| l.len());
+                let Some(t) = self.ty.get(on.index()).copied().flatten() else { return };
+                let Ok(PNode::Tuple(l)) = self.types.tys.node(t) else { return };
+                let arity = self.types.tys.list(l).map_or(n, |l| l.len());
+                let Some(list) = self.tuple_fields(p, arity) else { return };
+                let mut refutable = list.iter().filter(|&&(_, sp)| !irrefutable(body, sp));
+                if let (Some(&(f, sp)), None) = (refutable.next(), refutable.next())
+                    && let Some(c) = self.child(on, Proj::Field(f))
+                {
+                    self.not_facts(c, sp, depth + 1, out);
+                }
+            }
+            Some(Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Path(_)) => {
+                let Some((adt, v, list)) = self.ctor_fields(p) else { return };
+                let Some(a) = self.types.adt(adt) else { return };
+                if a.boxed {
+                    return;
+                }
+                let mut refutable = list.iter().filter(|&&(_, sp)| !irrefutable(body, sp));
+                match (refutable.next(), refutable.next()) {
+                    // `V(..)` failed: the row is not `V`.
+                    (None, _) => {
+                        if a.is_enum {
+                            out.push(EdgeFact::Not { at: on, v });
+                        }
+                    }
+                    // `V(.., p, ..)` with one refutable field failed: if the row is `V`, that
+                    // field did not match `p` (facts under `V`'s `Downcast` row hold of nothing
+                    // when the row is another variant, whose rows hold nothing).
+                    (Some(&(f, sp)), None) => {
+                        let base = if a.is_enum { self.child(on, Proj::Downcast(v)) } else { Some(on) };
+                        if let Some(c) = base.and_then(|b| self.child(b, Proj::Field(f))) {
+                            self.not_facts(c, sp, depth + 1, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn arm_facts(&mut self, s: Stmt, e: ExprId) {
+        let Some(on) = self.switch_on(s) else { return };
+        let body = self.lower.body;
+        let Some(Expr::Match { arms, .. }) = body.exprs.get(e.ix()).copied() else { return };
+        let arms = body.arms.get(arms.range()).unwrap_or(&[]);
+        let mut nots: Vec<EdgeFact, A> = Vec::new_in(self.alloc);
+        for (i, arm) in arms.iter().enumerate() {
+            let unguarded = arm.guard.is_none();
+            for &n in nots.iter() {
+                self.edges.push((s, i as u32, n));
+            }
+            self.edges.push((s, i as u32, EdgeFact::Is { at: on, pat: arm.pat, unguarded }));
+            if unguarded {
+                self.not_facts(on, arm.pat, 0, &mut nots);
+            }
+        }
+    }
+
+    fn content(&self, st: &[u8], p: Place) -> u8 {
+        let mut b = 0;
+        for q in self.subtree(p) {
+            b |= (st[q] & OWN) | (st[q] >> REST_SHIFT);
+        }
+        b
+    }
+
+    fn subtree(&self, p: Place) -> impl Iterator<Item = usize> + '_ {
+        let local = self.flow.places[p.index()].local;
+        self.rows.get(local.index()).into_iter().flat_map(|v| v.iter()).map(|&r| r as usize).filter(move |&r| self.flow.is_prefix(p, Place(r as u32)))
+    }
+
+    fn zero(&self, st: &mut [u8], p: Place) {
+        let rows: Vec<usize, A> = self.collect(p);
+        for q in rows {
+            st[q] = 0;
+        }
+    }
+
+    fn collect(&self, p: Place) -> Vec<usize, A> {
+        let mut v = Vec::new_in(self.alloc);
+        for q in self.subtree(p) {
+            v.push(q);
+        }
+        v
+    }
+
+    /// Every row of `p` set as a value of its type it knows nothing of (a call's result).
+    fn fill(&self, st: &mut [u8], p: Place) {
+        for q in self.collect(p) {
+            st[q] = self.own[q] | (self.rest[q] << REST_SHIFT);
+        }
+    }
+
+    /// The projections from `base` down to `q` (`None` past [`MOST_PATH`] or not under it).
+    fn path(&self, base: Place, q: Place) -> Option<([Proj; MOST_PATH], usize)> {
+        let mut out = [Proj::Deref; MOST_PATH];
+        let mut n = 0;
+        let mut cur = q;
+        while cur != base {
+            let row = self.flow.places[cur.index()];
+            if n >= MOST_PATH {
+                return None;
+            }
+            out[n] = row.proj?;
+            n += 1;
+            cur = row.parent?;
+        }
+        out[..n].reverse();
+        Some((out, n))
+    }
+
+    /// The deepest row under `base` along `path`, and whether it is the whole path.
+    fn descend(&self, base: Place, path: &[Proj]) -> (Place, bool) {
+        let mut cur = base;
+        for &proj in path {
+            match self.child(cur, proj) {
+                Some(c) => cur = c,
+                None => return (cur, false),
+            }
+        }
+        (cur, true)
+    }
+
+    /// `dest` (already zeroed) written from the snapshot `src` (rows of the source with their
+    /// bits, as paths from it).
+    ///
+    /// A row with a counterpart keeps its `OWN` bits, and of its `REST` bits only those its own
+    /// uncovered parts can hold (its `rest` column): the source's `REST` speaks of the parts no
+    /// SOURCE row covers, and a part a `dest` row covers is that row's to carry (the `else`
+    /// arm below gives it what its type holds). Copied whole, a `REST` bit of a part `dest`
+    /// covers stays on the parent after each covering row is moved out: `let (l, n, c) = r?;`,
+    /// where `r?`'s value is a move from the `Continue` field (no rows under it) into a
+    /// temporary the pattern splits into `.0`, `.1`, `.2` (blaze-cli peer.rs `run`, check-13).
+    /// A source row with no counterpart under `dest` puts its bits into the deepest one (the
+    /// second loop), so nothing the source may hold is lost.
+    fn write_from(&self, st: &mut [u8], dest: Place, src: Place, snap: &[(usize, u8)]) {
+        for q in self.collect(dest) {
+            let Some((path, n)) = self.path(dest, Place(q as u32)) else { continue };
+            let (r, whole) = self.descend(src, &path[..n]);
+            let bits = snap.iter().find(|(x, _)| *x == r.index()).map_or(0, |&(_, b)| b);
+            st[q] = if whole {
+                (bits & OWN) | (bits & (self.rest[q] << REST_SHIFT))
+            } else if bits >> REST_SHIFT != 0 {
+                self.own[q] | (self.rest[q] << REST_SHIFT)
+            } else {
+                0
+            };
+        }
+        // A source row with no counterpart under `dest`: its bits go into the deepest one.
+        for &(r, bits) in snap {
+            if bits == 0 {
+                continue;
+            }
+            let Some((path, n)) = self.path(src, Place(r as u32)) else { continue };
+            let (d, whole) = self.descend(dest, &path[..n]);
+            if !whole {
+                st[d.index()] |= ((bits & OWN) | (bits >> REST_SHIFT)) << REST_SHIFT;
+            }
+        }
+        self.masked(st, dest);
+    }
+
+    fn snapshot(&self, st: &[u8], p: Place) -> Vec<(usize, u8), A> {
+        let mut v = Vec::new_in(self.alloc);
+        for q in self.subtree(p) {
+            v.push((q, st[q]));
+        }
+        v
+    }
+
+    fn untracked(&self, p: Place) -> bool {
+        self.deref[p.index()] || self.flow.places[p.index()].local == Local(0)
+    }
+
+    fn type_holds(&mut self, p: Place) -> u8 {
+        match self.ty.get(p.index()).copied().flatten() {
+            Some(t) => self.types.holds(t),
+            None => 0,
+        }
+    }
+
+    /// What the elements behind reference row `p` hold, the values a `truncate`/`clear`/
+    /// `Option::insert` drops: for an ADT behind it, what its type arguments hold (a
+    /// collection's elements are its type parameters; the ADT's own mark and its other fields,
+    /// an allocator or a length, are not dropped by the method: `UnmanagedVec<u64>`'s
+    /// `truncate` drops `u64`s, whatever `UnmanagedVec` is); anything else behind it, what its
+    /// type holds. 0 when `p` is no reference.
+    fn pointee_holds(&mut self, p: Place) -> u8 {
+        let Some(t) = self.ty.get(p.index()).copied().flatten() else { return 0 };
+        let Ok(PNode::Ref(_, inner)) = self.types.tys.node(t) else { return 0 };
+        match self.types.tys.node(inner) {
+            Ok(PNode::Adt(_, args)) => {
+                let tys = self.types.tys;
+                let mut b = 0;
+                for &a in tys.list(args).unwrap_or(&[]) {
+                    b |= self.types.holds(a);
+                }
+                b
+            }
+            _ => self.types.holds(inner),
+        }
+    }
+
+    /// The moved place's rows cleared, and every row above it no longer whole.
+    fn moved(&self, st: &mut [u8], p: Place) {
+        self.zero(st, p);
+        let mut cur = self.flow.places[p.index()].parent;
+        while let Some(a) = cur {
+            st[a.index()] &= !OWN;
+            cur = self.flow.places[a.index()].parent;
+        }
+    }
+
+    fn found(out: &mut Vec<LinearFinding, A>, s: blaze_flow::Span, kind: LinearKind, bits: u8) {
+        out.push(LinearFinding { lo: s.lo, hi: s.hi, kind, must_handle: bits & L == 0 });
+    }
+
+    /// A drop point: what `p` still holds is reported (when `out` is given) and cleared.
+    fn ends(&mut self, st: &mut [u8], p: Place, s: Stmt, out: Option<&mut Vec<LinearFinding, A>>) {
+        if self.untracked(p) {
+            if self.deref[p.index()] {
+                let h = if st[self.open_at(p.index())] != 0 { self.type_holds(p) } else { 0 };
+                if h != 0
+                    && let Some(out) = out
+                {
+                    Self::found(out, self.flow.stmt(s).span, LinearKind::BehindRef, h);
+                }
+            }
+            return;
+        }
+        let c = self.content(st, p);
+        if c != 0
+            && let Some(out) = out
+        {
+            Self::found(out, self.flow.stmt(s).span, LinearKind::Dropped, c);
+        }
+        self.zero(st, p);
+    }
+
+    /// One statement on `st`; findings go to `out` when it is given (the last pass).
+    fn step(&mut self, s: Stmt, st: &mut [u8], mut out: Option<&mut Vec<LinearFinding, A>>) {
+        self.at_stmt(s);
+        let row = self.flow.stmt(s);
+        match row.kind {
+            StmtKind::Assign { dest, value } => {
+                match value {
+                    Value::Use(Operand::Move(src) | Operand::Copy(src)) => {
+                        let snap = self.snapshot(st, src);
+                        if matches!(value, Value::Use(Operand::Move(_))) {
+                            self.moved(st, src);
+                        }
+                        self.write_dest(st, dest, s, out.as_deref_mut());
+                        if !self.untracked(dest) {
+                            self.zero(st, dest);
+                            self.write_from(st, dest, src, &snap);
+                        }
+                    }
+                    Value::Use(Operand::Const) => {
+                        self.write_dest(st, dest, s, out.as_deref_mut());
+                        if !self.untracked(dest) {
+                            self.zero(st, dest);
+                            st[dest.index()] = self.own[dest.index()];
+                        }
+                    }
+                    Value::Borrow { .. } => {
+                        self.write_dest(st, dest, s, out.as_deref_mut());
+                        if !self.untracked(dest) {
+                            self.zero(st, dest);
+                        }
+                    }
+                    Value::Aggregate(ops) => self.aggregate(st, dest, s, ops, out.as_deref_mut()),
+                }
+            }
+            StmtKind::Call { args, dest } => {
+                let kind = self.calls.iter().find(|&&(lo, hi, _)| lo == row.span.lo && hi == row.span.hi).map(|&(_, _, c)| c);
+                if kind == Some(Callee::DropsHeld)
+                    && let Some(&(Operand::Move(p) | Operand::Copy(p))) = self.flow.ops(args).first()
+                {
+                    let h = self.pointee_holds(p);
+                    if h != 0
+                        && let Some(out) = out.as_deref_mut()
+                    {
+                        Self::found(out, row.span, LinearKind::Discarded, h);
+                    }
+                }
+                let mut given = 0u8;
+                for (j, &o) in self.flow.ops(args).iter().enumerate() {
+                    let Operand::Move(p) = o else { continue };
+                    let c = self.content(st, p);
+                    match kind {
+                        Some(Callee::Forgets) if c != 0 => {
+                            if let Some(out) = out.as_deref_mut() {
+                                Self::found(out, row.span, LinearKind::Forgotten, c);
+                            }
+                        }
+                        // The receiver's named part, and each argument the method may drop by the
+                        // variant it meets (`get_or_insert(v)`'s `v`, `map_or(d, f)`'s `d`).
+                        Some(Callee::MayDrop { recv, args: dropped }) => {
+                            let d = if j == 0 { c & recv.bits() } else if j < 8 && dropped & (1 << j) != 0 { c } else { 0 };
+                            if d != 0
+                                && let Some(out) = out.as_deref_mut()
+                            {
+                                Self::found(out, row.span, LinearKind::Discarded, d);
+                            }
+                        }
+                        _ => {}
+                    }
+                    given |= c;
+                    self.moved(st, p);
+                }
+                // A marked value given by value to a call that is also lent `&mut q` may now be
+                // held by `q` (`first.get_or_insert(e)`, `v.push(e)`): `q` holds what its type
+                // can, so its drop is the finding (linear.md rule 4, "Library callees"). A call
+                // given no marked value (`take`, `drain`) stores none.
+                if given != 0 && !matches!(kind, Some(Callee::Forgets | Callee::DropsHeld)) {
+                    for &o in self.flow.ops(args).iter() {
+                        let (Operand::Move(a) | Operand::Copy(a)) = o else { continue };
+                        let ar = self.flow.places[a.index()];
+                        if ar.parent.is_some() {
+                            continue;
+                        }
+                        let l = ar.local.index() as u32;
+                        let lo = self.lends.partition_point(|&(x, _)| x < l);
+                        let hi = self.lends.partition_point(|&(x, _)| x <= l);
+                        for i in lo..hi {
+                            let q = self.lends[i].1;
+                            if !self.untracked(q) {
+                                self.fill(st, q);
+                            }
+                        }
+                    }
+                }
+                // The callee may write through any reference it reaches ([`OPEN`]).
+                self.reopen_reached(st, s);
+                self.write_dest(st, dest, s, out.as_deref_mut());
+                if !self.untracked(dest) {
+                    self.zero(st, dest);
+                    self.fill(st, dest);
+                }
+            }
+            StmtKind::StorageLive(l) => {
+                let p = self.flow.local_place(l);
+                self.zero(st, p);
+            }
+            StmtKind::StorageDead(l) => {
+                if l != Local(0) {
+                    let p = self.flow.local_place(l);
+                    self.ends(st, p, s, out);
+                }
+            }
+            // A drop runs code that may write through a reference it reaches ([`OPEN`]). Behind
+            // a reference, the dropped place then holds nothing until it is written (it may not
+            // be read): the `Drop` an assignment `self.x = v` runs first (lib.rs `AssignDone`,
+            // "Assignment also runs the destructor of its left-hand operand") ends what a proof
+            // left there, nothing, and the write after it overwrites nothing.
+            StmtKind::Drop(p) => {
+                self.ends(st, p, s, out);
+                self.reopen_reached(st, s);
+                if self.deref[p.index()] {
+                    self.shut_dropped(st, p);
+                }
+            }
+            // Rule 5: the future may be dropped here, where no code of the body runs, so a
+            // linear value live across it is a finding (a must-handle error is not: the cancel
+            // edge is not the body's drop, [`Pass::run`]).
+            StmtKind::Suspend { .. } => {
+                for l in 1..self.flow.locals {
+                    let p = self.flow.local_place(Local(l));
+                    if self.untracked(p) {
+                        continue;
+                    }
+                    let c = self.content(st, p) & L;
+                    if c != 0
+                        && let Some(out) = out.as_deref_mut()
+                    {
+                        Self::found(out, row.span, LinearKind::InCoroutine, c);
+                    }
+                }
+                // Other code runs while the body is parked ([`OPEN`]).
+                self.reopen_all(st);
+            }
+            StmtKind::Return => {
+                for l in 1..self.flow.locals {
+                    let p = self.flow.local_place(Local(l));
+                    self.ends(st, p, s, out.as_deref_mut());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A write to `dest`: an overwrite of what it holds is reported; through a reference, the
+    /// old value behind it is dropped untracked.
+    fn write_dest(&mut self, st: &mut [u8], dest: Place, s: Stmt, out: Option<&mut Vec<LinearFinding, A>>) {
+        if self.flow.places[dest.index()].local == Local(0) {
+            return;
+        }
+        let span = self.flow.stmt(s).span;
+        if self.deref[dest.index()] {
+            // Proved empty ([`OPEN`] clear): the old value holds nothing to drop.
+            let h = if st[self.open_at(dest.index())] != 0 { self.type_holds(dest) } else { 0 };
+            if h != 0
+                && let Some(out) = out
+            {
+                Self::found(out, span, LinearKind::BehindRef, h);
+            }
+            // Another reference may reach what was written: no proof behind one survives it.
+            self.reopen_all(st);
+            return;
+        }
+        // A reference local written anew: what is behind it is another place's.
+        self.reopen_under(st, dest);
+        let c = self.content(st, dest);
+        if c != 0
+            && let Some(out) = out
+        {
+            Self::found(out, span, LinearKind::Overwritten, c);
+        }
+    }
+
+    fn aggregate(&mut self, st: &mut [u8], dest: Place, s: Stmt, ops: blaze_flow::flow::Ops, out: Option<&mut Vec<LinearFinding, A>>) {
+        let operands = self.flow.ops(ops);
+        let mut snaps: Vec<(Place, Vec<(usize, u8), A>, bool), A> = Vec::new_in(self.alloc);
+        for &o in operands {
+            match o {
+                Operand::Move(p) | Operand::Copy(p) => {
+                    snaps.push((p, self.snapshot(st, p), true));
+                    if let Operand::Move(_) = o {
+                        self.moved(st, p);
+                    }
+                }
+                Operand::Const => snaps.push((dest, Vec::new_in(self.alloc), false)),
+            }
+        }
+        self.write_dest(st, dest, s, out);
+        if self.untracked(dest) {
+            return;
+        }
+        self.zero(st, dest);
+        st[dest.index()] = self.own[dest.index()];
+        let shape = self.aggs.iter().position(|(a, _, _)| *a == s);
+        let tys = self.types.tys;
+        let (adt, args, tuple) = match self.ty.get(dest.index()).copied().flatten().map(|t| tys.node(t)) {
+            Some(Ok(PNode::Adt(k, a))) => (Some(k), tys.list(a).unwrap_or(&[]), None),
+            Some(Ok(PNode::Tuple(l) | PNode::Record(_, l))) => (None, &[][..], tys.list(l).ok()),
+            _ => (None, &[][..], None),
+        };
+        if let Some(k) = adt
+            && self.types.adt(k).is_some_and(|a| a.holder)
+        {
+            let h = self.types.apply(Holds::ALL_ARGS, args, 0);
+            st[dest.index()] |= h << REST_SHIFT;
+        }
+        for (j, (src, snap, placed)) in snaps.iter().enumerate() {
+            let target = shape.and_then(|i| {
+                let (_, v, fields) = &self.aggs[i];
+                let f = *fields.get(j)?;
+                let mut path = [Proj::Deref; 2];
+                let n = match v {
+                    Some(v) => {
+                        path[0] = Proj::Downcast(*v);
+                        path[1] = Proj::Field(f);
+                        2
+                    }
+                    None => {
+                        path[0] = Proj::Field(f);
+                        1
+                    }
+                };
+                Some((path, n, *v, f))
+            });
+            let Some((path, n, v, f)) = target else {
+                // No field to put it in (an array, a closure, an unknown literal): the
+                // aggregate holds it in a part no row follows.
+                // A constant operand there is taken as holding what the aggregate's type holds
+                // (`[Txn, Txn]`: stricter than its own mark).
+                let c = if *placed { snap.iter().fold(0, |b, &(_, x)| b | (x & OWN) | (x >> REST_SHIFT)) } else { self.type_holds(dest) };
+                st[dest.index()] |= c << REST_SHIFT;
+                continue;
+            };
+            let (d, whole) = self.descend(dest, &path[..n]);
+            if *placed {
+                if whole {
+                    self.write_from(st, d, *src, snap);
+                } else {
+                    let c = snap.iter().fold(0, |b, &(_, x)| b | (x & OWN) | (x >> REST_SHIFT));
+                    st[d.index()] |= c << REST_SHIFT;
+                }
+            } else {
+                // A constant operand: what its field's type holds (`Err(E::NotFound)`, a unit
+                // struct `(Txn, 1)`).
+                let c = match (adt, tuple.and_then(|l| l.get(f as usize))) {
+                    (Some(k), _) => self.types.field_bits(k, args, v.unwrap_or(0), f),
+                    (None, Some(&t)) => self.types.holds(t),
+                    (None, None) => self.type_holds(dest),
+                };
+                if whole {
+                    if c != 0 {
+                        st[d.index()] = self.own[d.index()] | (self.rest[d.index()] << REST_SHIFT);
+                    }
+                } else {
+                    st[d.index()] |= c << REST_SHIFT;
+                }
+            }
+        }
+        if self.is_struct(dest) {
+            st[dest.index()] &= !(M << REST_SHIFT);
+        }
+        self.masked(st, dest);
+    }
+
+    /// What edge `k` of switch `s` proves, applied to `st`. A suspension's cancel edge
+    /// ([`CANCEL`]) is followed holding nothing: the future is dropped by its owner there, as an
+    /// unwind is (rule 3: neither is walked; a linear value live there was the `Suspend`'s
+    /// finding).
+    fn edge(&mut self, s: Stmt, k: u32, st: &mut [u8]) {
+        if k == CANCEL {
+            st.fill(0);
+            self.reopen_all(st);
+            return;
+        }
+        self.at_stmt(s);
+        let lo = self.edges.partition_point(|&(x, y, _)| (x, y) < (s, k));
+        let hi = self.edges.partition_point(|&(x, y, _)| (x, y) <= (s, k));
+        for i in lo..hi {
+            let (_, _, fact) = self.edges[i];
+            self.apply_fact(st, fact);
+        }
+    }
+
+    fn apply_fact(&mut self, st: &mut [u8], fact: EdgeFact) {
+        match fact {
+            EdgeFact::Is { at, pat, unguarded } => self.narrow(st, at, pat, unguarded, 0),
+            EdgeFact::Pending { at } => {
+                if !self.untracked(at) {
+                    self.zero(st, at);
+                }
+            }
+            EdgeFact::Variant { at, v } => {
+                if self.deref[at.index()] {
+                    if let Some((k, args)) = self.adt_of(at)
+                        && self.variant_empty(k, args, v)
+                    {
+                        self.shut(st, at);
+                    }
+                    return;
+                }
+                if self.untracked(at) {
+                    return;
+                }
+                let Some((k, _)) = self.adt_of(at) else { return };
+                let none: Vec<(u32, PatId), A> = Vec::new_in(self.alloc);
+                self.variant_is(st, at, k, v, &none, false, 0);
+            }
+            EdgeFact::Not { at, v } => {
+                // Behind a reference: a two-variant enum that is not `v` is the other one.
+                if self.deref[at.index()] {
+                    if let Some((k, args)) = self.adt_of(at)
+                        && self.types.adt(k).is_some_and(|a| a.variants == 2)
+                        && self.variant_empty(k, args, 1 - v.min(1))
+                    {
+                        self.shut(st, at);
+                    }
+                    return;
+                }
+                if self.untracked(at) {
+                    return;
+                }
+                if let Some(d) = self.child(at, Proj::Downcast(v)) {
+                    self.zero(st, d);
+                }
+                let Some((k, _)) = self.adt_of(at) else { return };
+                if let Some(a) = self.types.adt(k)
+                    && a.variants == 2
+                {
+                    let none: Vec<(u32, PatId), A> = Vec::new_in(self.alloc);
+                    self.variant_is(st, at, k, 1 - v.min(1), &none, false, 0);
+                }
+            }
+        }
+    }
+
+    /// What matching `pat` proves of row `at`, applied to `st`. Every step only clears bits
+    /// (a mask fixed by the pattern), so the facts of one edge apply in any order.
+    /// - an or-pattern: what one of its alternatives proves (each applied to the rows as they
+    ///   were, the results joined);
+    /// - a tuple pattern: each element row narrowed by its subpattern; the elements no row
+    ///   covers hold what their subpatterns let through ([`Pass::residual`]);
+    /// - a constructor pattern: [`Pass::variant_is`];
+    /// - anything else (a binding, `_`, a literal, a range, a slice, a reference): nothing.
+    ///
+    /// Through a reference: a row behind one that the pattern proves holds nothing is shut
+    /// ([`OPEN`]); a row that refers to a place for its whole life ([`Pass::refs`]: `&due`,
+    /// alone or as a tuple's field) passes the pattern on to that place (default binding modes
+    /// match `None` against `&Option<_>` as against the option), never as a consuming test
+    /// (`unguarded` false: a test through a shared reference ends no error).
+    fn narrow(&mut self, st: &mut [u8], at: Place, pat: PatId, unguarded: bool, depth: u32) {
+        if depth > MOST_PATH as u32 {
+            return;
+        }
+        if self.deref[at.index()] {
+            if self.proves_empty(at, pat, depth) {
+                self.shut(st, at);
+            }
+            let row = self.flow.places[at.index()];
+            if row.proj == Some(Proj::Deref)
+                && let Some(q) = row.parent.and_then(|up| self.referent(up))
+            {
+                self.narrow(st, q, pat, false, depth + 1);
+            }
+            return;
+        }
+        if self.untracked(at) {
+            return;
+        }
+        if let Some(q) = self.referent(at) {
+            self.narrow(st, q, pat, false, depth + 1);
+            return;
+        }
+        let body = self.lower.body;
+        let p = self.strip(pat);
+        match body.pats.get(p.ix()).copied() {
+            // The whole state is saved and joined, not only `at`'s rows: an alternative may
+            // narrow the place a reference field refers to ([`Pass::refs`]), and the
+            // alternatives' facts of it must be joined, never stacked.
+            Some(Pat::Or { alts }) => {
+                if alts.range().is_empty() {
+                    return;
+                }
+                let mut saved: Vec<u8, A> = Vec::new_in(self.alloc);
+                saved.extend_from_slice(st);
+                let mut joined: Vec<u8, A> = Vec::new_in(self.alloc);
+                joined.resize(st.len(), 0);
+                for &a in body.pat_lists.get(alts.range()).unwrap_or(&[]) {
+                    st.copy_from_slice(&saved);
+                    self.narrow(st, at, a, unguarded, depth + 1);
+                    for (x, &y) in joined.iter_mut().zip(st.iter()) {
+                        *x |= y;
+                    }
+                }
+                st.copy_from_slice(&joined);
+            }
+            Some(Pat::Tuple { .. }) => {
+                let Some(t) = self.ty.get(at.index()).copied().flatten() else { return };
+                let tys = self.types.tys;
+                let Ok(PNode::Tuple(l)) = tys.node(t) else { return };
+                let elems = tys.list(l).unwrap_or(&[]);
+                let Some(list) = self.tuple_fields(p, elems.len()) else { return };
+                let mut left = 0;
+                for (i, &e) in elems.iter().enumerate() {
+                    let sub = list.iter().find(|&&(f, _)| f as usize == i).map(|&(_, sp)| sp);
+                    match (self.child(at, Proj::Field(i as u32)), sub) {
+                        (Some(c), Some(sp)) => self.narrow(st, c, sp, unguarded, depth + 1),
+                        (Some(_), None) => {}
+                        (None, Some(sp)) => {
+                            // A reference field with no row: the place it refers to is narrowed.
+                            if let Some(q) = self.field_referent(at, i as u32) {
+                                self.narrow(st, q, sp, false, depth + 1);
+                            }
+                            left |= self.residual(sp, unguarded, depth + 1) & self.types.holds(e);
+                        }
+                        (None, None) => left |= self.types.holds(e),
+                    }
+                }
+                st[at.index()] &= OWN | (left << REST_SHIFT);
+            }
+            Some(Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Path(_)) => {
+                let Some((adt, v, list)) = self.ctor_fields(p) else { return };
+                if self.adt_of(at).is_none_or(|(k, _)| k != adt) {
+                    return;
+                }
+                self.variant_is(st, at, adt, v, &list, unguarded, depth);
+            }
+            _ => {}
+        }
+    }
+
+    /// Row `at` (of ADT `k`) is variant `v` (a struct's only one) with each field in `subs`
+    /// matched by its subpattern: the rows of other variants hold nothing; an unguarded
+    /// variant test of a must-handle error consumes it; a field's row is narrowed by its
+    /// subpattern; what the fields no row covers still hold is kept in `at`'s (or `v`'s
+    /// `Downcast` row's) uncovered bits. An unread field count is filed as the check's refusal
+    /// (`Types::field_count`), never taken as "no fields".
+    #[expect(clippy::too_many_arguments, reason = "the state, the row and its ADT, the variant, its subpatterns, the guard and the depth")]
+    fn variant_is(&mut self, st: &mut [u8], at: Place, k: ItemKey, v: u32, subs: &[(u32, PatId)], unguarded: bool, depth: u32) {
+        let Some(a) = self.types.adt(k) else { return };
+        let Some((_, args)) = self.adt_of(at) else { return };
+        if a.boxed {
+            return;
+        }
+        let base = if a.is_enum {
+            for w in 0..a.variants {
+                if w != v
+                    && let Some(d) = self.child(at, Proj::Downcast(w))
+                {
+                    self.zero(st, d);
+                }
+            }
+            if unguarded && a.mark == Mark::MustHandle {
+                st[at.index()] &= !M;
+            }
+            self.child(at, Proj::Downcast(v))
+        } else {
+            Some(at)
+        };
+        let n = self.types.field_count(k, v);
+        let mut left = 0;
+        for f in 0..n {
+            let sub = subs.iter().find(|&&(g, _)| g == f).map(|&(_, sp)| sp);
+            let row = base.and_then(|b| self.child(b, Proj::Field(f)));
+            match (row, sub) {
+                (Some(c), Some(sp)) => self.narrow(st, c, sp, unguarded, depth + 1),
+                (Some(_), None) => {}
+                (None, Some(sp)) => left |= self.residual(sp, unguarded, depth + 1) & self.types.field_bits(k, args, v, f),
+                (None, None) => left |= self.types.field_bits(k, args, v, f),
+            }
+        }
+        if a.holder {
+            left |= self.types.apply(Holds::ALL_ARGS, args, 0);
+        }
+        match base {
+            Some(b) if b != at => {
+                st[at.index()] &= OWN;
+                st[b.index()] &= OWN | (left << REST_SHIFT);
+            }
+            _ => st[at.index()] &= OWN | (left << REST_SHIFT),
+        }
+    }
+
+    fn adt_of(&self, p: Place) -> Option<(ItemKey, &'t [PTy])> {
+        let t = self.ty.get(p.index()).copied().flatten()?;
+        match self.types.tys.node(t) {
+            Ok(PNode::Adt(k, a)) => Some((k, self.types.tys.list(a).unwrap_or(&[]))),
+            _ => None,
+        }
+    }
+
+    /// The block's successors, each with the switch edge it is (`Some((stmt, index))`); a
+    /// suspension's cancel edge is `Some((stmt, u32::MAX))` ([`Pass::edge`]).
+    fn succs(&self, b: Block, mut f: impl FnMut(Block, Option<(Stmt, u32)>)) {
+        let range = self.flow.blocks[b.index()];
+        if range.end <= range.start {
+            return;
+        }
+        let last = Stmt(range.end - 1);
+        match self.flow.stmt(last).kind {
+            StmtKind::Goto(t) => f(t, None),
+            StmtKind::Switch { targets, .. } => {
+                for (i, &t) in self.flow.succ[targets.start as usize..targets.end as usize].iter().enumerate() {
+                    f(t, Some((last, i as u32)));
+                }
+            }
+            StmtKind::Suspend { resume, cancel } => {
+                f(resume, None);
+                f(cancel, Some((last, CANCEL)));
+            }
+            StmtKind::Return | StmtKind::Unreachable => {}
+            _ => {
+                if let Some(&t) = self.flow.stmt_block.get(range.end as usize) {
+                    f(t, None);
+                }
+            }
+        }
+    }
+
+    /// The rows of the flow named `of` (`None`: the owner's, `Some(e)`: closure `e`'s): each
+    /// row's local, parent and projection, and the bits its type gives it (own / rest).
+    fn show_layout(&self, w: &mut (dyn core::fmt::Write + '_), of: Option<ExprId>) -> core::fmt::Result {
+        let (locals, args, rows) = (self.flow.locals, self.flow.args, self.flow.places.len());
+        match of {
+            None => writeln!(w, "linear flow of the owner: {locals} locals, {args} args, {rows} rows")?,
+            Some(e) => writeln!(w, "linear flow of closure e{}: {locals} locals, {args} args, {rows} rows", e.ix())?,
+        }
+        for q in 0..rows {
+            let row = self.flow.places[q];
+            write!(w, "  p{q}: l{}", row.local.index())?;
+            if let (Some(up), Some(proj)) = (row.parent, row.proj) {
+                write!(w, " = p{}.{proj:?}", up.index())?;
+            }
+            let behind = if self.deref[q] { " (behind a reference: untracked)" } else { "" };
+            let mask = self.mmask[q];
+            writeln!(w, " type own {} rest {} may {}/{}{behind}", kinds(self.own[q]), kinds(self.rest[q]), kinds(mask), kinds(mask >> REST_SHIFT))?;
+        }
+        Ok(())
+    }
+
+    /// After statement `s` of the last pass: each row with a bit set in `st`, as
+    /// `p<row>=<own>/<rest>` (`L` linear, `M` must-handle, `-` none), and each row behind a
+    /// reference proved empty as `p<row>=shut` ([`OPEN`]).
+    fn show_rows(&self, w: &mut (dyn core::fmt::Write + '_), s: u32, st: &[u8]) -> core::fmt::Result {
+        let row = self.flow.stmt(Stmt(s));
+        write!(w, "  s{s} {} {}..{}:", stmt_word(&row.kind), row.span.lo, row.span.hi)?;
+        let m = self.flow.places.len();
+        for (q, &b) in st[..m].iter().enumerate() {
+            if b != 0 {
+                write!(w, " p{q}={}/{}", kinds(b), kinds(b >> REST_SHIFT))?;
+            }
+            if self.deref[q] && st[self.open_at(q)] == 0 {
+                write!(w, " p{q}=shut")?;
+            }
+        }
+        writeln!(w)
+    }
+
+    fn run(&mut self, args_live: bool, out: &mut Vec<LinearFinding, A>, mut show: Option<&mut (dyn core::fmt::Write + '_)>, of: Option<ExprId>) -> Result<(), NotChecked> {
+        let (nb, m) = (self.flow.blocks.len(), self.flow.places.len());
+        // The dump is a test's and a debugging lane's view (`show`); a failed write to it loses
+        // only the view, never a finding, so its `fmt::Result` is not the check's.
+        if let Some(w) = show.as_deref_mut() {
+            let _ = self.show_layout(w, of);
+        }
+        if nb == 0 || self.flow.stmts.is_empty() {
+            return Ok(());
+        }
+        // A state is the rows' bytes, then each row's [`OPEN`] byte.
+        let width = 2 * m;
+        let mut entry: Vec<u8, A> = Vec::new_in(self.alloc);
+        entry.resize(nb * width, 0);
+        let mut reached: Vec<bool, A> = Vec::new_in(self.alloc);
+        reached.resize(nb, false);
+        let start = self.flow.stmt_block[self.flow.entry().index()];
+        if args_live {
+            for l in 1..=self.flow.args {
+                for q in self.collect(self.flow.local_place(Local(l))) {
+                    entry[start.index() * width + q] = self.own[q] | (self.rest[q] << REST_SHIFT);
+                }
+            }
+        }
+        self.reopen_all(&mut entry[start.index() * width..(start.index() + 1) * width]);
+        reached[start.index()] = true;
+        let mut dirty: Vec<bool, A> = Vec::new_in(self.alloc);
+        dirty.resize(nb, false);
+        dirty[start.index()] = true;
+        let mut cur: Vec<u8, A> = Vec::new_in(self.alloc);
+        cur.resize(width, 0);
+        let mut edge: Vec<u8, A> = Vec::new_in(self.alloc);
+        edge.resize(width, 0);
+        // Each row's bits only grow, four rows bits and one open bit a row.
+        let limit = (nb as u64).saturating_mul(m as u64).saturating_mul(5).saturating_add(nb as u64 + 1);
+        let mut pops = 0u64;
+        while let Some(b) = dirty.iter().position(|&d| d) {
+            dirty[b] = false;
+            pops += 1;
+            if pops > limit {
+                return Err(NotChecked::Bound { what: "the linearity check's dataflow passes", limit });
+            }
+            cur.copy_from_slice(&entry[b * width..(b + 1) * width]);
+            let range = self.flow.blocks[b];
+            for s in range.start..range.end {
+                self.step(Stmt(s), &mut cur, None);
+            }
+            let mut targets: Vec<(Block, Option<(Stmt, u32)>), A> = Vec::new_in(self.alloc);
+            self.succs(Block(b as u32), |t, e| targets.push((t, e)));
+            for (t, e) in targets {
+                edge.copy_from_slice(&cur);
+                if let Some((s, k)) = e {
+                    self.edge(s, k, &mut edge);
+                }
+                let ti = t.index();
+                let row = &mut entry[ti * width..(ti + 1) * width];
+                let mut changed = !reached[ti];
+                reached[ti] = true;
+                for (x, &y) in row.iter_mut().zip(edge.iter()) {
+                    if *x | y != *x {
+                        *x |= y;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    dirty[ti] = true;
+                }
+            }
+        }
+        // The last pass: each reached block from its fixed entry, findings on.
+        for b in 0..nb {
+            if !reached[b] {
+                continue;
+            }
+            cur.copy_from_slice(&entry[b * width..(b + 1) * width]);
+            if let Some(w) = show.as_deref_mut() {
+                let _ = writeln!(w, " b{b}:");
+            }
+            let range = self.flow.blocks[b];
+            for s in range.start..range.end {
+                self.step(Stmt(s), &mut cur, Some(&mut *out));
+                if let Some(w) = show.as_deref_mut() {
+                    let _ = self.show_rows(w, s, &cur);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A pattern that matches every value of its type (a binding, `_`, a tuple of such).
+fn irrefutable(body: &BodyView<'_>, p: PatId) -> bool {
+    let mut stack = [p; MOST_PATH];
+    let mut n = 1;
+    while n > 0 {
+        n -= 1;
+        match body.pats.get(stack[n].ix()) {
+            Some(Pat::Wild | Pat::Bind { sub: None, .. }) => {}
+            Some(Pat::Bind { sub: Some(s), .. }) => {
+                if n >= MOST_PATH {
+                    return false;
+                }
+                stack[n] = *s;
+                n += 1;
+            }
+            Some(Pat::Tuple { elems, .. }) => {
+                for &e in body.pat_lists.get(elems.range()).unwrap_or(&[]) {
+                    if n >= MOST_PATH {
+                        return false;
+                    }
+                    stack[n] = e;
+                    n += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}

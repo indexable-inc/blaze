@@ -36,7 +36,7 @@
 use core::alloc::Allocator;
 use core::cell::Cell;
 use core::fmt::{self, Debug, Display};
-use std::panic::Location;
+use core::panic::Location;
 
 use crate::check::{
     enforced, observed_lines, place, report_here, say_observed, search_observing, with_test_name,

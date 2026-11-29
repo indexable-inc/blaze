@@ -4,8 +4,8 @@
 //! incrementally to Metal.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
-use std::ptr::NonNull;
+use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use blaze_ui::shaders::GlyphInst;
 use objc2_core_foundation::{CFRange, CFRetained, CFString, CGFloat, CGPoint, CGSize};
@@ -131,7 +131,7 @@ fn pick_font(names: &[&str], px: f64) -> CFRetained<CTFont> {
     for name in names {
         let s = CFString::from_str(name);
         // SAFETY: valid font PostScript name and positive size, null transform matrix.
-        let f = unsafe { CTFont::with_name(&s, px as CGFloat, std::ptr::null()) };
+        let f = unsafe { CTFont::with_name(&s, px as CGFloat, core::ptr::null()) };
         // SAFETY: plain CoreText getter on a live `CTFont`.
         let got = unsafe { f.post_script_name() }.to_string();
         if got.eq_ignore_ascii_case(name) {
@@ -140,7 +140,7 @@ fn pick_font(names: &[&str], px: f64) -> CFRetained<CTFont> {
     }
     let s = CFString::from_str("Menlo-Regular");
     // SAFETY: valid fallback system font name and positive size, null matrix.
-    unsafe { CTFont::with_name(&s, px as CGFloat, std::ptr::null()) }
+    unsafe { CTFont::with_name(&s, px as CGFloat, core::ptr::null()) }
 }
 
 fn pick_ui_font(px: f64, bold: bool) -> CFRetained<CTFont> {

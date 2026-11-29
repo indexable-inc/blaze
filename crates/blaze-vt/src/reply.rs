@@ -91,16 +91,14 @@ impl W<'_, '_> {
 
     /// Upper-case hex of each byte.
     fn hex_upper(&mut self, b: u8) {
-        const D: &[u8; 16] = b"0123456789ABCDEF";
-        self.bytes(&[D[usize::from(b >> 4)], D[usize::from(b & 0xF)]]);
+        self.bytes(&blaze_hex::byte_upper(b));
     }
 
     /// Lower-case hex, zero-padded to `width` digits.
     fn hex_lower(&mut self, v: u32, width: usize) {
-        const D: &[u8; 16] = b"0123456789abcdef";
         let mut buf = [0u8; 8];
         for (i, slot) in buf[8 - width..].iter_mut().enumerate() {
-            *slot = D[((v >> (4 * (width - 1 - i))) & 0xF) as usize];
+            *slot = blaze_hex::digit(((v >> (4 * (width - 1 - i))) & 0xF) as u8);
         }
         self.bytes(&buf[8 - width..]);
     }

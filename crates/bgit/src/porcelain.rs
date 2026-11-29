@@ -133,12 +133,12 @@ fn apply_single_ref_update<'a>(
     if res.first().copied() != Some(blaze_git::storage::RefUpdateStatus::Ok) {
         return Err(io::Error::other(format!("failed to update ref `{full_ref}`")));
     }
-    mirror_overlay_objects_to_git(store, repo_root, alloc);
+    mirror_overlay_objects_to_git(store, repo_root, alloc)?;
     store.flush()?;
     if new_oid == ZERO_OID {
-        delete_ref_in_git(repo_root, full_ref);
+        delete_ref_in_git(repo_root, full_ref)?;
     } else {
-        mirror_ref_to_git(repo_root, full_ref, new_oid);
+        mirror_ref_to_git(repo_root, full_ref, new_oid)?;
     }
     Ok(())
 }
@@ -150,9 +150,9 @@ fn update_head_target<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
     store.write_head(target).map_err(|e| io::Error::other(format!("{e}")))?;
-    mirror_overlay_objects_to_git(store, repo_root, alloc);
+    mirror_overlay_objects_to_git(store, repo_root, alloc)?;
     store.flush()?;
-    mirror_head_to_git(repo_root, target);
+    mirror_head_to_git(repo_root, target)?;
     Ok(())
 }
 
@@ -707,7 +707,7 @@ pub(crate) fn cmd_add<'a>(
         }
     }
 
-    mirror_overlay_objects_to_git(&store, &repo_root, alloc);
+    mirror_overlay_objects_to_git(&store, &repo_root, alloc)?;
     store.flush()?;
     write_index(&repo_root, &index)?;
     Ok(())
@@ -844,7 +844,7 @@ pub(crate) fn cmd_commit<'a>(
         (Vec::new(), None)
     };
 
-    let (name, email, ts) = resolve_identity(&repo_root);
+    let (name, email, ts) = resolve_identity(&repo_root)?;
     let sig = make_signature(&name, &email, ts);
     let mut commit_buf = OwnVec::new_in(alloc);
     encode_commit(tree_oid, &parents, sig, sig, &msg, &mut commit_buf);
@@ -1054,7 +1054,7 @@ pub(crate) fn cmd_diff<'a>(
     // (0 index parsing when clean!); otherwise runs parallel stat-cache check across cores.
     if revs.is_empty() && !staged {
         let dirty: Vec<(WritableIndexEntry, Option<Vec<u8>>)> =
-            match crate::fsmonitor::try_diff_candidates(&repo_root, alloc) {
+            match crate::fsmonitor::try_diff_candidates(&repo_root, alloc)? {
                 Some(crate::fsmonitor::DiffFastPath::Clean) => Vec::new(),
                 Some(crate::fsmonitor::DiffFastPath::Candidates(cands)) => {
                     let mut all_dirty_paths = BTreeSet::new();
@@ -1067,17 +1067,17 @@ pub(crate) fn cmd_diff<'a>(
                             }
                         }
                     }
-                    crate::fsmonitor::update_diff_known_dirty(&repo_root, all_dirty_paths);
+                    crate::fsmonitor::update_diff_known_dirty(&repo_root, all_dirty_paths)?;
                     out
                 }
                 None => {
-                    let scan_gen = crate::fsmonitor::begin_full_scan(&repo_root);
+                    let scan_gen = crate::fsmonitor::begin_full_scan(&repo_root)?;
                     let idx = load_index(&repo_root, alloc)?;
-                    let all_dirty = if filters.is_empty() || crate::fsmonitor::is_watching(&repo_root) {
+                    let all_dirty = if filters.is_empty() || crate::fsmonitor::is_watching(&repo_root)? {
                         let d = collect_dirty_worktree_entries(&repo_root, &idx, &[]);
                         let dirty_names: BTreeSet<String> =
                             d.iter().map(|(e, _)| e.path.clone()).collect();
-                        crate::fsmonitor::record_diff_baseline(&repo_root, dirty_names, scan_gen);
+                        crate::fsmonitor::record_diff_baseline(&repo_root, dirty_names, scan_gen)?;
                         d.into_iter()
                             .filter(|(e, _)| path_matches_filters(&e.path, &filters))
                             .map(|(e, b)| (e.clone(), b))
@@ -1842,7 +1842,7 @@ pub(crate) fn cmd_tag<'a>(
         let msg = msg_opt.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "annotated tag requires -m <MSG>")
         })?;
-        let (who, email, ts) = resolve_identity(&repo_root);
+        let (who, email, ts) = resolve_identity(&repo_root)?;
         let mut body = format!(
             "object {target_oid}\ntype commit\ntag {name}\ntagger {who} <{email}> {ts} +0000\n\n{msg}"
         );
@@ -1977,8 +1977,8 @@ pub(crate) fn cmd_remote<'a>(
     let repo_root = find_repo_root(cwd).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
     })?;
-    let cfg_path = GitConfig::config_path_for(&repo_root);
-    let mut cfg = GitConfig::load_file(&cfg_path);
+    let cfg_path = GitConfig::config_path_for(&repo_root)?;
+    let mut cfg = GitConfig::load_file(&cfg_path)?;
 
     let sub = matches.command_path().get(2).copied();
     match sub {
@@ -2080,16 +2080,16 @@ pub(crate) fn cmd_config<'a>(
         let root = find_repo_root(cwd).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
         })?;
-        GitConfig::config_path_for(&root)
+        GitConfig::config_path_for(&root)?
     };
 
     if list {
         let cfg = if global || local {
-            GitConfig::load_file(&target_path)
+            GitConfig::load_file(&target_path)?
         } else if let Some(root) = find_repo_root(cwd) {
-            GitConfig::load_merged(&root)
+            GitConfig::load_merged(&root)?
         } else {
-            GitConfig::load_file(&target_path)
+            GitConfig::load_file(&target_path)?
         };
         for (k, v) in cfg.format_list() {
             writeln!(io.out, "{k}={v}")?;
@@ -2102,7 +2102,7 @@ pub(crate) fn cmd_config<'a>(
     })?;
 
     if unset {
-        let mut cfg = GitConfig::load_file(&target_path);
+        let mut cfg = GitConfig::load_file(&target_path)?;
         if !cfg.unset(key)? {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("key '{key}' not found")));
         }
@@ -2110,16 +2110,16 @@ pub(crate) fn cmd_config<'a>(
     }
 
     if let Some(&val) = pos.get(1) {
-        let mut cfg = GitConfig::load_file(&target_path);
+        let mut cfg = GitConfig::load_file(&target_path)?;
         cfg.set(key, val)?;
         cfg.save_file(&target_path)
     } else {
         let cfg = if global || local {
-            GitConfig::load_file(&target_path)
+            GitConfig::load_file(&target_path)?
         } else if let Some(root) = find_repo_root(cwd) {
-            GitConfig::load_merged(&root)
+            GitConfig::load_merged(&root)?
         } else {
-            GitConfig::load_file(&target_path)
+            GitConfig::load_file(&target_path)?
         };
         let val = cfg.get(key).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("config key '{key}' not set"))
@@ -2212,7 +2212,7 @@ pub(crate) fn cmd_stash<'a>(
                 Some(m) => format!("On {branch}: {m}"),
                 None => format!("WIP on {branch}: {} {subj}", ShortOid::from_oid(head_oid, 7)),
             };
-            let (name, email, ts) = resolve_identity(&repo_root);
+            let (name, email, ts) = resolve_identity(&repo_root)?;
             let sig = make_signature(&name, &email, ts);
             let mut cbuf = OwnVec::new_in(alloc);
             encode_commit(wt_tree, &[head_oid], sig, sig, &format!("{label}\n"), &mut cbuf);
@@ -2425,7 +2425,7 @@ fn apply_commit_delta<'a>(
     write_index(&repo_root, &new_idx)?;
 
     if no_commit {
-        mirror_overlay_objects_to_git(&store, &repo_root, alloc);
+        mirror_overlay_objects_to_git(&store, &repo_root, alloc)?;
         store.flush()?;
         return Ok(());
     }
@@ -2438,7 +2438,7 @@ fn apply_commit_delta<'a>(
     } else {
         format!("{orig_msg}\n")
     };
-    let (name, email, ts) = resolve_identity(&repo_root);
+    let (name, email, ts) = resolve_identity(&repo_root)?;
     let sig = make_signature(&name, &email, ts);
     let mut out_commit = OwnVec::new_in(alloc);
     encode_commit(res.tree, &[head_oid], sig, sig, &commit_msg, &mut out_commit);
@@ -2518,7 +2518,7 @@ pub(crate) fn cmd_fetch<'a>(
     let repo_root = find_repo_root(cwd).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
     })?;
-    let cfg = GitConfig::load_merged(&repo_root);
+    let cfg = GitConfig::load_merged(&repo_root)?;
     let url = if looks_like_remote_url(remote_name) {
         remote_name.to_owned()
     } else {
@@ -2546,7 +2546,7 @@ pub(crate) fn cmd_pull<'a>(
     let repo_root = find_repo_root(cwd).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
     })?;
-    let cfg = GitConfig::load_merged(&repo_root);
+    let cfg = GitConfig::load_merged(&repo_root)?;
     let url = cfg
         .get(&format!("remote.{remote_name}.url"))
         .ok_or_else(|| {
@@ -2633,7 +2633,7 @@ pub(crate) fn cmd_pull<'a>(
         let new_flat = flatten_tree(&store, res.tree, alloc)?;
         checkout_tree_to_worktree(&repo_root, &store, &old_flat, &new_flat, false, alloc)?;
         write_index(&repo_root, &index_from_flat_tree(&repo_root, &new_flat))?;
-        let (name, email, ts) = resolve_identity(&repo_root);
+        let (name, email, ts) = resolve_identity(&repo_root)?;
         let sig = make_signature(&name, &email, ts);
         let mut cbuf = OwnVec::new_in(alloc);
         encode_commit(
@@ -2766,7 +2766,7 @@ pub(crate) fn query_diff_stat_in_repo<'a>(
     let mut rows = Vec::new();
     if !staged {
         let dirty: Vec<(WritableIndexEntry, Option<Vec<u8>>)> =
-            match crate::fsmonitor::try_diff_candidates(repo_root, alloc) {
+            match crate::fsmonitor::try_diff_candidates(repo_root, alloc)? {
                 Some(crate::fsmonitor::DiffFastPath::Clean) => Vec::new(),
                 Some(crate::fsmonitor::DiffFastPath::Candidates(cands)) => {
                     let mut all_dirty_paths = BTreeSet::new();
@@ -2777,16 +2777,16 @@ pub(crate) fn query_diff_stat_in_repo<'a>(
                             out.push((e, d));
                         }
                     }
-                    crate::fsmonitor::update_diff_known_dirty(repo_root, all_dirty_paths);
+                    crate::fsmonitor::update_diff_known_dirty(repo_root, all_dirty_paths)?;
                     out
                 }
                 None => {
-                    let scan_gen = crate::fsmonitor::begin_full_scan(repo_root);
+                    let scan_gen = crate::fsmonitor::begin_full_scan(repo_root)?;
                     let idx = load_index(repo_root, alloc)?;
                     let d = collect_dirty_worktree_entries(repo_root, &idx, &[]);
                     let dirty_names: BTreeSet<String> =
                         d.iter().map(|(e, _)| e.path.clone()).collect();
-                    crate::fsmonitor::record_diff_baseline(repo_root, dirty_names, scan_gen);
+                    crate::fsmonitor::record_diff_baseline(repo_root, dirty_names, scan_gen)?;
                     d.into_iter().map(|(e, b)| (e.clone(), b)).collect()
                 }
             };

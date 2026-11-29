@@ -20,11 +20,13 @@
 //! into the crate's input and its `OUT_DIR` and `rustc-env` pairs into the crate's
 //! environment, and lists it in its reads; never in its key.
 //!
-//! Interim, said in the closing note: proc macros are not run (their calls are counted as
-//! unresolved by a known gap); every record lives in the project's store, the toolchain's and
-//! fetched crates' too (they belong in the shared store); a path package must be a workspace
-//! member (each is read under its own directory; one outside the workspace root is refused);
-//! the world and the records are held in the global allocator for the command.
+//! Proc macro calls run through the world's runner (`Names::procs`, proc_runner.rs; names/scope.rs
+//! `run_proc_macro`). The public crates' records (the toolchain's and checksummed registry
+//! archives') go to the machine store ([`tell_public`]); a project's own stay in its store.
+//!
+//! Interim: a path package must be a workspace member (each is read under its own directory;
+//! one outside the workspace root is refused by name); the world and the records are held in
+//! the global allocator for the command.
 
 use std::alloc::Global;
 use std::string::String;
@@ -120,6 +122,9 @@ pub enum NamesError {
     Toolchain(String),
     /// The fetched sources could not be opened (their words).
     Sources(String),
+    /// The sources store's folder under the home could not be opened (fetch.rs `sources_dir`):
+    /// its typed error, plain `Send` data (a `NamesError` crosses the names worker's thread).
+    SourcesDir(crate::fetch::SourcesDirError),
     /// The world could not be laid out (its words).
     World(String),
     /// The workspace's members were not matched to the lock this command (its finding is on
@@ -139,7 +144,242 @@ pub enum NamesError {
     ListFact { row: usize, what: &'static str },
     /// Under test only: the list just written answers otherwise than the world it was written
     /// from ([`Names::list_differences`], the oracle every test world's discovery runs).
-    ListDiffers { differences: usize },
+    ListDiffers(ListDiffers),
+}
+
+/// What [`Names::differences_from`] found when the list and the world disagree: how many facts
+/// differ, and the first as typed data (its crate's row and name, the fact, both values; rule
+/// 19: a refusal names the first offender, not only a count). Small and plain `Send` data: it
+/// rides in [`NamesError`] and [`WorldWhy`], so in every `Result<_, CliError>` (main.rs's size
+/// assert); it held a 768-byte text until 2026-11-28.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ListDiffers {
+    pub(crate) differences: usize,
+    pub(crate) first: FirstDiffer,
+}
+
+/// The first fact the list answers otherwise than the world ([`ListDiffers`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FirstDiffer {
+    /// The world's crate the fact is of; `None` for a fact of the whole list.
+    pub(crate) krate: Option<CrateAt>,
+    pub(crate) fact: ListedFact,
+    pub(crate) list: FactValue,
+    pub(crate) world: FactValue,
+}
+
+/// A crate by its row in the world and its name's head ([`FirstDiffer::krate`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct CrateAt {
+    pub(crate) row: usize,
+    pub(crate) name: TextHead,
+}
+
+/// A name or a path in a [`FirstDiffer`], by its first 14 bytes (16 in all): the refusal owns
+/// no text, whose owner (the world or the list) is gone by the time it is printed; a crate
+/// name of 14 bytes or fewer is kept whole.
+pub(crate) type TextHead = blaze_own::TextHead<14>;
+
+/// Which fact differs ([`FirstDiffer::fact`]): one of blaze-world's (`each_difference`), or one
+/// of the planners' facts this crate compares itself ([`Names::differences_from`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ListedFact {
+    List(blaze_world::crate_list::Fact),
+    ScopeRow,
+    Label,
+    ScriptPart,
+    ScriptRoot,
+    ScriptModule,
+    Public,
+    ScriptRuns,
+    ScriptRun,
+    MacroSubjects,
+}
+
+impl core::fmt::Display for ListedFact {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let words = match self {
+            ListedFact::List(fact) => return write!(f, "{fact}"),
+            ListedFact::ScopeRow => "the row of its scope subject",
+            ListedFact::Label => "its label (name, macro side)",
+            ListedFact::ScriptPart => "its build script's part name",
+            ListedFact::ScriptRoot => "its build script's root",
+            ListedFact::ScriptModule => "its build script's module (subject, placement)",
+            ListedFact::Public => "its public word",
+            ListedFact::ScriptRuns => "the script runs (subject, unit, side)",
+            ListedFact::ScriptRun => "a script run's row (unit, side, name, version, producers)",
+            ListedFact::MacroSubjects => "the proc-macro subjects",
+        };
+        f.write_str(words)
+    }
+}
+
+/// One side's value of a differing fact ([`FirstDiffer`]), in a small form: a digest or a key by
+/// its first 8 bytes (all the refusal ever showed of one), a text by its head.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FactValue {
+    Text(TextHead),
+    Flag(bool),
+    /// A row or crate index.
+    At(usize),
+    /// A count of entries.
+    Count(usize),
+    /// A crate key, a pack name, a digest or a subject: its first 8 bytes.
+    Id([u8; 8]),
+    /// A build script's part name: its kind byte and its subject's first 8 bytes.
+    Part { kind: u8, subject: [u8; 8] },
+    /// A build script's module: its subject's first 8 bytes and its placement.
+    Module { subject: [u8; 8], ran_as: crate::scripts::RanAs },
+    /// A crate's label: its name's head and whether it is of the macro side.
+    Label { name: TextHead, macro_side: bool },
+    /// A row is there, another than the other side's.
+    Other,
+    /// The side holds no value (no row, no entry, no tree).
+    None,
+}
+
+/// The first 8 bytes of `id`.
+fn head8(id: &[u8]) -> [u8; 8] {
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&id[..8]);
+    head
+}
+
+impl FactValue {
+    fn of_shown(shown: blaze_world::crate_list::Shown<'_>) -> FactValue {
+        use blaze_world::crate_list::Shown;
+        match shown {
+            Shown::Text(text) => FactValue::Text(TextHead::of(text)),
+            Shown::Flag(flag) => FactValue::Flag(flag),
+            Shown::At(at) => FactValue::At(at),
+            Shown::Count(count) => FactValue::Count(count),
+            Shown::Id(id) => FactValue::Id(head8(&id)),
+            Shown::None => FactValue::None,
+        }
+    }
+
+    fn of_part(name: Option<[u8; 33]>) -> FactValue {
+        name.map_or(FactValue::None, |name| FactValue::Part { kind: name[0], subject: head8(&name[1..]) })
+    }
+
+    fn of_module(module: Option<(ContentId, crate::scripts::RanAs)>) -> FactValue {
+        module.map_or(FactValue::None, |(subject, ran_as)| FactValue::Module { subject: head8(&subject.0), ran_as })
+    }
+}
+
+impl core::fmt::Display for FactValue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            FactValue::Text(text) => write!(f, "`{text}`"),
+            FactValue::Flag(flag) => write!(f, "{flag}"),
+            FactValue::At(at) => write!(f, "{at}"),
+            FactValue::Count(count) => write!(f, "{count} entries"),
+            FactValue::Id(id) => write!(f, "{}", blaze_hex::Hex(id)),
+            FactValue::Part { kind, subject } => write!(f, "part kind {kind}, subject {}", blaze_hex::Hex(subject)),
+            FactValue::Module { subject, ran_as } => write!(f, "module {} placed {ran_as:?}", blaze_hex::Hex(subject)),
+            FactValue::Label { name, macro_side } => write!(f, "`{name}` (macro side {macro_side})"),
+            FactValue::Other => f.write_str("another row"),
+            FactValue::None => f.write_str("none"),
+        }
+    }
+}
+
+impl core::fmt::Display for ListDiffers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let first = &self.first;
+        write!(f, "{} fact(s) differ; the first: ", self.differences)?;
+        if let Some(krate) = &first.krate {
+            write!(f, "crate `{}` (row {}): ", krate.name, krate.row)?;
+        }
+        write!(f, "{}: the list {}, the world {}", first.fact, first.list, first.world)
+    }
+}
+
+/// Why a build-script module lookup's source could not be made ([`Names::script_module_source`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ScriptClosure {
+    /// The request's setup kept no lock-closure digests (engine_check.rs, after `discover`).
+    NotKept,
+    /// The digests were kept twice in one request.
+    KeptTwice,
+    /// No digest was kept for the module of `subject`.
+    Missing { subject: ContentId },
+    /// The script's package (`package` `version`) has no entry in `Cargo.lock`, so its closure
+    /// cannot be walked (units.rs `script_closure_digests`).
+    NoLockEntry { package: &'static str, version: &'static str },
+}
+
+impl core::fmt::Display for ScriptClosure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ScriptClosure::NotKept => f.write_str("no build-script module's lock-closure digest was kept this request (names.rs `keep_script_closures`), so no module lookup is keyed"),
+            ScriptClosure::KeptTwice => f.write_str("the build-script modules' lock-closure digests were kept twice in one request (names.rs `keep_script_closures`)"),
+            ScriptClosure::Missing { subject } => write!(f, "no lock-closure digest was kept for the build-script module {subject:?} (names.rs `script_module_source`)"),
+            ScriptClosure::NoLockEntry { package, version } => {
+                write!(f, "the build script of `{package}` {version} has no `Cargo.lock` entry, so the files its build dependencies hold cannot be keyed (units.rs `script_closure_digests`)")
+            }
+        }
+    }
+}
+
+/// Which build-script module subject a world is made with, under test: as built (the graph's
+/// facts alone), or THE CONTROL, the old key (script_modules.rs subject 4) that held the
+/// script's files digest and its build dependencies' (`WithFiles`): a fact of checkout files
+/// the graph's key does not cover, in the crate list (rule 21).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SubjectPlant {
+    Built,
+    WithFiles,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SUBJECT_PLANT: core::cell::Cell<SubjectPlant> = const { core::cell::Cell::new(SubjectPlant::Built) };
+}
+
+/// The differences [`Names::differences_from`] counts, the first said ([`ListDiffers`]).
+struct Tally {
+    differences: usize,
+    first: Option<FirstDiffer>,
+}
+
+impl Tally {
+    fn new() -> Tally {
+        Tally { differences: 0, first: None }
+    }
+
+    /// One fact differs: of `krate` (its row and name; `None` for a fact of the whole list).
+    fn note(&mut self, krate: Option<(usize, &str)>, fact: ListedFact, list: FactValue, world: FactValue) {
+        if self.first.is_none() {
+            let krate = krate.map(|(row, name)| CrateAt { row, name: TextHead::of(name) });
+            self.first = Some(FirstDiffer { krate, fact, list, world });
+        }
+        self.differences += 1;
+    }
+
+    fn differs(self) -> Option<ListDiffers> {
+        self.first.map(|first| ListDiffers { differences: self.differences, first })
+    }
+}
+
+/// Why [`Names::of_list`] refused a crate list: the only two ways it can, so a caller matches
+/// both and no third arm guesses at the rest.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ListRefused {
+    /// The list does not open (blaze-world crate_list.rs).
+    Open(blaze_world::crate_list::ListError),
+    /// A row whose planners' fact this crate cannot read.
+    Fact { row: usize, what: &'static str },
+}
+
+impl From<ListRefused> for NamesError {
+    fn from(refused: ListRefused) -> NamesError {
+        match refused {
+            ListRefused::Open(why) => NamesError::List(why),
+            ListRefused::Fact { row, what } => NamesError::ListFact { row, what },
+        }
+    }
 }
 
 impl core::fmt::Display for NamesError {
@@ -152,6 +392,7 @@ impl core::fmt::Display for NamesError {
             NamesError::Shelf(error) => write!(f, "{error}"),
             NamesError::Toolchain(words) => write!(f, "the pinned toolchain: {words}"),
             NamesError::Sources(words) => write!(f, "the fetched sources: {words}"),
+            NamesError::SourcesDir(error) => write!(f, "the fetched sources' folder (fetch.rs `sources_dir`): {error}"),
             NamesError::World(words) => write!(f, "the crates' inputs: {words}"),
             NamesError::NoMembers => f.write_str("the workspace's members were not matched to the lock this command: no member's directory is known"),
             NamesError::SharedDirectory { first, second, dir } => {
@@ -166,8 +407,8 @@ impl core::fmt::Display for NamesError {
             }
             NamesError::List(error) => write!(f, "the crate list: {error}"),
             NamesError::ListFact { row, what } => write!(f, "the crate list's row {row}: {what} (names.rs `of_list`)"),
-            NamesError::ListDiffers { differences } => {
-                write!(f, "the crate list written answers {differences} fact(s) otherwise than its own world (names.rs `differences_from`, the tests' oracle)")
+            NamesError::ListDiffers(differs) => {
+                write!(f, "the crate list written answers otherwise than its own world (names.rs `differences_from`, the tests' oracle): {differs}")
             }
         }
     }
@@ -214,9 +455,10 @@ pub(crate) enum WorldWhy {
     /// The world made holds another crate at `row` than the list (or another count): the list
     /// and the world under one graph key disagree (rule 21), refused, never mixed.
     ListMoved { row: usize, crates: usize, rows: usize },
-    /// The world made answers `differences` facts otherwise than the list the request planned
-    /// from ([`Names::list_differences`]): under one graph key (rule 21), refused, never mixed.
-    ListDiffers { differences: usize },
+    /// The world made answers facts otherwise than the list the request planned from
+    /// ([`Names::list_differences`]; the count and the first said): under one graph key (rule
+    /// 21), refused, never mixed.
+    ListDiffers(ListDiffers),
 }
 
 impl core::fmt::Display for WorldRefused {
@@ -229,8 +471,8 @@ impl core::fmt::Display for WorldRefused {
             WorldWhy::ListMoved { row, crates, rows } => {
                 write!(f, "the world made holds another crate at row {row} than the crate list ({crates} crates, {rows} rows): the list and the world under one graph key disagree (rule 21)")
             }
-            WorldWhy::ListDiffers { differences } => {
-                write!(f, "the world made answers {differences} fact(s) otherwise than the crate list the request planned from: the list and the world under one graph key disagree (rule 21)")
+            WorldWhy::ListDiffers(differs) => {
+                write!(f, "the world made answers otherwise than the crate list the request planned from: the list and the world under one graph key disagree (rule 21): {differs}")
             }
         }
     }
@@ -317,7 +559,7 @@ impl<'m> Folder<'m> {
     /// The sources store opened read only, with `checkout`'s context and any already-mapped
     /// source records from unit-graph discovery.
     fn of(checkout: &'static Reader, env: &FetchEnv<'_>, opened: &'static Opened, pre_mapped: &'m [(ContentId, &'static [u8])]) -> Result<Folder<'m>, NamesError> {
-        let sources = crate::fetch::sources_dir(checkout.cx, env).map_err(|error| NamesError::Sources(error.to_string()))?;
+        let sources = crate::fetch::sources_dir(checkout.cx, env).map_err(NamesError::SourcesDir)?;
         Ok(Folder { cx: checkout.cx, store: sources.read_only(), heap: env.heap.alloc(), opened, pre_mapped })
     }
 }
@@ -632,7 +874,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
-                let bytes = blaze_scope::names_record::encode(names_ref.get(), erased.bump().alloc())
+                let bytes = blaze_scope::names_record::encode(erased.arena(), names_ref.get())
                     .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "{error:?}").as_str().into() })?;
                 let digest = ContentId::of(NAMES_OUT_DOMAIN, &bytes);
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
@@ -773,7 +1015,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         append_section(&mut payload, &mut places, 1, &[]);
         // Section 2: Names.
         let names_out = metered.with_scratch(|scratch| {
-            let bytes = blaze_scope::names_record::encode(done.names, scratch.alloc())
+            let bytes = blaze_scope::names_record::encode(blaze_own::Arena::of(scratch), done.names)
                 .map_err(|error| unwritten("names", std::format!("{error:?}")))?;
             let digest = ContentId::of(NAMES_OUT_DOMAIN, &bytes);
             append_section(&mut payload, &mut places, 2, &bytes);
@@ -988,9 +1230,7 @@ fn unresolved<'a>(c: &blaze_scope::resolve::CrateNames<'a>, member: bool, waits:
                     message.extend_from_slice(file.path.trim_start_matches("/0/").as_bytes());
                     message.push(0x1F);
                     let chain = crate::work::item_chain(&file.outline, item, text);
-                    for shift in (0..16).rev() {
-                        message.push(b"0123456789abcdef"[((chain >> (shift * 4)) & 0xF) as usize]);
-                    }
+                    message.extend_from_slice(&blaze_hex::encode_u64(chain));
                 }
                 None => message.push(0x1F),
             }
@@ -1075,7 +1315,7 @@ pub(crate) fn place_pieces(message: &[u8]) -> Result<(Option<(&str, u64, blaze_s
         return Ok((None, words));
     }
     let path = core::str::from_utf8(path).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
-    let chain = core::str::from_utf8(chain).ok().and_then(|hex| u64::from_str_radix(hex, 16).ok()).ok_or(CliError::Text { what: "an unresolved path's item digest is not hex" })?;
+    let chain = blaze_hex::decode_u64(chain).ok().ok_or(CliError::Text { what: "an unresolved path's item digest is not hex" })?;
     let edition = edition.first().and_then(|b| b.checked_sub(b'0')).and_then(blaze_surface::Edition::from_byte).ok_or(CliError::Text { what: "an unresolved path's finding holds no edition" })?;
     Ok((Some((path, chain, edition)), words))
 }
@@ -1108,6 +1348,13 @@ pub struct Names<'f> {
     /// Each crate's build-script module lookup, sorted by subject, then crate: one entry a crate
     /// with a build script, so two crates of one module are two entries.
     modules: blaze_own::Vec<ModuleAt, Alloc<'static>>,
+    /// Each build-script module's lock-closure files digest (module subject, digest), sorted by
+    /// subject: the checkout path packages its script's package reaches in `Cargo.lock`, itself
+    /// left out (units.rs `script_closure_digests`), read as stamped post-graph rows after the
+    /// graph stood or was made. Set once by the request's setup ([`Names::keep_script_closures`])
+    /// and folded into each lookup's source ([`Names::script_module_source`]), never into the
+    /// crate list: the list holds only what the graph's key covers (rule 21).
+    script_closures: core::cell::OnceCell<blaze_own::Vec<(ContentId, ContentId), Alloc<'static>>>,
     /// The world, once a task needed it ([`Names::made_or_make`]); made with the list when the
     /// graph was made this request ([`world`]).
     world: core::cell::OnceCell<NamesWorld<'f>>,
@@ -1281,8 +1528,8 @@ impl<'f> Names<'f> {
     /// The names read from the crate list `list` (its bytes held to the command's end), the
     /// world made by need from `maker`'s record ([`Names::made_or_make`]). No world is made and
     /// no graph decoded here: O(crates), the list's rows read in place (end-state.md D157).
-    pub(crate) fn of_list(list_bytes: &'static [u8], maker: Option<Maker<'f>>, heap: Alloc<'static>) -> Result<Names<'f>, NamesError> {
-        let list = CrateList::open(list_bytes).map_err(NamesError::List)?;
+    pub(crate) fn of_list(list_bytes: &'static [u8], maker: Option<Maker<'f>>, heap: Alloc<'static>) -> Result<Names<'f>, ListRefused> {
+        let list = CrateList::open(list_bytes).map_err(ListRefused::Open)?;
         let n = list.len();
         let mut by_subject = blaze_own::Vec::with_capacity_in(n, heap);
         by_subject.extend((0..n).map(|r| (blaze_drive::key::crate_scope_name(&list.key(r)).subject, r)));
@@ -1291,7 +1538,7 @@ impl<'f> Names<'f> {
         for r in 0..n {
             if let Some(name) = list.script(r) {
                 if name[0] != Kind::Script as u8 {
-                    return Err(NamesError::ListFact { row: r, what: "a script part of another kind than `Script`" });
+                    return Err(ListRefused::Fact { row: r, what: "a script part of another kind than `Script`" });
                 }
                 let mut subject = [0u8; 32];
                 subject.copy_from_slice(&name[1..]);
@@ -1303,14 +1550,14 @@ impl<'f> Names<'f> {
             let ran_as = match module.ran_as {
                 1 => crate::scripts::RanAs::Wasm,
                 2 => crate::scripts::RanAs::Native,
-                _ => return Err(NamesError::ListFact { row: module.row, what: "a module's placement byte that no `RanAs` has" }),
+                _ => return Err(ListRefused::Fact { row: module.row, what: "a module's placement byte that no `RanAs` has" }),
             };
             modules.push(ModuleAt { subject: ContentId(module.subject), crate_at: module.row, ran_as });
         }
         // The list holds them sorted by (subject, row) (crate_list.rs `open` checks it).
         let mut script_placed = blaze_own::Vec::with_capacity_in(scripts.len(), heap);
         for (at, _) in scripts.iter() {
-            let module = modules.iter().find(|module| module.crate_at == *at).ok_or(NamesError::ListFact { row: *at, what: "a crate that reads a build script's run with no module lookup (ruling D115 (3))" })?;
+            let module = modules.iter().find(|module| module.crate_at == *at).ok_or(ListRefused::Fact { row: *at, what: "a crate that reads a build script's run with no module lookup (ruling D115 (3))" })?;
             script_placed.push(module.ran_as);
         }
         // The public crates, in the list's order, then their runs placed on the wasm path (as
@@ -1336,6 +1583,7 @@ impl<'f> Names<'f> {
             scripts,
             script_placed,
             modules,
+            script_closures: core::cell::OnceCell::new(),
             world: core::cell::OnceCell::new(),
             maker,
             procs: core::cell::Cell::new(None),
@@ -1397,12 +1645,12 @@ impl<'f> Names<'f> {
         // Every answer the planners took from the list, against the world's (rule 21: two values
         // under one key are refused, never mixed): a fact of the list whose input the graph's key
         // missed (a lock entry moved under one key, say) stops the request here, by name.
-        let differences = {
+        let differs = {
             let _cx = cx.span("names: the crate list checked against the world made");
             self.differences_from(&made)
         };
-        if differences != 0 {
-            return refused(WorldWhy::ListDiffers { differences });
+        if let Some(differs) = differs {
+            return refused(WorldWhy::ListDiffers(differs));
         }
         // The cell was empty above, and nothing between filled it (one request, one thread).
         Ok(Ok(self.world.get_or_init(|| made)))
@@ -1530,6 +1778,30 @@ impl Names<'_> {
         self.modules.iter().map(|module| module.subject)
     }
 
+    /// Each build-script module's (subject, package, version), sorted by subject, one a
+    /// subject: the roots of the lock walks [`Names::keep_script_closures`] is given the digests
+    /// of (the package of the module's first crate, which every crate of one module shares).
+    pub(crate) fn script_module_packages(&self) -> impl Iterator<Item = (ContentId, &'static str, &'static str)> + '_ {
+        let mut last = None;
+        self.modules.iter().filter(move |module| last.replace(module.subject) != Some(module.subject)).map(move |module| (module.subject, self.list.package(module.crate_at), self.list.version(module.crate_at)))
+    }
+
+    /// Keeps the lock-closure digests of the build-script modules (`(subject, digest)`, sorted
+    /// by subject), once a request: a second keep is a typed refusal, never a replace.
+    pub(crate) fn keep_script_closures(&self, digests: blaze_own::Vec<(ContentId, ContentId), Alloc<'static>>) -> Result<(), ScriptClosure> {
+        self.script_closures.set(digests).map_err(|_| ScriptClosure::KeptTwice)
+    }
+
+    /// The source of the module lookup of `subject` (script_modules.rs `part_source`): the
+    /// graph's source, the subject and its lock closure's files digest. Refused, typed, when no
+    /// digest was kept this request or none is of `subject` (the setup did not run, or walked
+    /// another set of modules): never a lookup keyed without its closure (rule 21).
+    pub(crate) fn script_module_source(&self, graph_source: ContentId, subject: ContentId) -> Result<ContentId, ScriptClosure> {
+        let digests = self.script_closures.get().ok_or(ScriptClosure::NotKept)?;
+        let at = digests.binary_search_by_key(&subject, |(one, _)| *one).map_err(|_| ScriptClosure::Missing { subject })?;
+        Ok(crate::script_modules::part_source(graph_source, subject, digests[at].1))
+    }
+
     /// The module lookup the script read by the crate at world index `at` Needs.
     pub(crate) fn script_module_of(&self, at: usize) -> Option<ModuleAt> {
         self.modules.iter().find(|module| module.crate_at == at).copied()
@@ -1550,45 +1822,72 @@ impl Names<'_> {
     /// the proc-macro subjects. The planners' seam's oracle: run on every world made by need
     /// ([`Names::made_or_make`]) and, under test, on every world discovered ([`world`]); its
     /// controls in tests/engine_ready_edit_tests.rs.
-    pub(crate) fn list_differences(&self) -> Option<usize> {
+    pub(crate) fn list_differences(&self) -> Option<Option<ListDiffers>> {
         self.world.get().map(|made| self.differences_from(made))
     }
 
-    /// [`Names::list_differences`] against `made`, before it is kept.
-    fn differences_from(&self, made: &NamesWorld<'_>) -> usize {
+    /// [`Names::list_differences`] against `made`, before it is kept: `None` when they agree,
+    /// else the count and the first fact that differs, said (its crate, the fact, both values).
+    fn differences_from(&self, made: &NamesWorld<'_>) -> Option<ListDiffers> {
         let world = &made.world;
-        let mut differ = if made.has_open_packs() {
-            blaze_world::crate_list::differences(world, &self.list)
-        } else {
-            blaze_world::crate_list::differences_without_packs(world, &self.list)
-        };
+        let mut tally = Tally::new();
+        let packs = if made.has_open_packs() { blaze_world::crate_list::Packs::Compared } else { blaze_world::crate_list::Packs::Skipped };
+        blaze_world::crate_list::each_difference(world, &self.list, packs, &mut |differs| {
+            let krate = differs.at.map(|at| (at, world.crates[at].input.name));
+            tally.note(krate, ListedFact::List(differs.fact), FactValue::of_shown(differs.list), FactValue::of_shown(differs.world));
+        });
         for (at, krate) in world.crates.iter().enumerate() {
             if at >= self.list.len() {
                 break;
             }
+            let here = Some((at, krate.input.name));
             let subject = blaze_drive::key::crate_scope_name(&krate.input.key).subject;
-            differ += usize::from(self.crate_at(subject) != Some(at));
-            differ += usize::from(self.crate_label(at) != (krate.input.name, krate.side == blaze_world::Side::Macro));
-            differ += usize::from(self.script_name_of(at) != made.script_name_of(at));
-            differ += usize::from(self.script_root(at) != made.script_root(at));
+            let listed_at = self.crate_at(subject);
+            if listed_at != Some(at) {
+                tally.note(here, ListedFact::ScopeRow, listed_at.map_or(FactValue::None, FactValue::At), FactValue::At(at));
+            }
+            let label = (krate.input.name, krate.side == blaze_world::Side::Macro);
+            if self.crate_label(at) != label {
+                let shown = |(name, macro_side): (&str, bool)| FactValue::Label { name: TextHead::of(name), macro_side };
+                tally.note(here, ListedFact::Label, shown(self.crate_label(at)), shown(label));
+            }
+            if self.script_name_of(at) != made.script_name_of(at) {
+                tally.note(here, ListedFact::ScriptPart, FactValue::of_part(self.script_name_of(at)), FactValue::of_part(made.script_name_of(at)));
+            }
+            if self.script_root(at) != made.script_root(at) {
+                let shown = |root: Option<&str>| root.map_or(FactValue::None, |root| FactValue::Text(TextHead::of(root)));
+                tally.note(here, ListedFact::ScriptRoot, shown(self.script_root(at)), shown(made.script_root(at)));
+            }
             let module = made.script_module_of(at).map(|module| (module.subject, module.ran_as));
-            differ += usize::from(self.script_module_of(at).map(|module| (module.subject, module.ran_as)) != module);
-            differ += usize::from(self.list.public(at) != made.crate_public[at]);
+            let listed_module = self.script_module_of(at).map(|module| (module.subject, module.ran_as));
+            if listed_module != module {
+                tally.note(here, ListedFact::ScriptModule, FactValue::of_module(listed_module), FactValue::of_module(module));
+            }
+            if self.list.public(at) != made.crate_public[at] {
+                tally.note(here, ListedFact::Public, FactValue::Flag(self.list.public(at)), FactValue::Flag(made.crate_public[at]));
+            }
         }
         let runs = made.script_runs(made.heap);
-        differ += usize::from(self.script_runs(made.heap).as_slice() != runs.as_slice());
+        let listed_runs = self.script_runs(made.heap);
+        if listed_runs.as_slice() != runs.as_slice() {
+            tally.note(None, ListedFact::ScriptRuns, FactValue::Count(listed_runs.len()), FactValue::Count(runs.len()));
+        }
         let mut each = |run: blaze_world::crate_list::Run<'_>| {
             let listed = self.script_run(ContentId(run.subject));
             let same = listed.is_some_and(|listed| {
                 listed.unit == run.unit && listed.side == run.side && listed.name == run.name && listed.version == run.version && listed.producers().eq(run.producers.iter().copied())
             });
-            differ += usize::from(!same);
+            if !same {
+                tally.note(None, ListedFact::ScriptRun, listed.map_or(FactValue::None, |_| FactValue::Other), FactValue::Id(head8(&run.subject)));
+            }
         };
         blaze_world::crate_list::ListFacts::runs(made, &mut each);
         let mut macros: blaze_own::Vec<[u8; 32], Alloc<'static>> = blaze_own::Vec::new_in(made.heap);
         blaze_world::crate_list::ListFacts::macros(made, &mut |subject| macros.push(subject));
-        differ += usize::from(!self.list.macros().eq(macros.iter().copied()));
-        differ
+        if !self.list.macros().eq(macros.iter().copied()) {
+            tally.note(None, ListedFact::MacroSubjects, FactValue::Count(self.list.macros().count()), FactValue::Count(macros.len()));
+        }
+        tally.differs()
     }
 }
 
@@ -1699,9 +1998,8 @@ pub(crate) fn world_with_mapped<'f>(
     // this world is not checked against it again (rule 77).
     #[cfg(test)]
     {
-        let differences = names.differences_from(&made);
-        if differences != 0 {
-            return Err(NamesError::ListDiffers { differences });
+        if let Some(differs) = names.differences_from(&made) {
+            return Err(NamesError::ListDiffers(differs));
         }
     }
     names.world.get_or_init(|| made);
@@ -1870,7 +2168,7 @@ fn make_world<'f>(
         script_units(world.crates.iter().map(|krate| krate.origin), |unit| graph.units[unit.index()].build_script),
         graph.units.len(),
         &script_scratch,
-        |script_id| {
+        |script_id| -> Result<ComputedScript, NamesError> {
             let ran_as = crate::scripts::placement(Some(home), graph, script_id, heap);
             let script = &graph.units[script_id.index()];
             let features: &'static [&'static str] = {
@@ -1905,7 +2203,25 @@ fn make_world<'f>(
             )
             .map_err(|_| NamesError::Frame)?
             .map(|hex| &*frame.alloc_str(hex.as_str()));
-            let subject = crate::script_modules::subject(ran_as, script.name.as_str(), script.version.as_str(), features, files, deps);
+            // The subject is the graph's facts alone (it is in the crate list, under the graph's
+            // key); `files` and `deps` are the lookup's own, keyed by its source (rule 21,
+            // script_modules.rs `subject`, `part_source`).
+            let subject = crate::script_modules::subject(ran_as, script.name.as_str(), script.version.as_str(), features);
+            // THE CONTROL (rule 23): the subject as it was before subject 5, holding the files
+            // digests (tests/engine_ready_edit_tests.rs `a_build_dependency_edit_*`).
+            #[cfg(test)]
+            let subject = match SUBJECT_PLANT.with(core::cell::Cell::get) {
+                SubjectPlant::Built => subject,
+                SubjectPlant::WithFiles => {
+                    let mut hasher = blaze_ids::Hasher::new("blaze-cli test: the build-script module subject 4, planted");
+                    hasher.update(&subject.0);
+                    for digest in [files, deps] {
+                        hasher.update(&[u8::from(digest.is_some())]);
+                        hasher.update(digest.unwrap_or_default().as_bytes());
+                    }
+                    hasher.finish()
+                }
+            };
             Ok(ComputedScript { ran_as, subject, features, files, deps })
         },
         |at, script_id, computed| {
@@ -2493,12 +2809,10 @@ mod unresolved_tests {
         })
         .expect("ok");
         assert!(d_v1.is_some() && d_v2.is_some());
+        // The module's subject is the graph's facts alone (script_modules.rs `subject`); the
+        // deps digest is the lookup's own input (`ScriptModule::deps`), so it is the digest that
+        // must move here.
         assert_ne!(d_v1, d_v2, "native script deps_digest must change when host-only path build-dep changes");
-        assert_ne!(
-            crate::script_modules::subject(crate::scripts::RanAs::Native, "app", "0.1.0", &[], None, d_v1.as_deref()),
-            crate::script_modules::subject(crate::scripts::RanAs::Native, "app", "0.1.0", &[], None, d_v2.as_deref()),
-            "native script module subject must change when host-only path build-dep changes"
-        );
 
         // Control: Wasm placement uses `Some(&wasm_graph)`, returning None when wasm closure has zero build-deps.
         let wasm_wg = crate::scripts::deps_wasm_graph(crate::scripts::RanAs::Wasm, Some(&wasm_graph));

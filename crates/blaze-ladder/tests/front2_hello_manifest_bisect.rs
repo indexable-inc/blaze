@@ -101,7 +101,7 @@ fn bisect_statics() {
         let lib = path_key(&names, Namespace::Values, &[name]).unwrap_or_else(|| panic!("`{name}` from the crate root"));
         let k = front.keys.item(lib).unwrap_or_else(|e| panic!("{name}'s key: {e:?}"));
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         match consts.value(&mut records, prepared, k) {
             Ok(rec) => note(&format!("{name}: ok, {} allocs", rec.data.allocs.len())),
             Err(e) => {

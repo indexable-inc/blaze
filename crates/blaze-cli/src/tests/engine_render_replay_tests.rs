@@ -319,7 +319,10 @@ fn certified_stdout_needs_no_source_and_fixes_keep_the_listing_path() {
             why: bstd::out::OutWhy::Host(error.to_string()),
         }))
     }).unwrap_err();
-    assert!(matches!(error, CliError::Out(_)));
+    match error {
+        CliError::Out(_) => {}
+        other => panic!("a short write stops the replay as an output error, not {other:?}"),
+    }
     assert_eq!(stopped.bytes, saved.expected[..1]);
     assert!(failed.ready_to_replay(), "a failed transfer must not install a successful printing tally");
 }
@@ -341,9 +344,15 @@ fn placement_reads_belong_to_the_certificate() {
     sources.cover(&mut rows).unwrap();
     let added = rows.rows.last().unwrap();
     assert_eq!((rows.path(added), added.kind, added.flags, added.id), ("included.rs", LeafKind::Slot, 0, id));
-    assert!(sources.observe("included.rs", MOVED.as_bytes()).is_err());
+    match sources.observe("included.rs", MOVED.as_bytes()) {
+        Err(CliError::Draw(print::DrawError::Changed { .. })) => {}
+        other => panic!("a file placed twice with other bytes: {other:?}"),
+    }
     rows.push(LeafKind::Slot, 0, "included.rs", None, ContentId::of(crate::sweep::FILE_DOMAIN, MOVED.as_bytes()));
-    assert!(matches!(sources.cover(&mut rows), Err(CliError::Draw(print::DrawError::Changed { .. }))));
+    match sources.cover(&mut rows) {
+        Err(CliError::Draw(print::DrawError::Changed { .. })) => {}
+        other => panic!("a covered row whose file moved: {other:?}"),
+    }
 }
 
 #[test]

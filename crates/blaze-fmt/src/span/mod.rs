@@ -11,9 +11,9 @@ pub mod edition;
 pub mod source_map;
 pub mod symbol;
 
-use std::cmp;
-use std::fmt;
-use std::ops::{Add, AddAssign, Sub};
+use core::cmp;
+use core::fmt;
+use core::ops::{Add, AddAssign, Sub};
 use std::path::{Path, PathBuf};
 
 pub use source_map::{SourceFile, SourceMap};
@@ -151,7 +151,7 @@ impl Span {
         _parent: Option<LocalDefId>,
     ) -> Span {
         if lo > hi {
-            std::mem::swap(&mut lo, &mut hi);
+            core::mem::swap(&mut lo, &mut hi);
         }
         Span { lo, hi }
     }

@@ -31,7 +31,6 @@
 
 use core::fmt;
 
-use blaze_int::Int;
 use blaze_own::{AllocFailure, Vec};
 
 use crate::plant::{self, Plant};
@@ -75,28 +74,11 @@ pub const fn unzigzag(value: u64) -> i64 {
     (value >> 1).cast_signed() ^ (value & 1).cast_signed().wrapping_neg()
 }
 
-/// Bytes of `value` in LEB128: 1 to 10.
+/// `value` as LEB128 into `buf` (blaze-leb128, the one home); the bytes written.
 #[inline]
-pub fn uleb128_len(value: u64) -> usize {
-    let bits = 64 - (value | 1).leading_zeros();
-    blaze_int::idx(bits.div_ceil(7))
-}
-
-/// `value` as LEB128 into `buf`; the bytes written.
-#[inline]
-fn uleb128(mut value: u64, buf: &mut [u8; 10]) -> usize {
-    let mut n = 0;
-    loop {
-        let low = value.truncate_to::<u8>() & 0x7f;
-        value >>= 7;
-        if value == 0 {
-            buf[n] = low;
-            n += 1;
-            break;
-        }
-        buf[n] = low | 0x80;
-        n += 1;
-    }
+fn uleb128(value: u64, buf: &mut [u8; 10]) -> usize {
+    let (bytes, mut n) = blaze_leb128::encode_u64(value);
+    *buf = bytes;
     if n == 10 && plant::on(Plant::LebDropsLastByte) {
         n -= 1;
     }
@@ -115,22 +97,12 @@ pub fn write_uleb128<A: core::alloc::Allocator>(value: u64, out: &mut Vec<u8, A>
 #[inline]
 pub fn read_uleb128(bytes: &[u8], at: &mut usize, index: usize) -> Result<u64, CodecError> {
     let start = *at;
-    let mut value = 0u64;
-    for k in 0..10u32 {
-        let Some(&byte) = bytes.get(start + blaze_int::idx(k)) else {
-            return Err(CodecError::Truncated { at: start, index });
-        };
-        let bits = u64::from(byte & 0x7f);
-        if k == 9 && byte > 1 {
-            return Err(CodecError::Overlong { at: start });
-        }
-        value |= bits << (7 * k);
-        if byte & 0x80 == 0 {
-            *at = start + blaze_int::idx(k) + 1;
-            return Ok(value);
-        }
-    }
-    Err(CodecError::Overlong { at: start })
+    blaze_leb128::read_u64(bytes, at).map_err(|error| match error {
+        blaze_leb128::LebError::Overflow => CodecError::Overlong { at: start },
+        blaze_leb128::LebError::Truncated
+        | blaze_leb128::LebError::NotShortest { .. }
+        | blaze_leb128::LebError::PlaceTooSmall { .. } => CodecError::Truncated { at: start, index },
+    })
 }
 
 /// Appends `values` as a delta column (see the module); refused with nothing written.
@@ -138,7 +110,7 @@ pub fn delta_encode<A: core::alloc::Allocator>(values: &[i64], out: &mut Vec<u8,
     let mut size = 0usize;
     let mut last = 0i64;
     for &value in values {
-        size += uleb128_len(zigzag(value.wrapping_sub(last)));
+        size += blaze_leb128::len_u64(zigzag(value.wrapping_sub(last)));
         last = value;
     }
     out.try_reserve(size)?;

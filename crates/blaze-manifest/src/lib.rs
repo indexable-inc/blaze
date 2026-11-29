@@ -1,13 +1,9 @@
-//! `Cargo.toml` and `.cargo/config.toml` read as the pinned nightly's cargo
-//! (`pins/toolchain`) reads them, its `cargo-features` activated but its `-Z` flags not
-//! read, so that blaze knows a workspace without running cargo: its packages, targets,
-//! dependencies and features, and the configuration that applies. What cargo accepts reads
-//! the same here; what it rejects is rejected with its message. `cargo metadata --no-deps` is
-//! the check: [`metadata`] prints the same JSON, held by the tests to the output cargo printed
-//! for each fixture, recorded once.
+//! A workspace's `Cargo.toml`s and its `Cargo.lock` read sans-IO, over text on blaze-own, as the
+//! pinned nightly's cargo (`pins/toolchain`) reads them, so that blaze knows a workspace without
+//! running cargo: its packages, targets, dependencies, features and profiles, and the locked
+//! graph.
 //!
-//! [`layout`] is the sans-IO core the new `blaze` reads a workspace with, on blaze's own crates
-//! only (`default-features = false` leaves out the rest, the `cargo` feature):
+//! [`layout`] is the reader the new `blaze` reads a workspace with:
 //!
 //! - It starts from a package's directory, anchor-relative: `Layout::new("crates/app", alloc)`.
 //! - `pass()` answers `Done(units)` or `Need(needs)`: manifest texts and directory listings by
@@ -20,62 +16,24 @@
 //!   or `Git { url, reference }`.
 //! - Every package, target, dependency, feature and edition has a `span`: its manifest and the
 //!   byte range of its line, for a finding to be placed on.
+//!
+//! [`lock`] reads a `Cargo.lock`, [`rustflags`] cargo's `build.rustflags` rule, and [`names`]
+//! which package names cargo accepts.
+//!
+//! The cargo-compatible layer that was here (`Config`, `Workspace`, `metadata`, the profiles,
+//! the serde schema), blaze-resolve and blaze-source were deleted on 2026-11-27: no command
+//! reached them (`git log --diff-filter=D -- crates/blaze-resolve` finds the commit; the tree
+//! before it holds them).
 
 #![feature(allocator_api)]
-// The bare crate (`default-features = false`: `layout` and `lock`, the shape every crate on the
-// rebuilt path takes) is sans-IO over text on blaze-own; only the `cargo` reader of the old
-// layer, which goes with that layer at the switch, is on `std`.
-#![cfg_attr(not(any(test, feature = "cargo")), no_std)]
+#![cfg_attr(not(test), no_std)]
 
-#[cfg(feature = "cargo")]
-pub mod config;
-#[cfg(feature = "cargo")]
-pub mod dependency;
-#[cfg(feature = "cargo")]
-pub mod diagnostic;
-#[cfg(feature = "cargo")]
-pub mod error;
-#[cfg(feature = "cargo")]
-pub mod features;
-#[cfg(feature = "cargo")]
-pub mod files;
-#[cfg(feature = "cargo")]
-pub mod home;
 pub mod layout;
 pub mod lock;
-// cargo's `build.rustflags` rule: the `--cfg`s a unit's cfg takes (sans-IO, no serde).
-pub mod rustflags;
 #[cfg(test)]
 mod lock_ban_tests;
-#[cfg(feature = "cargo")]
-pub mod manifest;
-#[cfg(feature = "cargo")]
-pub mod metadata;
-#[cfg(feature = "cargo")]
-pub mod paths;
-#[cfg(feature = "cargo")]
-pub mod profiles;
-#[cfg(feature = "cargo")]
-pub mod schema;
-#[cfg(feature = "cargo")]
-mod snippet;
-#[cfg(feature = "cargo")]
-pub mod source;
-#[cfg(feature = "cargo")]
-pub mod targets;
-#[cfg(feature = "cargo")]
-pub mod user_config;
-#[cfg(feature = "cargo")]
-pub mod workspace;
-
-#[cfg(feature = "cargo")]
-use stdx::edit_distance::cargo as edit_distance;
-
-#[cfg(feature = "cargo")]
-pub use config::{Config, UserRecord};
-#[cfg(feature = "cargo")]
-pub use error::ManifestError;
-#[cfg(feature = "cargo")]
-pub use manifest::Context;
-#[cfg(feature = "cargo")]
-pub use workspace::Workspace;
+pub mod names;
+// The root manifest's pinned native inputs and their pin files (native-inputs.md).
+pub mod native;
+// cargo's `build.rustflags` rule: the `--cfg`s a unit's cfg takes.
+pub mod rustflags;

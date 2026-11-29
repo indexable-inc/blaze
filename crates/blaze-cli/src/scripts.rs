@@ -6,7 +6,8 @@
 //!   its features ([`subject`]), its source that subject over the graph's source (the lock's
 //!   pins, the manifests, the target, the ask and the home's module listings, among them
 //!   [`MODULE_LISTING`]) and the command's [`MODE`]. Nothing of the machine is in it: the roots a
-//!   script sees are `/package` or `/workspace/<dir>` (D96).
+//!   script sees are `/package`, `/repo/<dir>` (a git dependency, D230) or `/workspace/<dir>`
+//!   (D96).
 //! - READS: the `UnitGraph` record (its graph); the `Script` record of each script whose
 //!   `links` metadata it is given (`DEP_<LINKS>_*`: the links graph) AND of every script
 //!   upstream of those (their `links_inputs` closure: a producer may forward an upstream
@@ -56,7 +57,7 @@ use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{AVec, Alloc, Erased};
 use blaze_proc_macro::native_unit::{NativeSetting, placed};
 use blaze_proc_macro::script::ScriptRuntime;
-use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with_submodules};
+use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree};
 use blaze_proc_macro::script_unit::{self, Setting, links_closure};
 use blaze_proc_macro::spawn_route::SpawnSetting;
 use blaze_unit_graph::{CfgAtom, Records, StoreSources, Unit, UnitGraph, UnitId, UnitKind};
@@ -378,6 +379,23 @@ pub(crate) struct Scripts<'f> {
     dep_files: blaze_own::Vec<(LockId, Option<&'f str>), &'f Frame>,
     /// The shared setups opened ([`Scripts::shared`]): 1 when a job was made ready, else 0.
     setups_opened: u32,
+}
+
+/// Why scripts.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The shared setup's refusal (`ScriptSetupError`, which borrows the setup's inputs that end
+    /// here) is written into [`SetupError::Setting`]: words by design, handed to every `Script`
+    /// task, each of which fails with them.
+    SaidInSetup,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInSetup => "said-in-setup: the shared setup's refusal borrows inputs that end here; its words go into SetupError::Setting, with which every Script task fails",
+        }
+    }
 }
 
 /// Why the command's scripts could not be set up: every `Script` task fails with these
@@ -704,7 +722,11 @@ impl<'f> Scripts<'f> {
                 tool.0,
                 &mut features,
             )
-            .map_err(|error| SetupError::Setting(said(frame, format_args!("{error}"))))?
+            .map_err(|error| {
+                let words = said(frame, format_args!("{error}"));
+                bstd::error::ignored(error, Ignore::SaidInSetup);
+                SetupError::Setting(words)
+            })?
         };
         let blaze_world::script_setting::ScriptSetup { table, macro_table, spawn, native } = setup;
         // Held to the command's end; its jobserver is ended, its fifo removed, when `Scripts`
@@ -1406,34 +1428,16 @@ fn tree_of(files: &Files<'_>, checkout: crate::engine_script_reads::Served<'_>, 
             }
             (Err(error), _) => Err(failed("a member folder a script cannot see", format_args!("the build script of {package}: its folder '{dir}': {error}"), false)),
         },
+        // The one mount plan of a fetched package (D230): a git dependency's repository whole
+        // at `/repo`, its package at `/repo/<dir>`; a registry crate at `/package`. Submodule
+        // records are not handed yet (git-dep-root.md, piece C2): a gitlink stays unpopulated
+        // and a read in it is refused by name.
         Files::Pack { view, dir, git } => {
             let Ok(frame) = bstd::mem::Frame::new(bstd::mem::Tag::Other) else {
                 return Err(failed("a build script's decode frame failed", format_args!("the build script of {package}: out of memory"), false));
             };
-            let mut decoded: blaze_own::Vec<(&str, blaze_fetch::FileBytes<'_, &bstd::mem::Frame>), &bstd::mem::Frame> =
-                blaze_own::Vec::with_capacity_in(view.len(), &frame);
-            let mut submodules: blaze_own::Vec<(&str, [u8; 20]), &bstd::mem::Frame> = blaze_own::Vec::new_in(&frame);
-            for entry in view.entries() {
-                if entry.mode == blaze_fetch::Mode::Submodule {
-                    if let Some(commit) = entry.submodule_commit() {
-                        submodules.push((entry.path, commit));
-                    }
-                    continue;
-                }
-                let bytes = entry.read_in(&frame).map_err(|why| {
-                    failed("a build script's pack entry failed to decode", format_args!("the build script of {package}: {}: {}", entry.path, blaze_text::Shown(&why)), false)
-                })?;
-                decoded.push((entry.path, bytes));
-            }
-            Ok((
-                mem_tree_with_submodules(
-                    decoded.iter().map(|(p, b)| (*p, b.as_slice())),
-                    submodules.iter().copied(),
-                    dir,
-                    *git,
-                ),
-                ScriptRoot::package(),
-            ))
+            fetched_tree(view, dir, *git, &[], &frame)
+                .map_err(|why| failed("a build script's fetched tree was refused", format_args!("the build script of {package}: {why}"), false))
         }
     }
 }
@@ -2641,7 +2645,7 @@ mod shared_command_probes_dst {
         let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
             blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&state)), shared);
         let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-            blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+            blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
         let ready = CProbeSetting::Ready(CScriptProbes {
             answerer,
             #[cfg(target_os = "linux")]
@@ -2739,7 +2743,7 @@ mod shared_command_probes_dst {
             let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                 blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(state)), shared);
             let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
             CProbeSetting::Ready(CScriptProbes {
                 answerer,
                 #[cfg(target_os = "linux")]
@@ -2990,7 +2994,7 @@ mod shared_command_probes_dst {
             let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                 blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&drifted_state)), shared);
             let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
             CProbeSetting::Ready(CScriptProbes {
                 answerer,
                 #[cfg(target_os = "linux")]
@@ -3114,7 +3118,7 @@ mod shared_command_probes_dst {
                 let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                     blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&state)), shared);
                 let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                    blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                    blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
                 Some(CProbeSetting::Ready(CScriptProbes {
                     answerer,
                     #[cfg(target_os = "linux")]
@@ -3327,7 +3331,7 @@ mod shared_command_probes_dst {
 
         let pm_name = Name::new(Kind::MacroModule, crate::macros::subject_of("sqlx-macros", "0.9.0"));
 
-        // 1. Missing CAS record -> MUST return Err(StartPage) instead of silently Ok(None).
+        // 1. Missing CAS record -> MUST return Err(PinnedProbe) instead of silently Ok(None).
         let missing_key = Key(ContentId([0xde; 32]));
         let (cert_missing, root_missing) = build_pinned(&mut store, pm_name, Some(missing_key));
         let snap1 = store.snapshot_in(alloc).expect("snap1");
@@ -3344,9 +3348,18 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        assert!(res_missing.is_err(), "missing pinned MacroModule record must return Err instead of falling back to live probes");
+        assert!(
+            matches!(
+                res_missing,
+                Err(crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
+                    why: crate::engine_check::PinnedProbeWhy::RecordMissing,
+                    ..
+                }))
+            ),
+            "missing pinned MacroModule record must return Err instead of falling back to live probes"
+        );
 
-        // 2. Corrupt/malformed CAS record bytes -> MUST return Err(StartPage).
+        // 2. Corrupt/malformed CAS record bytes -> MUST return Err(PinnedProbe).
         let corrupt_bytes = b"not a valid blaze_drive record";
         let corrupt_key = blaze_drive::key::content_key(corrupt_bytes);
         crate::store::Store::put(&mut store, &cx, corrupt_key, corrupt_bytes).expect("put corrupt");
@@ -3364,9 +3377,18 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        assert!(res_corrupt.is_err(), "malformed pinned MacroModule record must return Err");
+        assert!(
+            matches!(
+                res_corrupt,
+                Err(crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
+                    why: crate::engine_check::PinnedProbeWhy::RecordMalformed,
+                    ..
+                }))
+            ),
+            "malformed pinned MacroModule record must return Err"
+        );
 
-        // 3. Non-empty malformed probe payload -> MUST return Err(StartPage).
+        // 3. Non-empty malformed probe payload -> MUST return Err(PinnedProbe).
         let bad_payload_bytes = blaze_drive::record::write_plain(
             pm_name,
             ContentId([0x55; 32]),
@@ -3391,7 +3413,16 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        assert!(res_bad.is_err(), "non-empty malformed probe payload must return Err");
+        assert!(
+            matches!(
+                res_bad,
+                Err(crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
+                    why: crate::engine_check::PinnedProbeWhy::PayloadMalformed,
+                    ..
+                }))
+            ),
+            "non-empty malformed probe payload must return Err"
+        );
 
         // 4. Legitimate empty payload (probe-free MacroModule) -> Ok(None).
         let empty_payload_bytes = blaze_drive::record::write_plain(
@@ -3497,7 +3528,7 @@ mod shared_command_probes_dst {
                 let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                     blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&state)), shared);
                 let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                    blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                    blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
                 Some(CProbeSetting::Ready(CScriptProbes {
                     answerer,
                     #[cfg(target_os = "linux")]
