@@ -356,6 +356,9 @@ pub struct DlNatives {
     /// The open image, once [`Natives::open`] succeeded. Never closed: the program's code runs
     /// from it until the process ends.
     handle: *mut c_void,
+    /// Load base address (`dli_fbase`) of the opened native image, matching its `__dso_handle`
+    /// (`Synthetic::DsoHandle`, ELF/Mach-O header at offset 0).
+    base: Option<u64>,
     /// Set by [`DlNatives::open_record`] when the initial thread pre-opened the image so
     /// `DT_NEEDED` constructors ran on the initial thread before `main`.
     opened: Option<(RecordId, u64)>,
@@ -377,7 +380,13 @@ impl DlNatives {
         }
         let mut copy = [0u8; PATH_MOST];
         copy[..folder.len()].copy_from_slice(folder);
-        Ok(DlNatives { folder: copy, folder_len: folder.len(), handle: core::ptr::null_mut(), opened: None, said: [0; SAID_MOST], said_len: 0 })
+        Ok(DlNatives { folder: copy, folder_len: folder.len(), handle: core::ptr::null_mut(), base: None, opened: None, said: [0; SAID_MOST], said_len: 0 })
+    }
+
+    /// The load base address (`dli_fbase`) of the opened native library, once loaded; `None`
+    /// before [`Natives::open`] succeeds. Matches the guest image's `__dso_handle`.
+    pub fn base(&self) -> Option<u64> {
+        self.base
     }
 
     /// Opens `record` from `folder` immediately on the calling thread (so any `DT_NEEDED` library
@@ -488,7 +497,9 @@ impl Natives for DlNatives {
         if info.dli_fbase.is_null() {
             return Err(NativeError::NoDescriptor { record });
         }
-        Ok(info.dli_fbase as u64)
+        let base = info.dli_fbase as u64;
+        self.base = Some(base);
+        Ok(base)
     }
 
     fn descriptor(&mut self, record: RecordId) -> Result<Descriptor, NativeError> {

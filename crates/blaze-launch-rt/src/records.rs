@@ -129,6 +129,12 @@ impl Loaded {
         }
         let found = own(name).or_else(|| {
             let cname = CString::new(name).ok()?;
+            // On pure-JIT Linux GNU runs (no guest native `.so`), bind glibc `libc_nonshared.a`
+            // wrappers against `GUEST_DSO_HANDLE` BEFORE `dlsym(RTLD_DEFAULT, ...)`.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if let Some(jit) = crate::native_lib::jit_glibc_nonshared(name) {
+                return Some(jit);
+            }
             #[cfg(target_os = "macos")]
             // SAFETY: RTLD_DEFAULT searches loaded images and name is a live C string.
             let at = unsafe { blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, cname.as_ptr()) };
@@ -136,17 +142,7 @@ impl Loaded {
             // SAFETY: a C string that lives across the call; `RTLD_DEFAULT` searches the
             // images of the process in load order, as a linked program's lookup would.
             let at = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
-            if let Some(found) = crate::native_lib::dlsym_addr(at) {
-                return Some(found);
-            }
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            {
-                crate::native_lib::jit_glibc_nonshared(name)
-            }
-            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-            {
-                None
-            }
+            crate::native_lib::dlsym_addr(at)
         });
         externs.insert(name.into(), found);
         found

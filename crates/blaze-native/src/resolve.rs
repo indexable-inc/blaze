@@ -192,6 +192,7 @@ pub fn plan<'a>(
     let eager = resolver.read_inputs(alloc)?;
     for &root in wanted.roots {
         let state = name_state(&mut resolver.names, root)?;
+        state.root_ref = true;
         if !state.queued {
             state.queued = true;
             resolver.queue.try_push(root).map_err(|_| ResolveError::Alloc)?;
@@ -224,6 +225,8 @@ struct Definition<'a> {
 #[derive(Clone, Copy)]
 struct NameState<'a> {
     def: Option<Definition<'a>>,
+    /// Listed in `Wanted::roots` (an explicit runtime foreign root from the program's crates).
+    root_ref: bool,
     /// A pulled object references it (roots alone do not make an import).
     member_ref: bool,
     /// Some pulled object's reference to it is strong.
@@ -232,7 +235,7 @@ struct NameState<'a> {
     queued: bool,
 }
 
-const UNKNOWN: NameState<'static> = NameState { def: None, member_ref: false, strong_ref: false, queued: false };
+const UNKNOWN: NameState<'static> = NameState { def: None, root_ref: false, member_ref: false, strong_ref: false, queued: false };
 
 /// One readable object: an archive member or a plain object, not yet pulled while `object` is
 /// `Some`.
@@ -449,8 +452,6 @@ impl<'i, 'a> Resolver<'i, 'a> {
         let mut names = AVec::new_in(alloc);
         let mut words = AVec::new_in(alloc);
         let mut imports = AVec::new_in(alloc);
-        let has_native_content = self.platform == Platform::LinuxArm64
-            && (!self.objects.is_empty() || libraries.iter().any(|l| l.install() != "libc.so.6"));
         for (&name, state) in self.names.iter() {
             let resolution = match state.def {
                 Some(Definition { object, symbol, strength: Strength::Common { size, align_log2 }, .. }) => {
@@ -464,11 +465,12 @@ impl<'i, 'a> Resolver<'i, 'a> {
                     words.try_push(name).map_err(|_| ResolveError::Alloc)?;
                     Resolution::Rust { word: 0 }
                 }
-                // Linux glibc `libc_nonshared.a` stubs: synthesized inside the guest ELF image
-                // whenever no pulled object or Rust export defines the symbol and either a
-                // member/root referenced it or the image has native content.
-                None if NonsharedStub::of(self.platform, name).is_some()
-                    && (has_native_content || state.member_ref || state.queued) =>
+                // Linux glibc `libc_nonshared.a` stubs behave like static archive members:
+                // synthesize a DSO-bound stub only when strongly referenced by a pulled member
+                // or explicitly requested as a runtime root (preserving weak undefined probes
+                // like `if (pthread_atfork != NULL)` as unresolved weak imports).
+                None if (state.strong_ref || state.root_ref)
+                    && NonsharedStub::of(self.platform, name).is_some() =>
                 {
                     let Some(stub) = NonsharedStub::of(self.platform, name) else {
                         continue;
@@ -487,22 +489,6 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 }
             };
             names.try_push((name, resolution)).map_err(|_| ResolveError::Alloc)?;
-        }
-        // When a Linux ELF image holds native content (so the launcher opens it via `dlopen` and
-        // binds guest outside symbols via `dlsym` on its handle), export every glibc
-        // `libc_nonshared.a` stub not already defined by a pulled object or Rust export so runtime
-        // lookups (including from `std`/`libc`) resolve to this image's DSO-bound stubs.
-        if has_native_content {
-            for stub in NonsharedStub::ALL {
-                for &sym_name in stub.export_names() {
-                    if !self.names.contains_key(&sym_name) && !self.rust.contains_key(&sym_name) {
-                        imports.try_push(stub.backing()).map_err(|_| ResolveError::Alloc)?;
-                        names
-                            .try_push((sym_name, Resolution::Nonshared { stub, backing_import: 0 }))
-                            .map_err(|_| ResolveError::Alloc)?;
-                    }
-                }
-            }
         }
         names.sort_unstable_by(|a, b| a.0.cmp(b.0));
         words.sort_unstable();

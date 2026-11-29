@@ -88,6 +88,14 @@ pub struct Dlsym;
 
 impl Bind for Dlsym {
     fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
+        // On pure-JIT Linux GNU runs (no guest native `.so`), bind glibc `libc_nonshared.a`
+        // wrappers against `GUEST_DSO_HANDLE` BEFORE `dlsym(RTLD_DEFAULT, ...)` so an exported
+        // symbol in an unrelated image or `LD_PRELOAD` cannot bind a foreign `__dso_handle`.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(jit) = crate::native_lib::jit_glibc_nonshared(name) {
+            return Ok(jit);
+        }
+        let _ = name;
         #[cfg(target_os = "macos")]
         // SAFETY: RTLD_DEFAULT searches all loaded images and cname is NUL-terminated.
         let address = unsafe {
@@ -97,15 +105,7 @@ impl Bind for Dlsym {
         // SAFETY: a lookup, by a live NUL-terminated name, among the images this process
         // loaded; it reads the name and returns an address or null.
         let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
-        if let Some(found) = crate::native_lib::dlsym_addr(address) {
-            return Ok(found);
-        }
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        if let Some(fallback) = crate::native_lib::jit_glibc_nonshared(name) {
-            return Ok(fallback);
-        }
-        let _ = name;
-        Err(BindError::NotFound)
+        crate::native_lib::dlsym_addr(address).ok_or(BindError::NotFound)
     }
 }
 

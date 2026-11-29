@@ -12,6 +12,9 @@
 //! - <mach-o/nlist.h>: "The N_WEAK_REF bit of the n_desc field indicates to the dynamic linker that
 //!   the undefined symbol is allowed to be missing and is to have the address of zero when missing."
 
+#[allow(dead_code)]
+#[path = "support/obj.rs"]
+mod obj;
 #[path = "support/w2_obj.rs"]
 mod w2_obj;
 
@@ -211,6 +214,7 @@ fn linux_nonshared_stubs_synthesized_only_when_needed_and_overridable() {
     use blaze_native::image::Region;
     use blaze_native::layout::{Layout, lay};
     use blaze_native::synthetic::NonsharedStub;
+    use obj::{ElfSection, ElfSymbol, elf, elf_symtab};
 
     const LINUX: Platform = Platform::LinuxArm64;
     let alloc = blaze_own::testing::heap().alloc();
@@ -221,20 +225,62 @@ fn linux_nonshared_stubs_synthesized_only_when_needed_and_overridable() {
         panic!("m resolves on Linux");
     };
 
-    // 1. Pure-Rust image (no objects, only libc.so.6, no nonshared roots): stays completely empty.
-    let empty_libs = [libc_so];
-    let empty_plan = plan(LINUX, &[], Wanted { roots: &[b"puts"], rust: &[], libraries: &empty_libs }, FixedState, alloc)
-        .expect("empty linux plan");
-    assert!(empty_plan.names.is_empty());
-    assert!(empty_plan.imports.is_empty());
-    let empty_img = lay(&empty_plan, &[], Layout::LINUX_ARM64, alloc).expect("empty linux lay");
-    assert_eq!(empty_img.region(Region::Text).expect("Text").len, 0);
+    // Helper: minimal ELF64 AArch64 ET_REL defining `entry_fn` and referencing `ref_name` with `bind`.
+    let make_elf_obj = |entry_fn: &[u8], ref_name: &[u8], bind: u8| {
+        let code = [0xc0u8, 0x03, 0x5f, 0xd6]; // ret
+        let (symtab, strtab) = elf_symtab(&[
+            ElfSymbol { name: entry_fn, info: (1 << 4) | 2, other: 0, shndx: 1, value: 0, size: 4 },
+            ElfSymbol { name: ref_name, info: (bind << 4) | 0, other: 0, shndx: 0, value: 0, size: 0 },
+        ]);
+        elf(&[
+            ElfSection { name: b".text", kind: 1, flags: 0x6, align: 4, bytes: &code, link: 0, info: 0, entsize: 0 },
+            ElfSection { name: b".symtab", kind: 2, flags: 0, align: 8, bytes: &symtab, link: 3, info: 1, entsize: 24 },
+            ElfSection { name: b".strtab", kind: 3, flags: 0, align: 1, bytes: &strtab, link: 0, info: 0, entsize: 0 },
+        ])
+    };
 
-    // 2. Non-empty native image (extra DT_NEEDED library `libm.so.6`): synthesizes all 4 stubs
-    //    and exports all 5 names (`pthread_atfork`, `__pthread_atfork`, `atexit`, `at_quick_exit`,
-    //    `__stack_chk_fail_local`) backed by strong imports from `libc.so.6`.
+    // 1. Pure-Rust image (no objects, only libc.so.6, no nonshared roots) AND native image with
+    //    extra DT_NEEDED (`libm.so.6`) but no nonshared references: neither synthesizes stubs.
+    for libs in [&[libc_so][..], &[libc_so, libm_so][..]] {
+        let p = plan(LINUX, &[], Wanted { roots: &[b"puts"], rust: &[], libraries: libs }, FixedState, alloc)
+            .expect("plan without nonshared refs");
+        assert!(p.names.is_empty());
+        assert!(p.imports.is_empty());
+        let img = lay(&p, &[], Layout::LINUX_ARM64, alloc).expect("lay without nonshared refs");
+        assert_eq!(img.region(Region::Text).expect("Text").len, 0);
+    }
+
+    // 2. Weak undefined reference (STB_WEAK = 2) in a pulled ELF object MUST NOT synthesize a
+    //    stub — it stays a weak Import so optional probes like `if (pthread_atfork != NULL)` stay NULL.
+    let weak_obj = make_elf_obj(b"probe_atfork", b"pthread_atfork", 2);
+    let weak_inputs = [Input { from: origin("probe@1.0.0"), bytes: &weak_obj, kind: InputKind::Object }];
+    let weak_libs = [libc_so];
+    let weak_plan = plan(LINUX, &weak_inputs, Wanted { roots: &[b"probe_atfork"], rust: &[], libraries: &weak_libs }, FixedState, alloc)
+        .expect("weak probe plan");
+    assert!(
+        matches!(resolution_of(&weak_plan, b"pthread_atfork"), Some(Resolution::Import { weak: true, .. })),
+        "weak undefined nonshared reference must stay a weak import, not synthesize a stub: {:?}",
+        resolution_of(&weak_plan, b"pthread_atfork")
+    );
+
+    // 3. Strong undefined reference (STB_GLOBAL = 1) in a pulled ELF object synthesizes the stub.
+    let strong_obj = make_elf_obj(b"call_atfork", b"pthread_atfork", 1);
+    let strong_inputs = [Input { from: origin("caller@1.0.0"), bytes: &strong_obj, kind: InputKind::Object }];
+    let strong_plan = plan(LINUX, &strong_inputs, Wanted { roots: &[b"call_atfork"], rust: &[], libraries: &weak_libs }, FixedState, alloc)
+        .expect("strong caller plan");
+    assert!(
+        matches!(
+            resolution_of(&strong_plan, b"pthread_atfork"),
+            Some(Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork, .. })
+        ),
+        "strong undefined nonshared reference must synthesize PthreadAtfork stub"
+    );
+
+    // 4. Explicit runtime roots (e.g. Rust `extern "C"` declarations) synthesize all requested
+    //    stubs with strong backing imports in `libc.so.6`.
     let native_libs = [libc_so, libm_so];
-    let native_plan = plan(LINUX, &[], Wanted { roots: &[], rust: &[], libraries: &native_libs }, FixedState, alloc)
+    let all_roots: [&[u8]; 5] = [b"pthread_atfork", b"__pthread_atfork", b"atexit", b"at_quick_exit", b"__stack_chk_fail_local"];
+    let native_plan = plan(LINUX, &[], Wanted { roots: &all_roots, rust: &[], libraries: &native_libs }, FixedState, alloc)
         .expect("native linux plan");
     for (name, want) in [
         (&b"pthread_atfork"[..], NonsharedStub::PthreadAtfork),
@@ -276,11 +322,11 @@ fn linux_nonshared_stubs_synthesized_only_when_needed_and_overridable() {
     let alias_at = img.exports.iter().find(|&&(n, _)| n == b"__pthread_atfork").expect("__pthread_atfork").1;
     assert_eq!(atfork_at, alias_at);
 
-    // 3. Interposition: if a Rust export claims `pthread_atfork`, no synthetic stub is emitted for it.
+    // 5. Interposition: if a Rust export claims `pthread_atfork`, no synthetic stub is emitted for it.
     let rust_interpose = plan(
         LINUX,
         &[],
-        Wanted { roots: &[], rust: &[b"pthread_atfork"], libraries: &native_libs },
+        Wanted { roots: &all_roots, rust: &[b"pthread_atfork"], libraries: &native_libs },
         FixedState,
         alloc,
     )

@@ -461,13 +461,15 @@ struct Lay<'p, 'a> {
     tls: AVec<'a, TlsReloc>,
 }
 
+const NONSHARED_ORIGIN: Origin<'static> = Origin { package: "libc_nonshared", file: "libc_nonshared.a" };
+
 impl<'p, 'a> Lay<'p, 'a> {
     fn origin(&self, o: u32) -> Origin<'a> {
-        self.plan
-            .objects
-            .get(usize::try_from(o).unwrap_or(usize::MAX))
-            .and_then(|pulled| self.inputs.get(usize::try_from(pulled.input).unwrap_or(usize::MAX)))
-            .map_or(Origin { package: "libc_nonshared", file: "libc_nonshared.a" }, |input| input.from)
+        self.inputs[self.plan.objects[o as usize].input as usize].from
+    }
+
+    fn far_nonshared(&self, what: &'static [u8], reach: Reach) -> LayoutError<'a> {
+        LayoutError::OutOfRange(Far { kind: RelocKind::Page21, from: NONSHARED_ORIGIN, member: what, segment: b"", section: b"", offset: 0, symbol: b"", reach })
     }
 
     fn nonshared_addr(&self, stub: NonsharedStub) -> Option<u64> {
@@ -947,29 +949,29 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// The image address of a target that has one (a place or a common).
     fn address(&self, t: Target, o: u32, name: &'a [u8]) -> Result<u64, LayoutError<'a>> {
-        let none = LayoutError::Unplaced { name, from: self.origin(o) };
+        let none = || LayoutError::Unplaced { name, from: self.origin(o) };
         match t {
             Target::Place { object, section, offset } => {
-                let sec = self.sec(object, section).ok_or(none)?;
+                let sec = self.sec(object, section).ok_or_else(none)?;
                 match sec.class {
                     Class::EhFrame => {
-                        let (p, inside) = self.piece(object, section, offset).ok_or(none)?;
+                        let (p, inside) = self.piece(object, section, offset).ok_or_else(none)?;
                         Ok(self.region_at(Region::EhFrame) + u64::from(p.out) + inside)
                     }
                     Class::Lay(_) if sec.at != NOT_PLACED => Ok(sec.at.wrapping_add(offset as u64)),
-                    _ => Err(none),
+                    _ => Err(none()),
                 }
             }
             Target::Common { entry, offset } => {
-                let k = self.commons.binary_search_by_key(&entry, |c| c.0).map_err(|_| none)?;
+                let k = self.commons.binary_search_by_key(&entry, |c| c.0).map_err(|_| none())?;
                 Ok(self.commons[k].1.wrapping_add(offset as u64))
             }
             Target::Linker { entry, offset } => Ok(self.linker_at(entry, o)?.wrapping_add(offset as u64)),
             Target::Nonshared { stub, offset } => self
                 .nonshared_addr(stub)
                 .map(|a| a.wrapping_add(offset.cast_unsigned()))
-                .ok_or(none),
-            Target::Absolute(_) | Target::Rust { .. } | Target::Import { .. } => Err(none),
+                .ok_or(LayoutError::Unplaced { name, from: NONSHARED_ORIGIN }),
+            Target::Absolute(_) | Target::Rust { .. } | Target::Import { .. } => Err(none()),
         }
     }
 
@@ -1623,11 +1625,11 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
         k += 1;
         let cell = me
             .cell(Cell::Plain(Target::Import { index: backing_import, addend: 0 }))
-            .ok_or(LayoutError::Unplaced { name: stub.backing(), from: me.origin(0) })?;
+            .ok_or(LayoutError::Unplaced { name: stub.backing(), from: NONSHARED_ORIGIN })?;
         let tail_at = match stub {
             NonsharedStub::PthreadAtfork => {
                 let Ok(adrp) = adrp_to(ADRP_X3, nonshared_cur, 0) else {
-                    return Err(me.far_own(RelocKind::Page21, b"(pthread_atfork stub)", Reach::Distance { place: nonshared_cur, to: 0 }));
+                    return Err(me.far_nonshared(b"(pthread_atfork stub)", Reach::Distance { place: nonshared_cur, to: 0 }));
                 };
                 me.put32(nonshared_cur, adrp);
                 nonshared_cur + 4
@@ -1635,14 +1637,14 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             NonsharedStub::Atexit => {
                 me.put32(nonshared_cur, MOVZ_X1_0);
                 let Ok(adrp) = adrp_to(ADRP_X2, nonshared_cur + 4, 0) else {
-                    return Err(me.far_own(RelocKind::Page21, b"(atexit stub)", Reach::Distance { place: nonshared_cur + 4, to: 0 }));
+                    return Err(me.far_nonshared(b"(atexit stub)", Reach::Distance { place: nonshared_cur + 4, to: 0 }));
                 };
                 me.put32(nonshared_cur + 4, adrp);
                 nonshared_cur + 8
             }
             NonsharedStub::AtQuickExit => {
                 let Ok(adrp) = adrp_to(ADRP_X1, nonshared_cur, 0) else {
-                    return Err(me.far_own(RelocKind::Page21, b"(at_quick_exit stub)", Reach::Distance { place: nonshared_cur, to: 0 }));
+                    return Err(me.far_nonshared(b"(at_quick_exit stub)", Reach::Distance { place: nonshared_cur, to: 0 }));
                 };
                 me.put32(nonshared_cur, adrp);
                 nonshared_cur + 4
@@ -1650,7 +1652,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             NonsharedStub::StackChkFailLocal => nonshared_cur,
         };
         if me.write_x16(tail_at, X16_LDR, cell, 3).is_none() {
-            return Err(me.far_own(RelocKind::Page21, b"(a nonshared stub)", Reach::Distance { place: tail_at, to: cell }));
+            return Err(me.far_nonshared(b"(a nonshared stub)", Reach::Distance { place: tail_at, to: cell }));
         }
         nonshared_cur += stub.len();
     }

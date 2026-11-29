@@ -1998,11 +1998,17 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 // 1. Runtime-owned interception (`LauncherOwn`, `ObservedBind`) always runs
                 //    first, even when a native library is loaded, so `pthread_create`,
                 //    `_Unwind_RaiseException`, and telemetry wrappers are never bypassed.
+                //    For `__dso_handle`, when a guest native library is loaded, return the guest
+                //    image's load base (matching `Synthetic::DsoHandle` and the image's synthesized
+                //    `atexit`/`pthread_atfork` stubs); otherwise use `LauncherOwn`'s synthetic handle.
                 // 2. Otherwise, a run with its native library binds through the library handle;
                 //    without one, through the run's strategy (`Dlsym` or `Table`).
                 //    For `Space::WeakOutside` (`weak == true`), a missing symbol resolves to 0.
                 let address = match self.bind.intercept(name) {
-                    Some(addr) => addr,
+                    Some(addr) => match (name, self.natives.as_ref().and_then(crate::native_lib::DlNatives::base)) {
+                        ("__dso_handle", Some(native_base)) => native_base,
+                        _ => addr,
+                    },
                     None => match self.natives.as_mut() {
                         Some(natives) => crate::native_lib::bind(Some(natives), record, symbol, name, weak)?,
                         None => match self.bind.address(name, cname) {
@@ -3362,5 +3368,107 @@ mod weak_outside_tests {
         assert!(binder.word(Target { space: Space::WeakOutside, symbol: missing_sym }, false).is_ok());
         assert!(binder.value(Target { space: Space::Outside, symbol: strong_missing_sym }).is_err());
         assert!(matches!(binder.refused, Some(RunModeError::Outside { symbol, .. }) if symbol == strong_missing_sym));
+    }
+
+    /// Verifies that in a native-`.so` run, `NativeMemory::outside` resolves `__dso_handle` to
+    /// the loaded guest `.so`'s base address (matching the guest `.so`'s synthesized `atexit`
+    /// stub) so `__cxa_finalize(__dso_handle)` finalizes handlers registered through `atexit`,
+    /// while without a guest `.so` it resolves `__dso_handle` to `GUEST_DSO_HANDLE`.
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+    #[test]
+    fn native_memory_dso_handle_matches_loaded_guest_so_atexit() {
+        use core::ffi::c_void;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use blaze_native::Platform;
+        use blaze_native::layout::{Layout as NativeLayout, lay};
+        use blaze_native::libraries::{Library, LibraryKind, Source, source};
+        use blaze_native::resolve::{Plan, Resolution};
+        use blaze_native::synthetic::NonsharedStub;
+        use blaze_own::AVec;
+        use super::{Dlsym, LauncherOwn};
+
+        unsafe extern "C" {
+            fn __cxa_finalize(dso_handle: *mut c_void);
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let Ok(reg) = crate::unwind_reg::Registry::new_in(16, heap.shared()) else {
+            panic!("unwind registry allocates");
+        };
+        let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
+
+        // 1. Without a native library: `__dso_handle` resolves to `GUEST_DSO_HANDLE`, matching `Dlsym`'s `atexit`.
+        let Ok(unwind_jit) = reg.writer() else { panic!("unwind writer") };
+        let Ok(mut jit_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_jit) else {
+            panic!("NativeMemory::new for pure JIT");
+        };
+        let rec_id = RecordId([0x71; 32]);
+        let dso_sym = CodeSymbol::of_name("__dso_handle");
+        let atexit_sym = CodeSymbol::of_name("atexit");
+        let jit_dso = jit_mem.outside(rec_id, dso_sym, "__dso_handle", false).expect("JIT __dso_handle");
+        assert_eq!(jit_dso.value, (&raw const crate::native_lib::GUEST_DSO_HANDLE).addr() as u64);
+        drop(jit_mem);
+
+        // 2. With a real guest `.so` loaded: `__dso_handle` resolves to the guest `.so`'s base
+        //    address, matching the guest `.so`'s `atexit` stub.
+        const GUEST_LIB: RecordId = RecordId([0x72; 32]);
+        const GUEST_IDENT: &str = "7272727272727272727272727272727272727272727272727272727272727272";
+        let Ok(Source::Linked(libc_so)) = source(Platform::LinuxArm64, Library { kind: LibraryKind::Dylib, name: "c" }) else {
+            panic!("c resolves on Linux");
+        };
+        let mut imports: AVec<'static, &'static [u8]> = Vec::new_in(alloc);
+        imports.push(b"__cxa_atexit");
+        let mut names: AVec<'static, (&'static [u8], Resolution)> = Vec::new_in(alloc);
+        names.push((b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit, backing_import: 0 }));
+        let mut libraries = Vec::new_in(alloc);
+        libraries.push(libc_so);
+        let plan = Plan {
+            objects: Vec::new_in(alloc),
+            names,
+            words: Vec::new_in(alloc),
+            imports,
+            dropped: Vec::new_in(alloc),
+            libraries,
+        };
+        let laid = lay(&plan, &[], NativeLayout::LINUX_ARM64, alloc).expect("lay guest .so");
+        let mut so_bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        blaze_export::native_so::write(&laid, GUEST_IDENT, &mut so_bytes, alloc).expect("write guest .so");
+
+        let folder = std::env::temp_dir().join(format!("blaze-run-mode-dso-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let mut path = [0u8; crate::native_lib::PATH_MOST];
+        let len = crate::native_lib::record_path(folder.as_os_str().as_encoded_bytes(), GUEST_LIB, &mut path).expect("record path");
+        let file_path = std::path::PathBuf::from(std::str::from_utf8(&path[..len]).expect("UTF-8"));
+        std::fs::write(&file_path, so_bytes.as_slice()).expect("write .so");
+
+        let natives = crate::native_lib::DlNatives::open_record(folder.as_os_str().as_encoded_bytes(), GUEST_LIB)
+            .expect("open guest .so");
+        let guest_base = natives.base().expect("guest .so base recorded");
+
+        let Ok(unwind_so) = reg.writer() else { panic!("unwind writer") };
+        let Ok(mut so_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_so) else {
+            panic!("NativeMemory::new with native .so");
+        };
+        so_mem.natives = Some(natives);
+
+        let so_dso = so_mem.outside(rec_id, dso_sym, "__dso_handle", false).expect("guest __dso_handle");
+        assert_eq!(so_dso.value, guest_base, "`__dso_handle` must equal the loaded guest `.so` base");
+        assert_ne!(so_dso.value, jit_dso.value);
+
+        static FINALIZED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn on_exit() {
+            FINALIZED.fetch_add(1, Ordering::SeqCst);
+        }
+        let so_atexit = so_mem.outside(rec_id, atexit_sym, "atexit", false).expect("guest atexit");
+        // SAFETY: `so_atexit.value` is the guest `.so`'s synthesized `atexit` stub.
+        let atexit_fn: unsafe extern "C" fn(unsafe extern "C" fn()) -> core::ffi::c_int =
+            unsafe { core::mem::transmute(so_atexit.value as usize) };
+        assert_eq!(unsafe { atexit_fn(on_exit) }, 0);
+        assert_eq!(FINALIZED.load(Ordering::SeqCst), 0);
+        // SAFETY: `so_dso.value` is the guest `.so`'s `__dso_handle`, matching what `so_atexit` passed.
+        unsafe { __cxa_finalize(so_dso.value as usize as *mut c_void) };
+        assert_eq!(FINALIZED.load(Ordering::SeqCst), 1, "`__cxa_finalize(__dso_handle)` must finalize guest `atexit` handler");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
