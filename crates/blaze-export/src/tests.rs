@@ -69,7 +69,7 @@ fn tiny() -> (AVec<'static, u8>, AVec<'static, u8>) {
 }
 
 fn program<'r>(functions: &'r [Function<'r>], data: &'r [Data<'r>], profile: Option<Profile<'r>>) -> ProgramIn<'r> {
-    ProgramIn { name: "tiny", functions, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile, natives: None, exports: &[], inits: &[], symbol_names: &[] }
+    ProgramIn { name: "tiny", functions, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[] }
 }
 
 fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [Function<'r>; 2] {
@@ -605,6 +605,7 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
     };
     let prog_b = ProgramIn { functions: &fs_rev, data: &data_rev, ..prog_a };
@@ -660,6 +661,7 @@ fn rust_tls_refusals_are_named() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
     };
     assert_eq!(export(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::NoTlsRuntime { target: tls_a }));
@@ -955,6 +957,7 @@ fn elf_native_merge_full_end_to_end() {
         natives: Some(&img),
         exports: &c_exports,
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
     };
     let prog_rev = ProgramIn { functions: &fs_rev, ..prog };
@@ -1201,6 +1204,7 @@ fn elf_native_merge_coexists_with_rust_tls() {
         natives: Some(&img_unaligned),
         exports: &c_exports,
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
     };
     let mut elf1 = Vec::new_in(alloc);
@@ -1974,6 +1978,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &sym_names,
     };
 
@@ -2047,6 +2052,7 @@ fn export_par_scaling_benchmark() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &sym_names,
     };
 
@@ -2197,6 +2203,7 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         natives: None,
         exports: &[],
         inits: &inits_a,
+        bootstrap_init: None,
         symbol_names: &[],
     };
     let prog_pure_b = ProgramIn { inits: &inits_b, ..prog_pure_a };
@@ -2254,4 +2261,8 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         export(&ProgramIn { data: &bad_zero, inits: &bad_zero_init, ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
         Err(ExportError::InitBadDatum { symbol, .. }) if symbol == sym("BAD_ZERO")
     ));
+    assert_eq!(
+        export(&ProgramIn { bootstrap_init: Some(sym("NO_SUCH_BOOTSTRAP")), ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
+        Err(ExportError::BootstrapInitNotPlaced { symbol: sym("NO_SUCH_BOOTSTRAP") })
+    );
 }
