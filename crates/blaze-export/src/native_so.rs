@@ -317,6 +317,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
                 let addend = i64::try_from(target).map_err(|_| SoError::TooLarge { what: "a rebase target in a 64-bit signed addend", len: target })?;
                 relative.push(Rela { at: f.at, info: R_AARCH64_RELATIVE, addend });
             }
+            FixTo::DsoHandle => relative.push(Rela { at: f.at, info: R_AARCH64_RELATIVE, addend: 0 }),
             FixTo::Import { index, addend } => {
                 if index as usize >= n_imports {
                     return Err(shape("a fixup's import index past the image's imports", f.at));

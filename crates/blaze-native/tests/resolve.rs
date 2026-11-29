@@ -322,20 +322,57 @@ fn linux_nonshared_stubs_synthesized_only_when_needed_and_overridable() {
     let alias_at = img.exports.iter().find(|&&(n, _)| n == b"__pthread_atfork").expect("__pthread_atfork").1;
     assert_eq!(atfork_at, alias_at);
 
-    // 5. Interposition: if a Rust export claims `pthread_atfork`, no synthetic stub is emitted for it.
+    // 5. Interposition: if a Rust export claims `pthread_atfork` and no alias triggers the stub,
+    //    no synthetic stub is emitted; if only one alias (`__pthread_atfork`) is claimed by Rust
+    //    while `pthread_atfork` is requested, the stub is emitted only for `pthread_atfork`.
     let rust_interpose = plan(
         LINUX,
         &[],
-        Wanted { roots: &all_roots, rust: &[b"pthread_atfork"], libraries: &native_libs },
+        Wanted { roots: &[b"pthread_atfork", b"atexit"], rust: &[b"pthread_atfork"], libraries: &native_libs },
         FixedState,
         alloc,
     )
     .expect("interposed plan");
     assert_eq!(resolution_of(&rust_interpose, b"pthread_atfork"), None);
+    assert_eq!(resolution_of(&rust_interpose, b"__pthread_atfork"), None);
     assert!(matches!(
         resolution_of(&rust_interpose, b"atexit"),
         Some(Resolution::Nonshared { stub: NonsharedStub::Atexit })
     ));
+
+    let partial_rust_override = plan(
+        LINUX,
+        &[],
+        Wanted { roots: &[b"pthread_atfork"], rust: &[b"__pthread_atfork"], libraries: &native_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("partial rust alias override plan");
+    assert_eq!(resolution_of(&partial_rust_override, b"pthread_atfork"), Some(Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    assert_eq!(resolution_of(&partial_rust_override, b"__pthread_atfork"), Some(Resolution::Rust { word: 0 }));
+    let partial_img = lay(&partial_rust_override, &[], Layout::LINUX_ARM64, alloc).expect("partial alias lay");
+    assert!(partial_img.exports.iter().any(|&(n, _)| n == b"pthread_atfork"));
+    assert!(
+        !partial_img.exports.iter().any(|&(n, _)| n == b"__pthread_atfork"),
+        "Rust-overridden alias `__pthread_atfork` must not be exported as a stub"
+    );
+
+    // 5b. Alias completeness: requesting only `pthread_atfork` exports both `pthread_atfork` and
+    //     `__pthread_atfork` at the same stub address, mirroring `libc_nonshared.a(pthread_atfork.oS)`.
+    let single_alias = plan(
+        LINUX,
+        &[],
+        Wanted { roots: &[b"pthread_atfork"], rust: &[], libraries: &weak_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("single alias plan");
+    assert_eq!(resolution_of(&single_alias, b"pthread_atfork"), Some(Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    assert_eq!(resolution_of(&single_alias, b"__pthread_atfork"), Some(Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    let single_img = lay(&single_alias, &[], Layout::LINUX_ARM64, alloc).expect("single alias lay");
+    let single_atfork = single_img.exports.iter().find(|&&(n, _)| n == b"pthread_atfork").expect("pthread_atfork").1;
+    let single_dunder = single_img.exports.iter().find(|&&(n, _)| n == b"__pthread_atfork").expect("__pthread_atfork").1;
+    assert_eq!(single_atfork, single_dunder);
 
     // 6. Backing precedence: if a Rust `#[no_mangle]` export provides `__cxa_atexit`, the
     //    synthesized `atexit` stub routes through `Plan::words` instead of forcing a dynamic import.

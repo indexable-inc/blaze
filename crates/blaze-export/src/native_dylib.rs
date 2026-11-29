@@ -261,7 +261,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
             return Err(shape("a fixup outside the writable file bytes, or not 8-aligned", f.at));
         }
         match f.to {
-            FixTo::Rebase { .. } => {}
+            FixTo::Rebase { .. } | FixTo::DsoHandle => {}
             FixTo::Import { index, addend } => {
                 if index as usize >= n_imports {
                     return Err(shape("a fixup's import index past the image's imports", f.at));
@@ -285,6 +285,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
                 let too_far = DylibError::Slot { what: macho::REBASE_TOO_FAR, value: address.tagged(high8), at: f.at };
                 Chain::Rebase { target: macho::Target36::new(address.get()).ok_or(too_far)?, high8 }
             }
+            FixTo::DsoHandle => Chain::Rebase { target: macho::Target36::ZERO, high8: 0 },
             FixTo::Import { index, addend: 0 } => Chain::Bind { import: index },
             FixTo::Import { index, addend } => match extra.binary_search(&(index, addend)) {
                 Ok(k) => Chain::Bind { import: (n_imports + k) as u32 },

@@ -1069,6 +1069,16 @@ impl<'p, 'a> Lay<'p, 'a> {
         }
     }
 
+    fn is_dso_handle(&self, t: Target) -> bool {
+        let Target::Linker { entry, offset: 0 } = t else {
+            return false;
+        };
+        let Some((name, _)) = usize::try_from(entry).ok().and_then(|i| self.plan.names.get(i)) else {
+            return false;
+        };
+        crate::synthetic::of(self.platform, name) == Some(crate::synthetic::Synthetic::DsoHandle)
+    }
+
     /// Each laid input section: its segment and name, its image address and its size.
     fn each_laid(&self, mut f: impl FnMut(&'a [u8], &'a [u8], u64, u64)) {
         let plan = self.plan;
@@ -1329,8 +1339,8 @@ impl<'p, 'a> Lay<'p, 'a> {
                     }
                 }
                 match t {
-                    // A linker name's pointer is an image address too: `___dso_handle` is 0, the
-                    // header, rebased to the base dyld mapped the image at.
+                    // A linker name's pointer is an image address too: `___dso_handle` / `__dso_handle`
+                    // (at offset 0) is the enclosing image's header (`FixTo::DsoHandle`).
                     Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } | Target::Nonshared { .. } => {
                         let v = self.address(t, o, name)?;
                         // The top byte is a tag the program keeps in the pointer: the one known
@@ -1343,10 +1353,15 @@ impl<'p, 'a> Lay<'p, 'a> {
                         // unverified. The part below the tag must be an image place: anything
                         // else (bits 36..55, an addend that left the image) is refused here,
                         // where the relocation's input, section and name are known (rule 19).
-                        let to = FixTo::rebase(v);
-                        if matches!(to, FixTo::Rebase { address, .. } if address.get() > self.end) {
-                            return Err(far(self, Reach::Rebase { to: v, addend: r.addend, end: self.end }));
-                        }
+                        let to = if self.is_dso_handle(t) {
+                            FixTo::DsoHandle
+                        } else {
+                            let to = FixTo::rebase(v);
+                            if matches!(to, FixTo::Rebase { address, .. } if address.get() > self.end) {
+                                return Err(far(self, Reach::Rebase { to: v, addend: r.addend, end: self.end }));
+                            }
+                            to
+                        };
                         self.put64(place, v);
                         push(&mut self.fixups, Fixup { at: place, to })?;
                     }
@@ -1491,11 +1506,16 @@ impl<'p, 'a> Lay<'p, 'a> {
                     }
                     Target::Common { offset, .. } | Target::Linker { offset, .. } | Target::Nonshared { offset, .. } => {
                         let v = self.address(t, 0, b"")?;
-                        let Some(address) = Addr56::new(v).filter(|a| a.get() <= self.end) else {
-                            return Err(self.far_own(RelocKind::GotPage21, b"(a GOT entry)", Reach::Rebase { to: v, addend: offset, end: self.end }));
+                        let to = if self.is_dso_handle(t) {
+                            FixTo::DsoHandle
+                        } else {
+                            let Some(address) = Addr56::new(v).filter(|a| a.get() <= self.end) else {
+                                return Err(self.far_own(RelocKind::GotPage21, b"(a GOT entry)", Reach::Rebase { to: v, addend: offset, end: self.end }));
+                            };
+                            FixTo::Rebase { address, high8: 0 }
                         };
                         self.put64(at, v);
-                        push(&mut self.fixups, Fixup { at, to: FixTo::Rebase { address, high8: 0 } })?;
+                        push(&mut self.fixups, Fixup { at, to })?;
                     }
                     Target::Absolute(v) => self.put64(at, v),
                     Target::Import { index, addend } => push(&mut self.fixups, Fixup { at, to: FixTo::Import { index, addend } })?,
@@ -1518,9 +1538,9 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
                 Cell::DsoHandle => {
                     // Image header at address 0: rebased to `so_base` in standalone `.so`, or
-                    // kept at `exe_base + 0` when merged into an ELF executable (`native_merge`).
+                    // kept at `exe_base + 0` when merged into an executable (`native_merge`).
                     self.put64(at, 0);
-                    push(&mut self.fixups, Fixup { at, to: FixTo::rebase(0) })?;
+                    push(&mut self.fixups, Fixup { at, to: FixTo::DsoHandle })?;
                 }
             }
         }
@@ -1823,14 +1843,30 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 }
             }
             Resolution::Common { .. } => Target::Common { entry: entry as u32, offset: 0 },
-            Resolution::Nonshared { stub } => Target::Nonshared { stub, offset: 0 },
-            // A linker name is the image's own, never an export (lld makes `___dso_handle`
-            // private extern).
-            Resolution::Rust { .. } | Resolution::Import { .. } | Resolution::Linker => continue,
+            // Synthesized `libc_nonshared.a` stubs are exported below under every non-overridden
+            // alias in `stub.export_names()`. A linker name is the image's own, never an export
+            // (lld makes `___dso_handle` private extern).
+            Resolution::Nonshared { .. } | Resolution::Rust { .. } | Resolution::Import { .. } | Resolution::Linker => continue,
         };
         let o = if let Target::Place { object, .. } = t { object } else { 0 };
         let at = me.address(t, o, *name)?;
         push(&mut exports, (*name, at))?;
+    }
+    for &(stub, _) in me.nonshared.iter() {
+        let Some(at) = me.nonshared_addr(stub) else {
+            continue;
+        };
+        for &alias in stub.export_names() {
+            let overridden = plan
+                .names
+                .binary_search_by_key(&alias, |&(n, _)| n)
+                .ok()
+                .and_then(|i| plan.names.get(i))
+                .is_some_and(|&(_, r)| !matches!(r, Resolution::Nonshared { .. }));
+            if !overridden {
+                push(&mut exports, (alias, at))?;
+            }
+        }
     }
     push(&mut exports, (descriptor_name(platform), descriptor_at))?;
     exports.sort_unstable_by(|a, b| a.0.cmp(b.0));

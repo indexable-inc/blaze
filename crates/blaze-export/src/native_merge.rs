@@ -470,6 +470,8 @@ pub fn merge<'a, 'i>(
         let to = match f.to {
             // The tag stays; the image address moves by `shift`.
             NativeFix::Rebase { address, high8 } => Chain::Rebase { target: target36(address.get() + shift)?, high8 },
+            // The enclosing executable's header stays at offset 0.
+            NativeFix::DsoHandle => Chain::Rebase { target: macho::Target36::ZERO, high8: 0 },
             NativeFix::Import { index, addend } => {
                 let k = rows.binary_search(&(index, addend)).map_err(|_| MergeError::TooLarge { what: "an import row of the native image", len: u64::from(index) })?;
                 Chain::Bind { import: first_row + u32_of_usize(k, "an import row")? }
@@ -626,18 +628,13 @@ pub fn merge_elf<'a, 'i>(
         let target_at = fixup_vaddr(f.at);
         match f.to {
             NativeFix::Rebase { address, high8 } => {
-                // Address 0 with zero tag is the image's ELF header (`Synthetic::DsoHandle`,
-                // `Cell::DsoHandle`): the merged executable's ELF header stays at vaddr 0
-                // (matching `elf.rs`'s `__dso_handle`), not shifted into the native segment.
-                let target = if address.get() == 0 && high8 == 0 {
-                    0
-                } else {
-                    let moved = Addr56::new(address.get() + shift)
-                        .ok_or(MergeError::TooLarge { what: "a rebase target past 56 bits", len: address.get() + shift })?;
-                    moved.tagged(high8)
-                };
-                relative.push((target_at, target));
+                let moved = Addr56::new(address.get() + shift)
+                    .ok_or(MergeError::TooLarge { what: "a rebase target past 56 bits", len: address.get() + shift })?;
+                relative.push((target_at, moved.tagged(high8)));
             }
+            // The enclosing executable's ELF header stays at vaddr 0 (matching `elf.rs`'s
+            // `__dso_handle`), distinct from an ordinary zero-valued `Rebase` which moves by `shift`.
+            NativeFix::DsoHandle => relative.push((target_at, 0)),
             NativeFix::Import { index, addend } => {
                 let idx = usize::try_from(index).map_err(|_| MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;
                 if idx >= image.imports.len() {

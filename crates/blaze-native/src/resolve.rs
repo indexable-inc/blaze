@@ -495,6 +495,19 @@ impl<'i, 'a> Resolver<'i, 'a> {
     fn finish(self, libraries: AVec<'a, Linked<'a>>, alloc: Alloc<'a>) -> Result<Plan<'a>, ResolveError<'a>> {
         use crate::synthetic::NonsharedStub;
 
+        let mut active_stubs = AVec::new_in(alloc);
+        for (&name, state) in self.names.iter() {
+            if state.def.is_none()
+                && !self.rust.contains_key(&name)
+                && (state.strong_ref || state.root_ref)
+                && let Some(stub) = NonsharedStub::of(self.platform, name)
+            {
+                active_stubs.try_push(stub).map_err(|_| ResolveError::Alloc)?;
+            }
+        }
+        active_stubs.sort_unstable();
+        active_stubs.dedup();
+
         let mut names = AVec::new_in(alloc);
         let mut words = AVec::new_in(alloc);
         let mut imports = AVec::new_in(alloc);
@@ -505,7 +518,8 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 }
                 Some(Definition { object, symbol, .. }) => Resolution::Defined { object, symbol },
                 None if self.rust.contains_key(&name) => {
-                    if !state.member_ref {
+                    let overridden_alias = NonsharedStub::of(self.platform, name).is_some_and(|s| active_stubs.binary_search(&s).is_ok());
+                    if !state.member_ref && !overridden_alias {
                         continue;
                     }
                     words.try_push(name).map_err(|_| ResolveError::Alloc)?;
@@ -514,10 +528,9 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 // Linux glibc `libc_nonshared.a` stubs behave like static archive members:
                 // synthesize a DSO-bound stub only when strongly referenced by a pulled member
                 // or explicitly requested as a runtime root (preserving weak undefined probes
-                // like `if (pthread_atfork != NULL)` as unresolved weak imports).
-                None if (state.strong_ref || state.root_ref)
-                    && NonsharedStub::of(self.platform, name).is_some() =>
-                {
+                // like `if (pthread_atfork != NULL)` as unresolved weak imports). Once a member
+                // stub is active, every non-overridden alias resolves to it too.
+                None if NonsharedStub::of(self.platform, name).is_some_and(|s| active_stubs.binary_search(&s).is_ok()) => {
                     let Some(stub) = NonsharedStub::of(self.platform, name) else {
                         continue;
                     };
@@ -534,6 +547,22 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 }
             };
             names.try_push((name, resolution)).map_err(|_| ResolveError::Alloc)?;
+        }
+        // Mirror pulling the full `libc_nonshared.a` archive member: record every non-overridden
+        // alias of each active stub (or preserve an unreferenced Rust override so `layout::lay`
+        // does not export the stub under that alias).
+        for &stub in active_stubs.iter() {
+            for &alias in stub.export_names() {
+                if self.names.contains_key(&alias) {
+                    continue;
+                }
+                if self.rust.contains_key(&alias) {
+                    words.try_push(alias).map_err(|_| ResolveError::Alloc)?;
+                    names.try_push((alias, Resolution::Rust { word: 0 })).map_err(|_| ResolveError::Alloc)?;
+                } else {
+                    names.try_push((alias, Resolution::Nonshared { stub })).map_err(|_| ResolveError::Alloc)?;
+                }
+            }
         }
         names.sort_unstable_by(|a, b| a.0.cmp(b.0));
         words.sort_unstable();
