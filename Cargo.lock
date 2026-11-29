@@ -765,6 +765,7 @@ dependencies = [
  "blaze-body",
  "blaze-build-script",
  "blaze-cas",
+ "blaze-check",
  "blaze-cli-spec",
  "blaze-code",
  "blaze-comptime",

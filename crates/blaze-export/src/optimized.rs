@@ -337,7 +337,7 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
-    let init_plan = InitPlan { tls_init_fn: start.tls_init, statics: &[], native_tail_len: 0 };
+    let init_plan = InitPlan { tls_init_fn: start.tls_init, bootstrap_init_fn: None, statics: &[], native_tail_len: 0 };
     let rows = rows_of(&members, alloc);
     let unwinds = unwinds(&members, &rows, alloc)?;
     let room = eh_room_rows(&unwinds, program.personality, platform, alloc)?;

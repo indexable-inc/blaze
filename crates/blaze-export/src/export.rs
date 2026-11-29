@@ -134,6 +134,11 @@ pub fn export_par<'a, R: ExportRunner>(
     {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender });
     }
+    if let Some(symbol) = program.bootstrap_init
+        && !has(symbol)
+    {
+        return Err(ExportError::BootstrapInitNotPlaced { symbol });
+    }
     let start = start(program.entry, program.tls, platform, alloc)?;
     let mut members: AVec<'_, Member<'_>> = Vec::with_capacity_in(program.functions.len() + start.records.len(), alloc);
     for f in program.functions {
@@ -164,7 +169,7 @@ pub fn export_par<'a, R: ExportRunner>(
         Platform::LinuxArm64 => {
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
             let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
-            let has_rust_inits = !program.inits.is_empty();
+            let has_rust_inits = program.bootstrap_init.is_some() || !program.inits.is_empty();
             let has_inits = has_rust_inits || native_inits_len > 0;
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
             let root_off = elf::tls_root_offset(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
@@ -173,7 +178,12 @@ pub fn export_par<'a, R: ExportRunner>(
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
-    let init_plan = InitPlan { tls_init_fn: start.tls_init, statics: program.inits, native_tail_len };
+    let init_plan = InitPlan {
+        tls_init_fn: start.tls_init,
+        bootstrap_init_fn: program.bootstrap_init,
+        statics: program.inits,
+        native_tail_len,
+    };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with(&members, program.personality, platform, program.natives, alloc)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);

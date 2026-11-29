@@ -352,11 +352,16 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         }
     }
 
-    // The needed libraries: libc first, then each distinct soname in the image's order.
+    // The needed libraries: libc and libm first (matching macOS libSystem, which provides both
+    // libc and IEEE-754 libm symbols that Rust code calls without an explicit `-lm`, and keeping
+    // `dlsym(handle, ...)` on RTLD_LOCAL guest libraries able to resolve `log2`/`sin`/`fmod` etc.),
+    // then each distinct soname in the image's order.
     let mut needed: AVec<'_, AString<'b>> = Vec::new_in(alloc);
-    let mut libc: AString<'b> = String::new_in(alloc);
-    libc.push_str(elf::LIBC);
-    needed.push(libc);
+    for base in [elf::LIBC, elf::LIBM] {
+        let mut name: AString<'b> = String::new_in(alloc);
+        name.push_str(base);
+        needed.push(name);
+    }
     for library in image.libraries.iter() {
         if library.platform() != Platform::LinuxArm64 {
             return Err(SoError::Library { name: library.library().name });

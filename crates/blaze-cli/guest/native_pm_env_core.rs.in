@@ -1,0 +1,791 @@
+// Shared production one-shot environment, protocol & lifecycle runtime for
+// `NATIVE_PROC_MACRO_HARNESS`.
+// Included verbatim into `NATIVE_PROC_MACRO_HARNESS` via `include_str!` (guest binary) AND
+// compiled directly into `blaze-cli`'s unit tests via `include!` so the `blaze_check` DPOR
+// concurrency DST, early-initializer tests, cap tests, overwrite-ordering tests, and errno tests
+// exercise the exact production `OneShotEnvRuntime` + `EnvCore` code with zero duplication, zero
+// custom lock-free atomics, and zero `unsafe`.
+
+const MAGIC: [u8; 4] = *b"BZPM";
+const PROTO_VERSION: u32 = 1;
+
+const TAG_HELLO: u8 = 0x01;
+const TAG_HELLO_ACK: u8 = 0x02;
+const TAG_EXPAND: u8 = 0x10;
+const TAG_REPLY: u8 = 0x11;
+const TAG_ENV_VAL: u8 = 0x12;
+const TAG_CURRENT_DIR_VAL: u8 = 0x13;
+const TAG_SHUTDOWN: u8 = 0x14;
+
+const TAG_DISPATCH: u8 = 0x20;
+const TAG_ENV_VAR: u8 = 0x21;
+const TAG_CURRENT_DIR: u8 = 0x22;
+const TAG_OUTPUT: u8 = 0x23;
+const TAG_PANIC: u8 = 0x24;
+
+const KIND_FN_LIKE: u8 = 2;
+
+const MAX_ENV_ARENA_BYTES: usize = 4 << 20;
+const MAX_ENV_ARENA_ENTRIES: usize = 8192;
+
+const ERRNO_EPERM: std::ffi::c_int = 1;
+const ERRNO_EINTR: std::ffi::c_int = 4;
+const ERRNO_ENOMEM: std::ffi::c_int = 12;
+const ERRNO_EINVAL: std::ffi::c_int = 22;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EnvPhase {
+    PreExpand,
+    InExpand,
+    PostExpand,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EnvError {
+    InvalidName,
+    OutOfMemory,
+    NotInExpand,
+    WireExit(std::ffi::c_int),
+}
+
+impl EnvError {
+    const fn to_errno(self) -> std::ffi::c_int {
+        match self {
+            EnvError::InvalidName => ERRNO_EINVAL,
+            EnvError::OutOfMemory => ERRNO_ENOMEM,
+            EnvError::NotInExpand => ERRNO_EPERM,
+            EnvError::WireExit(_) => ERRNO_EPERM,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InitOutcome {
+    Ready,
+    AlreadyInitialized,
+    Exit(std::ffi::c_int),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GetenvOutcome {
+    Slot(usize, *mut std::ffi::c_char),
+    None,
+    Exit(std::ffi::c_int),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SetenvOutcome {
+    Ok,
+    Errno(std::ffi::c_int),
+    Exit(std::ffi::c_int),
+}
+
+enum DirError {
+    Panic(&'static str),
+    Exit(std::ffi::c_int),
+}
+
+trait EnvMutex {
+    fn with_lock<R>(&self, f: impl FnOnce(&mut EnvCore) -> R) -> R;
+    fn try_with_lock<R>(&self, f: impl FnOnce(&mut EnvCore) -> R) -> Option<R>;
+}
+
+trait EnvWire {
+    fn recv_frame(&self, out: &mut Vec<u8>) -> Result<bool, ()>;
+    fn send_framed_bytes(&self, tag: u8, payload: &[u8]) -> Result<(), ()>;
+    fn send_tag_only(&self, tag: u8) -> Result<(), ()>;
+    fn send_hello_ack(&self) -> Result<(), ()>;
+    fn enter_dir(&self, dir_bytes: &[u8]) -> Result<(), &'static str>;
+}
+
+fn read_u32_le(slice: &[u8], at: usize) -> Option<u32> {
+    let bytes = slice.get(at..at + 4)?;
+    let arr: [u8; 4] = bytes.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn fetch_host_env_wire<W: EnvWire>(
+    wire: &W,
+    name_bytes: &[u8],
+) -> Result<Option<Vec<u8>>, std::ffi::c_int> {
+    if wire.send_framed_bytes(TAG_ENV_VAR, name_bytes).is_err() {
+        return Err(0);
+    }
+    let mut body = Vec::new();
+    match wire.recv_frame(&mut body) {
+        Ok(true) => {}
+        Ok(false) => return Err(0),
+        Err(()) => return Err(1),
+    }
+    if body.as_slice() == [TAG_SHUTDOWN] {
+        return Err(0);
+    }
+    if body.first().copied() != Some(TAG_ENV_VAL) {
+        return Err(1);
+    }
+    match body.get(1).copied() {
+        Some(0) if body.len() == 2 => Ok(None),
+        Some(1) => {
+            let Some(val_len) = read_u32_le(&body, 2).and_then(|n| usize::try_from(n).ok()) else {
+                return Err(1);
+            };
+            if body.len() != 6usize.saturating_add(val_len) {
+                return Err(1);
+            }
+            Ok(Some(body[6..].to_vec()))
+        }
+        _ => Err(1),
+    }
+}
+
+fn enter_working_directory<W: EnvWire>(wire: &W) -> Result<(), DirError> {
+    if wire.send_tag_only(TAG_CURRENT_DIR).is_err() {
+        return Err(DirError::Exit(0));
+    }
+    let mut body = Vec::new();
+    match wire.recv_frame(&mut body) {
+        Ok(true) => {}
+        Ok(false) => return Err(DirError::Exit(0)),
+        Err(()) => return Err(DirError::Exit(1)),
+    }
+    if body.as_slice() == [TAG_SHUTDOWN] {
+        return Err(DirError::Exit(0));
+    }
+    if body.first().copied() != Some(TAG_CURRENT_DIR_VAL) {
+        return Err(DirError::Exit(1));
+    }
+    let Some(dir_len) = read_u32_le(&body, 1).and_then(|n| usize::try_from(n).ok()) else {
+        return Err(DirError::Exit(1));
+    };
+    if body.len() != 5usize.saturating_add(dir_len) {
+        return Err(DirError::Exit(1));
+    }
+    let dir_bytes = &body[5..];
+    if dir_bytes.is_empty() || dir_bytes == b"." {
+        return Ok(());
+    }
+    wire.enter_dir(dir_bytes).map_err(DirError::Panic)
+}
+
+struct EnvCore {
+    phase: EnvPhase,
+    /// Decoded `(macro_index, input_bytes)` captured during priority-0 early init so user static
+    /// initializers already execute inside the real expansion context before `main` runs.
+    pending_expand: Option<(usize, Vec<u8>)>,
+    /// Stable-address NUL-terminated C-strings interned for this one-shot worker's lifetime.
+    /// Never freed while the process lives, so returned `getenv` pointers can never dangle.
+    arena: Vec<Box<[u8]>>,
+    arena_bytes: usize,
+    /// Per-expansion mutation overlay (`setenv` / `unsetenv`): `(name_bytes, Some(slot) | None)`.
+    /// Both `overlay.len()` and `overlay_key_bytes` count toward `max_entries` / `max_bytes`
+    /// BEFORE every allocation so neither `setenv` nor `unsetenv` can grow unboundedly.
+    overlay: Vec<(Vec<u8>, Option<usize>)>,
+    overlay_key_bytes: usize,
+}
+
+impl EnvCore {
+    const fn new() -> Self {
+        Self {
+            phase: EnvPhase::PreExpand,
+            pending_expand: None,
+            arena: Vec::new(),
+            arena_bytes: 0,
+            overlay: Vec::new(),
+            overlay_key_bytes: 0,
+        }
+    }
+
+    fn begin_expand(&mut self) -> Result<(), EnvError> {
+        if self.phase != EnvPhase::PreExpand {
+            return Err(EnvError::NotInExpand);
+        }
+        self.phase = EnvPhase::InExpand;
+        Ok(())
+    }
+
+    fn finish_expand(&mut self) {
+        self.phase = EnvPhase::PostExpand;
+    }
+
+    fn total_entries(&self) -> usize {
+        self.arena.len().saturating_add(self.overlay.len())
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.arena_bytes.saturating_add(self.overlay_key_bytes)
+    }
+
+    fn find_arena_slot(&self, val_bytes: &[u8]) -> Option<usize> {
+        let want_len = val_bytes.len().checked_add(1)?;
+        for (idx, existing) in self.arena.iter().enumerate() {
+            if existing.len() == want_len && &existing[..val_bytes.len()] == val_bytes {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn find_overlay_idx(&self, name: &[u8]) -> Option<usize> {
+        for (idx, (k, _)) in self.overlay.iter().enumerate() {
+            if k.as_slice() == name {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_overlay(&self, name: &[u8]) -> Option<Option<usize>> {
+        self.find_overlay_idx(name).map(|idx| self.overlay[idx].1)
+    }
+
+    fn check_budget(
+        &self,
+        add_entries: usize,
+        add_bytes: usize,
+        max_bytes: usize,
+        max_entries: usize,
+    ) -> Result<(), EnvError> {
+        let next_entries = self
+            .total_entries()
+            .checked_add(add_entries)
+            .ok_or(EnvError::OutOfMemory)?;
+        let next_bytes = self
+            .total_bytes()
+            .checked_add(add_bytes)
+            .ok_or(EnvError::OutOfMemory)?;
+        if next_entries > max_entries || next_bytes > max_bytes {
+            return Err(EnvError::OutOfMemory);
+        }
+        Ok(())
+    }
+
+    fn intern_unchecked(&mut self, val_bytes: &[u8]) -> Result<usize, EnvError> {
+        if let Some(existing) = self.find_arena_slot(val_bytes) {
+            return Ok(existing);
+        }
+        let want_len = val_bytes.len().checked_add(1).ok_or(EnvError::OutOfMemory)?;
+        let mut cstr = Vec::with_capacity(want_len);
+        cstr.extend_from_slice(val_bytes);
+        cstr.push(0);
+        let boxed = cstr.into_boxed_slice();
+        let idx = self.arena.len();
+        self.arena_bytes = self.arena_bytes.saturating_add(boxed.len());
+        self.arena.push(boxed);
+        Ok(idx)
+    }
+
+    fn slot_ptr(&mut self, slot: usize) -> *mut std::ffi::c_char {
+        self.arena
+            .get_mut(slot)
+            .map_or(std::ptr::null_mut(), |b| {
+                b.as_mut_ptr().cast::<std::ffi::c_char>()
+            })
+    }
+
+    #[allow(dead_code)]
+    fn slot_bytes(&self, slot: usize) -> Option<&[u8]> {
+        self.arena.get(slot).map(|b| b.as_ref())
+    }
+
+    /// Reads an environment variable during the single active expansion. Returns `Ok(None)`
+    /// outside `EnvPhase::InExpand` without invoking `fetch_host`. Checks the combined arena +
+    /// overlay cap BEFORE allocating a new arena entry.
+    fn getenv_capped<F>(
+        &mut self,
+        name_bytes: &[u8],
+        max_bytes: usize,
+        max_entries: usize,
+        fetch_host: F,
+    ) -> Result<Option<usize>, EnvError>
+    where
+        F: FnOnce(&[u8]) -> Result<Option<Vec<u8>>, std::ffi::c_int>,
+    {
+        if name_bytes.is_empty() || name_bytes.contains(&b'=') {
+            return Ok(None);
+        }
+        if self.phase != EnvPhase::InExpand {
+            return Ok(None);
+        }
+        if let Some(overlaid) = self.lookup_overlay(name_bytes) {
+            return Ok(overlaid);
+        }
+        let Some(val_bytes) = fetch_host(name_bytes).map_err(EnvError::WireExit)? else {
+            return Ok(None);
+        };
+        if let Some(existing) = self.find_arena_slot(&val_bytes) {
+            return Ok(Some(existing));
+        }
+        let want_len = val_bytes.len().checked_add(1).ok_or(EnvError::OutOfMemory)?;
+        self.check_budget(1, want_len, max_bytes, max_entries)?;
+        self.intern_unchecked(&val_bytes).map(Some)
+    }
+
+    /// Sets an environment variable in this expansion's overlay atomically while `&mut self`
+    /// holds the single `OneShotEnvRuntime` lock (so `overwrite == false` cannot race with a
+    /// concurrent `setenv`), checking BOTH value and overlay-key budgets BEFORE allocating either.
+    fn setenv_capped<F>(
+        &mut self,
+        name_bytes: &[u8],
+        val_bytes: &[u8],
+        overwrite: bool,
+        max_bytes: usize,
+        max_entries: usize,
+        fetch_host: F,
+    ) -> Result<(), EnvError>
+    where
+        F: FnOnce(&[u8]) -> Result<Option<Vec<u8>>, std::ffi::c_int>,
+    {
+        if name_bytes.is_empty() || name_bytes.contains(&b'=') {
+            return Err(EnvError::InvalidName);
+        }
+        if self.phase != EnvPhase::InExpand {
+            return Err(EnvError::NotInExpand);
+        }
+        if !overwrite {
+            match self.lookup_overlay(name_bytes) {
+                Some(Some(_)) => return Ok(()),
+                Some(None) => {}
+                None => {
+                    if fetch_host(name_bytes).map_err(EnvError::WireExit)?.is_some() {
+                        return Ok(());
+                    }
+                    // Defensive recheck after host callback before committing.
+                    if matches!(self.lookup_overlay(name_bytes), Some(Some(_))) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.commit_setenv_capped(name_bytes, val_bytes, max_bytes, max_entries)
+    }
+
+    fn commit_setenv_capped(
+        &mut self,
+        name_bytes: &[u8],
+        val_bytes: &[u8],
+        max_bytes: usize,
+        max_entries: usize,
+    ) -> Result<(), EnvError> {
+        let need_arena = self.find_arena_slot(val_bytes).is_none();
+        let existing_overlay = self.find_overlay_idx(name_bytes);
+        let need_overlay = existing_overlay.is_none();
+        let val_bytes_extra = if need_arena {
+            val_bytes.len().checked_add(1).ok_or(EnvError::OutOfMemory)?
+        } else {
+            0
+        };
+        let key_bytes_extra = if need_overlay { name_bytes.len() } else { 0 };
+        let add_entries = usize::from(need_arena) + usize::from(need_overlay);
+        let add_bytes = val_bytes_extra
+            .checked_add(key_bytes_extra)
+            .ok_or(EnvError::OutOfMemory)?;
+        self.check_budget(add_entries, add_bytes, max_bytes, max_entries)?;
+
+        let slot = self.intern_unchecked(val_bytes)?;
+        if let Some(idx) = existing_overlay {
+            self.overlay[idx].1 = Some(slot);
+        } else {
+            self.overlay_key_bytes = self.overlay_key_bytes.saturating_add(name_bytes.len());
+            self.overlay.push((name_bytes.to_vec(), Some(slot)));
+        }
+        Ok(())
+    }
+
+    /// Removes an environment variable in this expansion's overlay, checking the overlay key
+    /// budget BEFORE allocating a new tombstone entry.
+    fn unsetenv_capped(
+        &mut self,
+        name_bytes: &[u8],
+        max_bytes: usize,
+        max_entries: usize,
+    ) -> Result<(), EnvError> {
+        if name_bytes.is_empty() || name_bytes.contains(&b'=') {
+            return Err(EnvError::InvalidName);
+        }
+        if self.phase != EnvPhase::InExpand {
+            return Err(EnvError::NotInExpand);
+        }
+        if let Some(idx) = self.find_overlay_idx(name_bytes) {
+            self.overlay[idx].1 = None;
+            return Ok(());
+        }
+        self.check_budget(1, name_bytes.len(), max_bytes, max_entries)?;
+        self.overlay_key_bytes = self.overlay_key_bytes.saturating_add(name_bytes.len());
+        self.overlay.push((name_bytes.to_vec(), None));
+        Ok(())
+    }
+}
+
+/// Production one-shot runtime serializing ALL `EnvCore` transitions and `CHILD_FD` wire I/O
+/// under one `EnvMutex` (`std::sync::Mutex<EnvCore>` in the guest binary;
+/// `blaze_check::sync::Mutex<EnvCore>` in the bounded-DPOR concurrency DST).
+struct OneShotEnvRuntime<M> {
+    state: M,
+}
+
+impl<M> OneShotEnvRuntime<M> {
+    const fn new(state: M) -> Self {
+        Self { state }
+    }
+}
+
+impl<M: EnvMutex> OneShotEnvRuntime<M> {
+    /// Performs the BZPM v1 `Hello`/`HelloAck`, reads the single `Expand` (or `Shutdown`/EOF),
+    /// enters the host-provided package working directory (`CurrentDir` / `CurrentDirVal`), and
+    /// transitions `EnvPhase::PreExpand -> EnvPhase::InExpand` — invoked from priority-0
+    /// `.init_array.00000` BEFORE user static initializers run (and idempotently from `main`).
+    fn early_init_expansion<W: EnvWire>(
+        &self,
+        wire: &W,
+        decls_len: usize,
+        decls_valid: bool,
+    ) -> InitOutcome {
+        self.state.with_lock(|core| {
+            if core.phase != EnvPhase::PreExpand {
+                return InitOutcome::AlreadyInitialized;
+            }
+            let mut body = Vec::new();
+            match wire.recv_frame(&mut body) {
+                Ok(true) => {}
+                Ok(false) => {
+                    core.finish_expand();
+                    return InitOutcome::Exit(0);
+                }
+                Err(()) => {
+                    core.finish_expand();
+                    return InitOutcome::Exit(1);
+                }
+            }
+            if body.len() != 9
+                || body[0] != TAG_HELLO
+                || body[1..5] != MAGIC
+                || read_u32_le(&body, 5) != Some(PROTO_VERSION)
+            {
+                core.finish_expand();
+                return InitOutcome::Exit(1);
+            }
+            if wire.send_hello_ack().is_err() {
+                core.finish_expand();
+                return InitOutcome::Exit(1);
+            }
+
+            match wire.recv_frame(&mut body) {
+                Ok(true) => {}
+                Ok(false) => {
+                    core.finish_expand();
+                    return InitOutcome::Exit(0);
+                }
+                Err(()) => {
+                    core.finish_expand();
+                    return InitOutcome::Exit(1);
+                }
+            }
+            match body.first().copied() {
+                Some(TAG_SHUTDOWN) if body.len() == 1 => {
+                    core.finish_expand();
+                    InitOutcome::Exit(0)
+                }
+                Some(TAG_EXPAND) => {
+                    let Some(index) = read_u32_le(&body, 1) else {
+                        core.finish_expand();
+                        return InitOutcome::Exit(1);
+                    };
+                    let Some(kind) = body.get(5).copied() else {
+                        core.finish_expand();
+                        return InitOutcome::Exit(1);
+                    };
+                    let Some(input_len) =
+                        read_u32_le(&body, 6).and_then(|n| usize::try_from(n).ok())
+                    else {
+                        core.finish_expand();
+                        return InitOutcome::Exit(1);
+                    };
+                    if kind > KIND_FN_LIKE || body.len() != 10usize.saturating_add(input_len) {
+                        core.finish_expand();
+                        return InitOutcome::Exit(1);
+                    }
+                    let idx = match usize::try_from(index) {
+                        Ok(i) => i,
+                        Err(_) => {
+                            core.finish_expand();
+                            let _ =
+                                wire.send_framed_bytes(TAG_PANIC, b"proc-macro index out of range");
+                            return InitOutcome::Exit(0);
+                        }
+                    };
+                    if idx >= decls_len || !decls_valid {
+                        core.finish_expand();
+                        let _ =
+                            wire.send_framed_bytes(TAG_PANIC, b"proc-macro index out of bounds");
+                        return InitOutcome::Exit(0);
+                    }
+                    if let Err(err) = enter_working_directory(wire) {
+                        core.finish_expand();
+                        return match err {
+                            DirError::Panic(msg) => {
+                                let _ = wire.send_framed_bytes(TAG_PANIC, msg.as_bytes());
+                                InitOutcome::Exit(0)
+                            }
+                            DirError::Exit(code) => InitOutcome::Exit(code),
+                        };
+                    }
+                    core.pending_expand = Some((idx, body[10..].to_vec()));
+                    if core.begin_expand().is_err() {
+                        core.finish_expand();
+                        return InitOutcome::Exit(1);
+                    }
+                    InitOutcome::Ready
+                }
+                _ => {
+                    core.finish_expand();
+                    InitOutcome::Exit(1)
+                }
+            }
+        })
+    }
+
+    fn take_pending_expand(&self) -> Option<(usize, Vec<u8>)> {
+        self.state.with_lock(|core| core.pending_expand.take())
+    }
+
+    fn getenv<W: EnvWire>(
+        &self,
+        name_bytes: &[u8],
+        max_bytes: usize,
+        max_entries: usize,
+        wire: &W,
+    ) -> GetenvOutcome {
+        self.state.with_lock(|core| {
+            match core.getenv_capped(name_bytes, max_bytes, max_entries, |k| {
+                fetch_host_env_wire(wire, k)
+            }) {
+                Ok(Some(slot)) => GetenvOutcome::Slot(slot, core.slot_ptr(slot)),
+                Ok(None) => GetenvOutcome::None,
+                Err(EnvError::OutOfMemory) => {
+                    core.finish_expand();
+                    let _ = wire.send_framed_bytes(
+                        TAG_PANIC,
+                        b"proc-macro environment arena exceeded 4 MiB / 8192 entries cap",
+                    );
+                    GetenvOutcome::Exit(0)
+                }
+                Err(EnvError::WireExit(code)) => {
+                    core.finish_expand();
+                    GetenvOutcome::Exit(code)
+                }
+                Err(_) => GetenvOutcome::None,
+            }
+        })
+    }
+
+    fn setenv<W: EnvWire>(
+        &self,
+        name_bytes: &[u8],
+        val_bytes: &[u8],
+        overwrite: bool,
+        max_bytes: usize,
+        max_entries: usize,
+        wire: &W,
+    ) -> SetenvOutcome {
+        self.state.with_lock(|core| {
+            match core.setenv_capped(name_bytes, val_bytes, overwrite, max_bytes, max_entries, |k| {
+                fetch_host_env_wire(wire, k)
+            }) {
+                Ok(()) => SetenvOutcome::Ok,
+                Err(EnvError::WireExit(code)) => {
+                    core.finish_expand();
+                    SetenvOutcome::Exit(code)
+                }
+                Err(err) => SetenvOutcome::Errno(err.to_errno()),
+            }
+        })
+    }
+
+    fn unsetenv(
+        &self,
+        name_bytes: &[u8],
+        max_bytes: usize,
+        max_entries: usize,
+    ) -> SetenvOutcome {
+        self.state.with_lock(|core| {
+            match core.unsetenv_capped(name_bytes, max_bytes, max_entries) {
+                Ok(()) => SetenvOutcome::Ok,
+                Err(err) => SetenvOutcome::Errno(err.to_errno()),
+            }
+        })
+    }
+
+    fn environ_walked<W: EnvWire>(&self, wire: &W) -> std::ffi::c_int {
+        self.state.with_lock(|core| {
+            if core.phase == EnvPhase::InExpand {
+                core.finish_expand();
+                let _ = wire.send_framed_bytes(
+                    TAG_PANIC,
+                    b"proc-macro enumerated whole environment (std::env::vars / vars_os), which is unsupported in confined Tier-2 expansions; read individual variables via std::env::var / var_os",
+                );
+                0
+            } else {
+                101
+            }
+        })
+    }
+
+    fn dispatch<W: EnvWire>(&self, req_bytes: &[u8], wire: &W) -> Result<Vec<u8>, std::ffi::c_int> {
+        self.state.with_lock(|core| {
+            if core.phase != EnvPhase::InExpand {
+                return Err(0);
+            }
+            if wire.send_framed_bytes(TAG_DISPATCH, req_bytes).is_err() {
+                core.finish_expand();
+                return Err(0);
+            }
+            let mut body = Vec::new();
+            match wire.recv_frame(&mut body) {
+                Ok(true) => {}
+                Ok(false) => {
+                    core.finish_expand();
+                    return Err(0);
+                }
+                Err(()) => {
+                    core.finish_expand();
+                    return Err(1);
+                }
+            }
+            if body.as_slice() == [TAG_SHUTDOWN] {
+                core.finish_expand();
+                return Err(0);
+            }
+            if body.first().copied() != Some(TAG_REPLY) {
+                core.finish_expand();
+                return Err(1);
+            }
+            let Some(rep_len) = read_u32_le(&body, 1).and_then(|n| usize::try_from(n).ok()) else {
+                core.finish_expand();
+                return Err(1);
+            };
+            if body.len() != 5usize.saturating_add(rep_len) {
+                core.finish_expand();
+                return Err(1);
+            }
+            Ok(body[5..].to_vec())
+        })
+    }
+
+    /// Acquires the single runtime mutex (waiting for any in-flight `getenv`/`setenv`/`unsetenv`/
+    /// `dispatch` RPC), irreversibly latches `EnvPhase::PostExpand`, and sends `TAG_OUTPUT` or
+    /// `TAG_PANIC` atomically while still holding the lock.
+    fn finish_expand_and_send<W: EnvWire>(
+        &self,
+        tag: u8,
+        payload: &[u8],
+        wire: &W,
+    ) -> std::ffi::c_int {
+        self.state.with_lock(|core| {
+            if core.phase != EnvPhase::InExpand {
+                return 0;
+            }
+            core.finish_expand();
+            match wire.send_framed_bytes(tag, payload) {
+                Ok(()) => 0,
+                Err(()) => 1,
+            }
+        })
+    }
+
+    #[allow(dead_code)]
+    fn abort_panic_notify<W: EnvWire>(&self, msg: &[u8], wire: &W) {
+        self.state.try_with_lock(|core| {
+            if core.phase == EnvPhase::InExpand {
+                core.finish_expand();
+                let _ = wire.send_framed_bytes(TAG_PANIC, msg);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+impl<M: EnvMutex> OneShotEnvRuntime<M> {
+    fn slot_bytes_owned(&self, slot: usize) -> Option<Vec<u8>> {
+        self.state
+            .with_lock(|core| core.slot_bytes(slot).map(|b| b.to_vec()))
+    }
+
+    /// Planted-bug control 1: sends `Output` OUTSIDE the runtime mutex before latching
+    /// `PostExpand` (exposes interleaved wire frames + post-`Output` `EnvVar`/`Dispatch` RPCs).
+    fn planted_finish_send_outside_lock<W: EnvWire>(
+        &self,
+        tag: u8,
+        payload: &[u8],
+        wire: &W,
+    ) -> std::ffi::c_int {
+        let sent = wire.send_framed_bytes(tag, payload);
+        self.state.with_lock(|core| core.finish_expand());
+        match sent {
+            Ok(()) => 0,
+            Err(()) => 1,
+        }
+    }
+
+    /// Planted-bug control 2: holds the mutex to send `Output` but forgets to latch
+    /// `EnvPhase::PostExpand` (allows detached threads to emit `EnvVar`/`Dispatch` after `Output`).
+    fn planted_finish_skip_phase_latch<W: EnvWire>(
+        &self,
+        tag: u8,
+        payload: &[u8],
+        wire: &W,
+    ) -> std::ffi::c_int {
+        self.state.with_lock(|core| {
+            if core.phase != EnvPhase::InExpand {
+                return 0;
+            }
+            match wire.send_framed_bytes(tag, payload) {
+                Ok(()) => 0,
+                Err(()) => 1,
+            }
+        })
+    }
+
+    /// Planted-bug control 3: drops the mutex during the `overwrite == false` host check in
+    /// `setenv`, exposing BOTH interleaved `CHILD_FD` RPCs AND the `overwrite == false` TOCTOU
+    /// race between concurrent `setenv` calls.
+    fn planted_setenv_unlock_during_host_check<W: EnvWire>(
+        &self,
+        name_bytes: &[u8],
+        val_bytes: &[u8],
+        max_bytes: usize,
+        max_entries: usize,
+        wire: &W,
+    ) -> SetenvOutcome {
+        let need_host = self.state.with_lock(|core| {
+            if name_bytes.is_empty() || name_bytes.contains(&b'=') {
+                return Err(EnvError::InvalidName);
+            }
+            if core.phase != EnvPhase::InExpand {
+                return Err(EnvError::NotInExpand);
+            }
+            Ok(core.lookup_overlay(name_bytes))
+        });
+        match need_host {
+            Err(e) => return SetenvOutcome::Errno(e.to_errno()),
+            Ok(Some(Some(_))) => return SetenvOutcome::Ok,
+            Ok(Some(None)) => {}
+            Ok(None) => match fetch_host_env_wire(wire, name_bytes) {
+                Ok(Some(_)) => return SetenvOutcome::Ok,
+                Ok(None) => {}
+                Err(code) => {
+                    self.state.with_lock(|core| core.finish_expand());
+                    return SetenvOutcome::Exit(code);
+                }
+            },
+        }
+        self.state.with_lock(|core| {
+            if core.phase != EnvPhase::InExpand {
+                return SetenvOutcome::Errno(ERRNO_EPERM);
+            }
+            match core.commit_setenv_capped(name_bytes, val_bytes, max_bytes, max_entries) {
+                Ok(()) => SetenvOutcome::Ok,
+                Err(e) => SetenvOutcome::Errno(e.to_errno()),
+            }
+        })
+    }
+}

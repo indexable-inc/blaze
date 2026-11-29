@@ -177,6 +177,8 @@ blaze-meter = { workspace = true, features = ["testing"] }
 blaze-std = { workspace = true, features = ["testing"] }
 # `check` and `control`: the sweep's simulation and its planted-bug control.
 blaze-sim.workspace = true
+# native_pm_harness.rs: bounded-DPOR model checking of the production one-shot mutex & wire.
+blaze-check.workspace = true
 # proc_callers.rs: a member's macro served as the command serves it, asked as the shim asks.
 blaze-wasi.workspace = true
 # `blaze_own::testing::heap()`: the tests' root allocator capability (D102).
