@@ -473,7 +473,23 @@ const FHS_LIBC_FILES: &[&str] = &[
 ];
 
 const FHS_LIBC_MARKERS: &[&str] = &["crt1.o", "Scrt1.o", "libc.so", "libc.so.6"];
-const FHS_GCC_MARKERS: &[&str] = &["crtbeginS.o", "crtbegin.o", "libgcc.a", "libstdc++.so", "libstdc++.a"];
+const FHS_GCC_CRT_BEGIN: &[&str] = &["crtbeginS.o", "crtbegin.o"];
+const FHS_GCC_CRT_END: &[&str] = &["crtendS.o", "crtend.o"];
+const FHS_GCC_LIBGCC: &[&str] = &["libgcc.a"];
+const FHS_GCC_UNWIND: &[&str] = &["libgcc_s.so", "libgcc_s.so.1", "libgcc_eh.a"];
+
+/// Whether `dir` holds a complete host GCC runtime (CRT start & end objects, `libgcc.a`, and
+/// unwind/shared libgcc support), so a partial newer GCC directory never shadows a complete older
+/// install.
+fn has_complete_fhs_gcc_runtime(dir: &str, alloc: Alloc<'_>) -> bool {
+    let has_any = |names: &[&str]| {
+        names.iter().any(|name| {
+            let p = text(&[dir, "/", name], alloc);
+            stat_meta(p.as_str()).is_ok_and(|m| m.is_file())
+        })
+    };
+    has_any(FHS_GCC_CRT_BEGIN) && has_any(FHS_GCC_CRT_END) && has_any(FHS_GCC_LIBGCC) && has_any(FHS_GCC_UNWIND)
+}
 
 /// Host-architecture-specific FHS library directory, ELF loader, and GCC triple candidates so
 /// multiarch hosts with cross-libc packages installed never pick a foreign architecture.
@@ -582,11 +598,7 @@ fn find_fhs_gcc_dir<'a>(bases: &[&str], triples: &[&str], alloc: Alloc<'a>) -> O
                     let Ok(real_dir) = resolved(&cand, |path, error| NativeSettingError::NoSdk { path, error }, alloc) else {
                         continue;
                     };
-                    let has_marker = FHS_GCC_MARKERS.iter().any(|marker| {
-                        let p = text(&[real_dir.as_str(), "/", marker], alloc);
-                        stat_meta(p.as_str()).is_ok_and(|m| m.is_file())
-                    });
-                    if !has_marker {
+                    if !has_complete_fhs_gcc_runtime(real_dir.as_str(), alloc) {
                         continue;
                     }
                     let is_newer = best_ver

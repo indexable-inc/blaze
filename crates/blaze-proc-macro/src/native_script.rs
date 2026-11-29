@@ -488,6 +488,74 @@ fn scan_stream_chunk<'a, 'n>(
     None
 }
 
+/// Builds the `(host, shown)` path-rewrite pairs applied to native build-script stdout (Rule 25).
+/// Laid dependency trees come first, then `OUT_DIR` and package, then on `Sysroot::LinuxHost`
+/// any host-specific C toolchain / sysroot / staged `clang.cfg` directories (longest first) so
+/// scripts echoing `CC`, `CXX`, `AR`, `LIBCLANG_PATH`, `CCC_OVERRIDE_OPTIONS`, or
+/// `BINDGEN_EXTRA_CLANG_ARGS` into `cargo:` directives emit stable host-independent paths.
+fn build_stdout_pairs<'a>(
+    shown: &[(&'a str, &'a str)],
+    c: &CInputs<'a>,
+    linux_cfg_dir: Option<&'a str>,
+    shown_out: &'a str,
+    shown_package: &'a str,
+    alloc: Alloc<'a>,
+) -> AVec<'a, (&'a str, &'a str)> {
+    let mut pairs: AVec<'a, (&'a str, &'a str)> = Vec::new_in(alloc);
+    pairs.extend_from_slice(shown);
+    pairs.push((c.out_dir, shown_out));
+    pairs.push((c.package, shown_package));
+    if c.sysroot_kind == Sysroot::LinuxHost {
+        let mut host_pairs: AVec<'a, (&'a str, &'a str)> = Vec::new_in(alloc);
+        if let Some(cfg_dir) = linux_cfg_dir
+            && !cfg_dir.is_empty()
+        {
+            host_pairs.push((cfg_dir, "/cfg"));
+        }
+        if !c.shelf.dir.is_empty() {
+            host_pairs.push((c.shelf.dir, "/toolchain/clang"));
+        }
+        if c.sysroot != "/usr" && !c.sysroot.is_empty() {
+            host_pairs.push((c.sysroot, "/sdk"));
+        }
+        for extra in c.sysroot_extra_reads {
+            if *extra != "/usr" && !extra.is_empty() && !host_pairs.iter().any(|(h, _)| h == extra) {
+                host_pairs.push((*extra, "/sdk-extra"));
+            }
+        }
+        host_pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        pairs.extend_from_slice(host_pairs.as_slice());
+    }
+    pairs
+}
+
+/// Host-specific path prefixes forbidden in kept `OUT_DIR` files on `Sysroot::LinuxHost` so
+/// path-independent keys can never cache machine-specific C toolchain, `clang.cfg`, or Nix/host
+/// sysroot paths (Rule 25).
+fn build_forbidden_hosts<'a>(c: &CInputs<'a>, linux_cfg_dir: Option<&'a str>, alloc: Alloc<'a>) -> AVec<'a, &'a str> {
+    let mut forbidden_hosts: AVec<'a, &'a str> = Vec::new_in(alloc);
+    if c.sysroot_kind == Sysroot::LinuxHost {
+        if !c.shelf.dir.is_empty() {
+            forbidden_hosts.push(c.shelf.dir);
+        }
+        if let Some(cfg_dir) = linux_cfg_dir
+            && !cfg_dir.is_empty()
+            && forbidden_hosts.scan_for(&cfg_dir).is_none()
+        {
+            forbidden_hosts.push(cfg_dir);
+        }
+        if c.sysroot != "/usr" && !c.sysroot.is_empty() && forbidden_hosts.scan_for(&c.sysroot).is_none() {
+            forbidden_hosts.push(c.sysroot);
+        }
+        for extra in c.sysroot_extra_reads {
+            if *extra != "/usr" && !extra.is_empty() && forbidden_hosts.scan_for(extra).is_none() {
+                forbidden_hosts.push(*extra);
+            }
+        }
+    }
+    forbidden_hosts
+}
+
 pub fn store_out_dir<'a>(out_dir: &str, area: &str, listed: &[Listed], outputs: &mut Outputs<'a>, limits: FileLimits, alloc: Alloc<'a>) -> Result<StoredOutputs, NativeScriptError> {
     store_out_dir_checked(out_dir, area, listed, outputs, limits, &[], alloc)
 }
@@ -756,6 +824,94 @@ mod stored_tests {
         .unwrap_or_else(|e| panic!("clean file must pass: {e}"));
         _ = std::fs::remove_dir_all(&root);
         assert_eq!(stored.files, 1);
+    }
+
+    #[test]
+    fn linux_c_env_host_paths_are_normalized_in_stdout_and_rejected_in_kept_out_dir_files() {
+        use blaze_build_script::toolchain::{CInputs, Shelf, Sysroot, c_env, map_paths};
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let script_root = crate::script_sandbox::ScriptRoot::package();
+        let render_stdout = |shelf_dir: &str, sysroot: &str, cfg_dir: &str, out_dir: &str, pkg_dir: &str| {
+            let cfg_file = format!("{cfg_dir}/clang.cfg");
+            let c = CInputs {
+                shelf: Shelf { dir: shelf_dir, clang_major: "23" },
+                sysroot_kind: Sysroot::LinuxHost,
+                sysroot,
+                sysroot_extra_reads: &[],
+                linux_clang_cfg: Some(cfg_file.as_str()),
+                out_dir,
+                package: pkg_dir,
+                seen: script_root.seen(),
+                macos_min: "14.0",
+            };
+            let env = c_env(&c, alloc);
+            let mut raw = std::string::String::new();
+            for (k, v) in env.iter() {
+                if matches!(k.as_str(), "CC" | "CXX" | "AR" | "LIBCLANG_PATH" | "CCC_OVERRIDE_OPTIONS" | "BINDGEN_EXTRA_CLANG_ARGS") {
+                    raw.push_str(&format!("cargo:rustc-env={}={}\n", k.as_str(), v.as_str()));
+                }
+            }
+            let pairs = super::build_stdout_pairs(&[], &c, Some(cfg_dir), "/out", "/package", alloc);
+            let mapped = map_paths(raw.as_bytes(), &pairs, alloc);
+            std::string::String::from_utf8(mapped.as_slice().to_vec()).expect("utf8")
+        };
+
+        let host_a = render_stdout(
+            "/home/alice/.blaze/v2/toolchain/clang/abc",
+            "/nix/store/aaaa-glibc-dev",
+            "/run/user/1000/blaze-clang-cfg-1",
+            "/home/alice/.blaze/work/out",
+            "/home/alice/repo/pkg",
+        );
+        let host_b = render_stdout(
+            "/srv/ci-runner/.blaze/v2/toolchain/clang/abc",
+            "/nix/store/bbbb-glibc-dev",
+            "/srv/ci-runner/.blaze/v2/cfg-tmp/blaze-clang-cfg-9",
+            "/srv/ci-runner/.blaze/work/out",
+            "/srv/ci-runner/checkout/pkg",
+        );
+        assert_eq!(host_a, host_b, "Linux C env directives must normalize identically across hosts");
+        assert!(!host_a.contains("/home/alice"), "stdout must not leak host home: {host_a}");
+        assert!(!host_a.contains("/nix/store/"), "stdout must not leak Nix store path: {host_a}");
+        assert!(!host_a.contains("/run/user/"), "stdout must not leak runtime cfg dir: {host_a}");
+        assert!(host_a.contains("cargo:rustc-env=CC=/toolchain/clang/bin/clang\n"), "{host_a}");
+        assert!(host_a.contains("cargo:rustc-env=CCC_OVERRIDE_OPTIONS=#^--config=/cfg/clang.cfg"), "{host_a}");
+        assert!(host_a.contains("cargo:rustc-env=BINDGEN_EXTRA_CLANG_ARGS=--sysroot=/sdk -resource-dir /toolchain/clang/lib/clang/23\n"), "{host_a}");
+
+        // Kept OUT_DIR files embedding CC, CCC_OVERRIDE_OPTIONS, or BINDGEN_EXTRA_CLANG_ARGS
+        // must be refused by `store_out_dir_checked` with `NativeScriptError::HostPath`.
+        let (root, out, files) = folders("linux-c-env-leak");
+        let cfg_dir = "/run/user/1000/blaze-clang-cfg-42";
+        let cfg_file = format!("{cfg_dir}/clang.cfg");
+        let c = CInputs {
+            shelf: Shelf { dir: "/home/alice/.blaze/v2/toolchain/clang/abc", clang_major: "23" },
+            sysroot_kind: Sysroot::LinuxHost,
+            sysroot: "/nix/store/aaaa-glibc-dev",
+            sysroot_extra_reads: &[],
+            linux_clang_cfg: Some(cfg_file.as_str()),
+            out_dir: &out,
+            package: "/home/alice/repo/pkg",
+            seen: script_root.seen(),
+            macos_min: "14.0",
+        };
+        let env = c_env(&c, alloc);
+        let forbidden = super::build_forbidden_hosts(&c, Some(cfg_dir), alloc);
+        for var in ["CC", "CCC_OVERRIDE_OPTIONS", "BINDGEN_EXTRA_CLANG_ARGS"] {
+            let val = env.iter().find(|(k, _)| k.as_str() == var).expect("env var").1.as_str();
+            let leaked_path = format!("{out}/leaked_{var}.rs");
+            std::fs::write(&leaked_path, format!("pub const {var}: &str = {val:?};\n")).expect("write leaked file");
+            let listed = listed_under(&out).expect("listed");
+            let mut outputs = Outputs::new_in("/out", alloc);
+            let err = super::store_out_dir_checked(&out, &files, &listed, &mut outputs, FileLimits::DEFAULT, forbidden.as_slice(), alloc)
+                .unwrap_err();
+            assert!(
+                matches!(&err, NativeScriptError::HostPath { file, .. } if file == &format!("leaked_{var}.rs")),
+                "{var} in kept OUT_DIR file must be refused with HostPath, got {err:?}"
+            );
+            std::fs::remove_file(&leaked_path).expect("cleanup leaked file");
+        }
+        _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -1238,11 +1394,8 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     }
 
     // The laid trees first (brief N8): they are the most specific folders; then `OUT_DIR`, then
-    // the package.
-    let mut pairs: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
-    pairs.extend_from_slice(script.shown);
-    pairs.push((c.out_dir, shown_out));
-    pairs.push((c.package, shown_package));
+    // the package, then on Linux any host-specific C toolchain / sysroot / `clang.cfg` roots.
+    let pairs = build_stdout_pairs(script.shown, &c, linux_cfg_dir, shown_out, shown_package, alloc);
     let stdout = map_paths(&ran.stdout, &pairs, alloc);
     let output_limits = OutputLimits { line: script.limits.line as usize, output: script.limits.output as usize };
     let mut outputs = Outputs::read(&stdout, shown_out, output_limits, alloc).map_err(|e| NativeScriptError::Output { program: program(), why: format!("{e:?}") })?;
@@ -1283,24 +1436,10 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         remove(c.out_dir, name)?;
     }
     // On `Sysroot::LinuxHost`, reject any kept output file in `OUT_DIR` that embeds a host
-    // sysroot/linker path (e.g. Nix store `RPATH` or `PT_INTERP`), so path-independent
-    // `sdk_version` keys can never cache machine-specific output bytes (Rule 25).
-    let mut forbidden_hosts: AVec<'a, &str> = Vec::new_in(alloc);
-    if c.sysroot_kind == Sysroot::LinuxHost {
-        if c.sysroot != "/usr" && !c.sysroot.is_empty() {
-            forbidden_hosts.push(c.sysroot);
-        }
-        for extra in c.sysroot_extra_reads {
-            if *extra != "/usr" && !extra.is_empty() && forbidden_hosts.scan_for(extra).is_none() {
-                forbidden_hosts.push(*extra);
-            }
-        }
-        if let Some(cfg_dir) = linux_cfg_dir
-            && forbidden_hosts.scan_for(&cfg_dir).is_none()
-        {
-            forbidden_hosts.push(cfg_dir);
-        }
-    }
+    // toolchain, `clang.cfg`, or sysroot/linker path (e.g. `CC`, `CCC_OVERRIDE_OPTIONS`,
+    // `BINDGEN_EXTRA_CLANG_ARGS`, or Nix store `RPATH`/`PT_INTERP`), so path-independent keys
+    // can never cache machine-specific output bytes (Rule 25).
+    let forbidden_hosts = build_forbidden_hosts(&c, linux_cfg_dir, alloc);
     store_out_dir_checked(c.out_dir, script.files, &kept, &mut outputs, file_limits, forbidden_hosts.as_slice(), alloc)?;
     headers.sort();
     headers.dedup();

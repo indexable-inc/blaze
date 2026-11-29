@@ -467,8 +467,19 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         let fhs_lib_x86 = fhs_full.join("lib/x86_64-linux-gnu");
         let fhs_gcc_arm_12 = fhs_full.join("lib/gcc/aarch64-linux-gnu/12");
         let fhs_gcc_arm_14 = fhs_full.join("lib/gcc/aarch64-linux-gnu/14");
+        let fhs_gcc_arm_15_partial = fhs_full.join("lib/gcc/aarch64-linux-gnu/15");
         let fhs_gcc_x86_14 = fhs_full.join("lib/gcc/x86_64-linux-gnu/14");
-        for dir in [&fhs_inc_clang, &ext_clang_inc, &ext_file_dir, &fhs_lib_arm, &fhs_lib_x86, &fhs_gcc_arm_12, &fhs_gcc_arm_14, &fhs_gcc_x86_14] {
+        for dir in [
+            &fhs_inc_clang,
+            &ext_clang_inc,
+            &ext_file_dir,
+            &fhs_lib_arm,
+            &fhs_lib_x86,
+            &fhs_gcc_arm_12,
+            &fhs_gcc_arm_14,
+            &fhs_gcc_arm_15_partial,
+            &fhs_gcc_x86_14,
+        ] {
             fs::create_dir_all(dir).expect("fhs dir");
         }
         fs::write(fhs_full.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("fhs features.h");
@@ -485,10 +496,17 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         fs::write(fhs_lib_arm.join("ld-linux-aarch64.so.1"), b"fhs-arm-ldso-v1").expect("fhs arm ldso");
         fs::write(fhs_lib_arm.join("libunrelated-desktop.so"), b"desktop-blob").expect("unrelated so");
         fs::write(fhs_gcc_arm_12.join("crtbeginS.o"), b"gcc12-crtbeginS").expect("gcc12 crtbeginS");
+        fs::write(fhs_gcc_arm_12.join("crtendS.o"), b"gcc12-crtendS").expect("gcc12 crtendS");
+        fs::write(fhs_gcc_arm_12.join("libgcc.a"), b"gcc12-libgcc").expect("gcc12 libgcc");
+        fs::write(fhs_gcc_arm_12.join("libgcc_s.so"), b"gcc12-libgcc_s").expect("gcc12 libgcc_s");
         fs::write(fhs_gcc_arm_14.join("crtbeginS.o"), b"gcc14-crtbeginS-v1").expect("gcc14 crtbeginS");
         fs::write(fhs_gcc_arm_14.join("crtendS.o"), b"gcc14-crtendS-v1").expect("gcc14 crtendS");
         fs::write(fhs_gcc_arm_14.join("libgcc.a"), b"gcc14-libgcc-v1").expect("gcc14 libgcc");
+        fs::write(fhs_gcc_arm_14.join("libgcc_s.so"), b"gcc14-libgcc_s-v1").expect("gcc14 libgcc_s");
         std::os::unix::fs::symlink(fhs_lib_arm.join("libstdc++.so.6.0.33"), fhs_gcc_arm_14.join("libstdc++.so")).expect("symlink gcc14 libstdc++.so");
+        // Partial newer GCC 15 directory (only `crtbeginS.o`, missing `crtendS.o`/`libgcc.a`/`libgcc_s.so`):
+        // must be skipped in favor of complete GCC 14.
+        fs::write(fhs_gcc_arm_15_partial.join("crtbeginS.o"), b"gcc15-partial-crtbeginS").expect("gcc15 partial crtbeginS");
 
         // Foreign cross-libc (x86_64) present beside aarch64: each host triple must pick ONLY its own arch.
         fs::write(fhs_lib_x86.join("crt1.o"), b"fhs-x86-crt1").expect("fhs x86 crt1.o");
@@ -496,6 +514,9 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         fs::write(fhs_lib_x86.join("libc.so.6"), b"fhs-x86-libc6").expect("fhs x86 libc.so.6");
         fs::write(fhs_lib_x86.join("ld-linux-x86-64.so.2"), b"fhs-x86-ldso").expect("fhs x86 ldso");
         fs::write(fhs_gcc_x86_14.join("crtbeginS.o"), b"x86-gcc14-crtbeginS").expect("x86 gcc14 crtbeginS");
+        fs::write(fhs_gcc_x86_14.join("crtendS.o"), b"x86-gcc14-crtendS").expect("x86 gcc14 crtendS");
+        fs::write(fhs_gcc_x86_14.join("libgcc.a"), b"x86-gcc14-libgcc").expect("x86 gcc14 libgcc");
+        fs::write(fhs_gcc_x86_14.join("libgcc_s.so"), b"x86-gcc14-libgcc_s").expect("x86 gcc14 libgcc_s");
         fs::write(fhs_gcc_x86_14.join("libstdc++.so"), b"x86-gcc14-libstdcxx").expect("x86 gcc14 libstdc++");
 
         let fhs_s = fhs_full.to_str().expect("utf8 fhs");

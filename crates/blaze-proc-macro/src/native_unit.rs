@@ -7,7 +7,9 @@
 //! nothing kept here: the `Script` task's record is the cache, D115). A native failure is a
 //! typed error: it is never tried again as wasm (rule 3), and a wasm failure never native.
 
-use std::{path::Path, time::Duration};
+use std::{env::var_os, fs::{DirBuilder, symlink_metadata}, io::ErrorKind, path::Path, time::Duration};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, symlink as unix_symlink};
 
 use blaze_build_script::{
     env::{DepMetadata, Given, PackageFacts},
@@ -397,11 +399,98 @@ impl Drop for RunWorkGuard<'_, '_> {
     }
 }
 
+static NEXT_PRIVATE_CFG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Ensures `path` exists as a private mode-`0700` leaf directory (creating missing ancestor
+/// directories first, never calling `remove_dir_all` on an existing path).
+fn ensure_private_parent_dir(path: &str) -> Result<(), ()> {
+    if let Some(parent) = Path::new(path).parent() {
+        let mut parents = DirBuilder::new();
+        parents.recursive(true);
+        parents.create(parent).map_err(|_| ())?;
+    }
+    let mut leaf = DirBuilder::new();
+    leaf.recursive(false);
+    #[cfg(unix)]
+    leaf.mode(0o700);
+    match leaf.create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(()),
+    }
+}
+
+/// Atomically creates a private mode-`0700` staging directory `<base>/<rel>` under the first
+/// trusted user-owned whitespace-free candidate in `candidates` (`(base, create_leaf_if_missing)`).
+/// Never touches shared `/tmp`, never probes `exists()` or removes an existing directory before
+/// creation, and returns a typed error when no private whitespace-free parent is available.
+fn create_private_cfg_dir_in<'a>(
+    candidates: &[(&str, bool)],
+    tag: &str,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, AString<'a>), AString<'a>> {
+    for &(base, create_leaf) in candidates {
+        if base.is_empty() || !base.starts_with('/') || base.bytes().any(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if create_leaf && ensure_private_parent_dir(base).is_err() {
+            continue;
+        }
+        let Ok(meta) = symlink_metadata(base) else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        if (meta.mode() & 0o077) != 0 {
+            continue;
+        }
+        for attempt in 0u32..64 {
+            let seq = NEXT_PRIVATE_CFG_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let rel = blaze_own::format_in!(alloc, "{tag}-{seq}-{attempt}");
+            let full = blaze_own::format_in!(alloc, "{base}/{}", rel.as_str());
+            let mut builder = DirBuilder::new();
+            builder.recursive(false);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(full.as_str()) {
+                Ok(()) => return Ok((OwnString::from_str_in(base, alloc), rel)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    Err(OwnString::from_str_in(
+        "no whitespace-free private user-owned directory ($XDG_RUNTIME_DIR or $HOME/.blaze/v2/cfg-tmp) is available for Linux clang.cfg staging",
+        alloc,
+    ))
+}
+
+/// Atomically creates a private mode-`0700` whitespace-free directory under `$XDG_RUNTIME_DIR` or
+/// `$HOME/.blaze/v2/cfg-tmp` (never shared `/tmp`) for staging Linux `clang.cfg` when the command
+/// work directory contains ASCII whitespace.
+pub(crate) fn create_private_cfg_dir<'a>(tag: &str, alloc: Alloc<'a>) -> Result<(AString<'a>, AString<'a>), AString<'a>> {
+    let xdg = var_os("XDG_RUNTIME_DIR")
+        .and_then(|v| v.to_str().map(|s| OwnString::from_str_in(s.trim_end_matches('/'), alloc)));
+    let home_cfg = var_os("HOME")
+        .and_then(|v| v.to_str().map(|s| OwnString::from_str_in(s.trim_end_matches('/'), alloc)))
+        .filter(|h| !h.is_empty() && h.as_str().starts_with('/') && !h.as_str().bytes().any(|b| b.is_ascii_whitespace()))
+        .map(|h| blaze_own::format_in!(alloc, "{}/.blaze/v2/cfg-tmp", h.as_str()));
+    let mut candidates: AVec<'a, (&str, bool)> = Vec::new_in(alloc);
+    if let Some(dir) = xdg.as_deref() {
+        candidates.push((dir, false));
+    }
+    if let Some(dir) = home_cfg.as_deref() {
+        candidates.push((dir, true));
+    }
+    create_private_cfg_dir_in(candidates.as_slice(), tag, alloc)
+}
+
 /// Stages a Linux `clang.cfg` (and optional `ld.lld` symlink when the shelf only has `bin/lld`)
 /// at a whitespace-free path for `CCC_OVERRIDE_OPTIONS` (`--config=<path>` splits on ASCII
 /// whitespace in LLVM's `applyOverrideOptions`). When `<work>/cfg/<run_key>` has no whitespace,
 /// stages directly under `work`; when `work` contains whitespace (e.g. `/home/Build User/.blaze`),
-/// stages under a private whitespace-free temp directory cleaned up on drop via `work_guard`.
+/// atomically creates a private mode-`0700` directory under `$XDG_RUNTIME_DIR` or
+/// `$HOME/.blaze/v2/cfg-tmp` (never shared `/tmp`) cleaned up on drop via `work_guard`.
 #[allow(clippy::too_many_arguments)]
 fn stage_linux_clang_cfg<'a>(
     native: &NativeSetting<'_>,
@@ -415,10 +504,7 @@ fn stage_linux_clang_cfg<'a>(
 ) -> Result<AString<'a>, NativeUnitError> {
     let default_rel = blaze_own::format_in!(alloc, "cfg/{run_key}");
     let default_dir = blaze_own::format_in!(alloc, "{}/{}", native.work, default_rel.as_str());
-    let (stage_base, stage_rel): (AString<'a>, AString<'a>) = if default_dir.as_str().bytes().any(|b| b.is_ascii_whitespace()) {
-        // Derive a whitespace-free per-command discriminator from the command's jobserver fifo
-        // filename (which embeds the command PID) + `run_key` so concurrent commands never collide
-        // without ambient `std::env` or `std::process::id` reads.
+    let (stage_base, stage_rel, cfg_dir): (AString<'a>, AString<'a>, AString<'a>) = if default_dir.as_str().bytes().any(|b| b.is_ascii_whitespace()) {
         let fifo_leaf = native
             .jobs
             .fifo()
@@ -427,15 +513,20 @@ fn stage_linux_clang_cfg<'a>(
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'))
             .unwrap_or("run");
         let short_key = run_key.get(..16).unwrap_or(run_key);
-        let rel = blaze_own::format_in!(alloc, "blaze-clang-cfg-{fifo_leaf}-{short_key}");
-        let base = OwnString::from_str_in("/tmp", alloc);
+        let tag = blaze_own::format_in!(alloc, "blaze-clang-cfg-{fifo_leaf}-{short_key}");
+        let (base, rel) = create_private_cfg_dir(tag.as_str(), alloc).map_err(|why| NativeUnitError::Files {
+            package: pkg_label.to_owned(),
+            folder: default_dir.as_str().to_owned(),
+            why: why.as_str().to_owned(),
+        })?;
         work_guard.push_external_dir(OwnString::from_str_in(base.as_str(), alloc), OwnString::from_str_in(rel.as_str(), alloc));
-        (base, rel)
+        let full = blaze_own::format_in!(alloc, "{}/{}", base.as_str(), rel.as_str());
+        (base, rel, full)
     } else {
         work_guard.push_dir(OwnString::from_str_in(default_rel.as_str(), alloc));
-        (OwnString::from_str_in(native.work, alloc), default_rel)
+        let created = fresh_folder(native.work, default_rel.as_str(), &[], pkg_label, alloc)?;
+        (OwnString::from_str_in(native.work, alloc), default_rel, OwnString::from_str_in(&created, alloc))
     };
-    let cfg_dir = fresh_folder(stage_base.as_str(), stage_rel.as_str(), &[], pkg_label, alloc)?;
     let failed = |why: AString<'a>| NativeUnitError::Files {
         package: pkg_label.to_owned(),
         folder: cfg_dir.as_str().to_owned(),
@@ -447,9 +538,9 @@ fn stage_linux_clang_cfg<'a>(
             Some(shelf_ld)
         } else {
             let shelf_lld = blaze_own::format_in!(alloc, "{}/bin/lld", native.shelf);
-            let staged_ld = blaze_own::format_in!(alloc, "{cfg_dir}/ld.lld");
+            let staged_ld = blaze_own::format_in!(alloc, "{}/ld.lld", cfg_dir.as_str());
             #[cfg(unix)]
-            std::os::unix::fs::symlink(shelf_lld.as_str(), staged_ld.as_str())
+            unix_symlink(shelf_lld.as_str(), staged_ld.as_str())
                 .map_err(|e| failed(blaze_own::format_in!(alloc, "could not link ld.lld: {e}")))?;
             Some(staged_ld)
         }
@@ -467,7 +558,7 @@ fn stage_linux_clang_cfg<'a>(
         embed_runtime_paths,
     };
     let cfg_text = toolchain::format_linux_clang_cfg(native.sdk, link, shown_maps, shelf, alloc);
-    let cfg_path = blaze_own::format_in!(alloc, "{cfg_dir}/clang.cfg");
+    let cfg_path = blaze_own::format_in!(alloc, "{}/clang.cfg", cfg_dir.as_str());
     let cfg_rel_file = blaze_own::format_in!(alloc, "{}/clang.cfg", stage_rel.as_str());
     let (io, stage_root) = native_world(Path::new(stage_base.as_str())).map_err(|e| failed(blaze_own::format_in!(alloc, "{e}")))?;
     let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed(OwnString::from_str_in("its world stopped", alloc)))?;
@@ -1525,10 +1616,65 @@ mod tests {
             assert!(cfg_text.contains(native.shelf), "quoted shelf path with spaces must be preserved in clang.cfg: {cfg_text}");
             assert!(cfg_text.contains("\"--gcc-install-dir=/usr/lib/gcc/aarch64-linux-gnu/13\"\n"), "gcc_lib_dir must be written: {cfg_text}");
             staged_dir_path = std::path::Path::new(cfg_path.as_str()).parent().expect("parent").to_path_buf();
+            assert_ne!(
+                staged_dir_path.parent(),
+                Some(std::path::Path::new("/tmp")),
+                "fallback clang.cfg staging dir must NEVER be created directly under shared /tmp: {}",
+                staged_dir_path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let mode = std::fs::symlink_metadata(&staged_dir_path).expect("staged dir meta").mode() & 0o777;
+                assert_eq!(mode, 0o700, "fallback clang.cfg staging dir must be mode 0700, got {mode:#o}");
+            }
             assert!(staged_dir_path.join("ld.lld").exists(), "ld.lld symlink staged beside clang.cfg");
         }
         assert!(!staged_dir_path.exists(), "RunWorkGuard drop must remove external clang.cfg staging dir");
         jobs.end().expect("end jobs");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_private_cfg_dir_in_enforces_0700_atomic_creation_and_refuses_shared_or_missing_parents() {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        let alloc = blaze_own::testing::heap().alloc();
+        let root = std::env::temp_dir().join(format!("blaze-private-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shared_dir = root.join("world-writable");
+        let private_dir = root.join("private-0700");
+        std::fs::create_dir_all(&shared_dir).expect("shared dir");
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).expect("0755");
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(false).mode(0o700);
+        b.create(&private_dir).expect("private 0700 dir");
+
+        let shared_s = shared_dir.to_str().expect("utf8");
+        let private_s = private_dir.to_str().expect("utf8");
+
+        // 1. Non-private (0o755) parent and whitespace parent are skipped; private 0o700 succeeds.
+        let (base, rel) = super::create_private_cfg_dir_in(
+            &[("/tmp", false), (shared_s, false), ("/path with spaces", false), (private_s, false)],
+            "blaze-test-cfg",
+            alloc,
+        )
+        .expect("private 0700 parent must succeed");
+        assert_eq!(base.as_str(), private_s);
+        let created = private_dir.join(rel.as_str());
+        assert_eq!(std::fs::symlink_metadata(&created).expect("meta").mode() & 0o777, 0o700);
+
+        // 2. Subsequent call creates a distinct atomic dir without touching the earlier one.
+        std::fs::write(created.join("sentinel"), b"keep").expect("sentinel");
+        let (base2, rel2) = super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", alloc).expect("second dir");
+        assert_eq!(base2.as_str(), private_s);
+        assert_ne!(rel.as_str(), rel2.as_str());
+        assert_eq!(std::fs::read(created.join("sentinel")).expect("sentinel intact"), b"keep");
+
+        // 3. When only shared/world-writable or whitespace paths are offered, refuses loudly.
+        let err = super::create_private_cfg_dir_in(&[("/tmp", false), (shared_s, false), ("/has space", false)], "blaze-test-cfg", alloc)
+            .expect_err("must refuse when no private whitespace-free parent exists");
+        assert!(err.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", err.as_str());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

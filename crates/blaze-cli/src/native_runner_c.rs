@@ -548,6 +548,10 @@ pub(crate) fn built_for<'s, 'm: 's>(
             name: "a Linux host libc rpath root",
         });
     }
+    let mut sdk_extra_reads: AVec<'_, &str> = Vec::with_capacity_in(setup.setting.sdk_extra_reads.len(), alloc);
+    for path in setup.setting.sdk_extra_reads.iter() {
+        sdk_extra_reads.push(path.as_str());
+    }
     let setting = CTasksSetting {
         clang: setup.clang.as_str(),
         shelf: Laid { guest: GUEST_SHELF, host: setup_shelf, digest: setup.compiler, name: "the pinned clang's shelf" },
@@ -557,6 +561,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         sdk_gcc_lib,
         sdk_dynamic_linker: setup.setting.sdk_dynamic_linker.as_deref(),
         sdk_rpaths: sdk_rpaths.as_slice(),
+        sdk_extra_reads: sdk_extra_reads.as_slice(),
         sysroot: setup.sysroot,
         work: setup.setting.work.as_str(),
         area: setup.area.as_str(),
