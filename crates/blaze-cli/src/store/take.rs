@@ -1380,6 +1380,21 @@ mod pipeline_tests {
             }
         }
 
+        /// `LATE_MAP` (blaze-cas core/probe.rs `ask_map`: a map asked past the grace of the
+        /// open) as `take_from` returns it: `map_existing` -> `PlaceError::Lent` ->
+        /// `LentError::Store { why: StoreError::Lost }`. Matched by variant, so the error is
+        /// consumed and any other refusal fails the control by name.
+        #[track_caller]
+        fn assert_late_map(err: super::TakeError) {
+            match err {
+                super::TakeError::Place(super::PlaceError::Lent(blaze_cas::plain::LentError::Store {
+                    why: super::StoreError::Lost { what, .. },
+                    ..
+                })) => assert!(what.contains("more than the grace period after the open"), "expected LATE_MAP, got: {what}"),
+                other => panic!("expected LATE_MAP (TakeError::Place(Lent(Store(Lost)))), got: {other}"),
+            }
+        }
+
         let past_grace = Duration::from_nanos(GRACE_NS + 5_000_000_000);
         let pub_key = Signer::from_seed(&SEED).public();
         let world = world(91);
@@ -1410,12 +1425,10 @@ mod pipeline_tests {
                 delay: past_grace,
                 mapped_at_prefix: None,
             };
-            let err = take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE })
-                .err()
-                .expect("planted map_after_prefix must fail with LATE_MAP when prefix exceeds GRACE_NS");
+            // The planted map_after_prefix must fail with LATE_MAP when the prefix exceeds GRACE_NS.
+            let err = bstd::test::expect_err(take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }));
             assert_eq!(origin.mapped_at_prefix, Some((0, 1)), "planted control left segment unmapped during prefix read");
-            let msg = format!("{err}");
-            assert!(msg.contains("more than the grace period after the open"), "expected LATE_MAP, got: {msg}");
+            assert_late_map(err);
         }
 
         // Positive: mapping before `Object::Prefix` maps existing segments inside `GRACE_NS` and succeeds.
@@ -1465,13 +1478,11 @@ mod pipeline_tests {
                 delay: past_grace,
                 mapped_at_prefix: None,
             };
-            let err = take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE })
-                .err()
-                .expect("planted map_after_prefix on rooted upgrade must fail with LATE_MAP");
+            // The planted map_after_prefix on a rooted upgrade must fail with LATE_MAP.
+            let err = bstd::test::expect_err(take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }));
             let (mapped_at_prefix, named_at_prefix) = origin.mapped_at_prefix.expect("prefix was fetched");
             assert!(mapped_at_prefix < named_at_prefix, "planted control left segment(s) unmapped at prefix fetch ({mapped_at_prefix}/{named_at_prefix})");
-            let msg = format!("{err}");
-            assert!(msg.contains("more than the grace period after the open"), "expected LATE_MAP, got: {msg}");
+            assert_late_map(err);
         }
 
         // Positive on rooted generation upgrade:

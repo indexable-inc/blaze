@@ -2776,6 +2776,15 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
     assert_eq!(s5.entered, 0, "0 tasks entered when certifying filtered VIEW error");
 }
 
+/// The words of a planted control's error, the error taken by value and ended with them. The
+/// `LATE_MAP` controls below assert on its words (blaze-cas core/probe.rs `LATE_MAP`, which
+/// names `Driven::map_all`): it reaches `engine_check::check` through more than one wrapping (a
+/// pool task's first `put`, a `Store::map_all` past the certificate), so it is read by what it
+/// says rather than matched by one nesting of variants.
+fn words_of(error: impl core::fmt::Display) -> std::string::String {
+    error.to_string()
+}
+
 /// Cold `blaze check` (`last.is_none()`, e.g. `--fresh` or a new checkout sharing an existing
 /// home store with committed segments) MUST call `Store::map_all` past the certificate fast paths
 /// BEFORE `layout`/`plan`/pool tasks run:
@@ -2843,10 +2852,8 @@ fn cold_check_maps_all_segments_before_slow_plan_past_grace() {
     let planted_fresh = engine_check::with_plan_delay_before_layout(past_grace, || {
         engine_check::with_skip_map_all_before_plan(|| run_check_result(WS, true))
     });
-    let err_msg = planted_fresh
-        .err()
-        .expect("planted control without Store::map_all must fail with LATE_MAP past GRACE_NS")
-        .to_string();
+    // The planted control without Store::map_all must fail with LATE_MAP past GRACE_NS.
+    let err_msg = words_of(bstd::test::expect_err(planted_fresh));
     assert!(
         err_msg.contains("more than the grace period after the open"),
         "expected LATE_MAP grace-period error, got: {err_msg}"
@@ -2904,7 +2911,7 @@ fn cold_check_maps_all_segments_before_slow_plan_past_grace() {
         engine_check::with_skip_map_all_before_plan(|| run_check_result(WS, false))
     });
     let cold_err_msg = match planted_cold_non_fresh {
-        Err(err) => err.to_string(),
+        Err(err) => words_of(err),
         Ok((_, checked)) => panic!(
             "planted control on non-fresh cold check must fail with LATE_MAP past GRACE_NS (got Ok: certified={}, from_last={}, entered={}, store_segments={:?})",
             checked.certified, checked.from_last, checked.entered, checked.store_segments,
@@ -3069,7 +3076,7 @@ fn stale_stored_answer_slow_sweep_past_grace_maps_all_before_sweep() {
         engine_check::with_skip_map_all_before_sweep(|| run_check_result(WS))
     });
     let err_msg = match planted {
-        Err(err) => err.to_string(),
+        Err(err) => words_of(err),
         Ok((_, checked)) => panic!(
             "planted control without pre-sweep Store::map_all must fail with LATE_MAP past GRACE_NS (got Ok: certified={}, from_last={}, entered={}, store_segments={:?})",
             checked.certified, checked.from_last, checked.entered, checked.store_segments,

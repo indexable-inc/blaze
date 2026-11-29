@@ -223,7 +223,13 @@ fn a_set_signed_by_a_key_blaze_does_not_carry_is_refused_with_no_key_named() {
 }
 
 fn harness(what: &str, error: impl core::fmt::Display) -> Broke {
-    Broke::Harness(format!("{what}: {error}"))
+    Broke::Harness(said(what, error))
+}
+
+/// `what: error` as text, the error taken by value and ended with it: the words a harness
+/// failure is told in, where it is kept before it can be returned (an `Origin`'s `fault_err`).
+fn said(what: &str, error: impl core::fmt::Display) -> std::string::String {
+    format!("{what}: {error}")
 }
 
 /// Forge a `BZS1` wire object for `raw_segment` with one payload byte flipped while preserving
@@ -360,20 +366,20 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
                     let mut p2 = PlainPlace::new(&lent2, false);
                     let conc_key = Key(ContentId([0xC2; 32]));
                     if let Err(e) = p2.put(conc_key, false, b"concurrent writer record") {
-                        self.fault_err = Some(format!("concurrent put: {e}"));
+                        self.fault_err = Some(said("concurrent put", e));
                     } else if let Err(e) = p2.pin("test.concurrent.live", &[conc_key]) {
-                        self.fault_err = Some(format!("concurrent pin: {e}"));
+                        self.fault_err = Some(said("concurrent pin", e));
                     } else {
                         lent2.release_lease();
                         if let Err(e) = p2.commit() {
-                            self.fault_err = Some(format!("concurrent commit: {e}"));
+                            self.fault_err = Some(said("concurrent commit", e));
                         } else if let Err(e) = lent2.compact_foreground(8) {
-                            self.fault_err = Some(format!("concurrent compact 1: {e}"));
+                            self.fault_err = Some(said("concurrent compact 1", e));
                         } else {
                             if self.io.with_sim(|sim| sim.advance(Duration::from_nanos(GRACE_NS + 5_000_000_000))).is_none() {
                                 self.fault_err = Some(format!("the world is not simulated: the grace window cannot be advanced"));
                             } else if let Err(e) = lent2.compact_foreground(8) {
-                                self.fault_err = Some(format!("concurrent compact 2: {e}"));
+                                self.fault_err = Some(said("concurrent compact 2", e));
                             }
                         }
                     }
@@ -469,12 +475,18 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
             TakePlant { root_each_segment, stop_after: stop, map_after_prefix, ..TakePlant::NONE },
         );
         if let Some(fault) = origin.fault_err {
-            return Err(Broke::Harness(fault));
+            // The harness broke; the take's own error, when it has one, is told with it.
+            return Err(match outcome {
+                Ok(_) => Broke::Harness(fault),
+                Err(why) => harness(&fault, why),
+            });
         }
         match outcome {
             Ok(_) => {}
             Err(why) if !fail_syncs && stop.is_none() => {
-                return Err(Broke::Oracle(format!("interleaved take failed without crash or sync fault: {why}")));
+                let finding = format!("interleaved take failed without crash or sync fault: {why}");
+                bstd::error::ignored(why, TestIgnore::InOracleText);
+                return Err(Broke::Oracle(finding));
             }
             // A failed sync or drawn stop halts the take where it is, as the crash does: either
             // outcome is this case's, and the oracle below reads the store, not the answer.
