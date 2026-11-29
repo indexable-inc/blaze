@@ -12,25 +12,25 @@ execution at the hardware's floor.
   costs, never typing effort: hidden state, a mistake no type or check catches, text a later session
   must reload. Choose the explicit, typed, locally checkable form, even at several times the length.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** one content-addressed record per
-  item, written once and read in place (the page cache is the only cache); stateless commands with
-  optional expiry helper; forward wake without an in-memory dependency graph; JIT on first call plus
-  persisted PGO (the `build` default); fetched `std` records off unless chosen; a home upgrade runs
-  no migration.
-- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS and Linux, bare-metal and
-  unikernel VMs; the commands `check`, `build`, `run`, `test`. The end state (new code now, the rest
-  as `tools/ratchets/` fall): EVERY crate is `#![no_std]` and sans-IO on `bstd` with a named
-  `Alloc`. **Not now:** `blaze watch`/build-on-save, Windows, Buck/Bazel, remote runs.
-- **Autonomy:** Make uncontested improvements without asking. Stop only for a tradeoff the owner
-  would contest or a change of direction that cannot be undone. Choose the design that is best in
-  the long run, as if time were unlimited, even when it is unlike anything you have seen. When
-  comparing options, show each one's relative effort as a unitless bar (`[████████░░]`).
-- **Before work:** Read `.agents/skills/must_read_blaze/SKILL.md` before Rust/Cargo work. Log
-  missing features and stricter-check wins in `agents/feature-requests.md`. Use subagents by default
-  so the coordinator stays free. Stop and ask for full permissions if a sandbox blocks a tool. Play
-  `afplay /System/Library/Sounds/Glass.aiff` right after responding.
-- **Docs & skills:** [docs/contributing.md](docs/contributing.md), [docs/README.md](docs/README.md)
-  and `.agents/skills/`. Load the matching skill before work in its domain, and `authoring-prompts`
-  before editing a rule, skill or brief.
+  item, written once and read in place (page cache is the only cache); stateless commands + optional
+  expiry helper; forward wake without an in-memory dep graph; JIT on first call + persisted PGO
+  (`build` default); fetched `std` off unless chosen; no home migration.
+- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal and
+  unikernel VMs; commands `check`, `build`, `run`, `test`. End state (new code now, rest as
+  `tools/ratchets/` fall): EVERY crate `#![no_std]` sans-IO on `bstd` with named `Alloc`. **Not
+  now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
+- **Autonomy:** Make uncontested improvements without asking; stop only for a contested tradeoff or
+  irreversible direction change. Pick the best long-run design even if novel. Show relative effort
+  as a unitless bar (`[████████░░]`).
+- **Responses:** Lead with the direct answer and clear time expectations (now vs. future); stay
+  high-level and precise, build a clear mental model, skip unasked plumbing (paths, branches, task
+  IDs), and use visuals only to support real prose. Play `afplay /System/Library/Sounds/Glass.aiff`
+  right after responding.
+- **Before work:** Read `.agents/skills/must_read_blaze/SKILL.md` before Rust/Cargo work; log
+  missing primitives/strictness wins in `agents/feature-requests.md`; use subagents by default; stop
+  and ask for permissions if sandbox-blocked. Docs/skills:
+  [docs/contributing.md](docs/contributing.md), [docs/README.md](docs/README.md), `.agents/skills/`
+  (`authoring-prompts` before editing rules/skills/briefs).
 - ✨ **Core gap (build scripts & proc macros):** `MacroModule` (`macros.rs`/`script_modules.rs`)
   compiles proc-macro crates and pure-Rust `build.rs` itself on a cache miss (`blaze-lir → wasm64`,
   `wasm64_compile.rs`); a Tier-2 (native) build script still fails `CrateScope` and blocks every
