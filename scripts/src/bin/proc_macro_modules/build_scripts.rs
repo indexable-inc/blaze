@@ -190,8 +190,13 @@ impl Native {
     /// and the complete SDK/sysroot identity (on macOS `SDKSettings.json`; on Linux the full
     /// `ResolvedLinuxSysroot` content digest covering every granted header, libc/CRT/GCC runtime
     /// library, dynamic linker, and rpath, plus canonical embedded runtime linker paths when
-    /// NixOS split runtime paths are embedded in `script.bin`).
-    fn identity(&self, linux: Option<&blaze_proc_macro::native_setting::ResolvedLinuxSysroot<'_>>) -> Result<String, Failure> {
+    /// NixOS split runtime paths are embedded in `script.bin`, and the resolved ELF runtime
+    /// library closure digest for the host toolchain binaries mounted in `bwrap`).
+    fn identity(
+        &self,
+        linux: Option<&blaze_proc_macro::native_setting::ResolvedLinuxSysroot<'_>>,
+        elf_runtime_digest: Option<&str>,
+    ) -> Result<String, Failure> {
         if HOST.is_empty() {
             return Err(Failure::NoSandbox { why: "unsupported host platform for native build scripts".to_owned() });
         }
@@ -204,6 +209,10 @@ impl Native {
             let resolved = linux.ok_or_else(|| Failure::Manifest {
                 path: self.sdk.clone(),
                 why: "missing resolved Linux sysroot for native identity".to_owned(),
+            })?;
+            let runtime_digest = elf_runtime_digest.ok_or_else(|| Failure::Manifest {
+                path: self.sdk.clone(),
+                why: "missing resolved ELF runtime closure digest for Linux native identity".to_owned(),
             })?;
             let mut link_inputs = String::new();
             if self.lib_dir.is_some() {
@@ -224,7 +233,7 @@ impl Native {
                 }
             }
             Ok(format!(
-                "target {HOST}\nlinker clang {digest}\nsdk linux-host {}\nsdk link-paths {}\n",
+                "target {HOST}\nlinker clang {digest}\nsdk linux-host {}\nsdk link-paths {}\nelf runtime-closure {runtime_digest}\n",
                 resolved.sdk_version.as_str(),
                 sha256(link_inputs.as_bytes()),
             ))
@@ -583,9 +592,34 @@ impl Plan<'_> {
             Some(native) if cfg!(target_os = "linux") => Some(native.resolve_linux(alloc)?),
             _ => None,
         };
+        let linux_elf_closure: Option<(Vec<PathBuf>, String)> = match native {
+            Some(native) if cfg!(target_os = "linux") => {
+                let executables: Vec<PathBuf> = [
+                    PathBuf::from(self.tool.cargo()),
+                    self.tool.sysroot.join("bin/rustc"),
+                    native.clang.join("bin/clang"),
+                    native.clang.join("bin/clang++"),
+                    native.clang.join("bin/lld"),
+                ]
+                .into_iter()
+                .filter(|p| p.exists())
+                .collect();
+                let exec_refs: Vec<&Path> = executables.iter().map(PathBuf::as_path).collect();
+                let runtime_reads = collect_elf_runtime_reads(&exec_refs).map_err(|why| Failure::NoSandbox { why })?;
+                let digest = elf_runtime_closure_digest(&runtime_reads)?;
+                Some((runtime_reads, digest))
+            }
+            _ => None,
+        };
         let (header, runner) = match native {
             None => ("blaze build-script module wasm32 5", format!("shim {shim_digest}\npatches {rt_digest}\n")),
-            Some(native) => ("blaze build-script module 3", native.identity(linux_sysroot.as_ref())?),
+            Some(native) => (
+                "blaze build-script module 3",
+                native.identity(
+                    linux_sysroot.as_ref(),
+                    linux_elf_closure.as_ref().map(|(_, d)| d.as_str()),
+                )?,
+            ),
         };
         let identity = format!(
             "{header}\nname {}\nversion {}\n{}\ndeps {}\nfeatures {}\ntoolchain {}\n{runner}builder bootstrap\n",
@@ -754,21 +788,13 @@ impl Plan<'_> {
                     if let Some((cfg_dir, _)) = linux_override.as_ref() {
                         reads.push(cfg_dir.clone());
                     }
-                    let executables: Vec<PathBuf> = [
-                        PathBuf::from(self.tool.cargo()),
-                        self.tool.sysroot.join("bin/rustc"),
-                        native.clang.join("bin/clang"),
-                        native.clang.join("bin/clang++"),
-                        native.clang.join("bin/lld"),
-                    ]
-                    .into_iter()
-                    .filter(|p| p.exists())
-                    .collect();
+                    if let Some((elf_reads, _)) = linux_elf_closure.as_ref() {
+                        reads.extend(elf_reads.iter().cloned());
+                    }
                     let read_refs: Vec<&Path> = reads.iter().map(PathBuf::as_path).collect();
-                    let exec_refs: Vec<&Path> = executables.iter().map(PathBuf::as_path).collect();
                     native_sandboxed_linux(
                         argv.clone(),
-                        &LinuxSandboxSpec { reads: &read_refs, writes: &writes, executables: &exec_refs },
+                        &LinuxSandboxSpec { reads: &read_refs, writes: &writes, executables: &[] },
                         &self.path,
                     )
                 } else {
@@ -1033,10 +1059,51 @@ struct Elf64Deps {
     runpaths: Vec<PathBuf>,
 }
 
+/// Glibc dynamic string token (`$PLATFORM`, `$LIB`) replacements for `host`.
+/// On Linux multiarch hosts (`Debian`/`Ubuntu`), `$LIB` expands to `lib/<arch>-linux-gnu`, while
+/// on FHS/NixOS hosts it expands to `lib64` or `lib`; we expand `$LIB` across the host-arch
+/// candidates so every resolved `.so` file is found without binding whole directories.
+fn elf_dst_tokens(host: &str) -> (&'static str, &'static [&'static str]) {
+    if host.starts_with("aarch64-") {
+        ("aarch64", &["lib/aarch64-linux-gnu", "lib64", "lib"])
+    } else if host.starts_with("x86_64-") {
+        ("x86_64", &["lib/x86_64-linux-gnu", "lib64", "lib"])
+    } else {
+        ("", &["lib64", "lib"])
+    }
+}
+
+/// Expands glibc ELF dynamic string tokens (`$ORIGIN`/`${ORIGIN}`, `$PLATFORM`/`${PLATFORM}`,
+/// `$LIB`/`${LIB}`) in `raw` for `origin` and `host`, pushing every resulting absolute path.
+fn expand_elf_dst(raw: &str, origin: &str, host: &str, dst: &mut Vec<PathBuf>) {
+    let (platform, libs) = elf_dst_tokens(host);
+    let base = raw
+        .replace("$ORIGIN", origin)
+        .replace("${ORIGIN}", origin)
+        .replace("$PLATFORM", platform)
+        .replace("${PLATFORM}", platform);
+    if base.contains("$LIB") || base.contains("${LIB}") {
+        for lib in libs {
+            let expanded = base.replace("$LIB", lib).replace("${LIB}", lib);
+            if expanded.starts_with('/') {
+                let p = PathBuf::from(expanded);
+                if !dst.contains(&p) {
+                    dst.push(p);
+                }
+            }
+        }
+    } else if base.starts_with('/') {
+        let p = PathBuf::from(base);
+        if !dst.contains(&p) {
+            dst.push(p);
+        }
+    }
+}
+
 /// Parses ELF64 little-endian `PT_INTERP`, `DT_NEEDED`, `DT_RPATH`, and `DT_RUNPATH` entries from
 /// `path` so the Linux `bwrap` sandbox mounts ONLY the exact resolved shared-library closure of
 /// `cargo`, `rustc`, `clang`, and `lld` (never `/`, `$HOME`, or whole RPATH directories).
-fn parse_elf64_deps(path: &Path) -> Elf64Deps {
+fn parse_elf64_deps(path: &Path, host: &str) -> Elf64Deps {
     let empty = || Elf64Deps { interp: None, needed: Vec::new(), rpaths: Vec::new(), runpaths: Vec::new() };
     let Ok(bytes) = std::fs::read(path) else {
         return empty();
@@ -1121,16 +1188,13 @@ fn parse_elf64_deps(path: &Path) -> Elf64Deps {
             }
         }
         let origin = path.parent().and_then(Path::to_str).unwrap_or("");
-        let mut expand_into = |offs: &[u64], dst: &mut Vec<PathBuf>| {
+        let expand_into = |offs: &[u64], dst: &mut Vec<PathBuf>| {
             for &roff in offs {
                 if let Ok(rel) = usize::try_from(roff)
                     && let Some(raw) = read_cstr(&bytes, str_off.saturating_add(rel))
                 {
                     for entry in raw.split(':').filter(|e| !e.is_empty()) {
-                        let expanded = entry.replace("$ORIGIN", origin).replace("${ORIGIN}", origin);
-                        if expanded.starts_with('/') {
-                            dst.push(PathBuf::from(expanded));
-                        }
+                        expand_elf_dst(entry, origin, host, dst);
                     }
                 }
             }
@@ -1166,15 +1230,22 @@ fn linux_clang_cfg_ro_dir(work: &Path, key: &str) -> PathBuf {
     }
 }
 
+const MAX_ELF_RUNTIME_STATES: usize = 2048;
+
 /// Collects the bounded transitive ELF runtime shared-library read paths needed by `executables`
 /// inside a `--tmpfs /` Linux `bwrap` sandbox (without binding `/`, `$HOME`, whole RPATH dirs,
-/// or unkeyed host `/etc/*` config files).
-fn collect_elf_runtime_reads(executables: &[&Path]) -> Vec<PathBuf> {
-    collect_elf_runtime_reads_with_dirs(executables, elf_fhs_search_dirs(HOST))
+/// or unkeyed host `/etc/*` config files). Refuses loudly if the closure exceeds
+/// [`MAX_ELF_RUNTIME_STATES`] instead of truncating it silently.
+fn collect_elf_runtime_reads(executables: &[&Path]) -> Result<Vec<PathBuf>, String> {
+    collect_elf_runtime_reads_with_limit(executables, elf_fhs_search_dirs(HOST), HOST, MAX_ELF_RUNTIME_STATES)
 }
 
-fn collect_elf_runtime_reads_with_dirs(executables: &[&Path], fhs_dirs: &[&str]) -> Vec<PathBuf> {
-    const MAX_FILES: usize = 256;
+fn collect_elf_runtime_reads_with_limit(
+    executables: &[&Path],
+    fhs_dirs: &[&str],
+    host: &str,
+    max_states: usize,
+) -> Result<Vec<PathBuf>, String> {
     let mut queue: Vec<(PathBuf, Vec<PathBuf>)> = executables.iter().map(|p| ((*p).to_path_buf(), Vec::new())).collect();
     let mut visited: std::collections::BTreeSet<(PathBuf, Vec<PathBuf>)> = std::collections::BTreeSet::new();
     let mut grants: Vec<PathBuf> = Vec::new();
@@ -1208,14 +1279,19 @@ fn collect_elf_runtime_reads_with_dirs(executables: &[&Path], fhs_dirs: &[&str])
         }
     };
     while let Some((cur, inherited_rpaths)) = queue.pop() {
-        if visited.len() >= MAX_FILES {
-            break;
-        }
         let key = std::fs::canonicalize(&cur).unwrap_or_else(|_| cur.clone());
-        if !visited.insert((key.clone(), inherited_rpaths.clone())) {
+        let state = (key.clone(), inherited_rpaths.clone());
+        if visited.contains(&state) {
             continue;
         }
-        let deps = parse_elf64_deps(&key);
+        if visited.len() >= max_states {
+            return Err(format!(
+                "ELF runtime library closure exceeded {max_states} states at `{}`; refusing partial bwrap grant",
+                key.display()
+            ));
+        }
+        visited.insert(state);
+        let deps = parse_elf64_deps(&key, host);
         if let Some(loader) = deps.interp {
             push_file_grant(&loader);
             queue.push((loader, Vec::new()));
@@ -1260,32 +1336,69 @@ fn collect_elf_runtime_reads_with_dirs(executables: &[&Path], fhs_dirs: &[&str])
                 }
             }
         }
+        let origin = key.parent().and_then(Path::to_str).unwrap_or("");
         for soname in deps.needed {
-            let found = direct_dirs
-                .iter()
-                .map(|dir| dir.join(&soname))
-                .chain(fhs_dirs.iter().map(|dir| Path::new(dir).join(&soname)))
-                .find(|cand| cand.is_file());
+            let found = if soname.contains('/') {
+                let mut expanded = Vec::new();
+                expand_elf_dst(&soname, origin, host, &mut expanded);
+                expanded.into_iter().find(|cand| cand.is_file())
+            } else {
+                direct_dirs
+                    .iter()
+                    .map(|dir| dir.join(&soname))
+                    .chain(fhs_dirs.iter().map(|dir| Path::new(dir).join(&soname)))
+                    .find(|cand| cand.is_file())
+            };
             if let Some(lib_path) = found {
                 push_file_grant(&lib_path);
                 queue.push((lib_path, next_inherited.clone()));
             }
         }
     }
-    grants
+    Ok(grants)
+}
+
+/// Deterministic SHA-256 content digest over every resolved ELF runtime library file mounted into
+/// the Linux `bwrap` sandbox (sorted by canonical path, hashing canonical path + file contents) so
+/// any update to an ambient `DT_NEEDED` library invalidates `Native::identity` and module keys.
+fn elf_runtime_closure_digest(files: &[PathBuf]) -> Result<String, Failure> {
+    let mut unique: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for p in files {
+        if let Ok(real) = std::fs::canonicalize(p)
+            && real.is_file()
+        {
+            unique.insert(real);
+        }
+    }
+    let mut sha = blaze_sha256::Sha256::new();
+    sha.update(b"blaze-elf-runtime-closure-v1\0");
+    for path in unique {
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+        sha.update(&u64::try_from(path_bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        sha.update(path_bytes);
+        sha.update(b"\0");
+        let bytes = std::fs::read(&path).map_err(io(&path))?;
+        sha.update(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        sha.update(&bytes);
+        sha.update(b"\0");
+    }
+    Ok(format!("{}", blaze_hex::Hex(&sha.finish())))
 }
 
 /// Builds the scoped `bwrap` argument vector for `spec`: starts from an empty `--tmpfs /` root
-/// with `--unshare-pid` (before `--proc /proc`), `--unshare-net`, and `--die-with-parent`, binding
-/// ONLY the granted `reads` + ELF runtime closure read-only and ONLY `writes` read-write (NEVER
-/// `--ro-bind / /` and NEVER `$HOME`).
-fn build_linux_bwrap_args(bwrap: &Path, argv: Vec<OsString>, spec: &LinuxSandboxSpec<'_>) -> Vec<OsString> {
+/// with `--unshare-uts --hostname blaze`, `--unshare-pid` (before `--proc /proc`),
+/// `--unshare-net`, and `--die-with-parent`, binding ONLY the granted `reads` + ELF runtime
+/// closure read-only and ONLY `writes` read-write (NEVER `--ro-bind / /` and NEVER `$HOME`).
+fn build_linux_bwrap_args(bwrap: &Path, argv: Vec<OsString>, spec: &LinuxSandboxSpec<'_>) -> Result<Vec<OsString>, String> {
     let mut out: Vec<OsString> = vec![
         bwrap.as_os_str().to_owned(),
         "--tmpfs".into(),
         "/".into(),
         "--dev".into(),
         "/dev".into(),
+        "--unshare-uts".into(),
+        "--hostname".into(),
+        "blaze".into(),
         "--unshare-pid".into(),
         "--proc".into(),
         "/proc".into(),
@@ -1316,7 +1429,7 @@ fn build_linux_bwrap_args(bwrap: &Path, argv: Vec<OsString>, spec: &LinuxSandbox
     for &r in spec.reads {
         push_ro(r);
     }
-    for rt in collect_elf_runtime_reads(spec.executables) {
+    for rt in collect_elf_runtime_reads(spec.executables)? {
         push_ro(&rt);
     }
     let mut rw_seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
@@ -1331,7 +1444,7 @@ fn build_linux_bwrap_args(bwrap: &Path, argv: Vec<OsString>, spec: &LinuxSandbox
         }
     }
     out.extend(argv);
-    out
+    Ok(out)
 }
 
 /// The command that runs `argv` in a networkless, scoped Linux `bwrap` sandbox whose root is an
@@ -1347,7 +1460,7 @@ fn native_sandboxed_linux(argv: Vec<OsString>, spec: &LinuxSandboxSpec<'_>, path
     let Some(bwrap) = bwrap else {
         return Err("no bwrap at /usr/bin, /bin, /run/current-system/sw/bin, or PATH".to_owned());
     };
-    Ok(build_linux_bwrap_args(&bwrap, argv, spec))
+    build_linux_bwrap_args(&bwrap, argv, spec)
 }
 
 #[cfg(test)]
@@ -1356,7 +1469,8 @@ mod host_tests {
 
     use super::{
         HOST, LinuxSandboxSpec, Native, build_linux_bwrap_args, cargo_target_linker_env,
-        collect_elf_runtime_reads_with_dirs, elf_fhs_search_dirs, linux_clang_cfg_ro_dir,
+        collect_elf_runtime_reads_with_limit, elf_fhs_search_dirs, elf_runtime_closure_digest,
+        expand_elf_dst, linux_clang_cfg_ro_dir,
     };
 
     #[test]
@@ -1386,18 +1500,22 @@ mod host_tests {
             std::fs::create_dir_all(&sdk).expect("sdk dir");
             std::fs::write(sdk.join("SDKSettings.json"), br#"{"Version":"15.0"}"#).expect("SDKSettings.json");
             let native = Native { clang, sdk, lib_dir: None, dynamic_linker: None, rpaths: Vec::new() };
-            let id = native.identity(None).unwrap_or_else(|e| panic!("identity failed: {e}"));
+            let id = native.identity(None, None).unwrap_or_else(|e| panic!("identity failed: {e}"));
             assert!(id.starts_with(&format!("target {HOST}\nlinker clang 9b27cf263d711aa6\n")), "unexpected identity: {id}");
         } else {
             let lib_a = root.join("glibc-a/lib");
             let lib_b = root.join("glibc-b/lib");
+            let rt_so = root.join("rt/libz.so.1");
             std::fs::create_dir_all(sdk.join("include/sys")).expect("sdk include");
             std::fs::create_dir_all(&lib_a).expect("lib_a");
             std::fs::create_dir_all(&lib_b).expect("lib_b");
+            std::fs::create_dir_all(rt_so.parent().expect("rt parent")).expect("rt dir");
             std::fs::write(sdk.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("features.h");
             std::fs::write(sdk.join("include/sys/types.h"), b"typedef long off_t;\n").expect("types.h v1");
             std::fs::write(lib_a.join("crt1.o"), b"crt-v1").expect("crt-a");
             std::fs::write(lib_b.join("crt1.o"), b"crt-v1").expect("crt-b");
+            std::fs::write(&rt_so, b"libz-v1").expect("libz v1");
+            let rt_digest_v1 = elf_runtime_closure_digest(&[rt_so.clone()]).unwrap_or_else(|e| panic!("rt v1: {e}"));
 
             let native_a = Native {
                 clang: clang.clone(),
@@ -1407,21 +1525,21 @@ mod host_tests {
                 rpaths: Vec::new(),
             };
             let id_v1 = native_a
-                .identity(Some(&native_a.resolve_linux(alloc).unwrap_or_else(|e| panic!("resolve v1: {e}"))))
+                .identity(Some(&native_a.resolve_linux(alloc).unwrap_or_else(|e| panic!("resolve v1: {e}"))), Some(&rt_digest_v1))
                 .unwrap_or_else(|e| panic!("id v1: {e}"));
             assert!(id_v1.starts_with(&format!("target {HOST}\nlinker clang 9b27cf263d711aa6\nsdk linux-host ")), "{id_v1}");
 
             // 1. Editing a header other than `features.h` MUST move the module identity.
             std::fs::write(sdk.join("include/sys/types.h"), b"typedef long long off_t;\n").expect("types.h v2");
             let id_v2 = native_a
-                .identity(Some(&native_a.resolve_linux(alloc).unwrap_or_else(|e| panic!("resolve v2: {e}"))))
+                .identity(Some(&native_a.resolve_linux(alloc).unwrap_or_else(|e| panic!("resolve v2: {e}"))), Some(&rt_digest_v1))
                 .unwrap_or_else(|e| panic!("id v2: {e}"));
             assert_ne!(id_v1, id_v2, "editing non-features.h header must move module identity");
 
             // 2. Editing a libc runtime file (`crt1.o`) MUST move the module identity.
             std::fs::write(lib_a.join("crt1.o"), b"crt-v2").expect("crt-a v2");
             let id_v3 = native_a
-                .identity(Some(&native_a.resolve_linux(alloc).unwrap_or_else(|e| panic!("resolve v3: {e}"))))
+                .identity(Some(&native_a.resolve_linux(alloc).unwrap_or_else(|e| panic!("resolve v3: {e}"))), Some(&rt_digest_v1))
                 .unwrap_or_else(|e| panic!("id v3: {e}"));
             assert_ne!(id_v2, id_v3, "editing crt1.o must move module identity");
 
@@ -1430,9 +1548,19 @@ mod host_tests {
             std::fs::write(lib_b.join("crt1.o"), b"crt-v2").expect("crt-b v2");
             let native_b = Native { lib_dir: Some(lib_b), ..native_a };
             let id_v4 = native_b
-                .identity(Some(&native_b.resolve_linux(alloc).unwrap_or_else(|e| panic!("resolve v4: {e}"))))
+                .identity(Some(&native_b.resolve_linux(alloc).unwrap_or_else(|e| panic!("resolve v4: {e}"))), Some(&rt_digest_v1))
                 .unwrap_or_else(|e| panic!("id v4: {e}"));
             assert_ne!(id_v3, id_v4, "distinct embedded lib_dir path must move module identity");
+
+            // 4. Updating any resolved ELF runtime library (`libz.so.1`) MUST move the ELF runtime
+            //    closure digest and invalidate `Native::identity`.
+            std::fs::write(&rt_so, b"libz-v2").expect("libz v2");
+            let rt_digest_v2 = elf_runtime_closure_digest(&[rt_so]).unwrap_or_else(|e| panic!("rt v2: {e}"));
+            assert_ne!(rt_digest_v1, rt_digest_v2, "updating DT_NEEDED .so must move runtime closure digest");
+            let id_v5 = native_b
+                .identity(Some(&native_b.resolve_linux(alloc).unwrap_or_else(|e| panic!("resolve v5: {e}"))), Some(&rt_digest_v2))
+                .unwrap_or_else(|e| panic!("id v5: {e}"));
+            assert_ne!(id_v4, id_v5, "updating DT_NEEDED .so must move module identity");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1458,12 +1586,14 @@ mod host_tests {
                 executables: &[],
             },
         )
+        .expect("bwrap args")
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(args.windows(2).any(|w| w == ["--tmpfs", "/"]), "must start from empty tmpfs root: {args:?}");
+        assert!(args.windows(3).any(|w| w == ["--unshare-uts", "--hostname", "blaze"]), "must set fixed UTS hostname: {args:?}");
         let unshare_pid_idx = args.iter().position(|a| a == "--unshare-pid").expect("must unshare PID namespace before /proc");
         let proc_idx = args.iter().position(|a| a == "--proc").expect("must mount private /proc");
         assert!(unshare_pid_idx < proc_idx, "--unshare-pid must precede --proc /proc: {args:?}");
@@ -1575,7 +1705,8 @@ mod host_tests {
         std::fs::write(&exe_runpath, fake_elf64_with_tag("liba.so.1", Some((29, tool_lib.to_str().expect("utf8")))))
             .expect("write exe_runpath");
         let sys_s = sys_lib.to_str().expect("utf8");
-        let runpath_grants = collect_elf_runtime_reads_with_dirs(&[exe_runpath.as_path()], &[sys_s]);
+        let runpath_grants = collect_elf_runtime_reads_with_limit(&[exe_runpath.as_path()], &[sys_s], HOST, 2048)
+            .expect("runpath grants");
         assert!(runpath_grants.contains(&liba), "direct DT_NEEDED resolved via DT_RUNPATH: {runpath_grants:?}");
         assert!(runpath_grants.contains(&sys_libb), "indirect DT_NEEDED resolved via system dir: {runpath_grants:?}");
         assert!(!runpath_grants.contains(&trap_libb), "DT_RUNPATH must NOT be inherited into liba -> libb: {runpath_grants:?}");
@@ -1584,9 +1715,27 @@ mod host_tests {
         let exe_rpath = root.join("exe-rpath");
         std::fs::write(&exe_rpath, fake_elf64_with_tag("liba.so.1", Some((15, tool_lib.to_str().expect("utf8")))))
             .expect("write exe_rpath");
-        let rpath_grants = collect_elf_runtime_reads_with_dirs(&[exe_rpath.as_path()], &[sys_s]);
+        let rpath_grants = collect_elf_runtime_reads_with_limit(&[exe_rpath.as_path()], &[sys_s], HOST, 2048)
+            .expect("rpath grants");
         assert!(rpath_grants.contains(&liba), "direct DT_NEEDED resolved via DT_RPATH: {rpath_grants:?}");
         assert!(rpath_grants.contains(&trap_libb), "legacy DT_RPATH must be inherited into liba -> libb: {rpath_grants:?}");
+
+        // 3. Dynamic string token expansion covers `$ORIGIN`, `$LIB`, and `$PLATFORM` for both arches.
+        let mut x86_exp = Vec::new();
+        expand_elf_dst("$ORIGIN/../$LIB/${PLATFORM}", "/opt/tool/bin", "x86_64-unknown-linux-gnu", &mut x86_exp);
+        assert!(x86_exp.contains(&std::path::PathBuf::from("/opt/tool/bin/../lib/x86_64-linux-gnu/x86_64")), "{x86_exp:?}");
+        assert!(x86_exp.contains(&std::path::PathBuf::from("/opt/tool/bin/../lib64/x86_64")), "{x86_exp:?}");
+        assert!(x86_exp.contains(&std::path::PathBuf::from("/opt/tool/bin/../lib/x86_64")), "{x86_exp:?}");
+
+        let mut arm_exp = Vec::new();
+        expand_elf_dst("${ORIGIN}/${LIB}/$PLATFORM", "/opt/tool", "aarch64-unknown-linux-gnu", &mut arm_exp);
+        assert!(arm_exp.contains(&std::path::PathBuf::from("/opt/tool/lib/aarch64-linux-gnu/aarch64")), "{arm_exp:?}");
+        assert!(arm_exp.contains(&std::path::PathBuf::from("/opt/tool/lib64/aarch64")), "{arm_exp:?}");
+
+        // 4. Hitting the traversal bound MUST return `Err` loudly instead of truncating silently.
+        let overflow = collect_elf_runtime_reads_with_limit(&[exe_runpath.as_path()], &[sys_s], HOST, 1)
+            .expect_err("exceeding max_states must fail loudly instead of truncating");
+        assert!(overflow.contains("exceeded 1 states"), "{overflow}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1630,6 +1779,7 @@ mod host_tests {
                 executables: &[bin.as_path()],
             },
         )
+        .expect("bwrap args")
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();

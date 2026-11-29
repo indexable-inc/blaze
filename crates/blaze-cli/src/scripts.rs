@@ -522,6 +522,36 @@ impl<'f> blaze_world::Packages<'f> for MembersOnly<'f> {
     }
 }
 
+/// Builds the Linux native build-script setting strictly from the command's already-resolved
+/// [`FetchEnv::linux_sysroot`]. When `linux_sysroot` is `Ok(None)` (deferred because the command
+/// planned zero `RanAs::Native` build scripts), refuses without touching `/usr/include` or the GCC
+/// runtime directory (preventing redundant recursive sysroot hashing on pure-Wasm workspaces).
+fn linux_native_setting_for_env<'f>(
+    home: &str,
+    linux_sysroot: Result<Option<crate::sdk::ResolvedLinuxHost<'_>>, &str>,
+    host: &'f str,
+    alloc: Alloc<'f>,
+    frame: &'f Frame,
+) -> Result<blaze_proc_macro::native_setting::OwnedNativeSetting<'f>, &'f str> {
+    match linux_sysroot {
+        Err(why) => Err(said(frame, format_args!("{why}"))),
+        Ok(Some(resolved)) => blaze_proc_macro::native_setting::command_native_setting_from_resolved_linux(
+            home,
+            resolved.as_setting(),
+            NATIVE_WORK,
+            host,
+            alloc,
+        )
+        .map_err(|error| said(frame, format_args!("the native runner's setting (D112): {error}"))),
+        Ok(None) => Err(said(
+            frame,
+            format_args!(
+                "the native runner's setting (D112): Linux host sysroot was not resolved for this command (no native build script planned)"
+            ),
+        )),
+    }
+}
+
 impl<'f> Scripts<'f> {
     /// The command's scripts, made once at its first `Script` job from an already-made names world.
     pub(crate) fn open(
@@ -676,26 +706,9 @@ impl<'f> Scripts<'f> {
                 Ok(sdk) => blaze_proc_macro::native_setting::command_native_setting(home, sdk.folder(), NATIVE_WORK, host, alloc)
                     .map_err(|error| said(frame, format_args!("the native runner's setting (D112): {error}"))),
             },
-            Ok(blaze_build_script::toolchain::Sysroot::LinuxHost) => match env.linux_sysroot {
-                Err(why) => Err(said(frame, format_args!("{why}"))),
-                Ok(Some(resolved)) => blaze_proc_macro::native_setting::command_native_setting_from_resolved_linux(
-                    home,
-                    resolved.as_setting(),
-                    NATIVE_WORK,
-                    host,
-                    alloc,
-                )
-                .map_err(|error| said(frame, format_args!("the native runner's setting (D112): {error}"))),
-                Ok(None) => blaze_proc_macro::native_setting::command_native_setting_with_link(
-                    home,
-                    blaze_build_script::toolchain::LINUX_HOST_SYSROOT_DIR,
-                    blaze_proc_macro::native_setting::LinuxLinkInputs::default(),
-                    NATIVE_WORK,
-                    host,
-                    alloc,
-                )
-                .map_err(|error| said(frame, format_args!("the native runner's setting (D112): {error}"))),
-            },
+            Ok(blaze_build_script::toolchain::Sysroot::LinuxHost) => {
+                linux_native_setting_for_env(home, env.linux_sysroot, host, alloc, frame)
+            }
             Ok(blaze_build_script::toolchain::Sysroot::Pinned { .. }) => Err(said(
                 frame,
                 format_args!("the native runner's setting (D112): {host}'s pinned sysroot is not built yet"),

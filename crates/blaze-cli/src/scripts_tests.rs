@@ -290,6 +290,22 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
         None,
         "unpinned host yields None"
     );
+
+    // Pure-Wasm commands leave `env.linux_sysroot = Ok(None)`: `linux_native_setting_for_env`
+    // MUST refuse immediately without touching `/usr/include` or constructing a native setting.
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).expect("frame");
+    let deferred_err = super::linux_native_setting_for_env(
+        "/nonexistent-home",
+        Ok(None),
+        LINUX_HOST,
+        heap.alloc(),
+        &frame,
+    )
+    .expect_err("deferred Ok(None) linux_sysroot must skip native setting construction");
+    assert!(
+        deferred_err.contains("Linux host sysroot was not resolved"),
+        "unexpected deferred error: {deferred_err}"
+    );
 }
 
 /// The refusal a native script fails with when the command has no SDK is the resolution's own
