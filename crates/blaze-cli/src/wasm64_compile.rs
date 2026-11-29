@@ -3746,10 +3746,13 @@ fn emit_wasm64_from_records<'n>(
                 Some(crate::run_parent::command_make_watch()),
                 heap_alloc,
             );
-            // Register the injected proc-macro shim crate as an export-override crate so
-            // `export_shim` binds `libc::getenv` to `blaze_wasm64_pm_shim::getenv` (->
-            // `blaze_proc_macro_64::env_var`) instead of `wasi_rt::rt::env::getenv` (whose
-            // `ENV` is uninitialized in reactor modules that enter via `_initialize`).
+            // The shim crate as an export-override crate. Since af306fc38c the shim defines no
+            // `getenv` (see the environment note above), so its precedence wins no symbol any
+            // declaration names (its strong exports are `_initialize`,
+            // `blaze_proc_macro_alloc`, `blaze_proc_macro_expand`); what this call still does is
+            // add the shim to `export_roots` (blaze-ladder front2/program/lazy/mod.rs), so the
+            // shim's link closure (the macro crate and its dependencies) is searched when a
+            // declaration is bound, beside the lang crates' closure.
             maker.set_export_override_crates(&[shim_crate]);
             let exports = [
                 (init_sym, "_initialize"),
@@ -4930,7 +4933,11 @@ pub fn pkg_name(_input: TokenStream) -> TokenStream {
         let members = [(LockId(0), "", blaze_world::PathKind::Member)];
         let producers = Producers::for_tests(b"wasm64-pkg-name-test");
         let heap = blaze_own::testing::heap();
-        let compiled = compile_unit_to_wasm64(&store_dir, &graph, None, &lock, &checkout, &members, &producers, heap, UnitId(0), CompileMode::ProcMacro, 0)
+        let io = bstd::test::native(&checkout_dir).expect("native io");
+        let cx = io
+            .cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME)
+            .expect("root cx");
+        let compiled = compile_unit_to_wasm64(&cx, &store_dir, &graph, None, &lock, &checkout, &members, &producers, heap, DepScriptProbes::default(), UnitId(0), CompileMode::ProcMacro, 0)
             .expect("the derive self-compiles to wasm64");
         assert!(
             imports_func(&compiled.wasm, "blaze_proc_macro_64", "env_var").expect("import section reads"),
@@ -5668,7 +5675,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, blaze_own::SharedAlloc<'static>> =
                 blaze_own::Arc::new_in(FakeAnswerer(res), shared);
             let records: blaze_own::Arc<dyn CProbeStore, blaze_own::SharedAlloc<'static>> =
-                blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
             CProbeSetting::Ready(CScriptProbes {
                 answerer,
                 #[cfg(target_os = "linux")]
@@ -5850,7 +5857,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let answerer_dyn: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, blaze_own::SharedAlloc<'static>> =
             blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&mutable_state)), shared);
         let records_dyn: blaze_own::Arc<dyn CProbeStore, blaze_own::SharedAlloc<'static>> =
-            blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+            blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
         let mutable_ready = CProbeSetting::Ready(CScriptProbes {
             answerer: answerer_dyn,
             #[cfg(target_os = "linux")]
@@ -7491,7 +7498,6 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
             decls: PROC_MACRO_DECLS_GLOBAL.into(),
             dir: mod_dir.clone(),
             compiled: mod_dir.join("compiled"),
-            native_dylib: None,
         };
         let rt = blaze_proc_macro::host::Runtime::new(heap).expect("Runtime");
         let loaded = rt.load(&record).expect("load proc-macro");
@@ -7512,6 +7518,7 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
             input: &input,
             attr_args: None,
             file: Ok("src/lib.rs"),
+            call_path: blaze_expand::CallPath::Written,
         };
         let ran = rt
             .expand(
@@ -7563,7 +7570,8 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         let members = [(LockId(0), "dep", blaze_world::PathKind::Member)];
 
         let got_v1 = path_pkg_files_digest(&checkout, &members, LockId(0))
-            .expect("non-UTF-8 file/dir must still hash cleanly instead of returning None");
+            .expect("non-UTF-8 file/dir must still hash cleanly instead of returning an error")
+            .expect("`dep` is a member of the checkout: it has a files digest");
         let alloc = blaze_own::testing::heap().alloc();
         let mod_v1 = blaze_proc_macro::module::package_files_digest_in(&pkg_dir, alloc)
             .expect("package_files_digest_in");
@@ -7585,7 +7593,9 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         assert_eq!(got_v1, blaze_proc_macro::module::sha256_hex(&wire));
 
         std::fs::write(&bad_ff, b"v2-non-utf8-ff").expect("update bad_ff");
-        let got_v2 = path_pkg_files_digest(&checkout, &members, LockId(0)).expect("digest v2");
+        let got_v2 = path_pkg_files_digest(&checkout, &members, LockId(0))
+            .expect("digest v2")
+            .expect("`dep` is still a member: it has a files digest");
         assert_ne!(got_v1, got_v2, "editing either colliding non-UTF-8 file must invalidate path_pkg_files_digest");
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -7610,7 +7620,24 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         let main_erased = Erased::new(&main_frame);
         let main_alloc = main_erased.handle();
         let solve_hook = |work: &mut dyn FnMut(Alloc<'_>)| par.solve_scratch(work);
-        let call_hook = |work: &mut dyn FnMut(Alloc<'_>)| par.call_scratch(work);
+        let call_hook = |work: &mut dyn FnMut(blaze_own::Arena<'_>)| par.call_scratch(work);
+        /// How `cells::solve_and_write` takes a solve hook (blaze-scope cells/switch.rs): `work`
+        /// runs in the hook's scratch when it says `Reset`, else in `home`. `Scratch::run` takes
+        /// a call hook (an `Arena`) only since 23f3e85b72, and `Par::solve_scratch` hands an
+        /// `Alloc`, so the solve side is driven the way its one real caller drives it.
+        fn run_solve<T>(
+            hook: &dyn Fn(&mut dyn FnMut(Alloc<'_>)) -> Scratch,
+            home: Alloc<'_>,
+            mut work: impl FnMut(Alloc<'_>) -> T,
+        ) -> T {
+            let mut out = None;
+            let mode = hook(&mut |scratch: Alloc<'_>| out = Some(work(scratch)));
+            match (mode, out) {
+                (Scratch::Kept, _) => work(home),
+                (Scratch::Reset, Some(answer)) => answer,
+                (Scratch::Reset, None) => panic!("a solve hook said Reset without running its work"),
+            }
+        }
 
         for i in 0..ITERATIONS {
             let mut ran_solve = false;
@@ -7622,9 +7649,9 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
                 core::hint::black_box(buf.as_slice());
 
                 // Nested `call_scratch` inside `solve_scratch` (matches `lower_crate` and `solve_and_write`).
-                let call_mode = par.call_scratch(&mut |c_alloc| {
+                let call_mode = par.call_scratch(&mut |c_arena: blaze_own::Arena<'_>| {
                     ran_nested_call = true;
-                    let mut cbuf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(CALL_BYTES, c_alloc);
+                    let mut cbuf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(CALL_BYTES, c_arena.alloc());
                     cbuf.resize(CALL_BYTES, 0xAB);
                     core::hint::black_box(cbuf.as_slice());
                 });
@@ -7649,11 +7676,11 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         // only the tiny permanent outputs.
         const OUTPUT_BYTES: usize = 64;
         for i in 0..ITERATIONS {
-            let sum: usize = Scratch::run(&solve_hook, main_alloc, |s_alloc| {
+            let sum: usize = run_solve(&solve_hook, main_alloc, |s_alloc| {
                 let mut buf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(SOLVE_BYTES, s_alloc);
                 buf.resize(SOLVE_BYTES, u8::try_from(i).expect("iter byte"));
-                let nested = Scratch::run(&call_hook, main_alloc, |c_alloc| {
-                    let mut cbuf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(CALL_BYTES, c_alloc);
+                let nested = Scratch::run(&call_hook, main_erased.arena(), |c_arena| {
+                    let mut cbuf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(CALL_BYTES, c_arena.alloc());
                     cbuf.resize(CALL_BYTES, 2);
                     cbuf.len()
                 });
@@ -7681,7 +7708,7 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         let serial_solve_hook = |work: &mut dyn FnMut(Alloc<'_>)| Serial.solve_scratch(work);
         for i in 0..ITERATIONS {
             assert_eq!(Serial.solve_scratch(&mut |_| {}), Scratch::Kept);
-            Scratch::run(&serial_solve_hook, control_alloc, |s_alloc| {
+            run_solve(&serial_solve_hook, control_alloc, |s_alloc| {
                 let mut buf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(SOLVE_BYTES, s_alloc);
                 buf.resize(SOLVE_BYTES, u8::try_from(i).expect("iter byte"));
                 let kept_slice = control_frame.alloc_slice_copy(&[u8::try_from(i).expect("iter byte"); OUTPUT_BYTES]);
@@ -7841,7 +7868,7 @@ macro_rules! make_items {\n\
             let mut out = std::vec::Vec::new();
             for entry in solved.iter() {
                 let Solved::Solved(scope) = entry else { panic!("expected Solved"); };
-                let nr = names_record::encode(scope.names, alloc).expect("control names_record");
+                let nr = names_record::encode(blaze_own::Arena::of(bump), scope.names).expect("control names_record");
                 let ir = items_record::encode(scope.names, alloc).expect("control items_record");
                 out.push((
                     scope.record.as_slice().to_vec(),
@@ -7872,7 +7899,7 @@ macro_rules! make_items {\n\
             let mut out = std::vec::Vec::new();
             for entry in solved.iter() {
                 let Solved::Solved(scope) = entry else { panic!("expected Solved"); };
-                let nr = names_record::encode(scope.names, alloc).expect("fixed names_record");
+                let nr = names_record::encode(blaze_own::Arena::of(bump), scope.names).expect("fixed names_record");
                 let ir = items_record::encode(scope.names, alloc).expect("fixed items_record");
                 out.push((
                     scope.record.as_slice().to_vec(),

@@ -357,7 +357,13 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   a failed `V(.., p, ..)` whose other subpatterns are irrefutable proves, under `V`, that the
   field is not `p`, so a fall-through `_` after `Ok(A{..})` and `Ok(B(c))` holds only the
   other variants' parts (2026-11-28). A must-handle error reaching `_` is still a finding: a
-  ruled-out variant clears that variant's rows, never the error itself); `#[blaze::consumes]`
+  ruled-out variant clears that variant's rows, never the error itself); an or-pattern that
+  binds switches once more, one edge an alternative, so a linear field moved out of each
+  alternative leaves nothing (front2_linear `or_moves_two`, `or_moves_three`). What a `{ .. }`
+  leaves in the scrutinee is found where the scrutinee's scope ends (a function body's `{`),
+  not at the arm: bgit machine.rs `on_cancel`'s finding at its body's `{`, read as the
+  or-pattern arm, is `State::ClosingFileOnCancel { .. } => CancelAction::Abandon` leaving its
+  `Lock` (2026-11-28; naming the arm that left it is a follow-up); `#[blaze::consumes]`
   on the owner leaves its parameters untracked;
   `#[blaze::holds]` types hold every argument.
 - **Not built, stricter.** Rule 6 abandonment: `?` with a live value is an error (bstd `Task`,
@@ -458,6 +464,27 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   generic parameters, so `#[blaze::linear] T` cannot be read. Associated-type fields hold
   nothing. A coarse flow (`Lowered::coarse`) turns a body with a linearity finding into a
   `Stricter` refusal (never a pass).
+
+  The generic sink (2026-11-28, decided: not enabled). `harness(e: impl Display)`,
+  `words_of(e)`, `fn told<E: Display>(what, e: E)`: a must-handle error moved into a parameter
+  whose declared type is a bare type parameter (an `impl Trait` argument is one) ends there
+  unhandled, and the call counts the move as consumed. Count on this tree: 35 `impl
+  Display`/`impl Debug` value parameters and 28 `<T: Display|Debug>` ones, about 314 direct
+  `harness(..)`/`words_of(..)` calls; the marked error types today are blaze-cas's five
+  (`BottomError`, `ImageError`, `LentError`, `PutError`, `SnapshotError`), so the rule would find
+  about a dozen calls now (blaze-cas `bottom_tests.rs` `broke`, `tests.rs`), and hundreds once
+  the CLI's errors (`CliError`, `TakeError`: NOT marked yet) are. A call-site rule with an allow
+  table (`Box::new_in`, `Vec::push`, `identity`, `From::from`, `mem::replace`, every std
+  container's insert) is a second hand-kept list in both directions, so it is not built. The
+  design: (1) inferred admission (above): a generic parameter admits a marked value when the
+  callee's body consumes every value of it; a body that only formats it (`harness`) does not,
+  and the call is the finding, "handed to a generic callee that does not consume it; pass it to
+  `bstd::error::ignored(e, why)` first"; (2) the declared form for a callee with no body to read
+  (an extern, a trait method): `#[blaze::consumes]` on a value parameter, read into the fn's
+  head (front2 heads.rs, one bit a parameter beside `FnQualifiers::consumes`), which blaze-lower
+  must keep (it drops parameter attributes today); tool_attrs.rs's `consumes` row then names
+  both places (a method's `self`, a value parameter). Test helpers take the reason by value
+  through a `bstd::test` sink that calls `ignored`.
 - **`DropWith`.** The implicit elaboration is not built: a linear value at its scope's end is
   refused with "needs an explicit `free`/`drop_with` call: implicit `DropWith` is not built"
   whatever contexts are in scope. The trait carries `#[blaze::drop_with]` for the elaboration to

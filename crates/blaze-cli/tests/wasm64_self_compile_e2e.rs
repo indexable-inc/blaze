@@ -1174,13 +1174,23 @@ fn parse_wasm_imports<'a>(wasm: &'a [u8]) -> AVec<'static, (&'a str, &'a str)> {
     imports
 }
 
-/// 6. Regression for `#2828`: a self-compiled `wasm64-blaze-wasip1` proc-macro calling
-///    `std::env::var("CARGO_PKG_VERSION")` and `std::env::current_dir()` with an injected
-///    `blaze_wasm64_pm_shim` crate registered via `Maker::set_export_override_crates` MUST:
-///    - bind `libc::getenv` to `blaze_wasm64_pm_shim::getenv` instead of `wasi_rt::rt::env::getenv`,
+/// 6. `Maker::set_export_override_crates` over a fixture shim of this test's own (`SHIM_SRC`,
+///    which defines a strong `getenv` and an empty `_initialize`): a self-compiled
+///    `wasm64-blaze-wasip1` proc-macro calling `std::env::var("CARGO_PKG_VERSION")` and
+///    `std::env::current_dir()`, with that shim crate registered as an override crate, MUST:
+///    - bind `libc::getenv` to the shim's `getenv` instead of `wasi_rt::rt::env::getenv`,
 ///    - emit a `.wasm` importing `blaze_proc_macro_64::env_var` (and `current_dir`), and
 ///    - return the host-provided `CARGO_PKG_VERSION` value when executed through
 ///      `blaze_proc_macro::host::Runtime` while tracking the `env:CARGO_PKG_VERSION` read.
+///
+///    This is NOT the production route: since af306fc38c the production shim
+///    (`WASM64_PROC_MACRO_SHIM`, blaze-cli wasm64_compile.rs) defines no `getenv`; its
+///    `_initialize` names `host_getenv` to `wasi_rt`'s `getenv` through
+///    `__blaze_reactor_environment` (library/wasi_rt/src/rt/env.rs), proven end to end by
+///    wasm64_compile.rs `derive_reading_cargo_pkg_name_sees_each_callers_own_name`. Here an
+///    empty `_initialize` names no reader, so `CARGO_PKG_VERSION` reaches the macro only if the
+///    override binds std's call to the fixture's `getenv`: the override's precedence is what
+///    this test proves.
 #[test]
 fn real_std_proc_macro_shim_overrides_wasi_rt_getenv_and_imports_env_var() {
     use blaze_ladder::run::make_one::wasm64::{compile_items_to_wasm64, fn_symbol_of_item};
@@ -1516,7 +1526,7 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
     let crate_names: &'static [&'static str] = names_vec.into_bump_slice();
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, a).expect("names record"), bump));
+        kept.names.push(aligned(&names_record::encode(blaze_own::Arena::of(bump), c).expect("names record"), bump));
         kept.items.push(aligned(&items_record::encode_with(c, &names, a).expect("items record"), bump));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -1632,6 +1642,8 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
     wasm_file
         .write_at(&cx, 0, wasm_out.as_slice(), bstd::fs::Durable::No)
         .expect("write module.wasm");
+    // A `File<ReadWrite>` is linear: it ends by a close, before the runtime reads the module.
+    wasm_file.close(&cx, bstd::fs::Durable::No).expect("close module.wasm");
     let digest = sha256_hex(wasm_out.as_slice());
     let record = ModuleRecord {
         key: digest.clone(),
@@ -1642,14 +1654,13 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
         decls: "__rustc_proc_macro_decls_blaze__".to_owned(),
         dir: dir.clone(),
         compiled: dir.join("compiled"),
-        native_dylib: None,
     };
     let rt = Runtime::new(blaze_own::testing::heap()).expect("Runtime");
     let loaded = rt.load(&record).expect("load wasm64 proc-macro");
     let env = PackageEnv::set_only([("CARGO_PKG_VERSION".to_owned(), "9.8.7-e2e".to_owned())].into()).expect("PackageEnv");
     let pkg = Arc::new(Package::new(Files::Folder(pkg_dir), env).expect("Package"));
     let input = lex("", Edition::E2024, a).expect("lex");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
     let ran = rt
         .expand(&loaded, &record.macros[0], &call, Edition::E2024, pkg, Limits::STANDARD, a)
         .expect("real std proc-macro expands live with host CARGO_PKG_VERSION");

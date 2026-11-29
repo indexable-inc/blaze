@@ -22,7 +22,9 @@
 //! - patterns (each accepted case / its control with one subpattern made `_`):
 //!   `nested_variants` / `nested_wild` (`Err(Outer::Inner(E::NotFound))`), `or_variants`,
 //!   `or_binding` / `or_binding_wild` (an or-pattern that binds), `tuple_variants` /
-//!   `tuple_wild` (a tuple of results), `let_else_nested` / `let_else_wild`.
+//!   `tuple_wild` (a tuple of results), `let_else_nested` / `let_else_wild`; `or_moves_two`,
+//!   `or_moves_three` (a linear field moved out of each alternative) / `or_moves_one_left`,
+//!   `or_moves_alt_left` (a `{ .. }` arm over a variant holding a `Txn`).
 //! - async: `async_handled` / `async_dropped` (`let _ = f();`), `async_consumed_first` /
 //!   `async_across_await` (`t.commit();` below the `.await`), `in_async_block` (its own flow: a
 //!   `must_handle` finding).
@@ -933,6 +935,44 @@ fn const_block_super_let() -> &'static u32 {
     }
 }
 
+pub enum Slots {
+    A { t: Txn, n: u8 },
+    B { t: Txn, n: u8 },
+    C { t: Txn, n: u8 },
+    D { n: u8 },
+}
+
+fn or_moves_two(s: Slots) {
+    match s {
+        Slots::A { t, .. } | Slots::B { t, .. } => t.commit(),
+        Slots::C { t, .. } => t.commit(),
+        Slots::D { .. } => {}
+    }
+}
+
+fn or_moves_three(s: Slots) {
+    match s {
+        Slots::A { t, .. } | Slots::B { t, .. } | Slots::C { t, .. } => t.commit(),
+        Slots::D { .. } => {}
+    }
+}
+
+fn or_moves_one_left(s: Slots) {
+    match s {
+        Slots::A { t, .. } => t.commit(),
+        Slots::B { .. } => {}
+        Slots::C { t, .. } => t.commit(),
+        Slots::D { .. } => {}
+    }
+}
+
+fn or_moves_alt_left(s: Slots) {
+    match s {
+        Slots::A { t, .. } | Slots::C { t, .. } => t.commit(),
+        Slots::B { .. } | Slots::D { .. } => {}
+    }
+}
+
 fn main() {}
 "#;
 
@@ -1153,6 +1193,25 @@ fn patterns_narrow_by_their_whole_shape() {
     }
     for n in ["nested_wild", "or_binding_wild", "tuple_wild", "let_else_wild"] {
         refused_by(&rows, n, "must_handle");
+    }
+}
+
+/// An or-pattern that moves a linear field out of each alternative (pattern_forms.rs
+/// `or_alternatives`: one block an alternative, edge `i` proving alternative `i` in linear.rs
+/// `Pass::new`) leaves nothing behind: two and three alternatives are clean. Controls: an arm
+/// `{ .. }` over a variant that holds a `Txn` leaves it in the scrutinee, a finding at the
+/// scrutinee's scope end (the function body), whether the arm is alone or an or-pattern.
+/// (bgit machine.rs `on_cancel`, reported as this shape, is that control: its
+/// `State::ClosingFileOnCancel { .. } => CancelAction::Abandon` leaves the `Lock` in `state`,
+/// found at the body's `{`.)
+#[test]
+fn an_or_pattern_moves_out_of_each_alternative() {
+    let rows = verdicts(&["or_moves_two", "or_moves_three", "or_moves_one_left", "or_moves_alt_left"]);
+    for n in ["or_moves_two", "or_moves_three"] {
+        accepted(&rows, n);
+    }
+    for n in ["or_moves_one_left", "or_moves_alt_left"] {
+        refused_by(&rows, n, "linear");
     }
 }
 

@@ -2571,7 +2571,7 @@ mod shared_command_probes_dst {
         let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
             blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&state)), shared);
         let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-            blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+            blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
         let ready = CProbeSetting::Ready(CScriptProbes {
             answerer,
             #[cfg(target_os = "linux")]
@@ -2669,7 +2669,7 @@ mod shared_command_probes_dst {
             let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                 blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(state)), shared);
             let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
             CProbeSetting::Ready(CScriptProbes {
                 answerer,
                 #[cfg(target_os = "linux")]
@@ -2920,7 +2920,7 @@ mod shared_command_probes_dst {
             let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                 blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&drifted_state)), shared);
             let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
             CProbeSetting::Ready(CScriptProbes {
                 answerer,
                 #[cfg(target_os = "linux")]
@@ -3044,7 +3044,7 @@ mod shared_command_probes_dst {
                 let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                     blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&state)), shared);
                 let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                    blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                    blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
                 Some(CProbeSetting::Ready(CScriptProbes {
                     answerer,
                     #[cfg(target_os = "linux")]
@@ -3274,16 +3274,14 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        assert!(
-            matches!(
-                res_missing,
-                Err(crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
-                    why: crate::engine_check::PinnedProbeWhy::RecordMissing,
-                    ..
-                }))
-            ),
-            "missing pinned MacroModule record must return Err instead of falling back to live probes"
-        );
+        // Matched by variant: the error is consumed, and any other answer fails by name.
+        match bstd::test::expect_err(res_missing) {
+            crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
+                why: crate::engine_check::PinnedProbeWhy::RecordMissing,
+                ..
+            }) => {}
+            other => panic!("missing pinned MacroModule record must return Err(PinnedProbe RecordMissing) instead of falling back to live probes, got {other:?}"),
+        }
 
         // 2. Corrupt/malformed CAS record bytes -> MUST return Err(PinnedProbe).
         let corrupt_bytes = b"not a valid blaze_drive record";
@@ -3303,16 +3301,13 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        assert!(
-            matches!(
-                res_corrupt,
-                Err(crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
-                    why: crate::engine_check::PinnedProbeWhy::RecordMalformed,
-                    ..
-                }))
-            ),
-            "malformed pinned MacroModule record must return Err"
-        );
+        match bstd::test::expect_err(res_corrupt) {
+            crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
+                why: crate::engine_check::PinnedProbeWhy::RecordMalformed,
+                ..
+            }) => {}
+            other => panic!("malformed pinned MacroModule record must return Err(PinnedProbe RecordMalformed), got {other:?}"),
+        }
 
         // 3. Non-empty malformed probe payload -> MUST return Err(PinnedProbe).
         let bad_payload_bytes = blaze_drive::record::write_plain(
@@ -3339,16 +3334,13 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        assert!(
-            matches!(
-                res_bad,
-                Err(crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
-                    why: crate::engine_check::PinnedProbeWhy::PayloadMalformed,
-                    ..
-                }))
-            ),
-            "non-empty malformed probe payload must return Err"
-        );
+        match bstd::test::expect_err(res_bad) {
+            crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
+                why: crate::engine_check::PinnedProbeWhy::PayloadMalformed,
+                ..
+            }) => {}
+            other => panic!("non-empty malformed probe payload must return Err(PinnedProbe PayloadMalformed), got {other:?}"),
+        }
 
         // 4. Legitimate empty payload (probe-free MacroModule) -> Ok(None).
         let empty_payload_bytes = blaze_drive::record::write_plain(
@@ -3454,7 +3446,7 @@ mod shared_command_probes_dst {
                 let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                     blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&state)), shared);
                 let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                    blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                    blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
                 Some(CProbeSetting::Ready(CScriptProbes {
                     answerer,
                     #[cfg(target_os = "linux")]

@@ -3637,7 +3637,6 @@ mod proc_macro_reads_tests {
             decls: std::string::String::from("_DECLS"),
             dir: std::path::PathBuf::new(),
             compiled: std::path::PathBuf::new(),
-            native_dylib: None,
         };
         let runner = env.runner(std::vec![
             (0, CrateItemKey(ContentId([1; 32])), "askama_macros", Ok(loaded)),

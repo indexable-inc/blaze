@@ -2215,7 +2215,7 @@ pub fn make_item() {}
             status: crate::engine_status::Asking::NONE,
             origin: None,
             names_oracle: crate::engine_names::NamesOracle::Off,
-            driver: crate::engine_ready_edit::Driver::Phases,
+            driver: Some(crate::engine_ready_edit::Driver::Phases),
             ready_plant: crate::engine_ready_edit::CommitPlant::None,
             scope: crate::engine_check::CheckScope::Whole,
         };
