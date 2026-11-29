@@ -296,7 +296,7 @@ fn linux_nonshared_stubs_synthesized_only_when_needed_and_overridable() {
         );
     }
     let img = lay(&native_plan, &[], Layout::LINUX_ARM64, alloc).expect("native linux lay");
-    assert_eq!(img.region(Region::Text).expect("Text").len, 16 + 20 + 16 + 12);
+    assert_eq!(img.region(Region::Text).expect("Text").len, 20 + 24 + 20 + 12);
     for backing in [b"__register_atfork".as_slice(), b"__cxa_atexit", b"__cxa_at_quick_exit", b"__stack_chk_fail"] {
         assert!(
             img.imports.iter().any(|imp| imp.name == backing && !imp.weak),
@@ -334,6 +334,54 @@ fn linux_nonshared_stubs_synthesized_only_when_needed_and_overridable() {
     assert_eq!(resolution_of(&rust_interpose, b"pthread_atfork"), None);
     assert!(matches!(
         resolution_of(&rust_interpose, b"atexit"),
-        Some(Resolution::Nonshared { stub: NonsharedStub::Atexit, .. })
+        Some(Resolution::Nonshared { stub: NonsharedStub::Atexit })
     ));
+
+    // 6. Backing precedence: if a Rust `#[no_mangle]` export provides `__cxa_atexit`, the
+    //    synthesized `atexit` stub routes through `Plan::words` instead of forcing a dynamic import.
+    let rust_backing = plan(
+        LINUX,
+        &[],
+        Wanted { roots: &[b"atexit"], rust: &[b"__cxa_atexit"], libraries: &weak_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("rust-backed atexit plan");
+    assert_eq!(rust_backing.words.as_slice(), &[b"__cxa_atexit".as_slice()]);
+    assert!(
+        rust_backing.imports.is_empty(),
+        "backing Rust export must not force a dynamic import: {:?}",
+        rust_backing.imports.as_slice()
+    );
+    assert_eq!(resolution_of(&rust_backing, b"__cxa_atexit"), Some(Resolution::Rust { word: 0 }));
+    assert_eq!(resolution_of(&rust_backing, b"atexit"), Some(Resolution::Nonshared { stub: NonsharedStub::Atexit }));
+    let rust_backed_img = lay(&rust_backing, &[], Layout::LINUX_ARM64, alloc).expect("rust-backed atexit lay");
+    assert_eq!(rust_backed_img.words.as_slice(), &[b"__cxa_atexit".as_slice()]);
+    assert!(rust_backed_img.imports.is_empty());
+    assert!(rust_backed_img.exports.iter().any(|&(n, _)| n == b"atexit"));
+
+    // 7. Backing precedence: if a pulled C object defines `__cxa_atexit`, `atexit` routes to
+    //    the C definition with no dynamic import.
+    let c_backing_obj = make_elf_obj(b"__cxa_atexit", b"puts", 1);
+    let ar_bytes = archive(&[("custom_atexit.o", &c_backing_obj)]);
+    let c_backing_inputs = [Input { from: origin("custom@1.0.0"), bytes: &ar_bytes, kind: InputKind::Archive { whole: false } }];
+    let c_backing = plan(
+        LINUX,
+        &c_backing_inputs,
+        Wanted { roots: &[b"atexit"], rust: &[], libraries: &weak_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("c-backed atexit plan");
+    assert!(
+        matches!(resolution_of(&c_backing, b"__cxa_atexit"), Some(Resolution::Defined { .. })),
+        "archive member defining `__cxa_atexit` must be pulled for `atexit` stub: {:?}",
+        resolution_of(&c_backing, b"__cxa_atexit")
+    );
+    assert!(
+        !c_backing.imports.iter().any(|&n| n == b"__cxa_atexit"),
+        "pulled C `__cxa_atexit` must not be imported dynamically"
+    );
+    let c_backed_img = lay(&c_backing, &c_backing_inputs, Layout::LINUX_ARM64, alloc).expect("c-backed atexit lay");
+    assert!(c_backed_img.exports.iter().any(|&(n, _)| n == b"atexit"));
 }

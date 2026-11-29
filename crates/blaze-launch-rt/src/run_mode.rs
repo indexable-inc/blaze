@@ -1827,6 +1827,11 @@ struct NativeMemory<'a, B: Bind> {
     /// The program's native library once loaded (`Act::Native`): from then on every C name not
     /// claimed by [`Bind::intercept`] is bound through its handle (`native_lib::bind`).
     natives: Option<crate::native_lib::DlNatives>,
+    /// True under [`NativeStart::Lazy`] before `Act::Native` loads the guest `.so`: refuses
+    /// pre-load binding of DSO-handle-dependent symbols (`__dso_handle`, `pthread_atfork`,
+    /// `atexit`, `at_quick_exit`) so pre-load JIT code and post-load `.so` stubs can never
+    /// observe two different `__dso_handle` values.
+    lazy_native_pending: bool,
     /// Shared veneers for `observe::hook_entry`, `observe::span_entry`, and `observe::alloc_entry`
     /// (reachable within ±128 MiB from every observe stub placed in the code area).
     hook_veneer: u64,
@@ -1931,6 +1936,7 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             data_base,
             data_next: 0,
             natives: None,
+            lazy_native_pending: false,
             hook_veneer,
             span_veneer,
             alloc_veneer,
@@ -1995,6 +2001,12 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 let Ok(cname) = core::ffi::CStr::from_bytes_until_nul(&cname) else {
                     return Err(refused("its name is longer than 511 bytes or holds a NUL"));
                 };
+                // Under `NativeStart::Lazy`, never bind DSO-handle-dependent symbols to
+                // `GUEST_DSO_HANDLE` before `Act::Native` loads the guest `.so`; otherwise
+                // registrations made before load and after load would carry different handles.
+                if self.lazy_native_pending && self.natives.is_none() && is_dso_bound_symbol(name) {
+                    return Err(RunModeError::NoNativeLibrary { symbol });
+                }
                 // 1. Runtime-owned interception (`LauncherOwn`, `ObservedBind`) always runs
                 //    first, even when a native library is loaded, so `pthread_create`,
                 //    `_Unwind_RaiseException`, and telemetry wrappers are never bypassed.
@@ -2724,7 +2736,10 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         }
         Some(NativeStart::Eager(record)) => NativeExpect::Eager { record, since: now() },
         None => NativeExpect::None,
-        Some(NativeStart::Lazy(record)) => NativeExpect::Lazy { record },
+        Some(NativeStart::Lazy(record)) => {
+            memory.lazy_native_pending = true;
+            NativeExpect::Lazy { record }
+        }
     };
     if !matches!(expect, NativeExpect::Eager { .. }) {
         ready.put(Ok((memory.thunk(entry), std::sync::Arc::clone(&shared), None)));
@@ -2911,17 +2926,33 @@ fn load_library<S: RecordFiles, B: Bind>(mode: &mut RunMode<'_>, source: &S, mem
     load_library_opened(mode, natives, memory)
 }
 
+/// Symbols whose runtime semantics depend on a single consistent `__dso_handle` across the run.
+const DSO_BOUND_NAMES: [&str; 5] = ["__dso_handle", "pthread_atfork", "__pthread_atfork", "atexit", "at_quick_exit"];
+
+fn is_dso_bound_symbol(name: &str) -> bool {
+    DSO_BOUND_NAMES.contains(&name)
+}
+
 fn load_library_opened<B: Bind>(
     mode: &mut RunMode<'_>,
     mut natives: crate::native_lib::DlNatives,
     memory: &mut NativeMemory<'_, B>,
 ) -> Result<crate::native_lib::Loaded, RunModeError> {
+    // Refuse to install a guest `.so` whose `__dso_handle` would disagree with an already-bound
+    // DSO-handle-dependent symbol from before the lazy load.
+    for name in DSO_BOUND_NAMES {
+        let sym = CodeSymbol::of_name(name);
+        if memory.outside.binary_search_by_key(&sym, |&(it, _)| it).is_ok() {
+            return Err(RunModeError::NoNativeLibrary { symbol: sym });
+        }
+    }
     let loaded = match mode.load_native(&mut natives, memory) {
         Ok(loaded) => loaded,
         Err(RunModeError::Native(NativeError::Open { record })) => return Err(RunModeError::Native(crate::native_lib::open_refused(record, natives.said()))),
         Err(why) => return Err(why),
     };
     memory.natives = Some(natives);
+    memory.lazy_native_pending = false;
     Ok(loaded)
 }
 
@@ -3385,7 +3416,8 @@ mod weak_outside_tests {
         use blaze_native::resolve::{Plan, Resolution};
         use blaze_native::synthetic::NonsharedStub;
         use blaze_own::AVec;
-        use super::{Dlsym, LauncherOwn};
+        use super::{Act, Dlsym, Event, LauncherOwn};
+        use blaze_launch::wire::run::Down;
 
         unsafe extern "C" {
             fn __cxa_finalize(dso_handle: *mut c_void);
@@ -3420,7 +3452,8 @@ mod weak_outside_tests {
         let mut imports: AVec<'static, &'static [u8]> = Vec::new_in(alloc);
         imports.push(b"__cxa_atexit");
         let mut names: AVec<'static, (&'static [u8], Resolution)> = Vec::new_in(alloc);
-        names.push((b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit, backing_import: 0 }));
+        names.push((b"__cxa_atexit", Resolution::Import { index: 0, weak: false }));
+        names.push((b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit }));
         let mut libraries = Vec::new_in(alloc);
         libraries.push(libc_so);
         let plan = Plan {
@@ -3442,15 +3475,43 @@ mod weak_outside_tests {
         let file_path = std::path::PathBuf::from(std::str::from_utf8(&path[..len]).expect("UTF-8"));
         std::fs::write(&file_path, so_bytes.as_slice()).expect("write .so");
 
-        let natives = crate::native_lib::DlNatives::open_record(folder.as_os_str().as_encoded_bytes(), GUEST_LIB)
-            .expect("open guest .so");
-        let guest_base = natives.base().expect("guest .so base recorded");
-
+        // 2. Under `NativeStart::Lazy` (pending lazy native load), pure symbols bind before load,
+        //    while DSO-bound symbols (`__dso_handle`, `atexit`, `pthread_atfork`) are refused
+        //    until `load_library_opened` installs the guest `.so` — keeping ONE unified handle!
         let Ok(unwind_so) = reg.writer() else { panic!("unwind writer") };
         let Ok(mut so_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_so) else {
             panic!("NativeMemory::new with native .so");
         };
-        so_mem.natives = Some(natives);
+        so_mem.lazy_native_pending = true;
+        let memcpy_sym = CodeSymbol::of_name("memcpy");
+        assert!(so_mem.outside(rec_id, memcpy_sym, "memcpy", false).is_ok(), "pure symbol binds before lazy load");
+        assert_eq!(
+            so_mem.outside(rec_id, dso_sym, "__dso_handle", false),
+            Err(RunModeError::NoNativeLibrary { symbol: dso_sym }),
+            "pending lazy native must refuse pre-load `__dso_handle` binding"
+        );
+        assert_eq!(
+            so_mem.outside(rec_id, atexit_sym, "atexit", false),
+            Err(RunModeError::NoNativeLibrary { symbol: atexit_sym }),
+            "pending lazy native must refuse pre-load `atexit` binding"
+        );
+
+        let mut mode = RunMode::new(alloc);
+        let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
+        mode.start(CodeSymbol([0xe1; 32]), &mut acts).expect("start");
+        let mut frame = std::vec::Vec::new();
+        Down::Native { library: GUEST_LIB, words: blaze_launch::wire::List::of(&[]) }
+            .encode(1, &mut frame)
+            .expect("encode Native");
+        acts.clear();
+        mode.on(Event::Frame(&frame), &mut acts).expect("read Native");
+
+        let natives = crate::native_lib::DlNatives::open_record(folder.as_os_str().as_encoded_bytes(), GUEST_LIB)
+            .expect("open guest .so");
+        let guest_base = natives.base().expect("guest .so base recorded");
+        let loaded = super::load_library_opened(&mut mode, natives, &mut so_mem).expect("lazy load_library_opened");
+        assert_eq!(loaded.base, guest_base);
+        assert!(!so_mem.lazy_native_pending);
 
         let so_dso = so_mem.outside(rec_id, dso_sym, "__dso_handle", false).expect("guest __dso_handle");
         assert_eq!(so_dso.value, guest_base, "`__dso_handle` must equal the loaded guest `.so` base");
@@ -3469,6 +3530,26 @@ mod weak_outside_tests {
         // SAFETY: `so_dso.value` is the guest `.so`'s `__dso_handle`, matching what `so_atexit` passed.
         unsafe { __cxa_finalize(so_dso.value as usize as *mut c_void) };
         assert_eq!(FINALIZED.load(Ordering::SeqCst), 1, "`__cxa_finalize(__dso_handle)` must finalize guest `atexit` handler");
+
+        // 3. Control: `load_library_opened` refuses if `__dso_handle` was already cached pre-load.
+        drop(so_mem);
+        let Ok(unwind_ctl) = reg.writer() else { panic!("unwind writer ctl") };
+        let Ok(mut ctl_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_ctl) else {
+            panic!("NativeMemory::new ctl");
+        };
+        assert!(ctl_mem.outside(rec_id, dso_sym, "__dso_handle", false).is_ok());
+        let mut ctl_mode = RunMode::new(alloc);
+        acts.clear();
+        ctl_mode.start(CodeSymbol([0xe2; 32]), &mut acts).expect("start ctl");
+        acts.clear();
+        ctl_mode.on(Event::Frame(&frame), &mut acts).expect("read Native ctl");
+        let ctl_natives = crate::native_lib::DlNatives::open_record(folder.as_os_str().as_encoded_bytes(), GUEST_LIB)
+            .expect("open guest .so ctl");
+        assert_eq!(
+            super::load_library_opened(&mut ctl_mode, ctl_natives, &mut ctl_mem),
+            Err(RunModeError::NoNativeLibrary { symbol: dso_sym }),
+            "load_library_opened must refuse if a DSO-bound symbol was already cached before load"
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

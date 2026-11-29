@@ -626,8 +626,17 @@ pub fn merge_elf<'a, 'i>(
         let target_at = fixup_vaddr(f.at);
         match f.to {
             NativeFix::Rebase { address, high8 } => {
-                let moved = Addr56::new(address.get() + shift).ok_or(MergeError::TooLarge { what: "a rebase target past 56 bits", len: address.get() + shift })?;
-                relative.push((target_at, moved.tagged(high8)));
+                // Address 0 with zero tag is the image's ELF header (`Synthetic::DsoHandle`,
+                // `Cell::DsoHandle`): the merged executable's ELF header stays at vaddr 0
+                // (matching `elf.rs`'s `__dso_handle`), not shifted into the native segment.
+                let target = if address.get() == 0 && high8 == 0 {
+                    0
+                } else {
+                    let moved = Addr56::new(address.get() + shift)
+                        .ok_or(MergeError::TooLarge { what: "a rebase target past 56 bits", len: address.get() + shift })?;
+                    moved.tagged(high8)
+                };
+                relative.push((target_at, target));
             }
             NativeFix::Import { index, addend } => {
                 let idx = usize::try_from(index).map_err(|_| MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;

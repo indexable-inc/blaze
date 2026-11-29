@@ -412,11 +412,15 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
     imports.push(b"__register_atfork");
     imports.push(b"__stack_chk_fail");
     let mut names: AVec<'static, (&'static [u8], Resolution)> = Vec::new_in(a);
-    names.push((b"__pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork, backing_import: 2 }));
-    names.push((b"__stack_chk_fail_local", Resolution::Nonshared { stub: NonsharedStub::StackChkFailLocal, backing_import: 3 }));
-    names.push((b"at_quick_exit", Resolution::Nonshared { stub: NonsharedStub::AtQuickExit, backing_import: 0 }));
-    names.push((b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit, backing_import: 1 }));
-    names.push((b"pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork, backing_import: 2 }));
+    names.push((b"__cxa_at_quick_exit", Resolution::Import { index: 0, weak: false }));
+    names.push((b"__cxa_atexit", Resolution::Import { index: 1, weak: false }));
+    names.push((b"__pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    names.push((b"__register_atfork", Resolution::Import { index: 2, weak: false }));
+    names.push((b"__stack_chk_fail", Resolution::Import { index: 3, weak: false }));
+    names.push((b"__stack_chk_fail_local", Resolution::Nonshared { stub: NonsharedStub::StackChkFailLocal }));
+    names.push((b"at_quick_exit", Resolution::Nonshared { stub: NonsharedStub::AtQuickExit }));
+    names.push((b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit }));
+    names.push((b"pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
     let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(a);
     libraries.push(lib_system());
     let plan = Plan {

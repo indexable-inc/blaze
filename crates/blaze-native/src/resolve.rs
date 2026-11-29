@@ -93,9 +93,9 @@ pub enum Resolution {
     /// name (layout.rs `Target::Linker`).
     Linker,
     /// A Linux glibc `libc_nonshared.a` stub synthesized into this image's `.text` so it passes
-    /// this image's own `__dso_handle` (ELF header at address 0) and tail-calls its backing
-    /// dynamic symbol in `libc.so.6` (`backing_import` indexes [`Plan::imports`]).
-    Nonshared { stub: crate::synthetic::NonsharedStub, backing_import: u32 },
+    /// this image's own `__dso_handle` and tail-calls its backing symbol (`stub.backing()`,
+    /// resolved through `Plan::names` with normal object -> Rust word -> dynamic import order).
+    Nonshared { stub: crate::synthetic::NonsharedStub },
 }
 
 /// The resolved link: what the layout (W3) and the record's builder (W7) take.
@@ -202,6 +202,7 @@ pub fn plan<'a>(
         resolver.pull(slot)?;
     }
     resolver.drain_queue()?;
+    resolver.pull_nonshared_backings(alloc)?;
     resolver.finish(libraries, alloc)
 }
 
@@ -444,6 +445,51 @@ impl<'i, 'a> Resolver<'i, 'a> {
         Ok(())
     }
 
+    /// For every Linux glibc `libc_nonshared.a` stub that will be synthesized (strongly
+    /// referenced by a pulled object or requested as a runtime root, and not defined by any
+    /// pulled object or Rust export), records a strong undefined reference to `stub.backing()`
+    /// and drains the archive pull queue so backing symbols resolve through the exact same
+    /// pulled-object -> Rust-export -> dynamic-import precedence as a real archive member.
+    fn pull_nonshared_backings(&mut self, alloc: Alloc<'a>) -> Result<(), ResolveError<'a>> {
+        use crate::synthetic::NonsharedStub;
+
+        if self.platform != Platform::LinuxArm64 {
+            return Ok(());
+        }
+        let mut backings: AVec<'a, &'a [u8]> = AVec::new_in(alloc);
+        loop {
+            backings.clear();
+            for (&name, state) in self.names.iter() {
+                if state.def.is_none()
+                    && !self.rust.contains_key(&name)
+                    && (state.strong_ref || state.root_ref)
+                    && let Some(stub) = NonsharedStub::of(self.platform, name)
+                {
+                    let backing = stub.backing();
+                    let already = self.names.get(&backing).is_some_and(|b| b.member_ref && b.strong_ref);
+                    if !already {
+                        backings.try_push(backing).map_err(|_| ResolveError::Alloc)?;
+                    }
+                }
+            }
+            if backings.is_empty() {
+                return Ok(());
+            }
+            backings.sort_unstable();
+            backings.dedup();
+            for &backing in backings.iter() {
+                let state = name_state(&mut self.names, backing)?;
+                state.member_ref = true;
+                state.strong_ref = true;
+                if !state.queued {
+                    state.queued = true;
+                    self.queue.try_push(backing).map_err(|_| ResolveError::Alloc)?;
+                }
+            }
+            self.drain_queue()?;
+        }
+    }
+
     /// The plan: names sorted, words and imports sorted, each name's index into them assigned by
     /// walking the sorted lists together (both are subsequences of the sorted names).
     fn finish(self, libraries: AVec<'a, Linked<'a>>, alloc: Alloc<'a>) -> Result<Plan<'a>, ResolveError<'a>> {
@@ -475,8 +521,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
                     let Some(stub) = NonsharedStub::of(self.platform, name) else {
                         continue;
                     };
-                    imports.try_push(stub.backing()).map_err(|_| ResolveError::Alloc)?;
-                    Resolution::Nonshared { stub, backing_import: 0 }
+                    Resolution::Nonshared { stub }
                 }
                 // A root nothing defines and no member references: bound through the image handle.
                 None if !state.member_ref => continue,
@@ -493,28 +538,18 @@ impl<'i, 'a> Resolver<'i, 'a> {
         names.sort_unstable_by(|a, b| a.0.cmp(b.0));
         words.sort_unstable();
         imports.sort_unstable();
-        imports.dedup();
-        let mut next_word = 0u32;
-        for (name, resolution) in names.iter_mut() {
+        let (mut next_word, mut next_import) = (0u32, 0u32);
+        for (_, resolution) in names.iter_mut() {
             match resolution {
                 Resolution::Rust { word } => {
                     *word = next_word;
                     next_word += 1;
                 }
                 Resolution::Import { index, .. } => {
-                    let Ok(found) = imports.binary_search(name) else {
-                        return Err(ResolveError::Alloc);
-                    };
-                    *index = u32::try_from(found).map_err(|_| ResolveError::Alloc)?;
+                    *index = next_import;
+                    next_import += 1;
                 }
-                Resolution::Nonshared { stub, backing_import } => {
-                    let backing = stub.backing();
-                    let Ok(found) = imports.binary_search(&backing) else {
-                        return Err(ResolveError::Alloc);
-                    };
-                    *backing_import = u32::try_from(found).map_err(|_| ResolveError::Alloc)?;
-                }
-                Resolution::Defined { .. } | Resolution::Common { .. } | Resolution::Linker => {}
+                Resolution::Defined { .. } | Resolution::Common { .. } | Resolution::Linker | Resolution::Nonshared { .. } => {}
             }
         }
         Ok(Plan { objects: self.objects, names, words, imports, dropped: self.dropped, libraries })

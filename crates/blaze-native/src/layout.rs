@@ -313,15 +313,16 @@ enum Target {
     Nonshared { stub: NonsharedStub, offset: i64 },
 }
 
-/// A GOT entry: a pointer cell, an ELF TLS descriptor pair, an ELF initial-exec offset cell.
+/// A GOT entry: a pointer cell, an ELF TLS descriptor pair, an ELF initial-exec offset cell,
+/// or this image's `__dso_handle` pointer cell (rebased to address 0).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Cell { Plain(Target), TlsDesc(Target), TlsIe(Target) }
+enum Cell { Plain(Target), TlsDesc(Target), TlsIe(Target), DsoHandle }
 
 impl Cell {
     fn len(self) -> u64 {
         match self {
             Cell::TlsDesc(_) => 16,
-            Cell::Plain(_) | Cell::TlsIe(_) => 8,
+            Cell::Plain(_) | Cell::TlsIe(_) | Cell::DsoHandle => 8,
         }
     }
 }
@@ -352,6 +353,9 @@ const X16_ADD: u32 = 0x9100_0210; // add x16, x16, #0
 const ADRP_X1: u32 = 0x9000_0001; // adrp x1, 0
 const ADRP_X2: u32 = 0x9000_0002; // adrp x2, 0
 const ADRP_X3: u32 = 0x9000_0003; // adrp x3, 0
+const LDR_X1: u32 = 0xF940_0021; // ldr x1, [x1, #0]
+const LDR_X2: u32 = 0xF940_0042; // ldr x2, [x2, #0]
+const LDR_X3: u32 = 0xF940_0063; // ldr x3, [x3, #0]
 const MOVZ_X1_0: u32 = 0xD280_0001; // mov x1, #0
 
 /// The page (ADRP) or low-12 (ADD, LDR/STR) field of a `kind` relocation at `place` reaching
@@ -440,7 +444,7 @@ struct Lay<'p, 'a> {
     /// The merged eh_frame's pc-relative fields as `apply` filled them (Image::eh_pointers).
     eh_pointers: AVec<'a, EhPointer>,
     stubs: AVec<'a, Target>,
-    nonshared: AVec<'a, (NonsharedStub, u32)>,
+    nonshared: AVec<'a, (NonsharedStub, Target)>,
     cells: AVec<'a, Cell>,
     cell_at: AVec<'a, u64>,
     veneers: AVec<'a, u64>,
@@ -481,6 +485,37 @@ impl<'p, 'a> Lay<'p, 'a> {
             off += s.len();
         }
         None
+    }
+
+    /// Resolves a synthesized `NonsharedStub`'s backing symbol (`__register_atfork`, `__cxa_atexit`,
+    /// `__cxa_at_quick_exit`, `__stack_chk_fail`) from `Plan::names`, honoring pulled C object
+    /// definitions, Rust `#[no_mangle]` exports (`Plan::words`), and dynamic imports alike.
+    fn nonshared_backing(&self, stub: NonsharedStub) -> Result<Target, LayoutError<'a>> {
+        let backing = stub.backing();
+        let unplaced = || LayoutError::Unplaced { name: backing, from: NONSHARED_ORIGIN };
+        let Ok(k) = self.plan.names.binary_search_by(|(n, _)| n.cmp(&backing)) else {
+            return Err(unplaced());
+        };
+        let entry = u32::try_from(k).map_err(|_| unplaced())?;
+        let Some(&(_, res)) = self.plan.names.get(k) else {
+            return Err(unplaced());
+        };
+        match res {
+            Resolution::Defined { object, symbol } => {
+                let def = self
+                    .plan
+                    .objects
+                    .get(usize::try_from(object).unwrap_or(usize::MAX))
+                    .and_then(|p| p.object.symbols.get(usize::try_from(symbol).unwrap_or(usize::MAX)))
+                    .map(|s| s.def);
+                def.and_then(|d| Self::def_target(object, d, 0)).ok_or_else(unplaced)
+            }
+            Resolution::Common { .. } => Ok(Target::Common { entry, offset: 0 }),
+            Resolution::Rust { word } => Ok(Target::Rust { word }),
+            Resolution::Import { index, .. } => Ok(Target::Import { index, addend: 0 }),
+            Resolution::Linker => Ok(Target::Linker { entry, offset: 0 }),
+            Resolution::Nonshared { stub: inner } => Ok(Target::Nonshared { stub: inner, offset: 0 }),
+        }
     }
 
     /// The refusal of relocation `r` of section (o, s): its member, section and target named.
@@ -875,11 +910,17 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
             }
         }
-        let mut nonshared: AVec<'a, (NonsharedStub, u32)> = Vec::new_in(self.alloc);
+        let mut nonshared: AVec<'a, (NonsharedStub, Target)> = Vec::new_in(self.alloc);
         for &(_, res) in plan.names.iter() {
-            if let Resolution::Nonshared { stub, backing_import } = res {
-                push(&mut nonshared, (stub, backing_import))?;
-                push(&mut cells, Cell::Plain(Target::Import { index: backing_import, addend: 0 }))?;
+            if let Resolution::Nonshared { stub } = res {
+                let backing = self.nonshared_backing(stub)?;
+                push(&mut nonshared, (stub, backing))?;
+                if !matches!(backing, Target::Rust { .. }) {
+                    push(&mut cells, Cell::Plain(backing))?;
+                }
+                if stub.needs_dso_handle() {
+                    push(&mut cells, Cell::DsoHandle)?;
+                }
             }
         }
         nonshared.sort_unstable();
@@ -1242,6 +1283,15 @@ impl<'p, 'a> Lay<'p, 'a> {
         Some(())
     }
 
+    /// Writes an 8-byte `adrp xN, cell@PAGE; ldr xN, [xN, cell@PAGEOFF]` at `at`.
+    fn write_got_load(&mut self, at: u64, adrp: u32, ldr: u32, cell: u64) -> Option<()> {
+        let a = adrp_to(adrp, at, cell).ok()?;
+        let b = lo12(ldr, cell, 3)?;
+        self.put32(at, a);
+        self.put32(at + 4, b);
+        Some(())
+    }
+
     /// Applies relocation `r` of section (o, s) to the bytes, or records its fixup.
     fn apply(&mut self, o: u32, s: u32, r: &Reloc) -> Result<(), LayoutError<'a>> {
         let from = self.origin(o);
@@ -1466,6 +1516,12 @@ impl<'p, 'a> Lay<'p, 'a> {
                     };
                     push(&mut self.tls, tls)?;
                 }
+                Cell::DsoHandle => {
+                    // Image header at address 0: rebased to `so_base` in standalone `.so`, or
+                    // kept at `exe_base + 0` when merged into an ELF executable (`native_merge`).
+                    self.put64(at, 0);
+                    push(&mut self.fixups, Fixup { at, to: FixTo::rebase(0) })?;
+                }
             }
         }
         Ok(())
@@ -1614,42 +1670,41 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             return Err(me.far_own(RelocKind::Page21, b"(a stub)", Reach::Distance { place: stub_at, to: cell }));
         }
     }
-    // Linux glibc `libc_nonshared.a` stubs: pass this image's own `__dso_handle` (ELF header at
-    // address 0) and tail-call the backing dynamic symbol in `libc.so.6` through the GOT.
+    // Linux glibc `libc_nonshared.a` stubs: load this image's `__dso_handle` from its rebased
+    // GOT cell (`Cell::DsoHandle`, invariant under `native_merge::merge_elf` shifts) and tail-call
+    // the resolved backing symbol (pulled object -> Rust word -> `libc.so.6` import).
     let mut nonshared_cur = me.nonshared_at;
     let mut k = 0;
     while k < me.nonshared.len() {
-        let Some(&(stub, backing_import)) = me.nonshared.get(k) else {
+        let Some(&(stub, backing)) = me.nonshared.get(k) else {
             break;
         };
         k += 1;
-        let cell = me
-            .cell(Cell::Plain(Target::Import { index: backing_import, addend: 0 }))
-            .ok_or(LayoutError::Unplaced { name: stub.backing(), from: NONSHARED_ORIGIN })?;
-        let tail_at = match stub {
-            NonsharedStub::PthreadAtfork => {
-                let Ok(adrp) = adrp_to(ADRP_X3, nonshared_cur, 0) else {
-                    return Err(me.far_nonshared(b"(pthread_atfork stub)", Reach::Distance { place: nonshared_cur, to: 0 }));
-                };
-                me.put32(nonshared_cur, adrp);
-                nonshared_cur + 4
+        let cell = match backing {
+            Target::Rust { word } => me.words_at + 8 * u64::from(word),
+            _ => me
+                .cell(Cell::Plain(backing))
+                .ok_or(LayoutError::Unplaced { name: stub.backing(), from: NONSHARED_ORIGIN })?,
+        };
+        let tail_at = if stub.needs_dso_handle() {
+            let dso_cell = me
+                .cell(Cell::DsoHandle)
+                .ok_or(LayoutError::Unplaced { name: b"__dso_handle", from: NONSHARED_ORIGIN })?;
+            let (load_at, adrp, ldr, next_at) = match stub {
+                NonsharedStub::PthreadAtfork => (nonshared_cur, ADRP_X3, LDR_X3, nonshared_cur + 8),
+                NonsharedStub::Atexit => {
+                    me.put32(nonshared_cur, MOVZ_X1_0);
+                    (nonshared_cur + 4, ADRP_X2, LDR_X2, nonshared_cur + 12)
+                }
+                NonsharedStub::AtQuickExit => (nonshared_cur, ADRP_X1, LDR_X1, nonshared_cur + 8),
+                NonsharedStub::StackChkFailLocal => (nonshared_cur, ADRP_X1, LDR_X1, nonshared_cur),
+            };
+            if me.write_got_load(load_at, adrp, ldr, dso_cell).is_none() {
+                return Err(me.far_nonshared(b"(nonshared __dso_handle)", Reach::Distance { place: load_at, to: dso_cell }));
             }
-            NonsharedStub::Atexit => {
-                me.put32(nonshared_cur, MOVZ_X1_0);
-                let Ok(adrp) = adrp_to(ADRP_X2, nonshared_cur + 4, 0) else {
-                    return Err(me.far_nonshared(b"(atexit stub)", Reach::Distance { place: nonshared_cur + 4, to: 0 }));
-                };
-                me.put32(nonshared_cur + 4, adrp);
-                nonshared_cur + 8
-            }
-            NonsharedStub::AtQuickExit => {
-                let Ok(adrp) = adrp_to(ADRP_X1, nonshared_cur, 0) else {
-                    return Err(me.far_nonshared(b"(at_quick_exit stub)", Reach::Distance { place: nonshared_cur, to: 0 }));
-                };
-                me.put32(nonshared_cur, adrp);
-                nonshared_cur + 4
-            }
-            NonsharedStub::StackChkFailLocal => nonshared_cur,
+            next_at
+        } else {
+            nonshared_cur
         };
         if me.write_x16(tail_at, X16_LDR, cell, 3).is_none() {
             return Err(me.far_nonshared(b"(a nonshared stub)", Reach::Distance { place: tail_at, to: cell }));
@@ -1757,15 +1812,6 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             import.weak = weak;
         }
     }
-    // Synthesized glibc `libc_nonshared.a` stubs require strong bindings to their backing
-    // dynamic symbols in `libc.so.6`.
-    for (_, res) in plan.names.iter() {
-        if let Resolution::Nonshared { backing_import, .. } = *res
-            && let Some(import) = imports.get_mut(usize::try_from(backing_import).unwrap_or(usize::MAX))
-        {
-            import.weak = false;
-        }
-    }
     let mut exports: AVec<'a, (&'a [u8], u64)> = Vec::new_in(alloc);
     for (entry, (name, res)) in plan.names.iter().enumerate() {
         let t = match *res {
@@ -1777,7 +1823,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 }
             }
             Resolution::Common { .. } => Target::Common { entry: entry as u32, offset: 0 },
-            Resolution::Nonshared { stub, .. } => Target::Nonshared { stub, offset: 0 },
+            Resolution::Nonshared { stub } => Target::Nonshared { stub, offset: 0 },
             // A linker name is the image's own, never an export (lld makes `___dso_handle`
             // private extern).
             Resolution::Rust { .. } | Resolution::Import { .. } | Resolution::Linker => continue,

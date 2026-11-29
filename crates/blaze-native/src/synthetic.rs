@@ -94,11 +94,16 @@ impl NonsharedStub {
     /// The dynamic symbol in `libc.so.6`, exported alias name(s), and encoded AArch64 stub size.
     const fn info(self) -> (&'static [u8], &'static [&'static [u8]], u64) {
         match self {
-            NonsharedStub::PthreadAtfork => (b"__register_atfork", &[b"pthread_atfork", b"__pthread_atfork"], 16),
-            NonsharedStub::Atexit => (b"__cxa_atexit", &[b"atexit"], 20),
-            NonsharedStub::AtQuickExit => (b"__cxa_at_quick_exit", &[b"at_quick_exit"], 16),
+            NonsharedStub::PthreadAtfork => (b"__register_atfork", &[b"pthread_atfork", b"__pthread_atfork"], 20),
+            NonsharedStub::Atexit => (b"__cxa_atexit", &[b"atexit"], 24),
+            NonsharedStub::AtQuickExit => (b"__cxa_at_quick_exit", &[b"at_quick_exit"], 20),
             NonsharedStub::StackChkFailLocal => (b"__stack_chk_fail", &[b"__stack_chk_fail_local"], 12),
         }
+    }
+
+    /// Whether this stub passes the image's `__dso_handle` (loaded from its GOT cell).
+    pub const fn needs_dso_handle(self) -> bool {
+        !matches!(self, NonsharedStub::StackChkFailLocal)
     }
 
     /// The dynamic symbol in `libc.so.6` that this stub tail-calls through the GOT.
