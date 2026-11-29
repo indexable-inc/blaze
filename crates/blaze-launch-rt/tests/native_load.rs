@@ -368,3 +368,97 @@ fn a_dlopen_refusal_names_the_unbound_symbol() {
     assert!(shown.contains("missing code signature"), "the refusal's cause is cut: {shown}");
     println!("native_load: dlopen's words typed: Unresolved `_missing_fn` (dyld, both forms, and ld.so); other words Refused");
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn glibc_nonshared_symbols_resolve_through_native_handle_and_dlsym_wins_interposition() {
+    let folder = filed("nonshared");
+    let mut mode = RunMode::new(alloc());
+    told(&mut mode);
+    let mut natives = DlNatives::new(folder.as_os_str().as_encoded_bytes()).expect("the folder fits");
+    mode.load_native(&mut natives, &mut SlotsOnly).unwrap_or_else(|why| panic!("the load: {why}"));
+
+    let sym = CodeSymbol([0x88; 32]);
+    let atfork_addr = native_lib::bind(Some(&mut natives), LIBRARY, sym, "pthread_atfork", false)
+        .expect("`pthread_atfork` resolves through glibc libc_nonshared.a fallback");
+    assert_eq!(atfork_addr, libc::pthread_atfork as *const () as usize as u64);
+    assert_eq!(
+        native_lib::bind(Some(&mut natives), LIBRARY, sym, "pthread_atfork", true),
+        Ok(atfork_addr),
+        "weak lookup of `pthread_atfork` resolves to the same non-zero address"
+    );
+    assert_eq!(
+        native_lib::bind(Some(&mut natives), LIBRARY, sym, "__pthread_atfork", false),
+        Ok(atfork_addr),
+        "`__pthread_atfork` alias resolves to `pthread_atfork`"
+    );
+
+    // SAFETY: `atfork_addr` is `libc::pthread_atfork`; POSIX permits NULL handlers (no-op returning 0).
+    let atfork_fn: unsafe extern "C" fn(
+        Option<unsafe extern "C" fn()>,
+        Option<unsafe extern "C" fn()>,
+        Option<unsafe extern "C" fn()>,
+    ) -> core::ffi::c_int = unsafe { core::mem::transmute(atfork_addr as usize) };
+    assert_eq!(unsafe { atfork_fn(None, None, None) }, 0, "calling resolved `pthread_atfork(NULL, NULL, NULL)` succeeds");
+
+    let atexit_addr = native_lib::bind(Some(&mut natives), LIBRARY, sym, "atexit", false)
+        .expect("`atexit` resolves through glibc libc_nonshared.a fallback");
+    assert_eq!(atexit_addr, libc::atexit as *const () as usize as u64);
+
+    let at_quick_exit_addr = native_lib::bind(Some(&mut natives), LIBRARY, sym, "at_quick_exit", false)
+        .expect("`at_quick_exit` resolves through glibc libc_nonshared.a fallback");
+    assert_ne!(at_quick_exit_addr, 0);
+
+    let stack_chk_addr = native_lib::bind(Some(&mut natives), LIBRARY, sym, "__stack_chk_fail_local", false)
+        .expect("`__stack_chk_fail_local` resolves to `libc.so.6`'s `__stack_chk_fail`");
+    // SAFETY: RTLD_DEFAULT lookup for a static NUL-terminated CStr.
+    let expected_stack_chk = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__stack_chk_fail".as_ptr()) };
+    assert_eq!(stack_chk_addr, expected_stack_chk as usize as u64);
+
+    // Shared-library symbols still resolve through `dlsym`.
+    let c_seven_addr = native_lib::bind(Some(&mut natives), LIBRARY, sym, "c_seven", false).expect("`c_seven` resolves");
+    // SAFETY: `c_seven` is `mov w0, #7; ret` in the loaded image.
+    let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(c_seven_addr as usize) };
+    assert_eq!(c_seven(), 7);
+    assert!(native_lib::bind(Some(&mut natives), LIBRARY, sym, "puts", false).is_ok());
+
+    // Nonexistent symbols still fail strongly and bind to 0 weakly.
+    assert!(matches!(
+        native_lib::bind(Some(&mut natives), LIBRARY, sym, "blaze_no_such_nonshared_symbol", false),
+        Err(RunModeError::Outside { .. })
+    ));
+    assert_eq!(
+        native_lib::bind(Some(&mut natives), LIBRARY, sym, "blaze_no_such_nonshared_symbol", true),
+        Ok(0)
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+
+    // Interposition check: if the native library itself exports `pthread_atfork`, `dlsym` wins
+    // over the `libc_nonshared.a` fallback.
+    const INTERPOSE_LIB: RecordId = RecordId([0x6d; 32]);
+    const INTERPOSE_IDENT: &str = "6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d";
+    let mut img = image();
+    img.exports.push((b"pthread_atfork", START));
+    let mut file: AVec<'static, u8> = Vec::new_in(alloc());
+    write(&img, INTERPOSE_IDENT, &mut file, alloc()).expect("interpose image writes");
+    let interpose_folder = std::env::temp_dir().join(format!("blaze-native-load-{}-interpose", std::process::id()));
+    std::fs::create_dir_all(&interpose_folder).expect("create interpose folder");
+    let mut path = [0u8; PATH_MOST];
+    let len = native_lib::record_path(interpose_folder.as_os_str().as_encoded_bytes(), INTERPOSE_LIB, &mut path).expect("record path");
+    let at = std::path::PathBuf::from(std::str::from_utf8(&path[..len]).expect("UTF-8 path"));
+    std::fs::write(&at, file.as_slice()).expect("write interpose so");
+
+    let mut interpose_natives = DlNatives::open_record(interpose_folder.as_os_str().as_encoded_bytes(), INTERPOSE_LIB)
+        .unwrap_or_else(|e| panic!("interpose open_record failed: {e}"));
+    let interposed_addr = native_lib::bind(Some(&mut interpose_natives), INTERPOSE_LIB, sym, "pthread_atfork", false)
+        .expect("interposed `pthread_atfork` binds");
+    assert_ne!(
+        interposed_addr,
+        libc::pthread_atfork as *const () as usize as u64,
+        "`dlsym` on the native handle must take precedence over the `libc_nonshared.a` fallback"
+    );
+    // SAFETY: the interposed `pthread_atfork` in our hand-laid image is `mov w0, #7; ret`.
+    let interposed_fn: extern "C" fn() -> i32 = unsafe { core::mem::transmute(interposed_addr as usize) };
+    assert_eq!(interposed_fn(), 7);
+    let _ = std::fs::remove_dir_all(&interpose_folder);
+}

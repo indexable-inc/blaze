@@ -112,3 +112,39 @@ fn observed_bind_traces_malloc_and_free_without_user_instrumentation() {
     clear_global();
     unsafe { std::alloc::dealloc(raw, layout) };
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn glibc_nonshared_symbols_resolve_through_dlsym_rtld_default() {
+    let atfork = Dlsym
+        .address("pthread_atfork", c"pthread_atfork")
+        .expect("`Dlsym` resolves glibc `libc_nonshared.a` `pthread_atfork`");
+    assert_eq!(atfork, libc::pthread_atfork as *const () as usize as u64);
+    assert_eq!(Dlsym.address("__pthread_atfork", c"__pthread_atfork"), Ok(atfork));
+    // SAFETY: `atfork` is `libc::pthread_atfork`; POSIX permits NULL handlers (no-op returning 0).
+    let atfork_fn: unsafe extern "C" fn(
+        Option<unsafe extern "C" fn()>,
+        Option<unsafe extern "C" fn()>,
+        Option<unsafe extern "C" fn()>,
+    ) -> core::ffi::c_int = unsafe { core::mem::transmute(atfork as usize) };
+    assert_eq!(unsafe { atfork_fn(None, None, None) }, 0);
+
+    assert_eq!(
+        Dlsym.address("atexit", c"atexit"),
+        Ok(libc::atexit as *const () as usize as u64)
+    );
+    assert!(Dlsym.address("at_quick_exit", c"at_quick_exit").is_ok());
+    assert!(Dlsym.address("__stack_chk_fail_local", c"__stack_chk_fail_local").is_ok());
+
+    // LauncherOwn delegates cleanly; comptime Table still walls off unlisted symbols.
+    let mut own = LauncherOwn::new(Dlsym);
+    assert_eq!(own.address("pthread_atfork", c"pthread_atfork"), Ok(atfork));
+    assert_eq!(
+        Table::no_data(Os::Linux).address("pthread_atfork", c"pthread_atfork"),
+        Err(BindError::NotInTable)
+    );
+    assert_eq!(
+        Dlsym.address("blaze_no_such_nonshared_symbol", c"blaze_no_such_nonshared_symbol"),
+        Err(BindError::NotFound)
+    );
+}

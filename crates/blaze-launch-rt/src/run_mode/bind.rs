@@ -87,7 +87,7 @@ pub trait Bind {
 pub struct Dlsym;
 
 impl Bind for Dlsym {
-    fn address(&mut self, _: &str, cname: &CStr) -> Result<u64, BindError> {
+    fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
         #[cfg(target_os = "macos")]
         // SAFETY: RTLD_DEFAULT searches all loaded images and cname is NUL-terminated.
         let address = unsafe {
@@ -97,10 +97,15 @@ impl Bind for Dlsym {
         // SAFETY: a lookup, by a live NUL-terminated name, among the images this process
         // loaded; it reads the name and returns an address or null.
         let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
-        match address.is_null() {
-            true => Err(BindError::NotFound),
-            false => Ok(address as u64),
+        if let Some(found) = crate::native_lib::dlsym_addr(address) {
+            return Ok(found);
         }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(fallback) = crate::native_lib::glibc_nonshared_fallback(libc::RTLD_DEFAULT, name) {
+            return Ok(fallback);
+        }
+        let _ = name;
+        Err(BindError::NotFound)
     }
 }
 
