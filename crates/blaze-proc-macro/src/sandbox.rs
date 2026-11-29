@@ -14,7 +14,7 @@
 //!   tree (by `..` or a link) stops the run with [`ProcLimit::Paths`], naming the path.
 //! - Standard output and error are dropped.
 
-use std::{ffi::{OsStr, OsString}, fs, io::{ErrorKind, Read as _}, os::unix::ffi::OsStrExt, path::{Component, Path, PathBuf}};
+use std::{ffi::{OsStr, OsString}, fs, io::{ErrorKind, Read as _}, os::unix::{ffi::OsStrExt, fs::OpenOptionsExt as _}, path::{Component, Path, PathBuf}, time::Instant};
 
 use blaze_expand::ProcLimit;
 use blaze_ids::ContentId;
@@ -377,6 +377,7 @@ enum StreamDigest {
     Digest(ContentId),
     Absent,
     Exceeded,
+    TimedOut,
 }
 
 enum LinkDigest {
@@ -384,28 +385,64 @@ enum LinkDigest {
     Uncacheable,
 }
 
+/// Result of snapshotting granted read-only filesystem roots for a confined native proc-macro call.
+pub(crate) enum SnapshotOutcome {
+    Complete(blaze_own::Vec<Read, blaze_own::SharedAlloc<'static>>),
+    Uncacheable,
+    TimedOut,
+}
+
 impl Files {
     /// Streams a file's bytes into the same domain-separated BLAKE3 hasher as [`digest`] using a
-    /// fixed 16 KiB stack buffer, enforcing per-file (`max_file_bytes`) and cumulative
-    /// (`remaining_total_bytes`) byte caps without ever loading the full file into memory.
+    /// fixed 16 KiB stack buffer, enforcing per-file (`max_file_bytes`), cumulative
+    /// (`remaining_total_bytes`), and wall-clock (`deadline`) bounds without blocking on FIFOs or
+    /// loading oversized files into memory.
     fn stream_digest(
         &self,
         rel: &Path,
         max_file_bytes: u64,
         remaining_total_bytes: &mut u64,
+        deadline: Option<Instant>,
     ) -> Result<StreamDigest, ()> {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(StreamDigest::TimedOut);
+        }
         match self {
             Files::Folder(root) | Files::Member { workspace: root, .. } => {
                 let real = match self.real(root, rel).map_err(|_| ())? {
                     Real::Found(real, _) => real,
                     Real::Missing | Real::Loop => return Ok(StreamDigest::Absent),
                 };
-                let mut file = match fs::File::open(&real) {
-                    Ok(f) => f,
+                // Reject non-regular files (FIFOs, sockets, char/block devices) before opening.
+                let pre_meta = match fs::symlink_metadata(&real) {
+                    Ok(m) => m,
                     Err(err) if err.kind() == ErrorKind::NotFound => return Ok(StreamDigest::Absent),
                     Err(_) => return Err(()),
                 };
-                let meta_len = file.metadata().map_err(|_| ())?.len();
+                if !pre_meta.file_type().is_file() {
+                    return Ok(StreamDigest::Exceeded);
+                }
+                if pre_meta.len() > max_file_bytes || pre_meta.len() > *remaining_total_bytes {
+                    return Ok(StreamDigest::Exceeded);
+                }
+                // Open with O_NONBLOCK | O_NOFOLLOW on Unix and re-verify via `fstat` so a race
+                // swapping the file for a FIFO or symlink can never hang or escape.
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true);
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+                let mut file = match opts.open(&real) {
+                    Ok(f) => f,
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(StreamDigest::Absent),
+                    #[cfg(unix)]
+                    Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(StreamDigest::Exceeded),
+                    Err(_) => return Err(()),
+                };
+                let meta = file.metadata().map_err(|_| ())?;
+                if !meta.file_type().is_file() {
+                    return Ok(StreamDigest::Exceeded);
+                }
+                let meta_len = meta.len();
                 if meta_len > max_file_bytes || meta_len > *remaining_total_bytes {
                     return Ok(StreamDigest::Exceeded);
                 }
@@ -413,10 +450,14 @@ impl Files {
                 let mut buf = [0u8; 16 * 1024];
                 let mut file_read: u64 = 0;
                 loop {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Ok(StreamDigest::TimedOut);
+                    }
                     let n = match file.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => n,
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(StreamDigest::Exceeded),
                         Err(_) => return Err(()),
                     };
                     let n_u64 = u64::try_from(n).map_err(|_| ())?;
@@ -481,6 +522,170 @@ impl Files {
             Files::Listed(_) => LinkDigest::Uncacheable,
         }
     }
+
+    /// Deterministically snapshots every directory listing (`dir:<rel>`), regular file
+    /// (`file:<rel>`), and symlink (`lstat:<rel>`, `link:<rel>`, plus followed target) beneath
+    /// `rel_roots` under entry, byte, and wall-clock `deadline` bounds.
+    pub(crate) fn snapshot_granted_roots(
+        &self,
+        rel_roots: &[&Path],
+        max_entries: usize,
+        max_file_bytes: u64,
+        max_total_bytes: u64,
+        deadline: Option<Instant>,
+    ) -> SnapshotOutcome {
+        let shared = blaze_own::SharedAlloc::global();
+        let mut out = blaze_own::Vec::new_in(shared);
+        let mut stack = blaze_own::Vec::new_in(shared);
+        let mut visited: usize = 0;
+        let mut remaining_bytes: u64 = max_total_bytes;
+
+        let push_read = |out: &mut blaze_own::Vec<Read, blaze_own::SharedAlloc<'static>>,
+                         subject,
+                         digest| {
+            if !out.iter().any(|it| it.subject == subject) {
+                out.push(Read { subject, digest });
+            }
+        };
+
+        for &rel_root in rel_roots {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return SnapshotOutcome::TimedOut;
+            }
+            match self.find(rel_root, false) {
+                Ok(Some(Found::Folder)) => {
+                    stack.push(rel_root.to_path_buf());
+                }
+                Ok(Some(Found::File(_))) => {
+                    match self.stream_digest(rel_root, max_file_bytes, &mut remaining_bytes, deadline) {
+                        Ok(StreamDigest::Digest(id)) => push_read(&mut out, Sandbox::subject("file", rel_root), Some(id)),
+                        Ok(StreamDigest::Absent) => push_read(&mut out, Sandbox::subject("file", rel_root), None),
+                        Ok(StreamDigest::Exceeded) | Err(()) => return SnapshotOutcome::Uncacheable,
+                        Ok(StreamDigest::TimedOut) => return SnapshotOutcome::TimedOut,
+                    }
+                }
+                Ok(Some(Found::Link(_) | Found::Loop)) => return SnapshotOutcome::Uncacheable,
+                Ok(None) => {
+                    push_read(&mut out, Sandbox::subject("stat", rel_root), None);
+                }
+                Err(_) => return SnapshotOutcome::Uncacheable,
+            }
+        }
+
+        while let Some(dir_rel) = stack.pop() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return SnapshotOutcome::TimedOut;
+            }
+            let Ok((canon, entries)) = self.listing(&dir_rel) else {
+                return SnapshotOutcome::Uncacheable;
+            };
+            let list_digest = listing_digest(&canon, &entries);
+            push_read(&mut out, Sandbox::subject("dir", &dir_rel), Some(list_digest));
+            for (name_bytes, filetype) in entries {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return SnapshotOutcome::TimedOut;
+                }
+                visited = visited.saturating_add(1);
+                if visited > max_entries {
+                    return SnapshotOutcome::Uncacheable;
+                }
+                let child_rel = if dir_rel.as_os_str().is_empty() {
+                    PathBuf::from(OsStr::from_bytes(&name_bytes))
+                } else {
+                    dir_rel.join(OsStr::from_bytes(&name_bytes))
+                };
+                match filetype {
+                    Filetype::Directory => stack.push(child_rel),
+                    Filetype::RegularFile => {
+                        match self.stream_digest(&child_rel, max_file_bytes, &mut remaining_bytes, deadline) {
+                            Ok(StreamDigest::Digest(id)) => {
+                                push_read(&mut out, Sandbox::subject("file", &child_rel), Some(id));
+                            }
+                            Ok(StreamDigest::Absent) => {
+                                push_read(&mut out, Sandbox::subject("file", &child_rel), None);
+                            }
+                            Ok(StreamDigest::Exceeded) | Err(()) => return SnapshotOutcome::Uncacheable,
+                            Ok(StreamDigest::TimedOut) => return SnapshotOutcome::TimedOut,
+                        }
+                    }
+                    Filetype::SymbolicLink => {
+                        let Ok(lstat) = self.find(&child_rel, false) else {
+                            return SnapshotOutcome::Uncacheable;
+                        };
+                        let lstat_dig = match lstat {
+                            Some(Found::Link(size)) => Some(stat_digest(Filetype::SymbolicLink, size)),
+                            Some(Found::File(size)) => Some(stat_digest(Filetype::RegularFile, size)),
+                            Some(Found::Folder) => Some(stat_digest(Filetype::Directory, 0)),
+                            Some(Found::Loop) => Some(stat_digest(Filetype::Unknown, 0)),
+                            None => None,
+                        };
+                        push_read(&mut out, Sandbox::subject("lstat", &child_rel), lstat_dig);
+                        match self.read_link_digest(&child_rel) {
+                            LinkDigest::Digest(id) => {
+                                push_read(&mut out, Sandbox::subject("link", &child_rel), Some(id));
+                            }
+                            LinkDigest::Uncacheable => return SnapshotOutcome::Uncacheable,
+                        }
+                        match self.find(&child_rel, true) {
+                            Ok(Some(Found::File(_))) => {
+                                match self.stream_digest(
+                                    &child_rel,
+                                    max_file_bytes,
+                                    &mut remaining_bytes,
+                                    deadline,
+                                ) {
+                                    Ok(StreamDigest::Digest(id)) => {
+                                        push_read(&mut out, Sandbox::subject("file", &child_rel), Some(id));
+                                    }
+                                    Ok(StreamDigest::Absent) => {
+                                        push_read(&mut out, Sandbox::subject("file", &child_rel), None);
+                                    }
+                                    Ok(StreamDigest::Exceeded) | Err(()) => return SnapshotOutcome::Uncacheable,
+                                    Ok(StreamDigest::TimedOut) => return SnapshotOutcome::TimedOut,
+                                }
+                            }
+                            Ok(Some(Found::Loop)) => {
+                                push_read(
+                                    &mut out,
+                                    Sandbox::subject("stat", &child_rel),
+                                    Some(stat_digest(Filetype::Unknown, 0)),
+                                );
+                                push_read(&mut out, Sandbox::subject("file", &child_rel), None);
+                            }
+                            Ok(None) => {
+                                push_read(&mut out, Sandbox::subject("stat", &child_rel), None);
+                                push_read(&mut out, Sandbox::subject("file", &child_rel), None);
+                            }
+                            Ok(Some(Found::Folder | Found::Link(_))) | Err(_) => {
+                                return SnapshotOutcome::Uncacheable;
+                            }
+                        }
+                    }
+                    _ => return SnapshotOutcome::Uncacheable,
+                }
+            }
+        }
+        SnapshotOutcome::Complete(out)
+    }
+}
+
+/// Snapshots a concrete on-disk directory tree (used for materialized `Files::Listed` directories
+/// so pre/post snapshots verify the exact bytes on disk that the worker reads).
+pub(crate) fn snapshot_disk_tree(
+    disk_root: &Path,
+    rel_roots: &[&Path],
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    deadline: Option<Instant>,
+) -> SnapshotOutcome {
+    Files::Folder(disk_root.to_path_buf()).snapshot_granted_roots(
+        rel_roots,
+        max_entries,
+        max_file_bytes,
+        max_total_bytes,
+        deadline,
+    )
 }
 
 /// A folder's entries, sorted by name.
@@ -491,7 +696,8 @@ fn listing(real: &Path) -> Vec<(Vec<u8>, Filetype)> {
             let filetype = match entry.file_type() {
                 Ok(ft) if ft.is_symlink() => Filetype::SymbolicLink,
                 Ok(ft) if ft.is_dir() => Filetype::Directory,
-                _ => Filetype::RegularFile,
+                Ok(ft) if ft.is_file() => Filetype::RegularFile,
+                _ => Filetype::Unknown,
             };
             entries.push((entry.file_name().into_encoded_bytes(), filetype));
         }
@@ -714,134 +920,23 @@ impl Sandbox {
 
     /// Deterministically snapshots every directory listing (`dir:<rel>`), regular file
     /// (`file:<rel>`), and symlink (`lstat:<rel>`, `link:<rel>`, plus followed target) beneath
-    /// `rel_roots` (relative to the package's served tree root), using the exact same digests that
-    /// [`answer_now`] recomputes on cache validation and streaming file contents in a bounded
-    /// stack buffer.
-    ///
-    /// Returns `Some(reads)` when every granted root fit within `max_entries`, `max_file_bytes`,
-    /// and `max_total_bytes` and contained no symlink escaping the served tree or pointing to a
-    /// directory. Returns `None` when any cap or uncacheable entry is encountered so the caller
-    /// never caches an incomplete or unsound snapshot (rule 18 & rule 21).
+    /// `rel_roots` under entry, byte, and wall-clock `deadline` bounds (delegating to
+    /// [`Files::snapshot_granted_roots`]).
     pub(crate) fn snapshot_granted_roots(
         &self,
         rel_roots: &[&Path],
         max_entries: usize,
         max_file_bytes: u64,
         max_total_bytes: u64,
-    ) -> Option<blaze_own::Vec<Read, blaze_own::SharedAlloc<'static>>> {
-        let shared = blaze_own::SharedAlloc::global();
-        let mut out = blaze_own::Vec::new_in(shared);
-        let mut stack = blaze_own::Vec::new_in(shared);
-        let mut visited: usize = 0;
-        let mut remaining_bytes: u64 = max_total_bytes;
-
-        let push_read = |out: &mut blaze_own::Vec<Read, blaze_own::SharedAlloc<'static>>,
-                         subject,
-                         digest| {
-            if !out.iter().any(|it| it.subject == subject) {
-                out.push(Read { subject, digest });
-            }
-        };
-
-        for &rel_root in rel_roots {
-            match self.package.files.find(rel_root, false) {
-                Ok(Some(Found::Folder)) => {
-                    stack.push(rel_root.to_path_buf());
-                }
-                Ok(Some(Found::File(_))) => {
-                    match self.package.files.stream_digest(rel_root, max_file_bytes, &mut remaining_bytes) {
-                        Ok(StreamDigest::Digest(id)) => push_read(&mut out, Self::subject("file", rel_root), Some(id)),
-                        Ok(StreamDigest::Absent) => push_read(&mut out, Self::subject("file", rel_root), None),
-                        Ok(StreamDigest::Exceeded) | Err(()) => return None,
-                    }
-                }
-                Ok(Some(Found::Link(_) | Found::Loop)) => return None,
-                Ok(None) => {
-                    push_read(&mut out, Self::subject("stat", rel_root), None);
-                }
-                Err(_) => return None,
-            }
-        }
-
-        while let Some(dir_rel) = stack.pop() {
-            let (canon, entries) = self.package.files.listing(&dir_rel).ok()?;
-            let list_digest = listing_digest(&canon, &entries);
-            push_read(&mut out, Self::subject("dir", &dir_rel), Some(list_digest));
-            for (name_bytes, filetype) in entries {
-                visited = visited.saturating_add(1);
-                if visited > max_entries {
-                    return None;
-                }
-                let child_rel = if dir_rel.as_os_str().is_empty() {
-                    PathBuf::from(OsStr::from_bytes(&name_bytes))
-                } else {
-                    dir_rel.join(OsStr::from_bytes(&name_bytes))
-                };
-                match filetype {
-                    Filetype::Directory => stack.push(child_rel),
-                    Filetype::RegularFile => {
-                        match self.package.files.stream_digest(&child_rel, max_file_bytes, &mut remaining_bytes) {
-                            Ok(StreamDigest::Digest(id)) => {
-                                push_read(&mut out, Self::subject("file", &child_rel), Some(id));
-                            }
-                            Ok(StreamDigest::Absent) => {
-                                push_read(&mut out, Self::subject("file", &child_rel), None);
-                            }
-                            Ok(StreamDigest::Exceeded) | Err(()) => return None,
-                        }
-                    }
-                    Filetype::SymbolicLink => {
-                        let lstat = self.package.files.find(&child_rel, false).ok()?;
-                        let lstat_dig = match lstat {
-                            Some(Found::Link(size)) => Some(stat_digest(Filetype::SymbolicLink, size)),
-                            Some(Found::File(size)) => Some(stat_digest(Filetype::RegularFile, size)),
-                            Some(Found::Folder) => Some(stat_digest(Filetype::Directory, 0)),
-                            Some(Found::Loop) => Some(stat_digest(Filetype::Unknown, 0)),
-                            None => None,
-                        };
-                        push_read(&mut out, Self::subject("lstat", &child_rel), lstat_dig);
-                        match self.package.files.read_link_digest(&child_rel) {
-                            LinkDigest::Digest(id) => {
-                                push_read(&mut out, Self::subject("link", &child_rel), Some(id));
-                            }
-                            LinkDigest::Uncacheable => return None,
-                        }
-                        match self.package.files.find(&child_rel, true) {
-                            Ok(Some(Found::File(_))) => {
-                                match self.package.files.stream_digest(
-                                    &child_rel,
-                                    max_file_bytes,
-                                    &mut remaining_bytes,
-                                ) {
-                                    Ok(StreamDigest::Digest(id)) => {
-                                        push_read(&mut out, Self::subject("file", &child_rel), Some(id));
-                                    }
-                                    Ok(StreamDigest::Absent) => {
-                                        push_read(&mut out, Self::subject("file", &child_rel), None);
-                                    }
-                                    Ok(StreamDigest::Exceeded) | Err(()) => return None,
-                                }
-                            }
-                            Ok(Some(Found::Loop)) => {
-                                push_read(
-                                    &mut out,
-                                    Self::subject("stat", &child_rel),
-                                    Some(stat_digest(Filetype::Unknown, 0)),
-                                );
-                                push_read(&mut out, Self::subject("file", &child_rel), None);
-                            }
-                            Ok(None) => {
-                                push_read(&mut out, Self::subject("stat", &child_rel), None);
-                                push_read(&mut out, Self::subject("file", &child_rel), None);
-                            }
-                            Ok(Some(Found::Folder | Found::Link(_))) | Err(_) => return None,
-                        }
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        Some(out)
+        deadline: Option<Instant>,
+    ) -> SnapshotOutcome {
+        self.package.files.snapshot_granted_roots(
+            rel_roots,
+            max_entries,
+            max_file_bytes,
+            max_total_bytes,
+            deadline,
+        )
     }
 
     /// Appends a verified granted-tree snapshot's reads into [`Self::reads`], deduplicating by

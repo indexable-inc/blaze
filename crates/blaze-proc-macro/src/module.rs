@@ -1230,10 +1230,13 @@ enum PublishPlant {
     RenameBeforeDigest,
     #[cfg(test)]
     SkipRaceLoserParentSync,
+    #[cfg(test)]
+    SkipCreatedParentSync,
 }
 
 trait PublishFs {
-    fn create_dir_all(&mut self, path: &Path) -> Result<(), IoError>;
+    fn exists_dir(&self, path: &Path) -> bool;
+    fn create_dir(&mut self, path: &Path) -> Result<(), IoError>;
     fn remove_dir_all(&mut self, path: &Path) -> Result<(), IoError>;
     fn write_and_sync_file(&mut self, path: &Path, bytes: &[u8], executable: bool) -> Result<(), IoError>;
     fn sync_dir(&mut self, path: &Path) -> Result<(), IoError>;
@@ -1249,8 +1252,12 @@ trait PublishFs {
 struct OsPublishFs;
 
 impl PublishFs for OsPublishFs {
-    fn create_dir_all(&mut self, path: &Path) -> Result<(), IoError> {
-        fs::create_dir_all(path)
+    fn exists_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn create_dir(&mut self, path: &Path) -> Result<(), IoError> {
+        fs::create_dir(path)
     }
 
     fn remove_dir_all(&mut self, path: &Path) -> Result<(), IoError> {
@@ -1372,6 +1379,40 @@ struct PublishPayload<'a> {
     bin_bytes: &'a [u8],
 }
 
+/// Creates `dir` and any missing ancestors step-by-step, calling `sync_dir` on every parent
+/// directory whose child directory was created (including after an `AlreadyExists` creation race)
+/// so newly created store ancestor directories survive power loss.
+fn ensure_dir_durable(
+    fs_ops: &mut impl PublishFs,
+    dir: &Path,
+    sync_created_parents: bool,
+) -> Result<(), ModuleError> {
+    let mut missing = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
+    for anc in dir.ancestors() {
+        if anc.as_os_str().is_empty() || fs_ops.exists_dir(anc) {
+            break;
+        }
+        missing.push(anc.to_path_buf());
+    }
+    for to_create in missing.iter().rev() {
+        match fs_ops.create_dir(to_create) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && fs_ops.exists_dir(to_create) => {}
+            Err(error) => return Err(ModuleError::Io { path: to_create.to_path_buf(), error }),
+        }
+        if sync_created_parents
+            && let Some(parent) = to_create.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs_ops.sync_dir(parent).map_err(|error| ModuleError::Io {
+                path: parent.to_path_buf(),
+                error,
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn publish_native_bin_dir(
     fs_ops: &mut impl PublishFs,
     modules_dir: &Path,
@@ -1383,12 +1424,13 @@ fn publish_native_bin_dir(
 ) -> Result<(), ModuleError> {
     #[cfg(not(test))]
     let _ = plant;
-    fs_ops.create_dir_all(modules_dir).map_err(|error| ModuleError::Io {
-        path: modules_dir.to_path_buf(),
-        error,
-    })?;
+    #[cfg(test)]
+    let sync_created_parents = plant != PublishPlant::SkipCreatedParentSync;
+    #[cfg(not(test))]
+    let sync_created_parents = true;
+    ensure_dir_durable(fs_ops, modules_dir, sync_created_parents)?;
     let _ = fs_ops.remove_dir_all(stage);
-    fs_ops.create_dir_all(stage).map_err(|error| ModuleError::Io {
+    fs_ops.create_dir(stage).map_err(|error| ModuleError::Io {
         path: stage.to_path_buf(),
         error,
     })?;
@@ -1792,10 +1834,18 @@ mod header_tests {
         }
 
         impl SimCrashFs {
-            fn new(fail_at: Option<usize>, crash_at: Option<usize>, drop_unsynced: bool) -> Self {
+            fn new(store_root: &Path, fail_at: Option<usize>, crash_at: Option<usize>, drop_unsynced: bool) -> Self {
+                let mut volatile = SimDisk::default();
+                let mut durable = SimDisk::default();
+                let mut cur = PathBuf::new();
+                for comp in store_root.components() {
+                    cur.push(comp);
+                    volatile.dirs.insert(cur.clone());
+                    durable.dirs.insert(cur.clone());
+                }
                 Self {
-                    volatile: SimDisk::default(),
-                    durable: SimDisk::default(),
+                    volatile,
+                    durable,
                     synced_dirs: BTreeSet::new(),
                     renamed_durable_files: BTreeMap::new(),
                     op_count: 0,
@@ -1821,13 +1871,23 @@ mod header_tests {
         }
 
         impl PublishFs for SimCrashFs {
-            fn create_dir_all(&mut self, path: &Path) -> Result<(), IoError> {
-                self.tick("create_dir_all")?;
-                let mut cur = PathBuf::new();
-                for comp in path.components() {
-                    cur.push(comp);
-                    self.volatile.dirs.insert(cur.clone());
+            fn exists_dir(&self, path: &Path) -> bool {
+                self.volatile.dirs.contains(path)
+            }
+
+            fn create_dir(&mut self, path: &Path) -> Result<(), IoError> {
+                self.tick("create_dir")?;
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && !self.volatile.dirs.contains(parent)
+                {
+                    return Err(IoError::new(ErrorKind::NotFound, "parent missing"));
                 }
+                if self.volatile.dirs.contains(path) {
+                    return Err(IoError::new(ErrorKind::AlreadyExists, "dir exists"));
+                }
+                // New directory exists in volatile state ONLY until its parent dir is synced!
+                self.volatile.dirs.insert(path.to_path_buf());
                 Ok(())
             }
 
@@ -1854,19 +1914,14 @@ mod header_tests {
             fn sync_dir(&mut self, path: &Path) -> Result<(), IoError> {
                 self.tick("sync_dir")?;
                 self.synced_dirs.insert(path.to_path_buf());
-                if self.volatile.dirs.contains(path) {
-                    self.durable.dirs.insert(path.to_path_buf());
-                }
-                // Persist direct child files of `path` into `durable`.
+                // Syncing `path` persists its direct entries (files and child directories) — it
+                // does NOT persist `path` itself in `path.parent()` (the parent must be synced for
+                // `path` to be reachable after crash!).
                 for (fpath, file) in &self.volatile.files {
                     if fpath.parent() == Some(path) {
                         self.durable.files.insert(fpath.clone(), file.clone());
                     }
                 }
-                // Persist direct child directories of `path` into `durable`; for a renamed child
-                // dir, ONLY files already synced in its staging dir before rename become durable
-                // when the parent dir is synced (unsynced post-rename additions require syncing
-                // the child dir itself).
                 for dpath in &self.volatile.dirs {
                     if dpath.parent() == Some(path) {
                         self.durable.dirs.insert(dpath.clone());
@@ -1929,7 +1984,9 @@ mod header_tests {
             }
         }
 
-        let modules_dir = PathBuf::from("/store/proc-macro/modules");
+        let store_root = PathBuf::from("/store");
+        let proc_macro_dir = store_root.join("proc-macro");
+        let modules_dir = proc_macro_dir.join("modules");
         let stage = modules_dir.join(".tmp-key-1-0");
         let stage_b = modules_dir.join(".tmp-key-2-0");
         let final_dir = modules_dir.join("key-native-1");
@@ -1945,13 +2002,16 @@ mod header_tests {
         };
 
         let check_durable_oracle = |disk: &SimDisk, must_exist: bool| -> Result<(), String> {
-            let exists = disk.dirs.contains(&final_dir);
-            if !exists {
+            let reachable = disk.dirs.contains(&store_root)
+                && disk.dirs.contains(&proc_macro_dir)
+                && disk.dirs.contains(&modules_dir)
+                && disk.dirs.contains(&final_dir);
+            if !reachable {
                 if must_exist {
-                    return Err("expected final_dir to be durable after Ok publish".to_owned());
+                    return Err("expected final_dir and all created ancestors to be durably reachable after Ok publish".to_owned());
                 }
                 // No orphan file under final_dir may exist if final_dir itself is absent.
-                if disk.files.keys().any(|p| p.starts_with(&final_dir)) {
+                if !disk.dirs.contains(&final_dir) && disk.files.keys().any(|p| p.starts_with(&final_dir)) {
                     return Err("orphan durable files under absent final_dir".to_owned());
                 }
                 return Ok(());
@@ -1976,8 +2036,9 @@ mod header_tests {
         };
 
         let run_matrix = |plant: PublishPlant| -> Result<(), String> {
-            // 1. Clean publish must succeed and satisfy oracle with must_exist=true.
-            let mut clean = SimCrashFs::new(None, None, true);
+            // 1. Clean publish on a fresh store (only `/store` exists) must succeed and satisfy
+            //    full ancestor + file reachability oracle with must_exist=true.
+            let mut clean = SimCrashFs::new(&store_root, None, None, true);
             publish_native_bin_dir(&mut clean, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant)
                 .map_err(|e| format!("clean publish failed: {e}"))?;
             check_durable_oracle(&clean.durable, true)?;
@@ -1985,24 +2046,25 @@ mod header_tests {
 
             // 2. Inject I/O error at EVERY op index 0..total_ops.
             for fail_at in 0..total_ops {
-                let mut fs_sim = SimCrashFs::new(Some(fail_at), None, true);
+                let mut fs_sim = SimCrashFs::new(&store_root, Some(fail_at), None, true);
                 let _ = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant);
                 check_durable_oracle(&fs_sim.durable, false)?;
             }
 
             // 3. Inject power-loss crash at EVERY op index 0..=total_ops.
             for crash_at in 0..=total_ops {
-                let mut fs_sim = SimCrashFs::new(None, Some(crash_at), true);
+                let mut fs_sim = SimCrashFs::new(&store_root, None, Some(crash_at), true);
                 let res = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant);
                 check_durable_oracle(&fs_sim.durable, res.is_ok())?;
             }
 
-            // 4. Two-writer race interleaving: Writer A writes & syncs its stage and renames into
-            //    `final_dir` WITHOUT yet calling `sync_dir(modules_dir)`; Writer B runs and hits
-            //    `DirectoryNotEmpty`, then power loss occurs immediately after Writer B returns Ok!
-            let mut race_fs = SimCrashFs::new(None, None, true);
-            race_fs.create_dir_all(&modules_dir).expect("mkdir modules");
-            race_fs.create_dir_all(&stage).expect("mkdir stage A");
+            // 4. Two-writer race interleaving: Writer A creates & syncs ancestors, writes & syncs
+            //    its stage, and renames into `final_dir` WITHOUT yet calling `sync_dir(modules_dir)`;
+            //    Writer B runs and hits `DirectoryNotEmpty`, then power loss occurs immediately
+            //    after Writer B returns Ok!
+            let mut race_fs = SimCrashFs::new(&store_root, None, None, true);
+            ensure_dir_durable(&mut race_fs, &modules_dir, true).expect("mkdir modules");
+            race_fs.create_dir(&stage).expect("mkdir stage A");
             race_fs.write_and_sync_file(&stage.join("identity"), payload.identity, false).expect("id");
             race_fs.write_and_sync_file(&stage.join("macros"), payload.macros, false).expect("macros");
             race_fs.write_and_sync_file(&stage.join("decls"), payload.decls_line, false).expect("decls");
@@ -2020,12 +2082,12 @@ mod header_tests {
             Ok(())
         };
 
-        // Clean implementation passes every failure, crash, and 2-writer race point.
+        // Clean implementation passes every failure, crash, fresh-store, and 2-writer race point.
         run_matrix(PublishPlant::None).expect("clean publish DST must pass");
 
         // Race-loser MUST fail closed when an existing `final_dir` is incomplete/corrupt (missing `macros`).
-        let mut corrupt_fs = SimCrashFs::new(None, None, true);
-        corrupt_fs.create_dir_all(&final_dir).expect("mkdir final");
+        let mut corrupt_fs = SimCrashFs::new(&store_root, None, None, true);
+        ensure_dir_durable(&mut corrupt_fs, &final_dir, true).expect("mkdir final");
         corrupt_fs.write_and_sync_file(&final_dir.join(BIN_SHA256_FILENAME), payload.digest_line, false).expect("sha");
         corrupt_fs.write_and_sync_file(&final_dir.join(NATIVE_BIN_FILENAME), payload.bin_bytes, true).expect("bin");
         assert!(
@@ -2049,6 +2111,12 @@ mod header_tests {
         assert!(
             run_matrix(PublishPlant::SkipRaceLoserParentSync).is_err(),
             "DST must catch PublishPlant::SkipRaceLoserParentSync"
+        );
+
+        // Planted-bug control 4: skipping parent dir sync on newly created store ancestors MUST fail.
+        assert!(
+            run_matrix(PublishPlant::SkipCreatedParentSync).is_err(),
+            "DST must catch PublishPlant::SkipCreatedParentSync"
         );
     }
 

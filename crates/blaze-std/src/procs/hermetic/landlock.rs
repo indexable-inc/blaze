@@ -184,7 +184,10 @@ pub(super) fn prepare_with_exec(
         }
     }
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
-    let scope_signals = deny_signals || (!processes && abi < 6);
+    // On Landlock ABI >= 6, `LANDLOCK_SCOPE_SIGNAL` already isolates signals to the sandbox domain
+    // while preserving intra-sandbox signals (`kill(getpid(), 0)`, `raise()`, `pthread_kill()`).
+    // On ABI 3–5 where `LANDLOCK_SCOPE_SIGNAL` is unavailable, deny signal syscalls via seccomp.
+    let scope_signals = (deny_signals || !processes) && abi < 6;
     let filter_len = confine::build_scoped(Filter { processes }, scope_signals, &mut filter).len();
     let seconds = budget.cpu.as_secs() + u64::from(budget.cpu.subsec_nanos() > 0);
     let limits = [

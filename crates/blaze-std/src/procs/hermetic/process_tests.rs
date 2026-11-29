@@ -494,6 +494,12 @@ fn run_served_confined_child() {
                 Err(blaze_sys::Errno::Perm) => "eperm",
                 Err(_) => "other_err",
             };
+            let self_pid = i32::try_from(std::process::id()).expect("self pid fits i32");
+            let self_sig = match blaze_sys::linux::kill(self_pid, 0) {
+                Ok(()) => "ok",
+                Err(blaze_sys::Errno::Perm) => "eperm",
+                Err(_) => "other_err",
+            };
             let panic_caught = if std::panic::catch_unwind(|| panic!("contained")).is_err() {
                 "ok"
             } else {
@@ -501,7 +507,7 @@ fn run_served_confined_child() {
             };
             let thr = std::thread::spawn(|| 40u32 + 2u32).join().expect("thread join");
             std::format!(
-                "read_inside={r_in};read_outside={r_out};write_inside={w_in};socket_inet={sock};kill_parent={sig};panic_caught={panic_caught};thread={thr}"
+                "read_inside={r_in};read_outside={r_out};write_inside={w_in};socket_inet={sock};kill_parent={sig};kill_self={self_sig};panic_caught={panic_caught};thread={thr}"
             )
         };
         let reply_bytes = reply.as_bytes();
@@ -575,12 +581,17 @@ fn start_served_confined_enforces_readonly_landlock_and_seccomp_over_child_fd() 
     };
 
     let parent_pid = std::process::id();
+    let abi = blaze_sys::linux::landlock_abi().expect("landlock abi");
+    let expected_self = if abi >= 6 { "ok" } else { "eperm" };
     let req = std::format!("{inside_file}\n{outside_file}\n{write_target}\n{parent_pid}");
     let reply = send_and_recv(&mut child, &req);
+    let expected = std::format!(
+        "read_inside=ok;read_outside=eacces;write_inside=eacces;socket_inet=eperm;kill_parent=eperm;kill_self={expected_self};panic_caught=ok;thread=42"
+    );
     assert_eq!(
         reply,
-        "read_inside=ok;read_outside=eacces;write_inside=eacces;socket_inet=eperm;kill_parent=eperm;panic_caught=ok;thread=42",
-        "unexpected confined child report: {reply}"
+        expected,
+        "unexpected confined child report (landlock abi={abi}): {reply}"
     );
     // Second round-trip proves persistent bidirectional IPC over CHILD_FD stays healthy.
     assert_eq!(send_and_recv(&mut child, "ping"), "pong");

@@ -13,7 +13,7 @@
 )]
 
 use core::{fmt, time::Duration};
-use std::{path::Path, sync::Mutex};
+use std::{path::Path, sync::Mutex, time::Instant};
 
 use blaze_core::{
     linked::channel::{Channel, ChannelError, Message as ChanMessage, PREFIX},
@@ -38,7 +38,7 @@ use crate::{
         ChildMsg, HostMsg, MAGIC, MAX_DISPATCHES, MAX_FRAME_BYTES, PROTO_VERSION, ProtoError,
         decode_child_body, encode_host_frame, validate_hello,
     },
-    sandbox::{Package, Sandbox},
+    sandbox::{Files, Package, Sandbox, SnapshotOutcome, snapshot_disk_tree},
     server::{Outcome, ProduceError, Server, ServerError, Tracked},
 };
 
@@ -76,6 +76,14 @@ pub const MAX_GRANTED_SNAPSHOT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum retained capacity of `inbox`/`outbox` on an idle pooled worker; buffers that grew past
 /// this threshold during a large expansion are released before returning the worker to the pool.
 pub const IDLE_BUFFER_CAP_LIMIT: usize = 64 * 1024;
+
+/// Sentinel [`ReadKind::ProcMacro`] subject attached to [`Produced::reads`] whenever a confined
+/// `native.bin` expansion is uncacheable (snapshot cap exceeded, FIFO/special file, symlink
+/// escape, mid-expansion file mutation, or tampered materialized directory). Because
+/// `blaze-expand`'s `Reads::askable()` rejects any `ReadKind::ProcMacro` read and `answer_now`
+/// rejects this subject as unknown, neither `blaze-expand`/`blaze-scope` nor `ProcMacros` can
+/// ever persist or reuse an uncacheable expansion (rule 21).
+pub const UNCACHEABLE_SUBJECT: &str = "uncacheable:native-bin";
 
 /// Output of one Tier-2 `native.bin` expansion, together with whether its granted-tree read
 /// snapshot completed within bounds and is therefore safe to persist in the expansion cache.
@@ -612,19 +620,68 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
             .map_err(server_err_to_call_error)?;
         let deadline = Deadline::after(self.transport.now(), self.config.call_timeout);
 
-        // Snapshot all granted read-only roots BEFORE running the worker (bounded by entry count,
-        // per-file bytes, and total bytes). After the worker returns, we snapshot again and only
-        // cache when BOTH snapshots succeed and are identical — preventing a mid-expansion file
-        // edit from binding post-edit digests to pre-edit generated tokens (rule 21).
-        let pre_snapshot = if granted_rel_roots.is_empty() {
-            Some(OwnVec::new_in(SharedAlloc::global()))
-        } else {
-            sandbox.snapshot_granted_roots(
+        let cfg = self.config;
+        let snapshot_deadline = Instant::now().checked_add(cfg.call_timeout);
+        let take_disk_snapshot = |sb: &Sandbox| -> SnapshotOutcome {
+            if granted_rel_roots.is_empty() {
+                return SnapshotOutcome::Complete(OwnVec::new_in(SharedAlloc::global()));
+            }
+            // For `Files::Listed`, snapshot the ACTUAL materialized directory on disk that the
+            // confined worker reads (never just the in-memory `Files::Listed` bytes).
+            if matches!(sb.package().files, Files::Listed(_))
+                && let Some(dir) = paths.manifest_dir
+            {
+                return snapshot_disk_tree(
+                    Path::new(dir),
+                    granted_rel_roots,
+                    cfg.snapshot_max_entries,
+                    cfg.snapshot_max_file_bytes,
+                    cfg.snapshot_max_total_bytes,
+                    snapshot_deadline,
+                );
+            }
+            sb.snapshot_granted_roots(
                 granted_rel_roots,
-                self.config.snapshot_max_entries,
-                self.config.snapshot_max_file_bytes,
-                self.config.snapshot_max_total_bytes,
+                cfg.snapshot_max_entries,
+                cfg.snapshot_max_file_bytes,
+                cfg.snapshot_max_total_bytes,
+                snapshot_deadline,
             )
+        };
+        let snapshot_timeout_err = || CallError::Limit {
+            limit: ProcLimit::Fuel,
+            why: fmt_err(format_args!("native proc-macro snapshot timed out"))
+                .as_str()
+                .into(),
+        };
+
+        // Snapshot all granted read-only roots BEFORE running the worker (bounded by entry count,
+        // per-file bytes, total bytes, and wall-clock deadline). For `Files::Listed`, also verify
+        // the materialized on-disk tree matches the expected in-memory listing so tampering or
+        // corruption in the materialized dir can never produce a cached entry.
+        let pre_snapshot = match take_disk_snapshot(&sandbox) {
+            SnapshotOutcome::TimedOut => return Err(snapshot_timeout_err()),
+            SnapshotOutcome::Uncacheable => None,
+            SnapshotOutcome::Complete(pre) => {
+                if !granted_rel_roots.is_empty()
+                    && matches!(sandbox.package().files, Files::Listed(_))
+                    && paths.manifest_dir.is_some()
+                {
+                    match sandbox.snapshot_granted_roots(
+                        granted_rel_roots,
+                        self.config.snapshot_max_entries,
+                        self.config.snapshot_max_file_bytes,
+                        self.config.snapshot_max_total_bytes,
+                        snapshot_deadline,
+                    ) {
+                        SnapshotOutcome::TimedOut => return Err(snapshot_timeout_err()),
+                        SnapshotOutcome::Complete(expected) if expected == pre => Some(pre),
+                        SnapshotOutcome::Complete(_) | SnapshotOutcome::Uncacheable => None,
+                    }
+                } else {
+                    Some(pre)
+                }
+            }
         };
 
         self.send_msg(
@@ -733,21 +790,13 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
         // match with `pre_snapshot` before attaching the reads and marking the expansion cacheable
         // (rule 21: any mid-expansion edit, add, delete, or symlink retarget forces `cacheable = false`).
         let cacheable = if let Some(pre) = pre_snapshot {
-            let post_snapshot = if granted_rel_roots.is_empty() {
-                Some(OwnVec::new_in(SharedAlloc::global()))
-            } else {
-                sandbox.snapshot_granted_roots(
-                    granted_rel_roots,
-                    self.config.snapshot_max_entries,
-                    self.config.snapshot_max_file_bytes,
-                    self.config.snapshot_max_total_bytes,
-                )
-            };
-            if post_snapshot.as_ref() == Some(&pre) {
-                sandbox.record_reads(pre);
-                true
-            } else {
-                false
+            match take_disk_snapshot(&sandbox) {
+                SnapshotOutcome::TimedOut => return Err(snapshot_timeout_err()),
+                SnapshotOutcome::Complete(post) if post == pre => {
+                    sandbox.record_reads(pre);
+                    true
+                }
+                SnapshotOutcome::Complete(_) | SnapshotOutcome::Uncacheable => false,
             }
         } else {
             false
@@ -758,6 +807,11 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
             let answer = read.digest.map_or(ReadAnswer::Absent, ReadAnswer::Digest);
             reads
                 .push(ReadKind::ProcMacro, &read.subject, answer)
+                .map_err(|err| err_text(format_args!("its reads do not fit: {err:?}")).into())?;
+        }
+        if !cacheable {
+            reads
+                .push(ReadKind::ProcMacro, UNCACHEABLE_SUBJECT, ReadAnswer::Absent)
                 .map_err(|err| err_text(format_args!("its reads do not fit: {err:?}")).into())?;
         }
         if let (true, Ok(file)) = (server.asked_file, call.file) {
@@ -1292,6 +1346,12 @@ mod tests {
             NativeBinConfig::STANDARD,
         );
 
+        let mat_dir = std::env::temp_dir().join(format!("blaze-native-bin-full-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mat_dir);
+        std::fs::create_dir_all(mat_dir.join(".sqlx")).expect("mkdir .sqlx");
+        std::fs::write(mat_dir.join(".sqlx/q.json"), b"{\"query\":\"SELECT 1\"}").expect("write q.json");
+        let mat_dir_str = mat_dir.to_str().expect("utf8");
+
         let pkg = make_test_package(
             &[("SQLX_OFFLINE", "true")],
             &[(".sqlx/q.json", b"{\"query\":\"SELECT 1\"}")],
@@ -1304,7 +1364,7 @@ mod tests {
         };
         let input = lex("SELECT 1", Edition::E2021, alloc).expect("lex");
         let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
-        let paths = NativePaths { manifest_dir: Some("/real/host/pkg"), workspace_root: None };
+        let paths = NativePaths { manifest_dir: Some(mat_dir_str), workspace_root: None };
 
         // Expansion 1: verifies tokens + tracked reads (with virtual machine-independent paths!)
         let root_slice = [Path::new("")];
@@ -1321,7 +1381,7 @@ mod tests {
         for entry in prod1.reads.list() {
             let subject = prod1.reads.subject(entry);
             assert_eq!(entry.kind, ReadKind::ProcMacro);
-            assert!(!subject.contains("/real/host"), "host path must never leak into Reads: {subject}");
+            assert!(!subject.contains(mat_dir_str), "host path must never leak into Reads: {subject}");
             if subject == "env:SQLX_OFFLINE" {
                 saw_env_sqlx = true;
             } else if subject == "env:CARGO_MANIFEST_DIR" {
@@ -1356,6 +1416,7 @@ mod tests {
 
         server.shutdown();
         handle.join().expect("peer thread");
+        let _ = std::fs::remove_dir_all(&mat_dir);
     }
 
     #[test]
@@ -1820,6 +1881,14 @@ mod tests {
             )
             .expect("expand succeeds even when uncacheable");
         assert!(!exp.cacheable, "mid-expansion file mutation MUST set cacheable=false");
+        assert!(
+            exp.produced.reads.askable().is_err(),
+            "uncacheable expansion MUST carry non-askable ProcMacro read so blaze-expand never persists it"
+        );
+        assert!(
+            crate::hook::read_now(&pkg, UNCACHEABLE_SUBJECT).is_err(),
+            "uncacheable sentinel subject must never validate as held"
+        );
         srv.shutdown();
         h.join().expect("join");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1956,6 +2025,10 @@ mod tests {
             )
             .expect("expand succeeds");
         assert!(!exp.cacheable, "exceeding snapshot byte cap MUST set cacheable=false");
+        assert!(
+            exp.produced.reads.askable().is_err(),
+            "uncacheable expansion MUST carry non-askable ProcMacro read so blaze-expand never persists it"
+        );
         srv.shutdown();
         h.join().expect("join");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2092,5 +2165,209 @@ mod tests {
 
         srv.shutdown();
         h.join().expect("join");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loopback_fifo_in_granted_dir_returns_uncacheable_without_hanging() {
+        use std::ffi::CString;
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let dir = std::env::temp_dir().join(format!("blaze-native-bin-fifo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("ok.txt"), b"hello").expect("ok.txt");
+        let fifo = dir.join("pipe.fifo");
+        let c_fifo = CString::new(fifo.to_str().expect("utf8")).expect("cstr");
+        // SAFETY: `c_fifo` is a valid NUL-terminated path passed to POSIX `mkfifo`.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let pkg = Arc::new(
+            Package::new(Files::Folder(dir.clone()), PackageEnv::set_only(Vec::new()).expect("env"))
+                .expect("Package"),
+        );
+        let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
+        let input = lex("", Edition::E2021, alloc).expect("lex");
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+
+        let (mut srv, h) = run_loopback_peer(
+            |mut fd| {
+                let mut buf = Vec::new();
+                let _ = read_host_frame(&mut fd, &mut buf);
+                write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
+                let _ = read_host_frame(&mut fd, &mut buf);
+                let mut out_bytes = Vec::new();
+                let mut ww = WireWriter { out: &mut out_bytes };
+                ww.ok(true);
+                ww.some(false);
+                write_child_msg(&mut fd, &ChildMsg::Output { bytes: &out_bytes });
+                let _ = read_host_frame(&mut fd, &mut buf);
+            },
+            NativeBinConfig::STANDARD,
+        );
+        let dir_str = dir.to_str().expect("utf8");
+        let exp = srv
+            .expand(
+                &export,
+                &call,
+                Edition::E2021,
+                Sandbox::new(Arc::clone(&pkg)),
+                Limits::STANDARD,
+                NativePaths { manifest_dir: Some(dir_str), workspace_root: None },
+                &[Path::new("")],
+                heap.alloc(),
+                alloc,
+            )
+            .expect("expand with FIFO must complete immediately without hanging");
+        assert!(!exp.cacheable, "FIFO in granted dir must mark expansion uncacheable");
+        assert!(exp.produced.reads.askable().is_err(), "uncacheable expansion must not be askable/persistable");
+        srv.shutdown();
+        h.join().expect("join");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_expired_snapshot_deadline_returns_timeout_error() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let dir = std::env::temp_dir().join(format!("blaze-native-bin-snap-timeout-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("a.txt"), b"hello").expect("a.txt");
+
+        let pkg = Arc::new(
+            Package::new(Files::Folder(dir.clone()), PackageEnv::set_only(Vec::new()).expect("env"))
+                .expect("Package"),
+        );
+        let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
+        let input = lex("", Edition::E2021, alloc).expect("lex");
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+
+        let cfg = NativeBinConfig {
+            call_timeout: Duration::ZERO,
+            ..NativeBinConfig::STANDARD
+        };
+        let (mut srv, h) = run_loopback_peer(
+            |mut fd| {
+                let mut buf = Vec::new();
+                let _ = read_host_frame(&mut fd, &mut buf);
+                write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
+                let _ = read_host_frame(&mut fd, &mut buf);
+            },
+            cfg,
+        );
+        let dir_str = dir.to_str().expect("utf8");
+        let err = match srv.expand(
+            &export,
+            &call,
+            Edition::E2021,
+            Sandbox::new(Arc::clone(&pkg)),
+            Limits::STANDARD,
+            NativePaths { manifest_dir: Some(dir_str), workspace_root: None },
+            &[Path::new("")],
+            heap.alloc(),
+            alloc,
+        ) {
+            Ok(_) => panic!("zero call_timeout must time out snapshot"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, CallError::Limit { limit: ProcLimit::Fuel, .. }), "expected Fuel timeout, got {err:?}");
+        srv.shutdown();
+        h.join().expect("join");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_listed_package_snapshots_actual_materialized_dir_and_catches_tampering() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mat_dir = std::env::temp_dir().join(format!("blaze-native-bin-listed-mat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mat_dir);
+        std::fs::create_dir_all(&mat_dir).expect("mkdir");
+        std::fs::write(mat_dir.join("Cargo.toml"), b"[package]\nname=\"listed\"\n").expect("write");
+        std::fs::write(mat_dir.join("data.txt"), b"v1").expect("write");
+
+        let pkg = make_test_package(
+            &[],
+            &[
+                ("Cargo.toml", b"[package]\nname=\"listed\"\n"),
+                ("data.txt", b"v1"),
+            ],
+        );
+        let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
+        let input = lex("", Edition::E2021, alloc).expect("lex");
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let mat_str = mat_dir.to_str().expect("utf8");
+
+        // 1. Clean materialized dir matching Files::Listed -> cacheable=true.
+        let (mut srv, h) = run_loopback_peer(
+            |mut fd| {
+                let mut buf = Vec::new();
+                let _ = read_host_frame(&mut fd, &mut buf);
+                write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
+                let _ = read_host_frame(&mut fd, &mut buf);
+                let mut out_bytes = Vec::new();
+                let mut ww = WireWriter { out: &mut out_bytes };
+                ww.ok(true);
+                ww.some(false);
+                write_child_msg(&mut fd, &ChildMsg::Output { bytes: &out_bytes });
+                let _ = read_host_frame(&mut fd, &mut buf);
+            },
+            NativeBinConfig::STANDARD,
+        );
+        let clean = srv
+            .expand(
+                &export,
+                &call,
+                Edition::E2021,
+                Sandbox::new(Arc::clone(&pkg)),
+                Limits::STANDARD,
+                NativePaths { manifest_dir: Some(mat_str), workspace_root: None },
+                &[Path::new("")],
+                heap.alloc(),
+                alloc,
+            )
+            .expect("clean listed expand");
+        assert!(clean.cacheable, "clean materialized Files::Listed dir must be cacheable");
+        srv.shutdown();
+        h.join().expect("join");
+
+        // 2. Tamper with a file inside the materialized dir BEFORE expansion -> cacheable=false!
+        std::fs::write(mat_dir.join("data.txt"), b"TAMPERED").expect("tamper");
+        let (mut srv2, h2) = run_loopback_peer(
+            |mut fd| {
+                let mut buf = Vec::new();
+                let _ = read_host_frame(&mut fd, &mut buf);
+                write_child_msg(&mut fd, &ChildMsg::HelloAck { magic: MAGIC, version: PROTO_VERSION });
+                let _ = read_host_frame(&mut fd, &mut buf);
+                let mut out_bytes = Vec::new();
+                let mut ww = WireWriter { out: &mut out_bytes };
+                ww.ok(true);
+                ww.some(false);
+                write_child_msg(&mut fd, &ChildMsg::Output { bytes: &out_bytes });
+                let _ = read_host_frame(&mut fd, &mut buf);
+            },
+            NativeBinConfig::STANDARD,
+        );
+        let tampered = srv2
+            .expand(
+                &export,
+                &call,
+                Edition::E2021,
+                Sandbox::new(Arc::clone(&pkg)),
+                Limits::STANDARD,
+                NativePaths { manifest_dir: Some(mat_str), workspace_root: None },
+                &[Path::new("")],
+                heap.alloc(),
+                alloc,
+            )
+            .expect("tampered expand still returns output");
+        assert!(!tampered.cacheable, "tampered materialized dir MUST set cacheable=false");
+        assert!(tampered.produced.reads.askable().is_err(), "tampered expansion must not be askable/persistable");
+        srv2.shutdown();
+        h2.join().expect("join");
+
+        let _ = std::fs::remove_dir_all(&mat_dir);
     }
 }

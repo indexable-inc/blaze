@@ -1822,8 +1822,9 @@ pub fn prepare_read_only(
 /// Starts `spec` as a confined served child speaking bidirectional framed IPC over
 /// [`super::CHILD_FD`] with strictly read-only access to `read_roots` (zero writable directories,
 /// zero network, zero subprocess spawning, zero external process signaling):
-/// - Linux: prepares Landlock + seccomp (`Filter { processes: false }`, signal syscalls denied
-///   with `EPERM` even on Landlock ABI 3–5, `RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_CORE=0`) via
+/// - Linux: prepares Landlock + seccomp (`Filter { processes: false }`, signal scoping via
+///   `LANDLOCK_SCOPE_SIGNAL` on ABI >= 6 preserving intra-sandbox signals and via seccomp
+///   `SIGNALS_EPERM` on ABI 3–5, `RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_CORE=0`) via
 ///   [`prepare_read_only`] and starts via [`Spawner::start_served_confined`].
 /// - macOS: renders a read-only Seatbelt SBPL profile denying `process-fork`, starts the worker in
 ///   its own process group (`own_group: true`) via `/usr/bin/sandbox-exec` +

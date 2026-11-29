@@ -25,12 +25,15 @@
 
 use std::{
     fs,
-    path::{Component, Path},
+    io::{self, Write as _},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
 use blaze_expand::{
     Edition, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, MacroKind, Place, PlaceOf, ProcCall, ProcKind,
@@ -632,7 +635,7 @@ impl<'r> ProcMacros<'r> {
                         self.report(Finding::Call { base, error: expand_err });
                         return Err(refused);
                     }
-                    let base_dir = native_manifest_stage_root();
+                    let base_dir = native_manifest_stage_root(&module.compiled);
                     let seq = self.stage_seq.fetch_add(1, Ordering::Relaxed);
                     listed_dir = materialize_listed_in(&base_dir, &package.files, seq, alloc);
                     (listed_dir.as_deref().map(Path::new), None)
@@ -747,9 +750,10 @@ impl<'r> ProcMacros<'r> {
                         return Err(refused);
                     }
                     // Materialize all safe relative files from the fetched crate once by content
-                    // digest so proc macros (`proc-macro-crate`, `i18n-embed-fl`, `jsonrpsee`,
-                    // `rust-embed`, etc.) can read any package file under `$CARGO_MANIFEST_DIR`.
-                    let base = native_manifest_stage_root();
+                    // digest under the private store directory so proc macros (`proc-macro-crate`,
+                    // `i18n-embed-fl`, `jsonrpsee`, `rust-embed`, etc.) can read any package file
+                    // under `$CARGO_MANIFEST_DIR` without exposing sources in shared `/tmp`.
+                    let base = native_manifest_stage_root(&module.compiled);
                     let seq = self.stage_seq.fetch_add(1, Ordering::Relaxed);
                     listed_dir = materialize_listed_in(&base, &package.files, seq, alloc);
                     listed_dir.as_deref().map(Path::new)
@@ -925,8 +929,33 @@ impl<C: ExpandCx> ExpandCx for ProcCx<'_, '_, C> {
     }
 }
 
-fn native_manifest_stage_root() -> std::path::PathBuf {
-    std::env::temp_dir().join("blaze-pm-manifests")
+fn native_manifest_stage_root(compiled_dir: &Path) -> PathBuf {
+    match compiled_dir.parent() {
+        Some(proc_macro_dir) if !proc_macro_dir.as_os_str().is_empty() => proc_macro_dir.join("manifests"),
+        _ => compiled_dir.join("manifests"),
+    }
+}
+
+fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
 }
 
 fn copy_call_error(err: &CallError) -> CallError {
@@ -1012,13 +1041,16 @@ fn materialize_listed_in<'a>(base: &Path, files: &crate::sandbox::Files, seq: u6
         let _ = write!(&mut stage_name, ".stage-{hex}-{pid}-{seq}");
         let stage = base.join(stage_name.as_str());
 
-        let mk_dir = |p: &Path| fs::create_dir_all(p);
-        let write_file = |p: &Path, b: &[u8]| fs::write(p, b);
+        let mk_dir = |p: &Path| create_private_dir_all(p);
+        let write_file = |p: &Path, b: &[u8]| write_private_file(p, b);
         let rename = |from: &Path, to: &Path| fs::rename(from, to);
         let rm_dir = |p: &Path| {
             let _ = fs::remove_dir_all(p);
         };
 
+        if mk_dir(base).is_err() {
+            return None;
+        }
         rm_dir(&stage);
         if mk_dir(&stage).is_err() {
             return None;
@@ -1037,6 +1069,8 @@ fn materialize_listed_in<'a>(base: &Path, files: &crate::sandbox::Files, seq: u6
                 return None;
             }
         }
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         let mut ready_tmp_name = blaze_own::AString::new_in(alloc);
         let _ = write!(&mut ready_tmp_name, ".ready-{hex}-{pid}-{seq}");
         let ready_tmp = base.join(ready_tmp_name.as_str());
@@ -1131,6 +1165,24 @@ mod listed_dir_tests {
         // Empty or all-unsafe file lists return None.
         assert!(materialize_listed_in(root, &listed([]), 4, alloc).is_none());
         assert!(materialize_listed_in(root, &listed([("../bad", b"x".as_slice()), ("/bad", b"y".as_slice())]), 5, alloc).is_none());
+
+        // Private permissions check on Unix: 0o700 on dirs, 0o600 on files, and stage root lives
+        // inside the caller's private store rather than shared `/tmp`.
+        let fake_compiled = Path::new("/private/user/store/proc-macro/compiled");
+        assert_eq!(
+            super::native_manifest_stage_root(fake_compiled),
+            Path::new("/private/user/store/proc-macro/manifests")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(root).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(dir1).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(dir1.join("i18n/en-US")).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(dir1.join("Cargo.toml")).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(dir1.join("i18n/en-US/age.ftl")).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&ready).unwrap().permissions().mode() & 0o777, 0o600);
+        }
 
         let _ = fs::remove_dir_all(root);
     }
