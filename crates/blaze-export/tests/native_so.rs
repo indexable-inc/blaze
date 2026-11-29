@@ -354,3 +354,90 @@ fn mac_image_and_empty_soname_refused() {
     assert_eq!(write(&image(false), "", &mut out, alloc()), Err(SoError::Soname { len: 0 }));
     println!("native_so: NotLinux, Soname {{ len: 0 }}");
 }
+
+/// Even when a Linux native image declares ZERO explicit libraries (no `-lm`), `native_so::write`
+/// emits `DT_NEEDED [libc.so.6, libm.so.6]`, so `dlopen(..., RTLD_NOW | RTLD_LOCAL)` +
+/// `dlsym(handle, ...)` resolves IEEE-754 math symbols (`log2`, `sin`, `cos`, `pow`, `exp`,
+/// `fmod`, `cbrt`, `fma`, `hypot`, `atan2`, `log2f`) for Rust code in programs that link C.
+#[test]
+fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
+    let mut img = image(false);
+    img.libraries.clear();
+    let file = written(&img);
+    let ph = phdrs(&file);
+    let d = dynamic(&file, &ph);
+    let strtab = offset_of(&ph, tag(&d, DT_STRTAB));
+    let mut needed: AVec<'static, &[u8]> = Vec::new_in(alloc());
+    for e in d.iter().filter(|e| e.0 == DT_NEEDED) {
+        needed.push(cstr(&file, strtab + usize::try_from(e.1).expect("DT_NEEDED offset")));
+    }
+    assert_eq!(needed[..], [&b"libc.so.6"[..], &b"libm.so.6"[..]]);
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use core::ffi::{CStr, c_char, c_int, c_void};
+
+        const RTLD_NOW: c_int = 0x2;
+        const RTLD_LOCAL: c_int = 0x0;
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            fn dlclose(handle: *mut c_void) -> c_int;
+            fn dlerror() -> *const c_char;
+        }
+
+        let path = std::env::temp_dir().join(format!("blaze-native-so-libm-{}.so", std::process::id()));
+        std::fs::write(&path, &file[..]).expect("write temp native .so");
+        let cpath = std::ffi::CString::new(path.to_str().expect("utf8 path")).expect("cstr path");
+        // SAFETY: `cpath` is a live NUL-terminated path to a valid ELF64 AArch64 shared object.
+        let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        let _ = std::fs::remove_file(&path);
+        if handle.is_null() {
+            // SAFETY: `dlerror` returns null or a NUL-terminated string after a failed `dlopen`.
+            let err = unsafe { dlerror() };
+            let msg = if err.is_null() {
+                String::from("(null)")
+            } else {
+                // SAFETY: non-null `dlerror` string.
+                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+            };
+            panic!("dlopen(RTLD_NOW | RTLD_LOCAL) failed: {msg}");
+        }
+
+        let lookup = |sym: &CStr| -> *mut c_void {
+            // SAFETY: `handle` is live from `dlopen` and `sym` is a live NUL-terminated name.
+            let ptr = unsafe { dlsym(handle, sym.as_ptr()) };
+            assert!(!ptr.is_null(), "dlsym(handle, {:?}) returned null", sym);
+            ptr
+        };
+
+        // SAFETY: each resolved symbol matches its standard C99/POSIX `libm` signature.
+        unsafe {
+            let f_log2: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"log2"));
+            let f_log2f: extern "C" fn(f32) -> f32 = core::mem::transmute(lookup(c"log2f"));
+            let f_sin: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"sin"));
+            let f_cos: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"cos"));
+            let f_pow: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"pow"));
+            let f_exp: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"exp"));
+            let f_fmod: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"fmod"));
+            let f_cbrt: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"cbrt"));
+            let f_fma: extern "C" fn(f64, f64, f64) -> f64 = core::mem::transmute(lookup(c"fma"));
+            let f_hypot: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"hypot"));
+            let f_atan2: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"atan2"));
+
+            assert_eq!(f_log2(8.0), 3.0);
+            assert_eq!(f_log2f(8.0), 3.0);
+            assert_eq!(f_sin(0.0), 0.0);
+            assert_eq!(f_cos(0.0), 1.0);
+            assert_eq!(f_pow(2.0, 10.0), 1024.0);
+            assert_eq!(f_exp(0.0), 1.0);
+            assert_eq!(f_fmod(7.5, 2.0), 1.5);
+            assert_eq!(f_cbrt(8.0), 2.0);
+            assert_eq!(f_fma(2.0, 3.0, 4.0), 10.0);
+            assert_eq!(f_hypot(3.0, 4.0), 5.0);
+            assert_eq!(f_atan2(0.0, 1.0), 0.0);
+
+            assert_eq!(dlclose(handle), 0);
+        }
+    }
+}

@@ -2266,3 +2266,82 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         Err(ExportError::BootstrapInitNotPlaced { symbol: sym("NO_SUCH_BOOTSTRAP") })
     );
 }
+
+/// A standalone Linux AArch64 ELF exported with NO native image still declares both
+/// `DT_NEEDED libc.so.6` and `DT_NEEDED libm.so.6` so Rust `f64`/`f32` math calls (`log2`, etc.)
+/// bind at load time without requiring an explicit `-lm` native library.
+#[test]
+fn elf_without_native_image_needs_libc_and_libm() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let main_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "log2")]);
+    let fs = [Function { symbol: sym("main"), record: CodeView::read(&main_rec).expect("view"), tier: Tier::Fast }];
+    let prog = ProgramIn {
+        name: "elf-libm",
+        functions: &fs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+    };
+    let mut out = Vec::new_in(alloc);
+    export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("export Linux ELF");
+    let facts = check::elf(&out).expect("check::elf");
+    assert_eq!(facts.needed, 2, "DT_NEEDED: libc.so.6 and libm.so.6");
+
+    let u16_at = |at: usize| u16::from_le_bytes(out[at..at + 2].try_into().expect("u16"));
+    let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().expect("u32"));
+    let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().expect("u64"));
+    let phoff = usize::try_from(u64_at(32)).expect("phoff");
+    let phnum = usize::from(u16_at(56));
+    let mut loads: AVec<'_, (u64, u64, u64)> = Vec::new_in(alloc);
+    let mut dyn_ph = None;
+    for k in 0..phnum {
+        let p = phoff + 56 * k;
+        let kind = u32_at(p);
+        let off = u64_at(p + 8);
+        let va = u64_at(p + 16);
+        let filesz = u64_at(p + 32);
+        match kind {
+            1 => loads.push((off, va, filesz)),
+            2 => dyn_ph = Some((usize::try_from(off).expect("dyn off"), usize::try_from(filesz).expect("dyn len"))),
+            _ => {}
+        }
+    }
+    let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
+    let mut strtab_va = None;
+    let mut needed_offs: AVec<'_, usize> = Vec::new_in(alloc);
+    let mut off = 0usize;
+    while off + 16 <= dyn_len {
+        let tag = u64_at(dyn_off + off);
+        let val = u64_at(dyn_off + off + 8);
+        match tag {
+            0 => break,
+            1 => needed_offs.push(usize::try_from(val).expect("needed off")),
+            5 => strtab_va = Some(val),
+            _ => {}
+        }
+        off += 16;
+    }
+    let strtab_va = strtab_va.expect("DT_STRTAB");
+    let strtab_off = loads
+        .iter()
+        .find_map(|&(p_off, p_va, p_filesz)| {
+            (strtab_va >= p_va && strtab_va < p_va + p_filesz)
+                .then(|| usize::try_from(p_off + (strtab_va - p_va)).expect("strtab off"))
+        })
+        .expect("DT_STRTAB in PT_LOAD");
+    let mut needed_names: AVec<'_, &[u8]> = Vec::new_in(alloc);
+    for &name_off in needed_offs.iter() {
+        let start = strtab_off + name_off;
+        let len = out[start..].iter().position(|&b| b == 0).expect("NUL");
+        needed_names.push(&out[start..start + len]);
+    }
+    assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..]]);
+}
