@@ -2056,7 +2056,7 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
         TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
     };
 
-    let ps = vec![
+    let ps = vec_t![
         // 0: app depends on proc-macro `pm`
         pkg("app").member().dep(dep("pm")),
         // 1: pm depends on `libc` ONLY under `cfg(unix)` (with default+std features)
@@ -2160,7 +2160,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers(
         TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
     };
 
-    let ps = vec![
+    let ps = vec_t![
         // 0: app depends on `libc` (Target) and `pm` (ProcMacro)
         pkg("app").member().dep(dep("libc")).dep(dep("pm")),
         // 1: pm depends on `libc` ONLY under `cfg(unix)` (Host) with the exact same default+std features
@@ -2243,7 +2243,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
     };
 
-    let ps = vec![
+    let ps = vec_t![
         pkg("app").member().dep(dep("pm")),
         pkg("pm").proc_macro().build().dep(dep("helper")),
         pkg("helper").feature("default", &["std"]).feature("std", &[]),

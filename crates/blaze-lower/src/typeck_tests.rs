@@ -1876,7 +1876,7 @@ fn braced_pointer_sized_literals_delegate_to_types_while_fixed_width_fast_path()
     f::<{ 1u8 }>();
     f::<{ true }>();
 }";
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let lowered = match lower_body(text, Edition::E2024, &mut NoCfg, &mut crate::NoModule, alloc) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),

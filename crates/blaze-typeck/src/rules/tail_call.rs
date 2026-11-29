@@ -153,7 +153,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
             f.a = operand;
-            let hint = self.coerce_many[site as usize].expected;
+            let hint = self.coerce_many_hint(site);
             self.resume(f, 1)?;
             self.push_expr(value, Expectation::HasType(hint), Then::CoerceMany(site))?;
             return Ok(Flow::Wait);

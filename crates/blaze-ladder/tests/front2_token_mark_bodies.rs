@@ -1219,7 +1219,7 @@ dep::make_body_macro_fn!();
     }
 
     let (records, frame) = reader(keys, crate_names, kept_of(&names));
-    let mut front = Front2::from_records(records, frame, &[0, 1, 2]).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &[0, 1, 2], blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
     let prepared = Prepares::new_in(bump);
     let mut store = Store::new(front.index.lang("sized"), front.frame, test_alloc);
     store.sources = Some(body_sources);
@@ -1373,7 +1373,7 @@ varint_same_arm!(i32, bad_int32);
     }
 
     let (records, frame) = reader(keys, crate_names, kept_of(&names));
-    let mut front = Front2::from_records(records, frame, &[0]).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &[0], blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
     let over_records = rows(records, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &positive_fns, &mut failed);
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, test_alloc);

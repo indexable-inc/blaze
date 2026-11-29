@@ -1901,7 +1901,7 @@ fn main() {}
     let mut crate_names = blaze_own::AVec::new_in(alloc);
     for i in 0..solved.crates().len() {
         let k = solved.krate(i);
-        let nb = aligned(&encode_names(k, alloc).expect("encode names"), bump);
+        let nb = aligned(&encode_names(blaze_own::Arena::of(bump), k).expect("encode names"), bump);
         let ib = aligned(&encode_items(k, alloc).expect("encode items"), bump);
         loaded.push((nb, ib));
         crate_keys.push(k.key);

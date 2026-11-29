@@ -1064,6 +1064,27 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// `CoerceMany::coerce` (and `coerce_forced_unit` for [`Source::Unit`]). A mismatch is
     /// reported at the source's own expression: the forced `()` names the block, `break` or
     /// `return` it stands for, so no finding of a site has an empty place.
+    /// The hint a site's next source is checked with (`coerce.expected_ty()` in rustc's
+    /// `check_expr_array`, `check_expr_break` and `check_return_or_body_tail`). While the site's
+    /// expected type is an unresolved type variable, the merged type so far is the hint: rustc
+    /// binds that variable when the first source is coerced to it, but `coerce_many_push` leaves
+    /// it unbound on source 0 so later sources may widen the LUB (#2889). Without this a later
+    /// tuple `(b"xy", &w)` after `(b"ab" as &[u8], &v)` had no field-wise expectation, kept
+    /// `&[u8; 2]`, and was refused (E0308 IncompatibleArms). The hint only guides the source's
+    /// own coercions (a tuple's fields, a closure's signature, a literal's type); the source
+    /// still joins the site through `coerce_many_push`.
+    pub(crate) fn coerce_many_hint(&mut self, site: u32) -> Ty {
+        let cm = self.coerce_many[site as usize];
+        let expected = self.ty.shallow_resolve(cm.expected);
+        if !self.is_ty_var(expected) {
+            return expected;
+        }
+        match cm.final_ty {
+            Some(t) if !self.is_err(t) => t,
+            _ => expected,
+        }
+    }
+
     pub(crate) fn coerce_many_push(&mut self, site: u32, source: Source, ty: Ty) -> Result<(), Stop> {
         let (e, at) = match source {
             Source::Expr(e) => (Some(e), At::Expr(e)),

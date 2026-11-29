@@ -430,7 +430,7 @@ fn postfix_do_lowers_to_typeck_expr_do() {
             Ok(0)
         }
     }
-    let mut tys = PortableTys::new_in(Alloc::global());
+    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
     for (text, want_dos) in [
         ("fn f(x: R) { x.do; }", 1usize),
         ("fn f(dir: D, opts: O) { dir.open_write(opts).do.flush().do; }", 2usize),
@@ -438,7 +438,7 @@ fn postfix_do_lowers_to_typeck_expr_do() {
     ] {
         let l = body(text);
         assert!(l.view().diags.is_empty(), "{text}: {:?}", l.view().diags);
-        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, Alloc::global()).expect(text);
+        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
         let dos = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Do(_))).count();
         assert_eq!(dos, want_dos, "{text}: exprs={:?}", b.exprs);
         assert_eq!(b.coroutine, None, "{text}: `.do` does not wrap in async coroutine");
@@ -464,11 +464,11 @@ fn defer_block_lowers_to_typeck_expr_defer() {
             Ok(0)
         }
     }
-    let mut tys = PortableTys::new_in(Alloc::global());
+    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let text = "fn f(x: R) { defer { x.do; }; }";
     let l = body(text);
     assert!(l.view().diags.is_empty(), "{text}: {:?}", l.view().diags);
-    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, Alloc::global()).expect(text);
+    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
     let defers = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Defer(_))).count();
     let dos = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Do(_))).count();
     assert_eq!((defers, dos), (1, 1), "{text}: exprs={:?}", b.exprs);

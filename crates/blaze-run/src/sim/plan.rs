@@ -530,8 +530,8 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         filter: Filter::All,
         skip: &NO_SKIP,
     };
-    let mut plan = Plan::new(config, Alloc::global()).expect("plan");
-    let mut out = Own::new_in(Alloc::global());
+    let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).expect("plan");
+    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
     plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("cold decide");
     let mut started: Vec<TestId> = Vec::new();
     for step in 0..3u64 {
@@ -564,7 +564,7 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
     kept.sort_by_key(|row| row.test);
     let mut warm = Plan::new(
         Config { width: 1, ..config },
-        Alloc::global(),
+        blaze_own::testing::heap().alloc(),
     )
     .expect("warm plan");
     out.clear();
