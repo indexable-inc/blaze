@@ -19,7 +19,7 @@
 //! runtime ([`COMPILED_DIR`]; `host.rs`, "Compiled records").
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::{fs::{self, File, read, read_dir}, io::{Error as IoError, ErrorKind, Read, Write as _}, path::{Path, PathBuf}, process};
 
 use blaze_build_script::served::{InPackage, in_package};
@@ -958,6 +958,10 @@ pub const MAX_NATIVE_BIN_BYTES: u64 = 256 * 1024 * 1024;
 /// `bin-sha256`, `wasm-sha256`) (rule 18).
 pub const MAX_MODULE_META_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Default wall-clock timeout for verifying/reading a single module record file so a stalled
+/// network or FUSE mount fails promptly instead of hanging indefinitely (rule 18).
+pub const DEFAULT_MODULE_VERIFY_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(30);
+
 /// A store's folder of compiled module code, under the store (host.rs, "Compiled records").
 pub const COMPILED_DIR: &str = "proc-macro/compiled";
 
@@ -1015,6 +1019,10 @@ pub enum ModuleError {
     Io { path: PathBuf, error: std::io::Error },
     /// A file of the record exceeded its size limit while streaming or verifying (rule 18).
     TooLarge { path: PathBuf, limit: u64 },
+    /// A file of the record is not a regular file (e.g. FIFO, symlink, socket, or device).
+    NotRegular { path: PathBuf },
+    /// Reading or verifying a file of the record exceeded its wall-clock deadline.
+    TimedOut { path: PathBuf, timeout: core::time::Duration },
     /// The record's wasm is not the bytes its digest names.
     Digest { key: String, held: String, found: String },
     /// A line of `macros` that is not one.
@@ -1034,6 +1042,12 @@ impl core::fmt::Display for ModuleError {
             ModuleError::Io { path, error } => write!(f, "{}: {error}", path.display()),
             ModuleError::TooLarge { path, limit } => {
                 write!(f, "{}: file exceeds maximum allowed size of {limit} bytes", path.display())
+            }
+            ModuleError::NotRegular { path } => {
+                write!(f, "{}: expected a regular file (refused non-regular file or symlink)", path.display())
+            }
+            ModuleError::TimedOut { path, timeout } => {
+                write!(f, "{}: timed out after {timeout:?} while reading or verifying module file", path.display())
             }
             ModuleError::Digest { key, held, found } => {
                 write!(f, "module {key}: its wasm-sha256 says {held}, its module.wasm is {found}")
@@ -1066,22 +1080,53 @@ fn digest_to_hex_buf(digest: &[u8; 32]) -> [u8; 64] {
     out
 }
 
-/// Streams `path` in fixed 64 KiB stack chunks into `on_chunk`, failing closed with
-/// [`ModuleError::TooLarge`] as soon as total read bytes exceed `max_bytes` (even on sparse or
-/// concurrently growing files, with zero heap allocation).
-fn stream_file_bounded(
+/// Opens `path` read-only with `O_NONBLOCK | O_NOFOLLOW` on Unix and verifies via `fstat`
+/// (`file.metadata()`) that the opened descriptor is a regular file, rejecting FIFOs, sockets,
+/// devices, directories, and symlinks immediately without blocking.
+fn open_regular_nonblock(path: &Path) -> Result<File, ModuleError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(ModuleError::NotRegular { path: path.to_path_buf() });
+        }
+        Err(error) => return Err(ModuleError::Io { path: path.to_path_buf(), error }),
+    };
+    let meta = file.metadata().map_err(|error| ModuleError::Io { path: path.to_path_buf(), error })?;
+    if !meta.file_type().is_file() {
+        return Err(ModuleError::NotRegular { path: path.to_path_buf() });
+    }
+    Ok(file)
+}
+
+/// Streams `reader` in fixed 64 KiB stack chunks into `on_chunk`, failing closed with
+/// [`ModuleError::TooLarge`] as soon as total read bytes exceed `max_bytes` or
+/// [`ModuleError::TimedOut`] if `cancel` is set.
+fn stream_reader_bounded_with_cancel(
+    reader: &mut impl Read,
     path: &Path,
     max_bytes: u64,
+    timeout: core::time::Duration,
+    cancel: Option<&bstd::sync::Flag>,
     on_chunk: &mut dyn FnMut(&[u8]),
 ) -> Result<(), ModuleError> {
-    let mut file = File::open(path).map_err(|error| ModuleError::Io { path: path.to_path_buf(), error })?;
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let n = match file.read(&mut buf) {
+        if cancel.is_some_and(bstd::sync::Flag::is_set) {
+            return Err(ModuleError::TimedOut { path: path.to_path_buf(), timeout });
+        }
+        let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                return Err(ModuleError::NotRegular { path: path.to_path_buf() });
+            }
             Err(error) => return Err(ModuleError::Io { path: path.to_path_buf(), error }),
         };
         let step = u64::try_from(n).unwrap_or(u64::MAX);
@@ -1096,25 +1141,82 @@ fn stream_file_bounded(
     Ok(())
 }
 
-/// Streams `path` in 64 KiB chunks into a SHA-256 hasher bounded by `max_bytes`, returning the
-/// lowercase hex digest in a stack `[u8; 64]` buffer (zero heap allocation).
-fn hash_file_bounded(path: &Path, max_bytes: u64) -> Result<[u8; 64], ModuleError> {
-    let mut hasher = blaze_sha256::Sha256::new();
-    stream_file_bounded(path, max_bytes, &mut |chunk| {
-        hasher.update(chunk);
-    })?;
-    Ok(digest_to_hex_buf(&hasher.finish()))
+/// Hashes `reader` on a deadline-bounded helper thread in 64 KiB chunks within `max_bytes` and
+/// `timeout`, returning [`ModuleError::TimedOut`] promptly if a blocking read stalls.
+#[cfg(test)]
+fn hash_reader_bounded_with_timeout(
+    mut reader: impl Read + Send + 'static,
+    path: PathBuf,
+    max_bytes: u64,
+    timeout: core::time::Duration,
+) -> Result<[u8; 64], ModuleError> {
+    let err_path = path.to_path_buf();
+    crate::sandbox::run_with_io_timeout(timeout, move |cancel| {
+        let mut hasher = blaze_sha256::Sha256::new();
+        stream_reader_bounded_with_cancel(&mut reader, &path, max_bytes, timeout, Some(&cancel), &mut |chunk| {
+            hasher.update(chunk);
+        })?;
+        Ok(digest_to_hex_buf(&hasher.finish()))
+    })
+    .unwrap_or(Err(ModuleError::TimedOut { path: err_path, timeout }))
 }
 
-/// Reads `path` into `out` bounded by `max_bytes`, refusing immediately with
-/// [`ModuleError::TooLarge`] before allocating past `max_bytes`.
+/// Opens `path` non-blockingly (`O_NONBLOCK | O_NOFOLLOW` + `S_ISREG`) and streams its bytes into
+/// a SHA-256 hasher bounded by `max_bytes` and `timeout`, returning the lowercase hex digest in a
+/// stack `[u8; 64]` buffer (zero unbounded heap allocation).
+fn hash_file_bounded_with_timeout(
+    path: &Path,
+    max_bytes: u64,
+    timeout: core::time::Duration,
+) -> Result<[u8; 64], ModuleError> {
+    let owned = path.to_path_buf();
+    let err_path = path.to_path_buf();
+    crate::sandbox::run_with_io_timeout(timeout, move |cancel| {
+        let mut file = open_regular_nonblock(&owned)?;
+        let mut hasher = blaze_sha256::Sha256::new();
+        stream_reader_bounded_with_cancel(&mut file, &owned, max_bytes, timeout, Some(&cancel), &mut |chunk| {
+            hasher.update(chunk);
+        })?;
+        Ok(digest_to_hex_buf(&hasher.finish()))
+    })
+    .unwrap_or(Err(ModuleError::TimedOut { path: err_path, timeout }))
+}
+
+fn hash_file_bounded(path: &Path, max_bytes: u64) -> Result<[u8; 64], ModuleError> {
+    hash_file_bounded_with_timeout(path, max_bytes, DEFAULT_MODULE_VERIFY_TIMEOUT)
+}
+
+/// Opens `path` non-blockingly (`O_NONBLOCK | O_NOFOLLOW` + `S_ISREG`) and reads it into `out`
+/// bounded by `max_bytes` and `timeout`, refusing immediately with [`ModuleError::TooLarge`],
+/// [`ModuleError::NotRegular`], or [`ModuleError::TimedOut`].
+fn read_file_bounded_into_with_timeout<A: core::alloc::Allocator>(
+    path: &Path,
+    max_bytes: u64,
+    timeout: core::time::Duration,
+    out: &mut blaze_own::Vec<u8, A>,
+) -> Result<(), ModuleError> {
+    let owned = path.to_path_buf();
+    let err_path = path.to_path_buf();
+    let bytes = crate::sandbox::run_with_io_timeout(timeout, move |cancel| {
+        let mut file = open_regular_nonblock(&owned)?;
+        let mut buf = blaze_own::Vec::new_in(crate::sandbox::sandbox_shared_alloc());
+        stream_reader_bounded_with_cancel(&mut file, &owned, max_bytes, timeout, Some(&cancel), &mut |chunk| {
+            buf.extend_from_slice(chunk);
+        })?;
+        Ok(buf)
+    })
+    .unwrap_or(Err(ModuleError::TimedOut { path: err_path, timeout }))?;
+    out.clear();
+    out.extend_from_slice(bytes.as_slice());
+    Ok(())
+}
+
 fn read_file_bounded_into<A: core::alloc::Allocator>(
     path: &Path,
     max_bytes: u64,
     out: &mut blaze_own::Vec<u8, A>,
 ) -> Result<(), ModuleError> {
-    out.clear();
-    stream_file_bounded(path, max_bytes, &mut |chunk| out.extend_from_slice(chunk))
+    read_file_bounded_into_with_timeout(path, max_bytes, DEFAULT_MODULE_VERIFY_TIMEOUT, out)
 }
 
 /// Verifies `bin-sha256` (strict 64-char lowercase hex) and hashes `native.bin` incrementally
@@ -1325,12 +1427,7 @@ trait PublishFs {
         max_bytes: u64,
         out: &mut blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
     ) -> Result<(), ModuleError>;
-    fn stream_file(
-        &self,
-        path: &Path,
-        max_bytes: u64,
-        on_chunk: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), ModuleError>;
+    fn hash_file(&self, path: &Path, max_bytes: u64) -> Result<[u8; 64], ModuleError>;
     fn is_executable(&self, path: &Path) -> bool;
 }
 
@@ -1379,13 +1476,8 @@ impl PublishFs for OsPublishFs {
         read_file_bounded_into(path, max_bytes, out)
     }
 
-    fn stream_file(
-        &self,
-        path: &Path,
-        max_bytes: u64,
-        on_chunk: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), ModuleError> {
-        stream_file_bounded(path, max_bytes, on_chunk)
+    fn hash_file(&self, path: &Path, max_bytes: u64) -> Result<[u8; 64], ModuleError> {
+        hash_file_bounded(path, max_bytes)
     }
 
     fn is_executable(&self, path: &Path) -> bool {
@@ -1464,21 +1556,7 @@ fn verify_published_dir_with_limit(
             found: "native.bin missing or not executable".into(),
         });
     }
-    let mut hasher = blaze_sha256::Sha256::new();
-    let mut offset = 0usize;
-    let mut matches_expected = true;
-    fs_ops.stream_file(&bin_path, max_bin_bytes, &mut |chunk| {
-        hasher.update(chunk);
-        if check_conflict && matches_expected {
-            let end = offset.saturating_add(chunk.len());
-            match expected.bin_bytes.get(offset..end) {
-                Some(slice) if slice == chunk => {}
-                _ => matches_expected = false,
-            }
-            offset = end;
-        }
-    })?;
-    let found_buf = digest_to_hex_buf(&hasher.finish());
+    let found_buf = fs_ops.hash_file(&bin_path, max_bin_bytes)?;
     let found_str = core::str::from_utf8(&found_buf).unwrap_or("");
     if found_str != held.as_str() {
         return Err(ModuleError::Digest {
@@ -1487,11 +1565,15 @@ fn verify_published_dir_with_limit(
             found: found_str.into(),
         });
     }
-    if check_conflict && (!matches_expected || offset != expected.bin_bytes.len()) {
-        return Err(ModuleError::Conflict {
-            key: blaze_own::String::from_str_in(key, shared),
-            file: NATIVE_BIN_FILENAME,
-        });
+    if check_conflict {
+        let expected_buf = digest_to_hex_buf(&blaze_sha256::digest(expected.bin_bytes));
+        let expected_str = core::str::from_utf8(&expected_buf).unwrap_or("");
+        if found_str != expected_str {
+            return Err(ModuleError::Conflict {
+                key: blaze_own::String::from_str_in(key, shared),
+                file: NATIVE_BIN_FILENAME,
+            });
+        }
     }
     Ok(())
 }
@@ -1712,6 +1794,20 @@ pub fn write_native_bin_module(
         decls_line: decls_line.as_str().as_bytes(),
         bin_bytes,
     };
+
+    for (file, bytes) in [
+        ("identity", payload.identity),
+        ("macros", payload.macros),
+        ("decls", payload.decls_line),
+        (BIN_SHA256_FILENAME, payload.digest_line),
+    ] {
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MODULE_META_BYTES {
+            return Err(ModuleError::TooLarge {
+                path: final_dir.join(file),
+                limit: MAX_MODULE_META_BYTES,
+            });
+        }
+    }
 
     let mut os_fs = OsPublishFs;
     publish_native_bin_dir(
@@ -1976,6 +2072,130 @@ mod header_tests {
     }
 
     #[test]
+    fn write_native_bin_module_rejects_oversized_metadata_before_creating_final_dir() {
+        use std::{env, fs, process};
+        let store = env::temp_dir().join(format!("blaze-pm-oversized-meta-publish-{}", process::id()));
+        let _ = fs::remove_dir_all(&store);
+        let id = CrateId {
+            name: "oversized_meta_macros",
+            version: "0.1.0",
+            source: Source::Registry { checksum: "9999" },
+            deps: "deps-oversized-meta",
+            features: &[],
+        };
+        let host_target = NativeTarget::host();
+        let alloc = blaze_own::testing::heap().alloc();
+        let key = native_module_key(&id, host_target, alloc);
+        let final_dir = store.join("proc-macro/modules").join(key.as_str());
+        let exports = vec![Exported { index: 0, kind: ProcKind::FnLike, name: "m".to_owned(), helpers: Vec::new() }];
+        let huge_decls = "x".repeat((MAX_MODULE_META_BYTES as usize) + 1);
+        assert!(matches!(
+            write_native_bin_module(&store, &id, host_target, b"\x7fELF", &exports, &huge_decls),
+            Err(ModuleError::TooLarge { limit, .. }) if limit == MAX_MODULE_META_BYTES
+        ));
+        assert!(
+            !final_dir.exists(),
+            "oversized decls metadata must fail before creating final_dir"
+        );
+
+        let huge_macro_name = "m".repeat((MAX_MODULE_META_BYTES as usize) + 1);
+        let huge_exports = vec![Exported { index: 0, kind: ProcKind::FnLike, name: huge_macro_name, helpers: Vec::new() }];
+        assert!(matches!(
+            write_native_bin_module(&store, &id, host_target, b"\x7fELF", &huge_exports, ""),
+            Err(ModuleError::TooLarge { limit, .. }) if limit == MAX_MODULE_META_BYTES
+        ));
+        assert!(
+            !final_dir.exists(),
+            "oversized macros metadata must fail before creating final_dir"
+        );
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_verification_rejects_fifo_and_times_out_on_stalled_reader() {
+        use std::{env, ffi::CString, fs, os::unix::ffi::OsStrExt as _, process, time::Instant};
+        let store = env::temp_dir().join(format!("blaze-pm-fifo-timeout-{}", process::id()));
+        let _ = fs::remove_dir_all(&store);
+        let id = CrateId {
+            name: "fifo_macros",
+            version: "0.1.0",
+            source: Source::Registry { checksum: "7777" },
+            deps: "deps-fifo",
+            features: &[],
+        };
+        let host_target = NativeTarget::host();
+        let exports = vec![Exported { index: 0, kind: ProcKind::FnLike, name: "m".to_owned(), helpers: Vec::new() }];
+        let bin_bytes = b"\x7fELF-fifo-test";
+        let rec = write_native_bin_module(&store, &id, host_target, bin_bytes, &exports, "")
+            .expect("publish");
+
+        let make_fifo = |path: &Path| {
+            let _ = fs::remove_file(path);
+            let cpath = CString::new(path.as_os_str().as_bytes()).expect("cpath");
+            // SAFETY: valid NUL-terminated path passed to POSIX mkfifo.
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0, "mkfifo failed");
+        };
+
+        // 1. FIFO at `native.bin` must be rejected promptly with `NotRegular` without hanging!
+        let bin_path = rec.native_bin.as_ref().expect("native_bin");
+        make_fifo(bin_path);
+        let t0 = Instant::now();
+        assert!(matches!(rec.verify_native_bin(), Err(ModuleError::NotRegular { .. })));
+        let alloc = blaze_own::testing::heap().alloc();
+        assert!(matches!(
+            verify_native_bin_in_dir(&rec.dir, rec.key.as_str(), alloc),
+            Err(ModuleError::NotRegular { .. })
+        ));
+        assert!(t0.elapsed() < core::time::Duration::from_secs(1), "FIFO at native.bin hung");
+
+        // 2. Restore `native.bin`, place FIFO at `identity` -> `verify_published_dir` rejects promptly!
+        let _ = fs::remove_file(bin_path);
+        fs::write(bin_path, bin_bytes).expect("restore bin");
+        let id_path = rec.dir.join("identity");
+        let id_bytes = fs::read(&id_path).expect("id bytes");
+        let digest_line = fs::read(rec.dir.join(BIN_SHA256_FILENAME)).expect("digest");
+        let macros_bytes = fs::read(rec.dir.join("macros")).expect("macros");
+        let decls_bytes = fs::read(rec.dir.join("decls")).expect("decls");
+        make_fifo(&id_path);
+        let payload = PublishPayload {
+            identity: &id_bytes,
+            digest_line: &digest_line,
+            macros: &macros_bytes,
+            decls_line: &decls_bytes,
+            bin_bytes,
+        };
+        let os_fs = OsPublishFs;
+        let t1 = Instant::now();
+        assert!(matches!(
+            verify_published_dir(&os_fs, &rec.dir, rec.key.as_str(), &payload, true, blaze_own::SharedAlloc::global()),
+            Err(ModuleError::NotRegular { .. })
+        ));
+        assert!(t1.elapsed() < core::time::Duration::from_secs(1), "FIFO at identity hung");
+
+        // 3. Stalled blocking pipe reader (writer stays open) -> `hash_reader_bounded_with_timeout`
+        //    must fire `ModuleError::TimedOut` promptly within the deadline!
+        let (read_file, write_file) = std::io::pipe().expect("pipe");
+        let timeout = core::time::Duration::from_millis(60);
+        let t2 = Instant::now();
+        let res = hash_reader_bounded_with_timeout(
+            read_file,
+            PathBuf::from("stalled-pipe"),
+            MAX_NATIVE_BIN_BYTES,
+            timeout,
+        );
+        let elapsed = t2.elapsed();
+        drop(write_file);
+        assert!(matches!(res, Err(ModuleError::TimedOut { .. })), "expected TimedOut, got {res:?}");
+        assert!(
+            elapsed < core::time::Duration::from_millis(500),
+            "stalled reader took too long to time out: {elapsed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
     fn native_module_key_is_distinct_across_host_targets_and_wasm() {
         use std::{env, fs, process};
         let alloc = blaze_own::testing::heap().alloc();
@@ -2215,12 +2435,7 @@ mod header_tests {
                 Ok(())
             }
 
-            fn stream_file(
-                &self,
-                path: &Path,
-                max_bytes: u64,
-                on_chunk: &mut dyn FnMut(&[u8]),
-            ) -> Result<(), ModuleError> {
+            fn hash_file(&self, path: &Path, max_bytes: u64) -> Result<[u8; 64], ModuleError> {
                 let Some(file) = self.volatile.files.get(path) else {
                     return Err(ModuleError::Io {
                         path: path.to_path_buf(),
@@ -2230,8 +2445,7 @@ mod header_tests {
                 if u64::try_from(file.bytes.len()).unwrap_or(u64::MAX) > max_bytes {
                     return Err(ModuleError::TooLarge { path: path.to_path_buf(), limit: max_bytes });
                 }
-                on_chunk(&file.bytes);
-                Ok(())
+                Ok(digest_to_hex_buf(&blaze_sha256::digest(&file.bytes)))
             }
 
             fn is_executable(&self, path: &Path) -> bool {

@@ -504,9 +504,29 @@ impl Run {
         self.kill_rest().map(|(exit, _rest)| exit)
     }
 
+    /// Sends `SIGKILL` (to its group where it leads one), then waits up to `deadline` (not capped
+    /// by an already-expired task deadline) for the child to exit and be reaped without blocking
+    /// indefinitely in `waitpid` if the child is stuck in uninterruptible sleep (`D`-state).
+    pub fn kill_by(self, deadline: Deadline) -> Result<Waited<Run>, RunError> {
+        self.kill_rest_by(deadline).map(|waited| match waited {
+            Waited::Running(run) => Waited::Running(run),
+            Waited::Ended((exit, _rest)) => Waited::Ended(exit),
+        })
+    }
+
     /// `SIGTERM` to it (its group where it leads one). See [`RunChild::terminate`].
     pub fn terminate(&mut self) -> Result<(), RunError> {
         self.child.terminate().map_err(|error| self.rest.error(RunStep::Terminate, RunFault::Host { what: error.op.what(), os: error.os }))
+    }
+
+    fn kill_rest_by(self, deadline: Deadline) -> Result<Waited<Run, (Exit, Rest)>, RunError> {
+        let Run { child, own_group, rest } = self;
+        let _ = child.send_kill();
+        match child.wait_until_on(deadline, &DriverClock(&rest.io)) {
+            Ok(Waited::Running(child)) => Ok(Waited::Running(Run { child, own_group, rest })),
+            Ok(Waited::Ended(exit)) => Ok(Waited::Ended((exit, rest))),
+            Err(error) => Err(rest.error(RunStep::Kill, RunFault::Host { what: error.op.what(), os: error.os })),
+        }
     }
 
     fn wait_rest(self, deadline: Deadline) -> Result<Waited<Run, (Exit, Rest)>, RunError> {
@@ -538,6 +558,18 @@ impl Served {
     /// Its process id; also its group's where it leads one.
     pub fn id(&self) -> ProcId {
         self.run.id()
+    }
+
+    /// Sends `SIGKILL` to the served child (and its group where it leads one) and polls for reap
+    /// up to `deadline` without blocking past `deadline` if the child is stuck in uninterruptible
+    /// sleep (`D`-state). Returns `Waited::Ended` when reaped in time, or `Waited::Running(self)`
+    /// so the caller can hand the live handle to a bounded asynchronous reaper.
+    pub fn kill_by(self, deadline: Deadline) -> Result<RunWaited<Served>, RunError> {
+        let Served { run, channel } = self;
+        Ok(match run.kill_rest_by(deadline)? {
+            Waited::Running(run) => Waited::Running(Served { run, channel }),
+            Waited::Ended((exit, rest)) => Waited::Ended(Reaped { exit, left: ServedEnd { channel, rest } }),
+        })
     }
 }
 

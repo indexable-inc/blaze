@@ -12,10 +12,15 @@
     reason = "a std Mutex and Condvar bound concurrent one-shot worker slots across expansion threads, matching hook.rs and host.rs"
 )]
 
-use core::{fmt, time::Duration};
+use core::{
+    fmt,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 use std::{
     path::Path,
     sync::{Condvar, Mutex},
+    thread,
 };
 
 use blaze_core::{
@@ -23,13 +28,14 @@ use blaze_core::{
     wait::{Clock, Deadline},
 };
 use blaze_expand::{Edition, ProcCall, ProcLimit, Produced, ReadAnswer, ReadKind, Reads};
-use blaze_own::{AString, AVec, Alloc, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AString, AVec, Alloc, Arc as OwnArc, Share as _, SharedAlloc, String as OwnString, Vec as OwnVec};
 use bstd::{
     fs::{Dir, ReadWrite},
     io::Io,
     mem::TASK_FRAME,
     procs::{
         Input, Output, ParentDeath, RunChild as _, RunError, RunSpec, Served, Streams,
+        Waited as RunWaited,
         hermetic::{Budget, Fault, Over, Stop, check_served_budget},
     },
     sync::PublishOnce,
@@ -161,6 +167,13 @@ impl fmt::Display for TransportError {
     }
 }
 
+/// Maximum synchronous reap grace after `SIGKILL` before handing an uninterruptible (`D`-state)
+/// worker off to a bounded background reaper thread so callers never hang past their deadline.
+const MAX_REAP_GRACE: Duration = Duration::from_millis(250);
+
+/// Maximum concurrent background reaper threads for uninterruptible (`D`-state) workers.
+const MAX_ASYNC_REAPERS: usize = 16;
+
 /// Bidirectional framed IPC transport seam for [`NativeBinServer`].
 pub trait NativeBinTransport {
     fn now(&self) -> Duration;
@@ -174,18 +187,79 @@ pub trait NativeBinTransport {
         deadline: Deadline,
     ) -> Result<RecvFrame, TransportError>;
 
-    fn shutdown_and_reap(self);
+    fn shutdown_and_reap(self)
+    where
+        Self: Sized,
+    {
+        let deadline = Deadline::after(self.now(), MAX_REAP_GRACE);
+        self.shutdown_and_reap_by(deadline);
+    }
+
+    fn shutdown_and_reap_by(self, deadline: Deadline);
+}
+
+fn try_reserve_async_reaper(counter: &AtomicUsize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_ASYNC_REAPERS {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn retire_stuck_worker<T: Send + 'static>(
+    reaper_active: Option<OwnArc<AtomicUsize, SharedAlloc<'static>>>,
+    stuck: T,
+    reap_fn: impl FnOnce(T) + Send + 'static,
+) -> bool {
+    if let Some(ref counter) = reaper_active
+        && !try_reserve_async_reaper(counter)
+    {
+        // All async reaper slots are already wedged in D-state; SIGKILL has already been sent and
+        // dropping `stuck` synchronously on the caller thread would hang past the call deadline.
+        core::mem::forget(stuck);
+        return false;
+    }
+    let counter_on_err = reaper_active.as_ref().map(OwnArc::share);
+    let spawned = thread::Builder::new()
+        .name("blaze-pm-reaper".into())
+        .spawn(move || {
+            reap_fn(stuck);
+            if let Some(counter) = reaper_active {
+                counter.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
+    if spawned.is_err() {
+        if let Some(counter) = counter_on_err {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+        return false;
+    }
+    true
 }
 
 /// Production transport backed by a confined [`bstd::procs::Served`] child process.
 pub struct ServedTransport {
     served: Served,
     budget: Budget,
+    reaper_active: Option<OwnArc<AtomicUsize, SharedAlloc<'static>>>,
 }
 
 impl ServedTransport {
     pub fn new(served: Served, budget: Budget) -> Self {
-        Self { served, budget }
+        Self { served, budget, reaper_active: None }
+    }
+
+    fn with_reaper_counter(
+        mut self,
+        reaper_active: OwnArc<AtomicUsize, SharedAlloc<'static>>,
+    ) -> Self {
+        self.reaper_active = Some(reaper_active);
+        self
     }
 
     fn check_budget(&self) -> Result<(), TransportError> {
@@ -260,8 +334,22 @@ impl NativeBinTransport for ServedTransport {
         }
     }
 
-    fn shutdown_and_reap(self) {
-        let _ = self.served.kill();
+    fn shutdown_and_reap_by(self, deadline: Deadline) {
+        let now = self.served.now();
+        let reap_deadline = Deadline::after(now, MAX_REAP_GRACE).min(deadline);
+        let reaper_active = self.reaper_active;
+        match self.served.kill_by(reap_deadline) {
+            Ok(RunWaited::Ended(_)) => {}
+            Ok(RunWaited::Running(stuck)) => {
+                // Worker is still uninterruptible (`D`-state) past `reap_deadline` after `SIGKILL`.
+                // Hand it off to a bounded async reaper thread so the caller returns within its
+                // deadline without blocking in `waitpid`.
+                let _ = retire_stuck_worker(reaper_active, stuck, |child| {
+                    let _ = child.kill();
+                });
+            }
+            Err(_) => {}
+        }
     }
 }
 
@@ -303,7 +391,7 @@ impl<C: Clock> NativeBinTransport for ChannelTransport<C> {
         }
     }
 
-    fn shutdown_and_reap(self) {
+    fn shutdown_and_reap_by(self, _deadline: Deadline) {
         drop(self.channel);
     }
 }
@@ -774,14 +862,26 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
         self.transport
     }
 
-    /// Sends a best-effort `Shutdown` frame and synchronously kills & reaps the worker.
-    pub fn shutdown(mut self) {
-        self.outbox.clear();
-        if encode_host_frame(&HostMsg::Shutdown, &mut self.outbox, self.config.max_frame_bytes).is_ok() {
-            let deadline = Deadline::after(self.transport.now(), Duration::from_millis(25));
-            let _ = self.transport.send_frame(self.outbox.as_slice(), deadline);
+    /// Sends a best-effort `Shutdown` frame and kills/reaps the worker within [`MAX_REAP_GRACE`],
+    /// retiring an uninterruptible (`D`-state) worker asynchronously if it does not exit in time.
+    pub fn shutdown(self) {
+        let deadline = Deadline::after(self.transport.now(), MAX_REAP_GRACE);
+        self.shutdown_by(deadline);
+    }
+
+    /// Sends a best-effort `Shutdown` frame (if `deadline` has not already passed) and kills/reaps
+    /// the worker bounded by `deadline`, retiring an uninterruptible (`D`-state) child to a
+    /// bounded async reaper thread so the caller never hangs past `deadline`.
+    pub fn shutdown_by(mut self, deadline: Deadline) {
+        let now = self.transport.now();
+        if !deadline.passed(now) {
+            self.outbox.clear();
+            if encode_host_frame(&HostMsg::Shutdown, &mut self.outbox, self.config.max_frame_bytes).is_ok() {
+                let send_deadline = Deadline::after(now, Duration::from_millis(25)).min(deadline);
+                let _ = self.transport.send_frame(self.outbox.as_slice(), send_deadline);
+            }
         }
-        self.transport.shutdown_and_reap();
+        self.transport.shutdown_and_reap_by(deadline);
     }
 
     fn send_msg(&mut self, msg: &HostMsg<'_>, deadline: Deadline) -> Result<(), CallError> {
@@ -1300,6 +1400,7 @@ pub struct NativeBinPool {
     core: Mutex<PoolCore>,
     slot_ready: Condvar,
     snapshot_threads: SnapshotThreads,
+    reaper_active: OwnArc<AtomicUsize, SharedAlloc<'static>>,
 }
 
 impl NativeBinPool {
@@ -1310,6 +1411,7 @@ impl NativeBinPool {
             core: Mutex::new(PoolCore::new(config.max_workers, PoolPlant::None)),
             slot_ready: Condvar::new(),
             snapshot_threads: SnapshotThreads::new(config.max_workers),
+            reaper_active: OwnArc::new_in(AtomicUsize::new(0), native_shared_alloc()),
         }
     }
 
@@ -1390,7 +1492,9 @@ impl NativeBinPool {
             ))
             .into()
         })?;
-        let cx = io.cx(remaining.min(self.config.worker_budget.cpu), TASK_FRAME).map_err(|err| {
+        // Keep the task's wall-clock deadline equal to `remaining` alone: `worker_budget.cpu` is
+        // consumed CPU time (enforced by RLIMIT_CPU / `check_served_budget`), NOT wall-clock time.
+        let cx = io.cx(remaining, TASK_FRAME).map_err(|err| {
             err_text(format_args!(
                 "failed to open task context for Tier-2 proc macro: {err}"
             ))
@@ -1430,6 +1534,7 @@ impl NativeBinPool {
                 .into()
             })?;
             ServedTransport::new(started.child, self.config.worker_budget)
+                .with_reaper_counter(self.reaper_active.share())
         };
 
         #[cfg(not(target_os = "linux"))]
@@ -1443,7 +1548,7 @@ impl NativeBinPool {
         let hs_deadline =
             Deadline::after(server.transport.now(), self.config.handshake_timeout).min(call_deadline);
         if let Err(err) = server.handshake_by(hs_deadline, alloc) {
-            server.shutdown();
+            server.shutdown_by(call_deadline);
             return Err(err);
         }
         Ok(server)
@@ -1554,9 +1659,10 @@ impl NativeBinPool {
             scratch,
             alloc,
         );
-        // Always retire, kill, and reap the worker after a single expansion: never reuse a
-        // process across expansions so globals/OnceLocks/TLS cannot leak state (rule 25).
-        worker.shutdown();
+        // Always retire, kill, and reap the worker after a single expansion within `call_deadline`:
+        // never reuse a process across expansions (rule 25) and never block indefinitely on a
+        // worker stuck in uninterruptible sleep (`D`-state).
+        worker.shutdown_by(call_deadline);
         result
     }
 }
@@ -3189,5 +3295,182 @@ mod tests {
             "expected Refused size-limit error, got {err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `NativeBinPool::spawn_worker` must open its task context (`io.cx`) with the wall-clock
+    /// `remaining` budget alone, never clamped by `worker_budget.cpu` (CPU time != wall time).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_worker_task_deadline_uses_call_remaining_not_cpu_budget() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let real_sh = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+        let sh_bytes = std::fs::read(&real_sh).expect("read /bin/sh");
+        let sh_sha = blaze_hex::encode_in(&blaze_sha256::digest(&sh_bytes), alloc);
+
+        // With `worker_budget.cpu = 1 ns` (tiny CPU budget) and `call_timeout = 5 s` (ample wall
+        // budget), clamping `io.cx` to `worker_budget.cpu` would immediately fail `open_and_seal`
+        // with `CallError::Limit { limit: ProcLimit::Fuel, .. }`. Keeping `io.cx` on `remaining`
+        // alone lets sealing and spawning complete normally (failing only when `/bin/sh` exits
+        // without speaking the proc-macro bridge handshake).
+        let cfg = NativeBinConfig {
+            call_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(2),
+            worker_budget: Budget {
+                cpu: Duration::from_nanos(1),
+                memory: DEFAULT_WORKER_MEMORY_BUDGET,
+                steps: None,
+            },
+            ..NativeBinConfig::STANDARD
+        };
+        let pool = NativeBinPool::new(cfg);
+        let (io, _) = pool.world().expect("pool world");
+        let clock = BstdClock(io.clock().expect("clock"));
+        let call_deadline = Deadline::after(clock.now(), cfg.call_timeout);
+        let err = match pool.spawn_worker(
+            &real_sh,
+            real_sh.to_str().expect("utf8"),
+            sh_sha.as_str(),
+            &[],
+            "/",
+            call_deadline,
+            &clock,
+            alloc,
+        ) {
+            Ok(_) => panic!("/bin/sh is not a proc-macro worker"),
+            Err(err) => err,
+        };
+        assert!(
+            !matches!(err, CallError::Limit { limit: ProcLimit::Fuel, .. }),
+            "task wall-clock deadline was wrongly clamped to worker_budget.cpu: {err:?}"
+        );
+    }
+
+    /// `NativeBinServer::shutdown_by` must bound worker reaping by the caller's deadline and hand
+    /// an uninterruptible (`D`-state) worker off to a bounded async reaper thread instead of
+    /// hanging indefinitely in `waitpid`.
+    #[test]
+    fn shutdown_by_bounds_reap_wait_and_retires_uninterruptible_worker_asynchronously() {
+        struct StuckReapTransport {
+            clock: TestClock,
+            reaper_active: OwnArc<AtomicUsize, SharedAlloc<'static>>,
+            reap_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl NativeBinTransport for StuckReapTransport {
+            fn now(&self) -> Duration {
+                self.clock.now()
+            }
+
+            fn send_frame(&mut self, _framed: &[u8], _deadline: Deadline) -> Result<(), TransportError> {
+                Ok(())
+            }
+
+            fn recv_frame(
+                &mut self,
+                _into: &mut OwnVec<u8, SharedAlloc<'static>>,
+                _max_frame: u32,
+                _deadline: Deadline,
+            ) -> Result<RecvFrame, TransportError> {
+                Ok(RecvFrame::Closed)
+            }
+
+            fn shutdown_and_reap_by(self, deadline: Deadline) {
+                let left = deadline.left(self.clock.now()).min(MAX_REAP_GRACE);
+                if !left.is_zero() {
+                    thread::sleep(left);
+                }
+                // Simulate uninterruptible D-state child still not reaped at `deadline`: retire to
+                // bounded async reaper so caller returns promptly without waiting 350 ms.
+                let done = self.reap_done;
+                let retired = retire_stuck_worker(Some(self.reaper_active), done, |flag| {
+                    thread::sleep(Duration::from_millis(250));
+                    flag.store(true, Ordering::SeqCst);
+                });
+                assert!(retired, "expected async reaper slot to be reserved");
+            }
+        }
+
+        let reaper_active = OwnArc::new_in(AtomicUsize::new(0), native_shared_alloc());
+        let reap_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clock = TestClock::new();
+        let deadline = Deadline::after(clock.now(), Duration::from_millis(60));
+        let transport = StuckReapTransport {
+            clock,
+            reaper_active: reaper_active.share(),
+            reap_done: std::sync::Arc::clone(&reap_done),
+        };
+        let server = NativeBinServer::new(transport, NativeBinConfig::STANDARD);
+        let t0 = std::time::Instant::now();
+        server.shutdown_by(deadline);
+        let shutdown_elapsed = t0.elapsed();
+        assert!(
+            shutdown_elapsed < Duration::from_millis(180),
+            "shutdown_by blocked past deadline instead of retiring asynchronously: {shutdown_elapsed:?}"
+        );
+        assert!(
+            !reap_done.load(Ordering::SeqCst),
+            "shutdown_by should have returned before the 250 ms stuck reap completed"
+        );
+
+        // Wait for the async reaper to finish and verify it releases its slot back to 0.
+        let wait_start = std::time::Instant::now();
+        while !reap_done.load(Ordering::SeqCst) || reaper_active.load(Ordering::Acquire) != 0 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "async reaper did not finish and release its slot"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reaper_active.load(Ordering::Acquire), 0);
+
+        // On Linux, also verify `Served::kill_by` kills & reaps a live sleeping confined worker
+        // cleanly within a bounded deadline.
+        #[cfg(target_os = "linux")]
+        {
+            let heap = blaze_own::testing::heap();
+            let alloc = heap.alloc();
+            let real_sh = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+            let sh_bytes = std::fs::read(&real_sh).expect("read /bin/sh");
+            let sh_sha = blaze_hex::encode_in(&blaze_sha256::digest(&sh_bytes), alloc);
+            let pool = NativeBinPool::standard();
+            let (io, root_dir) = pool.world().expect("pool world");
+            let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("cx");
+            let verified = verify_and_seal_native_bin(root_dir, &cx, &real_sh, sh_sha.as_str(), alloc)
+                .expect("seal /bin/sh");
+            let spawner = io.need_host().expect("host").spawner().expect("spawner");
+            let spec = RunSpec {
+                program: real_sh.to_str().expect("utf8"),
+                arg0: None,
+                args: &["-c", "while true; do :; done"],
+                env: &[],
+                dir: "/",
+                streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+                own_group: false,
+                parent_death: ParentDeath::Channel,
+            };
+            let started = start_served_read_only_with_exec(
+                &spawner,
+                &cx,
+                &spec,
+                &[],
+                NativeBinConfig::STANDARD.worker_budget,
+                Some(&verified),
+                alloc,
+            )
+            .expect("start confined busy loop");
+            let reap_deadline = Deadline::after(started.child.now(), Duration::from_secs(2));
+            let t_kill = std::time::Instant::now();
+            match started.child.kill_by(reap_deadline).expect("kill_by") {
+                RunWaited::Ended(reaped) => {
+                    assert_eq!(reaped.exit, bstd::procs::Exit::Signaled(9));
+                }
+                RunWaited::Running(child) => {
+                    let _ = child.kill();
+                    panic!("expected busy-loop child to be reaped promptly by kill_by");
+                }
+            }
+            assert!(t_kill.elapsed() < Duration::from_secs(1), "kill_by took too long");
+        }
     }
 }

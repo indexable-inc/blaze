@@ -489,8 +489,42 @@ enum SnapshotDeadlineError {
     Disconnected,
 }
 
-fn sandbox_shared_alloc() -> blaze_own::SharedAlloc<'static> {
+pub(crate) fn sandbox_shared_alloc() -> blaze_own::SharedAlloc<'static> {
     blaze_own::SharedAlloc::global()
+}
+
+/// Runs a potentially blocking filesystem read/verification step on a dedicated helper thread and
+/// bounds wall-clock waiting to `timeout`, setting `cancel` and returning `Err(())` promptly if
+/// the underlying kernel `open`/`read` stalls on FUSE or NFS.
+pub(crate) fn run_with_io_timeout<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce(blaze_own::Arc<bstd::sync::Flag, blaze_own::SharedAlloc<'static>>) -> T
+        + Send
+        + 'static,
+) -> Result<T, ()> {
+    if timeout.is_zero() {
+        return Err(());
+    }
+    let cancel = blaze_own::Arc::new_in(bstd::sync::Flag::new(), sandbox_shared_alloc());
+    let worker_cancel = blaze_own::Share::share(&cancel);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = thread::Builder::new()
+        .name("blaze-pm-io".into())
+        .spawn(move || {
+            let result = work(worker_cancel);
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        return Err(());
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(val) => Ok(val),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.set();
+            Err(())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(()),
+    }
 }
 
 struct SnapshotSlotGuard(Option<SnapshotThreads>);

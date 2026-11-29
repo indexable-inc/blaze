@@ -323,6 +323,17 @@ impl LinkedChild {
         self.reap_now()
     }
 
+    /// `SIGKILL` to it (to its group where it leads one) without blocking in `waitpid`. Pair with
+    /// [`LinkedChild::wait_until_on`] for deadline-bounded reaping so an uninterruptible
+    /// (`D`-state) child cannot stall the caller past its deadline.
+    pub fn send_kill(&self) -> Result<(), LinkError> {
+        let target = if self.own_group { -self.pid } else { self.pid };
+        match blaze_sys::posix::signal::kill(target, blaze_sys::posix::signal::SIGKILL) {
+            Ok(()) | Err(blaze_sys::Errno::Srch) => Ok(()),
+            Err(errno) => Err(self.error(LinkOp::KillGroup, i32::from(errno.raw()))),
+        }
+    }
+
     /// SIGTERM to it (to its group where it leads one): asked to end. It may handle or ignore
     /// the signal, so nothing is waited for here: its end is waited for as any other's, by the
     /// caller's deadline (the run parent's grace, D103). A reaped child has no value to call
