@@ -4553,10 +4553,17 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         }
     }
 
-    /// For a lowered block-local fn or static, returns its `(krate, text)` when its text mentions
-    /// both `linkage` and an export attribute (`no_mangle` / `export_name`).
-    pub(crate) fn local_weak_export_text(&self, key: ItemKey) -> Option<(usize, &str)> {
-        self.made.as_ref().and_then(|(program, _)| program.local_weak_export_text(key))
+    /// For a block-local fn or static (`LibKey::INNER` set), lazily initializes the program and
+    /// locates its enclosing body if needed, returning `(krate, text)` when its text mentions both
+    /// `linkage` and an export attribute (`no_mangle` / `export_name`).
+    pub(crate) fn local_weak_export_text(&mut self, key: ItemKey) -> Option<(usize, &str)> {
+        if key.0.to_be_bytes().get(8).is_none_or(|&b| b & blaze_id::ItemKey::INNER == 0) {
+            return None;
+        }
+        if self.made.is_none() && self.construct(key).is_err() {
+            return None;
+        }
+        self.made.as_mut().and_then(|(program, _)| program.local_weak_export_text(key))
     }
 
     /// Registers host runtime shim crate indices whose strong `#[no_mangle]` / `#[export_name]`

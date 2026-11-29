@@ -39,8 +39,13 @@ fn carried_values_are_honoured() {
     assert_eq!(linkage_of(AttrMeta::KeyValue, "\"extern_weak\""), Ok(Linkage::ExternWeak));
     assert_eq!(linkage_of(AttrMeta::KeyValue, "r\"extern_weak\""), Ok(Linkage::ExternWeak));
     assert_eq!(linkage_of(AttrMeta::KeyValue, "r#\"external\"#"), Ok(Linkage::External));
+    assert_eq!(linkage_of(AttrMeta::KeyValue, "\"\\x65xtern_weak\""), Ok(Linkage::ExternWeak));
+    assert_eq!(linkage_of(AttrMeta::KeyValue, "\"\\u{65}xternal\""), Ok(Linkage::External));
     assert_eq!(linkage_of_for(AttrMeta::KeyValue, "\"weak\"", true), Ok(Linkage::Weak));
-    std::println!("linkage: external and extern_weak are read (and weak on wasm)");
+    assert_eq!(linkage_of_for(AttrMeta::KeyValue, "\"\\x77eak\"", true), Ok(Linkage::Weak));
+    assert_eq!(linkage_of_for(AttrMeta::KeyValue, "\"\\u{77}eak\"", true), Ok(Linkage::Weak));
+    assert_eq!(linkage_of(AttrMeta::KeyValue, "\"\\x77eak\""), Err(LinkageRefused::Unsupported { value: Linkage::Weak }));
+    std::println!("linkage: external and extern_weak (including escaped string literals) are read (and weak on wasm64)");
 }
 
 #[test]

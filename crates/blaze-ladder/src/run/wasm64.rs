@@ -319,7 +319,9 @@ struct CollectedRustExports<'a> {
 }
 
 /// Parses `#[no_mangle]`, `#[export_name = "..."]`, and `#[linkage = "weak"]` from one item's
-/// signature text, returning `(exported_c_name, is_weak)`.
+/// signature text, returning `(exported_c_name, is_weak)`. `#[thread_local]` statics never carry
+/// weak linkage (honestly refused by `statics::static_attrs_of`), so they are never aliased as
+/// weak overrides.
 fn parse_rust_c_export_attrs<'a>(
     text: &str,
     fallback_name: Option<&str>,
@@ -333,12 +335,15 @@ fn parse_rust_c_export_attrs<'a>(
     let mut no_mangle = false;
     let mut export_name: Option<&str> = None;
     let mut weak = false;
+    let mut thread_local = false;
     for &n in attrs {
         let Ok(a) = v.attr(n) else { continue };
         let Ok(path) = v.text_at(a.path) else { continue };
         let path = path.trim();
         if path == "no_mangle" {
             no_mangle = true;
+        } else if path == "thread_local" {
+            thread_local = true;
         } else if path == "export_name"
             && let Ok(args_text) = v.text_at(a.args)
             && let Some(val) = unquote_attr_string(args_text)
@@ -365,7 +370,7 @@ fn parse_rust_c_export_attrs<'a>(
     };
     let mut owned = blaze_own::String::with_capacity_in(sym_name.len(), alloc);
     owned.push_str(sym_name);
-    Some((owned, weak))
+    Some((owned, weak && !thread_local))
 }
 
 /// Scans all crates in `records` for Rust-defined `#[no_mangle]` / `#[export_name = "..."]`
@@ -375,7 +380,7 @@ fn parse_rust_c_export_attrs<'a>(
 fn collect_rust_c_exports<'a, 'n>(
     records: &'n Records<'n>,
     alloc: Alloc<'a>,
-) -> CollectedRustExports<'a> {
+) -> Result<CollectedRustExports<'a>, Wasm64BuildError> {
     let mut exports: AVec<'a, RustCExport<'a>> = Vec::new_in(alloc);
     let mut foreign_statics: AVec<'a, ForeignStaticInfo<'a>> = Vec::new_in(alloc);
     let crate_count = records.crate_count();
@@ -473,29 +478,29 @@ fn collect_rust_c_exports<'a, 'n>(
                     cfg_version,
                     alloc,
                 };
-                if let Ok(walked) = crate::front2::nested_exports::walk_in_body(top, top_body, reading) {
-                    for e in walked.exports.iter() {
-                        let Ok(nested_lib) = e.key else { continue };
-                        let weak = e.text.contains("linkage")
-                            && parse_rust_c_export_attrs(
-                                e.text,
-                                Some(e.name),
-                                edition,
-                                &mut CrateCfg::of(records, krate, atoms),
-                                alloc,
-                            )
-                            .is_some_and(|(_, w)| w);
-                        let is_static = matches!(e.form, crate::front2::nested_exports::ExportForm::Static);
-                        let mut owned = blaze_own::String::with_capacity_in(e.symbol.len(), alloc);
-                        owned.push_str(e.symbol);
-                        exports.push(RustCExport {
-                            name: owned,
-                            krate,
-                            item: checker_of(nested_lib),
-                            is_static,
-                            weak,
-                        });
-                    }
+                let walked = crate::front2::nested_exports::walk_in_body_exports(top, top_body, reading)
+                    .map_err(|_| Wasm64BuildError::Export(LirWasm64Error::Overflow { what: "nested export scan" }))?;
+                for e in walked.exports.iter() {
+                    let Ok(nested_lib) = e.key else { continue };
+                    let weak = e.text.contains("linkage")
+                        && parse_rust_c_export_attrs(
+                            e.text,
+                            Some(e.name),
+                            edition,
+                            &mut CrateCfg::of(records, krate, atoms),
+                            alloc,
+                        )
+                        .is_some_and(|(_, w)| w);
+                    let is_static = matches!(e.form, crate::front2::nested_exports::ExportForm::Static);
+                    let mut owned = blaze_own::String::with_capacity_in(e.symbol.len(), alloc);
+                    owned.push_str(e.symbol);
+                    exports.push(RustCExport {
+                        name: owned,
+                        krate,
+                        item: checker_of(nested_lib),
+                        is_static,
+                        weak,
+                    });
                 }
             }
         }
@@ -534,7 +539,7 @@ fn collect_rust_c_exports<'a, 'n>(
     weak_static_overrides.sort_unstable_by_key(|&(weak_item, _)| weak_item);
     weak_static_overrides.dedup_by_key(|&mut (weak_item, _)| weak_item);
     exports.dedup_by(|a, b| a.name.as_str() == b.name.as_str() && a.is_static == b.is_static);
-    CollectedRustExports { exports, foreign_statics, weak_fn_overrides, weak_static_overrides }
+    Ok(CollectedRustExports { exports, foreign_statics, weak_fn_overrides, weak_static_overrides })
 }
 
 fn find_weak_override(overrides: &[(ItemKey, ItemKey)], item: ItemKey) -> Option<ItemKey> {
@@ -542,11 +547,12 @@ fn find_weak_override(overrides: &[(ItemKey, ItemKey)], item: ItemKey) -> Option
     overrides.get(idx).map(|&(_, winner)| winner)
 }
 
-/// On-the-fly fallback for lowered block-local `#[linkage = "weak"]` items whose synthesized
-/// local key was not pre-listed by `nested_exports::walk_in_body` (e.g. inside a written block
-/// module or after a statement macro call).
+/// On-the-fly fallback for block-local `#[linkage = "weak"]` items whose synthesized local key was
+/// not pre-listed by `nested_exports::walk_in_body_exports` (e.g. inside a written block module or
+/// after a statement macro call). Lazily initializes the maker's program and locates the enclosing
+/// body if needed so even the very first explicit root resolves its override cleanly.
 fn find_local_weak_override<'a, 'n, G, T>(
-    maker: &Maker<'n, G, T>,
+    maker: &mut Maker<'n, G, T>,
     tabled: ItemKey,
     is_static: bool,
     rust_exports: &[RustCExport<'_>],
@@ -556,8 +562,8 @@ where
     G: Grant,
     T: Typing<RecordsProgram<'n>>,
 {
-    let (krate, text) = maker.local_weak_export_text(tabled)?;
     let records = maker.names.records;
+    let (krate, text) = maker.local_weak_export_text(tabled)?;
     let atoms = records.cfg_atoms(krate)?;
     let edition = records.edition_of(krate)?;
     let (c_name, weak) =
@@ -1168,7 +1174,7 @@ where
         foreign_statics,
         weak_fn_overrides,
         weak_static_overrides,
-    } = collect_rust_c_exports(maker.names.records, alloc);
+    } = collect_rust_c_exports(maker.names.records, alloc)?;
 
     // If the program has a Rust-defined `_start` (e.g. `wasi_rt::_start`) and the caller asked
     // for a `start_symbol` without explicitly exporting `_start`, root `wasi_rt::_start` so WASI

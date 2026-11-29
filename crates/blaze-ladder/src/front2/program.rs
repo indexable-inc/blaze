@@ -1904,25 +1904,27 @@ pub fn parse_linkage(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage,
     }
     let lit = args.trim();
     let malformed = || LinkageRefused::Malformed { written: format!(" = {lit}").into_boxed_str() };
-    // A plain string, or a raw one (`r"weak"`, `r#"weak"#`); a value with escapes is no linkage
-    // name, so it is Unknown below once unquoted, never stripped of its backslashes.
-    let (quoted, is_raw) = match lit.strip_prefix('r') {
-        Some(raw) => {
-            let opened = raw.trim_start_matches('#');
-            let hashes = raw.len() - opened.len();
-            let body_len = opened.len().checked_sub(hashes).ok_or_else(malformed)?;
-            if !opened.as_bytes()[body_len..].iter().all(|&b| b == b'#') {
-                return Err(malformed());
-            }
-            (&opened[..body_len], true)
-        }
-        None => (lit, false),
+    let match_name = |decoded: &str| {
+        Linkage::ALL
+            .into_iter()
+            .find(|l| l.written() == decoded)
+            .ok_or_else(|| LinkageRefused::Unknown { written: decoded.into() })
     };
-    let inner = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or_else(malformed)?;
-    if !is_raw && inner.contains('"') {
-        return Err(malformed());
+    // Fast zero-allocation path for plain unescaped string literals (`"external"`, `"weak"`, ..).
+    if let Some(inner) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && !inner.contains('\\')
+        && !inner.contains('"')
+    {
+        return match_name(inner);
     }
-    Linkage::ALL.into_iter().find(|l| l.written() == inner).ok_or_else(|| LinkageRefused::Unknown { written: inner.into() })
+    // Raw strings (`r#"weak"#`) and escaped string literals (`"\x77eak"`, `"\u{65}xtern_weak"`):
+    // decoded through `blaze_expand::attr_literal`, the single attribute-literal reader (Rule 30).
+    let Ok(frame) = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer) else {
+        return Err(malformed());
+    };
+    let erased = blaze_own::Erased::new(&frame);
+    let decoded = blaze_expand::attr_literal(lit, blaze_surface::Edition::E2021, erased.bump()).map_err(|_| malformed())?;
+    match_name(decoded)
 }
 
 /// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does on

@@ -1394,3 +1394,191 @@ fn block_local_weak_fn_and_exported_weak_static_resolve_to_strong_on_wasm64() {
         "superseded WEAK_GLOBAL bytes (0x1234_5678) must not be emitted",
     );
 }
+
+/// Regression for Codex R3 Finding 2: when a written-block weak fn (whose body-local key is not
+/// in `Records::each_item`) is passed as the VERY FIRST explicit root to `compile_items_to_wasm64`
+/// on a brand-new `Maker` (before `self.made` is initialized), `Maker::local_weak_export_text`
+/// lazily initializes the program and locates the enclosing body so the weak root still routes
+/// to the prevailing strong definition.
+#[test]
+fn written_block_weak_fn_as_first_root_resolves_to_strong_on_wasm64() {
+    static WASM64_CFG: [(&str, Option<&str>); 4] = [
+        ("target_family", Some("wasm")),
+        ("target_arch", Some("wasm64")),
+        ("target_os", Some("wasi")),
+        ("target_env", Some("p1")),
+    ];
+    let f = fixture_with_cfg(WASM64_LOCAL_WEAK_AND_EXPORT_GLOBAL_PROGRAM, &WASM64_CFG);
+    let recs = reader(&f).records;
+    let crate_key = recs.crate_key(0).expect("crate 0 key");
+    let mut encloser_lib = None;
+    recs.each_item(0, &mut |k, _| {
+        if recs.kind_of_item(k) == Some(ItemKind::Function)
+            && recs.name_of(k) == Some("call_written_block_weak")
+        {
+            encloser_lib = Some(k);
+        }
+    });
+    let encloser_lib = encloser_lib.expect("call_written_block_weak item");
+    let encloser_text = recs.text_of(encloser_lib).expect("call_written_block_weak text");
+    let walked = blaze_ladder::front2::nested_exports::walk_every(
+        blaze_ladder::front2::nested_exports::Top {
+            text: encloser_text.text,
+            name: "call_written_block_weak",
+            library: Some((crate_key, encloser_lib)),
+        },
+        None,
+        blaze_ladder::front2::nested_exports::Reading {
+            edition: blaze_surface::Edition::E2024,
+            atoms: &WASM64_CFG,
+            cfg_version: false,
+            alloc: alloc(),
+        },
+    )
+    .unwrap_or_else(|e| panic!("walk_every failed: {e}"));
+    let local_weak_lib = walked
+        .locals
+        .iter()
+        .find(|l| l.name == "written_overridable")
+        .and_then(|l| l.key.ok())
+        .expect("written_overridable local key");
+    let local_weak_item = checker_of(local_weak_lib);
+    let local_weak_sym =
+        fn_symbol_of_item(local_weak_item, alloc()).unwrap_or_else(|e| panic!("fn_symbol_of_item: {e}"));
+    let b = builder();
+    let opts = Wasm64BuildOpts {
+        module_name: "wasm64_first_root_written_weak",
+        start_symbol: None,
+        exports: &[(local_weak_sym, "entry")],
+        export_globals: &[],
+        include_blaze_host_v1: false,
+        opts: Wasm64Opts::DEFAULT,
+    };
+    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
+        reader(&f),
+        Some(local_weak_item),
+        MakerStart::Direct(local_weak_lib),
+        SecondCheck,
+        &b,
+        None,
+        alloc(),
+    );
+    let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
+    let built = compile_items_to_wasm64(
+        &[local_weak_item],
+        &[],
+        |_| Some(TestGrant),
+        &mut wasm_maker,
+        &opts,
+        default_wasm64_import,
+        &mut wasm,
+        alloc(),
+    )
+    .unwrap_or_else(|e| panic!("compile_items_to_wasm64 failed for first-root written-block weak fn: {e}"));
+    assert_eq!(built.import_count, 0);
+    let checked = check_wasm64(wasm.as_slice())
+        .unwrap_or_else(|e| panic!("check_wasm64 rejected module: {e}"));
+    assert!(checked.memory64);
+    let strong_written = encode_i32_const_wasm(0x4444_5555);
+    let weak_written = encode_i32_const_wasm(0x6666_7777);
+    assert!(
+        wasm.as_slice().windows(strong_written.len()).any(|w| w == strong_written.as_slice()),
+        "prevailing strong written_overridable (0x4444_5555) must be emitted for first-root weak fn",
+    );
+    assert!(
+        !wasm.as_slice().windows(weak_written.len()).any(|w| w == weak_written.as_slice()),
+        "superseded written-block weak fn (0x6666_7777) must not be emitted",
+    );
+}
+
+const WASM64_TLS_WEAK_PROGRAM: &str = r#"
+#![no_core]
+#![feature(no_core, lang_items, linkage, thread_local)]
+
+#[lang = "pointee_sized"]
+pub trait PointeeSized {}
+
+#[lang = "meta_sized"]
+pub trait MetaSized: PointeeSized {}
+
+#[lang = "sized"]
+pub trait Sized: MetaSized {}
+
+#[lang = "copy"]
+pub trait Copy {}
+
+#[lang = "freeze"]
+pub unsafe trait Freeze {}
+
+impl Copy for i32 {}
+
+#[thread_local]
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+pub static WEAK_TLS: i32 = 7;
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn main() -> i32 {
+    WEAK_TLS
+}
+"#;
+
+/// Regression for Codex R3 Finding 4: `#[thread_local]` statics with `#[linkage = "weak"]` are
+/// honestly refused even on `wasm64` (both single-threaded and with `target_feature = "atomics"`).
+#[test]
+fn thread_local_weak_static_is_refused_on_wasm64() {
+    static WASM64_ST_CFG: [(&str, Option<&str>); 4] = [
+        ("target_family", Some("wasm")),
+        ("target_arch", Some("wasm64")),
+        ("target_os", Some("wasi")),
+        ("target_env", Some("p1")),
+    ];
+    static WASM64_ATOMICS_CFG: [(&str, Option<&str>); 5] = [
+        ("target_family", Some("wasm")),
+        ("target_arch", Some("wasm64")),
+        ("target_os", Some("wasi")),
+        ("target_env", Some("p1")),
+        ("target_feature", Some("atomics")),
+    ];
+    for (label, cfg) in [("single-threaded wasm64", WASM64_ST_CFG.as_slice()), ("wasm64+atomics", WASM64_ATOMICS_CFG.as_slice())] {
+        let f = fixture_with_cfg(WASM64_TLS_WEAK_PROGRAM, cfg);
+        let entry = item_named(&f, ItemKind::Function, "main");
+        let b = builder();
+        let main_sym = fn_symbol_of_item(entry, alloc()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let opts = Wasm64BuildOpts {
+            module_name: "wasm64_tls_weak",
+            start_symbol: Some(main_sym),
+            exports: &[(main_sym, "main")],
+            export_globals: &[],
+            include_blaze_host_v1: false,
+            opts: Wasm64Opts::DEFAULT,
+        };
+        let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
+            reader(&f),
+            Some(entry),
+            MakerStart::ByRule,
+            SecondCheck,
+            &b,
+            None,
+            alloc(),
+        );
+        let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
+        let err = compile_items_to_wasm64(
+            &[entry],
+            &[],
+            |_| Some(TestGrant),
+            &mut wasm_maker,
+            &opts,
+            default_wasm64_import,
+            &mut wasm,
+            alloc(),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{label}: #[thread_local] #[linkage = \"weak\"] must be refused"));
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("is not supported yet"),
+            "{label}: expected unsupported weak linkage refusal, got {msg}",
+        );
+    }
+}

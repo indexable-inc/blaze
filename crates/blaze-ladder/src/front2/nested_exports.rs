@@ -267,6 +267,11 @@ struct Walker<'a, 'c> {
     /// [`walk_every`]: every fn, static and const of every block is listed and every body
     /// walked into, not only the texts that can hold an export.
     every: bool,
+    /// [`walk_in_body_exports`]: collecting block-local `#[no_mangle]` / `#[export_name]`
+    /// definitions for whole-program linking; skip unrelated `extern` blocks that cannot be read
+    /// (foreign types, unwritten-block macro calls) and unreadable sibling items instead of
+    /// aborting the whole body and dropping its exports.
+    export_scan: bool,
     /// The top body's (item, checker key) its locals are derived under ([`body_key`]), when
     /// it is not the top's own library key and its checker key: a member's body is derived
     /// under its container and the member's key (locals.rs `Enclosing`).
@@ -276,17 +281,19 @@ struct Walker<'a, 'c> {
 
 /// Every export declared inside `top`, by a work list over the texts in it (module comment).
 pub fn walk<'a, 'c>(top: Top<'a>, reading: Reading<'a, 'c>) -> Result<Walk<'a>, NestedRefusal<'a>> {
-    walk_in(top, reading, false, None)
+    walk_in(top, reading, false, false, None)
 }
 
-/// Every export declared inside `top`, with optional `top_body` for a member item's body
-/// (`(container_lib, member_checker_key)`).
-pub(crate) fn walk_in_body<'a, 'c>(
+/// Every block-local export (`#[no_mangle]` / `#[export_name]`) declared inside `top`, with
+/// optional `top_body` for a member item's body (`(container_lib, member_checker_key)`).
+/// Unrelated unreadable `extern` blocks (e.g. foreign types or macro calls in unwritten blocks)
+/// and unreadable sibling items are skipped so they never discard exports in the same body.
+pub(crate) fn walk_in_body_exports<'a, 'c>(
     top: Top<'a>,
     top_body: Option<(LibKey, ItemKey)>,
     reading: Reading<'a, 'c>,
 ) -> Result<Walk<'a>, NestedRefusal<'a>> {
-    walk_in(top, reading, false, top_body)
+    walk_in(top, reading, false, true, top_body)
 }
 
 /// Every fn, static and const declared inside `top` ([`Walk::locals`], each keyed by the rule
@@ -294,12 +301,18 @@ pub(crate) fn walk_in_body<'a, 'c>(
 /// the same work list into every body. `top_body`: for a member's body, its container's library
 /// key and the member's checker key (the body key's inputs); `None` for a free item's.
 pub fn walk_every<'a, 'c>(top: Top<'a>, top_body: Option<(LibKey, ItemKey)>, reading: Reading<'a, 'c>) -> Result<Walk<'a>, NestedRefusal<'a>> {
-    walk_in(top, reading, true, top_body)
+    walk_in(top, reading, true, false, top_body)
 }
 
-fn walk_in<'a, 'c>(top: Top<'a>, reading: Reading<'a, 'c>, every: bool, top_body: Option<(LibKey, ItemKey)>) -> Result<Walk<'a>, NestedRefusal<'a>> {
+fn walk_in<'a, 'c>(
+    top: Top<'a>,
+    reading: Reading<'a, 'c>,
+    every: bool,
+    export_scan: bool,
+    top_body: Option<(LibKey, ItemKey)>,
+) -> Result<Walk<'a>, NestedRefusal<'a>> {
     let alloc = reading.alloc;
-    let mut w = Walker { reading, library: top.library, every, top_body, out: Walk { bodies: AVec::new_in(alloc), exports: AVec::new_in(alloc), locals: AVec::new_in(alloc) } };
+    let mut w = Walker { reading, library: top.library, every, export_scan, top_body, out: Walk { bodies: AVec::new_in(alloc), exports: AVec::new_in(alloc), locals: AVec::new_in(alloc) } };
     if !every && !mentions(top.text) {
         return Ok(w.out);
     }
@@ -492,6 +505,7 @@ impl<'a, 'c> Walker<'a, 'c> {
                     let symbol = match self.read(item_text, entry) {
                         Ok(Read::Off) => continue,
                         Ok(Read::On { symbol }) => symbol,
+                        Err(_) if self.export_scan => continue,
                         Err(bad) => return Err(self.refuse(at, name, bad)),
                     };
                     let ordinal = rows.iter().filter(|r| r.0 == kind && r.1 == name).count() as u32;
@@ -546,6 +560,11 @@ impl<'a, 'c> Walker<'a, 'c> {
                         // in a written block module (e.g. ring's `prefixed_extern!`) expands into
                         // that block module's own items under library keys, never local rows.
                         Err(super::foreign_locals::Refused::MacroCall) if in_written => continue,
+                        // In export-only scanning (`walk_in_body_exports`), foreign declarations
+                        // are never `#[no_mangle]`/`#[export_name]` definitions; skip unreadable
+                        // extern blocks (e.g. foreign types or unwritten-block macros) so sibling
+                        // local exports in the same body are never discarded.
+                        Err(_) if self.export_scan => continue,
                         Err(r) => {
                             let path = self.out.path(at, "extern", alloc)?;
                             return Err(NestedRefusal::Foreign { path, why: r.form() });
@@ -616,6 +635,7 @@ impl<'a, 'c> Walker<'a, 'c> {
                         }
                         false
                     }
+                    Err(_) if self.export_scan => false,
                     Err(bad) => return Err(self.refuse(at, name, bad)),
                 },
                 ItemDetail::Mod { .. } | ItemDetail::Impl | ItemDetail::Trait => {
@@ -625,6 +645,7 @@ impl<'a, 'c> Walker<'a, 'c> {
                         match self.read(item_text, entry) {
                             Ok(Read::Off) => true,
                             Ok(Read::On { .. }) => false,
+                            Err(_) if self.export_scan => false,
                             Err(bad) => return Err(self.refuse(at, name, bad)),
                         }
                     } else {
@@ -824,5 +845,26 @@ mod tests {
         .err()
         .expect("unwritten-block extern macro must still be refused");
         assert!(matches!(err, NestedRefusal::Foreign { .. }), "expected NestedRefusal::Foreign, got {err:?}");
+    }
+
+    #[test]
+    fn walk_in_body_exports_preserves_exports_beside_unreadable_extern_block() {
+        let crate_key = CrateItemKey(blaze_id::ContentId::of("nested_exports test crate", b"export_scan"));
+        let fn_key = LibKey(blaze_id::ContentId::of("nested_exports test fn", b"outer"));
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = "fn outer() {\n\
+                    \x20   extern \"C\" { type Opaque; }\n\
+                    \x20   extern \"C\" { unknown_macro!(); }\n\
+                    \x20   #[no_mangle] pub extern \"C\" fn sibling_export() {}\n\
+                    }\n";
+        let walked = walk_in_body_exports(
+            Top { text, name: "outer", library: Some((crate_key, fn_key)) },
+            None,
+            Reading { edition: Edition::E2021, atoms: MAC, cfg_version: false, alloc },
+        )
+        .unwrap_or_else(|e| panic!("walk_in_body_exports must not fail on unrelated extern blocks: {e}"));
+        let syms: std::vec::Vec<&str> = walked.exports.iter().map(|e| e.symbol).collect();
+        assert_eq!(syms, ["sibling_export"]);
+        assert!(walked.exports[0].key.is_ok());
     }
 }

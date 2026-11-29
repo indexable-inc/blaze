@@ -272,6 +272,7 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
     let v = sig.view();
     let mut thread_local = false;
     let mut extern_weak = false;
+    let mut weak = false;
     let text = |r| v.text_at(r).map_err(|e| refuse(format!("{e:?}")));
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
         let a = v.attr(n).map_err(|e| refuse(format!("{e:?}")))?;
@@ -281,15 +282,20 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
         } else if path == "linkage" {
             // Every value read, none taken as absent (program.rs `linkage_of_for`): `external` is
             // what the static already is, `extern_weak` is a foreign static's (refused on a Rust
-            // static by `one_static`), `weak` is carried only on `target_arch = "wasm64"`
-            // (closed-world wasm64 linker resolves strong over weak), and the rest are refused.
+            // static by `one_static`), `weak` is carried only on `target_arch = "wasm64"` for
+            // non-thread-local statics (closed-world wasm64 linker resolves strong over weak), and
+            // the rest are refused.
             let is_wasm64 = super::program::is_wasm64_target(atoms);
             match super::program::linkage_of_for(a.meta, text(a.args)?, is_wasm64).map_err(|refused| refuse(format!("{refused}")))? {
                 super::program::Linkage::ExternWeak => extern_weak = true,
-                super::program::Linkage::External | super::program::Linkage::Weak => {}
+                super::program::Linkage::Weak => weak = true,
+                super::program::Linkage::External => {}
                 value => return Err(refuse(format!("{}", super::program::LinkageRefused::Unsupported { value }))),
             }
         }
+    }
+    if thread_local && weak {
+        return Err(refuse(format!("{}", super::program::LinkageRefused::Unsupported { value: super::program::Linkage::Weak })));
     }
     Ok((thread_local, extern_weak, single_threaded_wasm))
 }
