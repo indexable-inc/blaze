@@ -2520,3 +2520,567 @@ fn producer_stamp_roundtrips_for_macho_and_elf_executables() {
     }
     assert_eq!(read_producer(b"not a binary"), None);
 }
+
+/// A standalone Linux AArch64 ELF exported with NO native image still declares both
+/// `DT_NEEDED libc.so.6` and `DT_NEEDED libm.so.6` so Rust `f64`/`f32` math calls (`log2`, etc.)
+/// bind at load time without requiring an explicit `-lm` native library.
+#[test]
+fn elf_without_native_image_needs_libc_and_libm() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let main_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "log2")]);
+    let fs = [Function { symbol: sym("main"), record: CodeView::read(&main_rec).expect("view"), tier: Tier::Fast }];
+    let prog = ProgramIn {
+        name: "elf-libm",
+        functions: &fs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        symbol_names: &[],
+        producer: None,
+    };
+    let mut out = Vec::new_in(alloc);
+    export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("export Linux ELF");
+    let facts = check::elf(&out).expect("check::elf");
+    assert_eq!(facts.needed, 2, "DT_NEEDED: libc.so.6 and libm.so.6");
+
+    let u16_at = |at: usize| u16::from_le_bytes(out[at..at + 2].try_into().expect("u16"));
+    let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().expect("u32"));
+    let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().expect("u64"));
+    let phoff = usize::try_from(u64_at(32)).expect("phoff");
+    let phnum = usize::from(u16_at(56));
+    let mut loads: AVec<'_, (u64, u64, u64)> = Vec::new_in(alloc);
+    let mut dyn_ph = None;
+    for k in 0..phnum {
+        let p = phoff + 56 * k;
+        let kind = u32_at(p);
+        let off = u64_at(p + 8);
+        let va = u64_at(p + 16);
+        let filesz = u64_at(p + 32);
+        match kind {
+            1 => loads.push((off, va, filesz)),
+            2 => dyn_ph = Some((usize::try_from(off).expect("dyn off"), usize::try_from(filesz).expect("dyn len"))),
+            _ => {}
+        }
+    }
+    let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
+    let mut strtab_va = None;
+    let mut needed_offs: AVec<'_, usize> = Vec::new_in(alloc);
+    let mut off = 0usize;
+    while off + 16 <= dyn_len {
+        let tag = u64_at(dyn_off + off);
+        let val = u64_at(dyn_off + off + 8);
+        match tag {
+            0 => break,
+            1 => needed_offs.push(usize::try_from(val).expect("needed off")),
+            5 => strtab_va = Some(val),
+            _ => {}
+        }
+        off += 16;
+    }
+    let strtab_va = strtab_va.expect("DT_STRTAB");
+    let strtab_off = loads
+        .iter()
+        .find_map(|&(p_off, p_va, p_filesz)| {
+            (strtab_va >= p_va && strtab_va < p_va + p_filesz)
+                .then(|| usize::try_from(p_off + (strtab_va - p_va)).expect("strtab off"))
+        })
+        .expect("DT_STRTAB in PT_LOAD");
+    let mut needed_names: AVec<'_, &[u8]> = Vec::new_in(alloc);
+    for &name_off in needed_offs.iter() {
+        let start = strtab_off + name_off;
+        let len = out[start..].iter().position(|&b| b == 0).expect("NUL");
+        needed_names.push(&out[start..start + len]);
+    }
+    assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..]]);
+}
+
+#[test]
+fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
+    use crate::{SLOT_TABLE_MAGIC, SlotTable, SlotTableCodecError, export_with_slots};
+
+    let alloc = Alloc::global();
+    let ro_sym = sym("slot_codec_ro");
+    let ro_bytes = [0x11u8; 32];
+    let data_items = [Data {
+        target: Target { space: Space::Static, symbol: ro_sym },
+        bytes: &ro_bytes,
+        align: 8,
+        words: &[],
+        outside: &[],
+        place: DataPlace::ReadOnly,
+    }];
+    let main_rec = rec(
+        &[STP, MOV_FP, ADRP_X0, LDR_X0, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
+        &[
+            (8, SiteKind::Load, Target { space: Space::Static, symbol: ro_sym }),
+            (16, SiteKind::Call, func("helper")),
+        ],
+        &[(28, "puts")],
+    );
+    let helper_rec = rec(&[MOV_W0_42, RET], &[], &[]);
+    let fns = [
+        Function { symbol: sym("main"), record: CodeView::read(&main_rec).unwrap(), tier: Tier::Fast },
+        Function { symbol: sym("helper"), record: CodeView::read(&helper_rec).unwrap(), tier: Tier::Optimized },
+    ];
+    let sym_names = [(sym("main"), "slot_codec::main"), (sym("helper"), "slot_codec::helper")];
+    let prog = ProgramIn {
+        name: "slot-codec",
+        functions: &fns,
+        data: &data_items,
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Unwind,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        symbol_names: &sym_names,
+        producer: None,
+    };
+
+    let mut bin = Vec::new_in(alloc);
+    let (_, maybe_slots) = export_with_slots(&prog, Platform::MacosArm64, &mut bin, alloc).expect("Mach-O export_with_slots");
+    let slots = maybe_slots.expect("macOS export must return SlotTable");
+    assert!(slots.has_full_meta());
+
+    let encoded = slots.encode(alloc).expect("BLZSLT01 encode");
+    assert_eq!(encoded.get(..8), Some(SLOT_TABLE_MAGIC.as_slice()));
+
+    let decoded = SlotTable::decode(encoded.as_slice(), alloc).expect("BLZSLT01 decode");
+    assert_eq!(decoded, slots, "decoded SlotTable must equal original");
+    let reencoded = decoded.encode(alloc).expect("BLZSLT01 re-encode");
+    assert_eq!(reencoded.as_slice(), encoded.as_slice(), "BLZSLT01 encoding must be deterministic");
+
+    // 1. Empty / short buffer -> Truncated.
+    assert!(matches!(SlotTable::decode(&[], alloc), Err(SlotTableCodecError::Truncated { .. })));
+    assert!(matches!(SlotTable::decode(b"BLZ", alloc), Err(SlotTableCodecError::Truncated { .. })));
+    assert!(matches!(
+        SlotTable::decode(SLOT_TABLE_MAGIC.as_slice(), alloc),
+        Err(SlotTableCodecError::Truncated { .. })
+    ));
+
+    // 2. Bad magic -> BadMagic.
+    let mut bad_magic = Vec::with_capacity_in(encoded.len(), alloc);
+    bad_magic.extend_from_slice(encoded.as_slice());
+    bad_magic[0] = b'X';
+    assert_eq!(SlotTable::decode(bad_magic.as_slice(), alloc), Err(SlotTableCodecError::BadMagic));
+
+    // 3. Single flipped payload byte -> ChecksumMismatch.
+    let mut flipped = Vec::with_capacity_in(encoded.len(), alloc);
+    flipped.extend_from_slice(encoded.as_slice());
+    flipped[20] ^= 0x01;
+    assert_eq!(SlotTable::decode(flipped.as_slice(), alloc), Err(SlotTableCodecError::ChecksumMismatch));
+
+    // 4. Truncated payload -> ChecksumMismatch (or Truncated when below header+checksum).
+    let truncated_mid = &encoded[..encoded.len() - 1];
+    assert!(SlotTable::decode(truncated_mid, alloc).is_err());
+
+    // 5. Trailing byte appended without checksum update -> ChecksumMismatch.
+    let mut trailing_raw = Vec::with_capacity_in(encoded.len() + 1, alloc);
+    trailing_raw.extend_from_slice(encoded.as_slice());
+    trailing_raw.push(0xAA);
+    assert_eq!(SlotTable::decode(trailing_raw.as_slice(), alloc), Err(SlotTableCodecError::ChecksumMismatch));
+
+    // Helper to resign a mutated BLZSLT01 payload so structural checks (version, flags, trailing) are tested.
+    let resign = |payload: &[u8]| -> AVec<'static, u8> {
+        let mut buf = Vec::with_capacity_in(payload.len() + 32, alloc);
+        buf.extend_from_slice(payload);
+        let sum = blaze_ids::Hasher::new("blaze-export slot table blzslt01").update(payload).finish().0;
+        buf.extend_from_slice(&sum);
+        buf
+    };
+
+    let base_payload = &encoded[..encoded.len() - 32];
+
+    // 6. Trailing bytes with valid checksum -> TrailingBytes.
+    let mut payload_extra = Vec::with_capacity_in(base_payload.len() + 4, alloc);
+    payload_extra.extend_from_slice(base_payload);
+    payload_extra.extend_from_slice(&[1, 2, 3, 4]);
+    let resigned_extra = resign(payload_extra.as_slice());
+    assert_eq!(
+        SlotTable::decode(resigned_extra.as_slice(), alloc),
+        Err(SlotTableCodecError::TrailingBytes { extra: 4 })
+    );
+
+    // 7. Unsupported version -> UnsupportedVersion.
+    let mut payload_ver = Vec::with_capacity_in(base_payload.len(), alloc);
+    payload_ver.extend_from_slice(base_payload);
+    payload_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+    let resigned_ver = resign(payload_ver.as_slice());
+    assert_eq!(
+        SlotTable::decode(resigned_ver.as_slice(), alloc),
+        Err(SlotTableCodecError::UnsupportedVersion { version: 99 })
+    );
+
+    // 8. Unknown header flag bits -> InvalidFlags.
+    let mut payload_flags = Vec::with_capacity_in(base_payload.len(), alloc);
+    payload_flags.extend_from_slice(base_payload);
+    payload_flags[12..16].copy_from_slice(&0x80u32.to_le_bytes());
+    let resigned_flags = resign(payload_flags.as_slice());
+    assert_eq!(
+        SlotTable::decode(resigned_flags.as_slice(), alloc),
+        Err(SlotTableCodecError::InvalidFlags { what: "header", value: 0x80 })
+    );
+
+    // 9. Truncated table bytes with valid checksum -> Truncated.
+    let mut payload_short = Vec::with_capacity_in(base_payload.len(), alloc);
+    payload_short.extend_from_slice(&base_payload[..base_payload.len() - 8]);
+    let resigned_short = resign(payload_short.as_slice());
+    assert!(matches!(
+        SlotTable::decode(resigned_short.as_slice(), alloc),
+        Err(SlotTableCodecError::Truncated { .. })
+    ));
+}
+
+#[test]
+fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_overflow() {
+    use core::fmt::Write as _;
+
+    use blaze_code::unwind::{self, Frame};
+    use blaze_own::AString;
+
+    use crate::{
+        DeltaRefusal, DeltaResult, SlotTable, export_macho_delta, export_par_macho_delta,
+        export_with_slots, summarize_macho_delta,
+    };
+
+    fn make_delta_fn<'a>(
+        imm: u16,
+        extra_nops: usize,
+        call_fn: Option<Symbol>,
+        load_data: Option<Target>,
+        outside_name: Option<&str>,
+        frame: Frame,
+        alloc: Alloc<'a>,
+    ) -> AVec<'a, u8> {
+        let mut r = CodeRecord::new_in(alloc);
+        r.code.extend_from_slice(&STP.to_le_bytes());
+        r.code.extend_from_slice(&MOV_FP.to_le_bytes());
+        let mov_imm = 0x5280_0000u32 | (u32::from(imm) << 5);
+        r.code.extend_from_slice(&mov_imm.to_le_bytes());
+        if let Some(target_sym) = call_fn {
+            let at = u32::try_from(r.code.len()).unwrap();
+            r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
+            r.code.extend_from_slice(&LDR_X16.to_le_bytes());
+            r.code.extend_from_slice(&BLR_X16.to_le_bytes());
+            let t = r.target(Target { space: Space::Func, symbol: target_sym });
+            r.sites.push(Site { at, kind: SiteKind::Call, target: t, addend: 0 });
+        }
+        if let Some(data_target) = load_data {
+            let at = u32::try_from(r.code.len()).unwrap();
+            r.code.extend_from_slice(&ADRP_X0.to_le_bytes());
+            r.code.extend_from_slice(&LDR_X0.to_le_bytes());
+            let t = r.target(data_target);
+            r.sites.push(Site { at, kind: SiteKind::Load, target: t, addend: 0 });
+        }
+        if let Some(c_name) = outside_name {
+            let at = u32::try_from(r.code.len()).unwrap();
+            r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
+            r.code.extend_from_slice(&LDR_X16.to_le_bytes());
+            r.code.extend_from_slice(&BLR_X16.to_le_bytes());
+            let t = r.outside(c_name);
+            r.sites.push(Site { at, kind: SiteKind::Call, target: t, addend: 0 });
+        }
+        for _ in 0..extra_nops {
+            r.code.extend_from_slice(&NOP.to_le_bytes());
+        }
+        r.code.extend_from_slice(&LDP.to_le_bytes());
+        r.code.extend_from_slice(&RET.to_le_bytes());
+        unwind::fill(&mut r, frame, &[]).unwrap();
+        let mut out = Vec::new_in(alloc);
+        r.seal().unwrap().encode(&mut out);
+        out
+    }
+
+    let alloc = Alloc::global();
+    let main_sym = sym("delta_live_main");
+    let callee_sym = sym("delta_live_callee");
+    let folded_a = sym("delta_folded_a");
+    let folded_b = sym("delta_folded_b");
+    let ro_sym = sym("delta_live_ro");
+    let ro_target = Target { space: Space::Static, symbol: ro_sym };
+
+    let num_fns = 160usize;
+    let target_idx = 80usize;
+    let mut syms: AVec<'_, Symbol> = Vec::with_capacity_in(num_fns + 2, alloc);
+    let mut base_recs: AVec<'_, AVec<'_, u8>> = Vec::with_capacity_in(num_fns + 2, alloc);
+    let mut name_buf = AString::new_in(alloc);
+
+    for idx in 0..num_fns {
+        let s = if idx == 0 {
+            main_sym
+        } else if idx == 1 {
+            callee_sym
+        } else {
+            name_buf.clear();
+            let _ = write!(name_buf, "delta_live_fn_{idx}");
+            sym(name_buf.as_str())
+        };
+        syms.push(s);
+        let call = if idx == 0 || idx == target_idx { Some(callee_sym) } else { None };
+        let load = if idx == target_idx { Some(ro_target) } else { None };
+        let ext = if idx == 0 || idx == target_idx { Some("puts") } else { None };
+        base_recs.push(make_delta_fn(
+            u16::try_from(idx + 1).unwrap(),
+            36,
+            call,
+            load,
+            ext,
+            Frame::PLAIN,
+            alloc,
+        ));
+    }
+    // Add two identical functions so layout folds them onto a shared slot (`shared_slot == true`).
+    syms.push(folded_a);
+    base_recs.push(make_delta_fn(0x7777, 16, None, None, None, Frame::PLAIN, alloc));
+    syms.push(folded_b);
+    base_recs.push(make_delta_fn(0x7777, 16, None, None, None, Frame::PLAIN, alloc));
+
+    let ro_bytes = [0x42u8; 64];
+    let data_items = [Data {
+        target: ro_target,
+        bytes: &ro_bytes,
+        align: 8,
+        words: &[],
+        outside: &[],
+        place: DataPlace::ReadOnly,
+    }];
+
+    let build_funcs = |recs: &[AVec<'static, u8>]| -> AVec<'static, Function<'_>> {
+        let mut out: AVec<'static, Function<'_>> = Vec::with_capacity_in(recs.len(), alloc);
+        for (&s, b) in syms.iter().zip(recs.iter()) {
+            out.push(Function { symbol: s, record: CodeView::read(b.as_slice()).unwrap(), tier: Tier::Fast });
+        }
+        out
+    };
+
+    let base_fns = build_funcs(base_recs.as_slice());
+    let base_prog = ProgramIn {
+        name: "delta-live",
+        functions: base_fns.as_slice(),
+        data: &data_items,
+        entry: Entry::CMain { main: main_sym },
+        panic: Panic::Unwind,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        symbol_names: &[],
+        producer: None,
+    };
+
+    let mut base_bin = Vec::new_in(alloc);
+    let (_, maybe_slots) = export_with_slots(&base_prog, Platform::MacosArm64, &mut base_bin, alloc).expect("full Mach-O export");
+    let base_facts = check::macho(&base_bin).expect("baseline Mach-O passes full verification");
+    assert!(base_facts.pages >= 10, "expected >= 10 4 KiB pages, got {}", base_facts.pages);
+
+    // Round-trip SlotTable through canonical BLZSLT01 bytes before delta patching.
+    let encoded_slots = maybe_slots.expect("macOS SlotTable").encode(alloc).expect("encode BLZSLT01");
+    let decoded_slots = SlotTable::decode(encoded_slots.as_slice(), alloc).expect("decode BLZSLT01");
+    let target_sym = syms[target_idx];
+
+    // 1. Mutate 1 function body (same size, different immediate) and run `export_par_macho_delta`.
+    let edited_rec = make_delta_fn(0xBEEF, 36, Some(callee_sym), Some(ro_target), Some("puts"), Frame::PLAIN, alloc);
+    let edited_view = CodeView::read(edited_rec.as_slice()).unwrap();
+    let runner = ThreadExportRunner::new_forced(4);
+    let delta_res = export_par_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, edited_view)],
+        alloc,
+        &runner,
+    )
+    .expect("export_par_macho_delta should not error");
+
+    let (patched_bytes, updated_slots) = match delta_res {
+        DeltaResult::Patched { bytes, updated_slots, touched_pages } => {
+            assert!(
+                touched_pages >= 1 && touched_pages <= 3,
+                "expected only touched text page(s) + UUID page re-signed, got {touched_pages} of {}",
+                base_facts.pages
+            );
+            (bytes, updated_slots)
+        }
+        DeltaResult::RequiresFullLink(refusal) => panic!("unexpected RequiresFullLink on same-size edit: {refusal}"),
+    };
+
+    check::macho(patched_bytes.as_slice()).expect("delta-patched Mach-O must pass full check::macho + SHA-256 verification");
+
+    // Verify BIT-FOR-BIT match with a fresh full `export` of the edited program.
+    let mut edited_recs: AVec<'static, AVec<'static, u8>> = Vec::with_capacity_in(base_recs.len(), alloc);
+    for (i, b) in base_recs.iter().enumerate() {
+        let mut copy = Vec::with_capacity_in(b.len(), alloc);
+        if i == target_idx {
+            copy.extend_from_slice(edited_rec.as_slice());
+        } else {
+            copy.extend_from_slice(b.as_slice());
+        }
+        edited_recs.push(copy);
+    }
+    let edited_fns = build_funcs(edited_recs.as_slice());
+    let edited_prog = ProgramIn { functions: edited_fns.as_slice(), ..base_prog };
+    let mut full_bin = Vec::new_in(alloc);
+    let full_exp = export(&edited_prog, Platform::MacosArm64, &mut full_bin, alloc).expect("full edited export");
+    assert_eq!(
+        patched_bytes.as_slice(),
+        full_bin.as_slice(),
+        "delta-patched Mach-O must be bit-for-bit identical to a fresh full export"
+    );
+    let delta_exp = summarize_macho_delta(&edited_prog, &updated_slots, patched_bytes.as_slice()).expect("summarize_macho_delta");
+    assert_eq!(delta_exp, full_exp, "summarize_macho_delta must match full Exported metadata");
+
+    // 2. Chained second delta patch: shrink the same function body and verify NOP padding + re-signing.
+    let shrunk_rec = make_delta_fn(0xCAFE, 20, Some(callee_sym), Some(ro_target), Some("puts"), Frame::PLAIN, alloc);
+    let shrunk_view = CodeView::read(shrunk_rec.as_slice()).unwrap();
+    let updated_enc = updated_slots.encode(alloc).expect("encode updated BLZSLT01");
+    let updated_dec = SlotTable::decode(updated_enc.as_slice(), alloc).expect("decode updated BLZSLT01");
+    let shrunk_res = export_macho_delta(
+        patched_bytes.as_slice(),
+        &updated_dec,
+        &[(target_sym, shrunk_view)],
+        alloc,
+    )
+    .expect("shrunk delta patch");
+    let (shrunk_bytes, shrunk_slots) = match shrunk_res {
+        DeltaResult::Patched { bytes, updated_slots, touched_pages } => {
+            assert!(touched_pages >= 1 && touched_pages <= 3);
+            (bytes, updated_slots)
+        }
+        DeltaResult::RequiresFullLink(refusal) => panic!("unexpected RequiresFullLink on shrunk edit: {refusal}"),
+    };
+    check::macho(shrunk_bytes.as_slice()).expect("shrunk delta-patched Mach-O must pass check::macho");
+    let orig_slot = decoded_slots.slot_of(target_sym).unwrap();
+    let shrunk_slot = shrunk_slots.slot_of(target_sym).unwrap();
+    assert!(shrunk_slot.code_len < orig_slot.code_len);
+    let slot_off = usize::try_from(shrunk_slot.at).unwrap();
+    let new_len = usize::try_from(shrunk_slot.code_len).unwrap();
+    let old_len = usize::try_from(orig_slot.code_len).unwrap();
+    // Third instruction at offset 8 must be `mov w0, #0xCAFE`.
+    assert_eq!(read32(&shrunk_bytes, shrunk_slot.at + 8), 0x5280_0000u32 | (0xCAFEu32 << 5));
+    // Trailing bytes `[new_len..old_len)` must be padded with ARM64 `NOP`.
+    for chunk in shrunk_bytes[slot_off + new_len..slot_off + old_len].chunks_exact(4) {
+        assert_eq!(chunk, &NOP.to_le_bytes());
+    }
+
+    // 3. Explicit `DeltaResult::RequiresFullLink` refusal tests (Rule 3).
+    // 3a. Function outgrows its padded slot -> SlotOverflow.
+    let overflow_rec = make_delta_fn(0xDEAD, 90, Some(callee_sym), Some(ro_target), Some("puts"), Frame::PLAIN, alloc);
+    let overflow_view = CodeView::read(overflow_rec.as_slice()).unwrap();
+    let overflow_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, overflow_view)],
+        alloc,
+    )
+    .expect("overflow check");
+    assert!(matches!(
+        overflow_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::SlotOverflow { symbol, need, have })
+            if symbol == target_sym && need > have
+    ));
+
+    // 3b. Unknown function symbol -> FunctionNotInSlots.
+    let brand_new = sym("delta_brand_new_fn");
+    let unknown_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(brand_new, shrunk_view)],
+        alloc,
+    )
+    .expect("unknown fn check");
+    assert!(matches!(
+        unknown_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::FunctionNotInSlots { symbol }) if symbol == brand_new
+    ));
+
+    // 3c. New C import not in baseline GOT -> ImportsChanged.
+    let new_imp_rec = make_delta_fn(0x1111, 20, Some(callee_sym), Some(ro_target), Some("malloc"), Frame::PLAIN, alloc);
+    let new_imp_view = CodeView::read(new_imp_rec.as_slice()).unwrap();
+    let new_imp_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, new_imp_view)],
+        alloc,
+    )
+    .expect("new import check");
+    assert!(matches!(
+        new_imp_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::ImportsChanged { .. })
+    ));
+
+    // 3d. Unknown static datum target -> DataLayoutChanged.
+    let missing_ro = Target { space: Space::Static, symbol: sym("delta_missing_ro") };
+    let new_data_rec = make_delta_fn(0x2222, 20, Some(callee_sym), Some(missing_ro), Some("puts"), Frame::PLAIN, alloc);
+    let new_data_view = CodeView::read(new_data_rec.as_slice()).unwrap();
+    let new_data_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, new_data_view)],
+        alloc,
+    )
+    .expect("new data check");
+    assert!(matches!(
+        new_data_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::DataLayoutChanged { target }) if target == missing_ro
+    ));
+
+    // 3e. Unwind frame changed -> UnwindChanged.
+    let diff_unwind_rec = make_delta_fn(
+        0x3333,
+        20,
+        Some(callee_sym),
+        Some(ro_target),
+        Some("puts"),
+        Frame { x_pairs: 0b00001, d_pairs: 0 },
+        alloc,
+    );
+    let diff_unwind_view = CodeView::read(diff_unwind_rec.as_slice()).unwrap();
+    let diff_unwind_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(target_sym, diff_unwind_view)],
+        alloc,
+    )
+    .expect("diff unwind check");
+    assert!(matches!(
+        diff_unwind_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::UnwindChanged { symbol }) if symbol == target_sym
+    ));
+
+    // 3f. Folded twin function edited -> FoldedSlotShared.
+    let folded_edit = make_delta_fn(0x8888, 16, None, None, None, Frame::PLAIN, alloc);
+    let folded_view = CodeView::read(folded_edit.as_slice()).unwrap();
+    let folded_res = export_macho_delta(
+        base_bin.as_slice(),
+        &decoded_slots,
+        &[(folded_a, folded_view)],
+        alloc,
+    )
+    .expect("folded twin check");
+    assert!(matches!(
+        folded_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::FoldedSlotShared { symbol }) if symbol == folded_a
+    ));
+
+    // 3g. Mismatched Mach-O binary UUID (stale binary vs updated slots) -> MachoPatchRefused.
+    let stale_res = export_macho_delta(
+        base_bin.as_slice(),
+        &updated_dec,
+        &[(target_sym, shrunk_view)],
+        alloc,
+    )
+    .expect("stale binary check");
+    assert!(matches!(
+        stale_res,
+        DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(_))
+    ));
+}

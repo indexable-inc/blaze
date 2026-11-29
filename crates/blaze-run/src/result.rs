@@ -835,4 +835,21 @@ mod tests {
         assert_eq!(finding.flaky.failed, CheckoutKey([0x22; 32]));
         assert_eq!(finding.flaky.why, Failure::Panicked);
     }
+
+    /// A `BZTR` record carrying the previous version (`VERSION - 1`, v1) is refused with
+    /// [`ResultError::NotThisRecord`] (rule persisted-state-round-trips).
+    #[test]
+    fn rejects_previous_version() {
+        let Ok(mut bytes) = Verdict::Pass(Passed::KEPT).encode(Alloc::global()) else {
+            panic!("encode pass");
+        };
+        assert_eq!(bytes.len(), PASS_LEN);
+        assert_eq!(open(bytes.as_slice()), Ok(Verdict::Pass(Passed::KEPT)));
+        assert_eq!(&bytes[4..8], &VERSION.to_le_bytes()[..]);
+
+        let previous = VERSION - 1;
+        assert_eq!(previous, 1);
+        bytes[4..8].copy_from_slice(&previous.to_le_bytes());
+        assert_eq!(open(bytes.as_slice()), Err(ResultError::NotThisRecord));
+    }
 }

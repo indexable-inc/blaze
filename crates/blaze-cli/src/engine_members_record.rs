@@ -1567,4 +1567,22 @@ mod tests {
         bad_off[off_field..off_field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(View::open(&bad_off, alloc), Err(MembersRefused::IndexBounds { .. })));
     }
+
+    /// A members record carrying the previous `BLZMEMB\x03` magic is refused as
+    /// [`MembersRefused::Magic`] by both [`IndexedView::open`] and [`View::open`]
+    /// (rule persisted-state-round-trips).
+    #[test]
+    fn rejects_previous_magic() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let bytes = Writer::new(&header(1), alloc).finish();
+        assert!(IndexedView::open(&bytes).is_ok(), "control: current BLZMEMB v4 header opens");
+        assert!(View::open(&bytes, alloc).is_ok(), "control: current BLZMEMB v4 record opens");
+
+        let mut old = AVec::new_in(alloc);
+        old.extend_from_slice(&bytes);
+        assert_eq!(&old[..8], b"BLZMEMB\x04".as_slice());
+        old[..8].copy_from_slice(b"BLZMEMB\x03");
+        assert_eq!(IndexedView::open(&old).err(), Some(MembersRefused::Magic));
+        assert_eq!(View::open(&old, alloc).err(), Some(MembersRefused::Magic));
+    }
 }

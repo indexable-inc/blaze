@@ -166,7 +166,6 @@ blaze-url	3	0	0	3	0	0	0	0	0	0
 blaze-v2-proof	5	0	0	11	0	0	0	0	0	0
 blaze-vim	1	0	0	0	0	0	0	0	0	0
 blaze-vt	135	0	0	97	0	0	0	0	0	0
-blaze-wasi	0	0	0	4	0	0	0	0	0	0
 blaze-watch	36	0	0	29	0	1	0	0	0	0
 blaze-world	53	0	0	11	5	0	0	0	0	0
 const-ast	12	0	0	41	7	0	0	1	0	1

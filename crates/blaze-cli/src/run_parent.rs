@@ -776,6 +776,20 @@ pub(crate) trait Front: Publication {
     fn take_verified(&mut self, _maker: Option<&mut Self::Maker>) -> Option<crate::test_cache::VerifiedCache> {
         None
     }
+    /// Lowers `(tabled, name)` on demand into a verified, libm-prepared `BLZLIR02` payload
+    /// appended to `out` (used by background SOTA tier-up for hot functions whose `BLZLIR02`
+    /// is not yet in CAS). Returns `false` when the front cannot or declines to lower LIR.
+    fn build_blzlir(
+        &self,
+        _maker: &mut Self::Maker,
+        _grant: &Runnable,
+        _tabled: ItemKey,
+        _name: &[u8],
+        _machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
+        _out: &mut AVec<'_, u8>,
+    ) -> bool {
+        false
+    }
 }
 
 /// A code record that lands, refused when the run names no personality routine
@@ -1177,6 +1191,157 @@ pub(crate) fn try_lower_unified_built_lir<'m>(
     })
 }
 
+/// `BLZLIR02` cached pre-LTO LIR magic (matches `blaze_ladder::run::make_one::export_lto`).
+const BLZLIR02_MAGIC: &[u8; 8] = b"BLZLIR02";
+
+fn trap_kind_to_byte(kind: blaze_code::record::TrapKind) -> u8 {
+    use blaze_code::record::TrapKind;
+    match kind {
+        TrapKind::MatchNoArm => 0,
+        TrapKind::LetElse => 1,
+        TrapKind::NeverValue => 2,
+        TrapKind::AfterDivergingCall => 3,
+        TrapKind::Intrinsic => 4,
+        TrapKind::Discriminant => 5,
+        TrapKind::SliceLength => 6,
+        TrapKind::NoreturnAsm => 7,
+        TrapKind::BodyEnd => 8,
+        TrapKind::AfterPanic => 9,
+    }
+}
+
+/// Encodes a verified, libm-prepared [`blaze_ladder::run::make_one::BuiltLir`] and its reached
+/// `declared` instances into the canonical `BLZLIR02` wire format (byte-identical to
+/// `blaze_ladder::run::make_one::export_lto::encode_built_lir`), allocating only in `scratch`
+/// and `out` (Rule 11).
+pub(crate) fn encode_built_lir_in<A: core::alloc::Allocator>(
+    built: &blaze_ladder::run::make_one::BuiltLir<A>,
+    declared: &DeclaredList<'_>,
+    scratch: Alloc<'_>,
+    out: &mut AVec<'_, u8>,
+) -> Option<()> {
+    use blaze_ladder::run::make_one::BuiltCallee;
+
+    #[inline]
+    fn push_u32(buf: &mut AVec<'_, u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn push_u64(buf: &mut AVec<'_, u8>, v: u64) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn push_u128(buf: &mut AVec<'_, u8>, v: u128) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn push_len(buf: &mut AVec<'_, u8>, len: usize) -> Option<()> {
+        let len_u32 = u32::try_from(len).ok()?;
+        buf.extend_from_slice(&len_u32.to_le_bytes());
+        Some(())
+    }
+
+    out.clear();
+    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
+    let est = 64usize
+        .saturating_add(func_bytes.len())
+        .saturating_add(built.funcs.len().saturating_mul(33))
+        .saturating_add(built.statics.len().saturating_mul(16))
+        .saturating_add(built.c_statics.len().saturating_mul(25))
+        .saturating_add(built.vtables.len().saturating_mul(32))
+        .saturating_add(built.tls.len().saturating_mul(16))
+        .saturating_add(built.traps.len().saturating_mul(112))
+        .saturating_add(built.c_text.len())
+        .saturating_add(declared.len().saturating_mul(48));
+    out.reserve(est);
+    out.extend_from_slice(BLZLIR02_MAGIC);
+    // 8-byte length after 8-byte magic places `func_bytes` at offset 16 (matching `blaze_format::ALIGN`).
+    push_u64(out, u64::try_from(func_bytes.len()).ok()?);
+    out.extend_from_slice(func_bytes.as_slice());
+
+    push_len(out, built.funcs.len())?;
+    for f in built.funcs.iter() {
+        match *f {
+            BuiltCallee::Symbol(sym) => {
+                out.push(0);
+                out.extend_from_slice(&sym.0);
+            }
+            BuiltCallee::C { start, len } => {
+                out.push(1);
+                push_u32(out, start);
+                push_u32(out, len);
+            }
+        }
+    }
+
+    push_len(out, built.statics.len())?;
+    for &item in built.statics.iter() {
+        push_u128(out, item.0);
+    }
+
+    push_len(out, built.c_statics.len())?;
+    for cs in built.c_statics.iter() {
+        push_u128(out, cs.item.0);
+        push_u32(out, cs.start);
+        push_u32(out, cs.len);
+        out.push(u8::from(cs.weak));
+    }
+
+    push_len(out, built.vtables.len())?;
+    for &vsym in built.vtables.iter() {
+        out.extend_from_slice(&vsym.0);
+    }
+
+    push_len(out, built.vtable_data.len())?;
+    for (vsym, bytes) in built.vtable_data.iter() {
+        out.extend_from_slice(&vsym.0);
+        push_len(out, bytes.len())?;
+        out.extend_from_slice(bytes.as_slice());
+    }
+
+    push_len(out, built.tls.len())?;
+    for &item in built.tls.iter() {
+        push_u128(out, item.0);
+    }
+
+    push_len(out, built.traps.len())?;
+    for t in built.traps.iter() {
+        push_u32(out, t.ordinal);
+        out.push(trap_kind_to_byte(t.kind));
+        match t.site {
+            Some((item, at)) => {
+                out.push(1);
+                push_u128(out, item);
+                push_u32(out, at);
+            }
+            None => out.push(0),
+        }
+        match t.subject {
+            Some(subj) => {
+                out.push(1);
+                push_u128(out, subj.item);
+                push_u32(out, subj.count);
+                for &d in subj.discriminants.iter() {
+                    push_u64(out, d);
+                }
+            }
+            None => out.push(0),
+        }
+    }
+
+    push_len(out, built.c_text.len())?;
+    out.extend_from_slice(built.c_text.as_slice());
+
+    push_len(out, declared.len())?;
+    for i in 0..declared.len() {
+        let (item, name) = declared.row(i);
+        push_u128(out, item.0);
+        push_len(out, name.len())?;
+        out.extend_from_slice(name);
+    }
+    Some(())
+}
+
 /// Wraps [`RunMaker`] with persisted `BZTV` [`crate::test_cache::VerifiedCache`] O(1) verification
 /// and recording (shared with `blaze test` and `blaze build`, rule 30), Pillar #1 `UnifiedCatalog`
 /// / `MonoWorker` (`BZIR01`) zero-copy fast-path lowering when `BodyFacts::body_ir` and all
@@ -1272,6 +1437,54 @@ impl<'h> VerifiedRunMaker<'h> {
 
     fn take_verified(&mut self) -> Option<crate::test_cache::VerifiedCache> {
         self.verified.take()
+    }
+
+    /// Lowers `(tabled, name)` on demand into a verified, libm-prepared `BLZLIR02` payload
+    /// (with full reached `declared` rows, byte-identical to `export_lto::encode_built_lir`)
+    /// inside this maker's resettable bump frame, appending the encoded bytes into `out`.
+    pub(crate) fn build_blzlir(
+        &mut self,
+        grant: &Runnable,
+        tabled: ItemKey,
+        name: &[u8],
+        machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
+        out: &mut AVec<'_, u8>,
+    ) -> bool {
+        self.flush_pending_local();
+        let fn_frame = match self.unified_frame.as_mut() {
+            Some(frame) => {
+                frame.reset();
+                frame
+            }
+            None => {
+                let Ok(frame) = bstd::mem::Frame::with_reserve(UNIFIED_MONO_FRAME_RESERVE, bstd::mem::Tag::Other) else {
+                    return false;
+                };
+                self.unified_frame.insert(frame)
+            }
+        };
+        let ok = {
+            let scratch_erased = blaze_own::Erased::new(&*fn_frame);
+            let scratch = scratch_erased.handle();
+            let mut declared = DeclaredList::new_in(scratch);
+            match self.inner.build_lir_with_reach_in(grant, tabled, name, Some(&mut declared), scratch) {
+                Ok(mut built) => {
+                    let is_noreturn = (built.func.view().head.attrs & blaze_lir::func::FnAttrs::NORETURN) != 0;
+                    if is_noreturn {
+                        false
+                    } else if blaze_ladder::run::make_one::export_lto::prepare_built_lir_in_place(&mut built, machine, scratch).is_err() {
+                        false
+                    } else if blaze_lir::verify::verify_in(built.func.view(), scratch).is_err() {
+                        false
+                    } else {
+                        encode_built_lir_in(&built, &declared, scratch, out).is_some()
+                    }
+                }
+                Err(_) => false,
+            }
+        };
+        fn_frame.reset();
+        ok
     }
 }
 
@@ -1415,6 +1628,18 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
 
     fn take_verified(&mut self, maker: Option<&mut VerifiedRunMaker<'h>>) -> Option<crate::test_cache::VerifiedCache> {
         maker.and_then(VerifiedRunMaker::take_verified).or_else(|| self.verified.take())
+    }
+
+    fn build_blzlir(
+        &self,
+        maker: &mut VerifiedRunMaker<'h>,
+        grant: &Runnable,
+        tabled: ItemKey,
+        name: &[u8],
+        machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
+        out: &mut AVec<'_, u8>,
+    ) -> bool {
+        maker.build_blzlir(grant, tabled, name, machine, out)
     }
 }
 
@@ -2317,6 +2542,109 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     /// Borrows the front end and code store for building a `WarmBootImage` from this run's groups.
     pub(crate) fn image_sources(&self) -> (&F, &dyn CodeStore) {
         (&self.front, &*self.store)
+    }
+
+    /// Fetches a cached `BLZLIR02` payload from `lent` CAS for hot instance `sym`, or lowers
+    /// `(tabled, name)` on demand into a verified, libm-prepared `BLZLIR02` payload, persists it
+    /// to `lent` CAS when keyed (non-empty body check reads), and returns a slice valid for `'t`
+    /// (borrowed zero-copy from `lent` on a CAS hit, or copied into `out_local` on a miss).
+    ///
+    /// Returns `(blzlir_bytes, cas_key)` where `cas_key` is `Some(key)` whenever a `BLZLIR02`
+    /// CAS record was read or written and should be rooted under the program's GC root.
+    #[expect(clippy::too_many_arguments, reason = "on-demand BLZLIR02 fetch/build: symbol, key inputs, CAS, and output arena")]
+    pub(crate) fn fetch_or_build_blzlir<'m, 't, StoreD: blaze_core::Driver>(
+        &mut self,
+        sym: [u8; 32],
+        base_key: [u8; 32],
+        producer: [u8; 32],
+        machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
+        lent: &'m blaze_cas::plain::Lent<StoreD, crate::store::plain_place::StoreAlloc>,
+        out_local: &blaze_mem::ArenaLocal<'t>,
+    ) -> Option<(&'t [u8], Option<blaze_cas::Key>)>
+    where
+        'm: 't,
+    {
+        let code = CodeSymbol(sym);
+        let has_row = self.started.as_ref().and_then(|s| s.walk.row_of(&code));
+        if has_row.is_none() {
+            if self.codes != Codes::Serial || self.asked.is_some() {
+                return None;
+            }
+            if self.placed.binary_search_by_key(&sym, |p| p.0).is_err() {
+                return None;
+            }
+            let started = ensure(&mut self.started, &mut self.front, self.alloc).ok()?;
+            let mut at = 0usize;
+            while started.walk.row_of(&code).is_none() && at < started.walk.len() {
+                if started.walk.how(at) == How::Waiting
+                    && let Some(cleared) = Cleared::placed(&started.walk, self.placed.as_slice(), at)
+                    && step(self.cx, &mut self.front, started, &mut *self.store, &self.builder, Codes::Serial, &mut None, cleared).is_err()
+                {
+                    return None;
+                }
+                at += 1;
+            }
+        }
+        let started = self.started.as_mut()?;
+        let row = started.walk.row_of(&code)?;
+        if started.walk.kind(row) != RowKind::Instance {
+            return None;
+        }
+        let tabled = started.walk.tabled(row);
+        let heavy = heavy(&mut self.front, &mut started.heavy, &started.start).ok()?;
+        let lir_key = heavy.ids.body_check(tabled).and_then(|body| {
+            (!body.reads.is_empty()).then(|| {
+                blaze_ladder::run::make_one::export_lto::built_lir_cache_key(
+                    producer,
+                    machine,
+                    code,
+                    base_key,
+                    body.key.0,
+                    body.reads,
+                )
+            })
+        });
+        if let Some(key) = lir_key {
+            let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
+            if let Ok(Some(held_lir)) = lent.get(&cas_key) {
+                return Some((held_lir.bytes, Some(cas_key)));
+            }
+        }
+        let cleared = match Cleared::placed(&started.walk, self.placed.as_slice(), row) {
+            Some(cleared) => cleared,
+            None => Cleared::gated(&started.walk, &heavy.ids, row).ok()?,
+        };
+        let (_, proof) = cleared.into_parts();
+        let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
+        self.front.set_local_enclosers(&mut heavy.maker, enclosers);
+        let name = started.walk.name(row);
+        let Ok(out_frame) = bstd::mem::Frame::new(bstd::mem::Tag::Other) else {
+            return None;
+        };
+        let out_erased = blaze_own::Erased::new(&out_frame);
+        let mut encoded: AVec<'_, u8> = Vec::new_in(out_erased.handle());
+        if !self.front.build_blzlir(&mut heavy.maker, &proof, tabled, name, machine, &mut encoded)
+            || encoded.is_empty()
+        {
+            return None;
+        }
+        let mut persisted_key = None;
+        if let Some(key) = lir_key {
+            let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
+            if lent
+                .put(
+                    &cas_key,
+                    blaze_cas::plain::Namespace::LOCAL,
+                    blaze_keyed::kind::ReservedTag::Code.tag(),
+                    encoded.as_slice(),
+                )
+                .is_ok()
+            {
+                persisted_key = Some(cas_key);
+            }
+        }
+        let copied: &'t [u8] = out_local.alloc_slice_copy(encoded.as_slice());
+        Some((copied, persisted_key))
     }
 
     /// Marks `groups` as already pre-loaded via a `WarmBootImage` (0 bytes sent over IPC),

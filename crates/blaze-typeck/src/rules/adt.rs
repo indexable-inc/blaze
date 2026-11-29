@@ -96,7 +96,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let Some(&el) = ids.get(f.a as usize) {
             f.a += 1;
             self.resume(f, 1)?;
-            self.push_expr(el, Expectation::HasType(f.t), Then::CoerceMany(f.b))?;
+            let hint = self.coerce_many_hint(f.b);
+            self.push_expr(el, Expectation::HasType(hint), Then::CoerceMany(f.b))?;
             return Ok(Flow::Wait);
         }
         let elem = self.coerce_many_complete(f.b)?;

@@ -102,6 +102,7 @@ pub mod bucket;
 pub mod bundle;
 #[cfg(feature = "sign")]
 pub mod cmd;
+pub mod compute_driver;
 pub mod exec;
 pub mod expire;
 pub mod find;

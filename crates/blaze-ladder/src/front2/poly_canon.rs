@@ -2868,6 +2868,87 @@ pub fn canonicalize_instance_to_ground<'a>(
     Ok(Some((out_canon, rep_list)))
 }
 
+/// Complete canonical layout-erased identity for one generic instantiation `(item, args)`
+/// produced by [`canonicalize_instance_key`].
+#[derive(Debug)]
+pub struct CanonicalInstance<'a> {
+    /// Effective canonical arguments (exotic unrepresentable layouts and const params stay `Concrete`).
+    pub canon: AVec<'a, CanonTy>,
+    /// Deterministic layout-erased canonical [`Symbol`] used as the sharing cache key (Rules 21, 25).
+    pub symbol: Symbol,
+    /// Ground representative argument list in `ground` (equals the original list if unchanged).
+    pub rep_list: List,
+    /// `true` iff at least one parameter collapsed to `Unused`, `OpaqueThin`, or `Layout`.
+    pub is_canonicalized: bool,
+    /// `true` iff every canonicalized parameter is `Unused` or `OpaqueThin` (guaranteeing exact
+    /// LIR `Ty` signature equality without `LirTy::PTR` vs `LirTy::I64` coercion for LTO inlining).
+    pub lir_signature_invariant: bool,
+    /// `true` iff `rep_list` strictly differs from the original concrete `args`.
+    pub rep_changed: bool,
+}
+
+/// Computes the canonical layout-erased sharing key ([`CanonicalInstance::symbol`]) and canonical
+/// ground representative ([`CanonicalInstance::rep_list`]) for `(item, args)` under `usage`.
+///
+/// Unlike [`canonicalize_instance_to_ground`], this returns a [`CanonicalInstance`] EVEN when the
+/// input arguments already equal their canonical ground representatives (e.g. `u64` or `&()` or
+/// `OpaqueThin`), so a subsequent layout-identical instantiation (e.g. `*const MyStruct` or `&Foo`)
+/// computes the EXACT SAME [`CanonicalInstance::symbol`] and hits the shared code entry cache.
+pub fn canonicalize_instance_key<'a>(
+    item: ItemKey,
+    usage: &[ParamUse],
+    args: &[ArgInfo],
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'_>,
+    alloc: Alloc<'a>,
+) -> Result<CanonicalInstance<'a>, PolyError> {
+    let raw = canonicalize_args(usage, args, scratch)?;
+    let mut reps: AVec<'_, PTy> = Vec::with_capacity_in(args.len(), scratch);
+    let mut out_canon: AVec<'a, CanonTy> = Vec::with_capacity_in(args.len(), alloc);
+    let mut is_canonicalized = false;
+    let mut lir_signature_invariant = true;
+    let mut rep_changed = false;
+
+    for (&ct, &orig) in raw.as_slice().iter().zip(args.iter()) {
+        if orig.kind == ParamKind::Const {
+            reps.push(orig.ty);
+            out_canon.push(CanonTy::Concrete(orig.ty));
+            continue;
+        }
+        match canonical_representative_pty(ct, ground)? {
+            Some(rep) => {
+                if ct.is_canonicalized() {
+                    is_canonicalized = true;
+                    if !matches!(ct, CanonTy::Unused | CanonTy::OpaqueThin) {
+                        lir_signature_invariant = false;
+                    }
+                }
+                if rep != orig.ty {
+                    rep_changed = true;
+                }
+                reps.push(rep);
+                out_canon.push(ct);
+            }
+            None => {
+                // Exotic layout shape (align > 16 or interior niche): keep concrete.
+                reps.push(orig.ty);
+                out_canon.push(CanonTy::Concrete(orig.ty));
+            }
+        }
+    }
+
+    let rep_list = ground.intern_list(reps.as_slice()).map_err(|_| PolyError::TableFull)?;
+    let symbol = canonical_fn_symbol(item, out_canon.as_slice(), ground.view(), scratch)?;
+    Ok(CanonicalInstance {
+        canon: out_canon,
+        symbol,
+        rep_list,
+        is_canonicalized,
+        lir_signature_invariant,
+        rep_changed,
+    })
+}
+
 const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 1";
 
 /// Computes a deterministic, trivia-free, table-index-independent [`ContentId`] digest covering a
@@ -5813,6 +5894,367 @@ mod tests {
             analysis.local_use[1].level(),
             CanonLevel::Concrete,
             "A behind &A in custom-Drop Weak<T, &A> must stay Concrete (never canonicalized to ())"
+        );
+    }
+
+    #[test]
+    fn canonicalize_instance_key_shares_layout_identical_ptrs_and_guards_soundness() {
+        let frame = test_frame();
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        // 1. Analyze `fn ptr_addr<T>(p: *const T) -> usize { p as usize }` (BodyRef).
+        let mut body_tys = PortableTys::new_in(alloc);
+        let t0 = body_tys.intern(PNode::Param(0)).expect("intern T");
+        let ptr_t0 = body_tys.intern(PNode::Ptr(Mutbl::Not, t0)).expect("intern *const T");
+        let usize_ty = body_tys.intern(PNode::Uint(UintTy::Usize)).expect("intern usize");
+
+        let mut b = BodyBuilder::new_with_types_in(body_tys.view(), alloc);
+        let ret = b.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let p_arg = b.new_local(LocalDecl { ty: ptr_t0, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let p_ret = b.local_place(ret);
+        let p_in = b.local_place(p_arg);
+        let bb0 = b.new_block(BlockKind::Normal);
+        b.start(bb0);
+        b.push(
+            StmtKind::Assign {
+                dest: p_ret,
+                value: Value::Cast {
+                    kind: CastKind::ExposeAddr,
+                    operand: Operand::Copy(p_in),
+                    ty: usize_ty,
+                },
+            },
+            zero_span(),
+        );
+        b.terminate(StmtKind::Return, zero_span());
+        let ptr_body = b.finish().expect("valid body");
+
+        let fn_ptr_addr = ItemKey(0xF00D_0001);
+        let ptr_analysis =
+            analyze_body(fn_ptr_addr, 1, Abi::Rust, ptr_body.view(), body_tys.view(), &NoFacts, alloc)
+                .expect("analyze ptr_addr");
+        assert_eq!(ptr_analysis.local_use[0].level(), CanonLevel::OpaquePtr);
+
+        // Ground types: u8, u64, struct A, struct B, Option<&A>, Option<&B>, NonNull<A>, NonNull<B>,
+        // HasDropA, HasDropB, Box<A>, Box<B>.
+        let mut g = PortableTys::new_in(alloc);
+        let g_u8 = g.intern(PNode::Uint(UintTy::U8)).expect("u8");
+        let g_u64 = g.intern(PNode::Uint(UintTy::U64)).expect("u64");
+        let g_f64 = g.intern(PNode::Float(FloatTy::F64)).expect("f64");
+        let g_adt_a = g.intern(PNode::Adt(ItemKey(0xAA01), List::EMPTY)).expect("A");
+        let g_adt_b = g.intern(PNode::Adt(ItemKey(0xAA02), List::EMPTY)).expect("B");
+        let g_ref_a = g.intern(PNode::Ref(Mutbl::Not, g_adt_a)).expect("&A");
+        let g_ref_b = g.intern(PNode::Ref(Mutbl::Not, g_adt_b)).expect("&B");
+        let g_mut_a = g.intern(PNode::Ref(Mutbl::Mut, g_adt_a)).expect("&mut A");
+        let g_ptr_a = g.intern(PNode::Ptr(Mutbl::Not, g_adt_a)).expect("*const A");
+        let g_ptr_b = g.intern(PNode::Ptr(Mutbl::Mut, g_adt_b)).expect("*mut B");
+        let g_opt_k = ItemKey(0xBB01);
+        let g_opt_ref_a_args = g.intern_list(&[g_ref_a]).expect("list &A");
+        let g_opt_ref_b_args = g.intern_list(&[g_ref_b]).expect("list &B");
+        let g_opt_ref_a = g.intern(PNode::Adt(g_opt_k, g_opt_ref_a_args)).expect("Option<&A>");
+        let g_opt_ref_b = g.intern(PNode::Adt(g_opt_k, g_opt_ref_b_args)).expect("Option<&B>");
+        let g_nn_k = ItemKey(0xBB02);
+        let g_a_list = g.intern_list(&[g_adt_a]).expect("list A");
+        let g_b_list = g.intern_list(&[g_adt_b]).expect("list B");
+        let g_nn_a = g.intern(PNode::Adt(g_nn_k, g_a_list)).expect("NonNull<A>");
+        let g_nn_b = g.intern(PNode::Adt(g_nn_k, g_b_list)).expect("NonNull<B>");
+        let g_box_k = ItemKey(0xBB03);
+        let g_box_a = g.intern(PNode::Adt(g_box_k, g_a_list)).expect("Box<A>");
+        let g_box_b = g.intern(PNode::Adt(g_box_k, g_b_list)).expect("Box<B>");
+        let g_drop_a = g.intern(PNode::Adt(ItemKey(0xDD01), List::EMPTY)).expect("HasDropA");
+        let g_drop_b = g.intern(PNode::Adt(ItemKey(0xDD02), List::EMPTY)).expect("HasDropB");
+
+        // 2. `fn ptr_addr<T>(p: *const T) -> usize` for `T = u8` vs `T = u64` vs `T = Box<A>` -> SAME canonical key!
+        let k_ptr_u8 = canonicalize_instance_key(
+            fn_ptr_addr,
+            &ptr_analysis.local_use,
+            &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon ptr u8");
+        let k_ptr_u64 = canonicalize_instance_key(
+            fn_ptr_addr,
+            &ptr_analysis.local_use,
+            &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon ptr u64");
+        let k_ptr_box_a = canonicalize_instance_key(
+            fn_ptr_addr,
+            &ptr_analysis.local_use,
+            &[ArgInfo::sized(g_box_a, LayoutShape::NON_NULL_PTR, true)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon ptr Box<A>");
+        assert!(k_ptr_u8.is_canonicalized && k_ptr_u8.lir_signature_invariant);
+        assert_eq!(k_ptr_u8.symbol, k_ptr_u64.symbol, "*const u8 and *const u64 MUST share canonical symbol");
+        assert_eq!(k_ptr_u8.rep_list, k_ptr_u64.rep_list, "*const u8 and *const u64 MUST share ground rep");
+        assert_eq!(
+            k_ptr_u8.symbol, k_ptr_box_a.symbol,
+            "*const Box<A> behind opaque ptr never drops Box<A> and shares OpaqueThin"
+        );
+
+        // 3. Layout-only generic `fn id<T>(x: T) -> T`:
+        //    - `&A`, `&B`, `&mut A`, `NonNull<A>`, `NonNull<B>` share `NON_NULL_PTR`!
+        //    - `Option<&A>`, `Option<&B>`, `*const A`, `*mut B`, `u64` share `INT64`!
+        let fn_id = ItemKey(0xF00D_0002);
+        let layout_usage = [ParamUse::BY_VALUE | ParamUse::DROP_GLUE];
+
+        let k_ref_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_ref_a, LayoutShape::NON_NULL_PTR, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon &A");
+        let k_ref_b = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_ref_b, LayoutShape::NON_NULL_PTR, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon &B");
+        let k_mut_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_mut_a, LayoutShape::NON_NULL_PTR, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon &mut A");
+        let k_nn_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_nn_a, LayoutShape::NON_NULL_PTR, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon NonNull<A>");
+        let k_nn_b = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_nn_b, LayoutShape::NON_NULL_PTR, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon NonNull<B>");
+        assert_eq!(k_ref_a.symbol, k_ref_b.symbol, "&A and &B MUST share canonical symbol");
+        assert_eq!(k_ref_a.symbol, k_mut_a.symbol, "&A and &mut A MUST share canonical symbol");
+        assert_eq!(k_ref_a.symbol, k_nn_a.symbol, "&A and NonNull<A> MUST share canonical symbol");
+        assert_eq!(k_nn_a.symbol, k_nn_b.symbol, "NonNull<A> and NonNull<B> MUST share canonical symbol");
+
+        let k_opt_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_opt_ref_a, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon Option<&A>");
+        let k_opt_b = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_opt_ref_b, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon Option<&B>");
+        let k_raw_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_ptr_a, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon *const A");
+        let k_raw_b = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_ptr_b, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon *mut B");
+        let k_u64 = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon u64");
+        assert_eq!(k_opt_a.symbol, k_opt_b.symbol, "Option<&A> and Option<&B> MUST share canonical symbol");
+        assert_eq!(k_opt_a.symbol, k_raw_a.symbol, "Option<&A> and *const A share nullable 8B Int64");
+        assert_eq!(k_raw_a.symbol, k_raw_b.symbol, "*const A and *mut B share nullable 8B Int64");
+        assert_eq!(k_opt_a.symbol, k_u64.symbol, "u64 representative shares canonical key with Option<&A>");
+        assert_ne!(
+            k_opt_a.symbol, k_ref_a.symbol,
+            "nullable Option<&A> (no niche) MUST stay distinct from non-null &A (NON_NULL_PTR niche)"
+        );
+
+        // 4. Soundness guards: Drop (including Box<A> vs Box<B> by value), TypeId/reflection,
+        //    and differing sizes/ABIs MUST stay STRICTLY distinct!
+        let k_box_a_val = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_box_a, LayoutShape::NON_NULL_PTR, true)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon Box<A> by value");
+        let k_box_b_val = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_box_b, LayoutShape::NON_NULL_PTR, true)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon Box<B> by value");
+        assert!(!k_box_a_val.is_canonicalized);
+        assert_ne!(k_box_a_val.symbol, k_box_b_val.symbol, "Box<A> and Box<B> (needs_drop) MUST stay distinct");
+        assert_ne!(k_box_a_val.symbol, k_ref_a.symbol, "Box<A> (needs_drop) MUST NOT alias &A");
+
+        let k_drop_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_drop_a, LayoutShape::INT64, true)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon HasDropA");
+        let k_drop_b = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_drop_b, LayoutShape::INT64, true)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon HasDropB");
+        assert_ne!(k_drop_a.symbol, k_drop_b.symbol, "HasDropA and HasDropB MUST stay distinct");
+
+        let k_u8_val = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon u8");
+        let k_f64_val = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_f64, LayoutShape::FLOAT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon f64");
+        assert_ne!(k_u8_val.symbol, k_u64.symbol, "differing sizes u8 vs u64 MUST stay distinct");
+        assert_ne!(k_f64_val.symbol, k_u64.symbol, "differing ABI classes f64 vs u64 MUST stay distinct");
+
+        let fn_type_id = ItemKey(0xF00D_0003);
+        let refl_usage = [ParamUse::OPAQUE_PTR | ParamUse::REFLECTION];
+        let k_tid_u8 = canonicalize_instance_key(
+            fn_type_id,
+            &refl_usage,
+            &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon type_id u8");
+        let k_tid_u64 = canonicalize_instance_key(
+            fn_type_id,
+            &refl_usage,
+            &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("canon type_id u64");
+        assert!(!k_tid_u8.is_canonicalized);
+        assert_ne!(k_tid_u8.symbol, k_tid_u64.symbol, "TypeId/type_name reflection MUST stay strictly distinct");
+
+        // 5. Planted-bug controls (Rule 23): prove removing any guard produces unsound aliasing
+        //    that our assertions immediately catch!
+        //    (a) Dropping `needs_drop` guard unsafely aliases HasDropA == HasDropB:
+        let planted_drop_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_drop_a, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("planted drop A");
+        let planted_drop_b = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_drop_b, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("planted drop B");
+        assert_eq!(
+            planted_drop_a.symbol, planted_drop_b.symbol,
+            "planted-bug control: clearing needs_drop WOULD alias HasDropA and HasDropB"
+        );
+        assert_ne!(
+            k_drop_a.symbol, planted_drop_a.symbol,
+            "real needs_drop guard MUST produce a strictly different key from the planted-bug key"
+        );
+
+        //    (b) Dropping `REFLECTION` bit unsafely aliases TypeId<u8> == TypeId<u64>:
+        let planted_refl_u8 = canonicalize_instance_key(
+            fn_type_id,
+            &[ParamUse::OPAQUE_PTR],
+            &[ArgInfo::sized(g_u8, LayoutShape::plain(1, 1, AbiClass::Int8Zext), false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("planted refl u8");
+        let planted_refl_u64 = canonicalize_instance_key(
+            fn_type_id,
+            &[ParamUse::OPAQUE_PTR],
+            &[ArgInfo::sized(g_u64, LayoutShape::INT64, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .expect("planted refl u64");
+        assert_eq!(
+            planted_refl_u8.symbol, planted_refl_u64.symbol,
+            "planted-bug control: clearing REFLECTION bit WOULD alias TypeId<u8> and TypeId<u64>"
+        );
+        assert_ne!(
+            k_tid_u8.symbol, planted_refl_u8.symbol,
+            "real REFLECTION guard MUST produce a strictly different key from the planted-bug key"
         );
     }
 }

@@ -503,6 +503,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // any `Down::Native`, `Down::Personality`, and start-list pre-placements).
     let mut promoted_sota: ByHash<[u8; 32], SotaPromoted<'_>, Alloc<'_>> = ByHash::new_in(alloc);
     let mut sota_cas_keys: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
+    let mut blzlir_cas_keys: Vec<CasKey, Alloc<'_>> = Vec::new_in(alloc);
     let ran = {
         let cx = cx.span(PROGRAM_SPAN);
         if line.form == EntryForm::Comptime {
@@ -528,6 +529,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 &loaded_sota_symbols,
                 &mut promoted_sota,
                 &mut sota_cas_keys,
+                &mut blzlir_cas_keys,
                 alloc,
             )
         }
@@ -795,6 +797,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         walked.push(ptr);
         walked.push(rec);
     }
+    for &key in blzlir_cas_keys.iter() {
+        walked.push(key);
+    }
     let toolchain_made = codes.toolchain_made();
     if let Some(verified) = verified
         && let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc)
@@ -941,8 +946,8 @@ fn start_env<'e>(
 /// Documented `caches.md` code-record pointer domain (`=blaze-ladder code record key`), tagged
 /// internally with [`SOTA_CODE_TAG`] so SOTA tier-up records never collide with `-O0` entries.
 const SOTA_CODE_KEY_DOMAIN: &str = "blaze-ladder code record key 1";
-/// Documented `caches.md` code-record payload domain (`=blaze-ladder code`).
-const SOTA_CODE_REC_DOMAIN: &str = "blaze-ladder code 1";
+/// Documented `caches.md` code-record payload domain (`=blaze-ladder code`), shared from `blaze-ladder`.
+const SOTA_CODE_REC_DOMAIN: &str = blaze_ladder::place::CODE_DOMAIN;
 /// Disambiguating tag inside [`sota_ptr_key`] so SOTA tier-up pointers stay disjoint from `-O0`.
 const SOTA_CODE_TAG: &[u8] = b"sota-tier-up-v1";
 /// `BLZLIR02` cached LIR magic (matches `blaze-ladder` `export_lto.rs`).
@@ -969,6 +974,10 @@ impl<'a, F> TierUpFront<'a, F> {
 
     fn blzlir_key(&self, symbol: &[u8; 32]) -> Option<[u8; 32]> {
         self.blzlir_keys.borrow().get(symbol).copied()
+    }
+
+    fn producer(&self) -> [u8; 32] {
+        self.producer
     }
 }
 
@@ -1057,6 +1066,18 @@ impl<F: Front> Front for TierUpFront<'_, F> {
 
     fn take_verified(&mut self, maker: Option<&mut Self::Maker>) -> Option<crate::test_cache::VerifiedCache> {
         self.inner.take_verified(maker)
+    }
+
+    fn build_blzlir(
+        &self,
+        maker: &mut Self::Maker,
+        grant: &crate::run_ids::Runnable,
+        tabled: ItemKey,
+        name: &[u8],
+        machine: ExportLtoMachine,
+        out: &mut AVec<'_, u8>,
+    ) -> bool {
+        self.inner.build_blzlir(maker, grant, tabled, name, machine, out)
     }
 }
 
@@ -1391,12 +1412,47 @@ struct SotaPromoted<'t> {
     code_bytes: &'t [u8],
 }
 
+/// Maximum concurrent background SOTA tier-up workers sharing the bounded MPMC `OwnedChan`.
+const TIER_UP_WORKERS: u32 = 2;
+
 #[derive(Clone, Copy)]
-struct TierUpJob<'m> {
+struct TierUpJob<'t> {
     slot: Slot,
     symbol: [u8; 32],
     base_key: [u8; 32],
-    blzlir_bytes: &'m [u8],
+    blzlir_bytes: &'t [u8],
+}
+
+fn run_tier_up_worker<'t>(
+    wcx: &Cx,
+    jobs_ref: &OwnedChan<TierUpJob<'t>, ArenaLocal<'t>>,
+    done_ref: &OwnedChan<TierUpDone<'t>, ArenaLocal<'t>>,
+    tier_arena: &'t Arena,
+    machine: ExportLtoMachine,
+) -> Result<(), core::convert::Infallible> {
+    let out_local = tier_arena.local();
+    let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
+        return Ok(());
+    };
+    loop {
+        match jobs_ref.recv(wcx) {
+            Ok(job) => {
+                if let Some((record_id, code_bytes)) =
+                    compile_blzlir_to_sota_in(job.blzlir_bytes, machine, &mut worker_frame, &out_local)
+                {
+                    let _ = done_ref.try_send(TierUpDone {
+                        slot: job.slot,
+                        symbol: job.symbol,
+                        base_key: job.base_key,
+                        record_id,
+                        code_bytes,
+                    });
+                }
+            }
+            Err(RecvError::Closed { .. } | RecvError::Stopped(_) | RecvError::Empty { .. }) => break,
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1457,6 +1513,7 @@ fn run_program_tiered<'r, 'a, 'm, 't, F: Front>(
     loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
     promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
 where
@@ -1477,7 +1534,7 @@ where
     let mut held = Held::hold().map_err(LoopError::Signals)?;
 
     let cap = NonZeroUsize::new(MAX_INFLIGHT_TIERUP).unwrap_or(NonZeroUsize::MIN);
-    let job_ch = owned_chan::<TierUpJob<'m>, _>("blaze run: tier-up jobs", cap, tier_arena.local());
+    let job_ch = owned_chan::<TierUpJob<'t>, _>("blaze run: tier-up jobs", cap, tier_arena.local());
     let done_ch = owned_chan::<TierUpDone<'t>, _>("blaze run: tier-up done", cap, tier_arena.local());
     let mut inbox = Vec::new_in(alloc);
     let mut out = wire_out(alloc);
@@ -1485,35 +1542,18 @@ where
 
     let ran = {
         let scope = cx.scope();
-        scope.narrow_workers(NonZeroU32::MIN.saturating_add(1), bstd::task::Class::Background);
+        // Spawner (mutator parent loop) plus up to `TIER_UP_WORKERS` background SOTA workers.
+        scope.narrow_workers(NonZeroU32::MIN.saturating_add(TIER_UP_WORKERS), bstd::task::Class::Background);
         let jobs_ref = &job_ch;
         let done_ref = &done_ch;
-        let _worker = scope.must_overlap("blaze run: background SOTA tier-up worker", bstd::mem::TASK_FRAME, move |wcx: &Cx| {
-            let out_local = tier_arena.local();
-            let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
-                return Ok::<(), core::convert::Infallible>(());
-            };
-            loop {
-                match jobs_ref.recv(wcx) {
-                    Ok(job) => {
-                        if let Some((record_id, code_bytes)) =
-                            compile_blzlir_to_sota_in(job.blzlir_bytes, machine, &mut worker_frame, &out_local)
-                        {
-                            let _ = done_ref.try_send(TierUpDone {
-                                slot: job.slot,
-                                symbol: job.symbol,
-                                base_key: job.base_key,
-                                record_id,
-                                code_bytes,
-                            });
-                        }
-                    }
-                    Err(RecvError::Closed { .. } | RecvError::Stopped(_) | RecvError::Empty { .. }) => break,
-                }
-            }
-            Ok::<(), core::convert::Infallible>(())
+        let worker_0 = scope.must_overlap("blaze run: background SOTA tier-up worker 0", bstd::mem::TASK_FRAME, move |wcx: &Cx| {
+            run_tier_up_worker(wcx, jobs_ref, done_ref, tier_arena, machine)
+        });
+        let worker_1 = scope.must_overlap("blaze run: background SOTA tier-up worker 1", bstd::mem::TASK_FRAME, move |wcx: &Cx| {
+            run_tier_up_worker(wcx, jobs_ref, done_ref, tier_arena, machine)
         });
         let _close_jobs = CloseOnDrop(&job_ch);
+        let tier_local = tier_arena.local();
         let result = drive_tiered(
             child,
             needs,
@@ -1526,14 +1566,22 @@ where
             lent,
             isa,
             machine,
+            &tier_local,
             &job_ch,
             &done_ch,
             loaded_sota_symbols,
             promoted_sota,
             sota_cas_keys,
+            blzlir_cas_keys,
             alloc,
         );
         drop(_close_jobs);
+        if let Ok(worker) = worker_0 {
+            let _ = worker.join(cx);
+        }
+        if let Ok(worker) = worker_1 {
+            let _ = worker.join(cx);
+        }
         let _ = scope.join(cx);
         result
     };
@@ -1555,7 +1603,7 @@ where
 }
 
 #[expect(clippy::too_many_arguments, reason = "tiered loop driver: each argument one channel, buffer, or store")]
-fn drive_tiered<'r, 'a, 'm, 't, C: RunChild, S: ParentSignals, F: Front>(
+fn drive_tiered<'r, 'a, 'm, 't, C: RunChild, S: ParentSignals, F: Front, StoreD: Driver>(
     mut child: C,
     needs: &mut Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, F>, Chosen<'r, 'a>>,
@@ -1564,14 +1612,16 @@ fn drive_tiered<'r, 'a, 'm, 't, C: RunChild, S: ParentSignals, F: Front>(
     signals: &mut S,
     inbox: &mut AVec<'a, u8>,
     out: &mut WireOut<Alloc<'a>>,
-    lent: &'m crate::store::CommandLent,
+    lent: &'m Lent<StoreD, StoreAlloc>,
     isa: Isa,
     machine: ExportLtoMachine,
-    job_ch: &OwnedChan<TierUpJob<'m>, ArenaLocal<'t>>,
+    tier_local: &ArenaLocal<'t>,
+    job_ch: &OwnedChan<TierUpJob<'t>, ArenaLocal<'t>>,
     done_ch: &OwnedChan<TierUpDone<'t>, ArenaLocal<'t>>,
     loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
     promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
 where
@@ -1740,15 +1790,40 @@ where
                                                         alloc,
                                                         out,
                                                     );
-                                                } else if let Some(lir_key) = lazy.image_sources().0.blzlir_key(&sym)
-                                                    && let Ok(Some(held_lir)) = lent.get(&CasKey(ContentId(lir_key)))
-                                                {
-                                                    let _ = job_ch.try_send(TierUpJob {
-                                                        slot: req.slot,
-                                                        symbol: sym,
-                                                        base_key,
-                                                        blzlir_bytes: held_lir.bytes,
+                                                } else {
+                                                    let producer = lazy.image_sources().0.producer();
+                                                    let fast_hit: Option<(&'t [u8], Option<CasKey>)> = lazy
+                                                        .image_sources()
+                                                        .0
+                                                        .blzlir_key(&sym)
+                                                        .and_then(|lir_key| {
+                                                            let cas_key = CasKey(ContentId(lir_key));
+                                                            lent.get(&cas_key)
+                                                                .ok()
+                                                                .flatten()
+                                                                .map(|held_lir| (held_lir.bytes, Some(cas_key)))
+                                                        });
+                                                    let blzlir = fast_hit.or_else(|| {
+                                                        lazy.fetch_or_build_blzlir(
+                                                            sym,
+                                                            base_key,
+                                                            producer,
+                                                            machine,
+                                                            lent,
+                                                            tier_local,
+                                                        )
                                                     });
+                                                    if let Some((blzlir_bytes, blzlir_key)) = blzlir {
+                                                        if let Some(k) = blzlir_key {
+                                                            blzlir_cas_keys.push(k);
+                                                        }
+                                                        let _ = job_ch.try_send(TierUpJob {
+                                                            slot: req.slot,
+                                                            symbol: sym,
+                                                            base_key,
+                                                            blzlir_bytes,
+                                                        });
+                                                    }
                                                 }
                                             }
                                         }
@@ -1989,5 +2064,334 @@ mod tests {
         let bad_ptr = sota_ptr_key([0x55u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
         let _ = save_sota_cas(&lent, bad_ptr, b"not a valid code record").expect("save bad");
         assert!(load_sota_cas(&lent, bad_ptr).expect("load bad").is_none());
+    }
+
+    fn test_leaf_blzlir(alloc: Alloc<'static>) -> AVec<'static, u8> {
+        use blaze_ladder::body_ids::DeclaredList;
+        use blaze_lir::{
+            BlockKind, Builder as LirBuilder, Flags, Full, Op, Ty,
+            builder::{Param, Variadic},
+            func::Conv,
+        };
+
+        let mut b: LirBuilder<Alloc<'static>, Full> = LirBuilder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let k = b.iconst(Ty::I64, 42);
+        let sum = b.binary(Op::Add, Flags::NONE, x, k);
+        b.ret(&[sum]);
+        let func = b.finish_checked().expect("valid leaf LIR");
+
+        let built = BuiltLir {
+            func,
+            funcs: Vec::new_in(alloc),
+            statics: Vec::new_in(alloc),
+            c_statics: Vec::new_in(alloc),
+            vtables: Vec::new_in(alloc),
+            vtable_data: Vec::new_in(alloc),
+            tls: Vec::new_in(alloc),
+            traps: Vec::new_in(alloc),
+            c_text: Vec::new_in(alloc),
+        };
+        let declared = DeclaredList::new_in(alloc);
+        let mut encoded: AVec<'static, u8> = Vec::new_in(alloc);
+        crate::run_parent::encode_built_lir_in(&built, &declared, alloc, &mut encoded)
+            .expect("encode_built_lir_in must succeed");
+        encoded
+    }
+
+    #[test]
+    fn tier_up_job_from_arena_blzlir_compiles_to_sota_and_persists_cas() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let encoded = test_leaf_blzlir(alloc);
+        assert!(decode_built_lir_in(encoded.as_slice(), alloc).is_some(), "BLZLIR02 round-trip must decode");
+
+        // Stage non-CAS `BLZLIR02` bytes in `tier_arena` (lifetime `'t`), send via `TierUpJob<'t>`,
+        // compile to a verified SOTA `CodeRecord`, save to CAS, and reload cleanly.
+        let tier_arena = Arena::new(bstd::mem::Tag::Other);
+        let producer_local = tier_arena.local();
+        let arena_blzlir: &[u8] = producer_local.alloc_slice_copy(encoded.as_slice());
+
+        let cap = NonZeroUsize::new(4).expect("nonzero");
+        let job_ch = owned_chan::<TierUpJob<'_>, _>("test tier-up jobs", cap, tier_arena.local());
+        let sym = [0x71u8; 32];
+        let base_key = [0x82u8; 32];
+        job_ch
+            .try_send(TierUpJob {
+                slot: Slot(3),
+                symbol: sym,
+                base_key,
+                blzlir_bytes: arena_blzlir,
+            })
+            .expect("enqueue TierUpJob");
+        let job = job_ch.try_recv().expect("dequeue TierUpJob");
+        assert_eq!(job.slot, Slot(3));
+        assert_eq!(job.symbol, sym);
+        assert_eq!(job.base_key, base_key);
+
+        let isa = Isa { os: Os::MacOs, lse: true };
+        let machine = export_machine(isa);
+        let mut worker_frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+        let worker_out = tier_arena.local();
+        let (record_id, code_bytes) =
+            compile_blzlir_to_sota_in(job.blzlir_bytes, machine, &mut worker_frame, &worker_out)
+                .expect("SOTA compilation of arena BLZLIR02 must succeed");
+        assert_eq!(blaze_blake3::hash(code_bytes), record_id);
+        let view = CodeView::read(code_bytes).expect("sealed SOTA CodeRecord");
+        assert_eq!(view.positions(), 0);
+        assert!(!view.code().is_empty());
+
+        let sim = Sim::new(11, Faults::default());
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 2 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let lent = open(sim, cfg, alloc).expect("open store");
+        let ptr = sota_ptr_key(job.symbol, job.base_key, isa, machine.features);
+        let (saved_ptr, saved_rec) = save_sota_cas(&lent, ptr, code_bytes).expect("save SOTA CAS");
+        let (loaded_ptr, loaded_rec, loaded_bytes) =
+            load_sota_cas(&lent, ptr).expect("load SOTA CAS").expect("SOTA CAS hit");
+        assert_eq!(loaded_ptr, saved_ptr);
+        assert_eq!(loaded_rec, saved_rec);
+        assert_eq!(loaded_bytes, code_bytes);
+    }
+
+    #[test]
+    fn fetch_or_build_blzlir_caches_in_cas_and_hits_warm_without_relowering() {
+        use core::cell::Cell;
+
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_ids::producer::{CodeBuilder, Producers};
+        use blaze_ladder::body_ids::{BodyId, Make, Read};
+        use blaze_ladder::code_records::MemoryStore;
+        use blaze_ladder::run::special::{EntryLine, SpecialMade, StartHead};
+        use blaze_ladder::run::{OverflowChecks, Panic, RunError as LadderRunError};
+        use bstd::io::{Io, Limits, SimWorld};
+        use crate::run_ids::{Checked, NotRunnable, Runnable};
+        use crate::run_parent::{Gate, Start, builder_for};
+        use crate::store::plain_place::{Facts, config, open};
+
+        const ROOT_ITEM: u128 = 0x1001;
+        const FACT: [u8; 32] = [0xfa; 32];
+        const DIGEST: [u8; 32] = [0xd1; 32];
+
+        struct StubStart {
+            root_name: [u8; 20],
+            root_sym: [u8; 32],
+        }
+        impl Start for StubStart {
+            fn head(&self) -> StartHead {
+                StartHead {
+                    line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(self.root_sym) },
+                    personality: None,
+                }
+            }
+            fn root_count(&self) -> usize {
+                1
+            }
+            fn root_row(&self, _i: usize) -> (ItemKey, &[u8]) {
+                (ItemKey(ROOT_ITEM), &self.root_name)
+            }
+            fn maker_entry(&self) -> Option<ItemKey> {
+                Some(ItemKey(ROOT_ITEM))
+            }
+            fn special(
+                &self,
+                _symbol: &CodeSymbol,
+                _builder: &Builder,
+                _store: &mut dyn CodeStore,
+                _alloc: Alloc<'_>,
+            ) -> Result<Option<SpecialMade>, ParentError> {
+                Ok(None)
+            }
+        }
+
+        struct StubIds {
+            reads: [Read; 1],
+        }
+        impl BodyIds for StubIds {
+            fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+                (item.0 == ROOT_ITEM).then_some(BodyId {
+                    key: ContentId([0xab; 32]),
+                    reads: &self.reads,
+                })
+            }
+            fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+                (*fact == FACT).then_some(DIGEST)
+            }
+            fn crate_fact(&self, _item: ItemKey) -> Option<Read> {
+                Some(self.reads[0])
+            }
+        }
+        impl Gate for StubIds {
+            fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> {
+                Checked::Clean.runs(item)
+            }
+        }
+
+        struct StubMaker;
+        impl Make for StubMaker {
+            type Error = LadderRunError;
+            type Grant = Runnable;
+            fn make(&mut self, _: &Runnable, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                unreachable!("on-demand BLZLIR02 test does not invoke -O0 make")
+            }
+            fn make_static(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                unreachable!()
+            }
+            fn make_thread_local(&mut self, _: &Runnable, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                unreachable!()
+            }
+            fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, LadderRunError> {
+                Ok(None)
+            }
+        }
+
+        struct StubFront<'b> {
+            root_name: [u8; 20],
+            root_sym: [u8; 32],
+            blzlir: &'b [u8],
+            builds: &'b Cell<usize>,
+        }
+        impl Publication for StubFront<'_> {
+            fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
+                Ok(false)
+            }
+        }
+        impl Front for StubFront<'_> {
+            type Start = StubStart;
+            type Ids = StubIds;
+            type Maker = StubMaker;
+            fn start(&mut self) -> Result<StubStart, ParentError> {
+                Ok(StubStart { root_name: self.root_name, root_sym: self.root_sym })
+            }
+            fn ids(&mut self) -> Result<StubIds, ParentError> {
+                Ok(StubIds { reads: [Read { fact: FACT, digest: DIGEST }] })
+            }
+            fn maker(&mut self, _start: &StubStart, _ids: &StubIds) -> Result<StubMaker, ParentError> {
+                Ok(StubMaker)
+            }
+            fn build_blzlir(
+                &self,
+                _maker: &mut StubMaker,
+                _grant: &Runnable,
+                tabled: ItemKey,
+                _name: &[u8],
+                _machine: ExportLtoMachine,
+                out: &mut AVec<'_, u8>,
+            ) -> bool {
+                if tabled.0 != ROOT_ITEM {
+                    return false;
+                }
+                self.builds.set(self.builds.get() + 1);
+                out.clear();
+                out.extend_from_slice(self.blzlir);
+                true
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let encoded = test_leaf_blzlir(alloc);
+        let mut root_name = [0u8; 20];
+        root_name[..16].copy_from_slice(&ROOT_ITEM.to_le_bytes());
+        let root_sym = blaze_ladder::symbols::fn_symbol_of_name(&root_name).0;
+
+        let isa = Isa { os: Os::MacOs, lse: true };
+        let machine = export_machine(isa);
+        let producer = Producers::for_tests(b"tier-up-blzlir-test").get::<CodeBuilder>();
+        let producer_bytes = producer.id().0;
+        let builder = builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa).expect("builder");
+
+        let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let root_dir = fs.root();
+
+        let sim = Sim::new(13, Faults::default());
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 3 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let lent = open(sim, cfg, alloc).expect("open store");
+
+        let tier_arena = Arena::new(bstd::mem::Tag::Other);
+        let tier_local = tier_arena.local();
+        let base_key = [0x99u8; 32];
+
+        // 1. Cold run: `fetch_or_build_blzlir` lowers on demand, persists `BLZLIR02` into CAS,
+        //    copies into `tier_arena`, and produces bytes that compile cleanly to SOTA.
+        let cold_builds = Cell::new(0usize);
+        let mut cold_store = MemoryStore::new_in(alloc);
+        let cold_front = TierUpFront::new(
+            StubFront { root_name, root_sym, blzlir: encoded.as_slice(), builds: &cold_builds },
+            machine,
+            producer_bytes,
+            alloc,
+        );
+        let mut cold_lazy = Lazy::new(&cx, cold_front, RecordsDir { cx: &cx, dir: &root_dir }, &mut cold_store, builder, alloc);
+        let _ = cold_lazy.head().expect("cold head");
+
+        let (cold_bytes, cold_cas_key) = cold_lazy
+            .fetch_or_build_blzlir(root_sym, base_key, producer_bytes, machine, &lent, &tier_local)
+            .expect("cold fetch_or_build_blzlir must build BLZLIR02");
+        assert_eq!(cold_builds.get(), 1, "cold miss must lower exactly once");
+        assert_eq!(cold_bytes, encoded.as_slice());
+        let cas_key = cold_cas_key.expect("keyed body must persist BLZLIR02 to CAS");
+        let stored = lent.get(&cas_key).expect("cas get").expect("BLZLIR02 present in CAS");
+        assert_eq!(stored.bytes, encoded.as_slice());
+
+        let mut worker_frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+        let worker_out = tier_arena.local();
+        let (record_id, sota_bytes) =
+            compile_blzlir_to_sota_in(cold_bytes, machine, &mut worker_frame, &worker_out)
+                .expect("SOTA compilation from cold on-demand BLZLIR02 must succeed");
+        assert_eq!(blaze_blake3::hash(sota_bytes), record_id);
+        let ptr = sota_ptr_key(root_sym, base_key, isa, machine.features);
+        let _ = save_sota_cas(&lent, ptr, sota_bytes).expect("save SOTA CAS");
+        assert_eq!(load_sota_cas(&lent, ptr).expect("load SOTA").expect("hit").2, sota_bytes);
+
+        // Unknown symbol returns `None` without lowering.
+        assert!(
+            cold_lazy
+                .fetch_or_build_blzlir([0xee; 32], base_key, producer_bytes, machine, &lent, &tier_local)
+                .is_none()
+        );
+        assert_eq!(cold_builds.get(), 1);
+
+        // 2. Warm run (fresh `Lazy`, empty `blzlir_keys`): hits persisted `BLZLIR02` in CAS in O(1)
+        //    with ZERO re-lowering (`warm_builds == 0`).
+        let warm_builds = Cell::new(0usize);
+        let mut warm_store = MemoryStore::new_in(alloc);
+        let warm_front = TierUpFront::new(
+            StubFront { root_name, root_sym, blzlir: encoded.as_slice(), builds: &warm_builds },
+            machine,
+            producer_bytes,
+            alloc,
+        );
+        let mut warm_lazy = Lazy::new(&cx, warm_front, RecordsDir { cx: &cx, dir: &root_dir }, &mut warm_store, builder, alloc);
+        let _ = warm_lazy.head().expect("warm head");
+
+        let (warm_bytes, warm_cas_key) = warm_lazy
+            .fetch_or_build_blzlir(root_sym, base_key, producer_bytes, machine, &lent, &tier_local)
+            .expect("warm fetch_or_build_blzlir must hit CAS");
+        assert_eq!(warm_builds.get(), 0, "warm CAS hit must not re-lower");
+        assert_eq!(warm_cas_key, Some(cas_key));
+        assert_eq!(warm_bytes, encoded.as_slice());
     }
 }

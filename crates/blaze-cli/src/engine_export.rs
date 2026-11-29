@@ -25,8 +25,9 @@ use core::fmt;
 use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{CodeRecord, CodeView, NO_TARGET, PositionPart, Site, SiteKind, Space, Symbol as CodeSymbol, Target};
 use blaze_export::{
-    Data, DataPlace, DataWord, Entry, ExportError, ExportLinkTimes, ExportRunner, Exported, Function, Panic, Platform,
-    InitStatic, Profile, ProgramIn, SequentialExportRunner, Tier, TlsRuntime,
+    Data, DataPlace, DataWord, DeltaRefusal, DeltaResult, Entry, ExportError, ExportLinkTimes,
+    ExportRunner, Exported, Function, InitStatic, Panic, Platform, Profile, ProgramIn,
+    SequentialExportRunner, SlotTable, SlotTableCodecError, Tier, TlsRuntime,
 };
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_ladder::body_ids::{
@@ -48,7 +49,7 @@ use blaze_own::{AString, AVec, Alloc, Box, Bump, Erased, SharedAlloc, String, Ve
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::entry::Status;
-use bstd::fs::{Content, Durable, Fs, FsError, HomeError};
+use bstd::fs::{Content, Durable, Fs, FsError, FsKind, HomeError};
 use bstd::mem::Frame;
 use bstd::out::Out;
 use bstd::path::{Path, PathError};
@@ -62,14 +63,45 @@ use crate::phases::Phases;
 use crate::run_ids::NotRunnable;
 use crate::{CliError, program, run_names, run_package};
 
-/// Virtual reservation for the export scratch frame (walk tables, materialized records, data
-/// words, native image layout, and the emitted executable bytes). Untouched pages cost zero RSS.
-const EXPORT_FRAME_RESERVE: usize = 4 << 30;
+/// Virtual reservation for the export bump frame (native C image layout and long-lived
+/// `ProgramIn` slices: symbol names, materialized positionless records, and datum word/outside
+/// tables). On 64-bit platforms `Frame::with_reserve` reserves virtual address space only (zero
+/// physical pages / zero RSS until touched), so 16 GiB prevents premature bump exhaustion on
+/// 100k+ function binaries (`blaze-cli`, `reth`, `tempo`) while transient walk, LTO, assemble,
+/// and delta-link buffers live on resettable scratch frames or `Heap`/`SharedAlloc`.
+const EXPORT_FRAME_RESERVE: usize = 16 << 30;
+
+/// Virtual reservation for the reusable per-row walk scratch frame (`record_verified_made`,
+/// `Walk::record_edges`, and unbuilt stub encoding). Reset before each use and trimmed above
+/// [`WALK_ROW_SCRATCH_TRIM`] so walk-phase transient memory stays O(1) (Rule 18).
+const WALK_ROW_SCRATCH_FRAME: usize = 16 << 20;
+const WALK_ROW_SCRATCH_TRIM: usize = 4 << 20;
+const WALK_ROW_SCRATCH_KEEP: usize = 1 << 20;
+
+/// Virtual reservation for the short-lived Mach-O delta read frame holding the previous executable
+/// and `.blaze-slots` sidecar only during `try_macho_delta_link` (dropped immediately upon return
+/// so a fallback full link never holds duplicate image bytes in RAM; untouched pages cost zero RSS).
+const DELTA_READ_FRAME_RESERVE: usize = 5 << 30;
+
+/// Resets `scratch` for the next row and trims excess committed pages above
+/// [`WALK_ROW_SCRATCH_TRIM`] back to [`WALK_ROW_SCRATCH_KEEP`] (Rule 18).
+#[inline]
+fn reset_row_scratch(scratch: &mut Frame) {
+    scratch.reset();
+    if scratch.committed() > WALK_ROW_SCRATCH_TRIM {
+        scratch.trim(WALK_ROW_SCRATCH_KEEP);
+    }
+}
 
 /// Cold misses handled serially before spinning up parallel codegen workers so warm no-op builds
 /// and single-function edits pay zero worker/frame startup overhead.
 const EXPORT_PAR_MIN_MISSES: usize = 4;
 const EXPORT_PROCS_WAIT: core::time::Duration = core::time::Duration::from_secs(60);
+
+/// Bounded number of newly staged `CodeRecord` / `BLZLIR02` puts accumulated during
+/// `walk_remaining_parallel` before committing `Lent` so mid-walk cancellation, deadline, or
+/// panic never discards minutes of freshly compiled records (Rule 18).
+const EXPORT_PUT_FLUSH_BATCH: usize = 4096;
 
 /// Program root shape domain for `blaze build --release` / `--standalone`
 /// (`start_list::ListName::of` -> `RootName::program`), distinct from `engine_start.rs`'s
@@ -577,6 +609,8 @@ pub enum ExportCliError {
     OutputHome(HomeError),
     /// Output path validation failed.
     OutputPath(PathError),
+    /// Reading a previous output executable or `.blaze-slots` sidecar failed (Rule 3).
+    ReadOutput(FsError),
     /// Publishing the output executable failed.
     WriteOutput(FsError),
     /// Marking the published file executable (`0o755`) failed.
@@ -626,6 +660,7 @@ impl fmt::Display for ExportCliError {
             ExportCliError::BadOutputPath { path, why } => write!(f, "blaze build: invalid output path `{}`: {why} (engine_export.rs)", path.as_str()),
             ExportCliError::OutputHome(error) => write!(f, "blaze build: output directory: {error} (engine_export.rs)"),
             ExportCliError::OutputPath(error) => write!(f, "blaze build: output path: {error} (engine_export.rs)"),
+            ExportCliError::ReadOutput(error) => write!(f, "blaze build: reading previous executable or sidecar: {error} (engine_export.rs)"),
             ExportCliError::WriteOutput(error) => write!(f, "blaze build: writing executable: {error} (engine_export.rs)"),
             #[cfg(unix)]
             ExportCliError::Chmod { path, errno } => write!(f, "blaze build: chmod 0755 `{}` failed: {errno:?} (engine_export.rs)", path.as_str()),
@@ -1120,6 +1155,50 @@ impl CompileTopStats {
     }
 }
 
+/// Sidecar file suffix persisted next to a Mach-O executable for incremental delta patch-linking.
+const SLOTS_SIDECAR_SUFFIX: &str = ".blaze-slots";
+
+/// Upper bound on changed functions eligible for in-place Mach-O delta patch-linking before
+/// falling cleanly into a full BOLT-reordered link.
+const MACHO_DELTA_MAX_CHANGED_FNS: usize = 256;
+
+/// Explicit reason why a macOS arm64 `--release` / `--standalone` build ran a full Mach-O link
+/// instead of an in-place delta patch (Rule 3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeltaSkipNote {
+    NoBaseline,
+    CorruptSidecar(SlotTableCodecError),
+    MissingSlotMeta,
+    InputsChanged,
+    FunctionSetChanged,
+    TooManyChanged { changed: usize, total: usize },
+    Refused(DeltaRefusal),
+}
+
+impl fmt::Display for DeltaSkipNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            DeltaSkipNote::NoBaseline => f.write_str("no prior executable or BLZSLT01 sidecar"),
+            DeltaSkipNote::CorruptSidecar(err) => write!(f, "invalid BLZSLT01 sidecar: {err}"),
+            DeltaSkipNote::MissingSlotMeta => f.write_str("BLZSLT01 sidecar lacks per-slot metadata"),
+            DeltaSkipNote::InputsChanged => f.write_str("non-text inputs (data, imports, TLS, profile, natives, or symtab) changed"),
+            DeltaSkipNote::FunctionSetChanged => f.write_str("reached function set changed"),
+            DeltaSkipNote::TooManyChanged { changed, total } => {
+                write!(f, "{changed}/{total} functions changed (exceeds delta threshold)")
+            }
+            DeltaSkipNote::Refused(refusal) => write!(f, "{refusal}"),
+        }
+    }
+}
+
+/// Result of attempting Mach-O delta patch-linking during one `blaze export`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeltaLinkReport {
+    NotApplicable,
+    Patched { patched_fns: usize, total_fns: usize, touched_pages: usize },
+    FullLink { reason: DeltaSkipNote },
+}
+
 /// Summary metrics collected during one `blaze export`.
 struct ExportSummary<'f> {
     output: &'f str,
@@ -1134,6 +1213,7 @@ struct ExportSummary<'f> {
     lto_bodies: usize,
     lto_inlined: usize,
     lto_hot: usize,
+    delta_report: DeltaLinkReport,
     phase_times: ExportPhaseTimes,
     shared_front_stats: SharedLazyFrontStats,
     unified_stats: crate::run_parent::UnifiedFastPathStats,
@@ -1141,7 +1221,7 @@ struct ExportSummary<'f> {
 }
 
 /// How one walked row's entry bytes are held until assembly.
-enum RowOutcome<'a> {
+enum RowOutcome {
     Keyed(CodeKey),
     Unkeyed(Vec<u8, SharedAlloc<'static>>),
     /// Unkeyed lightweight `BLZLRS01` LIR-only walk stub produced during `EmitMode::LirOnly` walks
@@ -1156,8 +1236,9 @@ enum RowOutcome<'a> {
     /// `entry_of(&codes, key)` (Rule 51).
     LirStubKeyed(CodeKey),
     /// Whole-program cross-function LTO-optimized `CodeRecord` emitted for the host CPU
-    /// (`Machine::SME2 | Machine::CSSC | Machine::SHA3`), kept ephemeral in `export_bump` so
-    /// host-specific code never enters portable `HomeCodeStore` (Rule 25).
+    /// (`Machine::SME2 | Machine::CSSC | Machine::SHA3`), kept ephemeral in `SharedAlloc` so
+    /// host-specific code never enters portable `HomeCodeStore` (Rule 25) and is freed cleanly
+    /// after linking.
     Lto {
         record: Vec<u8, SharedAlloc<'static>>,
         vtable_data: Vec<(CodeSymbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
@@ -1168,7 +1249,8 @@ enum RowOutcome<'a> {
     /// A non-root library/cold function that `blaze-build` cannot lower to LIR yet: replaced by a
     /// deterministic trap stub (`write(2, msg, len); _exit(125); brk #0`) that reports the exact
     /// refusal if ever called at runtime (same contract as `blaze-ladder/src/run.rs` `Stubs`).
-    UnbuiltStub(AVec<'a, u8>),
+    /// Stored in `SharedAlloc` so stub bytes never accumulate in `export_frame`.
+    UnbuiltStub(Vec<u8, SharedAlloc<'static>>),
 }
 
 /// Domain separator for `BLZLRS01` LIR-only walk stub pointers in `HomeCodeStore` (`Namespace::LOCAL`).
@@ -1250,10 +1332,10 @@ impl<D: blaze_core::Driver> blaze_ladder::code_records::CodeStore for LirOnlyCod
 
 /// Classifies a `Stepped::Found(under)` cache hit as either a zero-copy `LirStubKeyed` (when
 /// `under` holds a `BLZLRS01` walk stub) or a regular `Keyed` entry.
-fn found_outcome<'a, D: blaze_core::Driver>(
+fn found_outcome<D: blaze_core::Driver>(
     codes: &HomeCodeStore<'_, D>,
     under: CodeKey,
-) -> RowOutcome<'a> {
+) -> RowOutcome {
     if entry_of(codes, under)
         .ok()
         .flatten()
@@ -1387,6 +1469,7 @@ fn record_verified_any(
 
 /// Records a newly made keyed entry (regular `CodeRecord` or `BLZLRS01` stub) into `VerifiedCache`.
 /// Returns `Some(true)` if classified as closed, `Some(false)` if workspace, or `None` if unkeyed.
+/// Uses `row_scratch` (reset per call) so `body_ids::instance_key` never leaks into `export_frame`.
 #[expect(clippy::too_many_arguments, reason = "records newly compiled entry or LIR stub into VerifiedCache")]
 fn record_verified_made(
     verified: &mut crate::test_cache::VerifiedCache,
@@ -1397,9 +1480,11 @@ fn record_verified_made(
     under: CodeKey,
     ids: &crate::run_ids::RunIds<'_>,
     builder: &blaze_ladder::code_records::Builder,
-    alloc: Alloc<'_>,
+    row_scratch: &mut Frame,
 ) -> Option<bool> {
-    body_ids::instance_key(symbol, tabled, name, ids, builder, &builder.producer, alloc)
+    reset_row_scratch(row_scratch);
+    let scratch_erased = Erased::new(&*row_scratch);
+    body_ids::instance_key(symbol, tabled, name, ids, builder, &builder.producer, scratch_erased.handle())
         .map(|ik| record_verified_any(verified, ik, under, tabled, name, entry, ids))
 }
 
@@ -1473,7 +1558,7 @@ fn is_zero_read_row_closed(walk: &Walk<'_>, row: usize, ids: &crate::run_ids::Ru
 fn load_one_walk_edge_cache<'a, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     ptr_key: blaze_cas::Key,
-    dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
+    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
     frame: &Frame,
     alloc: Alloc<'a>,
     heap: &'static blaze_own::Heap,
@@ -1540,19 +1625,18 @@ fn load_one_walk_edge_cache<'a, D: blaze_core::Driver>(
 /// Persists a non-empty canonical `BLZCEG01` [`WalkEdgeCache`] into `Namespace::LOCAL` under
 /// `ptr_key` and registers both pointer and record keys for closing GC rooting (Rules 3, 21, 51).
 #[expect(clippy::too_many_arguments, reason = "persists canonical BLZCEG01 edge cache record and pointer with GC root registration")]
-fn save_one_walk_edge_cache<'a, D: blaze_core::Driver>(
+fn save_one_walk_edge_cache<D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     ptr_key: blaze_cas::Key,
     cache: &WalkEdgeCache<'_>,
-    dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
+    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
     frame: &Frame,
-    alloc: Alloc<'_>,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
     if cache.is_empty() {
         return Ok(());
     }
-    let encoded = cache.encode(alloc).map_err(|why| {
+    let encoded = cache.encode(heap.alloc()).map_err(|why| {
         box_err(
             ExportCliError::KeepRoots {
                 class: "walk edge cache encode",
@@ -1627,7 +1711,7 @@ impl<'a> WalkEdgeRecorder<'a> {
         closed_crates_digest: [u8; 32],
         producer_digest: [u8; 32],
         verified: &crate::test_cache::VerifiedCache,
-        dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
+        dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
         frame: &Frame,
         alloc: Alloc<'a>,
         heap: &'static blaze_own::Heap,
@@ -1669,8 +1753,8 @@ impl<'a> WalkEdgeRecorder<'a> {
         was_edge_hit: bool,
         newly_closed: Option<bool>,
         ids: &crate::run_ids::RunIds<'_>,
+        row_scratch: &mut Frame,
         frame: &Frame,
-        alloc: Alloc<'_>,
         heap: &'static blaze_own::Heap,
     ) -> Result<(), CliError> {
         let symbol = walk.symbol(row);
@@ -1679,7 +1763,12 @@ impl<'a> WalkEdgeRecorder<'a> {
         } else {
             &[]
         };
-        walk.record_edges(row, vtables, &mut self.next_full, alloc).map_err(|why| {
+        reset_row_scratch(row_scratch);
+        {
+            let scratch_erased = Erased::new(&*row_scratch);
+            walk.record_edges(row, vtables, &mut self.next_full, scratch_erased.handle())
+        }
+        .map_err(|why| {
             box_err(
                 ExportCliError::KeepRoots {
                     class: "walk edge cache record",
@@ -1706,7 +1795,12 @@ impl<'a> WalkEdgeRecorder<'a> {
             }
         };
         if is_closed {
-            walk.record_edges(row, vtables, &mut self.next_closed, alloc).map_err(|why| {
+            reset_row_scratch(row_scratch);
+            {
+                let scratch_erased = Erased::new(&*row_scratch);
+                walk.record_edges(row, vtables, &mut self.next_closed, scratch_erased.handle())
+            }
+            .map_err(|why| {
                 box_err(
                     ExportCliError::KeepRoots {
                         class: "walk edge cache closed record",
@@ -1727,15 +1821,14 @@ impl<'a> WalkEdgeRecorder<'a> {
         cert: [u8; 32],
         closed_crates_digest: [u8; 32],
         producer_digest: [u8; 32],
-        dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
+        dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
         frame: &Frame,
-        alloc: Alloc<'_>,
         heap: &'static blaze_own::Heap,
     ) -> Result<(), CliError> {
         let full_ptr = walk_edge_cache_ptr_key(build_shape, cert, producer_digest, false);
-        save_one_walk_edge_cache(lent, full_ptr, &self.next_full, dep_typed_program, frame, alloc, heap)?;
+        save_one_walk_edge_cache(lent, full_ptr, &self.next_full, dep_typed_program, frame, heap)?;
         let closed_ptr = walk_edge_cache_ptr_key(build_shape, closed_crates_digest, producer_digest, true);
-        save_one_walk_edge_cache(lent, closed_ptr, &self.next_closed, dep_typed_program, frame, alloc, heap)?;
+        save_one_walk_edge_cache(lent, closed_ptr, &self.next_closed, dep_typed_program, frame, heap)?;
         Ok(())
     }
 }
@@ -1744,20 +1837,28 @@ impl<'a> WalkEdgeRecorder<'a> {
 const MAX_STUB_MSG: usize = 512;
 
 /// Builds a canonical position-free `CodeRecord` for an unbuilt cold callee that writes `message`
-/// to stderr (fd 2) and terminates with exit status 125 (`program::NOT_RUN`).
-fn make_unbuilt_stub_record<'a>(
+/// to stderr (fd 2) and terminates with exit status 125 (`program::NOT_RUN`). All transient
+/// formatting and `CodeRecord` construction live in `row_scratch` (reset before use) and the
+/// exact encoded stub bytes are returned in `SharedAlloc`, touching neither `standing.frame` nor
+/// `export_frame`.
+fn make_unbuilt_stub_record(
     symbol: CodeSymbol,
-    message: &str,
-    frame: &Frame,
-    alloc: Alloc<'a>,
+    message: fmt::Arguments<'_>,
+    row_scratch: &mut Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<AVec<'a, u8>, ExportCliError> {
-    let mut msg_len = message.len().min(MAX_STUB_MSG);
-    while msg_len > 0 && !message.is_char_boundary(msg_len) {
+) -> Result<Vec<u8, SharedAlloc<'static>>, ExportCliError> {
+    reset_row_scratch(row_scratch);
+    let scratch_ref: &Frame = &*row_scratch;
+    let formatted = bstd::mem::format_in!(scratch_ref, "{message}");
+    let msg = formatted.as_str();
+    let mut msg_len = msg.len().min(MAX_STUB_MSG);
+    while msg_len > 0 && !msg.is_char_boundary(msg_len) {
         msg_len -= 1;
     }
-    let slice = message.get(..msg_len).unwrap_or("");
-    let mut rec = CodeRecord::new_in(alloc);
+    let slice = msg.get(..msg_len).unwrap_or("");
+    let scratch_erased = Erased::new(scratch_ref);
+    let scratch_alloc = scratch_erased.handle();
+    let mut rec = CodeRecord::new_in(scratch_alloc);
     rec.relro.extend_from_slice(slice.as_bytes());
     if !slice.ends_with('\n') {
         rec.relro.push(b'\n');
@@ -1792,10 +1893,12 @@ fn make_unbuilt_stub_record<'a>(
     rec.sites.push(Site { at: 40, kind: SiteKind::Call, target: exit_idx, addend: 0 });
     let sealed = rec.seal().map_err(|why| ExportCliError::Materialize {
         symbol: symbol.0,
-        shown: owned_fmt(format_args!("unbuilt stub seal: {why}"), frame, heap.alloc()),
+        shown: owned_fmt(format_args!("unbuilt stub seal: {why}"), scratch_ref, heap.alloc()),
     })?;
-    let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    let mut tmp = Vec::new_in(scratch_alloc);
+    sealed.encode(&mut tmp);
+    let mut out = Vec::with_capacity_in(tmp.len(), heap.shared());
+    out.extend_from_slice(tmp.as_slice());
     Ok(out)
 }
 
@@ -1873,8 +1976,10 @@ fn materialize_positionless<'a>(
     if pos_count == 0 {
         return Ok(view);
     }
-    let alloc = bump.alloc();
-    let mut rec = CodeRecord::new_in(alloc);
+    // Keep temporary `CodeRecord` builder and staging encode buffer in `heap.alloc()` so only the
+    // exact final sealed bytes enter `bump` (never leaking 3x-4x scratch into `export_frame`).
+    let scratch = heap.alloc();
+    let mut rec = CodeRecord::new_in(scratch);
     rec.code.extend_from_slice(view.code());
     rec.relro.extend_from_slice(view.relro());
     rec.frame = view.frame();
@@ -1960,7 +2065,7 @@ fn materialize_positionless<'a>(
         symbol: symbol.0,
         shown: owned_fmt(format_args!("seal: {why}"), frame, heap.alloc()),
     })?;
-    let mut encoded: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut encoded: AVec<'_, u8> = Vec::new_in(scratch);
     sealed.encode(&mut encoded);
     let bytes: &'a [u8] = bump.alloc_slice_copy(encoded.as_slice());
     CodeView::read(bytes).map_err(|why| ExportCliError::Materialize {
@@ -1973,8 +2078,8 @@ fn materialize_positionless<'a>(
 /// deduplication, fixing the quadratic `binary_search` + `insert_shift` bottleneck).
 #[expect(clippy::too_many_arguments, reason = "datum deduplication helper over caller-owned vectors, hash set, and allocators")]
 fn push_datum<'a>(
-    data: &mut AVec<'a, Data<'a>>,
-    seen_data: &mut Set<Target, FixedState, Alloc<'a>>,
+    data: &mut AVec<'_, Data<'a>>,
+    seen_data: &mut Set<Target, FixedState, Alloc<'_>>,
     tls_count: &mut usize,
     target: Target,
     datum_bytes: &'a [u8],
@@ -2001,10 +2106,10 @@ const ASSEMBLE_PAR_MIN_ROWS: usize = 256;
 const ASSEMBLE_CHUNK_SIZE: usize = 64;
 /// Virtual reservation for each parallel `assemble` worker's names frame (untouched pages cost
 /// zero RSS, bounded per worker; Rule 18).
-const ASSEMBLE_WORKER_FRAME: usize = 64 << 20;
+const ASSEMBLE_WORKER_FRAME: usize = 256 << 20;
 /// Virtual reservation for each parallel `assemble` worker's per-row scratch frame (reset every
 /// row, trimmed above [`ASSEMBLE_ROW_TRIM`]; Rule 18).
-const ASSEMBLE_ROW_FRAME: usize = 16 << 20;
+const ASSEMBLE_ROW_FRAME: usize = 256 << 20;
 const ASSEMBLE_ROW_TRIM: usize = 8 << 20;
 const ASSEMBLE_ROW_KEEP: usize = 2 << 20;
 
@@ -3160,7 +3265,7 @@ impl LtoProgressSink for CliLtoProgress<'_> {
 struct HomeLtoCache<'m, 'w, 'o, 'i, 'p, 'f, 's, 'r, 'g, D: blaze_core::Driver> {
     lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     walk: &'w Walk<'w>,
-    outcomes: &'o [RowOutcome<'o>],
+    outcomes: &'o [RowOutcome],
     ids: &'i crate::run_ids::RunIds<'i>,
     producer_digest: [u8; 32],
     phases: &'p Phases,
@@ -3182,7 +3287,7 @@ impl<'m, 'w, 'o, 'i, 'p, 'f, 's, 'r, 'g, D: blaze_core::Driver>
     fn new(
         lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
         walk: &'w Walk<'w>,
-        outcomes: &'o [RowOutcome<'o>],
+        outcomes: &'o [RowOutcome],
         ids: &'i crate::run_ids::RunIds<'i>,
         producer_digest: [u8; 32],
         phases: &'p Phases,
@@ -3666,7 +3771,7 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
 
         enum WorkerLirErr {
             Verify { symbol: [u8; 32], error: blaze_lir::VerifyError },
-            BuildFailedRow(usize),
+            BuildFailedRow { row: usize, why: String<SharedAlloc<'static>> },
         }
 
         type WorkerLirItem = Result<
@@ -3677,6 +3782,18 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
             ),
             WorkerLirErr,
         >;
+
+        struct WorkerDoneGuard<'a>(&'a core::sync::atomic::AtomicUsize);
+        impl Drop for WorkerDoneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, core::sync::atomic::Ordering::Release);
+            }
+        }
+
+        const LTO_WORKER_FRAME_RESERVE: usize = 1 << 30;
+        const LTO_WORKER_SCRATCH_RESERVE: usize = 128 << 20;
+        const LTO_WORKER_SCRATCH_TRIM: usize = 16 << 20;
+        const LTO_WORKER_SCRATCH_KEEP: usize = 4 << 20;
 
         let jobs_slice = jobs.as_slice();
         let next = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
@@ -3707,17 +3824,17 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                 "export: LTO LIR worker",
                 crate::parallel_walk::WORKER_SCRATCH,
                 move |wcx: &Cx| -> Result<Vec<WorkerLirItem, SharedAlloc<'static>>, core::convert::Infallible> {
+                    let _done_guard = WorkerDoneGuard(done_ref);
                     let budget = WorkerEpochBudget::EXPORT_DEFAULT;
                     let mut local: Vec<WorkerLirItem, SharedAlloc<'static>> = Vec::new_in(shared);
                     let mut worker_unified_stats = crate::run_parent::UnifiedFastPathStats::default();
                     let mut unified_frame: Option<Frame> = None;
                     let mut unified_scratch: Option<Frame> = None;
-                    let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
-                        done_ref.fetch_add(1, core::sync::atomic::Ordering::Release);
+                    let Ok(mut worker_frame) = Frame::with_reserve(LTO_WORKER_FRAME_RESERVE, bstd::mem::Tag::Other) else {
                         return Ok(local);
                     };
                     let mut reset_at = budget.frame_headroom;
-                    let mut carry: Option<usize> = None;
+                    let mut carry: Option<(usize, usize)> = None;
 
                     'epoch: loop {
                         worker_frame.reset();
@@ -3754,21 +3871,20 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                             heap.alloc(),
                         );
                         let mut makes = 0usize;
-                        let mut scratch_frame = match Frame::with_reserve(16 << 20, bstd::mem::Tag::Other) {
+                        let mut scratch_frame = match Frame::with_reserve(LTO_WORKER_SCRATCH_RESERVE, bstd::mem::Tag::Other) {
                             Ok(f) => f,
                             Err(_) => break 'epoch,
                         };
 
                         loop {
-                            let (j_start, j_end) = if let Some(idx) = carry.take() {
-                                (idx, idx + 1)
+                            let (j_start, j_end) = if let Some(range) = carry.take() {
+                                range
                             } else {
                                 let Some(range) = steal_next_batch(next_ref, 4, jobs_slice.len()) else {
                                     break 'epoch;
                                 };
                                 range
                             };
-                            let mut epoch_reset = false;
                             for j_idx in j_start..j_end {
                                 let Some(job) = jobs_slice.get(j_idx) else { continue };
                                 if let Some(built) = try_build_unified_lir_for_row(
@@ -3797,6 +3913,9 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                                     continue;
                                 }
                                 scratch_frame.reset();
+                                if scratch_frame.committed() > LTO_WORKER_SCRATCH_TRIM {
+                                    scratch_frame.trim(LTO_WORKER_SCRATCH_KEEP);
+                                }
                                 let sc_erased = Erased::new(&scratch_frame);
                                 let sc_alloc = sc_erased.handle();
                                 if let Some(prog) = maker.program() {
@@ -3816,6 +3935,9 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                                     Some(&mut lto_decl),
                                     shared,
                                 );
+                                if let Some(prog) = maker.program() {
+                                    prog.attach_shared(shared_front);
+                                }
                                 match built_res {
                                     Ok(mut built) => {
                                         makes = makes.saturating_add(1);
@@ -3848,8 +3970,23 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                                             local.push(Ok((job.pos, built, declared)));
                                         }
                                     }
-                                    Err(_) => {
-                                        local.push(Err(WorkerLirErr::BuildFailedRow(job.row)));
+                                    Err(why) => {
+                                        if makes > 0 {
+                                            // A prior job in this worker epoch may have exhausted
+                                            // `worker_frame` or recorded a `names.records.log()`
+                                            // error (`RecordsVoid`); re-run this job once in a
+                                            // clean fresh epoch before reporting failure.
+                                            carry = Some((j_idx, j_end));
+                                            continue 'epoch;
+                                        }
+                                        local.push(Err(WorkerLirErr::BuildFailedRow {
+                                            row: job.row,
+                                            why: export_err_string(format_args!("{why}"), shared),
+                                        }));
+                                        if j_idx + 1 < j_end {
+                                            carry = Some((j_idx + 1, j_end));
+                                        }
+                                        continue 'epoch;
                                     }
                                 }
                                 let (live_bodies, store_tys) =
@@ -3858,17 +3995,16 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                                     budget.check(worker_frame.used(), reset_at, live_bodies, store_tys),
                                     EpochReset::Continue
                                 ) {
-                                    epoch_reset = true;
+                                    if j_idx + 1 < j_end {
+                                        carry = Some((j_idx + 1, j_end));
+                                    }
+                                    continue 'epoch;
                                 }
-                            }
-                            if epoch_reset {
-                                continue 'epoch;
                             }
                         }
                     }
                     unified_hits_ref.fetch_add(worker_unified_stats.unified_hits, core::sync::atomic::Ordering::Relaxed);
                     legacy_fallback_ref.fetch_add(worker_unified_stats.legacy_fallback, core::sync::atomic::Ordering::Relaxed);
-                    done_ref.fetch_add(1, core::sync::atomic::Ordering::Release);
                     Ok(local)
                 },
             ));
@@ -3933,7 +4069,7 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
         if let Some(err) = first_err {
             return match err {
                 WorkerLirErr::Verify { symbol, error } => Err(ExportLtoError::Verify { symbol, error }),
-                WorkerLirErr::BuildFailedRow(bad_row) => {
+                WorkerLirErr::BuildFailedRow { row: bad_row, why } => {
                     // Replay the single failing row on the coordinator maker to return the exact
                     // structured `RunError` without sending non-`Send` errors across threads.
                     let mut seq = blaze_ladder::run::make_one::export_lto::MakerLirBuilder::new(
@@ -3942,10 +4078,20 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                         |tabled| self.ids.runnable(tabled).ok(),
                     );
                     let _ = seq.build_lir_batch(&[bad_row], machine, shared, alloc)?;
-                    Err(ExportLtoError::BadRef {
+                    let detail = export_err_string(
+                        format_args!(
+                            "parallel LTO LIR build failed on worker (row {bad_row}) but succeeded on coordinator: {}",
+                            why.as_str()
+                        ),
+                        shared,
+                    );
+                    Err(ExportLtoError::BuildLir {
                         symbol: self.walk.symbol(bad_row).0,
-                        what: "parallel LTO LIR build failed on worker but succeeded on coordinator",
-                        ref_id: u32::try_from(bad_row).unwrap_or(u32::MAX),
+                        error: RunError::PriorEnsureFailure {
+                            key: self.walk.tabled(bad_row),
+                            first: detail.as_str().into(),
+                            scope: blaze_ladder::scope::Scope::Suite,
+                        },
                     })
                 }
             };
@@ -4816,7 +4962,7 @@ fn persist_walk_built_lir_keyed<'a, D: blaze_core::Driver>(
 
 /// Retains a walk-captured `BLZLIR02` payload in `in_mem_lir` for zero-copy immediate `export_lto_all`
 /// consumption (spilling to `lent` only if the bounded 512 MiB slab is full) and records its
-/// precomputed key in `row_lir_keys`.
+/// precomputed key in `row_lir_keys`. Returns `Ok(true)` when the payload spilled to `lent`.
 #[expect(clippy::too_many_arguments, reason = "routes walk-captured BLZLIR02 payload into bounded RAM slab with spill-to-CAS")]
 fn retain_walk_built_lir<'a, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
@@ -4834,11 +4980,11 @@ fn retain_walk_built_lir<'a, D: blaze_core::Driver>(
     dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<(), CliError> {
+) -> Result<bool, CliError> {
     let Some(key) = precomputed_lir_key
         .or_else(|| compute_walk_built_lir_key(walk, row, content_key, ids, machine, producer_digest))
     else {
-        return Ok(());
+        return Ok(false);
     };
     set_row_lir_key(row_lir_keys, row, key);
     let is_toolchain = ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Toolchain);
@@ -4853,8 +4999,9 @@ fn retain_walk_built_lir<'a, D: blaze_core::Driver>(
             frame,
             heap,
         )?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Steps one walk row serially using [`Walk::begin_from_cached_edges`] for `O(deg)` cached
@@ -4872,7 +5019,7 @@ fn step_row_serial_with_edges<'a, M: blaze_ladder::body_ids::Make>(
     edge_cache: &WalkEdgeCache<'_>,
     most: usize,
     scratch: &mut Scratch<'a>,
-    made_buf: &mut AVec<'a, u8>,
+    made_buf: &mut AVec<'_, u8>,
 ) -> Result<(Stepped, bool), blaze_ladder::body_ids::WalkError<M::Error>> {
     made_buf.clear();
     let hits_before = walk.edge_cache_hits();
@@ -4911,6 +5058,57 @@ fn step_row_serial_with_edges<'a, M: blaze_ladder::body_ids::Make>(
     Ok((one.stepped, false))
 }
 
+/// Bounded periodic CAS flusher for `walk_remaining_parallel` (Rules 3, 18).
+///
+/// Tracks staged `CodeRecord` and spilled `BLZLIR02` puts in `unflushed_puts` and commits `Lent`
+/// every `batch` puts (and on walk exit). Committing `Lent` on the coordinator thread is safe
+/// while parallel workers hold `StoreSnapshot`: `Snapshot` owns cloned `Arc`-backed segment
+/// mappings and `ArenaView`s, while `Lent::commit` appends immutable segments and keeps any
+/// lent arena alive.
+struct ExportPutFlusher {
+    batch: usize,
+    unflushed_puts: usize,
+}
+
+impl ExportPutFlusher {
+    const fn new(batch: usize) -> Self {
+        Self { batch: if batch == 0 { 1 } else { batch }, unflushed_puts: 0 }
+    }
+
+    /// Records `added` newly staged puts and commits `lent` once `unflushed_puts >= self.batch`.
+    /// Returns `Ok(true)` when a `lent.commit()` was performed, `Ok(false)` otherwise.
+    fn record_and_maybe_flush<D: blaze_core::Driver>(
+        &mut self,
+        added: usize,
+        lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    ) -> Result<bool, blaze_cas::plain::LentError> {
+        self.unflushed_puts = self.unflushed_puts.saturating_add(added);
+        if self.unflushed_puts < self.batch {
+            return Ok(false);
+        }
+        self.flush(lent)
+    }
+
+    /// Commits any staged puts in `lent` when `unflushed_puts > 0` and resets `unflushed_puts`.
+    /// Returns `Ok(true)` when a `lent.commit()` was performed, `Ok(false)` otherwise.
+    fn flush<D: blaze_core::Driver>(
+        &mut self,
+        lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    ) -> Result<bool, blaze_cas::plain::LentError> {
+        if self.unflushed_puts == 0 {
+            return Ok(false);
+        }
+        let committed = if lent.needs_commit() {
+            lent.commit()?;
+            true
+        } else {
+            false
+        };
+        self.unflushed_puts = 0;
+        Ok(committed)
+    }
+}
+
 /// Finishes walking the remaining rows of `walk` (`*next_row..`) using `worker_count` parallel
 /// codegen workers on `cx.scope()`, delegating scheduling, epoch budgets, panic isolation, and
 /// live per-item progress to [`crate::parallel_walk::run_native_walk`] (Rule 30).
@@ -4946,7 +5144,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
     verified: &mut crate::test_cache::VerifiedCache,
     edge_recorder: &mut WalkEdgeRecorder<'a>,
     scratch: &mut Scratch<'a>,
-    outcomes: &mut AVec<'a, RowOutcome<'a>>,
+    outcomes: &mut AVec<'a, RowOutcome>,
     compiled: &mut usize,
     cached: &mut usize,
     unkeyed: &mut usize,
@@ -4955,8 +5153,8 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
     lto_lir_capture: Option<(ExportLtoMachine, [u8; 32], EmitMode)>,
     watch: &dyn blaze_screen::Watch,
     bin_label: &str,
+    row_scratch: &mut Frame,
     frame: &'f Frame,
-    alloc: Alloc<'a>,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
     let lto_lir_mode = lto_lir_capture.map(|(m, _, mode)| (m, mode));
@@ -5002,19 +5200,65 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
         verified: &'h mut crate::test_cache::VerifiedCache,
         edge_recorder: &'h mut WalkEdgeRecorder<'a>,
         scratch: &'h mut Scratch<'a>,
-        made_buf: AVec<'a, u8>,
-        outcomes: &'h mut AVec<'a, RowOutcome<'a>>,
-        par_outcomes: AVec<'a, Option<RowOutcome<'a>>>,
-        pending_rows: AVec<'a, Option<blaze_ladder::body_ids::Pending>>,
+        made_buf: AVec<'static, u8>,
+        outcomes: &'h mut AVec<'a, RowOutcome>,
+        par_outcomes: AVec<'static, Option<RowOutcome>>,
+        pending_rows: AVec<'static, Option<blaze_ladder::body_ids::Pending>>,
         compiled: &'h mut usize,
         cached: &'h mut usize,
         unkeyed: &'h mut usize,
         stubs: &'h mut usize,
         top_stats: Option<&'h mut CompileTopStats>,
         lto_lir_capture: Option<(ExportLtoMachine, [u8; 32], EmitMode)>,
+        put_flusher: ExportPutFlusher,
+        store_failed: bool,
+        row_scratch: &'h mut Frame,
         frame: &'f Frame,
-        alloc: Alloc<'a>,
         heap: &'static blaze_own::Heap,
+    }
+
+    impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, '_, D> {
+        fn record_staged_puts(&mut self, added: usize) -> Result<(), CliError> {
+            match self.put_flusher.record_and_maybe_flush(added, self.lent) {
+                Ok(committed) => {
+                    if committed {
+                        self.codes.commits = self.codes.commits.saturating_add(1);
+                    }
+                    Ok(())
+                }
+                Err(why) => {
+                    self.store_failed = true;
+                    Err(box_err(
+                        ExportCliError::KeepRoots {
+                            class: "periodic export walk store commit",
+                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                        },
+                        self.heap,
+                    ))
+                }
+            }
+        }
+
+        fn flush_staged_puts(&mut self) -> Result<(), CliError> {
+            match self.put_flusher.flush(self.lent) {
+                Ok(committed) => {
+                    if committed {
+                        self.codes.commits = self.codes.commits.saturating_add(1);
+                    }
+                    Ok(())
+                }
+                Err(why) => {
+                    self.store_failed = true;
+                    Err(box_err(
+                        ExportCliError::KeepRoots {
+                            class: "export walk closing store commit",
+                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                        },
+                        self.heap,
+                    ))
+                }
+            }
+        }
     }
 
     impl<D: blaze_core::Driver> crate::parallel_walk::NativeWalkHost<crate::run_ids::Runnable, crate::engine_body_record::WorkerTypedBatch>
@@ -5098,8 +5342,8 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                         was_edge_hit,
                         verified_closed,
                         self.ids,
+                        self.row_scratch,
                         self.frame,
-                        self.alloc,
                         self.heap,
                     )?;
                     self.outcomes.push(outcome);
@@ -5138,7 +5382,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                         key,
                         self.ids,
                         self.builder,
-                        self.alloc,
+                        self.row_scratch,
                     );
                     self.edge_recorder.record_row(
                         self.walk,
@@ -5147,15 +5391,16 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                         false,
                         is_closed,
                         self.ids,
+                        self.row_scratch,
                         self.frame,
-                        self.alloc,
                         self.heap,
                     )?;
+                    let mut staged_puts = 1usize;
                     if let (Some((machine, producer_digest, _)), Some(lir)) = (
                         self.lto_lir_capture,
                         self.unified.take_captured_lir().or_else(|| self.maker.take_captured_lir()),
                     ) {
-                        retain_walk_built_lir(
+                        let spilled_lir = match retain_walk_built_lir(
                             self.lent,
                             self.in_mem_lir,
                             self.row_lir_keys,
@@ -5171,8 +5416,18 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                             self.dep_typed_toolchain,
                             self.frame,
                             self.heap,
-                        )?;
+                        ) {
+                            Ok(spilled) => spilled,
+                            Err(err) => {
+                                self.store_failed = true;
+                                return Err(err);
+                            }
+                        };
+                        if spilled_lir {
+                            staged_puts += 1;
+                        }
                     }
+                    self.record_staged_puts(staged_puts)?;
                     if let Some(top) = self.top_stats.as_deref_mut()
                         && let Some(sizes) = self.maker.take_last_make()
                     {
@@ -5202,13 +5457,20 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                     }
                 }
                 Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
-                    let msg = bstd::mem::format_in!(self.frame, "blaze build: called unbuilt function: {why}");
-                    let stub_bytes = make_unbuilt_stub_record(symbol, msg.as_str(), self.frame, self.alloc, self.heap)
-                        .map_err(|e| box_err(e, self.heap))?;
+                    let stub_bytes = make_unbuilt_stub_record(
+                        symbol,
+                        format_args!("blaze build: called unbuilt function: {why}"),
+                        self.row_scratch,
+                        self.heap,
+                    )
+                    .map_err(|e| box_err(e, self.heap))?;
                     *self.stubs += 1;
                     self.outcomes.push(RowOutcome::UnbuiltStub(stub_bytes));
                 }
                 Err(why) => {
+                    if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
+                        self.store_failed = true;
+                    }
                     return Err(box_err(
                         ExportCliError::Walk {
                             symbol: symbol.0,
@@ -5296,8 +5558,8 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                                 was_edge_hit,
                                 None,
                                 self.ids,
+                                self.row_scratch,
                                 self.frame,
-                                self.alloc,
                                 self.heap,
                             )?;
                             if let Some(slot) = self.par_outcomes.get_mut(rel) {
@@ -5317,7 +5579,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                                 key,
                                 self.ids,
                                 self.builder,
-                                self.alloc,
+                                self.row_scratch,
                             );
                             self.edge_recorder.record_row(
                                 self.walk,
@@ -5326,8 +5588,8 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                                 false,
                                 is_closed,
                                 self.ids,
+                                self.row_scratch,
                                 self.frame,
-                                self.alloc,
                                 self.heap,
                             )?;
                             let outcome = if is_stub {
@@ -5338,6 +5600,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                             if let Some(slot) = self.par_outcomes.get_mut(rel) {
                                 *slot = Some(outcome);
                             }
+                            self.record_staged_puts(1)?;
                         }
                         Stepped::Unkeyed(_) => {
                             *self.unkeyed += 1;
@@ -5393,22 +5656,31 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                     Ok(crate::parallel_walk::NativeBegin::Dispatch(job))
                 }
                 Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
-                    let msg = bstd::mem::format_in!(self.frame, "blaze build: called unbuilt function: {why}");
-                    let stub_bytes = make_unbuilt_stub_record(symbol, msg.as_str(), self.frame, self.alloc, self.heap)
-                        .map_err(|e| box_err(e, self.heap))?;
+                    let stub_bytes = make_unbuilt_stub_record(
+                        symbol,
+                        format_args!("blaze build: called unbuilt function: {why}"),
+                        self.row_scratch,
+                        self.heap,
+                    )
+                    .map_err(|e| box_err(e, self.heap))?;
                     *self.stubs += 1;
                     if let Some(slot) = self.par_outcomes.get_mut(rel) {
                         *slot = Some(RowOutcome::UnbuiltStub(stub_bytes));
                     }
                     Ok(crate::parallel_walk::NativeBegin::Done)
                 }
-                Err(why) => Err(box_err(
-                    ExportCliError::Walk {
-                        symbol: symbol.0,
-                        shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                    },
-                    self.heap,
-                )),
+                Err(why) => {
+                    if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
+                        self.store_failed = true;
+                    }
+                    Err(box_err(
+                        ExportCliError::Walk {
+                            symbol: symbol.0,
+                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                        },
+                        self.heap,
+                    ))
+                }
             }
         }
 
@@ -5446,17 +5718,20 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
             let kind = self.walk.kind(row);
             match done.result {
                 Ok(crate::parallel_walk::NativeWorkerSuccess::VerifiedHit { key, under }) => {
-                    let entry_bytes = blaze_ladder::code_records::CodeStore::get(self.codes, under)
-                        .map_err(|why| {
-                            box_err(
+                    let entry_bytes = match blaze_ladder::code_records::CodeStore::get(self.codes, under) {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => return Err(box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, self.heap)),
+                        Err(why) => {
+                            self.store_failed = true;
+                            return Err(box_err(
                                 ExportCliError::Store {
                                     symbol: symbol.0,
                                     shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
                                 },
                                 self.heap,
-                            )
-                        })?
-                        .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, self.heap))?;
+                            ));
+                        }
+                    };
                     let is_closed = record_verified_any(
                         self.verified,
                         key,
@@ -5478,33 +5753,34 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                     let accept_lir_stubs = matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
                     let mut store = LirOnlyCodeStore::new(self.codes, accept_lir_stubs);
                     let mut cached_only = CachedOnlyVerifyMaker { verified: self.verified };
-                    let begun = self
-                        .walk
-                        .begin(
-                            row,
-                            self.ids,
-                            &mut store,
-                            self.builder,
-                            &self.builder.producer,
-                            &mut cached_only,
-                            &body_ids::EntryForm,
-                            MOST_WALKED,
-                            self.scratch,
-                        )
-                        .map(|b| match b {
-                            blaze_ladder::body_ids::Begun::Stepped(one) => Ok(one.stepped),
-                            blaze_ladder::body_ids::Begun::Make(_) => Err(()),
-                        })
-                        .map_err(|why| {
-                            box_err(
+                    let begun_res = self.walk.begin(
+                        row,
+                        self.ids,
+                        &mut store,
+                        self.builder,
+                        &self.builder.producer,
+                        &mut cached_only,
+                        &body_ids::EntryForm,
+                        MOST_WALKED,
+                        self.scratch,
+                    );
+                    drop(store);
+                    let begun = match begun_res {
+                        Ok(blaze_ladder::body_ids::Begun::Stepped(one)) => Ok(one.stepped),
+                        Ok(blaze_ladder::body_ids::Begun::Make(_)) => Err(()),
+                        Err(why) => {
+                            if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
+                                self.store_failed = true;
+                            }
+                            return Err(box_err(
                                 ExportCliError::Walk {
                                     symbol: symbol.0,
                                     shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
                                 },
                                 self.heap,
-                            )
-                        })?;
-                    drop(store);
+                            ));
+                        }
+                    };
                     match begun {
                         Ok(Stepped::Found(found_key)) => {
                             *self.cached += 1;
@@ -5515,8 +5791,8 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                                 false,
                                 Some(is_closed),
                                 self.ids,
+                                self.row_scratch,
                                 self.frame,
-                                self.alloc,
                                 self.heap,
                             )?;
                             if let Some(slot) = self.par_outcomes.get_mut(rel) {
@@ -5556,28 +5832,31 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                     let instance_key = pend.key();
                     let accept_lir_stubs = matches!(self.lto_lir_capture, Some((_, _, EmitMode::LirOnly)));
                     let mut store = LirOnlyCodeStore::new(self.codes, accept_lir_stubs);
-                    let stepped = self
-                        .walk
-                        .finish::<RunError>(
-                            pend,
-                            entry_bytes.as_slice(),
-                            self.ids,
-                            &mut store,
-                            &body_ids::EntryForm,
-                            MOST_WALKED,
-                            self.scratch,
-                        )
-                        .map(|one| one.stepped)
-                        .map_err(|why| {
-                            box_err(
+                    let finish_res = self.walk.finish::<RunError>(
+                        pend,
+                        entry_bytes.as_slice(),
+                        self.ids,
+                        &mut store,
+                        &body_ids::EntryForm,
+                        MOST_WALKED,
+                        self.scratch,
+                    );
+                    drop(store);
+                    let stepped = match finish_res {
+                        Ok(one) => one.stepped,
+                        Err(why) => {
+                            if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
+                                self.store_failed = true;
+                            }
+                            return Err(box_err(
                                 ExportCliError::Walk {
                                     symbol: symbol.0,
                                     shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
                                 },
                                 self.heap,
-                            )
-                        })?;
-                    drop(store);
+                            ));
+                        }
+                    };
                     let outcome = match stepped {
                         Stepped::Found(key) => {
                             *self.cached += 1;
@@ -5588,8 +5867,8 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                                 false,
                                 None,
                                 self.ids,
+                                self.row_scratch,
                                 self.frame,
-                                self.alloc,
                                 self.heap,
                             )?;
                             found_outcome(self.codes, key)
@@ -5616,7 +5895,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                                     key,
                                     self.ids,
                                     self.builder,
-                                    self.alloc,
+                                    self.row_scratch,
                                 )
                             };
                             self.edge_recorder.record_row(
@@ -5626,14 +5905,15 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                                 false,
                                 is_closed,
                                 self.ids,
+                                self.row_scratch,
                                 self.frame,
-                                self.alloc,
                                 self.heap,
                             )?;
+                            let mut staged_puts = 1usize;
                             if let (Some((machine, producer_digest, _)), Some(lir_vec)) =
                                 (self.lto_lir_capture, done.lir_bytes)
                             {
-                                retain_walk_built_lir(
+                                let spilled_lir = match retain_walk_built_lir(
                                     self.lent,
                                     self.in_mem_lir,
                                     self.row_lir_keys,
@@ -5649,8 +5929,18 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                                     self.dep_typed_toolchain,
                                     self.frame,
                                     self.heap,
-                                )?;
+                                ) {
+                                    Ok(spilled) => spilled,
+                                    Err(err) => {
+                                        self.store_failed = true;
+                                        return Err(err);
+                                    }
+                                };
+                                if spilled_lir {
+                                    staged_puts += 1;
+                                }
                             }
+                            self.record_staged_puts(staged_puts)?;
                             if is_stub {
                                 RowOutcome::LirStubKeyed(key)
                             } else {
@@ -5676,9 +5966,13 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                     if row >= self.root_count && kind == RowKind::Instance =>
                 {
                     let _ = self.walk.abandon::<RunError>(pend);
-                    let msg = bstd::mem::format_in!(self.frame, "blaze build: called unbuilt function: {}", why_str.as_str());
-                    let stub_bytes = make_unbuilt_stub_record(symbol, msg.as_str(), self.frame, self.alloc, self.heap)
-                        .map_err(|e| box_err(e, self.heap))?;
+                    let stub_bytes = make_unbuilt_stub_record(
+                        symbol,
+                        format_args!("blaze build: called unbuilt function: {}", why_str.as_str()),
+                        self.row_scratch,
+                        self.heap,
+                    )
+                    .map_err(|e| box_err(e, self.heap))?;
                     *self.stubs += 1;
                     if let Some(slot) = self.par_outcomes.get_mut(rel) {
                         *slot = Some(RowOutcome::UnbuiltStub(stub_bytes));
@@ -5747,22 +6041,24 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
         verified,
         edge_recorder,
         scratch,
-        made_buf: Vec::new_in(alloc),
+        made_buf: Vec::new_in(heap.alloc()),
         outcomes,
-        par_outcomes: Vec::new_in(alloc),
-        pending_rows: Vec::new_in(alloc),
+        par_outcomes: Vec::new_in(heap.alloc()),
+        pending_rows: Vec::new_in(heap.alloc()),
         compiled,
         cached,
         unkeyed,
         stubs,
         top_stats,
         lto_lir_capture,
+        put_flusher: ExportPutFlusher::new(EXPORT_PUT_FLUSH_BATCH),
+        store_failed: false,
+        row_scratch,
         frame,
-        alloc,
         heap,
     };
 
-    crate::parallel_walk::run_native_walk(
+    let walk_res = crate::parallel_walk::run_native_walk(
         cx,
         clock,
         &factory,
@@ -5777,9 +6073,20 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
             bin: bin_label,
         },
         &mut host,
-        alloc,
+        heap.alloc(),
         heap,
-    )?;
+    );
+    match walk_res {
+        Ok(()) => {
+            host.flush_staged_puts()?;
+        }
+        Err(walk_err) => {
+            if !host.store_failed {
+                host.flush_staged_puts()?;
+            }
+            return Err(walk_err);
+        }
+    }
 
     host.unified.merge_stats(factory.unified_stats());
     factory.drain_hit_program_bzir(host.dep_typed_program);
@@ -6058,6 +6365,1725 @@ fn print_jit_summary(
     Ok(())
 }
 
+/// Accumulated row counts produced during the reachability walk phases of `export_program`.
+#[derive(Default)]
+struct ExportWalkCounts {
+    compiled: usize,
+    cached: usize,
+    unkeyed: usize,
+    stubs: usize,
+}
+
+/// Outputs of whole-program all-crate ThinLTO + post-LTO extra walk ([`run_export_lto_phase`]).
+struct ExportLtoPhaseOut {
+    lto_times: ExportLtoTimes,
+    lto_bodies: usize,
+    lto_inlined: usize,
+    lto_hot_symbols: AVec<'static, CodeSymbol>,
+    lto_profile_digest: [u8; 32],
+    lto_touched_keys: blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>,
+    lto_touched_toolchain_any: bool,
+    persisted_inmem_lir: usize,
+    extra_walked: bool,
+    unified_stats: crate::run_parent::UnifiedFastPathStats,
+}
+
+/// Assembled `ProgramIn` slices produced by [`assemble_export_rows`].
+struct AssembledProgram<'p> {
+    functions: AVec<'static, Function<'p>>,
+    symbol_names: AVec<'static, (CodeSymbol, &'p str)>,
+    data: AVec<'static, Data<'p>>,
+    tls_count: usize,
+    tls_runtime: Option<TlsRuntime>,
+}
+
+/// Linked native executable bytes, optional `.blaze-slots` sidecar bytes, and telemetry from
+/// [`link_export_program`].
+struct LinkedExport {
+    exe_bytes: AVec<'static, u8>,
+    slot_path: Option<AString<'static>>,
+    next_slot_table_bytes: Option<AVec<'static, u8>>,
+    skip_exe_write: bool,
+    exported: Exported,
+    link_times: ExportLinkTimes,
+    delta_report: DeltaLinkReport,
+}
+
+/// Phase 1 of `export_program`: runs the initial serial-to-parallel whole-program reachability
+/// walk, flushes buffered dep/toolchain `Typed` and `BZIR01` records, and persists the walk's
+/// verified cache, `BLZCEG01` call-graph edges, and closing roots checkpoint before LTO runs.
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "export walk phase borrows command-scoped build tables directly without self-referential wrappers")]
+fn run_export_walk_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
+    cx: &Cx,
+    clock: &bstd::clock::Clock,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    crates: run_names::RunCrates<'_>,
+    sync_typed_export: crate::engine_body_record::SyncTypedFrom<'_>,
+    dep_bzir_pool: &DepBodyIrPool,
+    shared_front: &SharedLazyFrontHandle,
+    maker_procs: &dyn crate::job_texts::ProcsByNeed<'p>,
+    list: &blaze_world::crate_list::CrateList<'_>,
+    ids: &crate::run_ids::RunIds<'_>,
+    builder: &blaze_ladder::code_records::Builder,
+    maker_entry: Option<ItemKey>,
+    maker_start: blaze_ladder::run::special::MakerStart,
+    export_workers: usize,
+    root_count: usize,
+    build_shape: blaze_ids::ContentId,
+    today: &crate::start_list::Today,
+    closed_crates_digest: [u8; 32],
+    export_verified_id: blaze_ids::ContentId,
+    lto_producer_digest: [u8; 32],
+    walk_lto_capture: Option<(ExportLtoMachine, [u8; 32], EmitMode)>,
+    walk: &mut Walk<'a>,
+    next_row: &mut usize,
+    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    codes: &mut HomeCodeStore<'_, D>,
+    in_mem_lir: &mut InMemLirSlab,
+    row_lir_keys: &mut Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
+    pending_typed_batches: &mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
+    pending_body_ir_puts: &mut Vec<crate::parallel_walk::NativeDepBodyIr, SharedAlloc<'static>>,
+    dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
+    dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
+    maker: &mut Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    unified: &mut ExportUnifiedState<'uh, 'n>,
+    verified: &mut crate::test_cache::VerifiedCache,
+    edge_recorder: &mut WalkEdgeRecorder<'a>,
+    scratch: &mut Scratch<'a>,
+    outcomes: &mut AVec<'a, RowOutcome>,
+    counts: &mut ExportWalkCounts,
+    mut top_stats: Option<&mut CompileTopStats>,
+    phases: &Phases,
+    watch: &dyn blaze_screen::Watch,
+    bin_label: &str,
+    row_scratch: &mut Frame,
+    frame: &'f Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<u64, CliError> {
+    let mut serial_made_buf: AVec<'_, u8> = Vec::new_in(heap.alloc());
+    let walk_began = phases.now();
+    let mut uncached_verifies = 0usize;
+    report_build_activity(watch, "compiling", bin_label, Some((0, walk.len())), 1, "lowering", 0);
+    {
+        let _walk_span = cx.span("export: walk reachable functions");
+        while *next_row < walk.len() {
+            if export_workers >= 1 && counts.compiled.saturating_add(uncached_verifies) >= EXPORT_PAR_MIN_MISSES {
+                walk_remaining_parallel(
+                    cx,
+                    clock,
+                    root,
+                    crates,
+                    sync_typed_export,
+                    dep_bzir_pool,
+                    shared_front,
+                    maker_procs,
+                    list,
+                    ids,
+                    builder,
+                    maker_entry,
+                    maker_start,
+                    export_workers,
+                    root_count,
+                    walk,
+                    next_row,
+                    lent,
+                    codes,
+                    in_mem_lir,
+                    row_lir_keys,
+                    pending_typed_batches,
+                    pending_body_ir_puts,
+                    dep_typed_program,
+                    dep_typed_toolchain,
+                    maker,
+                    unified,
+                    verified,
+                    edge_recorder,
+                    scratch,
+                    outcomes,
+                    &mut counts.compiled,
+                    &mut counts.cached,
+                    &mut counts.unkeyed,
+                    &mut counts.stubs,
+                    top_stats.as_deref_mut(),
+                    walk_lto_capture,
+                    watch,
+                    bin_label,
+                    row_scratch,
+                    frame,
+                    heap,
+                )?;
+                break;
+            }
+            if *next_row == 0 || (*next_row).is_multiple_of(16) {
+                let elapsed_ms = phases.since(walk_began) / 1_000_000;
+                report_build_activity(watch, "compiling", bin_label, Some((*next_row, walk.len())), 1, "lowering", elapsed_ms);
+            }
+            let row = *next_row;
+            *next_row += 1;
+            let tabled = walk.tabled(row);
+            let symbol = walk.symbol(row);
+            let kind = walk.kind(row);
+            let proof = ids.runnable(tabled).map_err(|why| {
+                let krate = crate_of_item(list, tabled, heap.alloc());
+                box_err(
+                    ExportCliError::NotChecked {
+                        krate,
+                        function: tabled,
+                        symbol: symbol.0,
+                        row,
+                        reached: walk.len(),
+                        compiled: counts.compiled,
+                        cached: counts.cached,
+                        why,
+                    },
+                    heap,
+                )
+            })?;
+            let enclosers = crate::test_drive::suite_cache::local_enclosers_of(walk, row, tabled);
+            let mut verify_maker = LazyVerifyMaker {
+                maker: &mut *maker,
+                shared: shared_front,
+                enclosers: &enclosers,
+                ids,
+                verified: &mut *verified,
+                unified: Some(&mut *unified),
+                prepared: false,
+                uncached_verifies: 0,
+                last_verified_closed: None,
+            };
+            let accept_lir_stubs = matches!(walk_lto_capture, Some((_, _, EmitMode::LirOnly)));
+            let mut store = LirOnlyCodeStore::new(&mut *codes, accept_lir_stubs);
+            let step = step_row_serial_with_edges(
+                walk,
+                row,
+                ids,
+                &mut store,
+                builder,
+                &mut verify_maker,
+                &proof,
+                &edge_recorder.prev,
+                MOST_WALKED,
+                scratch,
+                &mut serial_made_buf,
+            );
+            uncached_verifies = uncached_verifies.saturating_add(verify_maker.uncached_verifies);
+            let verified_closed = verify_maker.last_verified_closed;
+            drop(verify_maker);
+            drop(store);
+            match step {
+                Ok((Stepped::Found(key), was_edge_hit)) => {
+                    counts.cached += 1;
+                    let outcome = if was_edge_hit {
+                        RowOutcome::Keyed(key)
+                    } else {
+                        found_outcome(codes, key)
+                    };
+                    edge_recorder.record_row(
+                        walk,
+                        row,
+                        key,
+                        was_edge_hit,
+                        verified_closed,
+                        ids,
+                        row_scratch,
+                        frame,
+                        heap,
+                    )?;
+                    outcomes.push(outcome);
+                }
+                Ok((Stepped::Made(key), _)) => {
+                    counts.compiled += 1;
+                    if let Some(hit_key) = unified.take_hit_program_bzir() {
+                        dep_typed_program.push(hit_key);
+                    }
+                    if kind == RowKind::Instance
+                        && let Some((ir_key, class)) = ids.lookup().dep_body_ir_key(tabled)
+                    {
+                        if crates.snapshot().get(blaze_drive::Key(ir_key.0)).ok().flatten().is_some() {
+                            if matches!(class, blaze_ladder::code_records::CodeClass::Program) {
+                                dep_typed_program.push(ir_key);
+                            }
+                        } else if dep_bzir_pool.try_claim(tabled)
+                            && let Some(bytes) = maker.encode_bzir01_in(tabled, heap.shared())
+                        {
+                            dep_bzir_pool.insert_bytes(tabled, bytes.as_slice());
+                            pending_body_ir_puts.push(crate::parallel_walk::NativeDepBodyIr {
+                                key: ir_key,
+                                class,
+                                bytes,
+                            });
+                        }
+                    }
+                    let made_bytes = serial_made_buf.as_slice();
+                    let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
+                    let is_closed = record_verified_made(verified, symbol, tabled, walk.name(row), made_bytes, key, ids, builder, row_scratch);
+                    edge_recorder.record_row(
+                        walk,
+                        row,
+                        key,
+                        false,
+                        is_closed,
+                        ids,
+                        row_scratch,
+                        frame,
+                        heap,
+                    )?;
+                    if let (Some((machine, producer_digest, _)), Some(lir)) = (
+                        walk_lto_capture,
+                        unified.take_captured_lir().or_else(|| maker.take_captured_lir()),
+                    ) {
+                        let _ = retain_walk_built_lir(
+                            lent,
+                            in_mem_lir,
+                            row_lir_keys,
+                            walk,
+                            row,
+                            key,
+                            None,
+                            lir,
+                            ids,
+                            machine,
+                            producer_digest,
+                            dep_typed_program,
+                            dep_typed_toolchain,
+                            frame,
+                            heap,
+                        )?;
+                    }
+                    if let Some(top) = top_stats.as_deref_mut()
+                        && let Some(sizes) = maker.take_last_make()
+                    {
+                        top.record_sizes(&sizes);
+                    }
+                    if is_stub {
+                        outcomes.push(RowOutcome::LirStubKeyed(key));
+                    } else {
+                        outcomes.push(RowOutcome::Keyed(key));
+                    }
+                }
+                Ok((Stepped::Unkeyed(_), _)) => {
+                    counts.unkeyed += 1;
+                    if let Some(top) = top_stats.as_deref_mut()
+                        && let Some(sizes) = maker.take_last_make()
+                    {
+                        top.record_sizes(&sizes);
+                    }
+                    let made_bytes = serial_made_buf.as_slice();
+                    let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
+                    let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), heap.shared());
+                    copied.extend_from_slice(made_bytes);
+                    if is_stub {
+                        outcomes.push(RowOutcome::LirStub { stub: copied });
+                    } else {
+                        outcomes.push(RowOutcome::Unkeyed(copied));
+                    }
+                }
+                Err(why) if row >= root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
+                    let stub_bytes = make_unbuilt_stub_record(
+                        symbol,
+                        format_args!("blaze build: called unbuilt function: {why}"),
+                        row_scratch,
+                        heap,
+                    )
+                    .map_err(|e| box_err(e, heap))?;
+                    counts.stubs += 1;
+                    outcomes.push(RowOutcome::UnbuiltStub(stub_bytes));
+                }
+                Err(why) => {
+                    return Err(box_err(
+                        ExportCliError::Walk { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
+                        heap,
+                    ));
+                }
+            }
+        }
+    }
+    let walk_ns = phases.since(walk_began);
+    drop(serial_made_buf);
+
+    // Flush deduplicated dep/toolchain `Typed` and `BZIR01` records buffered during the parallel
+    // walk in one post-walk batch before committing roots.
+    flush_worker_typed_batches(
+        lent,
+        pending_typed_batches,
+        dep_typed_program,
+        dep_typed_toolchain,
+        frame,
+        heap,
+    )?;
+    flush_dep_body_ir_puts(
+        lent,
+        pending_body_ir_puts,
+        dep_typed_program,
+        dep_typed_toolchain,
+        frame,
+        heap,
+    )?;
+
+    // Commit and root all compiled `CodeRecord`s, persisted `BLZCEG01` walk edge caches, and
+    // dep/toolchain `Typed` batches BEFORE LTO or `blaze_export::export()` runs, so a
+    // downstream LTO/linker/output failure never discards compiled work, and unlent store arena
+    // chunks are freed before linking.
+    verified
+        .save_split(lent, export_verified_id, *today.certificate.bytes(), closed_crates_digest, heap.alloc())
+        .map_err(|why| {
+            box_err(
+                ExportCliError::KeepRoots { class: "verified cache", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+    edge_recorder.save_into(
+        lent,
+        build_shape,
+        *today.certificate.bytes(),
+        closed_crates_digest,
+        lto_producer_digest,
+        dep_typed_program,
+        frame,
+        heap,
+    )?;
+    checkpoint_export_roots(
+        lent,
+        today,
+        builder.toolchain,
+        codes,
+        &maker.typing().kept,
+        dep_typed_program.as_slice(),
+        dep_typed_toolchain.as_slice(),
+        &[],
+        frame,
+        heap,
+    )?;
+    Ok(walk_ns)
+}
+
+/// Phase 2 of `export_program`: runs whole-program all-crate ThinLTO + host-ISA SOTA emission,
+/// persists walk-built `BLZLIR02` payloads, walks any post-LTO newly discovered symbols, flushes
+/// pending dep/toolchain records, and releases walk-only buffers before assembly/linking.
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "export LTO phase borrows command-scoped build tables and consumes walk-only state before assembly")]
+fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
+    cx: &Cx,
+    workers: core::num::NonZeroU32,
+    clock: &bstd::clock::Clock,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    crates: run_names::RunCrates<'_>,
+    sync_typed: crate::engine_body_record::SyncTypedFrom<'_>,
+    dep_bzir_pool: &DepBodyIrPool,
+    shared_front: &SharedLazyFrontHandle,
+    records: &'n blaze_ladder::front2::source::Records<'n>,
+    maker_procs: &dyn crate::job_texts::ProcsByNeed<'p>,
+    list: &blaze_world::crate_list::CrateList<'_>,
+    ids: &crate::run_ids::RunIds<'_>,
+    builder: &blaze_ladder::code_records::Builder,
+    isa: blaze_emit::Isa,
+    maker_entry: Option<ItemKey>,
+    maker_start: blaze_ladder::run::special::MakerStart,
+    roots_entry: CodeSymbol,
+    export_workers: usize,
+    root_count: usize,
+    build_shape: blaze_ids::ContentId,
+    today: &crate::start_list::Today,
+    closed_crates_digest: [u8; 32],
+    lto_producer_digest: [u8; 32],
+    lto_began: bstd::clock::Instant,
+    walk: &mut Walk<'a>,
+    next_row: &mut usize,
+    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    codes: &mut HomeCodeStore<'_, D>,
+    in_mem_lir: InMemLirSlab,
+    row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>>,
+    persisted_pgo: Option<AVec<'_, u8>>,
+    mut pending_typed_batches: Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
+    mut pending_body_ir_puts: Vec<crate::parallel_walk::NativeDepBodyIr, SharedAlloc<'static>>,
+    dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
+    dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
+    maker: &mut Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    mut unified: ExportUnifiedState<'uh, 'n>,
+    mut verified: crate::test_cache::VerifiedCache,
+    mut edge_recorder: WalkEdgeRecorder<'a>,
+    mut scratch: Scratch<'a>,
+    mut row_scratch: Frame,
+    outcomes: &mut AVec<'a, RowOutcome>,
+    counts: &mut ExportWalkCounts,
+    top_stats: Option<&mut CompileTopStats>,
+    phases: &Phases,
+    watch: &(dyn blaze_screen::Watch + Sync),
+    bin_label: &str,
+    frame: &'f Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<ExportLtoPhaseOut, CliError> {
+    // Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA SOTA emission across
+    // `Workspace`, `Locked` third-party dependencies, and `Toolchain` (`core`/`alloc`/`std`)
+    // (cached in `Namespace::LOCAL` under Merkle SCC keys `BLZOLT01`, never polluting portable
+    // `HomeCodeStore`).
+    watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Lto));
+    report_build_activity(
+        watch,
+        "lto",
+        bin_label,
+        Some((0, outcomes.len())),
+        export_workers.max(1),
+        "thin-lto",
+        0,
+    );
+    enum DirectCallSource<'r> {
+        Record(&'r [u8]),
+        LirStub(&'r [u8]),
+    }
+    let mut eligible_rows: AVec<'_, usize> = Vec::with_capacity_in(outcomes.len(), heap.alloc());
+    let mut row_call_sources: AVec<'_, Option<DirectCallSource<'_>>> = Vec::with_capacity_in(outcomes.len(), heap.alloc());
+    for (row, outcome) in outcomes.iter().enumerate() {
+        let call_src = if walk.kind(row) == RowKind::Instance && !matches!(outcome, RowOutcome::UnbuiltStub(_)) {
+            eligible_rows.push(row);
+            match outcome {
+                RowOutcome::Keyed(key) => entry_of(&*codes, *key)
+                    .ok()
+                    .flatten()
+                    .and_then(|e| {
+                        if e.starts_with(LIR_STUB_MAGIC) {
+                            Some(DirectCallSource::LirStub(e))
+                        } else {
+                            statics::entry_record(e).ok().map(DirectCallSource::Record)
+                        }
+                    }),
+                RowOutcome::Unkeyed(bytes) => statics::entry_record(bytes.as_slice())
+                    .ok()
+                    .map(DirectCallSource::Record),
+                RowOutcome::LirStub { stub, .. } => Some(DirectCallSource::LirStub(stub.as_slice())),
+                RowOutcome::LirStubKeyed(key) => entry_of(&*codes, *key)
+                    .ok()
+                    .flatten()
+                    .map(DirectCallSource::LirStub),
+                RowOutcome::Lto { record, .. } => Some(DirectCallSource::Record(record.as_slice())),
+                RowOutcome::LtoCached(_) | RowOutcome::UnbuiltStub(_) => None,
+            }
+        } else {
+            None
+        };
+        row_call_sources.push(call_src);
+    }
+    let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa);
+    lto_opts.pgo_bytes = persisted_pgo.as_deref();
+    let lto_runner = CliLtoRunner { cx, workers };
+    let lto_progress = CliLtoProgress::new(
+        watch,
+        clock,
+        lto_began,
+        bin_label,
+        &*walk,
+        records,
+        export_workers.max(1),
+        heap.shared(),
+    );
+    let lto_cache = HomeLtoCache::new(
+        lent,
+        &*walk,
+        outcomes.as_slice(),
+        ids,
+        lto_producer_digest,
+        phases,
+        lto_began,
+        frame,
+        heap,
+        (!in_mem_lir.is_empty()).then_some(&in_mem_lir),
+        row_lir_keys.as_slice(),
+        Some(&lto_progress),
+    );
+    let lto_out = {
+        let _lto_span = cx.span("export: all-crate LTO");
+        let mut lir_builder = CliExportLirBuilder {
+            cx,
+            clock,
+            root,
+            crates,
+            sync_typed,
+            dep_bzir_pool,
+            shared_front,
+            records,
+            procs: maker_procs,
+            ids,
+            builder,
+            maker_entry,
+            maker_start,
+            worker_count: export_workers,
+            walk: &*walk,
+            maker: &mut *maker,
+            unified_stats: crate::run_parent::UnifiedFastPathStats::default(),
+            heap,
+        };
+        let row_sources_slice = row_call_sources.as_slice();
+        let arch = lto_opts.machine.arch;
+        let out = optimize_export_all_par_with_calls(
+            &*walk,
+            eligible_rows.as_slice(),
+            |row| ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Workspace),
+            |row| ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Toolchain),
+            |row| matches!(row_sources_slice.get(row), Some(Some(DirectCallSource::LirStub(_)))),
+            |row, node_by_sym, out| match row_sources_slice.get(row).and_then(Option::as_ref) {
+                Some(DirectCallSource::Record(rec_bytes)) => {
+                    extract_direct_calls(rec_bytes, arch, node_by_sym, out);
+                }
+                Some(DirectCallSource::LirStub(stub_bytes)) => {
+                    out.clear();
+                    if let Ok(view) = LirStubView::read(stub_bytes) {
+                        view.each_direct_call(|sym| {
+                            if let Some(&node_idx) = node_by_sym.get(&sym)
+                                && let Ok(node_u32) = u32::try_from(node_idx)
+                            {
+                                out.push(node_u32);
+                            }
+                        });
+                    }
+                }
+                None => out.clear(),
+            },
+            &mut lir_builder,
+            lto_opts,
+            heap.shared(),
+            heap.alloc(),
+            &lto_runner,
+            &lto_cache,
+        )
+        .map_err(|why| {
+            box_err(
+                ExportCliError::Lto { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+        unified.merge_stats(lir_builder.unified_stats);
+        out
+    };
+    drop(row_call_sources);
+    drop(eligible_rows);
+    drop(persisted_pgo);
+    if let Some(cache_err) = lto_cache.take_error() {
+        return Err(box_err(ExportCliError::Lto { shown: cache_err }, heap));
+    }
+    let (lto_touched_keys, lto_touched_toolchain) = lto_cache.into_touched_keys();
+    drop(lto_progress);
+    // Batch-persist walk-built `BLZLIR02` payloads in deterministic key order and reclaim slab
+    // memory before assemble/link (zero walk-time CAS stalls, zero cold LTO CAS reads).
+    let persisted_inmem_lir = in_mem_lir.drain_persist_into(
+        lent,
+        dep_typed_program,
+        dep_typed_toolchain,
+        frame,
+        heap,
+    )?;
+    drop(row_lir_keys);
+    let lto_touched_toolchain_any = !lto_touched_toolchain.is_empty();
+    dep_typed_toolchain.extend_from_slice(lto_touched_toolchain.as_slice());
+    let lto_times = lto_out.times;
+    let lto_bodies = lto_out.optimized_bodies;
+    let lto_inlined = lto_out.total_inlined;
+    let lto_hot_symbols = lto_out.hot_symbols;
+    let lto_profile_digest = lto_out.profile_digest;
+    let mut extra_roots: Vec<(Option<usize>, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
+        Vec::new_in(heap.shared());
+    for row_res in lto_out.rows {
+        match row_res {
+            LtoRowResult::Cached { row, cache_key, .. } => {
+                if let Some(slot) = outcomes.get_mut(row) {
+                    *slot = RowOutcome::LtoCached(blaze_cas::Key(blaze_ids::ContentId(cache_key)));
+                }
+            }
+            LtoRowResult::Inline(body) => {
+                if let Some(slot) = outcomes.get_mut(body.row) {
+                    *slot = RowOutcome::Lto {
+                        record: body.record,
+                        vtable_data: body.vtable_data,
+                    };
+                }
+                for (tabled, name_bytes) in body.extra_declared {
+                    extra_roots.push((None, tabled, name_bytes));
+                }
+            }
+        }
+    }
+    for (declarer_row, tabled, name_bytes) in lto_out.extra_walk_instances {
+        extra_roots.push((Some(declarer_row), tabled, name_bytes));
+    }
+    // LPT ordering for post-LTO discovered roots (largest generic instance name first,
+    // deterministic tie-break by `(tabled, name_bytes, declarer_row)`, Rule 25).
+    extra_roots.sort_unstable_by(|a, b| {
+        b.2.len()
+            .cmp(&a.2.len())
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.as_slice().cmp(b.2.as_slice()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (declarer_row, tabled, name_bytes) in extra_roots {
+        let reached = match declarer_row {
+            Some(parent) => walk.root_from::<RunError>(parent, (tabled, name_bytes.as_slice()), MOST_WALKED),
+            None => walk.root::<RunError>((tabled, name_bytes.as_slice()), MOST_WALKED),
+        };
+        reached.map_err(|why| {
+            box_err(
+                ExportCliError::Walk { symbol: roots_entry.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+    }
+    for item in lto_out.extra_walk_statics {
+        walk.root_static::<RunError>(item, MOST_WALKED).map_err(|why| {
+            box_err(
+                ExportCliError::Walk { symbol: roots_entry.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+    }
+    for item in lto_out.extra_walk_tls {
+        walk.root_thread_local::<RunError>(item, MOST_WALKED).map_err(|why| {
+            box_err(
+                ExportCliError::Walk { symbol: roots_entry.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+    }
+    maker.set_emit_mode(EmitMode::Full);
+    unified.set_emit_mode(EmitMode::Full, None);
+    let mut extra_walked = false;
+    if *next_row < walk.len() {
+        extra_walked = true;
+        let extra_workers = if walk.len().saturating_sub(*next_row) >= EXPORT_PAR_MIN_MISSES {
+            export_workers
+        } else {
+            0
+        };
+        let mut extra_in_mem_lir = InMemLirSlab::new_in(0, heap.shared());
+        let mut extra_row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>> = Vec::new_in(heap.shared());
+        walk_remaining_parallel(
+            cx,
+            clock,
+            root,
+            crates,
+            sync_typed,
+            dep_bzir_pool,
+            shared_front,
+            maker_procs,
+            list,
+            ids,
+            builder,
+            maker_entry,
+            maker_start,
+            extra_workers,
+            root_count,
+            walk,
+            next_row,
+            lent,
+            codes,
+            &mut extra_in_mem_lir,
+            &mut extra_row_lir_keys,
+            &mut pending_typed_batches,
+            &mut pending_body_ir_puts,
+            dep_typed_program,
+            dep_typed_toolchain,
+            maker,
+            &mut unified,
+            &mut verified,
+            &mut edge_recorder,
+            &mut scratch,
+            outcomes,
+            &mut counts.compiled,
+            &mut counts.cached,
+            &mut counts.unkeyed,
+            &mut counts.stubs,
+            top_stats,
+            None,
+            watch,
+            bin_label,
+            &mut row_scratch,
+            frame,
+            heap,
+        )?;
+        flush_worker_typed_batches(
+            lent,
+            &mut pending_typed_batches,
+            dep_typed_program,
+            dep_typed_toolchain,
+            frame,
+            heap,
+        )?;
+        flush_dep_body_ir_puts(
+            lent,
+            &mut pending_body_ir_puts,
+            dep_typed_program,
+            dep_typed_toolchain,
+            frame,
+            heap,
+        )?;
+        edge_recorder.save_into(
+            lent,
+            build_shape,
+            *today.certificate.bytes(),
+            closed_crates_digest,
+            lto_producer_digest,
+            dep_typed_program,
+            frame,
+            heap,
+        )?;
+    }
+    drop(edge_recorder);
+    drop(scratch);
+    drop(row_scratch);
+    drop(verified);
+    drop(pending_typed_batches);
+    drop(pending_body_ir_puts);
+    let unified_stats = unified.stats();
+    drop(unified);
+    Ok(ExportLtoPhaseOut {
+        lto_times,
+        lto_bodies,
+        lto_inlined,
+        lto_hot_symbols,
+        lto_profile_digest,
+        lto_touched_keys,
+        lto_touched_toolchain_any,
+        persisted_inmem_lir,
+        extra_walked,
+        unified_stats,
+    })
+}
+
+/// Detects whether any walked row or emitted code record references Rust thread-local storage and,
+/// when present, emits the `Special::Getter` and `Special::Ender` runtime records into `codes`.
+#[inline(never)]
+fn detect_and_emit_tls_specials<D: blaze_core::Driver>(
+    walk: &Walk<'_>,
+    outcomes: &[RowOutcome],
+    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    codes: &mut HomeCodeStore<'_, D>,
+    builder: &blaze_ladder::code_records::Builder,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<Option<(CodeKey, CodeKey)>, CliError> {
+    // Fast path: check `RowKind::ThreadLocal` across walked rows first (0 store reads!).
+    let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
+    let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
+    let mut has_tls = (0..outcomes.len()).any(|row| walk.kind(row) == RowKind::ThreadLocal);
+    if !has_tls {
+        for (row, outcome) in outcomes.iter().enumerate() {
+            if walk.kind(row) != RowKind::Instance {
+                continue;
+            }
+            let symbol = walk.symbol(row);
+            let rec_bytes = match outcome {
+                RowOutcome::Keyed(key) => {
+                    let entry_bytes = entry_of(&*codes, *key)
+                        .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
+                        .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
+                    statics::entry_record(entry_bytes)
+                        .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
+                }
+                RowOutcome::Unkeyed(bytes) => statics::entry_record(bytes.as_slice())
+                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?,
+                RowOutcome::LirStub { .. } | RowOutcome::LirStubKeyed(_) => {
+                    return Err(box_err(
+                        ExportCliError::Decode {
+                            symbol: symbol.0,
+                            what: "unemitted LIR-only walk stub",
+                            shown: owned_str("BLZLRS01 stub remained after all-crate LTO", heap.alloc()),
+                        },
+                        heap,
+                    ));
+                }
+                RowOutcome::Lto { record, .. } => record.as_slice(),
+                RowOutcome::LtoCached(cas_key) => {
+                    let rec = lent
+                        .get(cas_key)
+                        .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
+                        .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
+                    let hdr = decode_lto_scc_header(rec.bytes)
+                        .ok_or_else(|| box_err(ExportCliError::Decode { symbol: symbol.0, what: "BLZOLT01 header", shown: owned_str("corrupt BLZOLT01 record", heap.alloc()) }, heap))?;
+                    hdr.record
+                }
+                RowOutcome::UnbuiltStub(bytes) => bytes.as_slice(),
+            };
+            let view = CodeView::read(rec_bytes)
+                .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+            if code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
+                has_tls = true;
+                break;
+            }
+        }
+    }
+
+    // Emit TLS getter + ender special records into `codes` before borrowing `&codes` immutably.
+    if has_tls {
+        let getter = make_special(Special::Getter, builder, codes, heap.alloc()).map_err(|why| {
+            box_err(
+                ExportCliError::Special { what: "TLS getter", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+        let ender = make_special(Special::Ender, builder, codes, heap.alloc()).map_err(|why| {
+            box_err(
+                ExportCliError::Special { what: "TLS ender", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+        Ok(Some((getter.key, ender.key)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Parallel `Cx::scope` chunk-stealing row assembly path with deterministic linear merge in exact
+/// ascending `0..N` order (Rule 25).
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "parallel row assembly fans out across workers and merges into ProgramIn vectors")]
+fn assemble_rows_parallel<'p, 'n>(
+    cx: &Cx,
+    workers: core::num::NonZeroU32,
+    clock: &bstd::clock::Clock,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    crates: run_names::RunCrates<'_>,
+    walk: &Walk<'_>,
+    maker: &Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    records: &'n blaze_ladder::front2::source::Records<'n>,
+    crate_names: &Map<[u8; 8], &str, FixedState, SharedAlloc<'static>>,
+    assemble_inputs: &[AssembleRowInput<'p>],
+    assemble_workers: usize,
+    assemble_began: bstd::clock::Instant,
+    watch: &(dyn blaze_screen::Watch + Sync),
+    bin_label: &str,
+    functions: &mut AVec<'static, Function<'p>>,
+    symbol_names: &mut AVec<'static, (CodeSymbol, &'p str)>,
+    data: &mut AVec<'static, Data<'p>>,
+    seen_data: &mut Set<Target, FixedState, Alloc<'static>>,
+    tls_count: &mut usize,
+    export_bump: Bump<'p>,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<(), CliError> {
+    let _assemble_span = cx.span("export: parallel assemble");
+    let shared = heap.shared();
+    let inputs_slice = assemble_inputs;
+    let row_count = inputs_slice.len();
+    let dispatch_order = lpt_assemble_dispatch_order(inputs_slice, heap.alloc());
+    let dispatch_slice = dispatch_order.as_slice();
+    let format_symbols_in_workers = maker.program().is_none();
+    let num_chunks = row_count.div_ceil(ASSEMBLE_CHUNK_SIZE);
+    let worker_count = assemble_workers.min(num_chunks).max(1);
+    let next = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
+    let next_ref = &next;
+    let assemble_done = core::sync::atomic::AtomicUsize::new(0);
+    let assemble_done_ref = &assemble_done;
+    let assemble_last_ms = core::sync::atomic::AtomicU64::new(0);
+    let assemble_last_ms_ref = &assemble_last_ms;
+    let assemble_clock = clock;
+    let assemble_bin = bin_label;
+    let crate_names_ref = crate_names;
+
+    let scope = cx.scope();
+    scope.narrow_workers(workers, bstd::task::Class::Foreground);
+    let mut handles = Vec::with_capacity_in(worker_count, shared);
+    let est_per_worker = (row_count / worker_count).saturating_add(ASSEMBLE_CHUNK_SIZE);
+    for _ in 0..worker_count {
+        handles.push(scope.may_overlap(
+            "export: assemble worker",
+            4 << 20,
+            move |wcx: &Cx| -> Result<_, core::convert::Infallible> {
+                let worker_frame = match Frame::with_reserve(ASSEMBLE_WORKER_FRAME, bstd::mem::Tag::Other) {
+                    Ok(f) => f,
+                    Err(_) => return Ok(Err(AssembleWorkerError::Frame)),
+                };
+                let seen: &TreesSeen = worker_frame.alloc(TreesSeen::default());
+                let worker_names = match run_names::names_in(
+                    wcx,
+                    root,
+                    crates,
+                    crate::job_texts::Procs::None,
+                    seen,
+                    &worker_frame,
+                ) {
+                    Ok(n) => n,
+                    Err(_) => return Ok(Err(AssembleWorkerError::Worker("assemble worker names_in failed"))),
+                };
+                let mut row_frame = match Frame::with_reserve(ASSEMBLE_ROW_FRAME, bstd::mem::Tag::Other) {
+                    Ok(f) => f,
+                    Err(_) => return Ok(Err(AssembleWorkerError::Frame)),
+                };
+                let mut lib_paths: Map<ItemKey, Option<String<SharedAlloc<'static>>>, FixedState, SharedAlloc<'static>> =
+                    Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(256) });
+                let mut pos_cache: Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>> =
+                    Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(128) });
+                let mut local: Vec<(usize, Result<AssembledRow<'p>, AssembleWorkerError>), SharedAlloc<'static>> =
+                    Vec::with_capacity_in(est_per_worker, shared);
+
+                while let Some((start, end)) = steal_next_batch(next_ref, ASSEMBLE_CHUNK_SIZE, row_count) {
+                    if wcx.check().is_err() {
+                        return Ok(Err(AssembleWorkerError::Worker("assemble worker cancelled or timed out")));
+                    }
+                    for slot_idx in start..end {
+                        row_frame.reset();
+                        if row_frame.committed() > ASSEMBLE_ROW_TRIM {
+                            row_frame.trim(ASSEMBLE_ROW_KEEP);
+                        }
+                        let row_erased = Erased::new(&row_frame);
+                        let Some(&row_idx) = dispatch_slice.get(slot_idx) else {
+                            continue;
+                        };
+                        let Some(input) = inputs_slice.get(row_idx) else {
+                            continue;
+                        };
+                        let res = assemble_one_row(
+                            input,
+                            format_symbols_in_workers,
+                            worker_names.records,
+                            crate_names_ref,
+                            &mut lib_paths,
+                            &mut pos_cache,
+                            row_erased.handle(),
+                            shared,
+                        );
+                        local.push((row_idx, res));
+                    }
+                    let chunk_n = end.saturating_sub(start);
+                    let done_n = assemble_done_ref
+                        .fetch_add(chunk_n, core::sync::atomic::Ordering::Relaxed)
+                        .saturating_add(chunk_n);
+                    if watch.paths() {
+                        let now_ms = u64::try_from(
+                            assemble_clock.now().since(assemble_began).unwrap_or_default().as_millis(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        let prev = assemble_last_ms_ref.load(core::sync::atomic::Ordering::Relaxed);
+                        if now_ms >= prev.saturating_add(blaze_screen::RUN_EVERY_MS)
+                            && assemble_last_ms_ref
+                                .compare_exchange(
+                                    prev,
+                                    now_ms,
+                                    core::sync::atomic::Ordering::AcqRel,
+                                    core::sync::atomic::Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            report_build_activity(
+                                watch,
+                                "assembling",
+                                assemble_bin,
+                                Some((done_n.min(row_count), row_count)),
+                                worker_count,
+                                "records",
+                                now_ms,
+                            );
+                        }
+                    }
+                }
+                Ok(Ok(local))
+            },
+        ));
+    }
+
+    // When `maker.program()` was constructed during this run, format instance symbol names on
+    // the coordinator thread CONCURRENTLY while the parallel workers decode/materialize records
+    // and datums, preserving 100% bit-identical symbol names for trait/impl members and locals.
+    if !format_symbols_in_workers {
+        let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
+        let mut item_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(row_count / 4) });
+        let mut lib_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(row_count / 8) });
+        let mut sym_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
+            .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+        for row in 0..row_count {
+            if walk.kind(row) == RowKind::Instance {
+                let symbol = walk.symbol(row);
+                let tabled = walk.tabled(row);
+                let sym_name = format_symbol_name_fast(
+                    symbol,
+                    tabled,
+                    walk.name(row),
+                    maker,
+                    records,
+                    crate_names,
+                    &mut item_paths,
+                    &mut lib_paths,
+                    &mut sym_name_buf,
+                    &mut sym_frame,
+                    export_bump,
+                );
+                symbol_names.push((symbol, sym_name));
+            }
+        }
+    }
+
+    // Join all workers with panic isolation (Rule 20) and scatter results into exact `0..N` order.
+    let mut assembled_slots: Vec<Option<Result<AssembledRow<'p>, AssembleWorkerError>>, SharedAlloc<'static>> =
+        Vec::with_capacity_in(row_count, shared);
+    for _ in 0..row_count {
+        assembled_slots.push(None);
+    }
+    let mut infra_err: Option<AssembleWorkerError> = None;
+    for handle in handles {
+        match handle.join(cx) {
+            Ok(Ok(part)) => {
+                for (row_idx, res) in part {
+                    let Some(slot) = assembled_slots.get_mut(row_idx) else {
+                        infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker row index out of range"));
+                        continue;
+                    };
+                    if slot.is_some() {
+                        infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker duplicated row index"));
+                        continue;
+                    }
+                    *slot = Some(res);
+                }
+            }
+            Ok(Err(err)) => {
+                if infra_err.is_none() {
+                    infra_err = Some(err);
+                }
+            }
+            Err(_) => {
+                infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker task panicked or stopped"));
+            }
+        }
+    }
+    if scope.join(cx).is_err() {
+        infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker scope join failed"));
+    }
+    if let Some(err) = infra_err {
+        return Err(err.into_cli_error(heap));
+    }
+
+    // Fast deterministic linear merge in exact ascending `0..N` order (Rule 25).
+    for (row_idx, slot) in assembled_slots.into_iter().enumerate() {
+        let Some(res) = slot else {
+            return Err(AssembleWorkerError::Worker("assemble worker missed row").into_cli_error(heap));
+        };
+        let assembled = res.map_err(|err| err.into_cli_error(heap))?;
+        if let Some(name) = assembled.sym_name {
+            let sym = inputs_slice.get(row_idx).map_or(CodeSymbol([0; 32]), |i| i.symbol);
+            symbol_names.push((sym, export_bump.alloc_str(name.as_str())));
+        }
+        if let Some((sym, rec, tier)) = assembled.func {
+            let view = match rec {
+                AssembledRecord::Borrowed(v) => v,
+                AssembledRecord::Materialized(bytes) => {
+                    let copied: &'p [u8] = export_bump.alloc_slice_copy(bytes.as_slice());
+                    CodeView::read(copied).map_err(|why| {
+                        box_err(
+                            ExportCliError::Materialize {
+                                symbol: sym.0,
+                                shown: owned_fmt(format_args!("read back: {why}"), frame, heap.alloc()),
+                            },
+                            heap,
+                        )
+                    })?
+                }
+            };
+            functions.push(Function { symbol: sym, record: view, tier });
+        }
+        for d in assembled.datums {
+            if seen_data.insert(d.target) {
+                let words = export_bump.alloc_slice_copy(d.words.as_slice());
+                let outside = export_bump.alloc_slice_copy(d.outside.as_slice());
+                data.push(Data {
+                    target: d.target,
+                    bytes: d.bytes,
+                    align: d.align,
+                    words,
+                    outside,
+                    place: d.place,
+                });
+                if d.target.space == Space::Tls {
+                    *tls_count += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Serial row assembly path for small binaries or single-worker invocations.
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "serial row assembly decodes and materializes rows directly into ProgramIn vectors")]
+fn assemble_rows_serial<'p, 'n>(
+    walk: &Walk<'_>,
+    maker: &Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    records: &'n blaze_ladder::front2::source::Records<'n>,
+    crate_names: &Map<[u8; 8], &str, FixedState, SharedAlloc<'static>>,
+    assemble_inputs: &[AssembleRowInput<'p>],
+    assemble_began: bstd::clock::Instant,
+    phases: &Phases,
+    watch: &dyn blaze_screen::Watch,
+    bin_label: &str,
+    functions: &mut AVec<'static, Function<'p>>,
+    symbol_names: &mut AVec<'static, (CodeSymbol, &'p str)>,
+    data: &mut AVec<'static, Data<'p>>,
+    seen_data: &mut Set<Target, FixedState, Alloc<'static>>,
+    tls_count: &mut usize,
+    export_bump: Bump<'p>,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<(), CliError> {
+    let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
+    let mut item_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(assemble_inputs.len() / 4) });
+    let mut lib_paths: Map<ItemKey, Option<&'p str>, FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(assemble_inputs.len() / 8) });
+    let mut sym_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
+        .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+
+    for (row, input) in assemble_inputs.iter().enumerate() {
+        if row.is_multiple_of(256) {
+            let elapsed_ms = phases.since(assemble_began) / 1_000_000;
+            report_build_activity(
+                watch,
+                "assembling",
+                bin_label,
+                Some((row, assemble_inputs.len())),
+                1,
+                "records",
+                elapsed_ms,
+            );
+        }
+        let symbol = input.symbol;
+        if input.kind == RowKind::Instance {
+            let sym_name = format_symbol_name_fast(
+                symbol,
+                input.tabled,
+                walk.name(row),
+                maker,
+                records,
+                crate_names,
+                &mut item_paths,
+                &mut lib_paths,
+                &mut sym_name_buf,
+                &mut sym_frame,
+                export_bump,
+            );
+            symbol_names.push((symbol, sym_name));
+        }
+        match input.payload {
+            AssemblePayload::LtoCached { raw_lto_bytes } => {
+                let hdr = decode_lto_scc_header(raw_lto_bytes)
+                    .ok_or_else(|| box_err(ExportCliError::Decode { symbol: symbol.0, what: "BLZOLT01 header", shown: owned_str("corrupt BLZOLT01 record", heap.alloc()) }, heap))?;
+                let raw_view = CodeView::read(hdr.record)
+                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "LTO code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+                let view = materialize_positionless(
+                    symbol,
+                    raw_view,
+                    |item, site| records.source_position(item, site, heap.alloc()),
+                    frame,
+                    export_bump,
+                    heap,
+                )
+                .map_err(|e| box_err(e, heap))?;
+                functions.push(Function { symbol, record: view, tier: Tier::Optimized });
+                hdr.each_vtable(|vtable_sym, datum_bytes| {
+                    push_datum(
+                        data,
+                        seen_data,
+                        tls_count,
+                        Target { space: Space::Vtable, symbol: vtable_sym },
+                        datum_bytes,
+                        frame,
+                        export_bump,
+                        heap,
+                    )
+                })?;
+            }
+            AssemblePayload::LtoInline { record, vtable_data } => {
+                let raw_view = CodeView::read(record)
+                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "LTO code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+                let view = materialize_positionless(
+                    symbol,
+                    raw_view,
+                    |item, site| records.source_position(item, site, heap.alloc()),
+                    frame,
+                    export_bump,
+                    heap,
+                )
+                .map_err(|e| box_err(e, heap))?;
+                functions.push(Function { symbol, record: view, tier: Tier::Optimized });
+                for (vtable_sym, datum_bytes) in vtable_data.iter() {
+                    push_datum(
+                        data,
+                        seen_data,
+                        tls_count,
+                        Target { space: Space::Vtable, symbol: *vtable_sym },
+                        datum_bytes.as_slice(),
+                        frame,
+                        export_bump,
+                        heap,
+                    )?;
+                }
+            }
+            AssemblePayload::UnbuiltStub { stub_bytes } => {
+                let view = CodeView::read(stub_bytes)
+                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "stub code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+                functions.push(Function { symbol, record: view, tier: Tier::Fast });
+            }
+            AssemblePayload::Entry { entry_bytes } => {
+                let rec_bytes = statics::entry_record(entry_bytes)
+                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+                match input.kind {
+                    RowKind::Instance => {
+                        let raw_view = CodeView::read(rec_bytes)
+                            .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+                        let view = materialize_positionless(
+                            symbol,
+                            raw_view,
+                            |item, site| records.source_position(item, site, heap.alloc()),
+                            frame,
+                            export_bump,
+                            heap,
+                        )
+                        .map_err(|e| box_err(e, heap))?;
+                        functions.push(Function { symbol, record: view, tier: Tier::Fast });
+                        statics::each_vtable_datum(
+                            entry_bytes,
+                            |vtable_sym, datum_bytes| {
+                                push_datum(
+                                    data,
+                                    seen_data,
+                                    tls_count,
+                                    Target { space: Space::Vtable, symbol: vtable_sym },
+                                    datum_bytes,
+                                    frame,
+                                    export_bump,
+                                    heap,
+                                )
+                            },
+                            |why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "vtable entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap),
+                        )?;
+                    }
+                    RowKind::Static => {
+                        push_datum(
+                            data,
+                            seen_data,
+                            tls_count,
+                            Target { space: Space::Static, symbol },
+                            rec_bytes,
+                            frame,
+                            export_bump,
+                            heap,
+                        )?;
+                        statics::each_vtable_datum(
+                            entry_bytes,
+                            |vtable_sym, datum_bytes| {
+                                push_datum(
+                                    data,
+                                    seen_data,
+                                    tls_count,
+                                    Target { space: Space::Vtable, symbol: vtable_sym },
+                                    datum_bytes,
+                                    frame,
+                                    export_bump,
+                                    heap,
+                                )
+                            },
+                            |why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "vtable entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap),
+                        )?;
+                    }
+                    RowKind::ThreadLocal => {
+                        push_datum(
+                            data,
+                            seen_data,
+                            tls_count,
+                            Target { space: Space::Tls, symbol },
+                            rec_bytes,
+                            frame,
+                            export_bump,
+                            heap,
+                        )?;
+                        statics::each_vtable_datum(
+                            entry_bytes,
+                            |vtable_sym, datum_bytes| {
+                                push_datum(
+                                    data,
+                                    seen_data,
+                                    tls_count,
+                                    Target { space: Space::Vtable, symbol: vtable_sym },
+                                    datum_bytes,
+                                    frame,
+                                    export_bump,
+                                    heap,
+                                )
+                            },
+                            |why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "vtable entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Phase 3 of `export_program`: pre-resolves store slices once on the coordinator, assembles
+/// `ProgramIn` functions, datums, and symbol names (parallel or serial), and appends any TLS
+/// getter/ender runtime records.
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "export assemble phase pre-resolves store slices and delegates to parallel or serial row assembly")]
+fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
+    cx: &Cx,
+    workers: core::num::NonZeroU32,
+    clock: &bstd::clock::Clock,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    crates: run_names::RunCrates<'_>,
+    list: &blaze_world::crate_list::CrateList<'_>,
+    walk: &Walk<'_>,
+    maker: &Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+    records: &'n blaze_ladder::front2::source::Records<'n>,
+    lent: &'p blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    codes: &'p HomeCodeStore<'_, D>,
+    outcomes: &'p [RowOutcome],
+    tls_keys: Option<(CodeKey, CodeKey)>,
+    assemble_began: bstd::clock::Instant,
+    phases: &Phases,
+    watch: &(dyn blaze_screen::Watch + Sync),
+    bin_label: &str,
+    export_bump: Bump<'p>,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<AssembledProgram<'p>, CliError> {
+    let mut functions: AVec<'static, Function<'p>> = Vec::with_capacity_in(outcomes.len() + 2, heap.alloc());
+    let mut symbol_names: AVec<'static, (CodeSymbol, &'p str)> = Vec::with_capacity_in(outcomes.len() + 2, heap.alloc());
+    let crate_names = build_crate_name_map(list, heap.shared());
+    let mut data: AVec<'static, Data<'p>> = Vec::new_in(heap.alloc());
+    let mut seen_data: Set<Target, FixedState, Alloc<'static>> =
+        Set::new(SetOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(outcomes.len() / 4) });
+    let mut tls_count = 0usize;
+
+    let mut assemble_inputs: AVec<'_, AssembleRowInput<'p>> = Vec::with_capacity_in(outcomes.len(), heap.alloc());
+    for (row, outcome) in outcomes.iter().enumerate() {
+        let symbol = walk.symbol(row);
+        let tabled = walk.tabled(row);
+        let kind = walk.kind(row);
+        let payload = match outcome {
+            RowOutcome::LtoCached(cas_key) => {
+                let rec = lent
+                    .get(cas_key)
+                    .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
+                    .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
+                AssemblePayload::LtoCached { raw_lto_bytes: rec.bytes }
+            }
+            RowOutcome::Lto { record, vtable_data } => AssemblePayload::LtoInline {
+                record: record.as_slice(),
+                vtable_data: vtable_data.as_slice(),
+            },
+            RowOutcome::UnbuiltStub(stub_bytes) => AssemblePayload::UnbuiltStub { stub_bytes: stub_bytes.as_slice() },
+            RowOutcome::Keyed(key) => {
+                let entry_bytes = entry_of(codes, *key)
+                    .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
+                    .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
+                AssemblePayload::Entry { entry_bytes }
+            }
+            RowOutcome::Unkeyed(bytes) => AssemblePayload::Entry { entry_bytes: bytes.as_slice() },
+            RowOutcome::LirStub { .. } | RowOutcome::LirStubKeyed(_) => {
+                return Err(box_err(
+                    ExportCliError::Decode {
+                        symbol: symbol.0,
+                        what: "unemitted LIR-only walk stub",
+                        shown: owned_str("BLZLRS01 stub remained at assemble time", heap.alloc()),
+                    },
+                    heap,
+                ));
+            }
+        };
+        assemble_inputs.push(AssembleRowInput { symbol, tabled, kind, payload });
+    }
+
+    let assemble_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
+    if assemble_inputs.len() >= ASSEMBLE_PAR_MIN_ROWS && assemble_workers > 1 {
+        assemble_rows_parallel(
+            cx,
+            workers,
+            clock,
+            root,
+            crates,
+            walk,
+            maker,
+            records,
+            &crate_names,
+            assemble_inputs.as_slice(),
+            assemble_workers,
+            assemble_began,
+            watch,
+            bin_label,
+            &mut functions,
+            &mut symbol_names,
+            &mut data,
+            &mut seen_data,
+            &mut tls_count,
+            export_bump,
+            frame,
+            heap,
+        )?;
+    } else {
+        assemble_rows_serial(
+            walk,
+            maker,
+            records,
+            &crate_names,
+            assemble_inputs.as_slice(),
+            assemble_began,
+            phases,
+            watch,
+            bin_label,
+            &mut functions,
+            &mut symbol_names,
+            &mut data,
+            &mut seen_data,
+            &mut tls_count,
+            export_bump,
+            frame,
+            heap,
+        )?;
+    }
+    drop(assemble_inputs);
+    drop(seen_data);
+
+    let tls_runtime = match tls_keys {
+        Some((getter_key, ender_key)) => {
+            let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
+            let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
+            let tls_ender_sym = blaze_ladder::tls_index::tls_ender_symbol();
+            for (sym, key, what, sym_name) in [
+                (tls_getter_sym, getter_key, "TLS getter", "__blaze_tls_getter"),
+                (tls_ender_sym, ender_key, "TLS ender", "__blaze_tls_ender"),
+            ] {
+                let entry_bytes = entry_of(codes, key)
+                    .map_err(|why| box_err(ExportCliError::Store { symbol: sym.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
+                    .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: sym.0 }, heap))?;
+                let rec_bytes = statics::entry_record(entry_bytes)
+                    .map_err(|why| box_err(ExportCliError::Decode { symbol: sym.0, what, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+                let view = CodeView::read(rec_bytes)
+                    .map_err(|why| box_err(ExportCliError::Decode { symbol: sym.0, what, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+                functions.push(Function { symbol: sym, record: view, tier: Tier::Fast });
+                symbol_names.push((sym, sym_name));
+            }
+            Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })
+        }
+        None => None,
+    };
+
+    Ok(AssembledProgram { functions, symbol_names, data, tls_count, tls_runtime })
+}
+
+/// Phase 4 of `export_program`: links `program_in` for `platform` (attempting `O(|changed|)`
+/// Mach-O delta patch-linking on macOS arm64 before full parallel linking) and encodes any
+/// updated `BLZSLT01` slot table sidecar.
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "link phase joins platform, fs, output path, ProgramIn, worker budget, progress, and allocators")]
+fn link_export_program(
+    cx: &Cx,
+    fs: &Fs,
+    workers: core::num::NonZeroU32,
+    clock: &bstd::clock::Clock,
+    platform: Platform,
+    output_path: &str,
+    program_in: &ProgramIn<'_>,
+    export_workers: usize,
+    link_began: bstd::clock::Instant,
+    phases: &Phases,
+    watch: &(dyn blaze_screen::Watch + Sync),
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<LinkedExport, CliError> {
+    watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Linking));
+    let link_progress = LinkProgress::new(watch, clock, phases.now(), platform);
+    link_progress.maybe_emit("layout", 0, program_in.functions.len().max(1), export_workers.max(1), true);
+    let export_runner = CliExportRunner {
+        cx,
+        workers,
+        shared: heap.shared(),
+        phases,
+        began: link_began,
+        progress: Some(link_progress),
+    };
+    let mut exe_bytes: AVec<'static, u8> = Vec::new_in(heap.alloc());
+    let mut next_slot_table_bytes: Option<AVec<'static, u8>> = None;
+    let mut skip_exe_write = false;
+    let slot_path = (platform == Platform::MacosArm64).then(|| {
+        let mut p =
+            String::with_capacity_in(output_path.len().saturating_add(SLOTS_SIDECAR_SUFFIX.len()), heap.alloc());
+        p.push_str(output_path);
+        p.push_str(SLOTS_SIDECAR_SUFFIX);
+        p
+    });
+    let (exported, link_times, delta_report) = if let Some(slot_path) = slot_path.as_ref() {
+        let delta_runner = CliExportRunner {
+            cx,
+            workers,
+            shared: heap.shared(),
+            phases,
+            began: link_began,
+            progress: None,
+        };
+        let delta_attempt = try_macho_delta_link(
+            cx,
+            fs,
+            output_path,
+            slot_path.as_str(),
+            program_in,
+            frame,
+            heap,
+            &delta_runner,
+        )?;
+        match delta_attempt {
+            MachoDeltaAttempt::Patched {
+                bytes,
+                exported,
+                encoded_slots,
+                patched_fns,
+                total_fns,
+                touched_pages,
+            } => {
+                skip_exe_write = patched_fns == 0 && touched_pages == 0;
+                exe_bytes = bytes;
+                next_slot_table_bytes = encoded_slots;
+                (
+                    exported,
+                    ExportLinkTimes::default(),
+                    DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages },
+                )
+            }
+            MachoDeltaAttempt::NeedFullLink { reason } => {
+                let _link_span = cx.span("export: blaze_export::export_par");
+                let (exported, link_times, maybe_slots) = blaze_export::export_par_with_slots(
+                    program_in,
+                    platform,
+                    &mut exe_bytes,
+                    heap.alloc(),
+                    &export_runner,
+                )
+                .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
+                if let Some(slots) = maybe_slots {
+                    let encoded = slots.encode(heap.alloc()).map_err(|why| {
+                        box_err(
+                            ExportCliError::KeepRoots {
+                                class: "BLZSLT01 slot table encode",
+                                shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
+                            },
+                            heap,
+                        )
+                    })?;
+                    next_slot_table_bytes = Some(encoded);
+                }
+                (exported, link_times, DeltaLinkReport::FullLink { reason })
+            }
+        }
+    } else {
+        let _link_span = cx.span("export: blaze_export::export_par");
+        let (exported, link_times) =
+            blaze_export::export_par(program_in, platform, &mut exe_bytes, heap.alloc(), &export_runner)
+                .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
+        (exported, link_times, DeltaLinkReport::NotApplicable)
+    };
+    Ok(LinkedExport {
+        exe_bytes,
+        slot_path,
+        next_slot_table_bytes,
+        skip_exe_write,
+        exported,
+        link_times,
+        delta_report,
+    })
+}
+
+/// Seeds a fresh [`Walk`] with all entry/export roots in deterministic LPT order (largest generic
+/// instance name first, tie-broken ascending by `(tabled, name)`, Rule 25) plus all Rust
+/// `.init_array` / `__mod_init_func` initializer statics.
+#[inline(never)]
+fn seed_export_walk_roots(
+    roots: &Roots<'_>,
+    inits: &[(blaze_id::ItemKey, Option<u32>)],
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<(Walk<'static>, AVec<'static, InitStatic>), CliError> {
+    let mut walk = Walk::new_in(heap.alloc());
+    let mut root_order: AVec<'_, usize> = Vec::with_capacity_in(roots.len(), heap.alloc());
+    for i in 0..roots.len() {
+        root_order.push(i);
+    }
+    root_order.sort_unstable_by(|&a, &b| {
+        let (ta, na) = roots.row(a);
+        let (tb, nb) = roots.row(b);
+        nb.len()
+            .cmp(&na.len())
+            .then_with(|| ta.cmp(&tb))
+            .then_with(|| na.cmp(nb))
+            .then_with(|| a.cmp(&b))
+    });
+    for &i in root_order.iter() {
+        walk.root::<RunError>(roots.row(i), MOST_WALKED).map_err(|why| {
+            box_err(
+                ExportCliError::Walk { symbol: roots.entry.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+    }
+    drop(root_order);
+    let mut rust_inits: AVec<'static, InitStatic> = Vec::with_capacity_in(inits.len(), heap.alloc());
+    for &(init_item, priority) in inits.iter() {
+        let checker_item = blaze_ladder::front2::keys::checker_of(init_item);
+        let init_sym = blaze_ladder::symbols::static_symbol(checker_item);
+        walk.root_static::<RunError>(checker_item, MOST_WALKED).map_err(|why| {
+            box_err(
+                ExportCliError::Walk { symbol: init_sym.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
+                heap,
+            )
+        })?;
+        rust_inits.push(InitStatic { symbol: init_sym, priority });
+    }
+    Ok((walk, rust_inits))
+}
+
+/// Loads any cross-run persisted `BPG1` PGO profile recorded by prior JIT runs under the
+/// checkout-path-free `build_shape` key and roots both pointer and record in `dep_typed_program`.
+#[inline(never)]
+fn load_export_pgo<D: blaze_core::Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    build_shape: blaze_ids::ContentId,
+    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<Option<AVec<'static, u8>>, CliError> {
+    let pgo_ptr_key = crate::pgo_store::pgo_ptr_key(build_shape);
+    match crate::pgo_store::load_pgo(lent, &pgo_ptr_key) {
+        Ok(Some((pgo_rec_key, pgo_bytes))) => {
+            dep_typed_program.push(pgo_ptr_key);
+            dep_typed_program.push(pgo_rec_key);
+            let mut copied = Vec::with_capacity_in(pgo_bytes.len(), heap.alloc());
+            copied.extend_from_slice(pgo_bytes);
+            Ok(Some(copied))
+        }
+        Ok(None) => Ok(None),
+        Err(why) => Err(box_err(
+            ExportCliError::Pgo { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
+            heap,
+        )),
+    }
+}
+
+/// Atomically publishes the linked executable (when modified) and optional `.blaze-slots` sidecar,
+/// returning total I/O duration in nanoseconds.
+#[inline(never)]
+fn write_export_outputs(
+    cx: &Cx,
+    fs: &Fs,
+    output_path: &str,
+    linked: &LinkedExport,
+    phases: &Phases,
+    heap: &'static blaze_own::Heap,
+) -> Result<u64, CliError> {
+    let io_began = phases.now();
+    if !linked.skip_exe_write {
+        write_executable(cx, fs, output_path, linked.exe_bytes.as_slice(), heap)?;
+    }
+    if let (Some(slot_path), Some(slot_bytes)) = (linked.slot_path.as_ref(), linked.next_slot_table_bytes.as_ref()) {
+        write_output_file(cx, fs, slot_path.as_str(), slot_bytes.as_slice(), false, heap)?;
+    }
+    Ok(phases.since(io_began))
+}
+
 /// Core whole-program reachability closure + `blaze_export::export` + atomic write.
 #[expect(clippy::too_many_arguments, reason = "build pipeline entry: each argument one handle or selected option")]
 fn export_program<'f>(
@@ -6122,7 +8148,7 @@ fn export_program<'f>(
     let ids_ns = phases.since(began_ids);
     let ids_line = ids.line(&asked, ids_ns);
     let cert = crate::engine_start::body_ids_cert(standing.root, standing.scope);
-    let workspace_id = crate::engine_start::workspace_anchor_id(list, alloc);
+    let workspace_id = crate::engine_start::workspace_anchor_id(list, heap.alloc());
     let build_shape = build_program_shape(picked, workspace_id, list.key(at));
     let ids_table = blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0);
     let today = crate::start_list::Today {
@@ -6202,69 +8228,19 @@ fn export_program<'f>(
 
     // Whole-program reachability closure from all roots (entry, C-called Rust exports, personality,
     // and Rust `.init_array` / `__mod_init_func` initializer statics). Seed roots in deterministic
-    // LPT order (largest generic instance name first, tie-broken ascending by `(tabled, name)`,
-    // Rule 25) so heavy roots launch at `t = 0 ms`.
-    let mut walk = Walk::new_in(alloc);
-    let mut root_order: AVec<'_, usize> = Vec::with_capacity_in(roots.len(), alloc);
-    for i in 0..roots.len() {
-        root_order.push(i);
-    }
-    root_order.sort_unstable_by(|&a, &b| {
-        let (ta, na) = roots.row(a);
-        let (tb, nb) = roots.row(b);
-        nb.len()
-            .cmp(&na.len())
-            .then_with(|| ta.cmp(&tb))
-            .then_with(|| na.cmp(nb))
-            .then_with(|| a.cmp(&b))
-    });
-    for &i in root_order.iter() {
-        walk.root::<RunError>(roots.row(i), MOST_WALKED).map_err(|why| {
-            box_err(
-                ExportCliError::Walk { symbol: roots.entry.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-    }
-    let mut rust_inits: AVec<'_, InitStatic> = Vec::with_capacity_in(native_export.inits.len(), alloc);
-    for &(init_item, priority) in native_export.inits.iter() {
-        let checker_item = blaze_ladder::front2::keys::checker_of(init_item);
-        let init_sym = blaze_ladder::symbols::static_symbol(checker_item);
-        walk.root_static::<RunError>(checker_item, MOST_WALKED).map_err(|why| {
-            box_err(
-                ExportCliError::Walk { symbol: init_sym.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-        rust_inits.push(InitStatic { symbol: init_sym, priority });
-    }
+    // LPT order so heavy roots launch at `t = 0 ms`.
+    // Walk/scratch/edge tables live on `heap.alloc()` (not `export_frame`) so growing Vecs free
+    // old buffers on reallocation and are reclaimed before linking.
+    let (mut walk, rust_inits) = seed_export_walk_roots(&roots, native_export.inits.as_slice(), frame, heap)?;
 
-    let mut scratch = Scratch::new_in(alloc);
-    let mut serial_made_buf: AVec<'_, u8> = Vec::new_in(alloc);
-    let mut outcomes: AVec<'_, RowOutcome<'_>> = Vec::new_in(alloc);
-    let mut dep_typed_program: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
-    let mut dep_typed_toolchain: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
-    // Load any cross-run persisted `BPG1` PGO profile recorded by prior JIT runs (`blaze run` or
-    // default JIT `blaze build` executables) under the checkout-path-free `build_shape` key, and
-    // keep both pointer and record rooted across `--release` / `--standalone` builds.
-    let pgo_ptr_key = crate::pgo_store::pgo_ptr_key(build_shape);
-    let persisted_pgo: Option<AVec<'_, u8>> = match crate::pgo_store::load_pgo(lent, &pgo_ptr_key) {
-        Ok(Some((pgo_rec_key, pgo_bytes))) => {
-            dep_typed_program.push(pgo_ptr_key);
-            dep_typed_program.push(pgo_rec_key);
-            let mut copied = Vec::with_capacity_in(pgo_bytes.len(), alloc);
-            copied.extend_from_slice(pgo_bytes);
-            Some(copied)
-        }
-        Ok(None) => None,
-        Err(why) => {
-            return Err(box_err(
-                ExportCliError::Pgo { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            ));
-        }
-    };
-    let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, alloc);
+    let mut scratch = Scratch::new_in(heap.alloc());
+    let mut row_scratch = Frame::with_reserve(WALK_ROW_SCRATCH_FRAME, bstd::mem::Tag::Other)
+        .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+    let mut outcomes: AVec<'_, RowOutcome> = Vec::new_in(heap.alloc());
+    let mut dep_typed_program: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
+    let mut dep_typed_toolchain: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
+    let persisted_pgo = load_export_pgo(lent, build_shape, &mut dep_typed_program, frame, heap)?;
+    let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
     let export_verified_id = blaze_ids::ContentId::of(EXPORT_VERIFIED_DOMAIN, &today.name.id().0);
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());
     verified
@@ -6275,10 +8251,10 @@ fn export_program<'f>(
                 heap,
             )
         })?;
-    let (mut compiled, mut cached, mut unkeyed, mut stubs) = (0usize, 0usize, 0usize, 0usize);
+    let mut counts = ExportWalkCounts::default();
     let root_count = walk.len();
 
-    let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa);
+    let lto_machine = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa).machine;
     let lto_producer_digest = blaze_ladder::code_records::code_key(
         &blaze_ladder::code_records::KeyParts {
             symbol: CodeSymbol([0u8; 32]),
@@ -6298,10 +8274,10 @@ fn export_program<'f>(
         &verified,
         &mut dep_typed_program,
         frame,
-        alloc,
+        heap.alloc(),
         heap,
     )?;
-    let walk_lto_capture = Some((lto_opts.machine, lto_producer_digest, EmitMode::LirOnly));
+    let walk_lto_capture = Some((lto_machine, lto_producer_digest, EmitMode::LirOnly));
     if let Some((machine, _, _)) = walk_lto_capture {
         maker.enable_lto_lir_only(machine, heap.shared());
     }
@@ -6328,600 +8304,107 @@ fn export_program<'f>(
 
     let mut top_stats = stats.then(|| CompileTopStats::new_in(heap.shared()));
     let front_ns = phases.since(started_at);
-    let walk_began = phases.now();
     let mut next_row = 0usize;
-    let mut uncached_verifies = 0usize;
-    report_build_activity(watch, "compiling", picked.bin, Some((0, walk.len())), 1, "lowering", 0);
-    {
-        let _walk_span = cx.span("export: walk reachable functions");
-        while next_row < walk.len() {
-            if export_workers >= 1 && compiled.saturating_add(uncached_verifies) >= EXPORT_PAR_MIN_MISSES {
-                walk_remaining_parallel(
-                    cx,
-                    &env.clock,
-                    root,
-                    crates,
-                    sync_typed_export,
-                    &dep_bzir_pool,
-                    &shared_front,
-                    &maker_procs,
-                    list,
-                    &ids,
-                    &builder,
-                    maker_entry,
-                    roots.maker_start,
-                    export_workers,
-                    root_count,
-                    &mut walk,
-                    &mut next_row,
-                    lent,
-                    &mut codes,
-                    &mut in_mem_lir,
-                    &mut row_lir_keys,
-                    &mut pending_typed_batches,
-                    &mut pending_body_ir_puts,
-                    &mut dep_typed_program,
-                    &mut dep_typed_toolchain,
-                    &mut maker,
-                    &mut unified,
-                    &mut verified,
-                    &mut edge_recorder,
-                    &mut scratch,
-                    &mut outcomes,
-                    &mut compiled,
-                    &mut cached,
-                    &mut unkeyed,
-                    &mut stubs,
-                    top_stats.as_mut(),
-                    walk_lto_capture,
-                    watch,
-                    picked.bin,
-                    frame,
-                    alloc,
-                    heap,
-                )?;
-                break;
-            }
-            if next_row == 0 || next_row.is_multiple_of(16) {
-                let elapsed_ms = phases.since(walk_began) / 1_000_000;
-                report_build_activity(watch, "compiling", picked.bin, Some((next_row, walk.len())), 1, "lowering", elapsed_ms);
-            }
-            let row = next_row;
-            next_row += 1;
-            let tabled = walk.tabled(row);
-            let symbol = walk.symbol(row);
-            let kind = walk.kind(row);
-            let proof = ids.runnable(tabled).map_err(|why| {
-                let krate = crate_of_item(list, tabled, heap.alloc());
-                box_err(ExportCliError::NotChecked { krate, function: tabled, symbol: symbol.0, row, reached: walk.len(), compiled, cached, why }, heap)
-            })?;
-            let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&walk, row, tabled);
-            let mut verify_maker = LazyVerifyMaker {
-                maker: &mut maker,
-                shared: &shared_front,
-                enclosers: &enclosers,
-                ids: &ids,
-                verified: &mut verified,
-                unified: Some(&mut unified),
-                prepared: false,
-                uncached_verifies: 0,
-                last_verified_closed: None,
-            };
-            let accept_lir_stubs = matches!(walk_lto_capture, Some((_, _, EmitMode::LirOnly)));
-            let mut store = LirOnlyCodeStore::new(&mut codes, accept_lir_stubs);
-            let step = step_row_serial_with_edges(
-                &mut walk,
-                row,
-                &ids,
-                &mut store,
-                &builder,
-                &mut verify_maker,
-                &proof,
-                &edge_recorder.prev,
-                MOST_WALKED,
-                &mut scratch,
-                &mut serial_made_buf,
-            );
-            uncached_verifies = uncached_verifies.saturating_add(verify_maker.uncached_verifies);
-            let verified_closed = verify_maker.last_verified_closed;
-            drop(verify_maker);
-            drop(store);
-            match step {
-                Ok((Stepped::Found(key), was_edge_hit)) => {
-                    cached += 1;
-                    let outcome = if was_edge_hit {
-                        RowOutcome::Keyed(key)
-                    } else {
-                        found_outcome(&codes, key)
-                    };
-                    edge_recorder.record_row(
-                        &walk,
-                        row,
-                        key,
-                        was_edge_hit,
-                        verified_closed,
-                        &ids,
-                        frame,
-                        alloc,
-                        heap,
-                    )?;
-                    outcomes.push(outcome);
-                }
-                Ok((Stepped::Made(key), _)) => {
-                    compiled += 1;
-                    if let Some(hit_key) = unified.take_hit_program_bzir() {
-                        dep_typed_program.push(hit_key);
-                    }
-                    if kind == RowKind::Instance
-                        && let Some((ir_key, class)) = ids.lookup().dep_body_ir_key(tabled)
-                    {
-                        if crates.snapshot().get(blaze_drive::Key(ir_key.0)).ok().flatten().is_some() {
-                            if matches!(class, blaze_ladder::code_records::CodeClass::Program) {
-                                dep_typed_program.push(ir_key);
-                            }
-                        } else if dep_bzir_pool.try_claim(tabled)
-                            && let Some(bytes) = maker.encode_bzir01_in(tabled, heap.shared())
-                        {
-                            dep_bzir_pool.insert_bytes(tabled, bytes.as_slice());
-                            pending_body_ir_puts.push(crate::parallel_walk::NativeDepBodyIr {
-                                key: ir_key,
-                                class,
-                                bytes,
-                            });
-                        }
-                    }
-                    let made_bytes = serial_made_buf.as_slice();
-                    let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
-                    let is_closed = record_verified_made(&mut verified, symbol, tabled, walk.name(row), made_bytes, key, &ids, &builder, alloc);
-                    edge_recorder.record_row(
-                        &walk,
-                        row,
-                        key,
-                        false,
-                        is_closed,
-                        &ids,
-                        frame,
-                        alloc,
-                        heap,
-                    )?;
-                    if let (Some((machine, producer_digest, _)), Some(lir)) = (
-                        walk_lto_capture,
-                        unified.take_captured_lir().or_else(|| maker.take_captured_lir()),
-                    ) {
-                        retain_walk_built_lir(
-                            lent,
-                            &mut in_mem_lir,
-                            &mut row_lir_keys,
-                            &walk,
-                            row,
-                            key,
-                            None,
-                            lir,
-                            &ids,
-                            machine,
-                            producer_digest,
-                            &mut dep_typed_program,
-                            &mut dep_typed_toolchain,
-                            frame,
-                            heap,
-                        )?;
-                    }
-                    if let Some(top) = top_stats.as_mut()
-                        && let Some(sizes) = maker.take_last_make()
-                    {
-                        top.record_sizes(&sizes);
-                    }
-                    if is_stub {
-                        outcomes.push(RowOutcome::LirStubKeyed(key));
-                    } else {
-                        outcomes.push(RowOutcome::Keyed(key));
-                    }
-                }
-                Ok((Stepped::Unkeyed(_), _)) => {
-                    unkeyed += 1;
-                    if let Some(top) = top_stats.as_mut()
-                        && let Some(sizes) = maker.take_last_make()
-                    {
-                        top.record_sizes(&sizes);
-                    }
-                    let made_bytes = serial_made_buf.as_slice();
-                    let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
-                    let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), heap.shared());
-                    copied.extend_from_slice(made_bytes);
-                    if is_stub {
-                        outcomes.push(RowOutcome::LirStub { stub: copied });
-                    } else {
-                        outcomes.push(RowOutcome::Unkeyed(copied));
-                    }
-                }
-                Err(why) if row >= root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
-                    let msg = bstd::mem::format_in!(frame, "blaze build: called unbuilt function: {why}");
-                    let stub_bytes = make_unbuilt_stub_record(symbol, msg.as_str(), frame, alloc, heap).map_err(|e| box_err(e, heap))?;
-                    stubs += 1;
-                    outcomes.push(RowOutcome::UnbuiltStub(stub_bytes));
-                }
-                Err(why) => {
-                    return Err(box_err(
-                        ExportCliError::Walk { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                        heap,
-                    ));
-                }
-            }
-        }
-    }
-    let walk_ns = phases.since(walk_began);
-
-    // Flush deduplicated dep/toolchain `Typed` and `BZIR01` records buffered during the parallel
-    // walk in one post-walk batch before committing roots.
-    flush_worker_typed_batches(
+    let walk_ns = run_export_walk_phase(
+        cx,
+        &env.clock,
+        root,
+        crates,
+        sync_typed_export,
+        &dep_bzir_pool,
+        &shared_front,
+        &maker_procs,
+        list,
+        &ids,
+        &builder,
+        maker_entry,
+        roots.maker_start,
+        export_workers,
+        root_count,
+        build_shape,
+        &today,
+        closed_crates_digest,
+        export_verified_id,
+        lto_producer_digest,
+        walk_lto_capture,
+        &mut walk,
+        &mut next_row,
         lent,
+        &mut codes,
+        &mut in_mem_lir,
+        &mut row_lir_keys,
         &mut pending_typed_batches,
-        &mut dep_typed_program,
-        &mut dep_typed_toolchain,
-        frame,
-        heap,
-    )?;
-    flush_dep_body_ir_puts(
-        lent,
         &mut pending_body_ir_puts,
         &mut dep_typed_program,
         &mut dep_typed_toolchain,
+        &mut maker,
+        &mut unified,
+        &mut verified,
+        &mut edge_recorder,
+        &mut scratch,
+        &mut outcomes,
+        &mut counts,
+        top_stats.as_mut(),
+        phases,
+        watch,
+        picked.bin,
+        &mut row_scratch,
         frame,
         heap,
     )?;
 
-    // Commit and root all compiled `CodeRecord`s, persisted `BLZCEG01` walk edge caches, and
-    // dep/toolchain `Typed` batches BEFORE LTO or `blaze_export::export()` runs, so a
-    // downstream LTO/linker/output failure never discards compiled work, and unlent store arena
-    // chunks are freed before linking.
-    verified
-        .save_split(lent, export_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc)
-        .map_err(|why| {
-            box_err(
-                ExportCliError::KeepRoots { class: "verified cache", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-    edge_recorder.save_into(
-        lent,
+    let lto_began = phases.now();
+    let lto_phase = run_export_lto_phase(
+        cx,
+        standing.workers,
+        &env.clock,
+        root,
+        crates,
+        sync_typed_export,
+        &dep_bzir_pool,
+        &shared_front,
+        names.records,
+        &maker_procs,
+        list,
+        &ids,
+        &builder,
+        isa,
+        maker_entry,
+        roots.maker_start,
+        roots.entry,
+        export_workers,
+        root_count,
         build_shape,
-        *today.certificate.bytes(),
+        &today,
         closed_crates_digest,
         lto_producer_digest,
-        &mut dep_typed_program,
-        frame,
-        alloc,
-        heap,
-    )?;
-    checkpoint_export_roots(
+        lto_began,
+        &mut walk,
+        &mut next_row,
         lent,
-        &today,
-        builder.toolchain,
         &mut codes,
-        &maker.typing().kept,
-        dep_typed_program.as_slice(),
-        dep_typed_toolchain.as_slice(),
-        &[],
-        frame,
-        heap,
-    )?;
-
-    // Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA SOTA emission across
-    // `Workspace`, `Locked` third-party dependencies, and `Toolchain` (`core`/`alloc`/`std`)
-    // (cached in `Namespace::LOCAL` under Merkle SCC keys `BLZOLT01`, never polluting portable
-    // `HomeCodeStore`).
-    let lto_began = phases.now();
-    watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Lto));
-    report_build_activity(
-        watch,
-        "lto",
-        picked.bin,
-        Some((0, outcomes.len())),
-        export_workers.max(1),
-        "thin-lto",
-        0,
-    );
-    enum DirectCallSource<'r> {
-        Record(&'r [u8]),
-        LirStub(&'r [u8]),
-    }
-    let mut eligible_rows: AVec<'_, usize> = Vec::with_capacity_in(outcomes.len(), alloc);
-    let mut row_call_sources: AVec<'_, Option<DirectCallSource<'_>>> = Vec::with_capacity_in(outcomes.len(), alloc);
-    for (row, outcome) in outcomes.iter().enumerate() {
-        let call_src = if walk.kind(row) == RowKind::Instance && !matches!(outcome, RowOutcome::UnbuiltStub(_)) {
-            eligible_rows.push(row);
-            match outcome {
-                RowOutcome::Keyed(key) => entry_of(&codes, *key)
-                    .ok()
-                    .flatten()
-                    .and_then(|e| {
-                        if e.starts_with(LIR_STUB_MAGIC) {
-                            Some(DirectCallSource::LirStub(e))
-                        } else {
-                            statics::entry_record(e).ok().map(DirectCallSource::Record)
-                        }
-                    }),
-                RowOutcome::Unkeyed(bytes) => statics::entry_record(bytes.as_slice())
-                    .ok()
-                    .map(DirectCallSource::Record),
-                RowOutcome::LirStub { stub, .. } => Some(DirectCallSource::LirStub(stub.as_slice())),
-                RowOutcome::LirStubKeyed(key) => entry_of(&codes, *key)
-                    .ok()
-                    .flatten()
-                    .map(DirectCallSource::LirStub),
-                RowOutcome::Lto { record, .. } => Some(DirectCallSource::Record(record.as_slice())),
-                RowOutcome::LtoCached(_) | RowOutcome::UnbuiltStub(_) => None,
-            }
-        } else {
-            None
-        };
-        row_call_sources.push(call_src);
-    }
-    lto_opts.pgo_bytes = persisted_pgo.as_deref();
-    let lto_runner = CliLtoRunner { cx, workers: standing.workers };
-    let lto_progress = CliLtoProgress::new(
-        watch,
-        &env.clock,
-        lto_began,
-        picked.bin,
-        &walk,
-        names.records,
-        export_workers.max(1),
-        heap.shared(),
-    );
-    let lto_cache = HomeLtoCache::new(
-        lent,
-        &walk,
-        outcomes.as_slice(),
-        &ids,
-        lto_producer_digest,
-        phases,
-        lto_began,
-        frame,
-        heap,
-        (!in_mem_lir.is_empty()).then_some(&in_mem_lir),
-        row_lir_keys.as_slice(),
-        Some(&lto_progress),
-    );
-    let lto_out = {
-        let _lto_span = cx.span("export: all-crate LTO");
-        let sync_typed = crate::engine_body_record::SyncTypedFrom { records: standing.records(), ids: ids.lookup() };
-        let mut lir_builder = CliExportLirBuilder {
-            cx,
-            clock: &env.clock,
-            root,
-            crates,
-            sync_typed,
-            dep_bzir_pool: &dep_bzir_pool,
-            shared_front: &shared_front,
-            records: names.records,
-            procs: &maker_procs,
-            ids: &ids,
-            builder: &builder,
-            maker_entry,
-            maker_start: roots.maker_start,
-            worker_count: export_workers,
-            walk: &walk,
-            maker: &mut maker,
-            unified_stats: crate::run_parent::UnifiedFastPathStats::default(),
-            heap,
-        };
-        let row_sources_slice = row_call_sources.as_slice();
-        let arch = lto_opts.machine.arch;
-        let out = optimize_export_all_par_with_calls(
-            &walk,
-            eligible_rows.as_slice(),
-            |row| ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Workspace),
-            |row| ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Toolchain),
-            |row| matches!(row_sources_slice.get(row), Some(Some(DirectCallSource::LirStub(_)))),
-            |row, node_by_sym, out| match row_sources_slice.get(row).and_then(Option::as_ref) {
-                Some(DirectCallSource::Record(rec_bytes)) => {
-                    extract_direct_calls(rec_bytes, arch, node_by_sym, out);
-                }
-                Some(DirectCallSource::LirStub(stub_bytes)) => {
-                    out.clear();
-                    if let Ok(view) = LirStubView::read(stub_bytes) {
-                        view.each_direct_call(|sym| {
-                            if let Some(&node_idx) = node_by_sym.get(&sym)
-                                && let Ok(node_u32) = u32::try_from(node_idx)
-                            {
-                                out.push(node_u32);
-                            }
-                        });
-                    }
-                }
-                None => out.clear(),
-            },
-            &mut lir_builder,
-            lto_opts,
-            heap.shared(),
-            heap.alloc(),
-            &lto_runner,
-            &lto_cache,
-        )
-        .map_err(|why| {
-            box_err(
-                ExportCliError::Lto { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-        unified.merge_stats(lir_builder.unified_stats);
-        out
-    };
-    drop(row_call_sources);
-    if let Some(cache_err) = lto_cache.take_error() {
-        return Err(box_err(ExportCliError::Lto { shown: cache_err }, heap));
-    }
-    let (lto_touched_keys, lto_touched_toolchain) = lto_cache.into_touched_keys();
-    drop(lto_progress);
-    // Batch-persist walk-built `BLZLIR02` payloads in deterministic key order and reclaim slab
-    // memory before assemble/link (zero walk-time CAS stalls, zero cold LTO CAS reads).
-    let persisted_inmem_lir = in_mem_lir.drain_persist_into(
-        lent,
+        in_mem_lir,
+        row_lir_keys,
+        persisted_pgo,
+        pending_typed_batches,
+        pending_body_ir_puts,
         &mut dep_typed_program,
         &mut dep_typed_toolchain,
+        &mut maker,
+        unified,
+        verified,
+        edge_recorder,
+        scratch,
+        row_scratch,
+        &mut outcomes,
+        &mut counts,
+        top_stats.as_mut(),
+        phases,
+        watch,
+        picked.bin,
         frame,
         heap,
     )?;
-    drop(row_lir_keys);
-    dep_typed_toolchain.extend_from_slice(lto_touched_toolchain.as_slice());
-    let lto_times = lto_out.times;
-    let lto_bodies = lto_out.optimized_bodies;
-    let lto_inlined = lto_out.total_inlined;
-    let lto_hot_symbols = lto_out.hot_symbols;
-    let lto_profile_digest = lto_out.profile_digest;
-    let lto_hot = lto_hot_symbols.len();
-    let mut extra_roots: Vec<(Option<usize>, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::new_in(heap.shared());
-    for row_res in lto_out.rows {
-        match row_res {
-            LtoRowResult::Cached { row, cache_key, .. } => {
-                if let Some(slot) = outcomes.get_mut(row) {
-                    *slot = RowOutcome::LtoCached(blaze_cas::Key(blaze_ids::ContentId(cache_key)));
-                }
-            }
-            LtoRowResult::Inline(body) => {
-                if let Some(slot) = outcomes.get_mut(body.row) {
-                    *slot = RowOutcome::Lto {
-                        record: body.record,
-                        vtable_data: body.vtable_data,
-                    };
-                }
-                for (tabled, name_bytes) in body.extra_declared {
-                    extra_roots.push((None, tabled, name_bytes));
-                }
-            }
-        }
-    }
-    for (declarer_row, tabled, name_bytes) in lto_out.extra_walk_instances {
-        extra_roots.push((Some(declarer_row), tabled, name_bytes));
-    }
-    // LPT ordering for post-LTO discovered roots (largest generic instance name first,
-    // deterministic tie-break by `(tabled, name_bytes, declarer_row)`, Rule 25).
-    extra_roots.sort_unstable_by(|a, b| {
-        b.2.len()
-            .cmp(&a.2.len())
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.as_slice().cmp(b.2.as_slice()))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    for (declarer_row, tabled, name_bytes) in extra_roots {
-        let reached = match declarer_row {
-            Some(parent) => walk.root_from::<RunError>(parent, (tabled, name_bytes.as_slice()), MOST_WALKED),
-            None => walk.root::<RunError>((tabled, name_bytes.as_slice()), MOST_WALKED),
-        };
-        reached.map_err(|why| {
-            box_err(
-                ExportCliError::Walk { symbol: roots.entry.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-    }
-    for item in lto_out.extra_walk_statics {
-        walk.root_static::<RunError>(item, MOST_WALKED).map_err(|why| {
-            box_err(
-                ExportCliError::Walk { symbol: roots.entry.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-    }
-    for item in lto_out.extra_walk_tls {
-        walk.root_thread_local::<RunError>(item, MOST_WALKED).map_err(|why| {
-            box_err(
-                ExportCliError::Walk { symbol: roots.entry.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-    }
-    maker.set_emit_mode(EmitMode::Full);
-    unified.set_emit_mode(EmitMode::Full, None);
-    let mut extra_walked = false;
-    if next_row < walk.len() {
-        extra_walked = true;
-        let extra_workers = if walk.len().saturating_sub(next_row) >= EXPORT_PAR_MIN_MISSES {
-            export_workers
-        } else {
-            0
-        };
-        let sync_typed = crate::engine_body_record::SyncTypedFrom { records: standing.records(), ids: ids.lookup() };
-        let mut extra_in_mem_lir = InMemLirSlab::new_in(0, heap.shared());
-        let mut extra_row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>> = Vec::new_in(heap.shared());
-        walk_remaining_parallel(
-            cx,
-            &env.clock,
-            root,
-            crates,
-            sync_typed,
-            &dep_bzir_pool,
-            &shared_front,
-            &maker_procs,
-            list,
-            &ids,
-            &builder,
-            maker_entry,
-            roots.maker_start,
-            extra_workers,
-            root_count,
-            &mut walk,
-            &mut next_row,
-            lent,
-            &mut codes,
-            &mut extra_in_mem_lir,
-            &mut extra_row_lir_keys,
-            &mut pending_typed_batches,
-            &mut pending_body_ir_puts,
-            &mut dep_typed_program,
-            &mut dep_typed_toolchain,
-            &mut maker,
-            &mut unified,
-            &mut verified,
-            &mut edge_recorder,
-            &mut scratch,
-            &mut outcomes,
-            &mut compiled,
-            &mut cached,
-            &mut unkeyed,
-            &mut stubs,
-            top_stats.as_mut(),
-            None,
-            watch,
-            picked.bin,
-            frame,
-            alloc,
-            heap,
-        )?;
-        flush_worker_typed_batches(
-            lent,
-            &mut pending_typed_batches,
-            &mut dep_typed_program,
-            &mut dep_typed_toolchain,
-            frame,
-            heap,
-        )?;
-        flush_dep_body_ir_puts(
-            lent,
-            &mut pending_body_ir_puts,
-            &mut dep_typed_program,
-            &mut dep_typed_toolchain,
-            frame,
-            heap,
-        )?;
-        edge_recorder.save_into(
-            lent,
-            build_shape,
-            *today.certificate.bytes(),
-            closed_crates_digest,
-            lto_producer_digest,
-            &mut dep_typed_program,
-            frame,
-            alloc,
-            heap,
-        )?;
-    }
-    drop(edge_recorder);
-    drop(serial_made_buf);
-    let unified_stats = unified.stats();
-    drop(unified);
     end_procs(cx, &maker_procs, standing.err, "build")?;
     let lto_ns = phases.since(lto_began);
     let link_began = phases.now();
@@ -6942,87 +8425,25 @@ fn export_program<'f>(
         return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
     }
 
-    // Detect whether any walked row or code record touches Rust thread-locals.
-    // Fast path: check `RowKind::ThreadLocal` across walked rows first (0 store reads!).
-    let tls_getter_sym = blaze_ladder::symbols::tls_getter_symbol();
-    let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
-    let tls_ender_sym = blaze_ladder::tls_index::tls_ender_symbol();
-    let mut has_tls = (0..outcomes.len()).any(|row| walk.kind(row) == RowKind::ThreadLocal);
-    if !has_tls {
-        for (row, outcome) in outcomes.iter().enumerate() {
-            if walk.kind(row) != RowKind::Instance {
-                continue;
-            }
-            let symbol = walk.symbol(row);
-            let rec_bytes = match outcome {
-                RowOutcome::Keyed(key) => {
-                    let entry_bytes = entry_of(&codes, *key)
-                        .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
-                        .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
-                    statics::entry_record(entry_bytes)
-                        .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
-                }
-                RowOutcome::Unkeyed(bytes) => statics::entry_record(bytes.as_slice())
-                    .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?,
-                RowOutcome::LirStub { .. } | RowOutcome::LirStubKeyed(_) => {
-                    return Err(box_err(
-                        ExportCliError::Decode {
-                            symbol: symbol.0,
-                            what: "unemitted LIR-only walk stub",
-                            shown: owned_str("BLZLRS01 stub remained after all-crate LTO", heap.alloc()),
-                        },
-                        heap,
-                    ));
-                }
-                RowOutcome::Lto { record, .. } => record.as_slice(),
-                RowOutcome::LtoCached(cas_key) => {
-                    let rec = lent
-                        .get(cas_key)
-                        .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
-                        .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
-                    let hdr = decode_lto_scc_header(rec.bytes)
-                        .ok_or_else(|| box_err(ExportCliError::Decode { symbol: symbol.0, what: "BLZOLT01 header", shown: owned_str("corrupt BLZOLT01 record", heap.alloc()) }, heap))?;
-                    hdr.record
-                }
-                RowOutcome::UnbuiltStub(bytes) => bytes.as_slice(),
-            };
-            let view = CodeView::read(rec_bytes)
-                .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-            if code_touches_tls(&view, tls_getter_sym, tls_desc_sym) {
-                has_tls = true;
-                break;
-            }
-        }
-    }
-
-    // Emit TLS getter + ender special records into `codes` before borrowing `&codes` immutably.
-    let tls_keys = if has_tls {
-        let getter = make_special(Special::Getter, &builder, &mut codes, alloc).map_err(|why| {
-            box_err(
-                ExportCliError::Special { what: "TLS getter", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-        let ender = make_special(Special::Ender, &builder, &mut codes, alloc).map_err(|why| {
-            box_err(
-                ExportCliError::Special { what: "TLS ender", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-        Some((getter.key, ender.key))
-    } else {
-        None
-    };
+    let tls_keys = detect_and_emit_tls_specials(
+        &walk,
+        outcomes.as_slice(),
+        lent,
+        &mut codes,
+        &builder,
+        frame,
+        heap,
+    )?;
 
     // Commit and root any extra LTO-discovered, local LTO cache, or TLS special records BEFORE
     // `ProgramIn` borrows `&codes` and BEFORE `blaze_export::export_par()` runs, so a linker error
     // never discards them.
     if lent.needs_commit()
-        || extra_walked
+        || lto_phase.extra_walked
         || tls_keys.is_some()
-        || persisted_inmem_lir > 0
-        || !lto_touched_keys.is_empty()
-        || !lto_touched_toolchain.is_empty()
+        || lto_phase.persisted_inmem_lir > 0
+        || !lto_phase.lto_touched_keys.is_empty()
+        || lto_phase.lto_touched_toolchain_any
     {
         checkpoint_export_roots(
             lent,
@@ -7032,7 +8453,7 @@ fn export_program<'f>(
             &maker.typing().kept,
             dep_typed_program.as_slice(),
             dep_typed_toolchain.as_slice(),
-            lto_touched_keys.as_slice(),
+            lto_phase.lto_touched_keys.as_slice(),
             frame,
             heap,
         )?;
@@ -7043,556 +8464,75 @@ fn export_program<'f>(
     // `DatumView` decode, and symbol formatting across `cx.scope()` chunk-stealing workers with
     // bounded per-worker frames and deterministic linear merge in exact `0..N` order (Rule 25).
     let assemble_began = phases.now();
-    let mut functions: AVec<'_, Function<'_>> = Vec::with_capacity_in(outcomes.len() + 2, alloc);
-    let mut symbol_names: AVec<'_, (CodeSymbol, &'_ str)> = Vec::with_capacity_in(outcomes.len() + 2, alloc);
-    let crate_names = build_crate_name_map(list, heap.shared());
-    let mut data: AVec<'_, Data<'_>> = Vec::new_in(alloc);
-    let mut seen_data: Set<Target, FixedState, Alloc<'_>> =
-        Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(outcomes.len() / 4) });
-    let mut tls_count = 0usize;
+    let assembled = assemble_export_rows(
+        cx,
+        standing.workers,
+        &env.clock,
+        root,
+        crates,
+        list,
+        &walk,
+        &maker,
+        names.records,
+        lent,
+        &codes,
+        outcomes.as_slice(),
+        tls_keys,
+        assemble_began,
+        phases,
+        watch,
+        picked.bin,
+        export_bump,
+        frame,
+        heap,
+    )?;
+    let edge_cache_hits = walk.edge_cache_hits();
+    drop(walk);
 
-    let mut assemble_inputs: AVec<'_, AssembleRowInput<'_>> = Vec::with_capacity_in(outcomes.len(), alloc);
-    for (row, outcome) in outcomes.iter().enumerate() {
-        let symbol = walk.symbol(row);
-        let tabled = walk.tabled(row);
-        let kind = walk.kind(row);
-        let payload = match outcome {
-            RowOutcome::LtoCached(cas_key) => {
-                let rec = lent
-                    .get(cas_key)
-                    .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
-                    .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
-                AssemblePayload::LtoCached { raw_lto_bytes: rec.bytes }
-            }
-            RowOutcome::Lto { record, vtable_data } => AssemblePayload::LtoInline {
-                record: record.as_slice(),
-                vtable_data: vtable_data.as_slice(),
-            },
-            RowOutcome::UnbuiltStub(stub_bytes) => AssemblePayload::UnbuiltStub { stub_bytes: stub_bytes.as_slice() },
-            RowOutcome::Keyed(key) => {
-                let entry_bytes = entry_of(&codes, *key)
-                    .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
-                    .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
-                AssemblePayload::Entry { entry_bytes }
-            }
-            RowOutcome::Unkeyed(bytes) => AssemblePayload::Entry { entry_bytes: bytes.as_slice() },
-            RowOutcome::LirStub { .. } | RowOutcome::LirStubKeyed(_) => {
-                return Err(box_err(
-                    ExportCliError::Decode {
-                        symbol: symbol.0,
-                        what: "unemitted LIR-only walk stub",
-                        shown: owned_str("BLZLRS01 stub remained at assemble time", heap.alloc()),
-                    },
-                    heap,
-                ));
-            }
-        };
-        assemble_inputs.push(AssembleRowInput { symbol, tabled, kind, payload });
-    }
-
-    let assemble_workers = usize::try_from(standing.workers.get().min(cx.workers())).unwrap_or(1);
-    if assemble_inputs.len() >= ASSEMBLE_PAR_MIN_ROWS && assemble_workers > 1 {
-        let _assemble_span = cx.span("export: parallel assemble");
-        let shared = heap.shared();
-        let inputs_slice = assemble_inputs.as_slice();
-        let row_count = inputs_slice.len();
-        let dispatch_order = lpt_assemble_dispatch_order(inputs_slice, alloc);
-        let dispatch_slice = dispatch_order.as_slice();
-        let format_symbols_in_workers = maker.program().is_none();
-        let num_chunks = row_count.div_ceil(ASSEMBLE_CHUNK_SIZE);
-        let worker_count = assemble_workers.min(num_chunks).max(1);
-        let next = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
-        let next_ref = &next;
-        let assemble_done = core::sync::atomic::AtomicUsize::new(0);
-        let assemble_done_ref = &assemble_done;
-        let assemble_last_ms = core::sync::atomic::AtomicU64::new(0);
-        let assemble_last_ms_ref = &assemble_last_ms;
-        let assemble_clock = &env.clock;
-        let assemble_bin = picked.bin;
-        let crate_names_ref = &crate_names;
-
-        let scope = cx.scope();
-        scope.narrow_workers(standing.workers, bstd::task::Class::Foreground);
-        let mut handles = Vec::with_capacity_in(worker_count, shared);
-        let est_per_worker = (row_count / worker_count).saturating_add(ASSEMBLE_CHUNK_SIZE);
-        for _ in 0..worker_count {
-            handles.push(scope.may_overlap(
-                "export: assemble worker",
-                4 << 20,
-                move |wcx: &Cx| -> Result<_, core::convert::Infallible> {
-                    let worker_frame = match Frame::with_reserve(ASSEMBLE_WORKER_FRAME, bstd::mem::Tag::Other) {
-                        Ok(f) => f,
-                        Err(_) => return Ok(Err(AssembleWorkerError::Frame)),
-                    };
-                    let seen: &TreesSeen = worker_frame.alloc(TreesSeen::default());
-                    let worker_names = match run_names::names_in(
-                        wcx,
-                        root,
-                        crates,
-                        crate::job_texts::Procs::None,
-                        seen,
-                        &worker_frame,
-                    ) {
-                        Ok(n) => n,
-                        Err(_) => return Ok(Err(AssembleWorkerError::Worker("assemble worker names_in failed"))),
-                    };
-                    let mut row_frame = match Frame::with_reserve(ASSEMBLE_ROW_FRAME, bstd::mem::Tag::Other) {
-                        Ok(f) => f,
-                        Err(_) => return Ok(Err(AssembleWorkerError::Frame)),
-                    };
-                    let mut lib_paths: Map<ItemKey, Option<String<SharedAlloc<'static>>>, FixedState, SharedAlloc<'static>> =
-                        Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(256) });
-                    let mut pos_cache: Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>> =
-                        Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(128) });
-                    let mut local: Vec<(usize, Result<AssembledRow<'_>, AssembleWorkerError>), SharedAlloc<'static>> =
-                        Vec::with_capacity_in(est_per_worker, shared);
-
-                    while let Some((start, end)) = steal_next_batch(next_ref, ASSEMBLE_CHUNK_SIZE, row_count) {
-                        if wcx.check().is_err() {
-                            return Ok(Err(AssembleWorkerError::Worker("assemble worker cancelled or timed out")));
-                        }
-                        for slot_idx in start..end {
-                            row_frame.reset();
-                            if row_frame.committed() > ASSEMBLE_ROW_TRIM {
-                                row_frame.trim(ASSEMBLE_ROW_KEEP);
-                            }
-                            let row_erased = Erased::new(&row_frame);
-                            let Some(&row_idx) = dispatch_slice.get(slot_idx) else {
-                                continue;
-                            };
-                            let Some(input) = inputs_slice.get(row_idx) else {
-                                continue;
-                            };
-                            let res = assemble_one_row(
-                                input,
-                                format_symbols_in_workers,
-                                worker_names.records,
-                                crate_names_ref,
-                                &mut lib_paths,
-                                &mut pos_cache,
-                                row_erased.handle(),
-                                shared,
-                            );
-                            local.push((row_idx, res));
-                        }
-                        let chunk_n = end.saturating_sub(start);
-                        let done_n = assemble_done_ref
-                            .fetch_add(chunk_n, core::sync::atomic::Ordering::Relaxed)
-                            .saturating_add(chunk_n);
-                        if watch.paths() {
-                            let now_ms = u64::try_from(
-                                assemble_clock.now().since(assemble_began).unwrap_or_default().as_millis(),
-                            )
-                            .unwrap_or(u64::MAX);
-                            let prev = assemble_last_ms_ref.load(core::sync::atomic::Ordering::Relaxed);
-                            if now_ms >= prev.saturating_add(blaze_screen::RUN_EVERY_MS)
-                                && assemble_last_ms_ref
-                                    .compare_exchange(
-                                        prev,
-                                        now_ms,
-                                        core::sync::atomic::Ordering::AcqRel,
-                                        core::sync::atomic::Ordering::Relaxed,
-                                    )
-                                    .is_ok()
-                            {
-                                report_build_activity(
-                                    watch,
-                                    "assembling",
-                                    assemble_bin,
-                                    Some((done_n.min(row_count), row_count)),
-                                    worker_count,
-                                    "records",
-                                    now_ms,
-                                );
-                            }
-                        }
-                    }
-                    Ok(Ok(local))
-                },
-            ));
-        }
-
-        // When `maker.program()` was constructed during this run, format instance symbol names on
-        // the coordinator thread CONCURRENTLY while the parallel workers decode/materialize records
-        // and datums, preserving 100% bit-identical symbol names for trait/impl members and locals.
-        if !format_symbols_in_workers {
-            let mut sym_name_buf: AString<'_> = String::new_in(alloc);
-            let mut item_paths: Map<ItemKey, Option<&'_ str>, FixedState, Alloc<'_>> =
-                Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(row_count / 4) });
-            let mut lib_paths: Map<ItemKey, Option<&'_ str>, FixedState, Alloc<'_>> =
-                Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(row_count / 8) });
-            let mut sym_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
-                .map_err(|_| box_err(ExportCliError::Frame, heap))?;
-            for row in 0..row_count {
-                if walk.kind(row) == RowKind::Instance {
-                    let symbol = walk.symbol(row);
-                    let tabled = walk.tabled(row);
-                    let sym_name = format_symbol_name_fast(
-                        symbol,
-                        tabled,
-                        walk.name(row),
-                        &maker,
-                        names.records,
-                        &crate_names,
-                        &mut item_paths,
-                        &mut lib_paths,
-                        &mut sym_name_buf,
-                        &mut sym_frame,
-                        export_bump,
-                    );
-                    symbol_names.push((symbol, sym_name));
-                }
-            }
-        }
-
-        // Join all workers with panic isolation (Rule 20) and scatter results into exact `0..N` order.
-        let mut assembled_slots: Vec<Option<Result<AssembledRow<'_>, AssembleWorkerError>>, SharedAlloc<'static>> =
-            Vec::with_capacity_in(row_count, shared);
-        for _ in 0..row_count {
-            assembled_slots.push(None);
-        }
-        let mut infra_err: Option<AssembleWorkerError> = None;
-        for handle in handles {
-            match handle.join(cx) {
-                Ok(Ok(part)) => {
-                    for (row_idx, res) in part {
-                        let Some(slot) = assembled_slots.get_mut(row_idx) else {
-                            infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker row index out of range"));
-                            continue;
-                        };
-                        if slot.is_some() {
-                            infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker duplicated row index"));
-                            continue;
-                        }
-                        *slot = Some(res);
-                    }
-                }
-                Ok(Err(err)) => {
-                    if infra_err.is_none() {
-                        infra_err = Some(err);
-                    }
-                }
-                Err(_) => {
-                    infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker task panicked or stopped"));
-                }
-            }
-        }
-        if scope.join(cx).is_err() {
-            infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker scope join failed"));
-        }
-        if let Some(err) = infra_err {
-            return Err(err.into_cli_error(heap));
-        }
-
-        // Fast deterministic linear merge in exact ascending `0..N` order (Rule 25).
-        for (row_idx, slot) in assembled_slots.into_iter().enumerate() {
-            let Some(res) = slot else {
-                return Err(AssembleWorkerError::Worker("assemble worker missed row").into_cli_error(heap));
-            };
-            let assembled = res.map_err(|err| err.into_cli_error(heap))?;
-            if let Some(name) = assembled.sym_name {
-                let sym = inputs_slice.get(row_idx).map_or(CodeSymbol([0; 32]), |i| i.symbol);
-                symbol_names.push((sym, export_bump.alloc_str(name.as_str())));
-            }
-            if let Some((sym, rec, tier)) = assembled.func {
-                let view = match rec {
-                    AssembledRecord::Borrowed(v) => v,
-                    AssembledRecord::Materialized(bytes) => {
-                        let copied: &'_ [u8] = export_bump.alloc_slice_copy(bytes.as_slice());
-                        CodeView::read(copied).map_err(|why| {
-                            box_err(
-                                ExportCliError::Materialize {
-                                    symbol: sym.0,
-                                    shown: owned_fmt(format_args!("read back: {why}"), frame, heap.alloc()),
-                                },
-                                heap,
-                            )
-                        })?
-                    }
-                };
-                functions.push(Function { symbol: sym, record: view, tier });
-            }
-            for d in assembled.datums {
-                if seen_data.insert(d.target) {
-                    let words = export_bump.alloc_slice_copy(d.words.as_slice());
-                    let outside = export_bump.alloc_slice_copy(d.outside.as_slice());
-                    data.push(Data {
-                        target: d.target,
-                        bytes: d.bytes,
-                        align: d.align,
-                        words,
-                        outside,
-                        place: d.place,
-                    });
-                    if d.target.space == Space::Tls {
-                        tls_count += 1;
-                    }
-                }
-            }
-        }
-    } else {
-        let mut sym_name_buf: AString<'_> = String::new_in(alloc);
-        let mut item_paths: Map<ItemKey, Option<&'_ str>, FixedState, Alloc<'_>> =
-            Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(outcomes.len() / 4) });
-        let mut lib_paths: Map<ItemKey, Option<&'_ str>, FixedState, Alloc<'_>> =
-            Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(outcomes.len() / 8) });
-        let mut sym_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
-            .map_err(|_| box_err(ExportCliError::Frame, heap))?;
-
-        for (row, input) in assemble_inputs.iter().enumerate() {
-            if row.is_multiple_of(256) {
-                let elapsed_ms = phases.since(assemble_began) / 1_000_000;
-                report_build_activity(
-                    watch,
-                    "assembling",
-                    picked.bin,
-                    Some((row, assemble_inputs.len())),
-                    1,
-                    "records",
-                    elapsed_ms,
-                );
-            }
-            let symbol = input.symbol;
-            if input.kind == RowKind::Instance {
-                let sym_name = format_symbol_name_fast(
-                    symbol,
-                    input.tabled,
-                    walk.name(row),
-                    &maker,
-                    names.records,
-                    &crate_names,
-                    &mut item_paths,
-                    &mut lib_paths,
-                    &mut sym_name_buf,
-                    &mut sym_frame,
-                    export_bump,
-                );
-                symbol_names.push((symbol, sym_name));
-            }
-            match input.payload {
-                AssemblePayload::LtoCached { raw_lto_bytes } => {
-                    let hdr = decode_lto_scc_header(raw_lto_bytes)
-                        .ok_or_else(|| box_err(ExportCliError::Decode { symbol: symbol.0, what: "BLZOLT01 header", shown: owned_str("corrupt BLZOLT01 record", heap.alloc()) }, heap))?;
-                    let raw_view = CodeView::read(hdr.record)
-                        .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "LTO code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                    let view = materialize_positionless(
-                        symbol,
-                        raw_view,
-                        |item, site| names.records.source_position(item, site, alloc),
-                        frame,
-                        export_bump,
-                        heap,
-                    )
-                    .map_err(|e| box_err(e, heap))?;
-                    functions.push(Function { symbol, record: view, tier: Tier::Optimized });
-                    hdr.each_vtable(|vtable_sym, datum_bytes| {
-                        push_datum(
-                            &mut data,
-                            &mut seen_data,
-                            &mut tls_count,
-                            Target { space: Space::Vtable, symbol: vtable_sym },
-                            datum_bytes,
-                            frame,
-                            export_bump,
-                            heap,
-                        )
-                    })?;
-                }
-                AssemblePayload::LtoInline { record, vtable_data } => {
-                    let raw_view = CodeView::read(record)
-                        .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "LTO code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                    let view = materialize_positionless(
-                        symbol,
-                        raw_view,
-                        |item, site| names.records.source_position(item, site, alloc),
-                        frame,
-                        export_bump,
-                        heap,
-                    )
-                    .map_err(|e| box_err(e, heap))?;
-                    functions.push(Function { symbol, record: view, tier: Tier::Optimized });
-                    for (vtable_sym, datum_bytes) in vtable_data.iter() {
-                        push_datum(
-                            &mut data,
-                            &mut seen_data,
-                            &mut tls_count,
-                            Target { space: Space::Vtable, symbol: *vtable_sym },
-                            datum_bytes.as_slice(),
-                            frame,
-                            export_bump,
-                            heap,
-                        )?;
-                    }
-                }
-                AssemblePayload::UnbuiltStub { stub_bytes } => {
-                    let view = CodeView::read(stub_bytes)
-                        .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "stub code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                    functions.push(Function { symbol, record: view, tier: Tier::Fast });
-                }
-                AssemblePayload::Entry { entry_bytes } => {
-                    let rec_bytes = statics::entry_record(entry_bytes)
-                        .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                    match input.kind {
-                        RowKind::Instance => {
-                            let raw_view = CodeView::read(rec_bytes)
-                                .map_err(|why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "code record", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                            let view = materialize_positionless(
-                                symbol,
-                                raw_view,
-                                |item, site| names.records.source_position(item, site, alloc),
-                                frame,
-                                export_bump,
-                                heap,
-                            )
-                            .map_err(|e| box_err(e, heap))?;
-                            functions.push(Function { symbol, record: view, tier: Tier::Fast });
-                            statics::each_vtable_datum(
-                                entry_bytes,
-                                |vtable_sym, datum_bytes| {
-                                    push_datum(
-                                        &mut data,
-                                        &mut seen_data,
-                                        &mut tls_count,
-                                        Target { space: Space::Vtable, symbol: vtable_sym },
-                                        datum_bytes,
-                                        frame,
-                                        export_bump,
-                                        heap,
-                                    )
-                                },
-                                |why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "vtable entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap),
-                            )?;
-                        }
-                        RowKind::Static => {
-                            push_datum(
-                                &mut data,
-                                &mut seen_data,
-                                &mut tls_count,
-                                Target { space: Space::Static, symbol },
-                                rec_bytes,
-                                frame,
-                                export_bump,
-                                heap,
-                            )?;
-                            statics::each_vtable_datum(
-                                entry_bytes,
-                                |vtable_sym, datum_bytes| {
-                                    push_datum(
-                                        &mut data,
-                                        &mut seen_data,
-                                        &mut tls_count,
-                                        Target { space: Space::Vtable, symbol: vtable_sym },
-                                        datum_bytes,
-                                        frame,
-                                        export_bump,
-                                        heap,
-                                    )
-                                },
-                                |why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "vtable entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap),
-                            )?;
-                        }
-                        RowKind::ThreadLocal => {
-                            push_datum(
-                                &mut data,
-                                &mut seen_data,
-                                &mut tls_count,
-                                Target { space: Space::Tls, symbol },
-                                rec_bytes,
-                                frame,
-                                export_bump,
-                                heap,
-                            )?;
-                            statics::each_vtable_datum(
-                                entry_bytes,
-                                |vtable_sym, datum_bytes| {
-                                    push_datum(
-                                        &mut data,
-                                        &mut seen_data,
-                                        &mut tls_count,
-                                        Target { space: Space::Vtable, symbol: vtable_sym },
-                                        datum_bytes,
-                                        frame,
-                                        export_bump,
-                                        heap,
-                                    )
-                                },
-                                |why| box_err(ExportCliError::Decode { symbol: symbol.0, what: "vtable entry", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap),
-                            )?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    drop(assemble_inputs);
-
-    let tls_runtime = match tls_keys {
-        Some((getter_key, ender_key)) => {
-            for (sym, key, what, sym_name) in [
-                (tls_getter_sym, getter_key, "TLS getter", "__blaze_tls_getter"),
-                (tls_ender_sym, ender_key, "TLS ender", "__blaze_tls_ender"),
-            ] {
-                let entry_bytes = entry_of(&codes, key)
-                    .map_err(|why| box_err(ExportCliError::Store { symbol: sym.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
-                    .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: sym.0 }, heap))?;
-                let rec_bytes = statics::entry_record(entry_bytes)
-                    .map_err(|why| box_err(ExportCliError::Decode { symbol: sym.0, what, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                let view = CodeView::read(rec_bytes)
-                    .map_err(|why| box_err(ExportCliError::Decode { symbol: sym.0, what, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
-                functions.push(Function { symbol: sym, record: view, tier: Tier::Fast });
-                symbol_names.push((sym, sym_name));
-            }
-            Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })
-        }
-        None => None,
-    };
-
-    let export_profile = (!lto_hot_symbols.is_empty()).then_some(Profile {
-        digest: lto_profile_digest,
-        hot: lto_hot_symbols.as_slice(),
+    let lto_hot = lto_phase.lto_hot_symbols.len();
+    let export_profile = (!lto_phase.lto_hot_symbols.is_empty()).then_some(Profile {
+        digest: lto_phase.lto_profile_digest,
+        hot: lto_phase.lto_hot_symbols.as_slice(),
     });
-    let data_count = data.len();
+    let data_count = assembled.data.len();
+    let tls_count = assembled.tls_count;
     let program_in = ProgramIn {
         name: picked.bin,
-        functions: functions.as_slice(),
-        data: data.as_slice(),
+        functions: assembled.functions.as_slice(),
+        data: assembled.data.as_slice(),
         entry,
         panic: export_panic,
         personality,
-        tls: tls_runtime,
+        tls: assembled.tls_runtime,
         profile: export_profile,
         natives: native_export.image.as_ref(),
         exports: native_export.exports.as_slice(),
         inits: rust_inits.as_slice(),
-        symbol_names: symbol_names.as_slice(),
+        symbol_names: assembled.symbol_names.as_slice(),
         producer: Some(concat!("blaze ", env!("CARGO_PKG_VERSION"))),
     };
 
     let assemble_ns = phases.since(assemble_began);
-    watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Linking));
-    let link_progress = LinkProgress::new(watch, &env.clock, phases.now(), platform);
-    link_progress.maybe_emit("layout", 0, functions.len().max(1), export_workers.max(1), true);
-    let export_runner = CliExportRunner {
+    let linked = link_export_program(
         cx,
-        workers: standing.workers,
-        shared: heap.shared(),
+        fs,
+        standing.workers,
+        &env.clock,
+        platform,
+        output_path,
+        &program_in,
+        export_workers,
+        link_began,
         phases,
-        began: link_began,
-        progress: Some(link_progress),
-    };
-    let mut exe_bytes: AVec<'_, u8> = Vec::new_in(heap.alloc());
-    let (exported, link_times) = {
-        let _link_span = cx.span("export: blaze_export::export_par");
-        blaze_export::export_par(&program_in, platform, &mut exe_bytes, heap.alloc(), &export_runner)
-            .map_err(|error| box_err(ExportCliError::Export(error), heap))?
-    };
+        watch,
+        frame,
+        heap,
+    )?;
 
-    // Release immutable borrows of `codes` and ensure any remaining store mutations are committed
-    // and rooted (Rule 3: refuse instead of silently dropping).
-    drop(functions);
-    drop(symbol_names);
-    drop(data);
-    drop(seen_data);
+    // Release immutable borrows of `codes` and `outcomes`, reclaiming heap buffers before I/O,
+    // and ensure any remaining store mutations are committed and rooted (Rule 3).
+    drop(assembled);
+    drop(outcomes);
     if lent.needs_commit() {
         checkpoint_export_roots(
             lent,
@@ -7602,42 +8542,41 @@ fn export_program<'f>(
             &maker.typing().kept,
             dep_typed_program.as_slice(),
             dep_typed_toolchain.as_slice(),
-            lto_touched_keys.as_slice(),
+            lto_phase.lto_touched_keys.as_slice(),
             frame,
             heap,
         )?;
     }
     drop(codes);
 
-    let io_began = phases.now();
-    write_executable(cx, fs, output_path, exe_bytes.as_slice(), heap)?;
-    let io_ns = phases.since(io_began);
+    let io_ns = write_export_outputs(cx, fs, output_path, &linked, phases, heap)?;
     let link_ns = phases.since(link_began);
     Ok(ExportSummary {
         output: output_path,
-        exported,
+        exported: linked.exported,
         data_count,
         tls_count,
-        compiled,
-        cached,
-        edge_cache_hits: walk.edge_cache_hits(),
-        unkeyed,
-        stubs,
-        lto_bodies,
-        lto_inlined,
+        compiled: counts.compiled,
+        cached: counts.cached,
+        edge_cache_hits,
+        unkeyed: counts.unkeyed,
+        stubs: counts.stubs,
+        lto_bodies: lto_phase.lto_bodies,
+        lto_inlined: lto_phase.lto_inlined,
         lto_hot,
+        delta_report: linked.delta_report,
         phase_times: ExportPhaseTimes {
             front_ns,
             walk_ns,
             lto_ns,
             link_ns,
-            lto_times,
+            lto_times: lto_phase.lto_times,
             assemble_ns,
-            link_times,
+            link_times: linked.link_times,
             io_ns,
         },
         shared_front_stats: shared_front.stats(),
-        unified_stats,
+        unified_stats: lto_phase.unified_stats,
         top_stats,
     })
 }
@@ -7748,6 +8687,186 @@ fn write_output_file(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8], executab
 /// executable (`0o755`) on real Unix hosts.
 fn write_executable(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8], heap: &'static blaze_own::Heap) -> Result<(), CliError> {
     write_output_file(cx, fs, output_path, bytes, true, heap)
+}
+
+/// Reads an existing output file (executable or `.blaze-slots` sidecar) through `bstd::fs` into
+/// `frame`. Returns `Ok(None)` ONLY when the file does not exist (`FsKind::NotFound`); invalid
+/// paths, home errors, and real filesystem I/O errors are returned as typed [`CliError`]s
+/// (Rule 3: never silently swallow I/O failures).
+fn read_existing_output_file<'f>(
+    cx: &Cx,
+    fs: &Fs,
+    path_str: &str,
+    frame: &'f Frame,
+    label: &'static str,
+    heap: &'static blaze_own::Heap,
+) -> Result<Option<bstd::mem::Bytes<'f>>, CliError> {
+    let target = parse_output_target(path_str).map_err(|why| {
+        box_err(ExportCliError::BadOutputPath { path: owned_str(path_str, heap.alloc()), why }, heap)
+    })?;
+    let mut bytes = bstd::mem::Bytes::new_in(frame, label);
+    let read_res = match target {
+        OutputTarget::Relative(rel) => {
+            let path = Path::new(rel).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
+            fs.root().read_all(cx, &path, &mut bytes)
+        }
+        OutputTarget::Absolute { parent, dir, file } => {
+            let dir_path = Path::new(dir).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
+            let file_path = Path::new(file).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
+            let out_dir = fs.home(cx, parent, &dir_path).map_err(|e| box_err(ExportCliError::OutputHome(e), heap))?;
+            out_dir.read_all(cx, &file_path, &mut bytes)
+        }
+    };
+    match read_res {
+        Ok(_) => Ok(Some(bytes)),
+        Err(err) if err.kind == FsKind::NotFound => Ok(None),
+        Err(err) => Err(box_err(ExportCliError::ReadOutput(err), heap)),
+    }
+}
+
+enum MachoDeltaAttempt<'a> {
+    Patched {
+        bytes: AVec<'a, u8>,
+        exported: Exported,
+        encoded_slots: Option<AVec<'a, u8>>,
+        patched_fns: usize,
+        total_fns: usize,
+        touched_pages: usize,
+    },
+    NeedFullLink {
+        reason: DeltaSkipNote,
+    },
+}
+
+/// Attempts an `O(|changed|)` incremental Mach-O delta patch-link against the previous executable
+/// at `output_path` and its persisted `BLZSLT01` sidecar at `slot_path` (Rules 3, 21, 25).
+/// Reads the baseline executable and sidecar into a local short-lived frame dropped on return so
+/// fallback full links never retain duplicate image bytes in `export_frame`.
+#[expect(clippy::too_many_arguments, reason = "delta link coordinator joins fs, output paths, ProgramIn, error frame, heap, and runner")]
+fn try_macho_delta_link<R: ExportRunner>(
+    cx: &Cx,
+    fs: &Fs,
+    output_path: &str,
+    slot_path: &str,
+    program_in: &ProgramIn<'_>,
+    err_frame: &Frame,
+    heap: &'static blaze_own::Heap,
+    runner: &R,
+) -> Result<MachoDeltaAttempt<'static>, CliError> {
+    let _delta_span = cx.span("export: macho_delta_link");
+    let alloc = heap.alloc();
+    let delta_read_frame = Frame::with_reserve(DELTA_READ_FRAME_RESERVE, bstd::mem::Tag::Other)
+        .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+
+    let Some(slot_raw) =
+        read_existing_output_file(cx, fs, slot_path, &delta_read_frame, "BLZSLT01 slot table sidecar", heap)?
+    else {
+        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
+    };
+    let Some(prev_binary) =
+        read_existing_output_file(cx, fs, output_path, &delta_read_frame, "previous Mach-O executable", heap)?
+    else {
+        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
+    };
+    if prev_binary.as_slice().is_empty() {
+        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::NoBaseline });
+    }
+
+    let prev_slots = match SlotTable::decode(slot_raw.as_slice(), alloc) {
+        Ok(table) => table,
+        Err(err) => return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::CorruptSidecar(err) }),
+    };
+    if !prev_slots.has_full_meta() {
+        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::MissingSlotMeta });
+    }
+
+    let inputs_digest = blaze_export::program_delta_inputs_digest(program_in, alloc);
+    if inputs_digest != prev_slots.inputs_digest() {
+        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::InputsChanged });
+    }
+
+    let total_fns = program_in.functions.len();
+    if u32::try_from(total_fns).ok() != Some(prev_slots.user_fn_count()) {
+        return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
+    }
+
+    let mut seen_slots: AVec<'_, bool> = Vec::from_elem_in(false, prev_slots.slots().len(), alloc);
+    let mut changed: AVec<'_, (CodeSymbol, CodeView<'_>)> = Vec::new_in(alloc);
+    for f in program_in.functions {
+        let Some(slot_idx) = prev_slots.slot_index(f.symbol) else {
+            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
+        };
+        let Some(meta) = prev_slots.slot_meta(slot_idx) else {
+            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::MissingSlotMeta });
+        };
+        if !meta.is_user_fn {
+            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
+        }
+        let Some(seen) = seen_slots.get_mut(slot_idx) else {
+            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
+        };
+        if *seen {
+            return Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::FunctionSetChanged });
+        }
+        *seen = true;
+        if blaze_export::raw_record_digest(f.record.bytes()) != meta.record_digest {
+            changed.push((f.symbol, f.record));
+        }
+    }
+
+    let changed_len = changed.len();
+    let exceeds_ratio = total_fns >= 64 && changed_len.saturating_mul(4) > total_fns;
+    if changed_len > MACHO_DELTA_MAX_CHANGED_FNS || exceeds_ratio {
+        return Ok(MachoDeltaAttempt::NeedFullLink {
+            reason: DeltaSkipNote::TooManyChanged { changed: changed_len, total: total_fns },
+        });
+    }
+
+    match blaze_export::export_par_macho_delta(
+        prev_binary.as_slice(),
+        &prev_slots,
+        changed.as_slice(),
+        alloc,
+        runner,
+    )
+    .map_err(|error| box_err(ExportCliError::Export(error), heap))?
+    {
+        DeltaResult::RequiresFullLink(refusal) => {
+            Ok(MachoDeltaAttempt::NeedFullLink { reason: DeltaSkipNote::Refused(refusal) })
+        }
+        DeltaResult::Patched { bytes, updated_slots, touched_pages } => {
+            let exported = blaze_export::summarize_macho_delta(program_in, &updated_slots, bytes.as_slice())
+                .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
+            if changed_len == 0 && touched_pages == 0 {
+                // Zero-change warm hit: skip redundant sidecar encoding and release `bytes` immediately.
+                return Ok(MachoDeltaAttempt::Patched {
+                    bytes: Vec::new_in(alloc),
+                    exported,
+                    encoded_slots: None,
+                    patched_fns: 0,
+                    total_fns,
+                    touched_pages: 0,
+                });
+            }
+            let encoded_slots = updated_slots.encode(alloc).map_err(|why| {
+                box_err(
+                    ExportCliError::KeepRoots {
+                        class: "BLZSLT01 slot table encode",
+                        shown: owned_fmt(format_args!("{why}"), err_frame, heap.alloc()),
+                    },
+                    heap,
+                )
+            })?;
+            Ok(MachoDeltaAttempt::Patched {
+                bytes,
+                exported,
+                encoded_slots: Some(encoded_slots),
+                patched_fns: changed_len,
+                total_fns,
+                touched_pages,
+            })
+        }
+    }
 }
 
 /// Marks `output_path` executable (`0o755`) via safe `blaze_sys::posix` calls (`openat` + `fchmod`).
@@ -7964,38 +9083,32 @@ fn print_summary(
     frame: &Frame,
 ) -> Result<(), CliError> {
     let wall_ms = wall_ns / 1_000_000;
-    match (summary.tls_count > 0, summary.stubs > 0) {
-        (true, true) => out.line(
-            cx,
-            format_args!(
-                "built {} ({} bytes, {} functions, {} stubs, {} data, {} tls, {} ms)",
-                summary.output, summary.exported.len, summary.exported.functions, summary.stubs, summary.data_count, summary.tls_count, wall_ms
-            ),
-        )?,
-        (true, false) => out.line(
-            cx,
-            format_args!(
-                "built {} ({} bytes, {} functions, {} data, {} tls, {} ms)",
-                summary.output, summary.exported.len, summary.exported.functions, summary.data_count, summary.tls_count, wall_ms
-            ),
-        )?,
-        (false, true) => out.line(
-            cx,
-            format_args!(
-                "built {} ({} bytes, {} functions, {} stubs, {} data, {} ms)",
-                summary.output, summary.exported.len, summary.exported.functions, summary.stubs, summary.data_count, wall_ms
-            ),
-        )?,
-        (false, false) => out.line(
-            cx,
-            format_args!(
-                "built {} ({} bytes, {} functions, {} data, {} ms)",
-                summary.output, summary.exported.len, summary.exported.functions, summary.data_count, wall_ms
-            ),
-        )?,
+    let erased = Erased::new(frame);
+    let mut summary_line = String::new_in(erased.handle());
+    {
+        use core::fmt::Write as _;
+        let _ = write!(
+            summary_line,
+            "built {} ({} bytes, {} functions",
+            summary.output, summary.exported.len, summary.exported.functions
+        );
+        if summary.stubs > 0 {
+            let _ = write!(summary_line, ", {} stubs", summary.stubs);
+        }
+        let _ = write!(summary_line, ", {} data", summary.data_count);
+        if summary.tls_count > 0 {
+            let _ = write!(summary_line, ", {} tls", summary.tls_count);
+        }
+        if let DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages } = summary.delta_report {
+            let _ = write!(
+                summary_line,
+                ", patched {patched_fns}/{total_fns} functions, {touched_pages} pages re-signed"
+            );
+        }
+        let _ = write!(summary_line, ", {wall_ms} ms)");
     }
+    out.line(cx, format_args!("{}", summary_line.as_str()))?;
     if stats {
-        let erased = Erased::new(frame);
         let mut report = String::new_in(erased.handle());
         let _ = summary.exported.report(&mut report);
         for line in report.as_str().lines() {
@@ -8039,6 +9152,18 @@ fn print_summary(
             summary.phase_times.io_ns,
         );
         err.line(cx, format_args!("{}", link_line.as_str()))?;
+        match summary.delta_report {
+            DeltaLinkReport::NotApplicable => {}
+            DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages } => {
+                err.line(
+                    cx,
+                    format_args!("link delta: patched {patched_fns}/{total_fns} functions, {touched_pages} pages re-signed"),
+                )?;
+            }
+            DeltaLinkReport::FullLink { reason } => {
+                err.line(cx, format_args!("link delta: full-link ({reason})"))?;
+            }
+        }
         let sf = summary.shared_front_stats;
         if sf.head_hits
             + sf.head_misses
@@ -9727,7 +10852,7 @@ mod tests {
             .insert(sym_closed, digest_closed, callee_closed, &[], &[], &[], alloc)
             .expect("insert closed only");
 
-        rec.save_into(&lent, shape, cert_a, closed_a, producer, &mut roots, &frame, alloc, heap)
+        rec.save_into(&lent, shape, cert_a, closed_a, producer, &mut roots, &frame, heap)
             .expect("save BLZCEG01");
 
         // 0-edit warm rebuild (`cert_a`, `closed_a`): hits exact-cert full cache (both rows!).
@@ -9853,5 +10978,135 @@ mod tests {
         // Row 3 (256B) first, then tie between row 2 (32B, sym_lo) before row 1 (32B, sym_hi),
         // then row 0 (8B) last.
         assert_eq!(order.as_slice(), &[3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn read_existing_output_file_treats_only_not_found_as_absent_and_surfaces_io_errors() {
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let heap = blaze_own::testing::heap();
+        let io = Io::simulated(SimWorld::new(303, Limits::USUAL));
+        let fs = io.fs().expect("sim fs");
+        let workers_1 = core::num::NonZeroU32::new(1).expect("1 worker");
+        io.with_test_workers(workers_1, |cx| {
+            let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+            // Cold path: missing file returns Ok(None).
+            let missing = read_existing_output_file(cx, &fs, "out/app.blaze-slots", &frame, "missing", heap)
+                .expect("NotFound must map to Ok(None)");
+            assert!(missing.is_none());
+
+            // Existing regular file returns Ok(Some(bytes)).
+            let file_path = Path::new("out/app").expect("path");
+            fs.root()
+                .publish(cx, &file_path, Content::bytes(b"macho-bytes"), Durable::No)
+                .expect("publish file");
+            let present = read_existing_output_file(cx, &fs, "out/app", &frame, "present", heap)
+                .expect("present file")
+                .expect("Some(bytes)");
+            assert_eq!(present.as_slice(), b"macho-bytes");
+
+            // Rule 3: reading a directory path (IsADirectory) or invalid path MUST return Err, not Ok(None).
+            let dir_err = read_existing_output_file(cx, &fs, "out", &frame, "dir", heap);
+            assert!(dir_err.is_err(), "IsADirectory must be refused as Err, never silently swallowed");
+            let bad_path = read_existing_output_file(cx, &fs, "", &frame, "bad", heap);
+            assert!(bad_path.is_err(), "invalid output path must be refused as Err");
+        });
+    }
+
+    #[test]
+    fn make_unbuilt_stub_record_resets_row_scratch_and_returns_decodable_shared_record() {
+        let heap = blaze_own::testing::heap();
+        let mut row_scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("row scratch");
+        let sym = CodeSymbol::of_name("unbuilt_cold_callee");
+        let mut first_used = 0usize;
+        for i in 0..32usize {
+            let bytes = make_unbuilt_stub_record(
+                sym,
+                format_args!("blaze build: called unbuilt function #{i}"),
+                &mut row_scratch,
+                heap,
+            )
+            .expect("stub record");
+            let view = CodeView::read(bytes.as_slice()).expect("decode stub CodeView");
+            assert_eq!(view.positions(), 0);
+            assert_eq!(view.code().len(), 14 * 4);
+            if i == 0 {
+                first_used = row_scratch.used();
+            } else {
+                // `row_scratch` is reset before each stub so repeated calls never grow linearly.
+                assert!(row_scratch.used() <= first_used.saturating_add(64));
+            }
+        }
+    }
+
+    #[test]
+    fn export_put_flusher_commits_at_batch_threshold_and_flushes_remainder() {
+        use blaze_cas::Key as CasKey;
+        use blaze_cas::plain::{Liveness, Namespace, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_ids::ContentId;
+        use blaze_keyed::kind::ReservedTag;
+        use crate::store::plain_place::{Facts, config, open};
+
+        assert_eq!(EXPORT_PUT_FLUSH_BATCH, 4096);
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let open_proc = |sim: Sim, nonce: u64| {
+            let mut cfg = config(
+                FileName::new("store").expect("dir"),
+                &StoreSettings::default(),
+                Facts { boot: Some(1), nonce },
+                alloc,
+            );
+            cfg.liveness = Liveness::Reached;
+            open(sim, cfg, alloc).expect("open store")
+        };
+
+        let sim = Sim::new(404, Faults::default());
+        let lent = open_proc(sim, 1);
+        let mut flusher = ExportPutFlusher::new(EXPORT_PUT_FLUSH_BATCH);
+
+        let k1 = CasKey(ContentId::of("export put flusher test", b"rec-1"));
+        let k2 = CasKey(ContentId::of("export put flusher test", b"rec-2"));
+        let k3 = CasKey(ContentId::of("export put flusher test", b"rec-3"));
+        let tag = ReservedTag::Code.tag();
+
+        // Accumulating up to `EXPORT_PUT_FLUSH_BATCH - 1` must NOT trigger a commit yet.
+        lent.put(&k1, Namespace::LOCAL, tag, b"code-record-1").expect("put k1");
+        assert!(!flusher.record_and_maybe_flush(EXPORT_PUT_FLUSH_BATCH - 1, &lent).expect("below threshold"));
+        assert_eq!(flusher.unflushed_puts, EXPORT_PUT_FLUSH_BATCH - 1);
+        assert!(lent.needs_commit());
+        assert_eq!(lent.counts().commits, 0);
+
+        // Reaching `EXPORT_PUT_FLUSH_BATCH` triggers `lent.commit()` and resets `unflushed_puts`.
+        lent.put(&k2, Namespace::LOCAL, tag, b"code-record-2").expect("put k2");
+        assert!(flusher.record_and_maybe_flush(1, &lent).expect("at threshold"));
+        assert_eq!(flusher.unflushed_puts, 0);
+        assert!(!lent.needs_commit());
+        assert_eq!(lent.counts().commits, 1);
+
+        // Partial remainder below threshold is committed on explicit walk-exit flush.
+        lent.put(&k3, Namespace::LOCAL, tag, b"code-record-3").expect("put k3");
+        assert!(!flusher.record_and_maybe_flush(1, &lent).expect("remainder below threshold"));
+        assert_eq!(flusher.unflushed_puts, 1);
+        assert!(lent.needs_commit());
+        assert!(flusher.flush(&lent).expect("closing flush"));
+        assert_eq!(flusher.unflushed_puts, 0);
+        assert!(!lent.needs_commit());
+        assert_eq!(lent.counts().commits, 2);
+
+        // Repeated flush with `unflushed_puts == 0` is a no-op (zero extra commits).
+        assert!(!flusher.flush(&lent).expect("noop flush"));
+        assert_eq!(lent.counts().commits, 2);
+
+        // Reopen store without calling closing `after_answer` (simulating mid-build exit/cancel):
+        // all periodically and exit-flushed records are durable in CAS.
+        let sim = lent.into_store().into_driver();
+        let verify = open_proc(sim, 2);
+        assert_eq!(verify.get(&k1).expect("get k1").map(|l| l.bytes), Some(&b"code-record-1"[..]));
+        assert_eq!(verify.get(&k2).expect("get k2").map(|l| l.bytes), Some(&b"code-record-2"[..]));
+        assert_eq!(verify.get(&k3).expect("get k3").map(|l| l.bytes), Some(&b"code-record-3"[..]));
     }
 }

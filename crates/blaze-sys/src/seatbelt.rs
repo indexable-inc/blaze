@@ -59,6 +59,7 @@ mod ffi {
     }
 }
 
+#[inline(always)]
 fn last_errno() -> Errno {
     // SAFETY: `__error` returns this thread's live `errno`.
     Errno::from_raw(unsafe { *ffi::__error() } as u16)

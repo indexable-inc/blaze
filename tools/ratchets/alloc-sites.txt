@@ -89,7 +89,6 @@ blaze-unit-graph	0	0	0	1
 blaze-url	16	0	0	0
 blaze-v2-proof	21	0	0	7
 blaze-vt	0	0	0	3
-blaze-wasi	14	0	4	1
 blaze-world	0	0	2	11
 edition	0	2	0	0
 gpu-macros	0	0	0	4

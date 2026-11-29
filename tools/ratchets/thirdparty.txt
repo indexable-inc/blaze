@@ -24,7 +24,6 @@ blaze-manifest	url
 blaze-mem	libc
 blaze-proc-macro	libc
 blaze-proc-macro	tracing
-blaze-proc-macro	wasmtime
 blaze-protocol	serde
 blaze-remote	ring
 blaze-report	serde
@@ -36,6 +35,5 @@ blaze-screen	serde
 blaze-source	rustc-stable-hash
 blaze-source	serde
 blaze-source	url
-blaze-wasi	wasmtime
 stdx	libc
 stdx	stacker

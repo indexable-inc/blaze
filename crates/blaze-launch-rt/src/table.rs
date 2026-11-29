@@ -13,7 +13,7 @@
 //! of its driver (`blaze_launch::launch`, "The driver's part").
 
 use core::cell::Cell;
-use core::ffi::c_void;
+use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -384,12 +384,51 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
     false
 }
 
+/// Saves the calling thread's `errno` on entry to [`resolve`] and restores it on exit so lazy
+/// stub resolution (whose `getpid`, kernel wait, socket, or native-init syscalls may overwrite
+/// `errno`) is invisible to a caller checking `errno` after a failed FFI call.
+///
+/// Async-signal-safe and allocation-free: reads and writes only the thread-local `errno` slot.
+struct ErrnoGuard {
+    ptr: *mut c_int,
+    saved: c_int,
+}
+
+impl ErrnoGuard {
+    #[inline]
+    fn save() -> Self {
+        #[cfg(target_os = "macos")]
+        // SAFETY: `__error()` returns a valid, aligned pointer to the calling thread's `errno`
+        // slot for the lifetime of the thread and is async-signal-safe.
+        let ptr = unsafe { libc::__error() };
+        #[cfg(target_os = "linux")]
+        // SAFETY: `__errno_location()` returns a valid, aligned pointer to the calling thread's
+        // `errno` slot for the lifetime of the thread and is async-signal-safe.
+        let ptr = unsafe { libc::__errno_location() };
+        // SAFETY: `ptr` is the calling thread's live `errno` slot returned above.
+        let saved = unsafe { *ptr };
+        Self { ptr, saved }
+    }
+}
+
+impl Drop for ErrnoGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` is the calling thread's live `errno` slot captured in `save()`, and
+        // `ErrnoGuard` is `!Send` on `resolve`'s stack so it always drops on the same thread.
+        unsafe {
+            *self.ptr = self.saved;
+        }
+    }
+}
+
 /// What a stub calls, through `arch::resolver`: asks the control thread for the code of the
 /// slot whose stub is at `stub` and waits for it; gives the address of the slot's word, which
 /// the resolver jumps through. When no code can come it stops the process, naming why
 /// (launcher.md, section 4: a stub that fires on a function with an error stops the program
 /// with the diagnostic).
 pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const usize {
+    let _errno = ErrnoGuard::save();
     // SAFETY: `context` is the pointer `Driver::new` wrote into the stub region's head: an
     // `Arc<Shared>` whose count it leaked for exactly this, so the `Shared` lives as long as
     // the process, and a `Shared` is `Sync`.

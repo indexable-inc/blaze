@@ -885,7 +885,26 @@ fn ensure_viewer_and_open_explore() -> ! {
     std::process::exit(0);
 }
 
+/// Forces `DT_NEEDED libm.so.6` into the Linux launcher binary so `dlsym(RTLD_DEFAULT, ...)`
+/// resolves IEEE-754 math intrinsics (`log2`, `sin`, `cos`, `pow`, `exp`, `fmod`, etc.) just as
+/// `libSystem.B.dylib` does on macOS. Referencing a real `libm` symbol (`log2`) through
+/// `black_box` from `main` prevents `--as-needed`, `--gc-sections`, and LTO from dropping
+/// `libm.so.6`, and ensures `ld.so` maps it at process startup before any test sandbox restricts
+/// filesystem access.
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn retain_libm() {
+    #[link(name = "m")]
+    unsafe extern "C" {
+        fn log2(x: f64) -> f64;
+    }
+    let f: unsafe extern "C" fn(f64) -> f64 = log2;
+    let _ = core::hint::black_box(f);
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    retain_libm();
     // Before any thread and any wait: a stub's wait and the control thread's use direct
     // system calls, which keep no per-thread state (THREADS.md D6; blaze_launch_rt::stub_wait).
     blaze_core::wait::choose(blaze_core::wait::Waits::Direct);

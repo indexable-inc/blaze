@@ -690,8 +690,8 @@ const SHIM: &[u8] = include_bytes!("../guest/script_process.rs");
 
 /// Current build-script module identity header (`blaze build-script module native 1`):
 /// native host binaries only; stale `.wasm` records from older homes (`wasm64 8` and earlier)
-/// never match.
-pub const WASM_MODULE_HEADER: &str = "blaze build-script module native 1";
+/// never match. Shares [`NATIVE_BOOTSTRAP_HEADER`] so the header literal has one home.
+pub const WASM_MODULE_HEADER: &str = NATIVE_BOOTSTRAP_HEADER;
 
 /// Current native host build-script module identity header (`blaze build-script module 3`): kept
 /// at v3 so existing Tier-2 native host records remain usable without re-bootstrapping while

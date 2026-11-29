@@ -1049,7 +1049,7 @@ pub fn run_native_build_script(
         .to_str()
         .ok_or_else(|| NativeBridgeError::Protocol("non-UTF-8 out_dir path".to_owned()))?;
 
-    let mut canon_extra = Vec::with_capacity(extra_read_dirs.len());
+    let mut canon_extra = Vec::with_capacity(extra_read_dirs.len() + 1);
     for dir in extra_read_dirs {
         let c = std::fs::canonicalize(dir)?;
         let s = c
@@ -1061,6 +1061,90 @@ pub fn run_native_build_script(
 
     let bin_bytes = std::fs::read(&canon_bin)?;
     let bin_digest = Digest(bstd::digest::blake3(&bin_bytes));
+
+    let mut env: Vec<(&str, &str)> = Vec::with_capacity(env_vars.len() + 4);
+    env.push(("CARGO_MANIFEST_DIR", manifest_str));
+    env.push(("OUT_DIR", out_str));
+    env.push(("SOURCE_DATE_EPOCH", "0"));
+    env.push(("TMPDIR", out_str));
+    for &(k, v) in env_vars {
+        env.push((k, v));
+    }
+    env.sort_by(|a, b| a.0.cmp(b.0));
+    let mut dedup_env: Vec<(&str, &str)> = Vec::with_capacity(env.len());
+    for pair in env {
+        match dedup_env.last_mut() {
+            Some(last) if last.0 == pair.0 => *last = pair,
+            _ => dedup_env.push(pair),
+        }
+    }
+
+    // Grant hermetic execute helpers for:
+    // 1. A staged absolute `RUSTC` shim inside an explicitly granted read root (such as
+    //    `<store>/build-script/pinned-rustc-<sha256>.sh`).
+    // 2. `/bin/sh` (and on macOS `/private/var/select` + the selectable shells, on Linux the
+    //    canonical `/bin/sh` target) whenever either the build script or the staged `RUSTC` shim
+    //    is a `#!` script.
+    let mut helper_paths: Vec<String> = Vec::new();
+    let push_helper = |list: &mut Vec<String>, path: String| {
+        if !list.iter().any(|existing| existing == &path) {
+            list.push(path);
+        }
+    };
+    let mut needs_sh = bin_bytes.starts_with(b"#!");
+    if let Some(&(_, rustc_val)) = dedup_env.iter().find(|&&(k, _)| k == "RUSTC")
+        && rustc_val.starts_with('/')
+        && let Ok(canon_rustc) = std::fs::canonicalize(rustc_val)
+        && canon_rustc.is_file()
+        && let Some(canon_rustc_str) = canon_rustc.to_str()
+    {
+        let under_root = canon_extra.iter().any(|dir| {
+            canon_rustc_str.starts_with(dir.as_str())
+                && canon_rustc_str.as_bytes().get(dir.len()) == Some(&b'/')
+        }) || (canon_rustc_str.starts_with(manifest_str)
+            && canon_rustc_str.as_bytes().get(manifest_str.len()) == Some(&b'/'));
+        if under_root {
+            push_helper(&mut helper_paths, canon_rustc_str.to_owned());
+            if let Ok(rustc_bytes) = std::fs::read(&canon_rustc)
+                && rustc_bytes.starts_with(b"#!")
+            {
+                needs_sh = true;
+            }
+        }
+    }
+    if needs_sh {
+        if Path::new("/bin/sh").exists() {
+            push_helper(&mut helper_paths, "/bin/sh".to_owned());
+            if let Ok(real_sh) = std::fs::canonicalize("/bin/sh")
+                && let Some(s) = real_sh.to_str()
+            {
+                push_helper(&mut helper_paths, s.to_owned());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS `/bin/sh` reads `/private/var/select/sh` and execs the selected shell
+            // (`/bin/bash`, `/bin/dash`, or `/bin/zsh`) — matching `blaze-std` `process_tests.rs`.
+            for shell in ["/bin/bash", "/bin/dash", "/bin/zsh"] {
+                if Path::new(shell).exists() {
+                    push_helper(&mut helper_paths, shell.to_owned());
+                }
+            }
+            if let Ok(selected) = std::fs::canonicalize("/private/var/select/sh")
+                && selected.is_file()
+                && let Some(s) = selected.to_str()
+            {
+                push_helper(&mut helper_paths, s.to_owned());
+            }
+            if Path::new("/private/var/select").is_dir() {
+                let sel = "/private/var/select".to_owned();
+                if !canon_extra.contains(&sel) {
+                    canon_extra.push(sel);
+                }
+            }
+        }
+    }
+    let helper_refs: Vec<&str> = helper_paths.iter().map(String::as_str).collect();
 
     let (world, _) = native_world(&canon_out)
         .map_err(|e| NativeBridgeError::Failed(format!("open hermetic world: {e}")))?;
@@ -1084,7 +1168,7 @@ pub fn run_native_build_script(
     roots.push(Root { name: "manifest_dir", kind: tree });
     spellings.push(manifest_str);
     for extra in &canon_extra {
-        if !spellings.contains(&extra.as_str()) {
+        if !spellings.contains(&extra.as_str()) && extra.as_str() != out_str {
             roots.push(Root { name: "extra_read", kind: tree });
             spellings.push(extra.as_str());
         }
@@ -1099,23 +1183,6 @@ pub fn run_native_build_script(
     }
     let roots = Roots::new(&roots)
         .map_err(|e| NativeBridgeError::Failed(format!("hermetic roots error: {e:?}")))?;
-
-    let mut env: Vec<(&str, &str)> = Vec::with_capacity(env_vars.len() + 4);
-    env.push(("CARGO_MANIFEST_DIR", manifest_str));
-    env.push(("OUT_DIR", out_str));
-    env.push(("SOURCE_DATE_EPOCH", "0"));
-    env.push(("TMPDIR", out_str));
-    for &(k, v) in env_vars {
-        env.push((k, v));
-    }
-    env.sort_by(|a, b| a.0.cmp(b.0));
-    let mut dedup_env: Vec<(&str, &str)> = Vec::with_capacity(env.len());
-    for pair in env {
-        match dedup_env.last_mut() {
-            Some(last) if last.0 == pair.0 => *last = pair,
-            _ => dedup_env.push(pair),
-        }
-    }
 
     let clock_spec = match dedup_env.iter().find(|(name, _)| *name == "SOURCE_DATE_EPOCH") {
         // A value that is no decimal leaves the spec's own check to refuse it by name.
@@ -1132,7 +1199,7 @@ pub fn run_native_build_script(
         roots,
         mounts: &mounts,
         cwd: manifest_str,
-        helpers: &[],
+        helpers: &helper_refs,
         helper_folders: &[],
         channels: &[],
         clock: clock_spec,

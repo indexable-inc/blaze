@@ -218,3 +218,33 @@ pub(crate) fn body_of<'b>(root: &'b BodyRoot, buffer: &'b [u8]) -> Result<BodyRe
         asm_ops: root.asm_ops.follow(buffer)?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use core::mem::offset_of;
+    use std::alloc::Global;
+
+    use blaze_format_core::AlignedIn;
+
+    use super::{BodyRoot, OpenError, VERSION, encode, open};
+
+    /// A body record written with the previous version (`VERSION - 1`, v5) is refused with
+    /// [`OpenError::Version`] (rule persisted-state-round-trips).
+    #[test]
+    fn rejects_previous_version() {
+        let body = crate::parse("local _0: t0 return\nbb0:\n  return\n", Global).expect("minimal body parses");
+        let mut bytes = encode(&body.view(), Global);
+        let current = AlignedIn::copy_from(&bytes, Global);
+        assert!(open(&current).is_ok(), "control: current version opens");
+
+        let header = blaze_format_core::header(&current).expect("header opens");
+        let version_at = usize::try_from(header.root).expect("root offset fits usize") + offset_of!(BodyRoot, version);
+        let previous = VERSION - 1;
+        assert_eq!(previous, 5);
+        assert_eq!(&bytes[version_at..version_at + 4], &VERSION.to_le_bytes()[..]);
+        bytes[version_at..version_at + 4].copy_from_slice(&previous.to_le_bytes());
+
+        let old = AlignedIn::copy_from(&bytes, Global);
+        assert_eq!(open(&old).err(), Some(OpenError::Version { found: 5, want: VERSION }));
+    }
+}

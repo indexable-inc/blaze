@@ -1971,11 +1971,7 @@ impl<'f> ScriptsStage<'f> {
                 deps,
                 expected_probes,
             };
-            let compile = if wanted.ran_as == crate::scripts::RanAs::Wasm {
-                queue.ensure_compile_inputs(cx, store, graph_key, handles)?
-            } else {
-                None
-            };
+            let compile = queue.ensure_compile_inputs(cx, store, graph_key, handles)?;
             return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, compile }), drive));
         }
         #[cfg(test)]

@@ -159,7 +159,6 @@ blaze-url	17
 blaze-v2-proof	6
 blaze-vim	49
 blaze-vt	263
-blaze-wasi	10
 blaze-watch	120
 blaze-world	341
 const-ast	65

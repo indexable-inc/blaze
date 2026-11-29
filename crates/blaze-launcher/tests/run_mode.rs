@@ -315,3 +315,221 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     let _ = std::fs::remove_dir_all(&tmp);
     println!("real launcher e2e: 2 zero-touch SpanEnter/SpanExit + 1 Malloc(256)+Free over shared memory");
 }
+
+/// On Linux, `blaze-launcher` must carry `DT_NEEDED libm.so.6` so `dlsym(RTLD_DEFAULT, ...)`
+/// resolves IEEE-754 math intrinsics (`log2`, `log2f`, `sin`, `cos`, `pow`, `exp`, `fmod`, `cbrt`,
+/// `fma`, `hypot`, `atan2`) cleanly when JIT code calls them via `Space::Outside`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn real_launcher_resolves_linux_libm_math_symbols() {
+    use blaze_code::record::{CodeRecord, Site, SiteKind, Symbol as CodeSymbol};
+    use blaze_code::unwind::Frame;
+
+    // 1. Verify the built `blaze-launcher` ELF binary itself has `DT_NEEDED libm.so.6`.
+    let launcher_bytes = std::fs::read(env!("CARGO_BIN_EXE_blaze-launcher")).expect("read blaze-launcher binary");
+    let u16_at = |at: usize| u16::from_le_bytes(launcher_bytes[at..at + 2].try_into().expect("u16"));
+    let u32_at = |at: usize| u32::from_le_bytes(launcher_bytes[at..at + 4].try_into().expect("u32"));
+    let u64_at = |at: usize| u64::from_le_bytes(launcher_bytes[at..at + 8].try_into().expect("u64"));
+    let phoff = usize::try_from(u64_at(32)).expect("phoff");
+    let phnum = usize::from(u16_at(56));
+    let mut loads = Vec::new();
+    let mut dyn_ph = None;
+    for k in 0..phnum {
+        let p = phoff + 56 * k;
+        let kind = u32_at(p);
+        let off = u64_at(p + 8);
+        let va = u64_at(p + 16);
+        let filesz = u64_at(p + 32);
+        match kind {
+            1 => loads.push((off, va, filesz)),
+            2 => dyn_ph = Some((usize::try_from(off).expect("dyn off"), usize::try_from(filesz).expect("dyn len"))),
+            _ => {}
+        }
+    }
+    let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC in blaze-launcher");
+    let mut strtab_va = None;
+    let mut needed_offs = Vec::new();
+    let mut off = 0usize;
+    while off + 16 <= dyn_len {
+        let tag = u64_at(dyn_off + off);
+        let val = u64_at(dyn_off + off + 8);
+        match tag {
+            0 => break,
+            1 => needed_offs.push(usize::try_from(val).expect("DT_NEEDED offset")),
+            5 => strtab_va = Some(val),
+            _ => {}
+        }
+        off += 16;
+    }
+    let strtab_va = strtab_va.expect("DT_STRTAB in blaze-launcher");
+    let strtab_off = loads
+        .iter()
+        .find_map(|&(p_off, p_va, p_filesz)| {
+            (strtab_va >= p_va && strtab_va < p_va + p_filesz)
+                .then(|| usize::try_from(p_off + (strtab_va - p_va)).expect("strtab file offset"))
+        })
+        .expect("DT_STRTAB inside PT_LOAD");
+    let needed: Vec<&[u8]> = needed_offs
+        .iter()
+        .map(|&name_off| {
+            let start = strtab_off + name_off;
+            let len = launcher_bytes[start..].iter().position(|&b| b == 0).expect("NUL");
+            &launcher_bytes[start..start + len]
+        })
+        .collect();
+    assert!(
+        needed.contains(&&b"libm.so.6"[..]),
+        "blaze-launcher must declare DT_NEEDED libm.so.6; got {:?}",
+        needed.iter().map(|s| String::from_utf8_lossy(s)).collect::<Vec<_>>()
+    );
+
+    // 2. Execute a real AArch64 code record inside `blaze-launcher` calling 11 `libm` functions
+    //    via `Space::Outside` and verifying every exact IEEE-754 bit result.
+    const STP_FP_LR_PRE16: u32 = 0xA9BF_7BFD;
+    const MOV_FP_SP: u32 = 0x9100_03FD;
+    const LDP_FP_LR_POST16: u32 = 0xA8C1_7BFD;
+    const RET: u32 = 0xD65F_03C0;
+    const ADRP_X16: u32 = 0x9000_0010;
+    const LDR_X16: u32 = 0xF940_0210;
+    const BLR_X16: u32 = 0xD63F_0200;
+    const CMP_X0_X1: u32 = 0xEB01_001F;
+    const CMP_W0_W1: u32 = 0x6B01_001F;
+    const B_EQ_PLUS16: u32 = 0x5400_0080;
+
+    let emit = |rec: &mut CodeRecord<'_>, inst: u32| {
+        rec.code.extend_from_slice(&inst.to_le_bytes());
+    };
+    let emit_u64 = |rec: &mut CodeRecord<'_>, reg: u32, bits: u64| {
+        let imm0 = u32::try_from(bits & 0xFFFF).expect("u16");
+        let imm1 = u32::try_from((bits >> 16) & 0xFFFF).expect("u16");
+        let imm2 = u32::try_from((bits >> 32) & 0xFFFF).expect("u16");
+        let imm3 = u32::try_from((bits >> 48) & 0xFFFF).expect("u16");
+        emit(rec, 0xD280_0000 | (imm0 << 5) | reg);
+        emit(rec, 0xF2A0_0000 | (imm1 << 5) | reg);
+        emit(rec, 0xF2C0_0000 | (imm2 << 5) | reg);
+        emit(rec, 0xF2E0_0000 | (imm3 << 5) | reg);
+    };
+    let emit_f64_arg = |rec: &mut CodeRecord<'_>, reg: u32, val: f64| {
+        emit_u64(rec, reg, val.to_bits());
+        // FMOV D<reg>, X<reg>
+        emit(rec, 0x9E67_0000 | (reg << 5) | reg);
+    };
+    let emit_check_f64 = |rec: &mut CodeRecord<'_>, name: &str, args: &[f64], want: f64, fail_code: u32| {
+        for (i, &arg) in args.iter().enumerate() {
+            let reg = u32::try_from(i).expect("arg reg");
+            emit_f64_arg(rec, reg, arg);
+        }
+        let call_at = u32::try_from(rec.code.len()).expect("site offset");
+        let target = rec.outside(name);
+        emit(rec, ADRP_X16);
+        emit(rec, LDR_X16);
+        emit(rec, BLR_X16);
+        rec.sites.push(Site { at: call_at, kind: SiteKind::Call, target, addend: 0 });
+        // FMOV X0, D0; load want into X1; CMP X0, X1; B.EQ +16; MOVZ W0, #fail_code; LDP; RET
+        emit(rec, 0x9E66_0000);
+        emit_u64(rec, 1, want.to_bits());
+        emit(rec, CMP_X0_X1);
+        emit(rec, B_EQ_PLUS16);
+        emit(rec, 0x5280_0000 | (fail_code << 5));
+        emit(rec, LDP_FP_LR_POST16);
+        emit(rec, RET);
+    };
+
+    let alloc = blaze_own::SharedAlloc::global().local();
+    let main_sym = CodeSymbol([0x44; 32]);
+    let mut main_rec = CodeRecord::new_in(alloc);
+    emit(&mut main_rec, STP_FP_LR_PRE16);
+    emit(&mut main_rec, MOV_FP_SP);
+
+    emit_check_f64(&mut main_rec, "log2", &[8.0], 3.0, 1);
+    emit_check_f64(&mut main_rec, "sin", &[0.0], 0.0, 2);
+    emit_check_f64(&mut main_rec, "cos", &[0.0], 1.0, 3);
+    emit_check_f64(&mut main_rec, "pow", &[2.0, 10.0], 1024.0, 4);
+    emit_check_f64(&mut main_rec, "exp", &[0.0], 1.0, 5);
+    emit_check_f64(&mut main_rec, "fmod", &[7.5, 2.0], 1.5, 6);
+    emit_check_f64(&mut main_rec, "cbrt", &[8.0], 2.0, 7);
+    emit_check_f64(&mut main_rec, "fma", &[2.0, 3.0, 4.0], 10.0, 8);
+    emit_check_f64(&mut main_rec, "hypot", &[3.0, 4.0], 5.0, 9);
+    emit_check_f64(&mut main_rec, "atan2", &[0.0, 1.0], 0.0, 10);
+
+    // Also verify `log2f(8.0f32) == 3.0f32`.
+    let arg_bits = u64::from(8.0f32.to_bits());
+    emit_u64(&mut main_rec, 0, arg_bits);
+    emit(&mut main_rec, 0x1E27_0000); // FMOV S0, W0
+    let call_at = u32::try_from(main_rec.code.len()).expect("site offset");
+    let t_log2f = main_rec.outside("log2f");
+    emit(&mut main_rec, ADRP_X16);
+    emit(&mut main_rec, LDR_X16);
+    emit(&mut main_rec, BLR_X16);
+    main_rec.sites.push(Site { at: call_at, kind: SiteKind::Call, target: t_log2f, addend: 0 });
+    emit(&mut main_rec, 0x1E26_0000); // FMOV W0, S0
+    emit_u64(&mut main_rec, 1, u64::from(3.0f32.to_bits()));
+    emit(&mut main_rec, CMP_W0_W1);
+    emit(&mut main_rec, B_EQ_PLUS16);
+    emit(&mut main_rec, 0x5280_0000 | (11u32 << 5));
+    emit(&mut main_rec, LDP_FP_LR_POST16);
+    emit(&mut main_rec, RET);
+
+    // All 11 math checks matched exact IEEE-754 bits: return 0.
+    emit(&mut main_rec, 0x5280_0000); // MOVZ W0, #0
+    emit(&mut main_rec, LDP_FP_LR_POST16);
+    emit(&mut main_rec, RET);
+
+    main_rec.frame = Frame::PLAIN.word().expect("plain frame");
+    let mut main_bytes = blaze_own::Vec::new_in(alloc);
+    main_rec.seal().expect("main seals").encode(&mut main_bytes);
+    let main_id = blaze_blake3::hash(&main_bytes);
+
+    let tmp = std::env::temp_dir().join(format!("blaze-launcher-libm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("tmp dir");
+    let hex_of = |id: &[u8; 32]| -> String { blaze_hex::Hex(id).to_string() };
+    std::fs::write(tmp.join(hex_of(&main_id)), &main_bytes).expect("write main record");
+
+    let (mut ours, theirs) = UnixStream::pair().expect("socket pair");
+    ours.set_read_timeout(Some(Duration::from_secs(15))).expect("read timeout");
+    let theirs_fd = theirs.as_raw_fd();
+    let entry_line = format!("c-main:{}", hex_of(&main_sym.0));
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_blaze-launcher"));
+    command
+        .env("BLAZE_LAUNCH_FD", "3")
+        .env("BLAZE_LAUNCH_STORE", &tmp)
+        .env("BLAZE_LAUNCH_ENTRY", &entry_line)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: between fork and exec only `dup2`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || match libc::dup2(theirs_fd, 3) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let child = command.spawn().expect("spawn blaze-launcher");
+    drop(theirs);
+
+    let mut ahead = Vec::new();
+    let pairs = [Declared { symbol: Symbol(main_sym.0), slot: Slot(0) }];
+    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut ahead).expect("Declare");
+    Down::Publish { slot: Slot(0), tier: Tier::Zero, record: RecordId(main_id) }
+        .encode(2, &mut ahead)
+        .expect("Publish");
+    ours.write_all(&ahead).expect("write ahead frames");
+
+    let mut buf = [0u8; 4096];
+    loop {
+        match ours.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+
+    let output = child.wait_with_output().expect("child exit");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        output.status.success(),
+        "launcher libm test exited {:?}; stderr: {stderr}",
+        output.status
+    );
+}

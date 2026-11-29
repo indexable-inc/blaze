@@ -27,7 +27,7 @@ use crate::portable::{PNode, PTy, PTys};
 use crate::world::{AdtKind, Field, Reads, World};
 
 /// BLAKE3 key-derivation domain shared bit-for-bit with `blaze_format_core::SCHEMA_DOMAIN`.
-pub const SCHEMA_DOMAIN: &str = "blaze v2 schema 1";
+pub use blaze_format_core::SCHEMA_DOMAIN;
 
 /// Fixed byte length of the `#[repr(blaze_record)]` preamble
 /// (`magic[8] + version[4] + flags[4] + total_len[8] + schema_hash[32]`).

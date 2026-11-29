@@ -1884,6 +1884,7 @@ name = "blaze-remote"
 version = "0.0.0"
 dependencies = [
  "blaze-cas",
+ "blaze-compute-quic",
  "blaze-core",
  "blaze-data",
  "blaze-ed25519",
@@ -2434,6 +2435,7 @@ dependencies = [
 name = "blaze-typeck"
 version = "0.0.0"
 dependencies = [
+ "blaze-format-core",
  "blaze-hash",
  "blaze-id",
  "blaze-ids",

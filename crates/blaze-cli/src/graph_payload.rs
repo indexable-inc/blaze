@@ -116,4 +116,20 @@ mod tests {
         let older = sections(graph).err().expect("the older form is refused");
         std::println!("graph payload: {} + {} bytes read back; the older form refused: {older}", graph.len(), list.len());
     }
+
+    /// A payload carrying the previous `BZG2` trailer mark is refused with
+    /// [`PayloadError::Form`] (rule persisted-state-round-trips).
+    #[test]
+    fn rejects_previous_magic() {
+        let (graph, list) = (b"graph bytes".as_slice(), b"list".as_slice());
+        let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("the test's frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let mut joined = join(graph, list, erased.handle());
+        assert!(sections(&joined).is_ok(), "control: current BZG3 payload opens");
+
+        let mark_at = joined.len() - MAGIC.len();
+        assert_eq!(&joined[mark_at..], b"BZG3".as_slice());
+        joined[mark_at..].copy_from_slice(b"BZG2");
+        assert_eq!(sections(&joined).err(), Some(PayloadError::Form("no trailer mark")));
+    }
 }

@@ -120,7 +120,6 @@ blaze-typeck	29	0	0	228
 blaze-unit-graph	18	0	0	18
 blaze-url	0	0	3	18
 blaze-v2-proof	11	1	0	25
-blaze-wasi	0	0	3	4
 blaze-world	99	0	0	157
 const-ast	0	0	5	0
 edition	0	0	3	1

@@ -6,14 +6,19 @@ use core::fmt;
 
 use blaze_code::record::{CodeView, Space, Symbol, Target};
 use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_ids::Hasher;
 use blaze_native::Platform as NativePlatform;
-use blaze_native::image::Region as NativeRegion;
+use blaze_native::image::{FixTo as NativeFixTo, Region as NativeRegion, TlsReloc as NativeTlsReloc};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::eh_out::{Outside, eh_room_with_par, eh_sections_with_par};
 use crate::error::ExportError;
-use crate::input::{DEFAULT_PRODUCER, Entry, Panic, Platform, ProgramIn, Tier};
-use crate::layout::{InitPlan, Member, TlsPlan, lay_out_with_tls_par};
+use crate::input::{DEFAULT_PRODUCER, DataPlace, Entry, InitStatic, Panic, Platform, ProgramIn, Tier};
+use crate::layout::{
+    DeltaPlan, DeltaSlotRelocError, InitPlan, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
+    SlotExportContext, SlotTable, TlsPlan, hash_raw_record, hash_record_unwind, lay_out_with_tls_par,
+    record_has_lsda, relocate_delta_slot_bytes,
+};
 use crate::native_merge::{self, MergeError};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
 use crate::start::{main_of, start, tls_init_only};
@@ -106,6 +111,18 @@ pub fn export<'a>(program: &ProgramIn<'_>, platform: Platform, out: &mut AVec<'a
     export_par(program, platform, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
 }
 
+/// Exports `program` for `platform` sequentially and returns a Mach-O [`SlotTable`] when
+/// `platform == Platform::MacosArm64` (`None` on Linux) for subsequent incremental delta patching.
+pub fn export_with_slots<'a>(
+    program: &ProgramIn<'_>,
+    platform: Platform,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+) -> Result<(Exported, Option<SlotTable<'a>>), ExportError> {
+    export_par_with_slots(program, platform, out, alloc, &SequentialExportRunner)
+        .map(|(exported, _, slots)| (exported, slots))
+}
+
 /// Exports `program` as a native shared library (`MH_DYLIB` on macOS arm64, ad-hoc signed;
 /// `ET_DYN` `.so` on Linux arm64) exporting `exported_symbols` (each `(c_name, Symbol)`).
 pub fn export_dylib<'a>(
@@ -131,6 +148,30 @@ pub fn export_par<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    export_par_inner(program, platform, out, false, alloc, runner).map(|(exported, times, _)| (exported, times))
+}
+
+/// Parallel [`export_par`] that also captures a canonical Mach-O [`SlotTable`] when
+/// `platform == Platform::MacosArm64` (`None` on Linux) so subsequent incremental rebuilds can
+/// invoke [`export_par_macho_delta`]. Output bytes are bit-for-bit identical to [`export_par`].
+pub fn export_par_with_slots<'a, R: ExportRunner>(
+    program: &ProgramIn<'_>,
+    platform: Platform,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
+    export_par_inner(program, platform, out, true, alloc, runner)
+}
+
+fn export_par_inner<'a, R: ExportRunner>(
+    program: &ProgramIn<'_>,
+    platform: Platform,
+    out: &mut AVec<'a, u8>,
+    capture_slots: bool,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
     let mut times = ExportLinkTimes::default();
     let producer = program.producer.unwrap_or(DEFAULT_PRODUCER);
     if producer.as_bytes().contains(&0) {
@@ -210,7 +251,7 @@ pub fn export_par<'a, R: ExportRunner>(
         &mut times,
     )?;
     let seed = program.profile.map_or([0u8; 32], |p| p.digest);
-    let (eh, identity, bound) = match platform {
+    let (eh, identity, bound, slots) = match platform {
         Platform::MacosArm64 => {
             let merged = match natives {
                 None => None,
@@ -237,7 +278,44 @@ pub fn export_par<'a, R: ExportRunner>(
                 &mut times,
             )?;
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
-            (eh, identity, bound)
+            let slots = if capture_slots {
+                let aux_digest = macho::macho_aux_digest(&eh, program.symbol_names, program.name, alloc);
+                let inputs_digest = program_delta_inputs_digest(program, alloc);
+                let mut tls_symbols: AVec<'_, Symbol> = Vec::new_in(alloc);
+                for datum in program.data {
+                    if datum.target.space == Space::Tls {
+                        tls_symbols.push(datum.target.symbol);
+                    }
+                }
+                tls_symbols.sort_unstable();
+                tls_symbols.dedup();
+                let tls_indices_at = if tls_symbols.is_empty() {
+                    0u64
+                } else {
+                    let got_bytes = u64::try_from(laid.imports.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(8);
+                    let inits_bytes = laid.inits.map_or(0, |(_, len)| len);
+                    let post_tables = laid.got_at.saturating_add(got_bytes).saturating_add(inits_bytes);
+                    post_tables.saturating_add(15) & !15u64
+                };
+                let bound_u32 = u32::try_from(bound)
+                    .map_err(|_| ExportError::TooLarge { what: "bound import count", len: u64::MAX })?;
+                let ctx = SlotExportContext {
+                    aux_digest,
+                    inputs_digest,
+                    uuid_seed: seed,
+                    binary_uuid: identity,
+                    bound_imports: bound_u32,
+                    eh_functions: eh.functions,
+                    tls_indices_at,
+                    tls_symbols: tls_symbols.as_slice(),
+                };
+                Some(SlotTable::from_laid_with_context(&laid, &members, &ctx, alloc)?)
+            } else {
+                None
+            };
+            (eh, identity, bound, slots)
         }
         Platform::LinuxArm64 => {
             let merged = match natives {
@@ -253,11 +331,11 @@ pub fn export_par<'a, R: ExportRunner>(
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
             let identity = elf::write_native_with_producer_par(&laid, &eh, merged.as_ref(), producer, &seed, out, alloc, runner, &mut times)?;
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len()));
-            (eh, identity, bound)
+            (eh, identity, bound, None)
         }
     };
     let exported = summarize_exported(program, platform, &laid, eh.functions, bound, out.len(), identity)?;
-    Ok((exported, times))
+    Ok((exported, times, slots))
 }
 
 /// Exports `program` as a native shared library (`MH_DYLIB` on macOS arm64, ad-hoc signed;
@@ -638,4 +716,749 @@ pub fn read_producer(bytes: &[u8]) -> Option<&str> {
         }
     }
     None
+}
+
+/// Reads the 16-byte `LC_UUID` from a 64-bit Mach-O binary (`MH_MAGIC_64`), returning `None` if
+/// `bytes` is malformed or lacks a valid `LC_UUID` load command.
+pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
+    if le_u32(bytes, 0) != Some(macho::MH_MAGIC_64) {
+        return None;
+    }
+    let ncmds = usize::try_from(le_u32(bytes, 16)?).ok()?;
+    let sizeofcmds = usize::try_from(le_u32(bytes, 20)?).ok()?;
+    let cmds_end = 32usize.checked_add(sizeofcmds)?;
+    if cmds_end > bytes.len() {
+        return None;
+    }
+    let mut at = 32usize;
+    for _ in 0..ncmds {
+        let cmd = le_u32(bytes, at)?;
+        let cmdsize = usize::try_from(le_u32(bytes, at.checked_add(4)?)?).ok()?;
+        let next = at.checked_add(cmdsize)?;
+        if cmdsize < 8 || !cmdsize.is_multiple_of(8) || next > cmds_end {
+            return None;
+        }
+        if cmd == macho::LC_UUID && cmdsize == 24 {
+            let start = at.checked_add(8)?;
+            let end = start.checked_add(16)?;
+            return <[u8; 16]>::try_from(bytes.get(start..end)?).ok();
+        }
+        at = next;
+    }
+    None
+}
+
+const DELTA_INPUTS_DOMAIN: &str = "blaze-export delta program inputs 1";
+
+fn space_tag(space: Space) -> u8 {
+    match space {
+        Space::Func => 0,
+        Space::Static => 1,
+        Space::Vtable => 2,
+        Space::Tls => 3,
+        Space::Outside => 4,
+        Space::WeakOutside => 5,
+    }
+}
+
+fn native_region_tag(region: NativeRegion) -> u8 {
+    match region {
+        NativeRegion::Text => 0,
+        NativeRegion::Const => 1,
+        NativeRegion::EhFrame => 2,
+        NativeRegion::UnwindInfo => 3,
+        NativeRegion::Got => 4,
+        NativeRegion::Data => 5,
+        NativeRegion::Words => 6,
+        NativeRegion::Inits => 7,
+        NativeRegion::ThreadVars => 8,
+        NativeRegion::ThreadData => 9,
+        NativeRegion::ThreadZero => 10,
+        NativeRegion::Zero => 11,
+    }
+}
+
+/// Deterministic BLAKE3 digest of a raw `CodeView::bytes()` record for `O(1)` delta diffing
+/// against a persisted [`SlotTable`].
+pub fn raw_record_digest(bytes: &[u8]) -> [u8; 32] {
+    hash_raw_record(bytes)
+}
+
+/// Computes a deterministic, order-independent BLAKE3 digest over every non-function-body input of
+/// `program` (name, producer, entry, panic, personality, TLS runtime, profile, native image, C
+/// exports, init statics, symbol names, and all statics/vtables/TLS templates). Any mismatch
+/// against [`SlotTable::inputs_digest`] requires a full link.
+pub fn program_delta_inputs_digest(program: &ProgramIn<'_>, alloc: Alloc<'_>) -> [u8; 32] {
+    let mut h = Hasher::new(DELTA_INPUTS_DOMAIN);
+    let producer = program.producer.unwrap_or(DEFAULT_PRODUCER);
+    h.update(&u64::try_from(program.name.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(program.name.as_bytes());
+    h.update(&u64::try_from(producer.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(producer.as_bytes());
+
+    match program.entry {
+        Entry::RustMain { main } => {
+            h.update(&[0]);
+            h.update(&main.0);
+        }
+        Entry::CMain { main } => {
+            h.update(&[1]);
+            h.update(&main.0);
+        }
+        Entry::LangStart { lang_start, main } => {
+            h.update(&[2]);
+            h.update(&lang_start.0);
+            h.update(&main.0);
+        }
+        Entry::Hosted { start } => {
+            h.update(&[3]);
+            h.update(&start.0);
+        }
+    }
+
+    match program.panic {
+        Panic::Unwind => { h.update(&[0]); }
+        Panic::Abort => { h.update(&[1]); }
+    }
+
+    match program.personality {
+        None => { h.update(&[0]); }
+        Some(sym) => {
+            h.update(&[1]);
+            h.update(&sym.0);
+        }
+    }
+
+    match program.tls {
+        None => { h.update(&[0]); }
+        Some(tls) => {
+            h.update(&[1]);
+            h.update(&tls.descriptor.0);
+            h.update(&tls.ender.0);
+        }
+    }
+
+    match program.profile {
+        None => { h.update(&[0]); }
+        Some(prof) => {
+            h.update(&[1]);
+            h.update(&prof.digest);
+            h.update(&u64::try_from(prof.hot.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for sym in prof.hot {
+                h.update(&sym.0);
+            }
+        }
+    }
+
+    match program.natives {
+        None => { h.update(&[0]); }
+        Some(img) => {
+            h.update(&[1]);
+            match img.platform {
+                NativePlatform::MacosArm64 => { h.update(&[0]); }
+                NativePlatform::LinuxArm64 => { h.update(&[1]); }
+            }
+            h.update(&img.file_start.to_le_bytes());
+            h.update(&img.end.to_le_bytes());
+            h.update(&img.inits.to_le_bytes());
+            h.update(&img.descriptor_at.to_le_bytes());
+            h.update(&u64::try_from(img.bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+            h.update(img.bytes.as_slice());
+            h.update(&u64::try_from(img.regions.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for r in img.regions.iter() {
+                h.update(&[native_region_tag(r.region), r.align_log2]);
+                h.update(&r.at.to_le_bytes());
+                h.update(&r.len.to_le_bytes());
+            }
+            h.update(&u64::try_from(img.fixups.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for f in img.fixups.iter() {
+                h.update(&f.at.to_le_bytes());
+                match f.to {
+                    NativeFixTo::Rebase { address, high8 } => {
+                        h.update(&[0, high8]);
+                        h.update(&address.get().to_le_bytes());
+                    }
+                    NativeFixTo::Import { index, addend } => {
+                        h.update(&[1]);
+                        h.update(&index.to_le_bytes());
+                        h.update(&addend.to_le_bytes());
+                    }
+                    NativeFixTo::Word { index } => {
+                        h.update(&[2]);
+                        h.update(&index.to_le_bytes());
+                    }
+                }
+            }
+            h.update(&u64::try_from(img.tls.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for t in img.tls.iter() {
+                match *t {
+                    NativeTlsReloc::Desc { got_at, offset } => {
+                        h.update(&[0]);
+                        h.update(&got_at.to_le_bytes());
+                        h.update(&offset.to_le_bytes());
+                    }
+                    NativeTlsReloc::TpRel { got_at, offset } => {
+                        h.update(&[1]);
+                        h.update(&got_at.to_le_bytes());
+                        h.update(&offset.to_le_bytes());
+                    }
+                }
+            }
+            h.update(&u64::try_from(img.imports.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for imp in img.imports.iter() {
+                h.update(&u64::try_from(imp.name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                h.update(imp.name);
+                h.update(&[u8::from(imp.weak)]);
+            }
+            h.update(&u64::try_from(img.exports.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for &(name, at) in img.exports.iter() {
+                h.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                h.update(name);
+                h.update(&at.to_le_bytes());
+            }
+            h.update(&u64::try_from(img.words.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for &word in img.words.iter() {
+                h.update(&u64::try_from(word.len()).unwrap_or(u64::MAX).to_le_bytes());
+                h.update(word);
+            }
+            h.update(&u64::try_from(img.libraries.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for lib in img.libraries.iter() {
+                let install = lib.install();
+                h.update(&u64::try_from(install.len()).unwrap_or(u64::MAX).to_le_bytes());
+                h.update(install.as_bytes());
+            }
+            h.update(&u64::try_from(img.unwind.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for row in img.unwind.iter() {
+                h.update(&row.start.to_le_bytes());
+                h.update(&row.length.to_le_bytes());
+                h.update(&row.encoding.to_le_bytes());
+                match row.personality {
+                    None => { h.update(&[0]); }
+                    Some(p) => {
+                        h.update(&[1]);
+                        h.update(&p.to_le_bytes());
+                    }
+                }
+                match row.lsda {
+                    None => { h.update(&[0]); }
+                    Some(l) => {
+                        h.update(&[1]);
+                        h.update(&l.to_le_bytes());
+                    }
+                }
+            }
+            h.update(&u64::try_from(img.frames.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for frame in img.frames.iter() {
+                h.update(&frame.at.to_le_bytes());
+                h.update(&frame.len.to_le_bytes());
+                h.update(&frame.start.to_le_bytes());
+                h.update(&frame.range.to_le_bytes());
+            }
+            h.update(&u64::try_from(img.eh_pointers.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for ep in img.eh_pointers.iter() {
+                h.update(&ep.at.to_le_bytes());
+                h.update(&[ep.width]);
+                h.update(&ep.to.to_le_bytes());
+                h.update(&ep.minus.to_le_bytes());
+            }
+        }
+    }
+
+    let mut exports_sorted: AVec<'_, (&[u8], Symbol)> = Vec::with_capacity_in(program.exports.len(), alloc);
+    for e in program.exports {
+        exports_sorted.push((e.name, e.symbol));
+    }
+    exports_sorted.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    h.update(&u64::try_from(exports_sorted.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for &(name, sym) in exports_sorted.iter() {
+        h.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(name);
+        h.update(&sym.0);
+    }
+
+    let mut inits_sorted: AVec<'_, InitStatic> = Vec::with_capacity_in(program.inits.len(), alloc);
+    inits_sorted.extend_from_slice(program.inits);
+    inits_sorted.sort_unstable_by(|a, b| {
+        a.priority
+            .unwrap_or(u32::MAX)
+            .cmp(&b.priority.unwrap_or(u32::MAX))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+    h.update(&u64::try_from(inits_sorted.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for init in inits_sorted.iter() {
+        h.update(&init.symbol.0);
+        match init.priority {
+            None => { h.update(&[0]); }
+            Some(p) => {
+                h.update(&[1]);
+                h.update(&p.to_le_bytes());
+            }
+        }
+    }
+
+    let mut sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(program.symbol_names.len(), alloc);
+    for &(sym, name) in program.symbol_names {
+        if !name.is_empty() {
+            sym_names.push((sym, name));
+        }
+    }
+    sym_names.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    sym_names.dedup_by(|later, kept| later.0 == kept.0);
+    h.update(&u64::try_from(sym_names.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for &(sym, name) in sym_names.iter() {
+        h.update(&sym.0);
+        h.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(name.as_bytes());
+    }
+
+    let mut data_order: AVec<'_, usize> = Vec::with_capacity_in(program.data.len(), alloc);
+    for idx in 0..program.data.len() {
+        data_order.push(idx);
+    }
+    data_order.sort_unstable_by(|&a, &b| {
+        let da = program.data.get(a).map(|d| d.target);
+        let db = program.data.get(b).map(|d| d.target);
+        da.cmp(&db)
+    });
+    h.update(&u64::try_from(data_order.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for &idx in data_order.iter() {
+        let Some(d) = program.data.get(idx) else {
+            continue;
+        };
+        h.update(&[space_tag(d.target.space)]);
+        h.update(&d.target.symbol.0);
+        h.update(&d.align.to_le_bytes());
+        match d.place {
+            DataPlace::ReadOnly => { h.update(&[0]); }
+            DataPlace::Writable => { h.update(&[1]); }
+            DataPlace::Zeroed { len } => {
+                h.update(&[2]);
+                h.update(&len.to_le_bytes());
+            }
+        }
+        h.update(&u64::try_from(d.bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(d.bytes);
+        h.update(&u64::try_from(d.words.len()).unwrap_or(u64::MAX).to_le_bytes());
+        for w in d.words {
+            h.update(&w.at.to_le_bytes());
+            match w.target {
+                None => { h.update(&[0]); }
+                Some(t) => {
+                    h.update(&[1, space_tag(t.space)]);
+                    h.update(&t.symbol.0);
+                }
+            }
+            h.update(&w.addend.to_le_bytes());
+        }
+        h.update(&u64::try_from(d.outside.len()).unwrap_or(u64::MAX).to_le_bytes());
+        for &(sym, name) in d.outside {
+            h.update(&sym.0);
+            h.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+            h.update(name.as_bytes());
+        }
+    }
+
+    h.finish().0
+}
+
+/// Explicit, typed reason why [`export_par_macho_delta`] cannot safely patch the existing Mach-O
+/// binary in place and the caller must run a full [`export_par`] (Rule 3: never silently corrupt).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeltaRefusal {
+    /// A changed function (or one of its direct call/load targets) is absent from [`SlotTable`].
+    FunctionNotInSlots { symbol: Symbol },
+    /// A changed function (`need` bytes) outgrew its baseline aligned slot (`have` bytes).
+    SlotOverflow { symbol: Symbol, need: u64, have: u64 },
+    /// A changed function shares a folded physical slot with another symbol; patching in place
+    /// would corrupt its folded twin.
+    FoldedSlotShared { symbol: Symbol },
+    /// A changed function carries unresolved item-relative source positions (`positions() != 0`).
+    UnresolvedPosition { symbol: Symbol },
+    /// A changed function carries relro bytes/words or a `SiteKind::Relro` relocation.
+    RelroNotSupported { symbol: Symbol },
+    /// A changed function's unwind metadata changed, or a landing-pad function grew past its
+    /// baseline FDE `pc_range`.
+    UnwindChanged { symbol: Symbol },
+    /// A changed function references a C import absent from the baseline GOT or upgrades a weak
+    /// import to strong.
+    ImportsChanged { symbol: Symbol },
+    /// A changed function references a static or vtable target absent from the baseline data layout.
+    DataLayoutChanged { target: Target },
+    /// A changed function references a thread-local variable absent from the baseline TLS table.
+    TlsLayoutChanged { symbol: Symbol },
+    /// A changed function has invalid ARM64 instruction alignment, malformed site/relocation, or
+    /// duplicate symbols in the changed slice.
+    RelocLayoutChanged { symbol: Symbol },
+    /// The existing Mach-O binary failed header, `LC_UUID`, `__TEXT,__text`, or
+    /// `LC_CODE_SIGNATURE` validation.
+    MachoPatchRefused(PatchSkipReason),
+}
+
+impl fmt::Display for DeltaRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            DeltaRefusal::FunctionNotInSlots { symbol } => {
+                write!(f, "function {symbol} is not present in baseline SlotTable")
+            }
+            DeltaRefusal::SlotOverflow { symbol, need, have } => {
+                write!(f, "function {symbol} grew to {need} bytes, exceeding baseline slot capacity {have}")
+            }
+            DeltaRefusal::FoldedSlotShared { symbol } => {
+                write!(f, "function {symbol} shares a folded physical slot with another symbol")
+            }
+            DeltaRefusal::UnresolvedPosition { symbol } => {
+                write!(f, "function {symbol} carries unresolved item-relative positions")
+            }
+            DeltaRefusal::RelroNotSupported { symbol } => {
+                write!(f, "function {symbol} carries relro data or relro relocations")
+            }
+            DeltaRefusal::UnwindChanged { symbol } => {
+                write!(f, "function {symbol} changed unwind metadata or grew past its FDE range")
+            }
+            DeltaRefusal::ImportsChanged { symbol } => {
+                write!(f, "changed function requires new or stronger GOT import {symbol}")
+            }
+            DeltaRefusal::DataLayoutChanged { target } => {
+                write!(f, "changed function references {:?} {} absent from baseline data layout", target.space, target.symbol)
+            }
+            DeltaRefusal::TlsLayoutChanged { symbol } => {
+                write!(f, "changed function references TLS variable {symbol} absent from baseline TLS table")
+            }
+            DeltaRefusal::RelocLayoutChanged { symbol } => {
+                write!(f, "changed function {symbol} has invalid instruction alignment, relocation, or duplicate entry")
+            }
+            DeltaRefusal::MachoPatchRefused(reason) => write!(f, "Mach-O in-place patch refused: {reason}"),
+        }
+    }
+}
+
+impl core::error::Error for DeltaRefusal {}
+
+/// Outcome of [`export_par_macho_delta`] / [`export_macho_delta`] (Rule 3).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Patched is the hot happy-path return value carrying the patched Mach-O bytes and updated SlotTable by value"
+)]
+pub enum DeltaResult<'a> {
+    /// Delta patch succeeded: `bytes` is a complete, valid, ad-hoc re-signed Mach-O executable;
+    /// `updated_slots` is the refreshed [`SlotTable`]; `touched_pages` is the exact count of
+    /// `4 KiB` pages re-hashed in `LC_CODE_SIGNATURE`.
+    Patched {
+        bytes: AVec<'a, u8>,
+        updated_slots: SlotTable<'a>,
+        touched_pages: usize,
+    },
+    /// In-place delta patch could not safely apply; caller must run a full [`export_par`].
+    RequiresFullLink(DeltaRefusal),
+}
+
+#[derive(Clone, Copy)]
+struct PreparedDelta<'r> {
+    symbol: Symbol,
+    record: CodeView<'r>,
+    slot_idx: usize,
+    file_offset: u64,
+    prev_code_len: u64,
+    prev_code_digest: [u8; 32],
+    slot_cap: u64,
+    new_len: u64,
+    write_len: usize,
+}
+
+fn map_reloc_error(symbol: Symbol, err: DeltaSlotRelocError) -> DeltaRefusal {
+    match err {
+        DeltaSlotRelocError::RelroSite => DeltaRefusal::RelroNotSupported { symbol },
+        DeltaSlotRelocError::FunctionMissing { symbol: missing } => DeltaRefusal::FunctionNotInSlots { symbol: missing },
+        DeltaSlotRelocError::ImportChanged { symbol: imp } => DeltaRefusal::ImportsChanged { symbol: imp },
+        DeltaSlotRelocError::DataMissing { target } => DeltaRefusal::DataLayoutChanged { target },
+        DeltaSlotRelocError::TlsMissing { symbol: tls } => DeltaRefusal::TlsLayoutChanged { symbol: tls },
+        DeltaSlotRelocError::BadInstructionOrSite => DeltaRefusal::RelocLayoutChanged { symbol },
+    }
+}
+
+/// Incremental Mach-O delta patch-link: given the previous signed Mach-O executable bytes
+/// (`prev_binary`), its decoded [`SlotTable`] (`prev_slots`), and the changed
+/// `(Symbol, CodeView<'_>)` records (`changed`), verifies every changed function fits inside its
+/// existing padded slot in `prev_slots` with no new imports/data/TLS/relro/unwind changes,
+/// relocates and patches ONLY the changed functions in place, updates `LC_UUID`, and runs
+/// incremental `4 KiB` SHA-256 `LC_CODE_SIGNATURE` re-hashing ONLY on touched pages.
+///
+/// Output is bit-for-bit deterministic regardless of worker count (Rule 25), and never silently
+/// falls back or corrupts (Rule 3).
+pub fn export_par_macho_delta<'a, R: ExportRunner>(
+    prev_binary: &[u8],
+    prev_slots: &SlotTable<'_>,
+    changed: &[(Symbol, CodeView<'_>)],
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<DeltaResult<'a>, ExportError> {
+    if prev_binary.is_empty() {
+        return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(
+            PatchSkipReason::MissingExistingImage,
+        )));
+    }
+    let expected_uuid = prev_slots.binary_uuid();
+    if expected_uuid != [0u8; 16] && read_macho_uuid(prev_binary) != Some(expected_uuid) {
+        return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(
+            PatchSkipReason::HeaderOrLoadCommandMismatch,
+        )));
+    }
+
+    // Sort `changed` deterministically by symbol and refuse duplicates.
+    let mut order: AVec<'_, usize> = Vec::with_capacity_in(changed.len(), alloc);
+    for idx in 0..changed.len() {
+        order.push(idx);
+    }
+    order.sort_unstable_by(|&a, &b| {
+        let sa = changed.get(a).map(|&(s, _)| s);
+        let sb = changed.get(b).map(|&(s, _)| s);
+        sa.cmp(&sb)
+    });
+    for win in order.as_slice().windows(2) {
+        if let [a, b] = *win
+            && let (Some(&(sa, _)), Some(&(sb, _))) = (changed.get(a), changed.get(b))
+            && sa == sb
+        {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: sa }));
+        }
+    }
+
+    // Pre-validate every changed function's slot fit, unwind compatibility, and alignment, and
+    // lay out disjoint byte slices for parallel ARM64 relocation.
+    let mut prepared: AVec<'_, PreparedDelta<'_>> = Vec::with_capacity_in(order.len(), alloc);
+    let mut splits: AVec<'_, usize> = Vec::with_capacity_in(order.len().saturating_add(1), alloc);
+    splits.push(0);
+    let mut total_staging = 0usize;
+
+    for &idx in order.iter() {
+        let Some(&(symbol, record)) = changed.get(idx) else {
+            continue;
+        };
+        let Some(slot_idx) = prev_slots.slot_index(symbol) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FunctionNotInSlots { symbol }));
+        };
+        let Some(&prev_slot) = prev_slots.slots().get(slot_idx) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FunctionNotInSlots { symbol }));
+        };
+        if prev_slot.shared_slot {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FoldedSlotShared { symbol }));
+        }
+        if record.positions() != 0 {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnresolvedPosition { symbol }));
+        }
+        if !record.relro().is_empty() || record.words() != 0 {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelroNotSupported { symbol }));
+        }
+        let Ok(new_len) = u64::try_from(record.code().len()) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
+        };
+        if new_len > prev_slot.slot_cap {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::SlotOverflow {
+                symbol,
+                need: new_len,
+                have: prev_slot.slot_cap,
+            }));
+        }
+        if let Some(meta) = prev_slots.slot_meta(slot_idx) {
+            if hash_record_unwind(record) != meta.unwind_digest {
+                return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnwindChanged { symbol }));
+            }
+            if meta.has_lsda && new_len > meta.baseline_code_len {
+                return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnwindChanged { symbol }));
+            }
+        } else if new_len > prev_slot.code_len && record_has_lsda(record) {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnwindChanged { symbol }));
+        }
+        if !new_len.is_multiple_of(4) || !prev_slot.code_len.is_multiple_of(4) {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
+        }
+        let write_len_u64 = new_len.max(prev_slot.code_len);
+        if write_len_u64 > prev_slot.slot_cap {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::SlotOverflow {
+                symbol,
+                need: write_len_u64,
+                have: prev_slot.slot_cap,
+            }));
+        }
+        let Ok(write_len) = usize::try_from(write_len_u64) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
+        };
+        let Some(next_total) = total_staging.checked_add(write_len) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
+        };
+        total_staging = next_total;
+        splits.push(total_staging);
+        prepared.push(PreparedDelta {
+            symbol,
+            record,
+            slot_idx,
+            file_offset: prev_slot.at,
+            prev_code_len: prev_slot.code_len,
+            prev_code_digest: prev_slot.code_digest,
+            slot_cap: prev_slot.slot_cap,
+            new_len,
+            write_len,
+        });
+    }
+
+    // Relocate all changed functions over disjoint staging slices (parallelized via `runner` when
+    // multiple functions changed; 100% deterministic error selection and output bytes).
+    let mut staging: AVec<'_, u8> = Vec::from_elem_in(0u8, total_staging, alloc);
+    let mut reloc_results: AVec<'_, Option<Result<[u8; 32], DeltaSlotRelocError>>> =
+        Vec::with_capacity_in(prepared.len(), alloc);
+    for _ in 0..prepared.len() {
+        reloc_results.push(None);
+    }
+    let slots_view = prev_slots.view();
+    let prepared_slice = prepared.as_slice();
+    if !prepared_slice.is_empty() {
+        runner.map_splits_mut(
+            staging.as_mut_slice(),
+            splits.as_slice(),
+            reloc_results.as_mut_slice(),
+            |part_idx, dst| {
+                let Some(item) = prepared_slice.get(part_idx) else {
+                    return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                };
+                relocate_delta_slot_bytes(slots_view, item.symbol, item.record, item.file_offset, dst)
+            },
+        );
+    }
+
+    // Collect every actually-changed slot in deterministic file-offset order for `DeltaPlan`.
+    let mut patches: AVec<'_, PatchedSlot> = Vec::with_capacity_in(prepared.len(), alloc);
+    let mut patch_bytes: AVec<'_, u8> = Vec::with_capacity_in(total_staging, alloc);
+    let mut slot_updates: AVec<'_, (usize, u64, [u8; 32], [u8; 32])> = Vec::with_capacity_in(prepared.len(), alloc);
+
+    for (part_idx, item) in prepared.iter().enumerate() {
+        let Some(Some(res)) = reloc_results.get(part_idx) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
+        };
+        let code_digest = match *res {
+            Ok(d) => d,
+            Err(err) => return Ok(DeltaResult::RequiresFullLink(map_reloc_error(item.symbol, err))),
+        };
+        if item.new_len == item.prev_code_len && code_digest == item.prev_code_digest {
+            continue;
+        }
+        let Some(&start) = splits.get(part_idx) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
+        };
+        let Some(&end) = splits.get(part_idx.saturating_add(1)) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
+        };
+        let Some(relocated) = staging.get(start..end) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
+        };
+        let Ok(bytes_offset) = u32::try_from(patch_bytes.len()) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
+        };
+        let Ok(bytes_len) = u32::try_from(item.write_len) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
+        };
+        patch_bytes.extend_from_slice(relocated);
+        patches.push(PatchedSlot::new(
+            item.symbol,
+            item.file_offset,
+            item.new_len,
+            item.slot_cap,
+            bytes_offset,
+            bytes_len,
+        ));
+        slot_updates.push((
+            item.slot_idx,
+            item.new_len,
+            code_digest,
+            hash_raw_record(item.record.bytes()),
+        ));
+    }
+
+    patches.sort_unstable_by_key(|p| p.file_offset);
+    for win in patches.as_slice().windows(2) {
+        if let [a, b] = *win
+            && a.file_offset == b.file_offset
+        {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: a.symbol }));
+        }
+    }
+
+    let plan = DeltaPlan::from_parts(prev_slots.text_at, prev_slots.text_len, patches, patch_bytes);
+    let mut bytes: AVec<'a, u8> = Vec::with_capacity_in(prev_binary.len(), alloc);
+    bytes.extend_from_slice(prev_binary);
+
+    let uuid_seed = prev_slots.uuid_seed();
+    match macho::try_patch_macho_in_place(bytes.as_mut_slice(), &plan, Some(&uuid_seed), alloc)? {
+        PatchOutcome::NeedFullLink { reason } => {
+            Ok(DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(reason)))
+        }
+        PatchOutcome::Patched { patched_fns: _, rehashed_pages } => {
+            let mut updated_slots = prev_slots.clone_in(alloc);
+            for &(slot_idx, new_len, code_digest, rec_digest) in slot_updates.iter() {
+                updated_slots.update_slot(slot_idx, new_len, code_digest, rec_digest);
+            }
+            if let Some(new_uuid) = read_macho_uuid(bytes.as_slice()) {
+                updated_slots.set_binary_uuid(new_uuid);
+            }
+            Ok(DeltaResult::Patched {
+                bytes,
+                updated_slots,
+                touched_pages: rehashed_pages,
+            })
+        }
+    }
+}
+
+/// Sequential convenience wrapper around [`export_par_macho_delta`].
+pub fn export_macho_delta<'a>(
+    prev_binary: &[u8],
+    prev_slots: &SlotTable<'_>,
+    changed: &[(Symbol, CodeView<'_>)],
+    alloc: Alloc<'a>,
+) -> Result<DeltaResult<'a>, ExportError> {
+    export_par_macho_delta(prev_binary, prev_slots, changed, alloc, &SequentialExportRunner)
+}
+
+/// Constructs an exact [`Exported`] summary for a Mach-O executable produced by
+/// [`export_par_macho_delta`], matching [`export_par`]'s report fields 1:1.
+pub fn summarize_macho_delta(
+    program: &ProgramIn<'_>,
+    slots: &SlotTable<'_>,
+    patched_bytes: &[u8],
+) -> Result<Exported, ExportError> {
+    let mut fast = 0u32;
+    let mut optimized = 0u32;
+    for f in program.functions {
+        match f.tier {
+            Tier::Fast => fast = fast.saturating_add(1),
+            Tier::Optimized => optimized = optimized.saturating_add(1),
+        }
+    }
+    let mut folded = 0u32;
+    let mut made = 0u32;
+    for (idx, entry) in slots.slots().iter().enumerate() {
+        let is_user = slots.slot_meta(idx).map_or(true, |m| m.is_user_fn);
+        if is_user {
+            folded = folded.saturating_add(u32::from(entry.folded));
+        } else {
+            made = made.saturating_add(1);
+        }
+    }
+    let functions = u32::try_from(program.functions.len())
+        .map_err(|_| ExportError::TooLarge { what: "function count", len: u64::MAX })?;
+    let len = u64::try_from(patched_bytes.len())
+        .map_err(|_| ExportError::TooLarge { what: "output length", len: u64::MAX })?;
+    let identity = read_macho_uuid(patched_bytes).unwrap_or_else(|| slots.binary_uuid());
+    Ok(Exported {
+        platform: Platform::MacosArm64,
+        functions,
+        folded,
+        fast,
+        optimized,
+        made,
+        imports: slots.bound_imports(),
+        len,
+        identity,
+        profile: program.profile.map(|p| p.digest),
+        panics: panics(program, slots.eh_functions()),
+    })
 }

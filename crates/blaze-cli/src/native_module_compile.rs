@@ -917,11 +917,24 @@ impl Par for CompilePar {
     }
 }
 
+struct WorkspaceMember<'a> {
+    ws_dir: PathBuf,
+    ws_prefix: &'a str,
+    rel_dir: &'a str,
+}
+
 enum CrateOrigin<'a> {
     Virtual { root: &'a str, text: &'a str },
-    Checkout { pkg_dir: PathBuf, prefix: &'a str, workspace_member: Option<(PathBuf, &'a str)> },
+    Checkout { pkg_dir: PathBuf, prefix: &'a str, workspace_member: Option<WorkspaceMember<'a>> },
     Pack { view: PackView<'a>, prefix: &'a str, dir: &'a str },
     Toolchain { view: PackView<'a>, prefix: &'a str },
+}
+
+fn is_safe_checkout_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.split('/').any(|seg| seg == "..")
 }
 
 /// Immutable, `Sync` source table shared safely across parallel native codegen workers.
@@ -961,9 +974,22 @@ where
         let origin = self.shared.origins.get(krate)?;
         match origin {
             CrateOrigin::Virtual { root, text } => (path == *root).then_some(text.as_bytes()),
-            CrateOrigin::Checkout { pkg_dir, prefix, .. } => {
-                let rel = path.strip_prefix(*prefix)?;
-                let full = pkg_dir.join(rel);
+            CrateOrigin::Checkout { pkg_dir, prefix, workspace_member } => {
+                let full = if let Some(rel) = path.strip_prefix(*prefix) {
+                    if !is_safe_checkout_rel(rel) {
+                        return None;
+                    }
+                    pkg_dir.join(rel)
+                } else if let Some(member) = workspace_member
+                    && let Some(ws_rel) = path.strip_prefix(member.ws_prefix)
+                {
+                    if !is_safe_checkout_rel(ws_rel) {
+                        return None;
+                    }
+                    member.ws_dir.join(ws_rel)
+                } else {
+                    return None;
+                };
                 let bytes = std::fs::read(&full).ok()?;
                 Some(self.frame.alloc_slice_copy(&bytes))
             }
@@ -997,9 +1023,9 @@ where
 
         let files = match self.shared.origins.get(krate)? {
             CrateOrigin::Checkout { pkg_dir, workspace_member, .. } => match workspace_member {
-                Some((ws_dir, rel_dir)) => Files::Member {
-                    workspace: ws_dir.clone(),
-                    root: ScriptRoot::member(rel_dir).ok()?,
+                Some(member) => Files::Member {
+                    workspace: member.ws_dir.clone(),
+                    root: ScriptRoot::member(member.rel_dir).ok()?,
                 },
                 None => Files::Folder(pkg_dir.clone()),
             },
@@ -2867,13 +2893,32 @@ fn compile_unit_in<'a>(
                 } else {
                     checkout.path().join(dir)
                 };
-                let prefix: &'a str = bump.alloc_str(&std::format!("/checkout/{pos}/"));
-                let (seen, workspace_member) = match kind {
+                let ws_prefix: &'a str = bump.alloc_str(&std::format!("/checkout/{pos}/"));
+                let (prefix, seen, workspace_member) = match kind {
                     blaze_world::PathKind::Member => {
                         let rel_dir: &'a str = if dir.is_empty() { "" } else { bump.alloc_str(dir) };
-                        (SeenRoot::Member { dir: rel_dir }, Some((checkout.path().to_path_buf(), rel_dir)))
+                        let seen = SeenRoot::member(rel_dir).map_err(|e| {
+                            SelfCompileError::Failed(std::format!(
+                                "member directory for `{}`: {e}",
+                                u.name.as_str()
+                            ))
+                        })?;
+                        let prefix: &'a str = if rel_dir.is_empty() {
+                            ws_prefix
+                        } else {
+                            bump.alloc_str(&std::format!("{ws_prefix}{rel_dir}/"))
+                        };
+                        (
+                            prefix,
+                            seen,
+                            Some(WorkspaceMember {
+                                ws_dir: checkout.path().to_path_buf(),
+                                ws_prefix,
+                                rel_dir,
+                            }),
+                        )
                     }
-                    blaze_world::PathKind::External => (SeenRoot::Package, None),
+                    blaze_world::PathKind::External => (ws_prefix, SeenRoot::Package, None),
                 };
                 (prefix, CrateOrigin::Checkout { pkg_dir, prefix, workspace_member }, seen)
             } else {
@@ -3349,8 +3394,10 @@ fn compile_unit_in<'a>(
 struct UnkeyedBodyIds;
 
 impl BodyIds for UnkeyedBodyIds {
-    fn body_check(&self, _item: ItemKey) -> Option<BodyId<'_>> {
-        None
+    fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(&item.0.to_be_bytes());
+        Some(BodyId { key: blaze_ids::ContentId(key), reads: &[] })
     }
 
     fn today(&self, _fact: &[u8; 32]) -> Option<[u8; 32]> {

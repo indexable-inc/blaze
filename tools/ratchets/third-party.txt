@@ -169,7 +169,6 @@ blaze-units	0	0	1
 blaze-v2-proof	0	0	64
 blaze-vim	0	0	1
 blaze-vt	0	0	1
-blaze-wasi	1	0	124
 blaze-watch	0	0	1
 blaze-world	0	0	228
 blaze-zstd	0	0	1

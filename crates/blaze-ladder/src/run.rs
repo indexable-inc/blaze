@@ -584,10 +584,10 @@ fn closure_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, called: Instance, gr
 /// The tabled index `called` runs as where the LANGUAGE gives its trait's method and no impl
 /// is selected: an async block's `Future::poll` (its owner's, front2/coroutines.rs), a
 /// closure's `Fn*` method (its owner's, [`closure_owner`]), a fn item's or pointer's `Fn*`
-/// method (its shim, fn_shim.rs; a pointer's at `caller`). One answer for a call's callee and
-/// for a vtable's method word (census g091226: 467 words "NoImpl at a closure" while calls
-/// found the closure's body).
-fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instance, ground: &PortableTys<'_>, caller: usize) -> Option<usize> {
+/// method (its shim, fn_shim.rs; a pointer's at the `Fn*` trait method's own row). One answer
+/// for a call's callee and for a vtable's method word (census g091226: 467 words "NoImpl at a
+/// closure" while calls found the closure's body).
+fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instance, ground: &PortableTys<'_>) -> Option<usize> {
     let mut shims: [Option<ItemKey>; 8] = [None; 8];
     let mut n = 0usize;
     for slot in &mut shims {
@@ -600,7 +600,7 @@ fn language_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, mut called: Instanc
     }
     crate::front2::coroutines::owner_of(program, adts, called, ground)
         .or_else(|| closure_owner(program, adts, called, ground))
-        .or_else(|| crate::fn_shim::fn_shim_owner(program, adts, called, ground, caller))
+        .or_else(|| crate::fn_shim::fn_shim_owner(program, adts, called, ground))
         .or_else(|| blaze_build::reify_shim_of(called, ground.view()).and_then(|t| program.fn_index(t.item)))
         .or_else(|| crate::clone_shim::language_from(program, called, ground).and_then(|f| program.fn_index(f.from)))
         .or_else(|| crate::clone_shim::language_fn_ptr(program, called, ground).and_then(|f| program.fn_index(f.item)))
@@ -2105,7 +2105,7 @@ fn build_vtable_in_tables<P: FrontEnd>(
                     let f = crate::fn_item_resolve::resolved_shim_self(program, adts, caller_i, f, ground).map_err(|error| {
                         RunError::Resolve { function: caller_name(), callee: f.item, path: program.item_named(f.item), at: crate::callee_shown::self_shown(program, ground.view(), f.args), error }
                     })?;
-                    if let Some(c) = language_owner(program, adts, f, ground, caller_i) {
+                    if let Some(c) = language_owner(program, adts, f, ground) {
                         let inst = match by_value_shim {
                             true => blaze_build::vtable_shim_instance(f, ground).map_err(|e| fail(VtableFail::Build(e)))?,
                             false => f,
@@ -2993,10 +2993,10 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         } else {
             crate::front2::coroutines::part_of(&adts, instance, &self.ground)
         };
-        let shim = if is_own_instance || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || coroutine.is_some() {
+        let shim = if vtable_shim.is_some() || reify.is_some() || test_report.is_some() || coroutine.is_some() {
             None
         } else {
-            crate::fn_shim::fn_shim_of(&adts, instance, &self.ground)
+            crate::fn_shim::fn_shim_for(&adts, instance, &self.ground, is_own_instance)
         };
         let (closure, closure_owner_args) = if is_own_instance || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || shim.is_some() || coroutine.is_some() {
             (None, None)
@@ -3306,7 +3306,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                     push_unresolved_target(&mut self.survey, &mut self.reached, called, i, refusal, out, &mut broken)?;
                     continue;
                 }
-                None => language_owner(program, &adts, called, &mut self.ground, i),
+                None => language_owner(program, &adts, called, &mut self.ground),
             };
             if let Some(c) = tabled_as {
                 match instance_key_with(program, self.checked_bodies.checked, &self.clones, program.code_of(c), c, called, &mut self.ground, &adts, self.alloc) {
@@ -3870,7 +3870,7 @@ fn build_from<P: FrontEnd>(
                 let is_test_report = blaze_build::test_report_shim_of(instance, state.ground.view()).is_some();
                 let is_vtable_shim = !is_own_instance && blaze_build::vtable_shim_of(instance, state.ground.view()).is_some();
                 let is_reify_shim = !is_own_instance && blaze_build::reify_shim_of(instance, state.ground.view()).is_some();
-                let is_fn_shim = !is_own_instance && crate::fn_shim::fn_shim_of(&keyer, instance, &state.ground).is_some();
+                let is_fn_shim = crate::fn_shim::fn_shim_for(&keyer, instance, &state.ground, is_own_instance).is_some();
                 let has_builtin_row = clone_row.is_some() || from_row.is_some() || fn_ptr_row.is_some();
                 let has_special_row = ctor_row.is_some() || has_builtin_row || is_test_report || is_vtable_shim || is_reify_shim || is_fn_shim;
                 let done = match (function.body, state.checked_bodies.checked[i].as_ref()) {

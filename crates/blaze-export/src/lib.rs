@@ -46,7 +46,16 @@ pub mod sign;
 pub mod start;
 
 pub use error::ExportError;
-pub use export::{Exported, Panics, export, export_dylib, export_dylib_par, export_par, read_producer};
+pub use export::{
+    DeltaRefusal, DeltaResult, Exported, Panics, export, export_dylib, export_dylib_par,
+    export_macho_delta, export_par, export_par_macho_delta, export_par_with_slots,
+    export_with_slots, program_delta_inputs_digest, raw_record_digest, read_macho_uuid,
+    read_producer, summarize_macho_delta,
+};
+pub use layout::{
+    DeltaPlan, GotSlot, PatchOutcome, PatchSkipReason, PatchedSlot, SLOT_TABLE_MAGIC, SlotEntry,
+    SlotMeta, SlotTable, SlotTableCodecError,
+};
 pub use par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
 pub use input::{CExport, DEFAULT_PRODUCER, Data, DataPlace, DataWord, Entry, Function, InitStatic, Panic, Platform, Profile, ProgramIn, Tier, TlsRuntime};
 pub use optimized::{Function02, ProgramIn02, export_optimized, v1_to_v2};
