@@ -4553,6 +4553,12 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         }
     }
 
+    /// For a lowered block-local fn or static, returns its `(krate, text)` when its text mentions
+    /// both `linkage` and an export attribute (`no_mangle` / `export_name`).
+    pub(crate) fn local_weak_export_text(&self, key: ItemKey) -> Option<(usize, &str)> {
+        self.made.as_ref().and_then(|(program, _)| program.local_weak_export_text(key))
+    }
+
     /// Registers host runtime shim crate indices whose strong `#[no_mangle]` / `#[export_name]`
     /// exports take precedence over non-override crates (e.g. `blaze_wasm64_pm_shim` overriding
     /// `wasi_rt::rt::env::getenv` in self-compiled wasm64 proc-macros).

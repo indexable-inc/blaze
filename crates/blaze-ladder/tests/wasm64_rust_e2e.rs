@@ -17,7 +17,8 @@ use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::run::OverflowChecks;
 use blaze_ladder::run::make_one::wasm64::{
-    Wasm64BuildOpts, compile_walk_to_wasm64, default_wasm64_import,
+    Wasm64BuildOpts, compile_items_to_wasm64, compile_walk_to_wasm64, default_wasm64_import,
+    fn_symbol_of_item,
 };
 use blaze_ladder::run::make_one::{Maker, NamesRecords, SecondCheck, walk_records};
 use blaze_ladder::run::special::MakerStart;
@@ -1225,5 +1226,171 @@ fn weak_definition_resolves_fallback_and_yields_to_strong_on_wasm64() {
     assert!(
         !wasm.as_slice().windows(weak_overridden_const.len()).any(|w| w == weak_overridden_const.as_slice()),
         "overridden weak_provider::overridable body (0x1111_2222) must be superseded for both C and direct Rust calls",
+    );
+}
+
+const WASM64_LOCAL_WEAK_AND_EXPORT_GLOBAL_PROGRAM: &str = r#"
+#![no_core]
+#![feature(no_core, lang_items, linkage)]
+
+#[lang = "pointee_sized"]
+pub trait PointeeSized {}
+
+#[lang = "meta_sized"]
+pub trait MetaSized: PointeeSized {}
+
+#[lang = "sized"]
+pub trait Sized: MetaSized {}
+
+#[lang = "copy"]
+pub trait Copy {}
+
+#[lang = "freeze"]
+pub unsafe trait Freeze {}
+
+#[lang = "add"]
+pub trait Add<Rhs = Self> {
+    type Output;
+    fn add(self, rhs: Rhs) -> Self::Output;
+}
+
+impl Add for i32 {
+    type Output = i32;
+    fn add(self, rhs: i32) -> i32 {
+        self + rhs
+    }
+}
+
+impl Copy for i32 {}
+
+mod strong_defs {
+    #[unsafe(no_mangle)]
+    pub extern "C" fn local_overridable() -> i32 {
+        0x3333_4444
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn written_overridable() -> i32 {
+        0x4444_5555
+    }
+
+    #[unsafe(export_name = "OVERRIDABLE_GLOBAL")]
+    pub static STRONG_GLOBAL: i32 = 0x7654_3210;
+}
+
+mod weak_defs {
+    #[unsafe(export_name = "OVERRIDABLE_GLOBAL")]
+    #[linkage = "weak"]
+    pub static WEAK_GLOBAL: i32 = 0x1234_5678;
+}
+
+fn call_written_block_weak() -> i32 {
+    struct Helper;
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "C" fn written_overridable() -> i32 {
+        0x6666_7777
+    }
+    let _ = Helper;
+    written_overridable()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn main() -> i32 {
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    extern "C" fn local_overridable() -> i32 {
+        0x5555_6666
+    }
+    local_overridable() + call_written_block_weak() + weak_defs::WEAK_GLOBAL
+}
+"#;
+
+/// Regression for Codex R2 findings:
+/// 1. Block-local `#[no_mangle] #[linkage = "weak"]` functions (in both unwritten and written
+///    blocks) called directly by lexical name route to the prevailing strong definition.
+/// 2. Exporting a superseded weak static via `Wasm64BuildOpts::export_globals` resolves through
+///    `foreign_static_alias` to the prevailing strong static instead of returning `UnresolvedSymbol`.
+#[test]
+fn block_local_weak_fn_and_exported_weak_static_resolve_to_strong_on_wasm64() {
+    static WASM64_CFG: [(&str, Option<&str>); 4] = [
+        ("target_family", Some("wasm")),
+        ("target_arch", Some("wasm64")),
+        ("target_os", Some("wasi")),
+        ("target_env", Some("p1")),
+    ];
+    let f = fixture_with_cfg(WASM64_LOCAL_WEAK_AND_EXPORT_GLOBAL_PROGRAM, &WASM64_CFG);
+    let entry = item_named(&f, ItemKind::Function, "main");
+    let weak_static = item_named(&f, ItemKind::Static, "WEAK_GLOBAL");
+    let b = builder();
+    let main_sym = fn_symbol_of_item(entry, alloc()).unwrap_or_else(|e| panic!("fn_symbol_of_item: {e}"));
+    let weak_static_sym = static_symbol(weak_static);
+    let opts = Wasm64BuildOpts {
+        module_name: "wasm64_local_weak_and_export_global",
+        start_symbol: Some(main_sym),
+        exports: &[(main_sym, "main")],
+        export_globals: &[("OVERRIDABLE_GLOBAL", weak_static_sym)],
+        include_blaze_host_v1: false,
+        opts: Wasm64Opts::DEFAULT,
+    };
+    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
+        reader(&f),
+        Some(entry),
+        MakerStart::ByRule,
+        SecondCheck,
+        &b,
+        None,
+        alloc(),
+    );
+    let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
+    let built = compile_items_to_wasm64(
+        &[entry],
+        &[weak_static],
+        |_| Some(TestGrant),
+        &mut wasm_maker,
+        &opts,
+        default_wasm64_import,
+        &mut wasm,
+        alloc(),
+    )
+    .unwrap_or_else(|e| panic!("compile_items_to_wasm64 failed for block-local weak + export_globals: {e}"));
+    assert_eq!(built.import_count, 0);
+    let checked = check_wasm64(wasm.as_slice())
+        .unwrap_or_else(|e| panic!("check_wasm64 rejected module: {e}"));
+    assert!(checked.memory64);
+    assert_eq!(checked.import_count, 0);
+
+    // Both block-local weak fns (unwritten + written block) must route to the strong bodies.
+    let strong_local = encode_i32_const_wasm(0x3333_4444);
+    let strong_written = encode_i32_const_wasm(0x4444_5555);
+    let weak_local = encode_i32_const_wasm(0x5555_6666);
+    let weak_written = encode_i32_const_wasm(0x6666_7777);
+    assert!(
+        wasm.as_slice().windows(strong_local.len()).any(|w| w == strong_local.as_slice()),
+        "strong local_overridable (0x3333_4444) must be emitted",
+    );
+    assert!(
+        wasm.as_slice().windows(strong_written.len()).any(|w| w == strong_written.as_slice()),
+        "strong written_overridable (0x4444_5555) must be emitted",
+    );
+    assert!(
+        !wasm.as_slice().windows(weak_local.len()).any(|w| w == weak_local.as_slice()),
+        "unwritten block-local weak fn (0x5555_6666) must be superseded",
+    );
+    assert!(
+        !wasm.as_slice().windows(weak_written.len()).any(|w| w == weak_written.as_slice()),
+        "written block-local weak fn (0x6666_7777) must be superseded",
+    );
+
+    // Exported weak static must alias to the prevailing strong static's data.
+    let strong_static_bytes = 0x7654_3210i32.to_le_bytes();
+    let weak_static_bytes = 0x1234_5678i32.to_le_bytes();
+    assert!(
+        wasm.as_slice().windows(strong_static_bytes.len()).any(|w| w == strong_static_bytes.as_slice()),
+        "prevailing STRONG_GLOBAL bytes (0x7654_3210) must be emitted",
+    );
+    assert!(
+        !wasm.as_slice().windows(weak_static_bytes.len()).any(|w| w == weak_static_bytes.as_slice()),
+        "superseded WEAK_GLOBAL bytes (0x1234_5678) must not be emitted",
     );
 }

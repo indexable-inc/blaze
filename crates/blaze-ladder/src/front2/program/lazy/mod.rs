@@ -1027,6 +1027,22 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         &self.front
     }
 
+    /// For a lowered block-local fn or static (`head.lib.is_inner()`), returns its `(krate, text)`
+    /// when its text mentions both `linkage` and an export attribute (`no_mangle` / `export_name`).
+    pub(crate) fn local_weak_export_text(&self, key: ItemKey) -> Option<(usize, &str)> {
+        let head = self.store.fns.get(&key)?;
+        if !head.lib.is_inner() {
+            return None;
+        }
+        if !head.text.contains("linkage")
+            || !(head.text.contains("no_mangle") || head.text.contains("export_name"))
+        {
+            return None;
+        }
+        let krate = self.front.names.crate_of(head.lib)?;
+        Some((krate, head.text))
+    }
+
     /// The checker's records over this program's parts: one borrow, as `const_at` makes them.
     fn records(&mut self, consts: bool) -> Records<'_, 'n, S> {
         Records {

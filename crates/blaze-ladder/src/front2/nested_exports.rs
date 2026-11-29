@@ -279,6 +279,16 @@ pub fn walk<'a, 'c>(top: Top<'a>, reading: Reading<'a, 'c>) -> Result<Walk<'a>, 
     walk_in(top, reading, false, None)
 }
 
+/// Every export declared inside `top`, with optional `top_body` for a member item's body
+/// (`(container_lib, member_checker_key)`).
+pub(crate) fn walk_in_body<'a, 'c>(
+    top: Top<'a>,
+    top_body: Option<(LibKey, ItemKey)>,
+    reading: Reading<'a, 'c>,
+) -> Result<Walk<'a>, NestedRefusal<'a>> {
+    walk_in(top, reading, false, top_body)
+}
+
 /// Every fn, static and const declared inside `top` ([`Walk::locals`], each keyed by the rule
 /// `Locals::keep` keys it by, or [`Unkeyed`] saying why the text cannot), and its exports, by
 /// the same work list into every body. `top_body`: for a member's body, its container's library

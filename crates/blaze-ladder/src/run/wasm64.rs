@@ -318,9 +318,60 @@ struct CollectedRustExports<'a> {
     weak_static_overrides: AVec<'a, (ItemKey, ItemKey)>,
 }
 
+/// Parses `#[no_mangle]`, `#[export_name = "..."]`, and `#[linkage = "weak"]` from one item's
+/// signature text, returning `(exported_c_name, is_weak)`.
+fn parse_rust_c_export_attrs<'a>(
+    text: &str,
+    fallback_name: Option<&str>,
+    edition: blaze_surface::Edition,
+    cfg: &mut dyn blaze_lower::Cfg,
+    alloc: Alloc<'a>,
+) -> Option<(blaze_own::String<Alloc<'a>>, bool)> {
+    let sig = blaze_lower::lower_signature(text, edition, cfg, alloc).ok()?;
+    let v = sig.view();
+    let attrs = v.rows(v.list(head::ATTRS)).ok()?;
+    let mut no_mangle = false;
+    let mut export_name: Option<&str> = None;
+    let mut weak = false;
+    for &n in attrs {
+        let Ok(a) = v.attr(n) else { continue };
+        let Ok(path) = v.text_at(a.path) else { continue };
+        let path = path.trim();
+        if path == "no_mangle" {
+            no_mangle = true;
+        } else if path == "export_name"
+            && let Ok(args_text) = v.text_at(a.args)
+            && let Some(val) = unquote_attr_string(args_text)
+        {
+            export_name = Some(val);
+        } else if path == "linkage"
+            && let Ok(args_text) = v.text_at(a.args)
+            && crate::front2::program::parse_linkage(a.meta, args_text) == Ok(crate::front2::program::Linkage::Weak)
+        {
+            weak = true;
+        }
+    }
+    let sym_name = match (export_name, no_mangle) {
+        (Some(n), _) => n,
+        (None, true) => match fallback_name {
+            Some(n) => n,
+            None => {
+                let name_idx = v.head_opt(head::NAME)?;
+                let raw = v.name_text(blaze_lower::NameIdx(name_idx)).ok()?;
+                raw.strip_prefix("r#").unwrap_or(raw)
+            }
+        },
+        (None, false) => return None,
+    };
+    let mut owned = blaze_own::String::with_capacity_in(sym_name.len(), alloc);
+    owned.push_str(sym_name);
+    Some((owned, weak))
+}
+
 /// Scans all crates in `records` for Rust-defined `#[no_mangle]` / `#[export_name = "..."]`
-/// functions and statics so `extern "C"` calls/statics inside the program (such as `std` calling
-/// `wasi_rt`) resolve internally without external linkers or `wasi-libc`.
+/// functions and statics (both module-level and block-local) so `extern "C"` calls/statics and
+/// direct Rust calls to overridden `#[linkage = "weak"]` items resolve internally without
+/// external linkers or `wasi-libc`.
 fn collect_rust_c_exports<'a, 'n>(
     records: &'n Records<'n>,
     alloc: Alloc<'a>,
@@ -333,19 +384,22 @@ fn collect_rust_c_exports<'a, 'n>(
     for krate in 0..crate_count {
         let Some(atoms) = records.cfg_atoms(krate) else { continue };
         let Some(edition) = records.edition_of(krate) else { continue };
+        let crate_key = records.crate_key(krate);
+        let cfg_version = records.has_feature(krate, "cfg_version").unwrap_or(false);
         items_buf.clear();
         records.each_item(krate, &mut |key, _| {
-            if matches!(records.kind_of_item(key), Some(ItemKind::Function | ItemKind::Static)) {
+            if matches!(records.kind_of_item(key), Some(ItemKind::Function | ItemKind::Static | ItemKind::Const)) {
                 items_buf.push(key);
             }
         });
         for &lib_key in items_buf.iter() {
+            let item_kind = records.kind_of_item(lib_key);
             // Skip foreign declarations inside `extern { ... }` blocks; we want definitions only.
             // Record foreign statics (`extern "C" { static FOO: ...; }`) with their linkage so
             // static-to-static relocations can alias them to a Rust `#[no_mangle]` definition or
             // materialize zero when `#[linkage = "extern_weak"]` is absent.
             if records.extern_abi(lib_key).flatten().is_some() {
-                if matches!(records.kind_of_item(lib_key), Some(ItemKind::Static))
+                if matches!(item_kind, Some(ItemKind::Static))
                     && let Some(sym_name) = records.name_of(lib_key)
                 {
                     let mut weak = false;
@@ -386,50 +440,64 @@ fn collect_rust_c_exports<'a, 'n>(
                 }
                 continue;
             }
-            let Some(item_text) = records.signature_text_of(lib_key) else { continue };
-            let text = item_text.text;
-            if !(text.contains("no_mangle") || text.contains("export_name")) {
-                continue;
+            if matches!(item_kind, Some(ItemKind::Function | ItemKind::Static))
+                && let Some(item_text) = records.signature_text_of(lib_key)
+                && (item_text.text.contains("no_mangle") || item_text.text.contains("export_name"))
+                && let Some((owned, weak)) = parse_rust_c_export_attrs(
+                    item_text.text,
+                    records.name_of(lib_key),
+                    edition,
+                    &mut CrateCfg::of(records, krate, atoms),
+                    alloc,
+                )
+            {
+                let is_static = matches!(item_kind, Some(ItemKind::Static));
+                exports.push(RustCExport { name: owned, krate, item: checker_of(lib_key), is_static, weak });
             }
-            let Ok(sig) = blaze_lower::lower_signature(text, edition, &mut CrateCfg::of(records, krate, atoms), alloc)
-            else {
-                continue;
-            };
-            let v = sig.view();
-            let Ok(attrs) = v.rows(v.list(head::ATTRS)) else { continue };
-            let mut no_mangle = false;
-            let mut export_name: Option<&str> = None;
-            let mut weak = false;
-            for &n in attrs {
-                let Ok(a) = v.attr(n) else { continue };
-                let Ok(path) = v.text_at(a.path) else { continue };
-                let path = path.trim();
-                if path == "no_mangle" {
-                    no_mangle = true;
-                } else if path == "export_name"
-                    && let Ok(args_text) = v.text_at(a.args)
-                    && let Some(val) = unquote_attr_string(args_text)
-                {
-                    export_name = Some(val);
-                } else if path == "linkage"
-                    && let Ok(args_text) = v.text_at(a.args)
-                    && crate::front2::program::parse_linkage(a.meta, args_text) == Ok(crate::front2::program::Linkage::Weak)
-                {
-                    weak = true;
+            // Also scan block-local `#[no_mangle]` / `#[export_name]` fns and statics inside item
+            // bodies (including `#[linkage = "weak"]` block-local items) so both C-symbol lookups
+            // and direct lexical calls to overridden block-local weak items route to the
+            // prevailing definition.
+            if let Some(body) = records.text_of(lib_key)
+                && (body.text.contains("no_mangle") || body.text.contains("export_name"))
+            {
+                let top = crate::front2::nested_exports::Top {
+                    text: body.text,
+                    name: body.name.unwrap_or("_"),
+                    library: crate_key.map(|ck| (ck, lib_key)),
+                };
+                let top_body = records.member_owner(lib_key).map(|(owner, _)| (owner, checker_of(lib_key)));
+                let reading = crate::front2::nested_exports::Reading {
+                    edition,
+                    atoms,
+                    cfg_version,
+                    alloc,
+                };
+                if let Ok(walked) = crate::front2::nested_exports::walk_in_body(top, top_body, reading) {
+                    for e in walked.exports.iter() {
+                        let Ok(nested_lib) = e.key else { continue };
+                        let weak = e.text.contains("linkage")
+                            && parse_rust_c_export_attrs(
+                                e.text,
+                                Some(e.name),
+                                edition,
+                                &mut CrateCfg::of(records, krate, atoms),
+                                alloc,
+                            )
+                            .is_some_and(|(_, w)| w);
+                        let is_static = matches!(e.form, crate::front2::nested_exports::ExportForm::Static);
+                        let mut owned = blaze_own::String::with_capacity_in(e.symbol.len(), alloc);
+                        owned.push_str(e.symbol);
+                        exports.push(RustCExport {
+                            name: owned,
+                            krate,
+                            item: checker_of(nested_lib),
+                            is_static,
+                            weak,
+                        });
+                    }
                 }
             }
-            let sym_name = match (export_name, no_mangle) {
-                (Some(n), _) => n,
-                (None, true) => match records.name_of(lib_key) {
-                    Some(n) => n,
-                    None => continue,
-                },
-                (None, false) => continue,
-            };
-            let is_static = matches!(records.kind_of_item(lib_key), Some(ItemKind::Static));
-            let mut owned = blaze_own::String::with_capacity_in(sym_name.len(), alloc);
-            owned.push_str(sym_name);
-            exports.push(RustCExport { name: owned, krate, item: checker_of(lib_key), is_static, weak });
         }
     }
     exports.sort_unstable_by(|a, b| {
@@ -472,6 +540,32 @@ fn collect_rust_c_exports<'a, 'n>(
 fn find_weak_override(overrides: &[(ItemKey, ItemKey)], item: ItemKey) -> Option<ItemKey> {
     let idx = overrides.binary_search_by_key(&item, |&(k, _)| k).ok()?;
     overrides.get(idx).map(|&(_, winner)| winner)
+}
+
+/// On-the-fly fallback for lowered block-local `#[linkage = "weak"]` items whose synthesized
+/// local key was not pre-listed by `nested_exports::walk_in_body` (e.g. inside a written block
+/// module or after a statement macro call).
+fn find_local_weak_override<'a, 'n, G, T>(
+    maker: &Maker<'n, G, T>,
+    tabled: ItemKey,
+    is_static: bool,
+    rust_exports: &[RustCExport<'_>],
+    alloc: Alloc<'a>,
+) -> Option<ItemKey>
+where
+    G: Grant,
+    T: Typing<RecordsProgram<'n>>,
+{
+    let (krate, text) = maker.local_weak_export_text(tabled)?;
+    let records = maker.names.records;
+    let atoms = records.cfg_atoms(krate)?;
+    let edition = records.edition_of(krate)?;
+    let (c_name, weak) =
+        parse_rust_c_export_attrs(text, None, edition, &mut CrateCfg::of(records, krate, atoms), alloc)?;
+    if !weak {
+        return None;
+    }
+    find_rust_c_export(rust_exports, c_name.as_str(), is_static).filter(|&winner| winner != tabled)
 }
 
 fn find_rust_c_export<'a>(
@@ -1117,10 +1211,11 @@ where
         head_idx += 1;
 
         // Route any direct Rust call, fn-pointer, or static reference targeting an overridden
-        // `#[linkage = "weak"]` item to its prevailing definition (e.g. a strong `#[no_mangle]`
-        // export of the same C symbol name).
+        // `#[linkage = "weak"]` item (module-level or block-local) to its prevailing definition
+        // (e.g. a strong `#[no_mangle]` export of the same C symbol name).
         if kind == RowKind::Instance
             && let Some(winner_item) = find_weak_override(weak_fn_overrides.as_slice(), tabled)
+                .or_else(|| find_local_weak_override(maker, tabled, false, rust_exports.as_slice(), alloc))
             && encode_no_args_name(tabled, alloc)?.0 == symbol
         {
             let (winner_sym, winner_name) = encode_no_args_name(winner_item, alloc)?;
@@ -1140,6 +1235,7 @@ where
         }
         if kind == RowKind::Static
             && let Some(winner_item) = find_weak_override(weak_static_overrides.as_slice(), tabled)
+                .or_else(|| find_local_weak_override(maker, tabled, true, rust_exports.as_slice(), alloc))
         {
             let winner_sym = static_symbol(winner_item);
             if !foreign_static_alias.iter().any(|&(from, _)| from == symbol.0) {
@@ -1939,8 +2035,12 @@ where
     let mut lir_globals: AVec<'a, LirWasm64Global<'_>> =
         Vec::with_capacity_in(opts.export_globals.len(), alloc);
     for &(name, sym) in opts.export_globals {
-        let Some(place) = find_static_place(static_datums.as_slice(), sym.0) else {
-            return Err(Wasm64BuildError::UnresolvedSymbol { space: "static", symbol: sym.0 });
+        let target_sym = foreign_static_alias
+            .iter()
+            .find(|&&(from, _)| from == sym.0)
+            .map_or(sym.0, |&(_, to)| to);
+        let Some(place) = find_static_place(static_datums.as_slice(), target_sym) else {
+            return Err(Wasm64BuildError::UnresolvedSymbol { space: "static", symbol: target_sym });
         };
         lir_globals.push(LirWasm64Global {
             name,
