@@ -1567,8 +1567,16 @@ mod tests {
         assert_eq!(view.len(), outline.items().len());
 
         // Stale / mismatched digest, conflicting surface, or corrupt record must be refused (rule 3, rule 21).
-        assert!(open_pack_file_items(stored_bytes, 0, other_digest, surface).is_err(), "mismatched digest must be refused");
-        assert!(open_pack_file_items(&stored_bytes[..8], 0, digest, surface).is_err(), "truncated bytes must be refused");
+        match open_pack_file_items(stored_bytes, 0, other_digest, surface) {
+            Err(ItemsRecordError::FileItemsUnavailable { file: 0, .. }) => {}
+            Ok(_) => panic!("mismatched digest must be refused"),
+            Err(other) => panic!("mismatched digest must be refused as FileItemsUnavailable, got {other:?}"),
+        }
+        match open_pack_file_items(&stored_bytes[..8], 0, digest, surface) {
+            Err(ItemsRecordError::FileItemsUnavailable { file: 0, .. }) => {}
+            Ok(_) => panic!("truncated bytes must be refused"),
+            Err(other) => panic!("truncated bytes must be refused as FileItemsUnavailable, got {other:?}"),
+        }
         let wrong_surface = ContentId([0xEE; 32]);
         match open_pack_file_items(stored_bytes, 0, digest, wrong_surface) {
             Err(ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found }) => {
@@ -1733,10 +1741,18 @@ mod tests {
 
         // Positive control: current `scope_record::VERSION` opens cleanly on both eager and lazy paths.
         let current_payload = sections::write(0, [&exports[..], &[], &names_sec[..], &items_sec[..], &[], &split.directory[..], &[], &[]]);
-        assert!(crate_records(scope_name(c.key), &current_payload, c.key, bump).is_ok(), "current exports VERSION must open");
+        // A `match` (not `.is_ok()`): the `Err` side holds a must-handle `LoadError`, consumed by the
+        // panic arm that shows it.
+        match crate_records(scope_name(c.key), &current_payload, c.key, bump) {
+            Ok(_) => {}
+            Err(error) => panic!("current exports VERSION must open, got {error:?}"),
+        }
         let mut counts = ReadCounts::default();
         let current_aligned = Aligned16::new(wrap_record(&current_payload)).expect("aligned");
-        assert!(open_record::<InPlace>(scope_name(c.key), current_aligned, c.key, &mut counts, g).is_ok(), "lazy InPlace must open current exports VERSION");
+        match open_record::<InPlace>(scope_name(c.key), current_aligned, c.key, &mut counts, g) {
+            Ok(_) => {}
+            Err(error) => panic!("lazy InPlace must open current exports VERSION, got {error:?}"),
+        }
 
         // Negative control: downgrade `scope_record::VERSION` from 10 -> 9 (pre-`083ffadb3` stale CrateScope).
         let current_ver = u32::from_le_bytes([exports[4], exports[5], exports[6], exports[7]]);
