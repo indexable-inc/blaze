@@ -22,10 +22,10 @@ execution at the hardware's floor.
 - **Autonomy:** Make uncontested improvements without asking; stop only for a contested tradeoff or
   irreversible direction change. Pick the best long-run design even if novel. Show relative effort
   as a unitless bar (`[████████░░]`).
-- **Responses:** Lead with the direct answer and clear time expectations (now vs. future); stay
-  high-level and precise, build a clear mental model, skip unasked plumbing (paths, branches, task
-  IDs), and use visuals only to support real prose. Play `afplay /System/Library/Sounds/Glass.aiff`
-  right after responding.
+- **Responses:** Lead with the answer; stay high-level and precise (skip unasked
+  paths/branches/IDs), build a clear mental model, and pair prose with true-to-scale color-coded
+  HTML time bars (writing vs. building vs. verifying, now vs. future). Play `afplay
+  /System/Library/Sounds/Glass.aiff` right after responding.
 - **Before work:** Read `.agents/skills/must_read_blaze/SKILL.md` before Rust/Cargo work; log
   missing primitives/strictness wins in `agents/feature-requests.md`; use subagents by default; stop
   and ask for permissions if sandbox-blocked. Docs/skills:
