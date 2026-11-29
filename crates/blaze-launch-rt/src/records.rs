@@ -141,7 +141,7 @@ impl Loaded {
             }
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             {
-                crate::native_lib::glibc_nonshared_fallback(libc::RTLD_DEFAULT, name)
+                crate::native_lib::jit_glibc_nonshared(name)
             }
             #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
             {
@@ -549,18 +549,11 @@ mod tests {
     #[test]
     fn loaded_outside_resolves_glibc_nonshared_symbols() {
         let mut externs = BTreeMap::new();
-        assert_eq!(
-            Loaded::outside(&mut externs, "pthread_atfork"),
-            Some(libc::pthread_atfork as *const () as usize as u64)
-        );
-        assert_eq!(
-            Loaded::outside(&mut externs, "__pthread_atfork"),
-            Some(libc::pthread_atfork as *const () as usize as u64)
-        );
-        assert_eq!(
-            Loaded::outside(&mut externs, "atexit"),
-            Some(libc::atexit as *const () as usize as u64)
-        );
+        let atfork = Loaded::outside(&mut externs, "pthread_atfork").expect("pthread_atfork");
+        assert_ne!(atfork, libc::pthread_atfork as *const () as usize as u64);
+        assert_eq!(Loaded::outside(&mut externs, "__pthread_atfork"), Some(atfork));
+        let atexit = Loaded::outside(&mut externs, "atexit").expect("atexit");
+        assert_ne!(atexit, libc::atexit as *const () as usize as u64);
         assert!(Loaded::outside(&mut externs, "at_quick_exit").is_some());
         assert!(Loaded::outside(&mut externs, "__stack_chk_fail_local").is_some());
         assert_eq!(Loaded::outside(&mut externs, "blaze_no_such_nonshared_symbol"), None);

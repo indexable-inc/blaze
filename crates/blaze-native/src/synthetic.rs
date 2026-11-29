@@ -48,6 +48,75 @@ pub fn of(platform: Platform, name: &[u8]) -> Option<Synthetic<'_>> {
     }
 }
 
+/// A glibc `libc_nonshared.a` stub synthesized into an ELF shared object on Linux ARM64.
+///
+/// On glibc Linux, `libc.so` is a linker script grouping `libc.so.6` with static archive
+/// `libc_nonshared.a`. Its members (`pthread_atfork`, `atexit`, `at_quick_exit`,
+/// `__stack_chk_fail_local`) are `STV_HIDDEN` static wrappers that pass the defining DSO's own
+/// `__dso_handle` to dynamic symbols in `libc.so.6`, so `dlsym` cannot find them in `libc.so.6`.
+/// Synthesizing these stubs inside each guest ELF image gives the image its own DSO-bound
+/// exports (passing its own `__dso_handle`, ELF header at address 0) without a host sysroot.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum NonsharedStub {
+    /// `pthread_atfork` / `__pthread_atfork`: forwards `(x0, x1, x2, __dso_handle)` to `__register_atfork`.
+    PthreadAtfork,
+    /// `atexit`: forwards `(x0, NULL, __dso_handle)` to `__cxa_atexit`.
+    Atexit,
+    /// `at_quick_exit`: forwards `(x0, __dso_handle)` to `__cxa_at_quick_exit`.
+    AtQuickExit,
+    /// `__stack_chk_fail_local`: tail-calls `__stack_chk_fail`.
+    StackChkFailLocal,
+}
+
+impl NonsharedStub {
+    /// Every glibc `libc_nonshared.a` stub, in deterministic layout order.
+    pub const ALL: [NonsharedStub; 4] = [
+        NonsharedStub::PthreadAtfork,
+        NonsharedStub::Atexit,
+        NonsharedStub::AtQuickExit,
+        NonsharedStub::StackChkFailLocal,
+    ];
+
+    /// Matches a symbol name to its Linux glibc `libc_nonshared.a` stub, if any.
+    pub fn of(platform: Platform, name: &[u8]) -> Option<NonsharedStub> {
+        if platform != Platform::LinuxArm64 {
+            return None;
+        }
+        match name {
+            b"pthread_atfork" | b"__pthread_atfork" => Some(NonsharedStub::PthreadAtfork),
+            b"atexit" => Some(NonsharedStub::Atexit),
+            b"at_quick_exit" => Some(NonsharedStub::AtQuickExit),
+            b"__stack_chk_fail_local" => Some(NonsharedStub::StackChkFailLocal),
+            _ => None,
+        }
+    }
+
+    /// The dynamic symbol in `libc.so.6`, exported alias name(s), and encoded AArch64 stub size.
+    const fn info(self) -> (&'static [u8], &'static [&'static [u8]], u64) {
+        match self {
+            NonsharedStub::PthreadAtfork => (b"__register_atfork", &[b"pthread_atfork", b"__pthread_atfork"], 16),
+            NonsharedStub::Atexit => (b"__cxa_atexit", &[b"atexit"], 20),
+            NonsharedStub::AtQuickExit => (b"__cxa_at_quick_exit", &[b"at_quick_exit"], 16),
+            NonsharedStub::StackChkFailLocal => (b"__stack_chk_fail", &[b"__stack_chk_fail_local"], 12),
+        }
+    }
+
+    /// The dynamic symbol in `libc.so.6` that this stub tail-calls through the GOT.
+    pub const fn backing(self) -> &'static [u8] {
+        self.info().0
+    }
+
+    /// The ELF symbol name(s) exported at this stub's address.
+    pub const fn export_names(self) -> &'static [&'static [u8]] {
+        self.info().1
+    }
+
+    /// The encoded AArch64 stub size in bytes (4-byte aligned).
+    pub const fn len(self) -> u64 {
+        self.info().2
+    }
+}
+
 fn macho(name: &[u8]) -> Option<Synthetic<'_>> {
     match name {
         b"___dso_handle" => return Some(Synthetic::DsoHandle),
@@ -104,5 +173,13 @@ mod tests {
         assert_eq!(mac(b"_dso_handle_user"), None);
         assert_eq!(of(Platform::LinuxArm64, b"__dso_handle"), Some(Synthetic::DsoHandle));
         assert_eq!(of(Platform::LinuxArm64, b"___dso_handle"), None);
+
+        assert_eq!(NonsharedStub::of(Platform::LinuxArm64, b"pthread_atfork"), Some(NonsharedStub::PthreadAtfork));
+        assert_eq!(NonsharedStub::of(Platform::LinuxArm64, b"__pthread_atfork"), Some(NonsharedStub::PthreadAtfork));
+        assert_eq!(NonsharedStub::of(Platform::LinuxArm64, b"atexit"), Some(NonsharedStub::Atexit));
+        assert_eq!(NonsharedStub::of(Platform::LinuxArm64, b"at_quick_exit"), Some(NonsharedStub::AtQuickExit));
+        assert_eq!(NonsharedStub::of(Platform::LinuxArm64, b"__stack_chk_fail_local"), Some(NonsharedStub::StackChkFailLocal));
+        assert_eq!(NonsharedStub::of(Platform::MacosArm64, b"pthread_atfork"), None);
+        assert_eq!(NonsharedStub::of(Platform::LinuxArm64, b"puts"), None);
     }
 }

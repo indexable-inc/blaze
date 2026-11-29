@@ -101,7 +101,7 @@ impl Bind for Dlsym {
             return Ok(found);
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        if let Some(fallback) = crate::native_lib::glibc_nonshared_fallback(libc::RTLD_DEFAULT, name) {
+        if let Some(fallback) = crate::native_lib::jit_glibc_nonshared(name) {
             return Ok(fallback);
         }
         let _ = name;
@@ -139,9 +139,8 @@ impl<B> LauncherOwn<B> {
 
 impl<B: Bind> Bind for LauncherOwn<B> {
     fn intercept(&mut self, name: &str) -> Option<u64> {
-        static DSO_HANDLE: u8 = 0;
         if let Some(addr) = match name {
-            "__dso_handle" => Some(&raw const DSO_HANDLE as u64),
+            "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
             "pthread_create" => Some(crate::threads::create as *const () as u64),
             #[cfg(target_arch = "aarch64")]
             "_Unwind_RaiseException" => Some(crate::observe::unwind_raise_exception as *const () as u64),

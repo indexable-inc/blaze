@@ -537,21 +537,19 @@ impl Natives for DlNatives {
         let address = unsafe { dyld::dlsym(self.handle, cname.as_ptr().cast()) };
         #[cfg(target_os = "linux")]
         // SAFETY: a lookup on the live handle by a NUL-terminated name: the image, then the
-        // libraries it loaded, in load order (dlsym(3) with a handle).
+        // libraries it loaded, in load order (dlsym(3) with a handle). On Linux, `blaze-native`
+        // links DSO-bound `libc_nonshared.a` stubs (`pthread_atfork`, `atexit`, `at_quick_exit`,
+        // `__stack_chk_fail_local`) directly into the guest image with its own `__dso_handle`.
         let address = unsafe { libc::dlsym(self.handle, cname.as_ptr().cast()) };
-        if let Some(found) = dlsym_addr(address) {
-            return Some(found);
-        }
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        {
-            return glibc_nonshared_fallback(self.handle, name);
-        }
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-        {
-            None
-        }
+        dlsym_addr(address)
     }
 }
+
+/// The placed JIT program's synthetic `__dso_handle` when running directly inside the launcher
+/// process without a separate guest native shared object. Shared by `LauncherOwn`, `signals::own`,
+/// and [`jit_glibc_nonshared`] so guest `__cxa_finalize(__dso_handle)` / `__unregister_atfork`
+/// target the guest's own registrations rather than the launcher's.
+pub(crate) static GUEST_DSO_HANDLE: u8 = 0;
 
 /// Converts a non-null `dlsym` pointer into a `u64` address without an integer `as` cast.
 #[inline]
@@ -562,55 +560,68 @@ pub(crate) fn dlsym_addr(ptr: *mut c_void) -> Option<u64> {
     u64::try_from(ptr.addr()).ok()
 }
 
-/// Fallback lookup for glibc `libc_nonshared.a` symbols on Linux GNU targets.
+/// Fallback for glibc `libc_nonshared.a` symbols on pure-JIT runs without a guest native `.so`
+/// (`Dlsym::address` and `records::Loaded::outside` on Linux GNU).
 ///
-/// On glibc Linux, `libc.so` is a GNU ld script grouping `libc.so.6` with the static archive
-/// `libc_nonshared.a`. Symbols in `libc_nonshared.a` (`pthread_atfork`, `__pthread_atfork`,
-/// `atexit`, `at_quick_exit`, `__stack_chk_fail_local`, and pre-glibc-2.33 `stat`/`mknod`
-/// wrappers) are `STV_HIDDEN` static stubs forwarding to dynamic symbols in `libc.so.6` with
-/// the caller's `__dso_handle`, so `dlsym` returns `NULL` for them (both on a loaded native
-/// library handle and on `RTLD_DEFAULT`).
-///
-/// Callers MUST try `libc::dlsym(handle, name)` first so any symbol defined or interposed by
-/// the program's native library or its dependencies wins. This fallback resolves a symbol only
-/// when `handle` reaches its backing dynamic symbol in `libc.so.6`.
+/// When a guest native `.so` IS loaded, `blaze-native` synthesizes DSO-bound stubs directly into
+/// the guest `.so` (using the guest `.so`'s own `__dso_handle`) and `DlNatives::lookup` uses
+/// `dlsym(self.handle, ...)` exclusively. On pure-JIT runs with no guest `.so`, there is no guest
+/// DSO to hold stubs, so these wrappers bind against [`GUEST_DSO_HANDLE`] (matching what guest
+/// JIT code receives for `__dso_handle`) rather than the launcher's own `__dso_handle`.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub(crate) fn glibc_nonshared_fallback(handle: *mut c_void, name: &str) -> Option<u64> {
+pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
     unsafe extern "C" {
-        fn at_quick_exit(func: Option<unsafe extern "C" fn()>) -> core::ffi::c_int;
+        fn __register_atfork(
+            prepare: Option<unsafe extern "C" fn()>,
+            parent: Option<unsafe extern "C" fn()>,
+            child: Option<unsafe extern "C" fn()>,
+            dso_handle: *mut c_void,
+        ) -> core::ffi::c_int;
+        fn __cxa_atexit(
+            func: Option<unsafe extern "C" fn(*mut c_void)>,
+            arg: *mut c_void,
+            dso_handle: *mut c_void,
+        ) -> core::ffi::c_int;
+        fn __cxa_at_quick_exit(
+            func: Option<unsafe extern "C" fn()>,
+            dso_handle: *mut c_void,
+        ) -> core::ffi::c_int;
     }
 
-    // `stack_chk_fail_local.oS` is a stub calling `__stack_chk_fail` in `libc.so.6`.
+    unsafe extern "C" fn jit_pthread_atfork(
+        prepare: Option<unsafe extern "C" fn()>,
+        parent: Option<unsafe extern "C" fn()>,
+        child: Option<unsafe extern "C" fn()>,
+    ) -> core::ffi::c_int {
+        // SAFETY: forwards to glibc's `__register_atfork` with the JIT guest's own
+        // `GUEST_DSO_HANDLE` (never the launcher's `__dso_handle`).
+        unsafe { __register_atfork(prepare, parent, child, (&raw const GUEST_DSO_HANDLE).cast_mut().cast()) }
+    }
+
+    unsafe extern "C" fn jit_atexit(func: Option<unsafe extern "C" fn(*mut c_void)>) -> core::ffi::c_int {
+        // SAFETY: forwards to glibc's `__cxa_atexit` with `arg = NULL` and the JIT guest's own
+        // `GUEST_DSO_HANDLE` (matching glibc `atexit.oS`, never the launcher's `__dso_handle`).
+        unsafe { __cxa_atexit(func, core::ptr::null_mut(), (&raw const GUEST_DSO_HANDLE).cast_mut().cast()) }
+    }
+
+    unsafe extern "C" fn jit_at_quick_exit(func: Option<unsafe extern "C" fn()>) -> core::ffi::c_int {
+        // SAFETY: forwards to glibc's `__cxa_at_quick_exit` with the JIT guest's own
+        // `GUEST_DSO_HANDLE` (never the launcher's `__dso_handle`).
+        unsafe { __cxa_at_quick_exit(func, (&raw const GUEST_DSO_HANDLE).cast_mut().cast()) }
+    }
+
     if name == "__stack_chk_fail_local" {
-        // SAFETY: `handle` is either a live `dlopen` handle or `RTLD_DEFAULT`, and the CStr is NUL-terminated.
-        let backing = unsafe { libc::dlsym(handle, c"__stack_chk_fail".as_ptr()) };
+        // SAFETY: `RTLD_DEFAULT` searches loaded images and the CStr is NUL-terminated.
+        let backing = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__stack_chk_fail".as_ptr()) };
         return dlsym_addr(backing);
     }
 
-    let (backing, stub): (&core::ffi::CStr, *const ()) = match name {
-        "pthread_atfork" | "__pthread_atfork" => (c"__register_atfork", libc::pthread_atfork as *const ()),
-        "atexit" => (c"__cxa_atexit", libc::atexit as *const ()),
-        "at_quick_exit" => (c"__cxa_at_quick_exit", at_quick_exit as *const ()),
-        // Pre-glibc-2.33 `libc_nonshared.a` wrappers; on glibc >= 2.33 `dlsym` resolves these
-        // directly from `libc.so.6` before this fallback is reached.
-        "stat" => (c"__xstat", libc::stat as *const ()),
-        "lstat" => (c"__lxstat", libc::lstat as *const ()),
-        "fstat" => (c"__fxstat", libc::fstat as *const ()),
-        "fstatat" => (c"__fxstatat", libc::fstatat as *const ()),
-        "stat64" => (c"__xstat64", libc::stat64 as *const ()),
-        "lstat64" => (c"__lxstat64", libc::lstat64 as *const ()),
-        "fstat64" => (c"__fxstat64", libc::fstat64 as *const ()),
-        "fstatat64" => (c"__fxstatat64", libc::fstatat64 as *const ()),
-        "mknod" => (c"__xmknod", libc::mknod as *const ()),
-        "mknodat" => (c"__xmknodat", libc::mknodat as *const ()),
+    let stub: *const () = match name {
+        "pthread_atfork" | "__pthread_atfork" => jit_pthread_atfork as *const (),
+        "atexit" => jit_atexit as *const (),
+        "at_quick_exit" => jit_at_quick_exit as *const (),
         _ => return None,
     };
-
-    // SAFETY: `handle` is either a live `dlopen` handle or `RTLD_DEFAULT`, and `backing` is NUL-terminated.
-    let has_backing = unsafe { !libc::dlsym(handle, backing.as_ptr()).is_null() };
-    if !has_backing {
-        return None;
-    }
     u64::try_from(stub.addr()).ok()
 }
 

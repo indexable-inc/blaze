@@ -92,6 +92,10 @@ pub enum Resolution {
     /// pulled member defines it and no Rust word is it; the layout gives its address from the
     /// name (layout.rs `Target::Linker`).
     Linker,
+    /// A Linux glibc `libc_nonshared.a` stub synthesized into this image's `.text` so it passes
+    /// this image's own `__dso_handle` (ELF header at address 0) and tail-calls its backing
+    /// dynamic symbol in `libc.so.6` (`backing_import` indexes [`Plan::imports`]).
+    Nonshared { stub: crate::synthetic::NonsharedStub, backing_import: u32 },
 }
 
 /// The resolved link: what the layout (W3) and the record's builder (W7) take.
@@ -440,21 +444,40 @@ impl<'i, 'a> Resolver<'i, 'a> {
     /// The plan: names sorted, words and imports sorted, each name's index into them assigned by
     /// walking the sorted lists together (both are subsequences of the sorted names).
     fn finish(self, libraries: AVec<'a, Linked<'a>>, alloc: Alloc<'a>) -> Result<Plan<'a>, ResolveError<'a>> {
+        use crate::synthetic::NonsharedStub;
+
         let mut names = AVec::new_in(alloc);
         let mut words = AVec::new_in(alloc);
         let mut imports = AVec::new_in(alloc);
+        let has_native_content = self.platform == Platform::LinuxArm64
+            && (!self.objects.is_empty() || libraries.iter().any(|l| l.install() != "libc.so.6"));
         for (&name, state) in self.names.iter() {
             let resolution = match state.def {
                 Some(Definition { object, symbol, strength: Strength::Common { size, align_log2 }, .. }) => {
                     Resolution::Common { object, symbol, size, align_log2 }
                 }
                 Some(Definition { object, symbol, .. }) => Resolution::Defined { object, symbol },
-                // A root nothing defines and no member references: bound through the image handle.
-                None if !state.member_ref => continue,
                 None if self.rust.contains_key(&name) => {
+                    if !state.member_ref {
+                        continue;
+                    }
                     words.try_push(name).map_err(|_| ResolveError::Alloc)?;
                     Resolution::Rust { word: 0 }
                 }
+                // Linux glibc `libc_nonshared.a` stubs: synthesized inside the guest ELF image
+                // whenever no pulled object or Rust export defines the symbol and either a
+                // member/root referenced it or the image has native content.
+                None if NonsharedStub::of(self.platform, name).is_some()
+                    && (has_native_content || state.member_ref || state.queued) =>
+                {
+                    let Some(stub) = NonsharedStub::of(self.platform, name) else {
+                        continue;
+                    };
+                    imports.try_push(stub.backing()).map_err(|_| ResolveError::Alloc)?;
+                    Resolution::Nonshared { stub, backing_import: 0 }
+                }
+                // A root nothing defines and no member references: bound through the image handle.
+                None if !state.member_ref => continue,
                 // No member defines it: the linker does, when it is one of its names (lld adds a
                 // synthetic symbol only where the name is still undefined).
                 None if crate::synthetic::of(self.platform, name).is_some() => Resolution::Linker,
@@ -465,19 +488,45 @@ impl<'i, 'a> Resolver<'i, 'a> {
             };
             names.try_push((name, resolution)).map_err(|_| ResolveError::Alloc)?;
         }
+        // When a Linux ELF image holds native content (so the launcher opens it via `dlopen` and
+        // binds guest outside symbols via `dlsym` on its handle), export every glibc
+        // `libc_nonshared.a` stub not already defined by a pulled object or Rust export so runtime
+        // lookups (including from `std`/`libc`) resolve to this image's DSO-bound stubs.
+        if has_native_content {
+            for stub in NonsharedStub::ALL {
+                for &sym_name in stub.export_names() {
+                    if !self.names.contains_key(&sym_name) && !self.rust.contains_key(&sym_name) {
+                        imports.try_push(stub.backing()).map_err(|_| ResolveError::Alloc)?;
+                        names
+                            .try_push((sym_name, Resolution::Nonshared { stub, backing_import: 0 }))
+                            .map_err(|_| ResolveError::Alloc)?;
+                    }
+                }
+            }
+        }
         names.sort_unstable_by(|a, b| a.0.cmp(b.0));
         words.sort_unstable();
         imports.sort_unstable();
-        let (mut next_word, mut next_import) = (0u32, 0u32);
-        for (_, resolution) in names.iter_mut() {
+        imports.dedup();
+        let mut next_word = 0u32;
+        for (name, resolution) in names.iter_mut() {
             match resolution {
                 Resolution::Rust { word } => {
                     *word = next_word;
                     next_word += 1;
                 }
                 Resolution::Import { index, .. } => {
-                    *index = next_import;
-                    next_import += 1;
+                    let Ok(found) = imports.binary_search(name) else {
+                        return Err(ResolveError::Alloc);
+                    };
+                    *index = u32::try_from(found).map_err(|_| ResolveError::Alloc)?;
+                }
+                Resolution::Nonshared { stub, backing_import } => {
+                    let backing = stub.backing();
+                    let Ok(found) = imports.binary_search(&backing) else {
+                        return Err(ResolveError::Alloc);
+                    };
+                    *backing_import = u32::try_from(found).map_err(|_| ResolveError::Alloc)?;
                 }
                 Resolution::Defined { .. } | Resolution::Common { .. } | Resolution::Linker => {}
             }

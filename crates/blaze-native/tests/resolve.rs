@@ -205,3 +205,89 @@ fn install_names() {
     assert_eq!(refused, Some(ResolveError::Library { name: "Foundation", resolved_for: MAC }));
     println!("install names ok");
 }
+
+#[test]
+fn linux_nonshared_stubs_synthesized_only_when_needed_and_overridable() {
+    use blaze_native::image::Region;
+    use blaze_native::layout::{Layout, lay};
+    use blaze_native::synthetic::NonsharedStub;
+
+    const LINUX: Platform = Platform::LinuxArm64;
+    let alloc = blaze_own::testing::heap().alloc();
+    let Ok(Source::Linked(libc_so)) = source(LINUX, Library { kind: LibraryKind::Dylib, name: "c" }) else {
+        panic!("c resolves on Linux");
+    };
+    let Ok(Source::Linked(libm_so)) = source(LINUX, Library { kind: LibraryKind::Dylib, name: "m" }) else {
+        panic!("m resolves on Linux");
+    };
+
+    // 1. Pure-Rust image (no objects, only libc.so.6, no nonshared roots): stays completely empty.
+    let empty_libs = [libc_so];
+    let empty_plan = plan(LINUX, &[], Wanted { roots: &[b"puts"], rust: &[], libraries: &empty_libs }, FixedState, alloc)
+        .expect("empty linux plan");
+    assert!(empty_plan.names.is_empty());
+    assert!(empty_plan.imports.is_empty());
+    let empty_img = lay(&empty_plan, &[], Layout::LINUX_ARM64, alloc).expect("empty linux lay");
+    assert_eq!(empty_img.region(Region::Text).expect("Text").len, 0);
+
+    // 2. Non-empty native image (extra DT_NEEDED library `libm.so.6`): synthesizes all 4 stubs
+    //    and exports all 5 names (`pthread_atfork`, `__pthread_atfork`, `atexit`, `at_quick_exit`,
+    //    `__stack_chk_fail_local`) backed by strong imports from `libc.so.6`.
+    let native_libs = [libc_so, libm_so];
+    let native_plan = plan(LINUX, &[], Wanted { roots: &[], rust: &[], libraries: &native_libs }, FixedState, alloc)
+        .expect("native linux plan");
+    for (name, want) in [
+        (&b"pthread_atfork"[..], NonsharedStub::PthreadAtfork),
+        (&b"__pthread_atfork"[..], NonsharedStub::PthreadAtfork),
+        (&b"atexit"[..], NonsharedStub::Atexit),
+        (&b"at_quick_exit"[..], NonsharedStub::AtQuickExit),
+        (&b"__stack_chk_fail_local"[..], NonsharedStub::StackChkFailLocal),
+    ] {
+        assert!(
+            matches!(resolution_of(&native_plan, name), Some(Resolution::Nonshared { stub, .. }) if stub == want),
+            "expected {want:?} for {:?}",
+            core::str::from_utf8(name)
+        );
+    }
+    let img = lay(&native_plan, &[], Layout::LINUX_ARM64, alloc).expect("native linux lay");
+    assert_eq!(img.region(Region::Text).expect("Text").len, 16 + 20 + 16 + 12);
+    for backing in [b"__register_atfork".as_slice(), b"__cxa_atexit", b"__cxa_at_quick_exit", b"__stack_chk_fail"] {
+        assert!(
+            img.imports.iter().any(|imp| imp.name == backing && !imp.weak),
+            "missing strong backing import {:?}",
+            core::str::from_utf8(backing)
+        );
+    }
+    for name in [
+        b"pthread_atfork".as_slice(),
+        b"__pthread_atfork",
+        b"atexit",
+        b"at_quick_exit",
+        b"__stack_chk_fail_local",
+    ] {
+        assert!(
+            img.exports.iter().any(|&(n, _)| n == name),
+            "missing exported stub {:?}",
+            core::str::from_utf8(name)
+        );
+    }
+    // `pthread_atfork` and `__pthread_atfork` share the exact same stub address.
+    let atfork_at = img.exports.iter().find(|&&(n, _)| n == b"pthread_atfork").expect("pthread_atfork").1;
+    let alias_at = img.exports.iter().find(|&&(n, _)| n == b"__pthread_atfork").expect("__pthread_atfork").1;
+    assert_eq!(atfork_at, alias_at);
+
+    // 3. Interposition: if a Rust export claims `pthread_atfork`, no synthetic stub is emitted for it.
+    let rust_interpose = plan(
+        LINUX,
+        &[],
+        Wanted { roots: &[], rust: &[b"pthread_atfork"], libraries: &native_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("interposed plan");
+    assert_eq!(resolution_of(&rust_interpose, b"pthread_atfork"), None);
+    assert!(matches!(
+        resolution_of(&rust_interpose, b"atexit"),
+        Some(Resolution::Nonshared { stub: NonsharedStub::Atexit, .. })
+    ));
+}

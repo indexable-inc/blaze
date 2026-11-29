@@ -30,13 +30,16 @@ use crate::descriptor::{Descriptor, MAGIC as DESCRIPTOR_MAGIC, NAME_ROW_LEN, POI
 use crate::image::{Addr56, DESCRIPTOR_LEN, EhPointer, FixTo, Fixup, Frame, Image, Import, Placed, Region, TlsReloc, descriptor_name};
 use crate::object::{Bind, Def, Reloc, RelocKind, RelocTo, SectionKind};
 use crate::resolve::{Input, Origin, Plan, Resolution};
+use crate::synthetic::NonsharedStub;
 use crate::unwind::{self, Row, UnwindInfoError};
 
 /// The version of what `lay` produces for an unchanged plan (region order, stubs, the
 /// descriptor, the unwind index's form). The program's native library record (NATIVE.md 3.1,
 /// W7) folds it into its key; bump it with any change to an image's bytes. 2: the linker's own
 /// names (synthetic.rs) are laid in the image (a pointer to `___dso_handle` was an import).
-pub const LAYOUT_VERSION: u32 = 2;
+/// 3: Linux ELF images synthesize DSO-bound glibc `libc_nonshared.a` stubs (`pthread_atfork`,
+/// `atexit`, `at_quick_exit`, `__stack_chk_fail_local`) using the image's own `__dso_handle`.
+pub const LAYOUT_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS: 0x4000, 0x4000; Linux: 0x10000, 0x10000
@@ -306,6 +309,8 @@ enum Target {
     /// A name the linker defines (synthetic.rs), by its entry in `Plan::names`: its address is
     /// read from the laid image ([`Lay::linker_at`]).
     Linker { entry: u32, offset: i64 },
+    /// A Linux glibc `libc_nonshared.a` stub synthesized into `Region::Text`.
+    Nonshared { stub: NonsharedStub, offset: i64 },
 }
 
 /// A GOT entry: a pointer cell, an ELF TLS descriptor pair, an ELF initial-exec offset cell.
@@ -344,6 +349,10 @@ const TLV_DESCRIPTOR_LEN: u32 = 24;
 const X16_ADRP: u32 = 0x9000_0010; // adrp x16, 0
 const X16_LDR: u32 = 0xF940_0210; // ldr x16, [x16, #0]
 const X16_ADD: u32 = 0x9100_0210; // add x16, x16, #0
+const ADRP_X1: u32 = 0x9000_0001; // adrp x1, 0
+const ADRP_X2: u32 = 0x9000_0002; // adrp x2, 0
+const ADRP_X3: u32 = 0x9000_0003; // adrp x3, 0
+const MOVZ_X1_0: u32 = 0xD280_0001; // mov x1, #0
 
 /// The page (ADRP) or low-12 (ADD, LDR/STR) field of a `kind` relocation at `place` reaching
 /// `to`, written into `insn`, or why it cannot hold it. A kind with no such field is never
@@ -380,7 +389,7 @@ fn unreached(t: Target) -> Reach {
         Target::Absolute(value) => Reach::Absolute(value),
         Target::Rust { .. } => Reach::NoCell,
         // A linker name's refusal is its own (`Lay::reached` gives `linker_at`'s).
-        Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => Reach::NotLaid,
+        Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } | Target::Nonshared { .. } => Reach::NotLaid,
     }
 }
 
@@ -431,6 +440,7 @@ struct Lay<'p, 'a> {
     /// The merged eh_frame's pc-relative fields as `apply` filled them (Image::eh_pointers).
     eh_pointers: AVec<'a, EhPointer>,
     stubs: AVec<'a, Target>,
+    nonshared: AVec<'a, (NonsharedStub, u32)>,
     cells: AVec<'a, Cell>,
     cell_at: AVec<'a, u64>,
     veneers: AVec<'a, u64>,
@@ -438,6 +448,7 @@ struct Lay<'p, 'a> {
     /// (at, len, align_log2) per region, in `REGIONS` order.
     regions: [(u64, u64, u8); 12],
     stubs_at: u64,
+    nonshared_at: u64,
     veneers_at: u64,
     words_at: u64,
     tls_start: u64,
@@ -452,7 +463,22 @@ struct Lay<'p, 'a> {
 
 impl<'p, 'a> Lay<'p, 'a> {
     fn origin(&self, o: u32) -> Origin<'a> {
-        self.inputs[self.plan.objects[o as usize].input as usize].from
+        self.plan
+            .objects
+            .get(usize::try_from(o).unwrap_or(usize::MAX))
+            .and_then(|pulled| self.inputs.get(usize::try_from(pulled.input).unwrap_or(usize::MAX)))
+            .map_or(Origin { package: "libc_nonshared", file: "libc_nonshared.a" }, |input| input.from)
+    }
+
+    fn nonshared_addr(&self, stub: NonsharedStub) -> Option<u64> {
+        let mut off = 0u64;
+        for &(s, _) in self.nonshared.iter() {
+            if s == stub {
+                return Some(self.nonshared_at + off);
+            }
+            off += s.len();
+        }
+        None
     }
 
     /// The refusal of relocation `r` of section (o, s): its member, section and target named.
@@ -577,6 +603,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                     Resolution::Rust { .. } => return Err(LayoutError::RustDirectAddress { name, from }),
                     Resolution::Import { index, .. } => Target::Import { index, addend },
                     Resolution::Linker => Target::Linker { entry: k as u32, offset: addend },
+                    Resolution::Nonshared { stub, .. } => Target::Nonshared { stub, offset: addend },
                 };
                 Ok((t, name))
             }
@@ -812,7 +839,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                         }
                         Target::Import { .. } | Target::Absolute(_) => return Err(me.far(o, s, r, unreached(t))),
                         // A linker name is no code: `branch_dest` refuses it by name.
-                        Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => {}
+                        Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } | Target::Nonshared { .. } => {}
                     }
                 }
                 RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotRel32 | RelocKind::TlvPage21 | RelocKind::TlvPageOff12 => {
@@ -846,11 +873,21 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
             }
         }
+        let mut nonshared: AVec<'a, (NonsharedStub, u32)> = Vec::new_in(self.alloc);
+        for &(_, res) in plan.names.iter() {
+            if let Resolution::Nonshared { stub, backing_import } = res {
+                push(&mut nonshared, (stub, backing_import))?;
+                push(&mut cells, Cell::Plain(Target::Import { index: backing_import, addend: 0 }))?;
+            }
+        }
+        nonshared.sort_unstable();
+        nonshared.dedup();
         stubs.sort_unstable();
         stubs.dedup();
         cells.sort_unstable();
         cells.dedup();
         self.stubs = stubs;
+        self.nonshared = nonshared;
         self.cells = cells;
         Ok(())
     }
@@ -928,6 +965,10 @@ impl<'p, 'a> Lay<'p, 'a> {
                 Ok(self.commons[k].1.wrapping_add(offset as u64))
             }
             Target::Linker { entry, offset } => Ok(self.linker_at(entry, o)?.wrapping_add(offset as u64)),
+            Target::Nonshared { stub, offset } => self
+                .nonshared_addr(stub)
+                .map(|a| a.wrapping_add(offset.cast_unsigned()))
+                .ok_or(none),
             Target::Absolute(_) | Target::Rust { .. } | Target::Import { .. } => Err(none),
         }
     }
@@ -1026,6 +1067,7 @@ impl<'p, 'a> Lay<'p, 'a> {
             Target::Place { object, section, .. } if self.sec(object, section).map(|x| x.class) == Some(Class::Lay(Region::Text)) => {
                 self.address(t, o, name)
             }
+            Target::Nonshared { .. } => self.address(t, o, name),
             Target::Absolute(value) => Err(self.far(o, s, r, Reach::Absolute(value))),
             Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => Err(self.far(o, s, r, Reach::NotCode)),
         }
@@ -1035,11 +1077,13 @@ impl<'p, 'a> Lay<'p, 'a> {
         self.address(Target::Place { object: o, section: s, offset: i64::from(r.offset) }, o, b"")
     }
 
-    /// Text: code, stubs, then a veneer per far `Branch26` target.
+    /// Text: code, stubs, glibc `libc_nonshared.a` stubs, then a veneer per far `Branch26` target.
     fn place_text(&mut self, at: u64) -> Result<u64, LayoutError<'a>> {
         let code_end = self.place(Region::Text, at);
         self.stubs_at = align(code_end, 2);
-        self.veneers_at = self.stubs_at + STUB_LEN * self.stubs.len() as u64;
+        self.nonshared_at = self.stubs_at + STUB_LEN * self.stubs.len() as u64;
+        let nonshared_bytes: u64 = self.nonshared.iter().map(|&(s, _)| s.len()).sum();
+        self.veneers_at = self.nonshared_at + nonshared_bytes;
         let mut far: AVec<'a, u64> = Vec::new_in(self.alloc);
         self.each_reloc(|me, o, s, _, r| {
             if r.kind == RelocKind::Branch26 {
@@ -1235,7 +1279,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 match t {
                     // A linker name's pointer is an image address too: `___dso_handle` is 0, the
                     // header, rebased to the base dyld mapped the image at.
-                    Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => {
+                    Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } | Target::Nonshared { .. } => {
                         let v = self.address(t, o, name)?;
                         // The top byte is a tag the program keeps in the pointer: the one known
                         // producer is Apple arm64's non-unique RTTI, where clang writes a
@@ -1393,7 +1437,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                         self.put64(at, v);
                         push(&mut self.fixups, Fixup { at, to: FixTo::Rebase { address, high8: 0 } })?;
                     }
-                    Target::Common { offset, .. } | Target::Linker { offset, .. } => {
+                    Target::Common { offset, .. } | Target::Linker { offset, .. } | Target::Nonshared { offset, .. } => {
                         let v = self.address(t, 0, b"")?;
                         let Some(address) = Addr56::new(v).filter(|a| a.get() <= self.end) else {
                             return Err(self.far_own(RelocKind::GotPage21, b"(a GOT entry)", Reach::Rebase { to: v, addend: offset, end: self.end }));
@@ -1441,12 +1485,14 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
         fdes: Vec::new_in(alloc),
         eh_pointers: Vec::new_in(alloc),
         stubs: Vec::new_in(alloc),
+        nonshared: Vec::new_in(alloc),
         cells: Vec::new_in(alloc),
         cell_at: Vec::new_in(alloc),
         veneers: Vec::new_in(alloc),
         commons: Vec::new_in(alloc),
         regions: [(0, 0, 0); 12],
         stubs_at: 0,
+        nonshared_at: 0,
         veneers_at: 0,
         words_at: 0,
         tls_start: 0,
@@ -1566,6 +1612,48 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             return Err(me.far_own(RelocKind::Page21, b"(a stub)", Reach::Distance { place: stub_at, to: cell }));
         }
     }
+    // Linux glibc `libc_nonshared.a` stubs: pass this image's own `__dso_handle` (ELF header at
+    // address 0) and tail-call the backing dynamic symbol in `libc.so.6` through the GOT.
+    let mut nonshared_cur = me.nonshared_at;
+    let mut k = 0;
+    while k < me.nonshared.len() {
+        let Some(&(stub, backing_import)) = me.nonshared.get(k) else {
+            break;
+        };
+        k += 1;
+        let cell = me
+            .cell(Cell::Plain(Target::Import { index: backing_import, addend: 0 }))
+            .ok_or(LayoutError::Unplaced { name: stub.backing(), from: me.origin(0) })?;
+        let tail_at = match stub {
+            NonsharedStub::PthreadAtfork => {
+                let Ok(adrp) = adrp_to(ADRP_X3, nonshared_cur, 0) else {
+                    return Err(me.far_own(RelocKind::Page21, b"(pthread_atfork stub)", Reach::Distance { place: nonshared_cur, to: 0 }));
+                };
+                me.put32(nonshared_cur, adrp);
+                nonshared_cur + 4
+            }
+            NonsharedStub::Atexit => {
+                me.put32(nonshared_cur, MOVZ_X1_0);
+                let Ok(adrp) = adrp_to(ADRP_X2, nonshared_cur + 4, 0) else {
+                    return Err(me.far_own(RelocKind::Page21, b"(atexit stub)", Reach::Distance { place: nonshared_cur + 4, to: 0 }));
+                };
+                me.put32(nonshared_cur + 4, adrp);
+                nonshared_cur + 8
+            }
+            NonsharedStub::AtQuickExit => {
+                let Ok(adrp) = adrp_to(ADRP_X1, nonshared_cur, 0) else {
+                    return Err(me.far_own(RelocKind::Page21, b"(at_quick_exit stub)", Reach::Distance { place: nonshared_cur, to: 0 }));
+                };
+                me.put32(nonshared_cur, adrp);
+                nonshared_cur + 4
+            }
+            NonsharedStub::StackChkFailLocal => nonshared_cur,
+        };
+        if me.write_x16(tail_at, X16_LDR, cell, 3).is_none() {
+            return Err(me.far_own(RelocKind::Page21, b"(a nonshared stub)", Reach::Distance { place: tail_at, to: cell }));
+        }
+        nonshared_cur += stub.len();
+    }
     let mut k = 0;
     while k < me.veneers.len() {
         let dest = me.veneers[k];
@@ -1667,6 +1755,15 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
             import.weak = weak;
         }
     }
+    // Synthesized glibc `libc_nonshared.a` stubs require strong bindings to their backing
+    // dynamic symbols in `libc.so.6`.
+    for (_, res) in plan.names.iter() {
+        if let Resolution::Nonshared { backing_import, .. } = *res
+            && let Some(import) = imports.get_mut(usize::try_from(backing_import).unwrap_or(usize::MAX))
+        {
+            import.weak = false;
+        }
+    }
     let mut exports: AVec<'a, (&'a [u8], u64)> = Vec::new_in(alloc);
     for (entry, (name, res)) in plan.names.iter().enumerate() {
         let t = match *res {
@@ -1678,6 +1775,7 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
                 }
             }
             Resolution::Common { .. } => Target::Common { entry: entry as u32, offset: 0 },
+            Resolution::Nonshared { stub, .. } => Target::Nonshared { stub, offset: 0 },
             // A linker name is the image's own, never an export (lld makes `___dso_handle`
             // private extern).
             Resolution::Rust { .. } | Resolution::Import { .. } | Resolution::Linker => continue,
