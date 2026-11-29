@@ -6,14 +6,16 @@
 //! and zero `dlopen`/`dlsym`.
 //!
 //! Architecture (strict one-shot confined process per expansion, matching PR #2891):
-//! - Priority `0` initializer (`#[unsafe(link_section = ".init_array.00000")]`, which
-//!   `blaze-export` sorts ahead of EVERY user Rust initializer on both ELF `DT_INIT_ARRAY` and
-//!   Mach-O `__DATA_CONST,__mod_init_func`, and ahead of native C archive `Inits`) clears ambient
-//!   process `environ`, performs the BZPM v1 `Hello`/`HelloAck`, reads the single `Expand` (or
-//!   `Shutdown`/EOF -> immediate `_exit(0)` before user initializers run), enters the
-//!   host-provided package directory (`CurrentDir` / `CurrentDirVal` -> `chdir`), and transitions
-//!   `OneShotEnvRuntime` to `EnvPhase::InExpand` — so user `.init_array` / `__mod_init_func` / C
-//!   constructors already observe tracked host env vars and the package working directory!
+//! - Exporter-reserved bootstrap initializer (`__blaze_pm_early_environ_init`, passed via
+//!   `blaze_export::ProgramIn::bootstrap_init` so `blaze-export` places it strictly ahead of EVERY
+//!   user-expressible initializer — including `.init_array.00000` regardless of symbol ordering —
+//!   on both ELF `DT_INIT_ARRAY` and Mach-O `__DATA_CONST,__mod_init_func`, and ahead of native C
+//!   archive `Inits`) clears ambient process `environ`, performs the BZPM v1 `Hello`/`HelloAck`,
+//!   reads the single `Expand` (or `Shutdown`/EOF -> immediate `_exit(0)` before user initializers
+//!   run), enters the host-provided package directory (`CurrentDir` / `CurrentDirVal` -> `chdir`),
+//!   and transitions `OneShotEnvRuntime` to `EnvPhase::InExpand` — so user `.init_array` /
+//!   `__mod_init_func` / C constructors already observe tracked host env vars and the package
+//!   working directory!
 //! - Fails closed unconditionally on `__blaze_environ_walked` (`TAG_PANIC` + `_exit(0)` during
 //!   `Expand`; `_exit(101)` outside `Expand`).
 //! - `main` takes the pending `Expand` payload, runs `Client::run` inside `std::panic::catch_unwind`,
@@ -39,6 +41,12 @@ pub(crate) const NATIVE_PM_FRAME_PREFIX_LEN: usize = 4;
 
 /// Maximum body length of a single binary IPC frame (64 MiB, rule 18).
 pub(crate) const NATIVE_PM_MAX_FRAME_BYTES: u32 = 64 << 20;
+
+/// Exported C symbol name of the harness's exporter-reserved bootstrap initializer, passed as
+/// `blaze_export::ProgramIn::bootstrap_init` so `blaze-export` places it strictly ahead of every
+/// user-expressible `.init_array.00000` / `__mod_init_func` and native C archive initializer.
+#[expect(dead_code, reason = "passed as ProgramIn::bootstrap_init by native proc-macro compiler")]
+pub(crate) const NATIVE_PM_BOOTSTRAP_INIT_SYMBOL: &str = "__blaze_pm_early_environ_init";
 
 /// Self-contained Rust source of the one-shot Tier-2 native proc-macro executable harness crate,
 /// compiled and linked directly alongside the proc-macro crate, host `std`, `proc_macro`, and any
@@ -337,22 +345,18 @@ fn early_init_once() {
     }
 }
 
-extern "C" fn blaze_pm_early_clear_environ() {
+/// Exporter-reserved bootstrap initializer (`blaze_export::ProgramIn::bootstrap_init`):
+/// `blaze-export` places this function in its dedicated bootstrap slot of ELF `DT_INIT_ARRAY`
+/// (Linux) and Mach-O `__DATA_CONST,__mod_init_func` (macOS) strictly BEFORE every user-expressible
+/// Rust initializer (including `.init_array.00000`, regardless of symbol ordering) and BEFORE all
+/// native C archive initializers. User crates cannot express or tie this slot via `#[link_section]`,
+/// so user initializers always observe the tracked expansion environment and package working
+/// directory (and `Shutdown`/EOF exits immediately before user initializers ever run).
+#[unsafe(no_mangle)]
+pub extern "C" fn __blaze_pm_early_environ_init() {
     unsafe { reset_process_environ() };
     early_init_once();
 }
-
-// Priority 0 (`.init_array.00000`): `blaze-ladder` (`parse_init_section`) parses this to
-// `Some(Some(0))` and `blaze-export` (`layout.rs`) sorts all Rust initializers by
-// `(priority.unwrap_or(u32::MAX), symbol)` for BOTH ELF `DT_INIT_ARRAY` (Linux) AND Mach-O
-// `__DATA_CONST,__mod_init_func` (macOS), placing this startup handshake strictly BEFORE every
-// user Rust initializer (`__DATA,__mod_init_func` / `.init_array` = `u32::MAX`,
-// `.init_array.101..65535`) and BEFORE all native C archive initializers. That way user
-// initializers already observe the tracked expansion environment and package working directory
-// (and `Shutdown`/EOF exits immediately before user initializers ever run).
-#[used]
-#[unsafe(link_section = ".init_array.00000")]
-static BLAZE_PM_EARLY_ENVIRON_INIT: extern "C" fn() = blaze_pm_early_clear_environ;
 
 fn panic_payload_str(payload: &(dyn Any + Send)) -> &str {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -469,8 +473,8 @@ extern "C" fn dispatch_call(_env: *mut u8, buffer: Buffer) -> Buffer {
 }
 
 fn main() {
-    // Re-assert empty process `environ` (already cleared and initialized at priority 0 before
-    // user initializers by `BLAZE_PM_EARLY_ENVIRON_INIT`).
+    // Re-assert empty process `environ` (already cleared and initialized before user initializers
+    // by the exporter-reserved `__blaze_pm_early_environ_init` bootstrap slot).
     unsafe { reset_process_environ() };
 
     panic::set_hook(Box::new(|info| {
@@ -479,7 +483,7 @@ fn main() {
         }
     }));
 
-    // Idempotent no-op when `BLAZE_PM_EARLY_ENVIRON_INIT` already completed the BZPM v1
+    // Idempotent no-op when `__blaze_pm_early_environ_init` already completed the BZPM v1
     // handshake, received `Expand`, entered the package directory, and entered `EnvPhase::InExpand`.
     early_init_once();
 
@@ -597,8 +601,7 @@ mod tests {
             "fn __blaze_pm_decls_len() -> usize;",
             "fn chdir(path: *const c_char) -> c_int;",
             "fn _exit(status: c_int) -> !;",
-            "#[unsafe(link_section = \".init_array.00000\")]",
-            "static BLAZE_PM_EARLY_ENVIRON_INIT",
+            "pub extern \"C\" fn __blaze_pm_early_environ_init()",
             "fn early_init_once()",
             "fn enter_working_directory<",
             "struct OneShotEnvRuntime<M>",
@@ -615,6 +618,13 @@ mod tests {
                 "NATIVE_PROC_MACRO_HARNESS missing `{needle}`"
             );
         }
+        assert_eq!(NATIVE_PM_BOOTSTRAP_INIT_SYMBOL, "__blaze_pm_early_environ_init");
+        // Must NOT rely on a user-expressible `.init_array.00000` section that a proc-macro
+        // crate could tie on equal priority; ordering is guaranteed by `ProgramIn::bootstrap_init`.
+        assert!(
+            !NATIVE_PROC_MACRO_HARNESS.contains("link_section = \".init_array"),
+            "harness bootstrap init must use exporter-reserved ProgramIn::bootstrap_init, not user-expressible .init_array"
+        );
 
         // Strict one-shot: no expansion loop and no custom lock-free atomics!
         assert!(
@@ -679,29 +689,33 @@ mod tests {
         }
     }
 
-    /// Proves that `#[unsafe(link_section = ".init_array.00000")]` (priority `Some(0)`) is
-    /// placed strictly BEFORE user initializers (`priority: None` for Mach-O `__mod_init_func`
-    /// and `priority: Some(101)` for ELF `.init_array.00101`) on BOTH `Platform::MacosArm64` and
-    /// `Platform::LinuxArm64`, even when the early reset static's symbol sorts lexicographically
-    /// AFTER the user initializer symbols!
+    /// Proves that `ProgramIn::bootstrap_init` places `__blaze_pm_early_environ_init` strictly
+    /// BEFORE every user-expressible initializer — INCLUDING an adversarial user `.init_array.00000`
+    /// (`priority: Some(0)`) whose symbol `[0x00; 32]` sorts lexicographically BEFORE the bootstrap
+    /// symbol `[0xff; 32]` — on BOTH `Platform::MacosArm64` (Mach-O `__DATA_CONST,__mod_init_func`)
+    /// and `Platform::LinuxArm64` (ELF `DT_INIT_ARRAY`), and refuses missing bootstrap symbols.
     #[test]
-    fn early_environ_init_priority_zero_precedes_user_inits_on_macos_and_linux() {
+    fn early_environ_init_bootstrap_precedes_priority_zero_user_inits_on_macos_and_linux() {
         let alloc = heap().alloc();
         let ret_insn: u32 = 0xD65F_03C0;
-        // Distinct `movz x0, #imm; ret` bodies so ICF never folds the 3 initializer functions.
-        let make_fn = |name: &str, imm: u32| {
+        // Distinct `movz x0, #imm; ret` bodies so ICF never folds any of the initializer functions.
+        let make_fn = |sym: CodeSymbol, imm: u32| {
             let mut r = CodeRecord::new_in(alloc);
             let movz_x0: u32 = 0xD280_0000 | ((imm & 0xffff) << 5);
             r.code.extend_from_slice(&movz_x0.to_le_bytes());
             r.code.extend_from_slice(&ret_insn.to_le_bytes());
             let mut buf = blaze_own::Vec::new_in(alloc);
             r.seal().expect("seal").encode(&mut buf);
-            (CodeSymbol::of_name(name), buf)
+            (sym, buf)
         };
-        let (main_sym, main_buf) = make_fn("main", 0);
-        let (early_fn, early_buf) = make_fn("blaze_pm_early_clear_environ", 11);
-        let (user_macho_fn, user_macho_buf) = make_fn("aaa_user_macho_init", 22);
-        let (user_elf_fn, user_elf_buf) = make_fn("aaa_user_elf_101_init", 33);
+        let (main_sym, main_buf) = make_fn(CodeSymbol::of_name("main"), 0);
+        // Deliberately give the bootstrap function the LARGEST possible symbol `[0xff; 32]` and
+        // the adversarial user `.init_array.00000` initializer the SMALLEST `[0x00; 32]` so an
+        // equal-priority tie-break would have run user code first!
+        let (early_fn, early_buf) = make_fn(CodeSymbol([0xff; 32]), 11);
+        let (user_prio0_fn, user_prio0_buf) = make_fn(CodeSymbol::of_name("aaaa_user_prio0_init"), 19);
+        let (user_macho_fn, user_macho_buf) = make_fn(CodeSymbol::of_name("aaaa_user_macho_init"), 22);
+        let (user_elf_fn, user_elf_buf) = make_fn(CodeSymbol::of_name("aaaa_user_elf_101_init"), 33);
 
         let funcs = [
             Function {
@@ -712,6 +726,11 @@ mod tests {
             Function {
                 symbol: early_fn,
                 record: CodeView::read(early_buf.as_slice()).expect("early view"),
+                tier: Tier::Fast,
+            },
+            Function {
+                symbol: user_prio0_fn,
+                record: CodeView::read(user_prio0_buf.as_slice()).expect("prio0 view"),
                 tier: Tier::Fast,
             },
             Function {
@@ -726,16 +745,22 @@ mod tests {
             },
         ];
 
-        // Deliberately pick a lexicographically LARGER symbol for the priority-0 early init so
-        // symbol-only tie-breaking would have put it LAST if priority 0 were ignored!
-        let early_static = CodeSymbol([0xff; 32]);
+        let user_prio0_static = CodeSymbol([0x00; 32]);
         let user_macho_static = CodeSymbol([0x01; 32]);
         let user_elf_static = CodeSymbol([0x02; 32]);
         let zero8 = [0u8; 8];
-        let early_words = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: early_fn }), addend: 0 }];
+        let prio0_words = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: user_prio0_fn }), addend: 0 }];
         let macho_words = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: user_macho_fn }), addend: 0 }];
         let elf_words = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: user_elf_fn }), addend: 0 }];
         let data = [
+            Data {
+                target: Target { space: Space::Static, symbol: user_prio0_static },
+                bytes: &zero8,
+                align: 8,
+                words: &prio0_words,
+                outside: &[],
+                place: DataPlace::ReadOnly,
+            },
             Data {
                 target: Target { space: Space::Static, symbol: user_macho_static },
                 bytes: &zero8,
@@ -752,19 +777,11 @@ mod tests {
                 outside: &[],
                 place: DataPlace::ReadOnly,
             },
-            Data {
-                target: Target { space: Space::Static, symbol: early_static },
-                bytes: &zero8,
-                align: 8,
-                words: &early_words,
-                outside: &[],
-                place: DataPlace::ReadOnly,
-            },
         ];
         let inits = [
             InitStatic { symbol: user_macho_static, priority: None },
             InitStatic { symbol: user_elf_static, priority: Some(101) },
-            InitStatic { symbol: early_static, priority: Some(0) },
+            InitStatic { symbol: user_prio0_static, priority: Some(0) },
         ];
         let prog = ProgramIn {
             name: "pm_init_order_test",
@@ -778,6 +795,7 @@ mod tests {
             natives: None,
             exports: &[],
             inits: &inits,
+            bootstrap_init: Some(early_fn),
             symbol_names: &[],
         };
 
@@ -852,18 +870,25 @@ mod tests {
         for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
             let mut out = blaze_own::Vec::new_in(alloc);
             export_native(&prog, platform, &mut out, alloc).expect("export");
+            let mut single = blaze_own::Vec::new_in(alloc);
+            let single_prog = ProgramIn { inits: &[], bootstrap_init: Some(early_fn), ..prog };
+            export_native(&single_prog, platform, &mut single, alloc).expect("single");
+            let mut prio0_only = blaze_own::Vec::new_in(alloc);
+            let prio0_inits = [InitStatic { symbol: user_prio0_static, priority: Some(0) }];
+            let prio0_prog = ProgramIn { inits: &prio0_inits, bootstrap_init: None, ..prog };
+            export_native(&prio0_prog, platform, &mut prio0_only, alloc).expect("prio0");
+
             match platform {
                 Platform::MacosArm64 => {
                     let macho = blaze_export::check::macho(out.as_slice()).expect("valid macho");
                     let (off, size) = macho.mod_init.expect("Mach-O __mod_init_func present");
-                    assert_eq!(size, 24, "3 init pointers in Mach-O __mod_init_func");
-                    let mut single = blaze_own::Vec::new_in(alloc);
-                    let single_inits = [InitStatic { symbol: early_static, priority: Some(0) }];
-                    let single_prog = ProgramIn { inits: &single_inits, ..prog };
-                    export_native(&single_prog, platform, &mut single, alloc).expect("single");
+                    assert_eq!(size, 32, "4 init pointers (bootstrap + 3 user inits) in Mach-O __mod_init_func");
                     let single_macho = blaze_export::check::macho(single.as_slice()).expect("single macho");
                     let (s_off, s_size) = single_macho.mod_init.expect("single mod_init");
                     assert_eq!(s_size, 8);
+                    let prio0_macho = blaze_export::check::macho(prio0_only.as_slice()).expect("prio0 macho");
+                    let (p_off, p_size) = prio0_macho.mod_init.expect("prio0 mod_init");
+                    assert_eq!(p_size, 8);
                     let word_at = |buf: &[u8], at: u64| -> u64 {
                         let i = usize::try_from(at).expect("off");
                         u64::from_le_bytes(buf[i..i + 8].try_into().expect("u64")) & 0x0000_000f_ffff_ffff
@@ -871,31 +896,52 @@ mod tests {
                     let slot0 = word_at(out.as_slice(), off);
                     let slot1 = word_at(out.as_slice(), off + 8);
                     let slot2 = word_at(out.as_slice(), off + 16);
+                    let slot3 = word_at(out.as_slice(), off + 24);
                     let solo = word_at(single.as_slice(), s_off);
-                    assert_eq!(slot0, solo, "priority-0 early reset must occupy slot 0 of Mach-O __mod_init_func");
-                    assert_ne!(slot0, slot1, "user inits must be distinct from early reset");
-                    assert_ne!(slot0, slot2, "user inits must be distinct from early reset");
+                    let prio0_target = word_at(prio0_only.as_slice(), p_off);
+                    assert_eq!(slot0, solo, "bootstrap_init must occupy slot 0 of Mach-O __mod_init_func");
+                    assert_eq!(slot1, prio0_target, "user .init_array.00000 must run strictly AFTER bootstrap_init");
+                    assert_ne!(slot0, slot1);
+                    assert_ne!(slot0, slot2);
+                    assert_ne!(slot0, slot3);
                 }
                 Platform::LinuxArm64 => {
                     let elf = blaze_export::check::elf(out.as_slice()).expect("valid elf");
                     let (init_vaddr, init_sz) = elf.init_array.expect("ELF DT_INIT_ARRAY present");
-                    assert_eq!(init_sz, 24, "3 init pointers in ELF DT_INIT_ARRAY");
+                    assert_eq!(init_sz, 32, "4 init pointers (bootstrap + 3 user inits) in ELF DT_INIT_ARRAY");
                     let slot0 = elf_relative_addend_at(out.as_slice(), init_vaddr);
                     let slot1 = elf_relative_addend_at(out.as_slice(), init_vaddr + 8);
                     let slot2 = elf_relative_addend_at(out.as_slice(), init_vaddr + 16);
-                    let mut single = blaze_own::Vec::new_in(alloc);
-                    let single_inits = [InitStatic { symbol: early_static, priority: Some(0) }];
-                    let single_prog = ProgramIn { inits: &single_inits, ..prog };
-                    export_native(&single_prog, platform, &mut single, alloc).expect("single");
+                    let slot3 = elf_relative_addend_at(out.as_slice(), init_vaddr + 24);
                     let single_elf = blaze_export::check::elf(single.as_slice()).expect("single elf");
-                    let (s_vaddr, _) = single_elf.init_array.expect("single init_array");
+                    let (s_vaddr, s_sz) = single_elf.init_array.expect("single init_array");
+                    assert_eq!(s_sz, 8);
                     let solo = elf_relative_addend_at(single.as_slice(), s_vaddr);
-                    assert_eq!(slot0, solo, "priority-0 early reset must occupy slot 0 of ELF DT_INIT_ARRAY");
-                    assert_ne!(slot0, slot1, "user inits must be distinct from early reset");
-                    assert_ne!(slot0, slot2, "user inits must be distinct from early reset");
+                    let prio0_elf = blaze_export::check::elf(prio0_only.as_slice()).expect("prio0 elf");
+                    let (p_vaddr, p_sz) = prio0_elf.init_array.expect("prio0 init_array");
+                    assert_eq!(p_sz, 8);
+                    let prio0_target = elf_relative_addend_at(prio0_only.as_slice(), p_vaddr);
+                    assert_eq!(slot0, solo, "bootstrap_init must occupy slot 0 of ELF DT_INIT_ARRAY");
+                    assert_eq!(slot1, prio0_target, "user .init_array.00000 must run strictly AFTER bootstrap_init");
+                    assert_ne!(slot0, slot1);
+                    assert_ne!(slot0, slot2);
+                    assert_ne!(slot0, slot3);
                 }
                 Platform::Wasm64 => unreachable!(),
             }
+
+            // Missing bootstrap symbol MUST be refused cleanly.
+            let mut err_out = blaze_own::Vec::new_in(alloc);
+            let missing_sym = CodeSymbol::of_name("missing_bootstrap_fn");
+            assert_eq!(
+                export_native(
+                    &ProgramIn { bootstrap_init: Some(missing_sym), ..prog },
+                    platform,
+                    &mut err_out,
+                    alloc,
+                ),
+                Err(blaze_export::ExportError::BootstrapInitNotPlaced { symbol: missing_sym })
+            );
         }
     }
 
@@ -1033,7 +1079,7 @@ pub fn make_item() {}
                 Some("setenv") => saw_setenv = true,
                 Some("unsetenv") => saw_unsetenv = true,
                 Some("__blaze_environ_walked") => saw_walked = true,
-                Some("BLAZE_PM_EARLY_ENVIRON_INIT") => saw_early_init = true,
+                Some("__blaze_pm_early_environ_init") => saw_early_init = true,
                 Some("enter_working_directory") => saw_enter_cwd = true,
                 Some("__blaze_pm_decls") => saw_decls_extern = true,
                 Some("__blaze_pm_decls_len") => saw_decls_len_extern = true,

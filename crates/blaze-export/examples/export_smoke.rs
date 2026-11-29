@@ -100,6 +100,7 @@ fn main() -> ExitCode {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
     };
     let mut file = Vec::new_in(alloc);

@@ -289,10 +289,15 @@ pub(crate) struct InitPlan<'a> {
     /// On macOS, the `tls_init` function symbol placed first in `__DATA_CONST,__mod_init_func`.
     /// `None` on Linux (where the start wrapper calls `tls_init` directly).
     pub tls_init_fn: Option<Symbol>,
+    /// Optional exporter-reserved bootstrap initializer function placed immediately after
+    /// `tls_init_fn` (slot 0 on Linux and on macOS without TLS), strictly ahead of every user
+    /// `InitStatic` (including `.init_array.00000`) and native C archive `Inits`.
+    pub bootstrap_init_fn: Option<Symbol>,
     /// Rust `#[link_section = ".init_array..."]` / `"__DATA,__mod_init_func"` statics.
     pub statics: &'a [InitStatic],
-    /// On Linux ELF, when both Rust `statics` and native C `Region::Inits` are present, trailing
-    /// zeroed bytes reserved at the end of `Laid::inits` for native C initializers.
+    /// On Linux ELF, when both Rust `statics` (or `bootstrap_init_fn`) and native C
+    /// `Region::Inits` are present, trailing zeroed bytes reserved at the end of `Laid::inits`
+    /// for native C initializers.
     pub native_tail_len: u64,
 }
 
@@ -342,6 +347,8 @@ pub(crate) struct ConstAndData<'a> {
     pub(crate) inits: Option<(u64, u64)>,
     pub(crate) tls_init_at: Option<u64>,
     pub(crate) tls_init_fn: Option<Symbol>,
+    pub(crate) bootstrap_init_at: Option<u64>,
+    pub(crate) bootstrap_init_fn: Option<Symbol>,
     pub(crate) native_inits_at: Option<u64>,
     pub(crate) tls_indices_at: u64,
     pub(crate) tls_rows_at: u64,
@@ -447,6 +454,7 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
         return Err(ExportError::TooLarge { what: "unaligned native Inits tail", len: init_plan.native_tail_len });
     }
     let total_inits_bytes = (if init_plan.tls_init_fn.is_some() { 8u64 } else { 0u64 })
+        .saturating_add(if init_plan.bootstrap_init_fn.is_some() { 8u64 } else { 0u64 })
         .saturating_add(rust_inits_bytes)
         .saturating_add(init_plan.native_tail_len);
     // Gather all `Space::Tls` data in deterministic symbol order (already sorted in `by_target`).
@@ -515,6 +523,11 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
     let mut data_home: AVec<'a, u64> = Vec::from_elem_in(0, data.len(), alloc);
     let inits_start = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
     let tls_init_at = init_plan.tls_init_fn.map(|_| {
+        let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
+        konst.resize(konst.len() + 8, 0);
+        at
+    });
+    let bootstrap_init_at = init_plan.bootstrap_init_fn.map(|_| {
         let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
         konst.resize(konst.len() + 8, 0);
         at
@@ -670,6 +683,8 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
         inits,
         tls_init_at,
         tls_init_fn: init_plan.tls_init_fn,
+        bootstrap_init_at,
+        bootstrap_init_fn: init_plan.bootstrap_init_fn,
         native_inits_at,
         tls_indices_at,
         tls_rows_at,
@@ -941,6 +956,8 @@ impl<'a> ConstAndData<'a> {
             inits,
             tls_init_at,
             tls_init_fn,
+            bootstrap_init_at,
+            bootstrap_init_fn,
             native_inits_at,
             tls_indices_at: _,
             tls_rows_at,
@@ -962,7 +979,7 @@ impl<'a> ConstAndData<'a> {
             u32::try_from(idx).ok()
         };
         // Pre-reserve exact upper bound of word fixups to eliminate doubling reallocations.
-        let mut est_fixups = fixups.len() + tls_targets.len() + 2;
+        let mut est_fixups = fixups.len() + tls_targets.len() + 3;
         for (pos, &i) in order.iter().enumerate() {
             if rep[pos] as usize == pos {
                 est_fixups += members[i as usize].words();
@@ -974,6 +991,12 @@ impl<'a> ConstAndData<'a> {
         fixups.reserve(est_fixups.saturating_sub(fixups.len()));
         // Emit `__mod_init_func` rebase (macOS TLS startup initializer).
         if let (Some(at), Some(init_sym)) = (tls_init_at, tls_init_fn)
+            && let Some(target) = home_of(Target { space: Space::Func, symbol: init_sym })
+        {
+            fixups.push(Fixup { at, to: FixTo::Rebase { target } });
+        }
+        // Emit exporter-reserved bootstrap initializer rebase (strictly ahead of all user inits).
+        if let (Some(at), Some(init_sym)) = (bootstrap_init_at, bootstrap_init_fn)
             && let Some(target) = home_of(Target { space: Space::Func, symbol: init_sym })
         {
             fixups.push(Fixup { at, to: FixTo::Rebase { target } });

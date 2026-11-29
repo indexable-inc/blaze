@@ -4408,6 +4408,7 @@ fn export_program<'f>(
         natives: native_export.image.as_ref(),
         exports: native_export.exports.as_slice(),
         inits: rust_inits.as_slice(),
+        bootstrap_init: None,
         symbol_names: symbol_names.as_slice(),
     };
 
@@ -6257,6 +6258,7 @@ mod tests {
             natives: None,
             exports: &[],
             inits: &[],
+            bootstrap_init: None,
             symbol_names: &[],
         };
 
