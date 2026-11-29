@@ -38,7 +38,7 @@
 //!   the chunks run on the pool's workers. Each left half is a task that cuts its own half in
 //!   a scope of its own (a scope is its thread's), so the tree of halves is a tree of scopes.
 
-use alloc::vec::Vec;
+use blaze_own::Vec;
 use core::{
     convert::Infallible,
     fmt,

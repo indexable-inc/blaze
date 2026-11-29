@@ -764,7 +764,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     revert_head: files[15].is_some(),
                     bisect_log: files[16].is_some(),
                 };
-                self.repo_state = detect_repo_state(&state_files);
+                self.repo_state = detect_repo_state(&state_files)?;
 
                 let root_gitignore = if want_len == 18 { take(&mut files, 17) } else { None };
                 if let Some(excl) = &self.info_exclude_raw {

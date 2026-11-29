@@ -37,6 +37,8 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+/// A program run to its end with its output kept: `Spawner::output`, std's `Command::output`.
+pub mod output;
 /// A child run under a parent that serves it: streams chosen, a channel on descriptor 3, the
 /// `RunChild` seam a driver loop is written against.
 pub mod run;

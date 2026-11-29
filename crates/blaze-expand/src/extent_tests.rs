@@ -160,7 +160,7 @@ fn an_expression_list_is_the_parsers() {
 }
 
 /// Nothing outside: the calls below are of `macro_rules!` and of builtins that ask nothing.
-struct NoCx;
+pub(crate) struct NoCx;
 
 impl crate::ExpandCx for NoCx {
     fn env(&self, _: &str) -> Result<Option<&str>, crate::HostError> {

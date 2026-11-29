@@ -47,6 +47,16 @@ pub trait TypeNames {
         let _ = (adt, variant, out);
         false
     }
+
+    /// Gives the identifier of field `field` (0-based declaration index, leading `r#` stripped)
+    /// of variant `variant` (a struct's or union's one variant is 0) of `adt` to `out` and says
+    /// `true`; `false` when out of range or the field is unnamed (a tuple field: its name is its
+    /// index, which the caller prints without asking). The default: `false`, and
+    /// `field_representing_type_name` of a named field is refused naming the ADT.
+    fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
+        let _ = (adt, variant, field, out);
+        false
+    }
 }
 
 /// Why a type's name was not printed.

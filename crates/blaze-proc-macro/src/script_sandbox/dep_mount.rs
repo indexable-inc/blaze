@@ -149,6 +149,53 @@ enum Served {
     },
     /// The reader's own tree (a member producer of the reader's workspace): reads recorded.
     ReaderTree,
+    /// A pinned native input's unpacked tree (native-inputs.md): keyed by its tree digest, which
+    /// blaze-fetch `native` checked against the pin when the record was made (rule 74: its bytes
+    /// are not hashed again per run).
+    Native { tree: [u8; 32], files: Arc<dyn NativeTree> },
+}
+
+impl fmt::Debug for dyn NativeTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NativeTree")
+    }
+}
+
+/// A native input's files, read where they are (a record in the store, a test's tree): never
+/// copied whole into a run.
+pub trait NativeTree: Send + Sync {
+    /// The file or folder at `rel` (`""` the root), `None` when there is none; `Err` names why
+    /// it cannot be read.
+    fn node(&self, rel: &str) -> Result<Option<NativeNode>, String>;
+}
+
+/// What a [`NativeTree`] holds at a path.
+pub enum NativeNode {
+    File(Vec<u8>),
+    /// Its entries, each a name and its type, sorted by name.
+    Folder(Vec<(Vec<u8>, Filetype)>),
+}
+
+/// A [`Tree`] serves as a native input's files: a test's [`Tree::Mem`], or an unpacked record.
+impl NativeTree for Tree {
+    fn node(&self, rel: &str) -> Result<Option<NativeNode>, String> {
+        match Tree::node(self, rel) {
+            Ok(None) => Ok(None),
+            Ok(Some(Node::File(bytes))) => Ok(Some(NativeNode::File(bytes.into_owned()))),
+            Ok(Some(Node::Folder(entries))) => Ok(Some(NativeNode::Folder(entries))),
+            Err(why) => Err(why.to_string()),
+        }
+    }
+}
+
+/// One native input as a script is given it: mounted read-only at `/native/<name>`
+/// (blaze-manifest `native::MOUNT`), its tree digest in the run's key.
+#[derive(Clone)]
+pub struct NativeMount {
+    pub name: String,
+    /// The BLAKE3 of the tree's listing (blaze-fetch `PackView::tree`), the pin's `tree`.
+    pub tree: [u8; 32],
+    pub files: Arc<dyn NativeTree>,
 }
 
 /// One read-only mount of a reader's sandbox.
@@ -156,7 +203,7 @@ enum Served {
 struct Mounted {
     /// Where the reader sees it, as parts from `/`.
     parts: Vec<String>,
-    /// The producer's `links`, for errors.
+    /// The producer's `links`, or the native input's name, for errors.
     links: String,
     served: Served,
 }
@@ -198,6 +245,23 @@ impl DepViews {
         self.mounts.is_empty()
     }
 
+    /// These mounts and `native` (each at `/native/<name>`), the content digest made again over
+    /// all of them, so each input's tree digest moves the run's key ([`DepViews::key`]). Two
+    /// inputs of one name, or one at a `links` mount's place, is refused naming it.
+    pub fn with_native(mut self, native: &[NativeMount]) -> Result<DepViews, NativeMountError> {
+        let root = blaze_manifest::native::MOUNT.trim_start_matches('/');
+        for input in native {
+            let parts = std::vec![root.to_owned(), input.name.clone()];
+            if self.mounts.iter().any(|mount| mount.parts == parts) {
+                return Err(NativeMountError::Twice { name: input.name.clone() });
+            }
+            self.mounts.push(Mounted { parts, links: input.name.clone(), served: Served::Native { tree: input.tree, files: Arc::clone(&input.files) } });
+        }
+        self.mounts.sort_by(|a, b| a.parts.cmp(&b.parts));
+        self.content = (!self.mounts.is_empty()).then(|| content_id(&self.mounts));
+        Ok(self)
+    }
+
     /// The run's key `base` with what the mounts serve: `base` itself when nothing is mounted,
     /// so the keys of scripts with no `links` dependency stand.
     pub fn key(&self, base: ContentId) -> ContentId {
@@ -229,6 +293,23 @@ impl DepViews {
         Some(Place::Ancestor(entries))
     }
 }
+
+/// A native input that cannot be mounted beside the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeMountError {
+    /// Two inputs of one name: one place, `/native/<name>`.
+    Twice { name: String },
+}
+
+impl fmt::Display for NativeMountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NativeMountError::Twice { name } => write!(f, "the native input `{name}` is given twice; it has one place, /native/{name} (native-inputs.md)"),
+        }
+    }
+}
+
+impl core::error::Error for NativeMountError {}
 
 /// A `links` dependency's metadata the reading script cannot be given, by name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -526,6 +607,11 @@ fn content_id(mounts: &[Mounted]) -> ContentId {
             Served::ReaderTree => {
                 hasher.update(&[2]);
             }
+            // A native input: its tree digest covers every path, mode and byte (blaze-fetch
+            // `tree`), checked against the pin when its record was made.
+            Served::Native { tree, .. } => {
+                hasher.update(&[5]).update(tree);
+            }
         }
     }
     hasher.finish()
@@ -545,9 +631,11 @@ impl ScriptSandbox {
         let mounted = &self.script.deps.mounts[mount];
         let (at, links) = (mounted.at(), mounted.links.clone());
         let path = if rel.is_empty() { at } else { format!("{at}/{rel}") };
-        self.refuse(Refusal::Path(format!(
-            "wrote {path}, a file of the `links = \"{links}\"` dependency served read-only (its DEP_* paths), outside OUT_DIR, the only folder a build script may write"
-        )))
+        let whose = match mounted.served {
+            Served::Native { .. } => format!("the native input `{links}` served read-only"),
+            _ => format!("the `links = \"{links}\"` dependency served read-only (its DEP_* paths)"),
+        };
+        self.refuse(Refusal::Path(format!("wrote {path}, a file of {whose}, outside OUT_DIR, the only folder a build script may write")))
     }
 
     /// Serve the operation through the mount whose grant the script used.
@@ -566,6 +654,17 @@ impl ScriptSandbox {
                 // The same subjects as the reader's own reads of its tree: the same folder.
                 self.record_node(rel, op, found.as_ref());
                 return Ok(found);
+            }
+            Served::Native { files, .. } => {
+                return match files.node(&rel) {
+                    Ok(None) => Ok(None),
+                    Ok(Some(NativeNode::File(bytes))) => Ok(Some(Node::File(Cow::Owned(bytes)))),
+                    Ok(Some(NativeNode::Folder(entries))) => Ok(Some(Node::Folder(entries))),
+                    Err(why) => {
+                        let name = &script.deps.mounts[mount].links;
+                        Err(self.refuse(Refusal::Path(format!("the native input `{name}` at `{rel}`: {why}"))))
+                    }
+                };
             }
         };
         let tree = Tree::Mem { files: Arc::clone(files), submodules: subs.map_or_else(|| Arc::from([]), Arc::clone), git: None };
@@ -592,17 +691,11 @@ impl ScriptSandbox {
                         "a `links = \"{links}\"` OUT_DIR stored file `{rel}` was read with no file area configured"
                     ))));
                 };
-                const HEX: &[u8; 16] = b"0123456789abcdef";
                 let mut hex_buf = [0u8; 64];
-                if let Some((_, digest)) = stored.get(i) {
-                    for (&byte, dst) in digest.iter().zip(hex_buf.chunks_exact_mut(2)) {
-                        if let [hi, lo] = dst {
-                            *hi = HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0');
-                            *lo = HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0');
-                        }
-                    }
-                }
-                let hex = core::str::from_utf8(&hex_buf).unwrap_or("");
+                let hex = match stored.get(i).map(|(_, digest)| blaze_hex::encode_into(&digest[..], &mut hex_buf)) {
+                    Some(Ok(hex)) => hex,
+                    Some(Err(_)) | None => "",
+                };
                 let read_err = |msg: &dyn fmt::Display| {
                     let links = &script.deps.mounts[mount].links;
                     Refusal::Path(format!(
@@ -980,11 +1073,7 @@ mod tests {
 
         let obj_bytes = b"\x7fELF-fake-object";
         let sha = blaze_sha256::digest(obj_bytes);
-        let mut hex = String::with_capacity(64);
-        for b in sha {
-            use core::fmt::Write as _;
-            let _ = write!(hex, "{b:02x}");
-        }
+        let hex = blaze_hex::Hex(&sha).to_string();
         std::fs::write(area.join(&hex), obj_bytes).expect("write stored file");
 
         let producer = DepProducer {
@@ -1010,5 +1099,34 @@ mod tests {
         assert_eq!(read_whole(&mut sandbox, &format!("{OUT}/lib/libzstd.a")), Ok(obj_bytes.to_vec()));
 
         let _ = std::fs::remove_dir_all(&area);
+    }
+
+    fn cef(tree: u8, header: &[u8]) -> NativeMount {
+        let files = Tree::Mem { files: files(&[("include/cef_version.h", header), ("Release/libcef.dylib", b"\x7fMACHO")]), submodules: Arc::from([]), git: None };
+        NativeMount { name: "cef".to_owned(), tree: [tree; 32], files: Arc::new(files) }
+    }
+
+    /// A native input (native-inputs.md): its tree is served read-only at `/native/<name>` beside
+    /// the `links` mounts, and its tree digest, not where it lies on the machine, is in the key.
+    #[test]
+    fn a_native_input_is_served_read_only_at_its_mount_and_keyed_by_its_tree() {
+        let base = ContentId::of("test", b"base");
+        let none = DepViews::none();
+        assert_eq!(none.key(base), base, "no mount: the key stands");
+        let views = DepViews::none().with_native(&[cef(1, b"#define CEF 156\n")]).expect("one input");
+        let mut sandbox = ScriptSandbox::new(reader(views.clone(), &[("CEF_PATH".to_owned(), "/native/cef".to_owned())]));
+        assert_eq!(read_whole(&mut sandbox, "/native/cef/include/cef_version.h"), Ok(b"#define CEF 156\n".to_vec()));
+        assert_eq!(read_whole(&mut sandbox, "/native/cef/include/missing.h"), Err(Errno::NOENT));
+        assert!(sandbox.open(ROOT_FD, b"/native/cef/include/new.h", CREATE).is_err(), "a native input is read-only");
+        // The reader's own package is still its own, beside the mount.
+        assert_eq!(read_whole(&mut sandbox, "/package/zstd/lib/zstd.h"), Ok(b"the reader's own zstd.h".to_vec()));
+        // The tree digest moves the key; the same digest is the same key whatever serves it.
+        let other = DepViews::none().with_native(&[cef(2, b"#define CEF 156\n")]).expect("one input");
+        assert_ne!(views.key(base), other.key(base));
+        let same = DepViews::none().with_native(&[cef(1, b"other bytes, same pinned digest\n")]).expect("one input");
+        assert_eq!(views.key(base), same.key(base), "the key holds the pinned digest, checked when the record was made");
+        assert_ne!(views.key(base), base);
+        // One name, one place.
+        assert!(matches!(DepViews::none().with_native(&[cef(1, b""), cef(1, b"")]), Err(NativeMountError::Twice { .. })));
     }
 }

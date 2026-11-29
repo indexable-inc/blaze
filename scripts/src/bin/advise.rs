@@ -62,7 +62,7 @@ use std::{
 };
 
 use blaze_script::{
-    Map, Value, fail, fan_out,
+    Value, fail, fan_out,
     finding::SCHEMA as FINDINGS,
     input::{self, Fields, Input, InputError},
     json, read_text, run_within,
@@ -159,13 +159,13 @@ fn wrong(source: &str, what: &str) -> String {
 
 /// `source`'s document from its text.
 fn parse_doc(source: &str, text: &str) -> Result<Doc, String> {
-    let value: Value = json::from_str(text.trim()).map_err(|e| wrong(source, &format!("is not JSON: {e}")))?;
+    let value = json::parse(text.trim()).map_err(|e| wrong(source, &format!("is not JSON: {e}")))?;
     let field = |it: &Value, name: &str| it.get(name).and_then(Value::as_str).map(str::to_owned);
     if field(&value, "schema").as_deref() != Some(FINDINGS) {
         return Err(wrong(source, "says no schema, or another one"));
     }
     let mut doc = Doc { source: source.to_owned(), ..Doc::default() };
-    for kind in value.get("kinds").and_then(Value::as_array).ok_or_else(|| wrong(source, "has no `kinds`"))? {
+    for kind in value.get("kinds").and_then(Value::as_list).ok_or_else(|| wrong(source, "has no `kinds`"))? {
         let (Some(name), Some(label), Some(rule), Some(instead), Some(mechanical)) = (
             field(kind, "name"),
             field(kind, "label"),
@@ -173,16 +173,16 @@ fn parse_doc(source: &str, text: &str) -> Result<Doc, String> {
             field(kind, "instead"),
             kind.get("mechanical").and_then(Value::as_bool),
         ) else {
-            return Err(wrong(source, &format!("has a kind that is not `{{name, label, rule, instead, mechanical}}`: {kind}")));
+            return Err(wrong(source, &format!("has a kind that is not `{{name, label, rule, instead, mechanical}}`: {}", json::to_string(kind))));
         };
         let kind = format!("{source}.{name}");
         let mechanical = mechanical || MECHANICAL.contains(&kind.as_str());
         doc.kinds.push(KindRow { kind, label, rule, instead, mechanical });
     }
-    for it in value.get("findings").and_then(Value::as_array).ok_or_else(|| wrong(source, "has no `findings`"))? {
+    for it in value.get("findings").and_then(Value::as_list).ok_or_else(|| wrong(source, "has no `findings`"))? {
         let line = it.get("line").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
         let (Some(krate), Some(file), Some(line), Some(kind)) = (field(it, "crate"), field(it, "file"), line, field(it, "kind")) else {
-            return Err(wrong(source, &format!("has a finding that is not `{{crate, file, line, kind, detail}}`: {it}")));
+            return Err(wrong(source, &format!("has a finding that is not `{{crate, file, line, kind, detail}}`: {}", json::to_string(it))));
         };
         let kind = format!("{source}.{kind}");
         if !doc.kinds.iter().any(|k| k.kind == kind) {
@@ -217,8 +217,8 @@ impl StdRow {
 }
 
 fn parse_std_map(text: &str) -> Result<Vec<StdRow>, String> {
-    let value: Value = json::from_str(text).map_err(|e| format!("{STD_MAP} is not JSON: {e}"))?;
-    let rows = value.get("rows").and_then(Value::as_array).ok_or_else(|| format!("{STD_MAP} has no `rows`"))?;
+    let value = json::parse(text).map_err(|e| format!("{STD_MAP} is not JSON: {e}"))?;
+    let rows = value.get("rows").and_then(Value::as_list).ok_or_else(|| format!("{STD_MAP} has no `rows`"))?;
     let mut out = Vec::new();
     for (at, row) in rows.iter().enumerate() {
         let field = |name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
@@ -352,53 +352,45 @@ fn document(only: Option<&str>, docs: &[Doc], kinds: &BTreeMap<String, KindRow>,
     for it in ranked {
         *counts.entry(it.site.kind.as_str()).or_default() += 1;
     }
-    let object = |pairs: Vec<(&str, Value)>| Value::Object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Map<String, Value>>());
-    let sources = docs.iter().map(|d| object(vec![("source", Value::from(d.source.as_str())), ("findings", Value::from(d.sites.len()))])).collect();
-    let not_run = NOT_RUN.iter().map(|(source, why)| object(vec![("source", Value::from(*source)), ("why", Value::from(*why))])).collect();
-    let kind_rows = kinds
-        .values()
-        .map(|k| {
-            object(vec![
-                ("kind", Value::from(k.kind.as_str())),
-                ("label", Value::from(k.label.as_str())),
-                ("rule", Value::from(k.rule.as_str())),
-                ("instead", Value::from(k.instead.as_str())),
-                ("mechanical", Value::from(k.mechanical)),
-                ("count", Value::from(counts.get(k.kind.as_str()).copied().unwrap_or(0))),
-            ])
+    let sources = json::list(docs.iter().map(|d| json!({"source": d.source, "findings": d.sites.len()})));
+    let not_run = json::list(NOT_RUN.iter().map(|(source, why)| json!({"source": *source, "why": *why})));
+    let kind_rows = json::list(kinds.values().map(|k| {
+        json!({
+            "kind": k.kind,
+            "label": k.label,
+            "rule": k.rule,
+            "instead": k.instead,
+            "mechanical": k.mechanical,
+            "count": counts.get(k.kind.as_str()).copied().unwrap_or(0),
         })
-        .collect();
-    let measured = MEASURED.iter().map(|(kind, what)| object(vec![("kind", Value::from(*kind)), ("what", Value::from(*what))])).collect();
-    let findings = ranked
-        .iter()
-        .enumerate()
-        .map(|(at, it)| {
-            let kind = kinds.get(&it.site.kind);
-            let instead = it.site.instead.clone().or_else(|| kind.map(|k| k.instead.clone())).unwrap_or_default();
-            object(vec![
-                ("rank", Value::from(at + 1)),
-                ("kind", Value::from(it.site.kind.as_str())),
-                ("crate", Value::from(it.site.krate.as_str())),
-                ("file", Value::from(it.site.file.as_str())),
-                ("line", Value::from(it.site.line)),
-                ("rule", Value::from(kind.map_or("", |k| k.rule.as_str()))),
-                ("instead", Value::from(instead)),
-                ("mechanical", Value::from(it.mechanical)),
-                ("weight", Value::from(it.weight())),
-                ("detail", it.site.detail.clone().map_or(Value::Null, Value::from)),
-                ("measured", Value::Null),
-            ])
+    }));
+    let measured = json::list(MEASURED.iter().map(|(kind, what)| json!({"kind": *kind, "what": *what})));
+    let findings = json::list(ranked.iter().enumerate().map(|(at, it)| {
+        let kind = kinds.get(&it.site.kind);
+        let instead = it.site.instead.clone().or_else(|| kind.map(|k| k.instead.clone())).unwrap_or_default();
+        json!({
+            "rank": at + 1,
+            "kind": it.site.kind,
+            "crate": it.site.krate,
+            "file": it.site.file,
+            "line": it.site.line,
+            "rule": kind.map_or("", |k| k.rule.as_str()),
+            "instead": instead,
+            "mechanical": it.mechanical,
+            "weight": it.weight(),
+            "detail": it.site.detail,
+            "measured": null,
         })
-        .collect();
-    object(vec![
-        ("schema", Value::from(SCHEMA)),
-        ("crate", only.map_or(Value::Null, Value::from)),
-        ("sources", Value::Array(sources)),
-        ("not_run", Value::Array(not_run)),
-        ("kinds", Value::Array(kind_rows)),
-        ("measured_kinds", Value::Array(measured)),
-        ("findings", Value::Array(findings)),
-    ])
+    }));
+    json!({
+        "schema": SCHEMA,
+        "crate": only,
+        "sources": sources,
+        "not_run": not_run,
+        "kinds": kind_rows,
+        "measured_kinds": measured,
+        "findings": findings,
+    })
 }
 
 /// `41 mechanical std renames, 12 bare casts`: each kind of `ranked` once, in rank order.
@@ -460,7 +452,7 @@ fn run_source(source: &str, root: &Path) -> Result<Doc, String> {
     if !bin.is_file() {
         return Err(format!("{} is not built: build the `scripts` package's binaries (advise runs `{source}` beside itself)", bin.display()));
     }
-    let arg = json::json!({"command": "findings", "root": root.to_string_lossy()}).to_string();
+    let arg = json::to_string(&json!({"command": "findings", "root": root.to_string_lossy().into_owned()}));
     let shown = bin.to_string_lossy().into_owned();
     let ran = run_within(&[shown.as_str(), arg.as_str()], root, LIMIT)?
         .ok_or_else(|| format!("`{source}` did not answer in {} s: a hang is a bug (AGENTS.md rule 69)", LIMIT.as_secs()))?;
@@ -498,7 +490,7 @@ fn main_with(it: &Args) {
     }
     let (kinds, ranked) = rank(&docs, it.krate.as_deref());
     match it.format.as_str() {
-        "json" => println!("{}", document(it.krate.as_deref(), &docs, &kinds, &ranked)),
+        "json" => println!("{}", json::to_string(&document(it.krate.as_deref(), &docs, &kinds, &ranked))),
         _ => print!("{}", table(&kinds, &ranked, it.top)),
     }
 }
@@ -536,9 +528,46 @@ fn selftest() {
     expect(shown.contains("crate a: 1 std uses that take an allocator argument, 1 mechanical std renames, 1 lines naming `std`, 1 bare casts\n"), &shown);
     expect(shown.contains("crate b: 2 bare casts\n") && shown.find("crate a").is_some_and(|a| shown.find("crate b").is_some_and(|b| a < b)), &shown);
     let doc = document(None, &docs, &kinds, &ranked);
-    let first = &doc["findings"][0];
-    expect(first["instead"] == "`blaze_own::String<A>`" && first["measured"].is_null() && first["weight"] == (1u64 << 32) + 1, &format!("{first}"));
-    expect(document(None, &docs, &kinds, &ranked) == doc, "two runs print equal documents");
+    let first = doc.get("findings").and_then(Value::as_list).and_then(|it| it.first());
+    expect(
+        first.is_some_and(|it| {
+            it.get("instead").and_then(Value::as_str) == Some("`blaze_own::String<A>`")
+                && it.get("measured").is_some_and(|m| matches!(m, Value::Null))
+                && it.get("weight").and_then(Value::as_u64) == Some((1u64 << 32) + 1)
+        }),
+        &format!("{:?}", first.map(json::to_string)),
+    );
+    expect(json::to_string(&document(None, &docs, &kinds, &ranked)) == json::to_string(&doc), "two runs print equal documents");
+    // The bytes `format` json prints, of one finding: the compact form, as it was.
+    let one = Doc {
+        source: "casts".to_owned(),
+        kinds: vec![KindRow { kind: "casts.cast".to_owned(), label: "bare casts".to_owned(), rule: "76".to_owned(), instead: "blaze_int".to_owned(), mechanical: false }],
+        sites: vec![Site { krate: "b".to_owned(), file: "crates/b/é.rs".to_owned(), line: 2, kind: "casts.cast".to_owned(), detail: Some("a \"q\"".to_owned()), instead: None }],
+    };
+    let (one_kinds, one_ranked) = rank(core::slice::from_ref(&one), None);
+    let printed = json::to_string(&document(Some("b"), core::slice::from_ref(&one), &one_kinds, &one_ranked));
+    let mut want = String::from("{\"schema\":\"blaze-advice/1\",\"crate\":\"b\",\"sources\":[{\"source\":\"casts\",\"findings\":1}],\"not_run\":[");
+    let rows: Vec<String> = NOT_RUN.iter().map(|(source, why)| format!("{{\"source\":\"{source}\",\"why\":\"{why}\"}}")).collect();
+    want.push_str(&rows.join(","));
+    want.push_str("],\"kinds\":[{\"kind\":\"casts.cast\",\"label\":\"bare casts\",\"rule\":\"76\",\"instead\":\"blaze_int\",\"mechanical\":false,\"count\":1}],\"measured_kinds\":[");
+    let rows: Vec<String> = MEASURED.iter().map(|(kind, what)| format!("{{\"kind\":\"{kind}\",\"what\":\"{what}\"}}")).collect();
+    want.push_str(&rows.join(","));
+    want.push_str(
+        "],\"findings\":[{\"rank\":1,\"kind\":\"casts.cast\",\"crate\":\"b\",\"file\":\"crates/b/é.rs\",\"line\":2,\"rule\":\"76\",\
+         \"instead\":\"blaze_int\",\"mechanical\":false,\"weight\":1,\"detail\":\"a \\\"q\\\"\",\"measured\":null}]}",
+    );
+    expect(
+        NOT_RUN.iter().chain(MEASURED.iter()).all(|(a, b)| !format!("{a}{b}").contains(['"', '\\'])) && printed == want,
+        &format!("the bytes of `format` json: {printed}"),
+    );
+    // An unknown field is refused, naming it.
+    let refused = input::read(r#"{"root": ".", "colour": 1}"#).and_then(|it| input::of::<Args>(&it, "")).err().map(|it| it.0);
+    expect(
+        refused.as_deref().is_some_and(|it| it.starts_with("no field colour (the fields are ")),
+        &format!("an unknown field: {refused:?}"),
+    );
+    // A finding document that says a key twice is refused (the old reader kept the last).
+    expect(parse_doc("x", r#"{"schema":"blaze-findings/1","schema":"blaze-findings/1","kinds":[],"findings":[]}"#).is_err(), "a key twice is refused");
     let (_, only_b) = rank(&docs, Some("b"));
     expect(only_b.len() == 2, "one crate's findings");
     expect(parse_doc("x", r#"{"schema":"other"}"#).is_err(), "another schema is refused");

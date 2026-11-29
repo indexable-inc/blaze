@@ -55,6 +55,22 @@ impl core::fmt::Debug for EntityView<'_> {
     }
 }
 
+/// An entity's path ([`EntityView::path`]), written when shown.
+#[derive(Clone, Copy)]
+pub struct EntityPath<'a>(pub EntityView<'a>);
+
+impl blaze_text::Show for EntityPath<'_> {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        self.0.path_into(out);
+    }
+}
+
+impl core::fmt::Display for EntityPath<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
 impl IntoId for EntityView<'_> {
     fn into_id(self, _: hyperion_ecs::World) -> Id {
         self.id
@@ -250,22 +266,32 @@ impl<'a> EntityView<'a> {
 
     /// The entity's full path from the root, its ancestors' names joined by `.` as a script names it (`launch.intro.logo`;
     /// `#123` for an unnamed one), for errors that name the thing.
+    ///
+    /// A value that writes the path when shown ([`Show`](blaze_text::Show), or `Display` for `{}`): no allocation. A
+    /// caller that wants the text in a buffer writes it with [`path_into`](Self::path_into).
     #[must_use]
-    pub fn path(self) -> String {
+    pub fn path(self) -> EntityPath<'a> {
+        EntityPath(self)
+    }
+
+    /// [`path`](Self::path), written into `out` (no allocation of its own but flecs's, freed before it returns).
+    pub fn path_into<P: blaze_text::Put + ?Sized>(self, out: &mut P) {
+        use blaze_text::Writes;
         if !self.is_alive() {
-            return format!("#{} (not alive)", self.id);
+            out.str("#").int(self.id).str(" (not alive)");
+            return;
         }
         // SAFETY: live world and entity; flecs returns a string it allocated with its OS API, freed here with the same.
         unsafe {
             let p = sys::ecs_get_path_w_sep(self.w.as_ptr(), 0, self.id, c".".as_ptr(), core::ptr::null());
             if p.is_null() {
-                return format!("#{}", self.id);
+                out.str("#").int(self.id);
+                return;
             }
-            let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+            out.show(blaze_own::OsStr::from_bytes(core::ffi::CStr::from_ptr(p).to_bytes()));
             if let Some(free) = sys::ecs_os_api.free_ {
                 free(p.cast());
             }
-            s
         }
     }
 
@@ -273,7 +299,7 @@ impl<'a> EntityView<'a> {
     /// Inside a system the name lands at the end of the system, as other writes do.
     pub fn set_name(self, name: &str) -> Self {
         assert!(self.is_alive(), "set_name on entity {} that is not alive", self.id);
-        let n = std::ffi::CString::new(name).expect("an entity name without NUL");
+        let n = crate::string::CText::new(name, crate::world::NAME).expect("an entity name without NUL");
         // SAFETY: live world and entity; flecs copies the name.
         unsafe { sys::ecs_set_name(self.w.as_ptr(), self.id, n.as_ptr()) };
         self
@@ -285,7 +311,7 @@ impl<'a> EntityView<'a> {
         if !self.is_alive() {
             return None;
         }
-        let n = std::ffi::CString::new(name).ok()?;
+        let n = crate::string::CText::new(name, crate::world::NAME).ok()?;
         // SAFETY: live world and entity; the name outlives the call.
         let c = unsafe { sys::ecs_lookup_child(self.w.as_ptr(), self.id, n.as_ptr()) };
         (c != 0).then(|| EntityView::new(self.w, c))

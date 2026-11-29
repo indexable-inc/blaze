@@ -19,10 +19,10 @@
 //! and a row's serial taken from the request's end instead of the rule's (a stale answer in a
 //! request that leaves a row of its own stale: the fixture, under `Plant::SameStageStale`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::vec::Vec as StdVec;
 use std::println;
-use std::vec::Vec as StdVec;
 
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::cells::Cell;

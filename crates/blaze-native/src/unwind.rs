@@ -274,34 +274,6 @@ fn read64(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(w))
 }
 
-/// Skips one LEB128 value at `*at` (iterative; at most ten bytes).
-fn skip_leb(b: &[u8], at: &mut usize) -> Option<()> {
-    let mut n = 0;
-    while n < 10 {
-        let byte = *b.get(*at)?;
-        *at += 1;
-        if byte & 0x80 == 0 {
-            return Some(());
-        }
-        n += 1;
-    }
-    None
-}
-
-fn read_uleb(b: &[u8], at: &mut usize) -> Option<u64> {
-    let mut value = 0u64;
-    let mut shift = 0;
-    while shift < 64 {
-        let byte = *b.get(*at)?;
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-        shift += 7;
-    }
-    None
-}
 
 /// The size of a pointer of encoding `enc` (low four bits), or None for one this reader refuses.
 fn pointer_size(enc: u8) -> Option<usize> {
@@ -329,12 +301,12 @@ fn fde_encoding(b: &[u8], cie: usize) -> Option<u8> {
     }
     let aug = b.get(aug_start..at)?;
     at += 1;
-    skip_leb(b, &mut at)?; // code alignment factor
-    skip_leb(b, &mut at)?; // data alignment factor
+    blaze_leb128::skip(b, &mut at).ok()?; // code alignment factor
+    blaze_leb128::skip(b, &mut at).ok()?; // data alignment factor
     if version == 1 {
         at += 1; // return address register, a byte in version 1
     } else {
-        skip_leb(b, &mut at)?;
+        blaze_leb128::skip(b, &mut at).ok()?;
     }
     if aug.is_empty() {
         return Some(DW_EH_PE_ABSPTR);
@@ -342,7 +314,7 @@ fn fde_encoding(b: &[u8], cie: usize) -> Option<u8> {
     if aug[0] != b'z' {
         return None;
     }
-    read_uleb(b, &mut at)?; // augmentation data length
+    blaze_leb128::read_u64(b, &mut at).ok()?; // augmentation data length
     let mut i = 1;
     while i < aug.len() {
         match aug[i] {

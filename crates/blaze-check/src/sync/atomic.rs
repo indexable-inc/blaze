@@ -4,14 +4,14 @@
 //! was made with (every execution starts from it), and its object id. Memory zeroed by an
 //! allocator is a valid shim holding 0, as it is a valid `std` atomic.
 
-use std::{
+use core::{
     cell::Cell,
     fmt,
     panic::Location,
     sync::atomic::{self as imp, AtomicU64 as Id, Ordering::Relaxed},
 };
 
-pub use std::sync::atomic::{Ordering, compiler_fence};
+pub use core::sync::atomic::{Ordering, compiler_fence};
 
 use crate::rt::{self, At, FENCE, Kind, Op, Runtime};
 
@@ -628,12 +628,12 @@ impl<T> Plain for imp::AtomicPtr<T> {
 
     #[inline]
     fn put(&self, value: u64) {
-        self.store(std::ptr::with_exposed_provenance_mut(value as usize), Relaxed);
+        self.store(core::ptr::with_exposed_provenance_mut(value as usize), Relaxed);
     }
 }
 
 fn to_ptr<T>(value: u64) -> *mut T {
-    std::ptr::with_exposed_provenance_mut(value as usize)
+    core::ptr::with_exposed_provenance_mut(value as usize)
 }
 
 fn from_ptr<T>(ptr: *mut T) -> u64 {
@@ -750,7 +750,7 @@ impl<T> AtomicPtr<T> {
 
 impl<T> Default for AtomicPtr<T> {
     fn default() -> AtomicPtr<T> {
-        AtomicPtr::new(std::ptr::null_mut())
+        AtomicPtr::new(core::ptr::null_mut())
     }
 }
 

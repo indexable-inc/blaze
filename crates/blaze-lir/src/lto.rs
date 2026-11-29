@@ -3635,6 +3635,6 @@ mod tests {
         // `A` should have inlined `E -> B -> C` completely, evaluating `(x + 5) * 2 + 1`.
         let a_par = &par.bodies[0].func;
         let eval_res = eval::run_in(a_par.view(), &[Val::Int(10)], 10_000, alloc).unwrap();
-        assert_eq!(eval_res, Outcome::Returned(alloc::vec![Val::Int(31)]));
+        assert_eq!(eval_res, Outcome::Returned(vals![Val::Int(31)]));
     }
 }

@@ -127,7 +127,6 @@ impl SourceTexts<'static> for Stopped {
 #[test]
 fn a_run_the_sandbox_stopped_is_refused_by_the_path_it_named() {
     let bump = super::SyncFrame::leaked();
-    let alloc: Alloc<'static> = bump.alloc();
     let crates: [CrateInput<'static>; 3] = [
         input("user", "/user/lib.rs", &[("procs", 1), ("bare", 2)]),
         CrateInput { implicit: PROC, ..input("procs", "/procs/lib.rs", &[]) },
@@ -135,7 +134,7 @@ fn a_run_the_sandbox_stopped_is_refused_by_the_path_it_named() {
     ];
     let names = resolve_crates(&crates, Sysroot::default(), &Stopped, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let user = names.krate(0);
-    let written = encode(user, alloc).unwrap_or_else(|e| panic!("encode: {e:?}"));
+    let written = encode(blaze_own::Arena::of(bump), user).unwrap_or_else(|e| panic!("encode: {e:?}"));
     let record = NamesRecord::open(Verified::check(aligned(&written, bump)).unwrap_or_else(|e| panic!("check: {e:?}")));
     let show = user
         .expansions
@@ -161,7 +160,6 @@ const PROC: Implicit = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(editi
 #[test]
 fn every_refused_call_leaves_a_row_that_reads_back() {
     let bump = super::SyncFrame::leaked();
-    let alloc: Alloc<'static> = bump.alloc();
     let crates: [CrateInput<'static>; 3] = [
         input("user", "/user/lib.rs", &[("procs", 1), ("bare", 2)]),
         CrateInput { implicit: PROC, ..input("procs", "/procs/lib.rs", &[]) },
@@ -169,7 +167,7 @@ fn every_refused_call_leaves_a_row_that_reads_back() {
     ];
     let names = resolve_crates(&crates, Sysroot::default(), &FILES, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let user = names.krate(0);
-    let written = encode(user, alloc).unwrap_or_else(|e| panic!("encode: {e:?}"));
+    let written = encode(blaze_own::Arena::of(bump), user).unwrap_or_else(|e| panic!("encode: {e:?}"));
     let record = NamesRecord::open(Verified::check(aligned(&written, bump)).unwrap_or_else(|e| panic!("check: {e:?}")));
 
     let mut refused: Vec<ItemKey> = user.expansions.iter().filter(|(_, e)| e.refused().is_some()).map(|(k, _)| *k).collect();
@@ -208,7 +206,7 @@ fn every_refused_call_leaves_a_row_that_reads_back() {
     // The control of the lookup: a key that is no refused call.
     assert!(record.failed(user.root, bump).unwrap_or_else(|e| panic!("failed: {e:?}")).is_none());
     // Deterministic: a second encode writes equal bytes.
-    let again = encode(user, alloc).unwrap_or_else(|e| panic!("encode: {e:?}"));
+    let again = encode(blaze_own::Arena::of(bump), user).unwrap_or_else(|e| panic!("encode: {e:?}"));
     assert_eq!(written[..], again[..]);
     // An old home's record (version 4: failed calls only) is refused, and made again.
     let mut old = Vec::from(&written[..]);

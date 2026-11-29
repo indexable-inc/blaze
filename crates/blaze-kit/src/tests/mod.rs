@@ -3,12 +3,12 @@
 //! run under `every_failure`, refused at each allocation in turn, which must give the refusal
 //! back and leave the value as it was, leaking nothing.
 
-use std::{alloc::System, format, string::String};
+use std::{format, string::String};
 
 use blaze_int::Int;
 use blaze_own::{
     AllocFailure, Refused,
-    testing::{Counting, FailAt, every_failure},
+    testing::{Counting, FailAt, TestHeap, every_failure},
 };
 use blaze_sim::{Broke, Tape};
 
@@ -23,7 +23,7 @@ mod table;
 mod union_find;
 
 /// The allocator of an `every_failure` run.
-type Failing = FailAt<Counting<&'static System>>;
+type Failing = FailAt<Counting<&'static TestHeap>>;
 
 /// What a failing run came back with: a refusal (what is wanted), or a value a refused call
 /// changed.
@@ -68,7 +68,7 @@ fn step<V, S: PartialEq + core::fmt::Debug, R, E: Into<Why>>(
 /// refused, unchanged, with nothing leaked.
 fn under_every_failure(what: &str, mut run: impl FnMut(&Failing) -> Result<(), Why>) -> Result<usize, Broke> {
     let mut changed = None;
-    let found = every_failure(&System, |alloc| match run(alloc) {
+    let found = every_failure(&TestHeap, |alloc| match run(alloc) {
         Ok(()) => Ok(()),
         Err(Why::Refused(failure)) => Err(failure),
         Err(Why::Changed(how)) => {
@@ -100,12 +100,12 @@ fn small(tape: &Tape, n: u32, label: &'static str) -> u32 {
 }
 
 /// The allocator a model test runs in, checked for leaks after.
-fn counted() -> Counting<&'static System> {
-    Counting::new(&System)
+fn counted() -> Counting<&'static TestHeap> {
+    Counting::new(&TestHeap)
 }
 
 /// The leak check at the end of a model case.
-fn no_leaks(alloc: &Counting<&'static System>) -> Result<(), Broke> {
+fn no_leaks(alloc: &Counting<&'static TestHeap>) -> Result<(), Broke> {
     alloc.check().map_err(|leaked| Broke::Oracle(format!("leaked: {leaked}")))
 }
 

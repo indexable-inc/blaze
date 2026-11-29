@@ -1,6 +1,54 @@
 [workspace]
 members = [
     "crates/*",
+    # The harness app and daemon (crates/harness/README.md), one entry each: `crates/harness` is in `exclude`, which a
+    # glob here would not override.
+    "crates/harness/harness",
+    "crates/harness/harness-browser",
+    "crates/harness/harness-chat",
+    "crates/harness/harness-chat-library",
+    "crates/harness/harness-ghostty-config",
+    "crates/harness/harness-learn",
+    "crates/harness/harness-mach",
+    "crates/harness/harness-native",
+    "crates/harness/harness-native-api",
+    "crates/harness/harness-native-blaze",
+    "crates/harness/harness-native-ecs",
+    "crates/harness/harness-native-flecs",
+    "crates/harness/harness-native-flecs-derive",
+    "crates/harness/harness-native-kip",
+    "crates/harness/harness-native-model",
+    "crates/harness/harness-native-render",
+    "crates/harness/harness-native-scroll-physics",
+    "crates/harness/harness-native-shaders",
+    "crates/harness/harness-native-ui-browser-api",
+    "crates/harness/harness-native-ui-draw",
+    "crates/harness/harness-native-ui-draw-api",
+    "crates/harness/harness-native-ui-inline",
+    "crates/harness/harness-native-ui-input",
+    "crates/harness/harness-native-ui-input-api",
+    "crates/harness/harness-native-ui-layout",
+    "crates/harness/harness-native-ui-layout-api",
+    "crates/harness/harness-native-ui-look-api",
+    "crates/harness/harness-native-ui-motion",
+    "crates/harness/harness-native-ui-motion-api",
+    "crates/harness/harness-native-ui-node-api",
+    "crates/harness/harness-native-ui-prims",
+    "crates/harness/harness-native-ui-spring-api",
+    "crates/harness/harness-native-ui-state-api",
+    "crates/harness/harness-native-ui-text-api",
+    "crates/harness/harness-native-ui-timeline",
+    "crates/harness/harness-native-ui-timeline-api",
+    "crates/harness/harness-native-ui-view",
+    "crates/harness/harness-proto",
+    "crates/harness/harness-video",
+    "crates/harness/harness-vt",
+    # The site's renderer (site/renderer/README.md; still built by cargo in site.yaml, a known gap) and the explore
+    # page's wasm core. site/renderer/serve is not a member: a wasi:http demo nothing builds, listed for deletion.
+    "site/renderer/core",
+    "site/renderer/wasm",
+    "site/renderer/snapshot",
+    "site/explore/wasm",
     # The repository's scripts, built by the pinned released blaze (docs/v2/plan/design/scripts.md).
     "scripts",
     # ix's linter and rewriter (tools/astlog/UPSTREAM).
@@ -12,31 +60,15 @@ members = [
     "tools/astlog/langs",
 ]
 exclude = [
+    # Not the harness's crates (each is in `members`, which overrides this) but the rest of the directory: vendor/
+    # (the hyperion crates and cef-dll-sys, path dependencies and not members, as vendor/ below), mcp/, web/, scripts/.
+    "crates/harness",
     # Parked (docs/v2/plan/parked.md): kept on disk, out of the build until the new item layer
     # (docs/v2/plan/design/bottom.md) gives what each waits on. The list there says why.
-    # harness, its own workspace with its own lock: a macOS app and daemon blaze does not build
-    # (crates/harness/README.md).
-    "crates/harness",
-    # Experimental (2026-11-16, docs/v2/plan/design/hvbox.md): a Hypervisor.framework sandbox for
-    # build steps on macOS. Its own workspace with its own lock; nothing depends on it and
-    # nothing selects it.
-    "crates/blaze-hvbox",
-    # Native macOS shell app (docs/v2/plan/design/sh.md): AppKit/Metal/CoreText through objc2;
-    # its own workspace with its own lock while blaze-sh and blaze-vt stay workspace members.
-    "crates/blaze-shell",
     "demo",
     "harness",
     # The standard library's own workspace (docs/toolchain.md).
     "library",
-    # Patched below; its own tests need dev-dependencies blaze has no use for.
-    "vendor/sonic-rs",
-    # Patched below; its own tests and benches need dev-dependencies blaze has no use for.
-    "vendor/arrow-buffer",
-    # Its own tests need dev-dependencies blaze has no use for (vendor/blake3-servil/SOURCE.md).
-    "vendor/blake3-servil",
-    # Charon's library (charon_lib), built only as a dependency of hir-ty-charon
-    # (vendor/charon/SOURCE.md).
-    "vendor/charon/charon",
     # blaze's zstd, picked per target: patched below (vendor/zstd-sys/SOURCE.md); libzstd-rs-sys
     # is its wasm implementation, built only there (vendor/libzstd-rs-sys/SOURCE.md).
     "vendor/zstd-sys",
@@ -62,217 +94,136 @@ version = "0.20261105.4"
 # A build may not change Cargo.lock or blaze.lock, here as under CI: `blaze lock` changes them,
 # saying what moved (docs/v2/plan/design/lock-policy.md).
 lock = "required"
-# Every internal workspace member must use `bstd` (`edition = "blaze-2026.11"`), never Rust's `std`.
-# Shrinking ratchet of legacy Rust-edition members pending bstd migration; new crates are refused
-# by `std-not-bstd` unless they use `edition = "blaze-2026.11"`.
+# Every internal workspace member's shipped code must name no Rust `std` (blaze-cli units.rs
+# `std_look`): a member on `edition = "blaze-2026.11"` (its `std` is bstd), a pure proc macro, or
+# a LIBRARY on a Rust edition (no `[[bin]]`/`src/main.rs`, below bstd or not) whose root says
+# `#![no_std]` and `#![deny(blaze::std_use)]` before any item and opens no non-test
+# `allow(blaze::std_use)` hatch (a `std` feature's bridge keeps a crate here). Its tests may still
+# name Rust's std (`#[cfg(test)] extern crate std;`) until tests of the edition exist (std.md
+# row S5b); tools/ratchets/tests-on-std.txt counts them. Below: the shrinking ratchet of members
+# that meet neither; a new crate not on it is refused by `std-not-bstd`.
 std = "bstd"
 std-allow-rust = [
-    "ast-merge-langs",
     "astlog",
     "astlog-core",
     "astlog-engine",
     "bgit",
-    "blaze-algebra",
     "blaze-alloc-count",
-    "blaze-answer",
-    "blaze-apple-sdk",
-    "blaze-arrow-ipc",
-    "blaze-ask",
     "blaze-audit",
-    "blaze-base-tools",
-    "blaze-base64",
-    "blaze-bitflags",
-    "blaze-blake3",
-    "blaze-body",
     "blaze-body-build",
-    "blaze-body-drops",
     "blaze-body-eval",
-    "blaze-body-flow",
-    "blaze-body-lower",
-    "blaze-borrow",
     "blaze-bstd-convert",
     "blaze-build",
     "blaze-build-script",
     "blaze-bytes",
-    "blaze-c",
-    "blaze-cad",
-    "blaze-cad-cloth",
-    "blaze-cad-field",
-    "blaze-cad-mesh",
-    "blaze-cad-out",
-    "blaze-cad-picture",
     "blaze-cas",
-    "blaze-cast",
-    "blaze-cbor",
-    "blaze-cc",
-    "blaze-cert",
     "blaze-check",
     "blaze-cli",
-    "blaze-cli-spec",
     "blaze-code",
-    "blaze-columns",
-    "blaze-comptime",
-    "blaze-comptime-sys",
     "blaze-compute-quic",
-    "blaze-cond",
     "blaze-consteval",
     "blaze-core",
     "blaze-ctx",
-    "blaze-cunit",
     "blaze-data",
-    "blaze-dbsp",
-    "blaze-deflate",
-    "blaze-diag-parse",
-    "blaze-drive",
-    "blaze-dust",
-    "blaze-ecs",
-    "blaze-ecs-wasm",
-    "blaze-ed25519",
     "blaze-emit",
-    "blaze-engine",
-    "blaze-expand",
+    "blaze-explore-wasm",
     "blaze-export",
-    "blaze-facts",
     "blaze-fetch",
     "blaze-file-items",
     "blaze-fixed",
-    "blaze-flow",
-    "blaze-flow-lower",
     "blaze-fmt",
     "blaze-format",
     "blaze-format-core",
-    "blaze-fuzz",
-    "blaze-git",
-    "blaze-git-fetch",
-    "blaze-git-meta",
-    "blaze-glob",
     "blaze-graph",
-    "blaze-h1",
-    "blaze-h2",
-    "blaze-hash",
-    "blaze-hashcons",
-    "blaze-html",
     "blaze-http",
-    "blaze-id",
     "blaze-ids",
-    "blaze-impls",
     "blaze-inproc",
     "blaze-inproc-rt",
-    "blaze-int",
     "blaze-item-merkle",
-    "blaze-json",
     "blaze-keyed",
-    "blaze-kit",
     "blaze-ladder",
     "blaze-launch",
     "blaze-launch-rt",
     "blaze-launcher",
-    "blaze-lex",
-    "blaze-lint",
     "blaze-lint-defs",
     "blaze-lir",
-    "blaze-lower",
     "blaze-machine",
-    "blaze-macro-run",
     "blaze-manifest",
-    "blaze-math",
     "blaze-mem",
-    "blaze-memchr",
-    "blaze-memo",
-    "blaze-meter",
-    "blaze-native",
     "blaze-native-macro",
     "blaze-new",
     "blaze-own",
-    "blaze-parquet",
-    "blaze-pbr",
     "blaze-pg",
-    "blaze-phf",
-    "blaze-pins",
-    "blaze-preview",
     "blaze-proc-macro",
     "blaze-producers",
     "blaze-protocol",
     "blaze-queue",
     "blaze-radix",
-    "blaze-real",
     "blaze-reclaim",
-    "blaze-record",
     "blaze-remote",
     "blaze-report",
-    "blaze-resolve",
-    "blaze-rng",
-    "blaze-roots",
     "blaze-run",
-    "blaze-rung-tiers",
-    "blaze-rungs",
-    "blaze-scope",
-    "blaze-screen",
     "blaze-script",
-    "blaze-semver",
-    "blaze-sh",
-    "blaze-sha256",
-    "blaze-shell-config",
+    "blaze-shell",
     "blaze-sim",
-    "blaze-site",
-    "blaze-site-wasm",
-    "blaze-sniff",
     "blaze-solve",
-    "blaze-sort",
-    "blaze-source",
-    "blaze-spawn",
-    "blaze-spin",
     "blaze-sql",
     "blaze-sqlite",
-    "blaze-squeeze",
-    "blaze-ssh",
     "blaze-std",
-    "blaze-store-check",
     "blaze-surface",
-    "blaze-swiss",
-    "blaze-sys",
-    "blaze-sysmon",
-    "blaze-tab",
-    "blaze-tar",
-    "blaze-term-api",
-    "blaze-text",
     "blaze-text-size",
-    "blaze-tier",
-    "blaze-tiling",
-    "blaze-tokens",
-    "blaze-toml",
-    "blaze-toolchain",
     "blaze-trace",
-    "blaze-ty",
     "blaze-typeck",
-    "blaze-ui",
-    "blaze-ui-wasm",
-    "blaze-unicode",
-    "blaze-unit-graph",
-    "blaze-units",
     "blaze-url",
     "blaze-v2-proof",
-    "blaze-vim",
-    "blaze-vt",
     "blaze-watch",
     "blaze-world",
-    "blaze-zstd",
-    "const-ast",
     "edit-applier",
-    "edition",
     "error-chain",
     "gpu",
+    "harness",
+    "harness-browser",
+    "harness-chat-library",
+    "harness-ghostty-config",
+    "harness-native",
+    "harness-native-api",
+    "harness-native-blaze",
+    "harness-native-ecs",
+    "harness-native-flecs",
+    "harness-native-kip",
+    "harness-native-model",
+    "harness-native-render",
+    "harness-native-shaders",
+    "harness-native-ui-draw",
+    "harness-native-ui-inline",
+    "harness-native-ui-input",
+    "harness-native-ui-layout",
+    "harness-native-ui-motion",
+    "harness-native-ui-node-api",
+    "harness-native-ui-view",
+    "harness-video",
     "intern",
     "parser",
     "paths",
-    "rustc_abi",
-    "rustc_lexer",
     "scripts",
+    # The site's renderer: site/renderer/build.py builds these three with cargo on a STABLE
+    # toolchain (site/renderer/rust-toolchain.toml), which cannot take blaze's crates (bstd,
+    # blaze-own) or its tool lints yet.
+    "site-render",
+    "site-snapshot",
+    "site-wasm",
     "stdx",
     "syntax",
     "syntax-tree",
-    "target-features",
     "test-utils",
+]
+# Members whose source is upstream's, copied verbatim, not blaze's debt (blaze-cli units.rs
+# `StdMet::VendoredUpstream`): harness/toolchain_bump.py re-copies crates/rustc_abi/src and
+# crates/rustc_lexer/src from rust-lang/rust's `compiler/` at every toolchain bump, so a rewrite to
+# core would be undone by the next copy. Kept apart so `std-allow-rust` counts only blaze's own.
+std-vendored-upstream = [
+    "rustc_abi",
+    "rustc_lexer",
 ]
 
 # The pinned LLVM (docs/contributing.md, "LLVM"): blaze fetches the release
@@ -284,6 +235,13 @@ std-allow-rust = [
 pin = "pins/llvm.json"
 env = "LLVM_SYS_231_PREFIX"
 packages = ["llvm-sys", "blaze-stencil/llvm-stencils"]
+
+# The CEF binary distribution harness-browser links: fetched, verified against the pin and
+# mounted read-only for cef-dll-sys's build script (docs/v2/plan/design/native-inputs.md, D232).
+[workspace.metadata.blaze.native.cef]
+pin = "pins/cef.json"
+env = "CEF_PATH"
+packages = ["cef-dll-sys"]
 
 [workspace.package]
 version = "0.0.0"
@@ -326,10 +284,6 @@ aho-corasick.opt-level = 3
 memchr.opt-level = 3
 serde_json.opt-level = 3
 indexmap.opt-level = 3
-toml.opt-level = 3
-toml_parser.opt-level = 3
-toml_datetime.opt-level = 3
-winnow.opt-level = 3
 # The names pipeline (lex, outline, expand, resolve) runs inside every front-end test before its own work: a
 # test of the new front end resolves core, alloc, std and bstd first. Unoptimized that was about two minutes a
 # run, each run under the one build lock (2026-11-16); these crates are run by those tests, not developed by
@@ -363,6 +317,7 @@ blaze-build.opt-level = 2
 blaze-lir.opt-level = 2
 blaze-emit.opt-level = 2
 blaze-ed25519.opt-level = 2
+blaze-bzip2.opt-level = 2
 blaze-deflate.opt-level = 2
 blaze-zstd.opt-level = 2
 # Generic front-end and engine crates (`blaze-ladder` monomorphizes `blaze-typeck`/`blaze-solve`/
@@ -459,24 +414,26 @@ lto = "thin"
 # builds `dist`, so its longer build delays no edit.
 codegen-units = 1
 
+# The site's wasm modules (site/renderer/build.py: site-wasm, site-snapshot) and the explore page's core
+# (site/explore/wasm): smallest code, then wasm-opt -Oz. Every field the root's `release` sets that these did not
+# have is set back to what they had (no debug info, no incremental).
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
+
 [patch.'crates-io']
-# Links the pinned LLVM statically, with a static libstdc++ on Linux (vendor/llvm-sys/SOURCE.md).
-llvm-sys = { path = "vendor/llvm-sys" }
-# Statics that name one section share it, as in LLVM's objects (vendor/cranelift-object/SOURCE.md).
-cranelift-object = { path = "vendor/cranelift-object" }
 # The unwind instructions hir-ty-codegen makes `.eh_frame` rows from (vendor/cranelift-codegen/SOURCE.md).
 cranelift-codegen = { path = "vendor/cranelift-codegen" }
-# A skipped string's `\u` takes four hex digits, as serde_json's (vendor/sonic-rs/SOURCE.md).
-sonic-rs = { path = "vendor/sonic-rs" }
-# The integer widths of `#![blaze::arbitrary_ints]` (vendor/rustc_ast_ir/SOURCE.md).
-ra-ap-rustc_ast_ir = { path = "vendor/rustc_ast_ir" }
 # The one zstd API: C zstd 1.5.7 on native targets; on wasm, where the seed has no C,
 # libzstd-rs-sys, zstd's dev branch after 1.5.7 in Rust, whose bytes match C's as the fixtures
 # pin (vendor/zstd-sys/SOURCE.md).
 zstd-sys = { path = "vendor/zstd-sys" }
-# rsasm's master after 0.1.3, which has aarch64's exclusive and LSE atomics that compiler_builtins'
-# outline atomics are written in (vendor/rsasm/SOURCE.md).
-rsasm = { path = "vendor/rsasm" }
 # For one release: its trampolines assembled from .S by cc, not `global_asm!`, which stage 0 drops
 # (#1659); removed when stage 0 is a release built after 8498b0dfc1 (vendor/corosensei/SOURCE.md).
 corosensei = { path = "vendor/corosensei" }
@@ -485,47 +442,20 @@ corosensei = { path = "vendor/corosensei" }
 # wtransport are out of the graph: blaze-http's h3 core drives quinn-proto itself
 # (docs/v2/plan/design/http3-sans-io.md).
 quinn-proto = { path = "vendor/quinn-proto" }
-ra-ap-rustc_pattern_analysis = { path = "vendor/ra-ap-rustc_pattern_analysis" }
 # 0.23.46 plus a TLS 1.3 client ticket as bytes, so a process resumes (and sends 0-RTT) with a
 # ticket an earlier one got: the remote cache's HTTP/3 reads (vendor/rustls/SOURCE.md).
 rustls = { path = "vendor/rustls" }
+# cef-rs's sys crate with its build script replaced: the pinned CEF from crates/harness/scripts/cef.py's cache, no
+# download, no cmake (crates/harness/harness-browser/README.md, crates/harness/vendor/SOURCE.md).
+cef-dll-sys = { path = "crates/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
-arrow-array = { version = "60.1.0", default-features = false }
 astlog = { path = "tools/astlog/cli" }
-crossbeam-channel = "0.5.17"
-crossbeam-queue = "0.3.14"
 gpu = { path = "crates/gpu" }
 gpu-macros = { path = "crates/gpu-macros" }
 parking_lot = "0.12.5"
-aho-corasick = "1.1.5"
-arrayvec = "0.7.8"
-either = "1.19.0"
-expect-test = "1.5.1"
-indexmap = { version = "2.14.2", features = ["serde"] }
-itertools = "0.15.0"
 scripts = { path = "scripts" }
-smallvec = { version = "1.16.4", features = [
-    "const_new",
-    "union",
-    "const_generics",
-] }
 tracing = { version = "0.1.44", default-features = false, features = ["std", "release_max_level_debug"] }
-tracing-tree = "0.4.1"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = [
-    "registry",
-    "fmt",
-    "local-time",
-    "std",
-    "time",
-    "tracing-log",
-] }
-triomphe = { version = "0.1.17", default-features = false, features = ["std"] }
-thin-vec = "0.2.21"
-unicode-ident = "=1.0.24"
-unicode-normalization = "=0.1.25"
-unicode-security = "=0.1.2"
-regex = { version = "1.13.1", default-features = false, features = ["perf", "std", "unicode-perl"] }
 blaze-glob = { path = "crates/blaze-glob" }
 # local crates
 blaze-base-tools = { path = "crates/blaze-base-tools" }
@@ -558,17 +488,15 @@ blaze-pbr = { path = "crates/blaze-pbr" }
 blaze-pins = { path = "crates/blaze-pins" }
 blaze-new = { path = "crates/blaze-new" }
 blaze-producers = { path = "crates/blaze-producers" }
-blaze-resolve = { path = "crates/blaze-resolve" }
-blaze-source = { path = "crates/blaze-source" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" } # Features and cfgs per crate by cargo's rules, sans-IO: the unit graph of the new layer.
 blaze-units = { path = "crates/blaze-units" }
 blaze-facts = { path = "crates/blaze-facts" }
 blaze-fixed = { path = "crates/blaze-fixed" }
 blaze-fmt = { path = "crates/blaze-fmt" }
-blaze-fuzz = { path = "crates/blaze-fuzz" }
 blaze-core = { path = "crates/blaze-core" }
 blaze-graph = { path = "crates/blaze-graph" }
 blaze-protocol = { path = "crates/blaze-protocol" }
+blaze-query = { path = "crates/blaze-query" }
 blaze-report = { path = "crates/blaze-report" }
 blaze-screen = { path = "crates/blaze-screen" }
 blaze-script = { path = "crates/blaze-script" }
@@ -586,7 +514,6 @@ blaze-queue = { path = "crates/blaze-queue" }
 # Spans and events, the one home of tracing (crates/blaze-trace; docs/v2/plan/design/end-state.md, D178).
 blaze-trace = { path = "crates/blaze-trace" }
 blaze-sys = { path = "crates/blaze-sys" }
-blaze-dbsp = { path = "crates/blaze-dbsp" }
 # `blaze audit`: sources pinned by strong digests, advisories, yanked versions (sans-IO).
 blaze-audit = { path = "crates/blaze-audit" }
 blaze-fetch = { path = "crates/blaze-fetch" }
@@ -608,11 +535,12 @@ blaze-hash = { path = "crates/blaze-hash", features = ["shared"] }
 blaze-html = { path = "crates/blaze-html" }
 # blaze's sans-IO HTTP/1.1 and HTTP/3 cores and their drivers on blaze-core's effects.
 blaze-http = { path = "crates/blaze-http", default-features = false }
-blaze-ids = { path = "crates/blaze-ids", features = ["serde"] }
+blaze-ids = { path = "crates/blaze-ids" }
 # An item's portable identity: its key, the `Portable` bound and the tables that outlive a snapshot (docs/v2/plan/design/bottom.md, section 3 "Identity and keys").
 blaze-id = { path = "crates/blaze-id" }
 blaze-impls = { path = "crates/blaze-impls" } # The impl index, lang items and crate graph records (docs/v2/plan/design/bottom.md).
 blaze-expand = { path = "crates/blaze-expand" }
+blaze-explore-wasm = { path = "site/explore/wasm" } # The explore page's wasm core (site/explore).
 blaze-scope = { path = "crates/blaze-scope" }
 blaze-file-items = { path = "crates/blaze-file-items" } # A file's text to its outline of items, no tree kept (docs/v2/plan/design/bottom.md, `FileItems`).
 blaze-surface = { path = "crates/blaze-surface" }
@@ -627,6 +555,7 @@ blaze-lir = { path = "crates/blaze-lir" }
 blaze-build = { path = "crates/blaze-build" } # A type-checked body to LIR (crates/blaze-cli/tests/ladder/README.md).
 blaze-body-build = { path = "crates/blaze-body-build" }
 blaze-consteval = { path = "crates/blaze-consteval" } # The constant evaluator (docs/v2/plan/design/consteval.md).
+blaze-effects = { path = "crates/blaze-effects" } # The effect summary per item and its check (effect-check.md).
 blaze-emit = { path = "crates/blaze-emit" } # The baseline tier: LIR to AArch64 machine code.
 blaze-tier = { path = "crates/blaze-tier" } # Piece 0 of the tiers (backend-next.md D99): the seam, the record rows, the template table's form, register descriptions, samples, keys.
 blaze-ladder = { path = "crates/blaze-ladder" } # The `blaze run` walking skeleton's straight line.
@@ -635,7 +564,7 @@ blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
 blaze-lint = { path = "crates/blaze-lint" }
 blaze-machine = { path = "crates/blaze-machine" }
 blaze-macro-run = { path = "crates/blaze-macro-run" }
-blaze-real ={ path = "crates/blaze-real" } # blaze's stages on a real checkout (tempo): the harness behind docs/v2/plan/design/tempo.md.
+blaze-real = { path = "crates/blaze-real" } # blaze's stages on a real checkout (tempo): the harness behind docs/v2/plan/design/tempo.md.
 blaze-radix = { path = "crates/blaze-radix" }
 blaze-record = { path = "crates/blaze-record" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
@@ -643,8 +572,14 @@ blaze-remote = { path = "crates/blaze-remote" }
 # The request certificate, its slot and the client's own check, with no compiler in it.
 blaze-rng = { path = "crates/blaze-rng" }
 blaze-sha256 = { path = "crates/blaze-sha256" }
+# The one home of each small codec (tools/homes.txt): SHA-1 and HMAC-SHA-1, hex, LEB128.
+blaze-sha1 = { path = "crates/blaze-sha1" }
+blaze-hex = { path = "crates/blaze-hex" }
+blaze-leb128 = { path = "crates/blaze-leb128" }
 # blaze's own DEFLATE, zlib and gzip, in place of flate2 and miniz_oxide: no_std, sans-IO, bounded.
 blaze-deflate = { path = "crates/blaze-deflate" }
+# blaze's own bzip2 decoder (a pinned native input's `.tar.bz2`): no_std, sans-IO, bounded.
+blaze-bzip2 = { path = "crates/blaze-bzip2" }
 # blaze's own tar reader (ustar, pax, GNU long names; every escape refused) and deterministic writer.
 blaze-tar = { path = "crates/blaze-tar" }
 # blaze's own HTTP/1.1 client machine (no_std, sans-IO), and its driver over bstd's `Net` with a `Tls` seam.
@@ -694,8 +629,6 @@ blaze-compute-quic = { path = "crates/blaze-compute-quic" }
 blaze-item-merkle = { path = "crates/blaze-item-merkle" }
 blaze-native-macro = { path = "crates/blaze-native-macro" }
 # The session memo the front end runs on, and its attributes.
-blaze-memo = { path = "crates/blaze-memo" }
-blaze-memo-macros = { path = "crates/blaze-memo-macros" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-mem = { path = "crates/blaze-mem" }
 blaze-meter = { path = "crates/blaze-meter" } # D169: each stretch's use (allocations, faults, instructions, effects, store, hashing, waits) from thread-local counters, read without a lock.
@@ -739,6 +672,7 @@ blaze-json = { path = "crates/blaze-json" }
 blaze-preview = { path = "crates/blaze-preview" } # Pure no_std, sans-IO syntax highlighting, Markdown, and structured file previews.
 blaze-semver = { path = "crates/blaze-semver" }
 blaze-sh = { path = "crates/blaze-sh" } # bstd::sh: a sans-IO nushell-like structured shell core with O(1) CoW forkable state (docs/v2/plan/design/sh.md).
+blaze-shell = { path = "crates/blaze-shell" } # The native macOS shell app over blaze-sh and blaze-vt (docs/v2/plan/design/sh.md).
 blaze-shell-config = { path = "crates/blaze-shell-config" }
 blaze-site = { path = "crates/blaze-site" } # Pure no_std, zero-unsafe, sans-IO Blaze website engine over blaze-ecs + blaze-ui + den Slug GPU text.
 blaze-site-wasm = { path = "crates/blaze-site-wasm" } # Zero-import no_std wasm32 C-ABI cdylib over blaze-site + generated WebGPU Slug/SDF shaders.
@@ -765,47 +699,79 @@ const-ast = { path = "crates/const-ast", version = "0.0.0" }
 target-features = { path = "crates/target-features", version = "0.0.0" }
 test-utils = { path = "crates/test-utils", version = "0.0.0" }
 edition = { path = "crates/edition", version = "0.0.0" }
+# The harness (crates/harness): its crates and the vendored hyperion crates they share (path dependencies, not members).
+harness = { path = "crates/harness/harness" }
+harness-browser = { path = "crates/harness/harness-browser" }
+harness-chat ={ path = "crates/harness/harness-chat" }
+harness-chat-library = { path = "crates/harness/harness-chat-library" }
+harness-ghostty-config = { path = "crates/harness/harness-ghostty-config" }
+harness-learn = { path = "crates/harness/harness-learn" }
+harness-mach = { path = "crates/harness/harness-mach" }
+harness-native = { path = "crates/harness/harness-native" }
+harness-native-api = { path = "crates/harness/harness-native-api" }
+harness-native-blaze = { path = "crates/harness/harness-native-blaze" }
+harness-native-ecs = { path = "crates/harness/harness-native-ecs" }
+harness-native-flecs = { path = "crates/harness/harness-native-flecs" }
+harness-native-flecs-derive = { path = "crates/harness/harness-native-flecs-derive" }
+harness-native-kip = { path = "crates/harness/harness-native-kip" }
+harness-native-model = { path = "crates/harness/harness-native-model" }
+harness-native-render = { path = "crates/harness/harness-native-render" }
+harness-native-scroll-physics = { path = "crates/harness/harness-native-scroll-physics" }
+harness-native-shaders = { path = "crates/harness/harness-native-shaders" }
+harness-native-ui-browser-api = { path = "crates/harness/harness-native-ui-browser-api" }
+harness-native-ui-draw = { path = "crates/harness/harness-native-ui-draw" }
+harness-native-ui-draw-api = { path = "crates/harness/harness-native-ui-draw-api" }
+harness-native-ui-inline = { path = "crates/harness/harness-native-ui-inline" }
+harness-native-ui-input = { path = "crates/harness/harness-native-ui-input" }
+harness-native-ui-input-api = { path = "crates/harness/harness-native-ui-input-api" }
+harness-native-ui-layout = { path = "crates/harness/harness-native-ui-layout" }
+harness-native-ui-layout-api = { path = "crates/harness/harness-native-ui-layout-api" }
+harness-native-ui-look-api = { path = "crates/harness/harness-native-ui-look-api" }
+harness-native-ui-motion = { path = "crates/harness/harness-native-ui-motion" }
+harness-native-ui-motion-api = { path = "crates/harness/harness-native-ui-motion-api" }
+harness-native-ui-node-api = { path = "crates/harness/harness-native-ui-node-api" }
+harness-native-ui-prims = { path = "crates/harness/harness-native-ui-prims" }
+harness-native-ui-spring-api = { path = "crates/harness/harness-native-ui-spring-api" }
+harness-native-ui-state-api = { path = "crates/harness/harness-native-ui-state-api" }
+harness-native-ui-text-api = { path = "crates/harness/harness-native-ui-text-api" }
+harness-native-ui-timeline = { path = "crates/harness/harness-native-ui-timeline" }
+harness-native-ui-timeline-api = { path = "crates/harness/harness-native-ui-timeline-api" }
+harness-native-ui-view = { path = "crates/harness/harness-native-ui-view" }
+harness-proto = { path = "crates/harness/harness-proto" }
+harness-video = { path = "crates/harness/harness-video" }
+harness-vt ={ path = "crates/harness/harness-vt" }
+hyperion-abi = { path = "crates/harness/vendor/hyperion-abi" }
+hyperion-api-layouts = { path = "crates/harness/vendor/hyperion-api-layouts" }
+hyperion-ecs = { path = "crates/harness/vendor/hyperion-ecs" }
+hyperion-ecs-core = { path = "crates/harness/vendor/hyperion-ecs-core" }
+hyperion-flecs-c = { path = "crates/harness/vendor/hyperion-flecs-c" }
+hyperion-layout = { path = "crates/harness/vendor/hyperion-layout", package = "hyperion-abi-layout" }
+hyperion-manifest-types = { path = "crates/harness/vendor/hyperion-manifest-types" }
+hyperion-panic = { path = "crates/harness/vendor/hyperion-panic" }
+# The site's renderer (site/renderer): its core and the two wasm modules over it.
+site-render = { path = "site/renderer/core" }
+site-snapshot = { path = "site/renderer/snapshot" }
+site-wasm = { path = "site/renderer/wasm" }
 
-# The pinned nightly's lexer and format-string parser, re-vendored on every bump
-# (harness/toolchain_bump.py).
+# The pinned nightly's lexer, re-vendored on every bump (harness/toolchain_bump.py).
 rustc_lexer = { path = "crates/rustc_lexer" }
-rustc_parse_format = { path = "vendor/rustc_parse_format", version = "0.0.0" }
 # rustc's layout code, from the tag of the stable in `pins/toolchain`.
 rustc_abi = { path = "crates/rustc_abi", version = "0.0.0", default-features = false }
-ra-ap-rustc_pattern_analysis = { version = "0.179", default-features = false }
-ra-ap-rustc_ast_ir = { version = "0.179", default-features = false }
 rustc_apfloat = "0.2.3"
-# The trait solver, with fixes of rustc's backported.
-rustc_type_ir = { path = "vendor/rustc_type_ir", version = "0.0.0", default-features = false }
-rustc_next_trait_solver = { path = "vendor/rustc_next_trait_solver", version = "0.0.0", default-features = false }
-
-# rust-analyzer's libraries, from crates.io
-la-arena = { version = "0.3.1" }
 
 # non-local crates
 anyhow = "1.0.104"
-bitflags = "2.13.2"
 # Official BLAKE3: the reference blaze-blake3 (`blaze_ids::b3`) is tested and benched against,
 # and what the crates not yet moved to blaze-blake3 call. `neon`: aarch64 picks NEON at compile
 # time; x86_64 detects AVX-512 at run time without a feature. `wasm32_simd`: its SIMD128 code
 # (Rust, no C) on wasm32, the seed's; it does nothing on any other target.
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
-# The Cranelift hir-ty-codegen compiles with.
-# `=`: the version of vendor/cranelift-codegen, which every crate here that needs it must match.
-cranelift-codegen = "=0.137.1"
-cranelift-frontend = "=0.137.1"
-# The reference interpreter and CLIF reader blaze-stencil's tests check each stencil with.
-cranelift-interpreter = "=0.137.1"
-cranelift-reader = "=0.137.1"
-# `vendor/llvm-sys` by the patch above.
-llvm-sys = "231"
 # The stackful fibers blaze-graph's scheduler parks a waiting job on.
 corosensei = "0.3.4"
 crossbeam-deque = "0.8.8"
 base64 = "0.23"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
 # QUIC under blaze-http's h3 core: quinn-proto's sans-IO endpoint, on rustls with ring, the crypto rustls already uses here; no `log`, no
 # `bloom` (no 0-RTT or Retry tokens to remember).
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"] }
@@ -815,42 +781,20 @@ bytes = "1.11.1"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 # `zdict_builder` trains the store's dictionary per kind; `zstdmt` lets long cold values use workers.
 zstd = { version = "0.14.3", default-features = false, features = ["zdict_builder", "zstdmt"] }
-# `tt`'s proc-macro wire views its columns as bytes with no unsafe code of its own.
-zerocopy = { version = "0.8.63", default-features = false, features = ["derive"] }
 # `safe-decode`: a rotted pack decodes to an error, never to an out-of-bounds read.
 # rustc renders its diagnostics with exactly this version; another lays some snippets out differently.
 annotate-snippets = "=0.12.16"
 # hir-ty's MIR provider table, which hir-ty-mir registers into.
 inventory = "0.3.25"
 libc = "0.2.191"
-memchr = "2.8.3"
-postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 syntax-tree = { path = "crates/syntax-tree", version = "0.0.0" }
-semver = "1.0.28"
 serde = { version = "1.0.229" }
 serde_json = "1.0.154"
-# blaze-ci's webhook payload decode, validating at SIMD speed (docs/v2/plan.md).
-sonic-rs = { version = "0.5", default-features = false }
-rustc-literal-escaper = "0.0.8"
-toml = "1.1.8"
-url = "2.5.8"
-hashbrown = { version = "0.17.1", features = [
-    "inline-more",
-    "nightly",
-    "serde",
-], default-features = false }
 
 # Dependencies of one member, moved to the root (dedup, 2026-10-30).
-cargo-util-schemas = "=0.14.3"
-cov-mark = "2.2.0"
-cranelift-module = "=0.137.1"
-cranelift-object = "=0.137.1"
 diff = "=0.1.13"
 dissimilar = "1.0.11"
-drop_bomb = "0.1.5"
-filetime = "0.2.29"
-flate2 = { version = "1.1.10", default-features = false }
 # bstd::image's inflate (crates/blaze-std): the no-alloc core only (`inflate::core` into a buffer
 # the caller sized), the one flate2's rust backend already brings into the lock.
 miniz_oxide = { version = "0.9.1", default-features = false }
@@ -861,36 +805,67 @@ objc2-core-foundation = "0.3.2"
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CMBase", "CMTime", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "objc2-core-audio-types"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
+# The harness's and blaze-shell's third-party crates, each named by two or more of them (versions: what the members
+# wrote, at the version their own locks resolved; members add their own features), in byte order. objc2 and its
+# frameworks: Apple's through objc2, for blaze-shell, the harness app, its renderer, browser host and video tool
+# (macOS/iOS target tables only). harfrust, icu_*, read-fonts and unicode-bidi: den's typesetter in harness-native and
+# harness-native-render, pinned exactly as den pins them.
+block2 = "0.6.2"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+cef = { version = "=156.3.0", default-features = false }
+crossterm = "0.29.0"
+dispatch2 = "0.3.1"
+flecs-snapshot = { git = "https://github.com/indexable-inc/flecs-opinionated", rev = "959ccd42741ec72d075563b0161945fae80cdb88" }
+harfrust = "=0.14.0"
+icu_properties = "=2.3.0"
+icu_segmenter = "=2.3.0"
+ipld-core = "0.4"
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+# Default features off: their defaults pull in frameworks the player and the encoder never use.
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-avf-audio = { version = "0.3.2", default-features = false }
+objc2-core-audio-types = { version = "0.3.2", default-features = false }
+objc2-core-graphics = "0.3.2"
+objc2-core-text = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-io-surface = "0.3"
+objc2-metal = "0.3.2"
+objc2-quartz-core = "0.3.2"
+objc2-ui-kit = "0.3"
+parquet = { version = "60.1.0", default-features = false }
+png = "0.17.16"
+portable-pty = "0.9.0"
+ratatui = "0.30.2"
+ratex-font = "=0.1.14"
+ratex-layout = "=0.1.14"
+ratex-parser = "=0.1.14"
+ratex-types = "=0.1.14"
+read-fonts = "=0.45.0"
+regex-lite = "0.1"
+# The harness daemon's index and the chat library (harness, harness-chat-library).
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+serde_ipld_dagcbor = "0.7"
+tiktoken-rs = "0.12.1"
+# The harness daemon (`full`), harness-proto's framing (`io-util`, optional) and harness-native-ecs's tests.
+tokio = "1.54.1"
+tree-sitter-bash = "0.25"
+tree-sitter-highlight = "0.26.13"
+tree-sitter-javascript = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-typescript = "0.23"
+unicode-bidi = "=0.3.18"
 # blaze-hash's hasher (`crates/blaze-hash`), not a crate's own pick.
 foldhash = "0.2.0"
-fst = { version = "0.4.7", default-features = false }
-# A request's method, status and header names (blaze-http, and blaze-registry with or without `net`).
-http = "1.5.0"
-# blaze-http's parsing of an answer's head.
-httparse = "1.10.1"
-# The persistent maps of blaze-resolve: im-rc's maintained fork (im-rc has had no release since 2021).
-imbl = "7.0.2"
-inkwell = { version = "0.11.0", default-features = false }
-# The assembler of a blaze without LLVM (the seed): hir-ty-codegen's `asm/rsasm.rs`.
-rsasm = { version = "=0.1.3", default-features = false, features = ["x86", "aarch64"] }
-lzma-rust2 = { version = "0.24.0", default-features = false }
-# SHA-512 for blaze-fetch's pins; SHA-256 is blaze-sha256's.
-sha2 = "0.11"
 pathdiff = "0.2.3"
-percent-encoding = "2.3.2"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
-rustc-stable-hash = "0.1.2"
 rustc_hashes = { version = "0.179.0", package = "ra-ap-rustc_hashes" }
 rustc_index = { version = "0.179.0", package = "ra-ap-rustc_index", default-features = false }
 stacker = "0.1.25"
 syn = "2.0.117"
-synstructure = "0.13.2"
 tar = { version = "0.4.46", default-features = false }
-target-lexicon = "0.13.5"
 tempfile = "3.27.0"
-wasm-encoder = { version = "0.263.0", default-features = false }
-zip = { version = "9.1.3", default-features = false }
 
 # astlog, ix's Datalog over tree-sitter trees (tools/astlog/UPSTREAM), and what only it uses. The
 # grammars are the languages blaze lints: Rust, TOML and Python.
@@ -899,7 +874,6 @@ astlog-core = { path = "tools/astlog/core" }
 astlog-engine = { path = "tools/astlog/engine" }
 edit-applier = { path = "tools/astlog/edit-applier" }
 error-chain = { path = "tools/astlog/error-chain" }
-similar = "3.2.1"
 tree-sitter = "0.26.13"
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
@@ -916,7 +890,6 @@ explicit_outlives_requirements = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(bootstrap)',
-    "cfg(no_async_drops)",
     "cfg(blaze_check)",
     # Set by blaze for every crate it compiles: what needs blaze's extensions (crates/blaze-std;
     # docs/v2/plan/design/std.md, "Two builders").

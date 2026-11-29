@@ -5,9 +5,11 @@
 //!
 //! A measurement tool, not a test: `cargo run --release -p blaze-memchr --example cost`.
 
-#![feature(allocator_api)]
-
-use std::{alloc::Global, hint::black_box, time::Instant, vec::Vec};
+use core::hint::black_box;
+// The clock is std's: blaze-own depends on blaze-memchr and bstd's facade on both, so an
+// example on bstd would link two copies of this crate. Nothing here allocates: the searches
+// and haystacks are arrays.
+use std::time::Instant;
 
 use blaze_memchr::paths;
 
@@ -36,26 +38,29 @@ fn rate(search: fn(u8, &[u8]) -> Option<usize>, haystack: &[u8]) -> u128 {
     bytes * 100 / best
 }
 
+/// `N - 1` bytes of `a`, then the needle `z`.
+fn haystack<const N: usize>() -> [u8; N] {
+    let mut bytes = [b'a'; N];
+    bytes[N - 1] = b'z';
+    bytes
+}
+
 fn main() {
-    let mut searches: Vec<(&str, fn(u8, &[u8]) -> Option<usize>), Global> = Vec::new_in(Global);
-    searches.push(("portable 16", paths::portable_16));
-    searches.push(("portable 32", paths::portable_32));
-    searches.push(("word (swar)", paths::word));
-    searches.push(("naive loop", naive));
+    let searches: [(&str, fn(u8, &[u8]) -> Option<usize>); 4] = [
+        ("portable 16", paths::portable_16),
+        ("portable 32", paths::portable_32),
+        ("word (swar)", paths::word),
+        ("naive loop", naive),
+    ];
     println!("{:<16} {:>12} {:>12} {:>12}   (bytes per ns, needle at the last byte)", "search", "16 B", "256 B", "64 KiB");
-    let mut haystacks: Vec<Vec<u8, Global>, Global> = Vec::new_in(Global);
-    for size in [16usize, 256, 65_536] {
-        let mut haystack = Vec::with_capacity_in(size, Global);
-        haystack.resize(size - 1, b'a');
-        haystack.push(b'z');
-        haystacks.push(haystack);
-    }
-    for (name, search) in &searches {
-        let mut row = std::string::String::new();
-        for haystack in &haystacks {
-            let hundredths = rate(*search, haystack);
-            row.push_str(&format!(" {:>9}.{:02}", hundredths / 100, hundredths % 100));
+    let (small, middle, large) = (haystack::<16>(), haystack::<256>(), haystack::<65_536>());
+    let haystacks: [&[u8]; 3] = [&small, &middle, &large];
+    for (name, search) in searches {
+        print!("{name:<16}");
+        for haystack in haystacks {
+            let hundredths = rate(search, haystack);
+            print!(" {:>9}.{:02}", hundredths / 100, hundredths % 100);
         }
-        println!("{name:<16}{row}");
+        println!();
     }
 }

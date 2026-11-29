@@ -115,7 +115,7 @@ impl core::fmt::Display for Refused {
 /// `None` for every other item.
 pub fn local_abi<'n>(store: &Store<'n>, key: ItemKey) -> Option<&'n str> {
     let f = store.locals.foreign(key)?;
-    (f.kind == ForeignKind::Fn).then(|| crate::front::unquote(f.abi))
+    (f.kind == ForeignKind::Fn).then(|| crate::front_words::unquote(f.abi))
 }
 
 /// The name the fn `key` is declared by, when an `extern` block in a body declares it: its
@@ -152,7 +152,7 @@ pub fn declares<'n, S: NamesSource<'n>>(names: S, store: &Store<'_>, key: ItemKe
         if v.text_at(a.path).map_err(|_| Refused::Attrs)?.trim() != "lang" {
             continue;
         }
-        let name = crate::front::unquote(v.text_at(a.args).map_err(|_| Refused::Attrs)?);
+        let name = crate::front_words::unquote(v.text_at(a.args).map_err(|_| Refused::Attrs)?);
         return if name == DECLARED_AS { Ok(true) } else { Err(Refused::OtherLang) };
     }
     Ok(false)

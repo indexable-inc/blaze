@@ -1,6 +1,7 @@
 //! The Rust port of shaders/harness.slang (harness-native-shaders) against what this crate uses today:
-//! its buffer structs byte for byte pack.rs's, its binding table the one build.rs reads out of the
-//! Slang-generated MSL (`gpu::BINDINGS`), and its HDR and sRGB curves hdr.rs's, value for value.
+//! its buffer structs byte for byte pack.rs's, its binding table the one `scripts shaders` reads out
+//! of the Slang-generated MSL (`gpu::BINDINGS`, shaders/gen/harness_bindings.rs), and its HDR and
+//! sRGB curves hdr.rs's, value for value.
 use core::mem::{align_of, offset_of, size_of};
 
 // `::gpu` is the gpu crate; `crate::gpu` is this crate's Metal renderer.

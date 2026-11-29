@@ -3,8 +3,7 @@
 //! found before any work. The one home for item-position expansions (resolve.rs) and for the
 //! calls in function bodies (blaze-lower's `scoped`).
 
-use std::sync::{Mutex, MutexGuard};
-
+use blaze_core::lock::{Lock, LockGuard};
 use blaze_expand::{Call, ExpandCx, ExpandError, Expanded, MacroDefinition, Prepared, expand, expand_prepared, prepare};
 use blaze_file_items::nested::TextualEffect;
 use blaze_hash::HashMap;
@@ -21,10 +20,6 @@ pub struct CachedTextualEffect {
     pub bare_self_call: bool,
 }
 
-fn lock_or_panic<'a, T>(mutex: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
-    mutex.lock().unwrap_or_else(|poisoned| panic!("the {what} lock was poisoned by a panic while held: {poisoned}"))
-}
-
 /// Each declarative definition a call named, prepared once, by the key of its defining item:
 /// its definition does not depend on the call's shape or site, so the key covers every input
 /// of the value (rule 21). Bounded by the distinct macros called. The definitions and programs
@@ -33,22 +28,25 @@ fn lock_or_panic<'a, T>(mutex: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
 /// once build equal values and the first kept is the one every call uses.
 pub struct Prepares<'d> {
     alloc: Bump<'d>,
-    by_item: Mutex<HashMap<ItemKey, Kept<'d>, Alloc<'d>>>,
+    by_item: Lock<HashMap<ItemKey, Kept<'d>, Alloc<'d>>>,
     /// Per definition, by the same key: whether its text may write an item
     /// ([`Prepares::may_declare`]). A property of the definition alone (rule 65).
-    declares: Mutex<HashMap<ItemKey, bool, Alloc<'d>>>,
+    declares: Lock<HashMap<ItemKey, bool, Alloc<'d>>>,
     /// Per definition, by the same key: conservative static classification of whether expanding
     /// the definition can add textual-scope entries ([`Prepares::textual_effect`]).
-    textual_effects: Mutex<HashMap<ItemKey, CachedTextualEffect, Alloc<'d>>>,
+    textual_effects: Lock<HashMap<ItemKey, CachedTextualEffect, Alloc<'d>>>,
 }
 
-/// One definition as an expansion takes it: compiled once, or as written (its rules do not
-/// compile, so each call reports the error as an unprepared expansion does; or a builtin or a
-/// proc macro, which has nothing to compile).
+/// One definition as an expansion takes it: compiled once, as written (a builtin or a proc
+/// macro, which has nothing to compile; [`Prepares`] never keeps one), or failed to compile.
 #[derive(Clone, Copy)]
 pub enum Kept<'d> {
     Prepared(&'d Prepared<'d>),
     Written(&'d MacroDefinition<'d>),
+    /// Its rules do not compile: the error [`prepare`] gave, kept once by the definition's key.
+    /// Every call of it answers this error (what an unprepared [`expand`] gives first), never a
+    /// compile tried again at each call.
+    Failed { def: &'d MacroDefinition<'d>, error: ExpandError },
 }
 
 impl<'d> Kept<'d> {
@@ -56,16 +54,17 @@ impl<'d> Kept<'d> {
     pub fn def(self) -> &'d MacroDefinition<'d> {
         match self {
             Kept::Prepared(prepared) => prepared.def(),
-            Kept::Written(def) => def,
+            Kept::Written(def) | Kept::Failed { def, .. } => def,
         }
     }
 
-    /// `call` of this definition expanded: [`expand_prepared`] when it is compiled, else
-    /// [`expand`] (which prepares it for this call only).
+    /// `call` of this definition expanded: [`expand_prepared`] when it is compiled, [`expand`]
+    /// of one as written, and the kept compile error of one that failed.
     pub fn expand<'a>(self, call: &Call<'_>, cx: &impl ExpandCx, alloc: Alloc<'a>) -> Result<Expanded<'a>, ExpandError> {
         match self {
             Kept::Prepared(prepared) => expand_prepared(prepared, call, cx, alloc),
             Kept::Written(def) => expand(def, call, cx, alloc),
+            Kept::Failed { error, .. } => Err(error),
         }
     }
 }
@@ -77,9 +76,9 @@ impl<'d> Prepares<'d> {
         let a = alloc.alloc();
         alloc.alloc_val(Prepares {
             alloc,
-            by_item: Mutex::new(HashMap::new_in(a)),
-            declares: Mutex::new(HashMap::new_in(a)),
-            textual_effects: Mutex::new(HashMap::new_in(a)),
+            by_item: Lock::new("names.prepares.by_item", HashMap::new_in(a)),
+            declares: Lock::new("names.prepares.declares", HashMap::new_in(a)),
+            textual_effects: Lock::new("names.prepares.textual_effects", HashMap::new_in(a)),
         })
     }
 
@@ -120,8 +119,8 @@ impl<'d> Prepares<'d> {
         *self.textual_effects_held().entry(item).or_insert(answer)
     }
 
-    fn textual_effects_held(&self) -> MutexGuard<'_, HashMap<ItemKey, CachedTextualEffect, Alloc<'d>>> {
-        lock_or_panic(&self.textual_effects, "macro definitions' textual-effect")
+    fn textual_effects_held(&self) -> LockGuard<'_, HashMap<ItemKey, CachedTextualEffect, Alloc<'d>>> {
+        self.textual_effects.lock()
     }
 
     /// Whether the definition kept under `item`, whose text `text` is (a `macro_rules!`'s
@@ -138,8 +137,8 @@ impl<'d> Prepares<'d> {
         *self.declares_held().entry(item).or_insert(answer)
     }
 
-    fn declares_held(&self) -> MutexGuard<'_, HashMap<ItemKey, bool, Alloc<'d>>> {
-        lock_or_panic(&self.declares, "macro definitions' may-declare")
+    fn declares_held(&self) -> LockGuard<'_, HashMap<ItemKey, bool, Alloc<'d>>> {
+        self.declares.lock()
     }
 
     /// The allocator the definitions are kept in.
@@ -166,18 +165,18 @@ impl<'d> Prepares<'d> {
         self.held().get(&item).copied()
     }
 
-    /// `def` prepared and kept under `item`; the one kept first when another thread kept it
-    /// meanwhile.
+    /// `def` prepared and kept under `item` (a compile error kept as [`Kept::Failed`]); the one
+    /// kept first when another thread kept it meanwhile.
     pub fn keep(&self, item: ItemKey, def: MacroDefinition<'d>) -> Kept<'d> {
         let def: &'d MacroDefinition<'d> = self.alloc.alloc_val(def);
         let kept = match prepare(def) {
             Ok(prepared) => Kept::Prepared(self.alloc.alloc_val(prepared)),
-            Err(_) => Kept::Written(def),
+            Err(error) => Kept::Failed { def, error },
         };
         *self.held().entry(item).or_insert(kept)
     }
 
-    fn held(&self) -> MutexGuard<'_, HashMap<ItemKey, Kept<'d>, Alloc<'d>>> {
-        lock_or_panic(&self.by_item, "prepared macro definitions'")
+    fn held(&self) -> LockGuard<'_, HashMap<ItemKey, Kept<'d>, Alloc<'d>>> {
+        self.by_item.lock()
     }
 }

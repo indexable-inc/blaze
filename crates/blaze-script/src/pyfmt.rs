@@ -3,9 +3,7 @@
 //! `fractions.Fraction` holds it ([`fraction`]), so a ported script's message is the bytes the
 //! Python printed.
 
-use serde_json::Value;
-
-use crate::pyjson;
+use crate::{json::Value, pyjson};
 
 /// `f"{x:g}"`: six significant digits, trailing zeros dropped, an exponent (`1e+06`, `1e-05`)
 /// when the number's is below -4 or at least 6.
@@ -142,15 +140,12 @@ pub fn repr(value: &Value) -> String {
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),
         Value::Bool(false) => "False".to_owned(),
-        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
-            (Some(i), _, _) => i.to_string(),
-            (_, Some(u), _) => u.to_string(),
-            (_, _, Some(f)) => float_repr(f),
-            _ => n.to_string(),
-        },
-        Value::String(s) => repr_str(s),
-        Value::Array(items) => format!("[{}]", items.iter().map(repr).collect::<Vec<_>>().join(", ")),
-        Value::Object(fields) => format!(
+        Value::Int(n) => n.to_string(),
+        Value::Float(f) => float_repr(*f),
+        Value::Text(s) => repr_str(s),
+        Value::Bytes(b) => repr_bytes(b),
+        Value::List(items) => format!("[{}]", items.iter().map(repr).collect::<Vec<_>>().join(", ")),
+        Value::Map(fields) => format!(
             "{{{}}}",
             fields.iter().map(|(k, v)| format!("{}: {}", repr_str(k), repr(v))).collect::<Vec<_>>().join(", ")
         ),
@@ -161,7 +156,7 @@ pub fn repr(value: &Value) -> String {
 /// its `repr`.
 pub fn py_str(value: &Value) -> String {
     match value {
-        Value::String(s) => s.clone(),
+        Value::Text(s) => s.as_str().to_owned(),
         other => repr(other),
     }
 }
@@ -198,9 +193,8 @@ pub fn repr_bytes(b: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+    use crate::json;
 
     // Each expectation is what Python 3.13 prints for the same value.
     #[test]

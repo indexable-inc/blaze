@@ -1,71 +1,96 @@
 //! A pull request's checks as its hover card says them (chat/peek.rs, scene/widgets/peek.flecs `hn.PeekState`): the
 //! checks line's words, the rows the list under it shows (one a check not passed: failed first, then running, then
 //! queued) and the row the passed and skipped ones fold into, and how long each took or has taken. Pure: the answer and
-//! the time (Unix seconds) in, words out.
-use harness_proto::peek::{GhCheck, GhCheckState};
+//! the time (Unix seconds) in, words out, in the caller's allocator.
+use blaze_own::{Alloc, String, Vec};
+use blaze_text::{Writes, text_in};
+use super::wire::{GhCheck, GhCheckState};
 
 /// The checks line: `2 of 9 running · 4m` (the longest running one's time) while any runs, `3 of 9 queued` while some
 /// only wait, else `1 failed` or `All checks passed`; a failure is said first while others still run.
-pub(super) fn summary(checks: &[GhCheck], total: u64, now: i64) -> String {
+pub(super) fn summary<'a>(checks: &[GhCheck], total: u64, now: i64, alloc: Alloc<'a>) -> String<Alloc<'a>> {
     let count = |s: GhCheckState| checks.iter().filter(|c| c.state == s).count();
     let (failed, running, queued) = (count(GhCheckState::Failed), count(GhCheckState::Running), count(GhCheckState::Queued));
     let n = total.max(checks.len() as u64);
-    let lead = if failed > 0 { format!("{failed} failed · ") } else { String::new() };
+    let lead = |out: &mut String<Alloc<'a>>| {
+        if failed > 0 {
+            out.int(failed).str(" failed \u{b7} ");
+        }
+    };
     if running > 0 {
         let longest = checks.iter().filter(|c| c.state == GhCheckState::Running).filter_map(|c| elapsed(c, now)).max();
-        let since = longest.map(|s| format!(" · {}", span(s))).unwrap_or_default();
-        return format!("{lead}{running} of {n} running{since}");
+        return text_in(alloc, |out| {
+            lead(out);
+            out.int(running).str(" of ").int(n).str(" running");
+            if let Some(s) = longest {
+                out.str(" \u{b7} ");
+                put_span(out, s);
+            }
+            out
+        });
     }
     if queued > 0 {
-        return format!("{lead}{queued} of {n} queued");
+        return text_in(alloc, |out| {
+            lead(out);
+            out.int(queued).str(" of ").int(n).str(" queued")
+        });
     }
     if failed > 0 {
-        return format!("{failed} failed");
+        return text_in(alloc, |out| out.int(failed).str(" failed"));
     }
     if checks.is_empty() {
-        return "No checks".to_owned();
+        return String::from_str_in("No checks", alloc);
     }
     if n > checks.len() as u64 {
-        return format!("{} of {n} passed", count(GhCheckState::Passed));
+        return text_in(alloc, |out| out.int(count(GhCheckState::Passed)).str(" of ").int(n).str(" passed"));
     }
-    "All checks passed".to_owned()
+    String::from_str_in("All checks passed", alloc)
 }
 
 /// The checks the list shows, one row each: every one that failed or runs, failed first; within each the one started
 /// first first (an unknown start last), then by name. What only waits has not run: it is counted in the folded row.
-pub(super) fn listed(checks: &[GhCheck]) -> Vec<(usize, &GhCheck)> {
-    let mut rows: Vec<(usize, &GhCheck)> = checks
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| matches!(c.state, GhCheckState::Failed | GhCheckState::Running))
-        .collect();
-    rows.sort_by(|(_, a), (_, b)| (a.state, a.started == 0, a.started, &a.name).cmp(&(b.state, b.started == 0, b.started, &b.name)));
+pub(super) fn listed<'c, 'a>(checks: &'c [GhCheck], alloc: Alloc<'a>) -> Vec<(usize, &'c GhCheck), Alloc<'a>> {
+    let mut rows = Vec::new_in(alloc);
+    for (i, c) in checks.iter().enumerate() {
+        if matches!(c.state, GhCheckState::Failed | GhCheckState::Running) {
+            rows.push((i, c));
+        }
+    }
+    rows.sort_by(|(_, a), (_, b)| {
+        (a.state, a.started == 0, a.started, a.name.as_str()).cmp(&(b.state, b.started == 0, b.started, b.name.as_str()))
+    });
     rows
 }
 
 /// The row the rest fold into: `5 queued · 7 passed, 2 skipped`, and how many GitHub has past what was read; None when
 /// there are none.
-pub(super) fn folded(checks: &[GhCheck], total: u64) -> Option<String> {
+pub(super) fn folded<'a>(checks: &[GhCheck], total: u64, alloc: Alloc<'a>) -> Option<String<Alloc<'a>>> {
     let passed = checks.iter().filter(|c| c.state == GhCheckState::Passed).count();
     let skipped = checks.iter().filter(|c| c.state == GhCheckState::Skipped).count();
     let queued = checks.iter().filter(|c| c.state == GhCheckState::Queued).count();
     let more = total.saturating_sub(checks.len() as u64);
-    let mut parts = Vec::new(); // alloc: a row's words, while the card is up
-    if passed > 0 {
-        parts.push(format!("{passed} passed"));
+    if queued == 0 && passed == 0 && skipped == 0 && more == 0 {
+        return None;
     }
-    if skipped > 0 {
-        parts.push(format!("{skipped} skipped"));
-    }
-    if more > 0 {
-        parts.push(format!("{more} more not shown"));
-    }
-    let done = (!parts.is_empty()).then(|| parts.join(", "));
-    match (queued, done) {
-        (0, done) => done,
-        (q, None) => Some(format!("{q} queued")),
-        (q, Some(d)) => Some(format!("{q} queued \u{b7} {d}")),
-    }
+    Some(text_in(alloc, |out| {
+        if queued > 0 {
+            out.int(queued).str(" queued");
+        }
+        let mut first = true;
+        for (n, words) in [(passed as u64, " passed"), (skipped as u64, " skipped"), (more, " more not shown")] {
+            if n == 0 {
+                continue;
+            }
+            out.str(match (first, queued > 0) {
+                (true, true) => " \u{b7} ",
+                (true, false) => "",
+                (false, _) => ", ",
+            });
+            first = false;
+            out.int(n).str(words);
+        }
+        out
+    }))
 }
 
 /// How long `c` has run or waited (until `now`), or took (a finished one); None when GitHub gave no start.
@@ -82,52 +107,68 @@ pub(super) fn elapsed(c: &GhCheck, now: i64) -> Option<i64> {
 }
 
 /// A short span for the checks line: `35s`, `4m`, `1h 4m`.
-pub(super) fn span(secs: i64) -> String {
+fn put_span<W: Writes + ?Sized>(out: &mut W, secs: i64) -> &mut W {
     if secs < 60 {
-        format!("{secs}s")
+        out.int(secs).str("s")
     } else if secs < 3600 {
-        format!("{}m", secs / 60)
+        out.int(secs / 60).str("m")
     } else {
-        format!("{}h {}m", secs / 3600, secs % 3600 / 60)
+        out.int(secs / 3600).str("h ").int(secs % 3600 / 60).str("m")
     }
 }
 
 /// A row's time, a clock that ticks each second: `0:35`, `4:12`, `1:04:12`.
-pub(super) fn clock(secs: i64) -> String {
+pub(super) fn clock(secs: i64, alloc: Alloc<'_>) -> String<Alloc<'_>> {
     let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+    text_in(alloc, |out| {
+        if h > 0 {
+            out.int(h).str(":").int_zeros(m, 2).str(":").int_zeros(s, 2)
+        } else {
+            out.int(m).str(":").int_zeros(s, 2)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A check named `name` in the test heap.
     fn check(name: &str, state: GhCheckState, started: i64) -> GhCheck {
-        GhCheck { name: name.into(), state, workflow: String::new(), step: String::new(), started, completed: 0, url: String::new() }
+        let a = super::super::wire::test_al();
+        let blank = || String::new_in(a);
+        GhCheck { name: String::from_str_in(name, a), state, workflow: blank(), step: blank(), started, completed: 0, url: blank() }
+    }
+
+    fn span(secs: i64, alloc: Alloc<'_>) -> String<Alloc<'_>> {
+        text_in(alloc, |out| put_span(out, secs))
     }
 
     /// Running says how many of all and the longest one's time; waiting, failing and passing each their own words.
     #[test]
     fn summary_says_what_is_left() {
         use GhCheckState::*;
+        let a = blaze_own::testing::heap().alloc();
         let now = 1_000;
-        let mut cs = vec![check("a", Running, 760), check("b", Running, 900), check("c", Queued, 990)];
-        cs.extend((0..6).map(|i| check(&format!("p{i}"), Passed, 100)));
-        assert_eq!(summary(&cs, 9, now), "2 of 9 running · 4m");
+        let mut cs = blaze_own::vec_in![a; check("a", Running, 760), check("b", Running, 900), check("c", Queued, 990)];
+        for i in 0..6 {
+            cs.push(check(text_in(a, |o| o.str("p").int(i)).as_str(), Passed, 100));
+        }
+        assert_eq!(summary(&cs, 9, now, a).as_str(), "2 of 9 running · 4m");
         cs[2].state = Failed;
-        assert_eq!(summary(&cs, 9, now), "1 failed · 2 of 9 running · 4m");
+        assert_eq!(summary(&cs, 9, now, a).as_str(), "1 failed · 2 of 9 running · 4m");
         cs[0].state = Queued;
         cs[1].state = Queued;
-        assert_eq!(summary(&cs, 9, now), "1 failed · 2 of 9 queued");
+        assert_eq!(summary(&cs, 9, now, a).as_str(), "1 failed · 2 of 9 queued");
         cs[0].state = Passed;
         cs[1].state = Skipped;
-        assert_eq!(summary(&cs, 9, now), "1 failed");
+        assert_eq!(summary(&cs, 9, now, a).as_str(), "1 failed");
         cs[2].state = Passed;
-        assert_eq!(summary(&cs, 9, now), "All checks passed");
-        assert_eq!(summary(&cs, 12, now), "8 of 12 passed");
-        assert_eq!(summary(&[], 0, now), "No checks");
-        assert_eq!((span(35), span(240), span(3_840)), ("35s".into(), "4m".into(), "1h 4m".into()));
-        assert_eq!((clock(35), clock(252), clock(3_852)), ("0:35".into(), "4:12".into(), "1:04:12".into()));
+        assert_eq!(summary(&cs, 9, now, a).as_str(), "All checks passed");
+        assert_eq!(summary(&cs, 12, now, a).as_str(), "8 of 12 passed");
+        assert_eq!(summary(&[], 0, now, a).as_str(), "No checks");
+        assert_eq!((span(35, a).as_str(), span(240, a).as_str(), span(3_840, a).as_str()), ("35s", "4m", "1h 4m"));
+        assert_eq!((clock(35, a).as_str(), clock(252, a).as_str(), clock(3_852, a).as_str()), ("0:35", "4:12", "1:04:12"));
     }
 
     /// Failed, then running (the longest first), a row each; what only waits has not run, so it folds with the passed
@@ -135,6 +176,7 @@ mod tests {
     #[test]
     fn rows_failed_then_running_the_rest_folded() {
         use GhCheckState::*;
+        let a = blaze_own::testing::heap().alloc();
         let cs = [
             check("queued", Queued, 50),
             check("ok", Passed, 10),
@@ -144,13 +186,15 @@ mod tests {
             check("early", Running, 100),
             check("nostart", Running, 0),
         ];
-        let names: Vec<&str> = listed(&cs).into_iter().map(|(_, c)| c.name.as_str()).collect();
+        let rows = listed(&cs, a);
+        let names: [&str; 4] = core::array::from_fn(|i| rows[i].1.name.as_str());
+        assert_eq!(rows.len(), 4);
         assert_eq!(names, ["broke", "early", "late", "nostart"]);
-        assert_eq!(listed(&cs)[0].0, 3, "a row keeps its place in the answer, its key");
-        assert_eq!(folded(&cs, 7).as_deref(), Some("1 queued \u{b7} 1 passed, 1 skipped"));
-        assert_eq!(folded(&cs, 9).as_deref(), Some("1 queued \u{b7} 1 passed, 1 skipped, 2 more not shown"));
-        assert_eq!(folded(&cs[..1], 1).as_deref(), Some("1 queued"));
-        assert_eq!(folded(&cs[3..4], 1), None, "a failure alone folds nothing");
+        assert_eq!(rows[0].0, 3, "a row keeps its place in the answer, its key");
+        assert_eq!(folded(&cs, 7, a).as_ref().map(String::as_str), Some("1 queued \u{b7} 1 passed, 1 skipped"));
+        assert_eq!(folded(&cs, 9, a).as_ref().map(String::as_str), Some("1 queued \u{b7} 1 passed, 1 skipped, 2 more not shown"));
+        assert_eq!(folded(&cs[..1], 1, a).as_ref().map(String::as_str), Some("1 queued"));
+        assert!(folded(&cs[3..4], 1, a).is_none(), "a failure alone folds nothing");
         assert_eq!(elapsed(&cs[2], 360), Some(60));
         assert_eq!(elapsed(&GhCheck { completed: 260, ..cs[3].clone() }, 9_999), Some(60));
         assert_eq!(elapsed(&cs[3], 9_999), None);

@@ -119,7 +119,7 @@ fn a_closure_in_a_constant_is_a_pointer_to_its_call_once() {
         blaze_typeck::ExprId(at)
     };
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let key = block_key(owner, block, PROGRAM);
     let line = match consts.body_value(&mut records, prepared, owner, BodyRoot::Block(block), key, blaze_typeck::PTys::EMPTY, &[], None, heap.alloc()) {
         Ok(rec) => match (rec.data.allocs.len(), rec.data.allocs.first()) {

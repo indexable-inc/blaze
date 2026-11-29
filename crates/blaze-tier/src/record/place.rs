@@ -16,7 +16,7 @@
 //! Pure: it writes the bytes the caller hands it and nothing else; the caller does the cache
 //! maintenance and the word's release store, as for `bzcode01`.
 
-use blaze_code::a64::{ADD64, ADRP, LDR64, adrp, expect, ldr_lo12, read32, write32};
+use blaze_code::a64::{ADD64, ADRP, B_OR_BL, BLR, LDR64, LDST_UIMM, adrp, expect, ldr_lo12, read32, write32};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{OWN_CODE, OWN_RELRO, PositionPart, Space, Symbol};
@@ -24,12 +24,6 @@ use blaze_code::record::{OWN_CODE, OWN_RELRO, PositionPart, Space, Symbol};
 use super::form::RecordView;
 use super::{Reloc, RelocKind};
 
-/// `blr Xn` without its register.
-const BLR_BASE: u32 = 0xD63F_0000;
-/// `b`/`bl`: bits 30..26 fixed, bit 31 the link.
-const B_OR_BL: (u32, u32) = (0x7C00_0000, 0x1400_0000);
-/// Load/store register, unsigned immediate offset: bits 29..27 `111`, 25..24 `01`.
-const LDST_UIMM: (u32, u32) = (0x3B00_0000, 0x3900_0000);
 
 /// [`place_resolved`] of a record with no source-position slot: one with any is refused naming
 /// its rows (`PlaceError::PositionBytes`), since only the run's answers fill them.
@@ -224,7 +218,7 @@ pub fn calls(code: &[u8], ldr_at: u32) -> bool {
         return false;
     }
     let next = u64::from(ldr_at) + 4;
-    next + 4 <= code.len() as u64 && read32(code, next) == BLR_BASE | (t << 5)
+    next + 4 <= code.len() as u64 && read32(code, next) == BLR.1 | (t << 5)
 }
 
 /// Whether the `adrp` at `page` and the `ldr` at `off` are one GOT pair: same target and addend,

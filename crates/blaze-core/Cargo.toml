@@ -15,6 +15,8 @@ doctest = false
 
 [dependencies]
 blaze-hash.workspace = true
+# A boot id's UUID digits read (`boot`).
+blaze-hex.workspace = true
 blaze-machine.workspace = true
 blaze-mem.workspace = true
 # D169's meter: an effect's kind (`Effect::metered`), opens (descriptors.rs), lock waits
@@ -56,4 +58,6 @@ workspace = true
 [dev-dependencies]
 blaze-alloc-count.workspace = true
 blaze-ids.workspace = true
+# The tests' root allocator (`blaze_own::testing::TestHeap`), never `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true

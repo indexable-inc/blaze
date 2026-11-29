@@ -1,10 +1,11 @@
-use std::fmt;
+use alloc::string::String;
+use core::fmt;
 
 /// Every way loading or evaluating a rules program can fail; `S` is the fact source's own error.
 ///
 /// Displays never embed the source error: callers walk the chain.
 #[derive(Debug)]
-pub enum Error<S: std::error::Error + 'static> {
+pub enum Error<S: core::error::Error + 'static> {
     /// The fact source's own failure: reading files, a query its parser refuses. Displays as the
     /// source error itself.
     Source { source: S },
@@ -56,13 +57,13 @@ pub enum Error<S: std::error::Error + 'static> {
     Internal { what: String },
 }
 
-impl<S: std::error::Error + 'static> From<S> for Error<S> {
+impl<S: core::error::Error + 'static> From<S> for Error<S> {
     fn from(source: S) -> Self {
         Self::Source { source }
     }
 }
 
-impl<S: std::error::Error + 'static> fmt::Display for Error<S> {
+impl<S: core::error::Error + 'static> fmt::Display for Error<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source { source } => fmt::Display::fmt(source, f),
@@ -160,8 +161,8 @@ impl<S: std::error::Error + 'static> fmt::Display for Error<S> {
     }
 }
 
-impl<S: std::error::Error + 'static> std::error::Error for Error<S> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<S: core::error::Error + 'static> core::error::Error for Error<S> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             // Transparent: the source error displays as this one, so its own source is next.
             Self::Source { source } => source.source(),

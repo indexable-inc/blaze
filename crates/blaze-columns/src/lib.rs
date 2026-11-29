@@ -12,12 +12,17 @@
 //! What a row holds where it is null is unspecified (the constructors write zero and the empty
 //! string); only its validity says it is null.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes, portable_simd)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
+
+// The tests' oracles (`blaze_sim`), their messages and `enc::plant`'s per-thread switch.
+#[cfg(test)]
+extern crate std;
 
 use core::{alloc::Allocator, fmt, ops::Range};
 

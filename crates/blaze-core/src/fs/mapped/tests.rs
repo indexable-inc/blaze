@@ -172,7 +172,7 @@ fn a_mapping_is_the_file_read() {
         let huge = tape.bool("huge");
         let advice: usize = tape.int_in(0..=3, "advice");
         let dir = dir("prop");
-        let path = dir.join(format!("{:016x}", name_of(&bytes)));
+        let path = dir.join(format!("{:016x}", blaze_hash::fnv1a_64(&bytes)));
         std::fs::write(&path, &bytes).unwrap();
         let options = MapOptions::new().populate(populate).huge_pages(huge).advise(ADVICE[advice]);
         // SAFETY: the case's own file; cases run one at a time, and each drops its mapping
@@ -180,13 +180,6 @@ fn a_mapping_is_the_file_read() {
         let mapped = unsafe { options.open(&path) }.unwrap();
         assert_eq!(mapped.bytes(), &reference(&path)[..]);
         assert_eq!(mapped.bytes(), &bytes[..]);
-    })
-}
-
-/// FNV-1a: a name for a case's file.
-fn name_of(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 

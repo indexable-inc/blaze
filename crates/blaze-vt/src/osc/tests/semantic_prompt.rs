@@ -568,7 +568,7 @@ fn printf_q_escapes() {
 #[test]
 fn singles_percent() {
     for c in 0..255u8 {
-        for s in [std::format!("%{c:02x}"), std::format!("%{c:02X}")] {
+        for s in [alloc::format!("%{c:02x}"), alloc::format!("%{c:02X}")] {
             assert_eq!(percent(s.as_bytes()).unwrap(), [c], "{s}");
         }
     }

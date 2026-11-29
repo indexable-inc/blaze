@@ -80,7 +80,7 @@ impl Symbol {
 impl fmt::Display for Symbol {
     /// The first 12 hex digits.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0[..6].iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0[..6]), f)
     }
 }
 

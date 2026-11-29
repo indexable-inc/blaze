@@ -90,6 +90,24 @@ use crate::run_names::Crate;
 use crate::store::StoreSnapshot;
 use crate::work;
 
+/// Why engine_bodies.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The error's words are written into the refusal said or returned for it.
+    SaidInRefusal,
+    /// The snapshot's error whose words a member group's shared front state holds.
+    GroupFrontWords,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInRefusal => "said-in-refusal: the scope's cause is written into the member's refusal, a notes record of words by design (`refuse_all`: each body's stored refusal text); the member is refused, never checked as if it had read",
+            Ignore::GroupFrontWords => "group-front-words: a member group's front state is made once and shared by each of its bodies, which surface it (`GroupFrontState::Error`, words by design); the snapshot's refusal is in them and no body is checked without the front",
+        }
+    }
+}
+
 /// Where the rule that refuses a body on this path is.
 const RULE: &str = "engine_bodies.rs";
 
@@ -3393,8 +3411,14 @@ fn scope_by_need<'r>(
             let present: Result<(), crate::engine_records::ReadError> = if planted == Some(name) {
                 Err(crate::front_load::LoadError::NotInStore { name: input.name, at: input.at }.into())
             } else {
-                crate::front_load::present(snapshot, &unopened).map_err(|error| CliError::Text {
-                    what: crate::engine_head_notes::leak(g, format_args!("`{}`: its check scope's crate `{name}` does not read from the store's snapshot: {error:?} (front_load.rs `present`)", list.root(at))),
+                // The snapshot's own refusal, carried (was its words in `CliError::Text`).
+                crate::front_load::present(snapshot, &unopened).map_err(|why| {
+                    CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                        reading: "record read for a check scope (front_load.rs `present`)",
+                        of: crate::engine_head_notes::leak(g, format_args!("{} (its check scope's crate {name})", list.root(at))),
+                        key: input.at,
+                        why,
+                    })
                 })?
             };
             if let Err(error) = present {
@@ -4228,10 +4252,12 @@ impl CachedDepFile {
                 Ok(None) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                     file: index,
                     what: "cached dependency FileItems record disappeared from committed snapshot (engine_bodies.rs)",
+                    why: blaze_scope::items_record::OpenRefusal::Found,
                 }),
-                Err(_) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
+                Err(error) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                     file: index,
                     what: "reading cached dependency FileItems record from committed snapshot failed (engine_bodies.rs)",
+                    why: crate::front_load::store_refusal(self.key, error),
                 }),
             },
             CachedDepData::Owned { .. } | CachedDepData::Shared(_) => {
@@ -4239,6 +4265,7 @@ impl CachedDepFile {
                     return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                         file: index,
                         what: "cached dependency FileItems slice bounds invalid (engine_bodies.rs)",
+                        why: blaze_scope::items_record::OpenRefusal::Found,
                     });
                 };
                 let view = blaze_surface::FileItemsView::read(bytes)
@@ -4525,9 +4552,10 @@ impl DependencyFiles {
                 Ok(Some(blaze_scope::items_record::CurrentFile { view, text, surface }))
             }
             Ok(None) => Ok(None),
-            Err(_) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
+            Err(error) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                 file: index,
                 what: "reading cached dependency FileItems record from committed snapshot failed (engine_bodies.rs)",
+                why: crate::front_load::store_refusal(cas_key, error),
             }),
         }
     }
@@ -4605,12 +4633,14 @@ impl DependencyFiles {
             return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                 file: index,
                 what: "cached dependency FileItems entry was unavailable after insert (engine_bodies.rs)",
+                why: blaze_scope::items_record::OpenRefusal::Found,
             });
         };
         let Some(raw) = entry.file_items_bytes() else {
             return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                 file: index,
                 what: "cached dependency FileItems bytes missing after build (engine_bodies.rs)",
+                why: blaze_scope::items_record::OpenRefusal::Found,
             });
         };
         let view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(raw, bump))
@@ -5962,9 +5992,13 @@ impl<'f> BodiesStage<'f> {
             ReachFrom::MembersRecord => {
                 let refused = |unit: Option<Name>| EngineCheckError::ReadyRefused(ReadyRefused::Members { unit });
                 let Some(graph) = graph else { return Err(refused(None).into()) };
+                // No record, one of another form (made again, D160) or over another graph: the
+                // phase path walks the trees and writes it (`not_ready_edit`). A record of this
+                // form whose bytes do not read is a failure under every driver (rule 3).
                 let view = match self.open_members(cx, store, g)? {
                     Some(Ok(view)) if view.header.graph_out == graph.out => view,
-                    _ => return Err(refused(None).into()),
+                    None | Some(Ok(_)) | Some(Err(crate::engine_members_record::MembersRefused::Magic)) => return Err(refused(None).into()),
+                    Some(Err(why)) => return Err(EngineCheckError::ReadyRefused(ReadyRefused::MembersRecord(why)).into()),
                 };
                 Reach::of_members_shared(list, scoped, view, found, g).map_err(|unknown| refused(Some(unknown.unit)))?
             }
@@ -7586,6 +7620,7 @@ impl<'f> BodiesStage<'f> {
                     Err(error) => {
                         let cause = ScopeRefusal::Records { krate, at: member, error };
                         refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
                         if again.is_none() {
                             deferred_out.push(DeferredMemberOut::Refused { place, unit_val, why: rec::RefusedWhy::Unstood, reach });
                         }
@@ -7601,6 +7636,7 @@ impl<'f> BodiesStage<'f> {
                     }
                     Err(cause) => {
                         refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
                         if again.is_none() {
                             deferred_out.push(DeferredMemberOut::Refused { place, unit_val, why: rec::RefusedWhy::Unstood, reach });
                         }
@@ -7678,17 +7714,30 @@ impl<'f> BodiesStage<'f> {
                     crate::engine_member_rows::row_key(&crate::engine_member_rows::RowKey { unit: own_name, names: own, files: &file_heads, tool: handles.tool })
                 }
             };
-            let probed_raw = snapshot.get(row_key);
+            // The committed snapshot's own refusal: a fault of the machine's store, named with the
+            // member, never read as absent (rule 3); returned here, before the member's scope is
+            // made, so no snapshot error is held past this line (each later exit dropped it).
+            let probed_raw = match snapshot.get(row_key) {
+                Ok(got) => got,
+                Err(why) => {
+                    return Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                        reading: "member listing row (engine_member_rows.rs)",
+                        of: krate,
+                        key: row_key,
+                        why,
+                    }));
+                }
+            };
             // When `owed_files` is non-empty, `needs_scope` is already true and the Stage 2 worker
             // opens the stored row in parallel; decode here only when `owed_files` is empty so we
             // know whether `needs_scope` / `open_records` can be skipped cleanly.
             let (probed_open, probed_ok) = if owed_files.is_empty() {
-                match &probed_raw {
-                    Ok(Some(bytes)) => match crate::engine_member_rows::open(bytes, g) {
+                match probed_raw {
+                    Some(bytes) => match crate::engine_member_rows::open(bytes, g) {
                         Ok(row) => (Some(Ok(row)), true),
                         Err(err) => (Some(Err(err)), false),
                     },
-                    _ => (None, false),
+                    None => (None, false),
                 }
             } else {
                 (None, false)
@@ -7712,6 +7761,7 @@ impl<'f> BodiesStage<'f> {
                     Err(cause) => {
                         heads.truncate(heads_at);
                         refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
                         if again.is_none() {
                             deferred_out.push(DeferredMemberOut::Refused { place, unit_val, why: rec::RefusedWhy::Unstood, reach });
                         }
@@ -7805,10 +7855,7 @@ impl<'f> BodiesStage<'f> {
             };
             let stored_bytes = match refused {
                 Some(_) => None,
-                None => match probed_raw {
-                    Ok(stored) => stored,
-                    Err(why) => return Err(CliError::Text { what: crate::engine_head_notes::leak(g, format_args!("`{}`: its member listing row {row_key} does not read from the store's snapshot: {why:?} (engine_member_rows.rs)", list.root(member))) }),
-                },
+                None => probed_raw,
             };
             let all_outlined = !file_heads.iter().any(|head| matches!(head, crate::engine_member_rows::FileHead::NotOutlined));
             let open_records = refused.is_none() && (!owed_files.is_empty() || !probed_ok);
@@ -10582,10 +10629,9 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    return Ok::<_, core::convert::Infallible>(GroupFrontState::Error(leak(
-                        g,
-                        format_args!("reading StretchFront BSF1 record {key} from store snapshot failed: {err:?} (engine_bodies.rs)"),
-                    )));
+                    let what = leak(g, format_args!("reading StretchFront BSF1 record {key} from store snapshot failed: {err:?} (engine_bodies.rs)"));
+                    bstd::error::ignored(err, Ignore::GroupFrontWords);
+                    return Ok::<_, core::convert::Infallible>(GroupFrontState::Error(what));
                 }
             }
         }
@@ -10816,12 +10862,12 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         // A refused large allocation need not increase the peak, and an ordinary panic can
         // happen arbitrarily close to the limit. Read the typed refusal at its source.
         let frame_limit = |what: &'static str, heads: Option<&StretchStore<'_>>| {
-            let scratch_full = sc.take_exhaustion();
+            let scratch_full = sc.take_refusal().map(|full| full.used);
             let heads_full = heads.and_then(StretchStore::take_exhaustion);
             let freeze_full = freeze_exhausted.take();
             // A shared stretch has space left by its preceding bodies. No source cell
             // certifies that capacity. Only the body's private reservation starts empty.
-            match frame.take_exhaustion() {
+            match frame.take_refusal().map(|full| full.used) {
                 Some(used) => Some((used, frame.reserved(), what, Stands::OwedNextRequest)),
                 None => match heads_full {
                     Some((used, reserved)) => Some((used, reserved, what, Stands::OwedNextRequest)),
@@ -12629,6 +12675,46 @@ mod worker_frame_caps_tests {
             x
         }
 
+        /// Why one schedule stopped: the oracle's words, and the store's own error when a store
+        /// call is what failed, moved in whole (the store's errors are must-handle: never
+        /// dropped unread; a failing seed's panic prints it).
+        #[derive(Debug)]
+        struct Broke {
+            at: &'static str,
+            cause: Option<StoreCause>,
+        }
+
+        /// The store error that stopped a schedule, by the type its call returns.
+        #[derive(Debug)]
+        enum StoreCause {
+            Cli(crate::CliError),
+            Lent(blaze_cas::plain::LentError),
+            Snapshot(blaze_cas::plain::SnapshotError),
+        }
+
+        impl Broke {
+            fn oracle(at: &'static str) -> Broke {
+                Broke { at, cause: None }
+            }
+            fn cli(at: &'static str, e: crate::CliError) -> Broke {
+                Broke { at, cause: Some(StoreCause::Cli(e)) }
+            }
+            fn lent(at: &'static str, e: blaze_cas::plain::LentError) -> Broke {
+                Broke { at, cause: Some(StoreCause::Lent(e)) }
+            }
+            fn snapshot(at: &'static str, e: blaze_cas::plain::SnapshotError) -> Broke {
+                Broke { at, cause: Some(StoreCause::Snapshot(e)) }
+            }
+        }
+
+        /// A failure that carries no error of its own (a refused size conversion, a missing
+        /// simulated handle): the `?` of `.map_err(|_| "..")` on errors that are not must-handle.
+        impl From<&'static str> for Broke {
+            fn from(at: &'static str) -> Broke {
+                Broke::oracle(at)
+            }
+        }
+
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let ed = blaze_surface::Edition::E2021;
@@ -12671,7 +12757,7 @@ mod worker_frame_caps_tests {
             rec
         };
 
-        let run_schedule = |seed: u64, plant: DepFilesPlant| -> Result<(), &'static str> {
+        let run_schedule = |seed: u64, plant: DepFilesPlant| -> Result<(), Broke> {
             let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
             let durable = (seed % 2) == 0;
             let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
@@ -12682,9 +12768,9 @@ mod worker_frame_caps_tests {
             let mut boot = 1u64;
             let mut nonce = seed.wrapping_mul(100);
 
-            let open_store = |boot_id: u64, n: u64| -> Result<_, &'static str> {
-                let home = Home::of(&cx, &io.need_fs().map_err(|_| "fs")?, Some("/h")).map_err(|_| "home")?;
-                let lent = home.open_store(&settings, Facts { boot: Some(boot_id), nonce: n }, alloc).map_err(|_| "open_store")?;
+            let open_store = |boot_id: u64, n: u64| -> Result<_, Broke> {
+                let home = Home::of(&cx, &io.need_fs().map_err(|_| "fs")?, Some("/h")).map_err(|e| Broke::cli("home", e))?;
+                let lent = home.open_store(&settings, Facts { boot: Some(boot_id), nonce: n }, alloc).map_err(|e| Broke::cli("open_store", e))?;
                 if durable {
                     lent.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
                 }
@@ -12695,9 +12781,9 @@ mod worker_frame_caps_tests {
             nonce += 1;
             let lent0 = open_store(boot, nonce)?;
             let mut store0 = CommandStore::new(&cx, &lent0, false, 0, None, io.need_clock().map_err(|_| "clock")?, &err, alloc)
-                .map_err(|_| "store0")?;
-            store0.put(&cx, fixtures[2].key, &conflict_record).map_err(|_| "put conflict seed")?;
-            let snap0 = store0.commit_for_body_reads().map_err(|_| "commit0")?;
+                .map_err(|e| Broke::cli("store0", e))?;
+            store0.put(&cx, fixtures[2].key, &conflict_record).map_err(|e| Broke::cli("put conflict seed", e))?;
+            let snap0 = store0.commit_for_body_reads().map_err(|e| Broke::cli("commit0", e))?;
 
             let frame = Frame::new(bstd::mem::Tag::Other).map_err(|_| "frame")?;
             let erased = blaze_own::Erased::new(&frame);
@@ -12758,52 +12844,52 @@ mod worker_frame_caps_tests {
                                 match w.expect {
                                     WorkerExpect::Match => {
                                         if file.surface != f.surface || file.view.file() != f.digest || file.view.len() != f.items_len {
-                                            return Err("matching lookup returned wrong file items");
+                                            return Err(Broke::oracle("matching lookup returned wrong file items"));
                                         }
                                     }
                                     WorkerExpect::MismatchRace { .. } => {
                                         // A slot hit for a mismatched caller MUST fail with FileItemsSurfaceConflict!
-                                        return Err("mismatched lookup hit published slot without returning FileItemsSurfaceConflict");
+                                        return Err(Broke::oracle("mismatched lookup hit published slot without returning FileItemsSurfaceConflict"));
                                     }
                                     WorkerExpect::MismatchOnly { .. } => {
-                                        return Err("mismatched-only slot must never be cached in slab or CAS");
+                                        return Err(Broke::oracle("mismatched-only slot must never be cached in slab or CAS"));
                                     }
                                     WorkerExpect::CasConflict => {
-                                        return Err("conflicting CAS entry must not succeed");
+                                        return Err(Broke::oracle("conflicting CAS entry must not succeed"));
                                     }
                                 }
                                 remaining -= 1;
                             }
                             Ok(None) => {
                                 if w.expect == WorkerExpect::CasConflict {
-                                    return Err("conflicting CAS entry silently fell back as a miss");
+                                    return Err(Broke::oracle("conflicting CAS entry silently fell back as a miss"));
                                 }
                                 w.state = WorkerState::ColdMiss;
                             }
                             Err(ItemsRecordError::FileItemsSurfaceConflict { file, expected, found }) => {
                                 if file != f.index || expected != expected_surface {
-                                    return Err("FileItemsSurfaceConflict reported wrong file or expected surface");
+                                    return Err(Broke::oracle("FileItemsSurfaceConflict reported wrong file or expected surface"));
                                 }
                                 match w.expect {
                                     WorkerExpect::MismatchRace { .. } => {
                                         if found != f.surface {
-                                            return Err("mismatched race conflict reported wrong found surface");
+                                            return Err(Broke::oracle("mismatched race conflict reported wrong found surface"));
                                         }
                                         w.saw_conflict = true;
                                     }
                                     WorkerExpect::CasConflict => {
                                         if found != bogus_surface {
-                                            return Err("CAS conflict reported wrong found surface");
+                                            return Err(Broke::oracle("CAS conflict reported wrong found surface"));
                                         }
                                         w.saw_conflict = true;
                                     }
                                     WorkerExpect::Match | WorkerExpect::MismatchOnly { .. } => {
-                                        return Err("unexpected FileItemsSurfaceConflict on non-conflicting worker");
+                                        return Err(Broke::oracle("unexpected FileItemsSurfaceConflict on non-conflicting worker"));
                                     }
                                 }
                                 remaining -= 1;
                             }
-                            Err(_) => return Err("unexpected ItemsRecordError in lookup_slab_or_cas"),
+                            Err(_) => return Err(Broke::oracle("unexpected ItemsRecordError in lookup_slab_or_cas")),
                         }
                     }
                     WorkerState::ColdMiss => {
@@ -12816,22 +12902,22 @@ mod worker_frame_caps_tests {
                         match deps1.publish_cold_entry(&snap0, f.text, expected_surface, built, bump) {
                             Ok(file) => {
                                 if file.surface != f.surface || file.view.file() != f.digest || file.view.len() != f.items_len {
-                                    return Err("published/uncached cold outline returned wrong file items");
+                                    return Err(Broke::oracle("published/uncached cold outline returned wrong file items"));
                                 }
                                 if w.expect == WorkerExpect::CasConflict {
-                                    return Err("conflicting CAS entry must never reach publish_cold_entry");
+                                    return Err(Broke::oracle("conflicting CAS entry must never reach publish_cold_entry"));
                                 }
                             }
                             Err(ItemsRecordError::FileItemsSurfaceConflict { file, expected, found }) => {
                                 if file != f.index || expected != expected_surface || found != f.surface {
-                                    return Err("publish conflict reported wrong metadata");
+                                    return Err(Broke::oracle("publish conflict reported wrong metadata"));
                                 }
                                 if !matches!(w.expect, WorkerExpect::MismatchRace { .. }) {
-                                    return Err("unexpected FileItemsSurfaceConflict during publish");
+                                    return Err(Broke::oracle("unexpected FileItemsSurfaceConflict during publish"));
                                 }
                                 w.saw_conflict = true;
                             }
-                            Err(_) => return Err("unexpected error in publish_cold_entry"),
+                            Err(_) => return Err(Broke::oracle("unexpected error in publish_cold_entry")),
                         }
                         remaining -= 1;
                     }
@@ -12844,22 +12930,22 @@ mod worker_frame_caps_tests {
             match deps1.get_or_outline(&snap0, fixtures[0].world_at, fixtures[0].index, fixtures[0].text, Some(fixtures[0].digest), bogus_surface, ed, fixtures[0].pin, bump) {
                 Err(ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found })
                     if expected == bogus_surface && found == fixtures[0].surface => {}
-                _ => return Err("published slot failed to reject mismatched expected_surface"),
+                _ => return Err(Broke::oracle("published slot failed to reject mismatched expected_surface")),
             }
 
             // Persist Phase 1 and commit durably to disk (`lent0.commit()`).
             let mut member_rows: Option<Vec<Key, blaze_own::Alloc<'static>>> = None;
-            deps1.persist(&cx, &mut store0, &mut member_rows, heap).map_err(|_| "persist phase 1")?;
+            deps1.persist(&cx, &mut store0, &mut member_rows, heap).map_err(|e| Broke::cli("persist phase 1", e))?;
             if member_rows.as_ref().map_or(0, Vec::len) != 1 || member_rows.as_ref().and_then(|v| v.first().copied()) != Some(fixtures[3].key) {
-                return Err("member_rows did not pin exclusively fixture 3 (mismatched-only fixture 1 leaked?)");
+                return Err(Broke::oracle("member_rows did not pin exclusively fixture 3 (mismatched-only fixture 1 leaked?)"));
             }
-            lent0.commit().map_err(|_| "durable commit phase 1")?;
-            let snap1 = store0.commit_for_body_reads().map_err(|_| "commit1")?;
+            lent0.commit().map_err(|e| Broke::lent("durable commit phase 1", e))?;
+            let snap1 = store0.commit_for_body_reads().map_err(|e| Broke::cli("commit1", e))?;
 
             // Oracle Check 1: committed fixtures (0, 3) exist in CAS; mismatched-only fixture (1)
             // MUST NOT exist in CAS; conflicting fixture (2) still fails loudly.
-            if snap1.get(fixtures[1].key).map_err(|_| "snap1 get mismatch")?.is_some() {
-                return Err("mismatched-only file was wrongly persisted to CAS");
+            if snap1.get(fixtures[1].key).map_err(|e| Broke::snapshot("snap1 get mismatch", e))?.is_some() {
+                return Err(Broke::oracle("mismatched-only file was wrongly persisted to CAS"));
             }
             let deps_warm = DependencyFiles::with_plant(heap, plant);
             for idx in [0usize, 3] {
@@ -12868,43 +12954,47 @@ mod worker_frame_caps_tests {
                     .get_or_outline(&snap1, f.world_at, f.index, f.text, Some(f.digest), f.surface, ed, f.pin, bump)
                     .map_err(|_| "warm zero-copy hit failed")?;
                 if got.surface != f.surface || got.view.file() != f.digest || got.view.len() != f.items_len {
-                    return Err("warm zero-copy hit mismatched oracle");
+                    return Err(Broke::oracle("warm zero-copy hit mismatched oracle"));
                 }
             }
             // Idempotent re-persist of Snapshot-backed entries must never trigger TwoValues.
             let mut warm_rows: Option<Vec<Key, blaze_own::Alloc<'static>>> = None;
-            deps_warm.persist(&cx, &mut store0, &mut warm_rows, heap).map_err(|_| "warm re-persist")?;
+            deps_warm.persist(&cx, &mut store0, &mut warm_rows, heap).map_err(|e| Broke::cli("warm re-persist", e))?;
             drop(snap1);
             drop(snap0);
 
             // Phase 2: race fixture 4 (`F_FAULT_PHASE`), persist it, and inject a durable sync
             // failure + power cut (even seeds) or uncommitted process death (odd seeds).
-            let snap_pre_fault = store0.commit_for_body_reads().map_err(|_| "commit pre-fault")?;
+            let snap_pre_fault = store0.commit_for_body_reads().map_err(|e| Broke::cli("commit pre-fault", e))?;
             let deps_fault = DependencyFiles::with_plant(heap, plant);
             let f4 = fixtures[4];
             let m0 = deps_fault.lookup_slab_or_cas(&snap_pre_fault, f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin).map_err(|_| "f4 lookup 0")?;
             let m1 = deps_fault.lookup_slab_or_cas(&snap_pre_fault, f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin).map_err(|_| "f4 lookup 1")?;
             if m0.is_some() || m1.is_some() {
-                return Err("f4 should be cold before fault phase");
+                return Err(Broke::oracle("f4 should be cold before fault phase"));
             }
             let o0 = deps_fault.outline_cold_entry(f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin, bump).map_err(|_| "f4 outline 0")?;
             let o1 = deps_fault.outline_cold_entry(f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin, bump).map_err(|_| "f4 outline 1")?;
             let _ = deps_fault.publish_cold_entry(&snap_pre_fault, f4.text, f4.surface, o1, bump).map_err(|_| "f4 publish 1")?;
             let _ = deps_fault.publish_cold_entry(&snap_pre_fault, f4.text, f4.surface, o0, bump).map_err(|_| "f4 publish 0")?;
             let mut fault_rows: Option<Vec<Key, blaze_own::Alloc<'static>>> = None;
-            deps_fault.persist(&cx, &mut store0, &mut fault_rows, heap).map_err(|_| "persist f4")?;
+            deps_fault.persist(&cx, &mut store0, &mut fault_rows, heap).map_err(|e| Broke::cli("persist f4", e))?;
             drop(snap_pre_fault);
 
             if durable {
                 let fail_dir = blaze_core::FileName::new("h").ok_or("fail_dir")?;
                 io.with_sim(|sim| sim.fail_syncs(fail_dir));
-                if lent0.commit().is_ok() {
-                    return Err("durable commit under fail_syncs unexpectedly succeeded");
+                // A failed sync is the plain store's own error (`LentError::Store`); any other
+                // refusal is not the fault this phase plants.
+                match lent0.commit() {
+                    Ok(_) => return Err(Broke::oracle("durable commit under fail_syncs unexpectedly succeeded")),
+                    Err(blaze_cas::plain::LentError::Store { .. }) => {}
+                    Err(other) => return Err(Broke::lent("durable commit under fail_syncs refused for another reason than the store's", other)),
                 }
                 drop(store0);
                 drop(lent0);
                 if !io.crash() {
-                    return Err("io.crash failed");
+                    return Err(Broke::oracle("io.crash failed"));
                 }
                 boot += 1;
             } else {
@@ -12918,14 +13008,14 @@ mod worker_frame_caps_tests {
             nonce += 1;
             let lent_rec = open_store(boot, nonce)?;
             let mut store_rec = CommandStore::new(&cx, &lent_rec, false, 0, None, io.need_clock().map_err(|_| "clock rec")?, &err, alloc)
-                .map_err(|_| "store_rec")?;
-            let snap_rec = store_rec.commit_for_body_reads().map_err(|_| "snap_rec")?;
+                .map_err(|e| Broke::cli("store_rec", e))?;
+            let snap_rec = store_rec.commit_for_body_reads().map_err(|e| Broke::cli("snap_rec", e))?;
 
             // Oracle Check 2: committed fixtures (0, 3) MUST survive crash intact and serve
             // zero-copy `CachedDepData::Snapshot` hits; fixture 1 MUST still be absent; fixture 2
             // MUST still fail loudly with `FileItemsSurfaceConflict`.
-            if snap_rec.get(fixtures[1].key).map_err(|_| "snap_rec get f1")?.is_some() {
-                return Err("post-crash CAS unexpectedly contains mismatched-only fixture 1");
+            if snap_rec.get(fixtures[1].key).map_err(|e| Broke::snapshot("snap_rec get f1", e))?.is_some() {
+                return Err(Broke::oracle("post-crash CAS unexpectedly contains mismatched-only fixture 1"));
             }
             let deps_rec = DependencyFiles::with_plant(heap, plant);
             for idx in [0usize, 3] {
@@ -12934,7 +13024,7 @@ mod worker_frame_caps_tests {
                     .get_or_outline(&snap_rec, f.world_at, f.index, f.text, Some(f.digest), f.surface, ed, f.pin, bump)
                     .map_err(|_| "post-crash committed fixture failed to open")?;
                 if got.surface != f.surface || got.view.file() != f.digest || got.view.len() != f.items_len {
-                    return Err("post-crash committed fixture corrupted");
+                    return Err(Broke::oracle("post-crash committed fixture corrupted"));
                 }
             }
             let snap_hits = deps_rec
@@ -12947,12 +13037,12 @@ mod worker_frame_caps_tests {
                         .count()
                 });
             if snap_hits != 2 {
-                return Err("post-crash committed fixtures did not reuse zero-copy Snapshot slots");
+                return Err(Broke::oracle("post-crash committed fixtures did not reuse zero-copy Snapshot slots"));
             }
             match deps_rec.get_or_outline(&snap_rec, fixtures[2].world_at, fixtures[2].index, fixtures[2].text, Some(fixtures[2].digest), fixtures[2].surface, ed, fixtures[2].pin, bump) {
                 Err(ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found })
                     if expected == fixtures[2].surface && found == bogus_surface => {}
-                _ => return Err("post-crash conflicting CAS entry did not return FileItemsSurfaceConflict"),
+                _ => return Err(Broke::oracle("post-crash conflicting CAS entry did not return FileItemsSurfaceConflict")),
             }
 
             // Fixture 4 (from the failed-sync / uncommitted crash phase) must recover cleanly
@@ -12961,26 +13051,26 @@ mod worker_frame_caps_tests {
                 .get_or_outline(&snap_rec, f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin, bump)
                 .map_err(|_| "post-crash f4 recovery failed")?;
             if got4.surface != f4.surface || got4.view.file() != f4.digest || got4.view.len() != f4.items_len {
-                return Err("post-crash f4 recovery mismatched oracle");
+                return Err(Broke::oracle("post-crash f4 recovery mismatched oracle"));
             }
             let mut rec_rows: Option<Vec<Key, blaze_own::Alloc<'static>>> = None;
-            deps_rec.persist(&cx, &mut store_rec, &mut rec_rows, heap).map_err(|_| "post-crash persist f4")?;
+            deps_rec.persist(&cx, &mut store_rec, &mut rec_rows, heap).map_err(|e| Broke::cli("post-crash persist f4", e))?;
             drop(snap_rec);
-            lent_rec.commit().map_err(|_| "durable commit final")?;
-            let snap_final = store_rec.commit_for_body_reads().map_err(|_| "commit final")?;
+            lent_rec.commit().map_err(|e| Broke::lent("durable commit final", e))?;
+            let snap_final = store_rec.commit_for_body_reads().map_err(|e| Broke::cli("commit final", e))?;
             let deps_final = DependencyFiles::with_plant(heap, plant);
             let final4 = deps_final
                 .get_or_outline(&snap_final, f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin, bump)
                 .map_err(|_| "final zero-copy f4 hit failed")?;
             if final4.surface != f4.surface || final4.view.len() != f4.items_len {
-                return Err("final zero-copy f4 mismatched oracle");
+                return Err(Broke::oracle("final zero-copy f4 mismatched oracle"));
             }
             Ok(())
         };
 
         for seed in 1..=24u64 {
             run_schedule(seed, DepFilesPlant::None)
-                .unwrap_or_else(|why| panic!("DST invariant violated on seed {seed}: {why}"));
+                .unwrap_or_else(|why| panic!("DST invariant violated on seed {seed}: {why:?}"));
         }
 
         // Planted-bug controls (Rules 23, 43): every planted bug MUST be caught by the oracle.

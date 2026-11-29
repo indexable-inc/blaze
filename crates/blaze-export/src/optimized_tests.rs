@@ -41,7 +41,7 @@ fn func(name: &str) -> Target {
 
 /// A sealed, encoded `bzcode01` record (as tests.rs builds them).
 fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut r = CodeRecord::new_in(alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -78,7 +78,7 @@ impl Declares for BySpace {
 
 /// `v1`'s record in `bzcode03`, encoded.
 fn v2(v1: &[u8]) -> AVec<'static, u8> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut out = Vec::new_in(alloc);
     v1_to_v2(CodeView::read(v1).unwrap(), &BySpace, &mut out, alloc).unwrap();
     out
@@ -88,7 +88,7 @@ fn v2(v1: &[u8]) -> AVec<'static, u8> {
 fn sealed(e: Emitted<'static>) -> AVec<'static, u8> {
     let mut e = e;
     declare(&mut e, &BySpace).unwrap();
-    let mut out = Vec::new_in(Alloc::global());
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
     encode(&seal(e).unwrap(), &mut out);
     out
 }
@@ -102,12 +102,12 @@ fn code_of(e: &mut Emitted<'_>, code: &[u32]) {
 /// Exports `v1` records both ways: today's `export`, and `export_optimized` over the same records
 /// converted. Returns (today's bytes, the optimized path's bytes).
 fn both(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> (AVec<'static, u8>, AVec<'static, u8>) {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut v1s: AVec<'_, Function<'_>> = Vec::new_in(alloc);
     for &(name, bytes) in named {
         v1s.push(Function { symbol: sym(name), record: CodeView::read(bytes).unwrap(), tier: Tier::Fast });
     }
-    let program = ProgramIn { name: "tiny", functions: &v1s, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile: None, natives: None, exports: &[], inits: &[], symbol_names: &[], producer: None };
+    let program = ProgramIn { name: "tiny", functions: &v1s, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile: None, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[], producer: None };
     let mut today = Vec::new_in(alloc);
     export(&program, platform, &mut today, alloc).unwrap();
     let mut converted: AVec<'_, AVec<'static, u8>> = Vec::new_in(alloc);
@@ -173,7 +173,7 @@ fn optimized_equals_export_for_converted_records() {
 /// `optimized: main calls second by bl, exit by bl to its stub at <S>, which reads the GOT word at <G>; 1 bind`.
 #[test]
 fn branch_calls_are_direct_and_c_names_get_one_stub() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut m = Emitted::new_in(alloc);
     code_of(&mut m, &[STP, MOV_FP, BL_0, BL_0, LDP, RET]);
     m.targets.push(func("second"));
@@ -224,7 +224,7 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
 /// `optimized: the poll is two nops and its page is not bound (0 imports)`.
 #[test]
 fn polls_are_removed_and_their_page_is_not_bound() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut m = Emitted::new_in(alloc);
     code_of(&mut m, &[MOV_W0_42, ADRP_X16, LDR_XZR_X16, RET]);
     m.targets.push(Target { space: Space::Outside, symbol: sym("blaze_poll_page") });
@@ -299,6 +299,7 @@ fn optimized_equals_export_with_rust_tls() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
         producer: None,
     };
@@ -342,7 +343,7 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     const MOV_W0_1: u32 = 0x5280_0020;
     const MOV_W0_2: u32 = 0x5280_0040;
     const MOV_W0_3: u32 = 0x5280_0060;
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
 
     // `main` (cold entry) calls `hot_a` and `cold_err`.
     let mut main_e = Emitted::new_in(alloc);

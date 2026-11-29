@@ -301,7 +301,7 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
     }
 
     // Every walked root checked over one set of records.
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(alloc);
     let mut records = Records {
         names,
         keys: &mut front.keys,

@@ -14,7 +14,7 @@
 //! blob fails `a_text_file_whose_blob_has_crlf_is_compared_raw`; never converting fails
 //! `a_crlf_text_file_whose_blob_is_lf_is_clean`.
 
-use blaze_git_fetch::{Kind, Oid, sha1::sha1};
+use blaze_git_fetch::{Kind, Oid};
 use blaze_own::{AString, AVec, Alloc, Vec};
 
 use crate::git::{FileKind, FileStat, GitFiles, Refused};
@@ -85,7 +85,7 @@ impl<'a> Served<'a> {
         index.extend_from_slice(&((root_line.len() + TREE.0.len()) as u32).to_be_bytes());
         index.extend_from_slice(root_line);
         index.extend_from_slice(&TREE.0);
-        let sum = sha1(&index);
+        let sum = blaze_sha1::digest(&index);
         index.extend_from_slice(&sum);
         Served { index, nodes }
     }

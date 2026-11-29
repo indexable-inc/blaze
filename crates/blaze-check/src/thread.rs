@@ -4,17 +4,16 @@
 //! first. [`thread_local!`](crate::thread_local) gives each model thread its own value, dropped
 //! when it ends. Outside a model each is `std`'s.
 
-use std::{
+use core::{
     any::Any,
     cell::{Cell, RefCell},
     error::Error,
-    fmt, io,
+    fmt,
     num::NonZero,
     panic::Location,
-    rc::Rc,
-    sync::Arc,
     time::Duration,
 };
+use std::{io, rc::Rc, sync::Arc};
 
 pub use std::thread::{Result, panicking};
 
@@ -269,7 +268,7 @@ impl<T: 'static> LocalKey<T> {
 
     /// The running model thread's value, made on its first use.
     fn local(&'static self) -> Local<T> {
-        let key = std::ptr::from_ref(self).addr();
+        let key = core::ptr::from_ref(self).addr();
         let found = rt::with(|rt| {
             let th = &rt.threads[rt.current()];
             if th.dropping_locals {
@@ -312,7 +311,7 @@ impl<T: 'static> LocalKey<T> {
         }
     }
 
-    pub fn try_with<F, R>(&'static self, f: F) -> std::result::Result<R, AccessError>
+    pub fn try_with<F, R>(&'static self, f: F) -> core::result::Result<R, AccessError>
     where
         F: FnOnce(&T) -> R,
     {

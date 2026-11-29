@@ -500,6 +500,21 @@ impl core::fmt::Display for RustflagsTold<'_, '_> {
     }
 }
 
+/// Why graph.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A later source record that could not be mapped, after the first was kept ([`Mapped`]).
+    AfterFirstUnmapped,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterFirstUnmapped => "after-first-unmapped: the first source record the store could not map is the task's error, returned once the graph is resolved; a later one comes after the task is already refused",
+        }
+    }
+}
+
 /// The records of the `Fetch` jobs the task was handed, mapped from `<home>/.blaze/v2/sources/` once a
 /// command and read in place (never read whole).
 struct Mapped<'s, 'f> {
@@ -529,8 +544,12 @@ impl Records<'static> for Mapped<'_, '_> {
                 self.mapped.insert_shift(at, (key, bytes));
                 Some(bytes)
             }
+            // The first unmapped record is kept; a later one ends by name.
             Err(error) => {
-                self.error.get_or_insert(error);
+                match *self.error {
+                    None => *self.error = Some(error),
+                    Some(_) => bstd::error::ignored(error, Ignore::AfterFirstUnmapped),
+                }
                 None
             }
         }
@@ -659,7 +678,7 @@ fn hand_graph(record: &mut Made<'_>, bytes: AVec<'_, u8>) -> Result<(), CliError
     let Ok(bytes) = bytes.into_global() else {
         return Err(CliError::Text { what: "the dependency graph's record was not made on the heap, so it cannot be handed whole to its task's record (graph.rs `hand_graph`)" });
     };
-    record.hand(bytes)
+    Ok(record.hand(bytes)?)
 }
 
 #[cfg(test)]
@@ -693,7 +712,11 @@ mod tests {
         assert_eq!(grew, 0, "the task's frame grew by the graph's record");
         let other = blaze_own::Erased::new(Global);
         let mut refused = crate::work::Made::new_in(name, &frame);
-        assert!(super::hand_graph(&mut refused, blaze_own::Vec::from_slice_in(&bytes[..16], other.handle())).is_err(), "bytes over another allocator were taken");
+        match super::hand_graph(&mut refused, blaze_own::Vec::from_slice_in(&bytes[..16], other.handle())) {
+            Err(crate::CliError::Text { .. }) => {}
+            Err(other) => panic!("bytes over another allocator were refused otherwise: {other}"),
+            Ok(()) => panic!("bytes over another allocator were taken"),
+        }
         assert!(refused.payload_bytes().unwrap().is_empty(), "a refused hand holds no payload");
         println!("graph record handed: {} bytes, frame grew by {grew}", made.payload_bytes().unwrap().len());
         // A released payload is refused, never read as empty bytes (rule 76).

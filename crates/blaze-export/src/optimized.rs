@@ -53,7 +53,7 @@
 //! records) into this path, and the bytes it writes for them are equal to `export`'s (the test
 //! `optimized_equals_export_for_converted_records`).
 
-use blaze_code::a64::{ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, write32};
+use blaze_code::a64::{ADRP, B_OR_BL, BLR, BR_X16, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, write32};
 use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
 use blaze_code::record::{CodeRecord, CodeView, OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
@@ -75,8 +75,6 @@ use crate::{elf, macho};
 
 const FOLD_DOMAIN: &str = "blaze-export fold bzcode02 1";
 
-/// `b`/`bl`: bits 30..26 fixed, bit 31 the link.
-const B_OR_BL: (u32, u32) = (0x7C00_0000, 0x1400_0000);
 /// A poll's `adrp x16`.
 const ADRP_X16_FORM: (u32, u32) = (0x9F00_001F, 0x9000_0010);
 /// A poll's `ldr xzr, [x16, #imm]`.
@@ -84,7 +82,6 @@ const LDR_XZR_X16_FORM: (u32, u32) = (0xFFC0_03FF, 0xF940_021F);
 /// A stub: `adrp x16, word@PAGE; ldr x16, [x16, word@PAGEOFF]; br x16`.
 const STUB_ADRP_X16: u32 = 0x9000_0010;
 const STUB_LDR_X16: u32 = 0xF940_0210;
-const STUB_BR_X16: u32 = 0xD61F_0200;
 /// A stub's bytes, its last word padding to 16.
 const STUB_LEN: u64 = 16;
 /// No stub for this import.
@@ -336,7 +333,7 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
         Platform::LinuxArm64 => (elf::plan(), elf::TLS_ROOT_OFFSET | blaze_code::tls::ROOT_OWN),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
-    let init_plan = InitPlan { tls_init_fn: start.tls_init, statics: &[], native_tail_len: 0 };
+    let init_plan = InitPlan { tls_init_fn: start.tls_init, bootstrap_init_fn: None, statics: &[], native_tail_len: 0 };
     let rows = rows_of(&members, alloc);
     let unwinds = unwinds(&members, &rows, alloc)?;
     let room = eh_room_rows(&unwinds, program.personality, platform, alloc)?;
@@ -618,7 +615,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
         }
         pad_to(&mut text, plan.text_at, STUB_LEN);
         stub_at[k] = plan.text_at + text.len() as u64;
-        for inst in [STUB_ADRP_X16, STUB_LDR_X16, STUB_BR_X16, NOP] {
+        for inst in [STUB_ADRP_X16, STUB_LDR_X16, BR_X16, NOP] {
             text.extend_from_slice(&inst.to_le_bytes());
         }
     }

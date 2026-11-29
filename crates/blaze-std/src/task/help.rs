@@ -60,8 +60,8 @@
 //! Checked by blaze-check under `cfg(blaze_check)` (the `model_help_*` tests below), over the
 //! real [`drive`], [`take`], [`Depth`] and `Claim`.
 
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     cell::Cell,
     fmt,
     sync::atomic::{AtomicU64, Ordering},
@@ -612,8 +612,7 @@ impl<T, A: Allocator> fmt::Debug for Batch<'_, '_, T, A> {
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
     use super::{Depth, HelpPlant, Helped, Joining, drive};
-    use crate::task::Global;
-    use blaze_own::Vec;
+    use blaze_own::{Vec, testing::TestHeap};
 
     /// Prints `test task::help::tests::the_depth_cap_refuses_the_frame_past_it ... ok`.
     #[test]
@@ -628,9 +627,9 @@ mod tests {
 
     /// Tasks nobody else runs: `help` runs the last unstarted one unless the cap is reached.
     struct Alone {
-        open: Vec<u32, Global>,
-        ran: Vec<bool, Global>,
-        delivered: Vec<u32, Global>,
+        open: Vec<u32, TestHeap>,
+        ran: Vec<bool, TestHeap>,
+        delivered: Vec<u32, TestHeap>,
         depth: Depth,
         cap: u32,
         parks: u32,
@@ -639,13 +638,13 @@ mod tests {
 
     impl Alone {
         fn new(tasks: u32, cap: u32) -> Alone {
-            let mut open = Vec::new_in(Global);
-            let mut ran = Vec::new_in(Global);
+            let mut open = Vec::new_in(TestHeap);
+            let mut ran = Vec::new_in(TestHeap);
             for index in 0..tasks {
                 open.push(index);
                 ran.push(false);
             }
-            Alone { open, ran, delivered: Vec::new_in(Global), depth: Depth::new(), cap, parks: 0, helped: 0 }
+            Alone { open, ran, delivered: Vec::new_in(TestHeap), depth: Depth::new(), cap, parks: 0, helped: 0 }
         }
     }
 
@@ -735,15 +734,12 @@ mod model {
         sync::atomic::{AtomicU32, AtomicU64, Ordering},
         thread,
     };
-    use blaze_own::{Arc, Vec};
+    use blaze_own::{Arc, Vec, testing::TestHeap};
 
     use super::{Depth, HelpPlant, Helped, Joining, drive, take};
     use crate::{
         rt::catch_unwind,
-        task::{
-            Global,
-            claim::{Claim, ClaimPlant, Start},
-        },
+        task::claim::{Claim, ClaimPlant, Start},
     };
 
     const TASKS: usize = 2;
@@ -765,9 +761,9 @@ mod model {
     }
 
     struct Sim {
-        world: Arc<World, Global>,
-        open: Vec<u32, Global>,
-        delivered: Vec<u32, Global>,
+        world: Arc<World, TestHeap>,
+        open: Vec<u32, TestHeap>,
+        delivered: Vec<u32, TestHeap>,
         /// The helper looks from the newest task down; each position once.
         next: usize,
         depth: Depth,
@@ -832,7 +828,7 @@ mod model {
     /// The batch joined beside one worker: how many tasks the joiner ran as a helper.
     fn batch(plant: HelpPlant, cap: u32) -> u32 {
         let claim = || Claim::new(Start::Open, ClaimPlant::None);
-        let world = Arc::new_in(World { claims: [claim(), claim()], ran: [AtomicU32::new(0), AtomicU32::new(0)], ended: AtomicU64::new(0) }, Global);
+        let world = Arc::new_in(World { claims: [claim(), claim()], ran: [AtomicU32::new(0), AtomicU32::new(0)], ended: AtomicU64::new(0) }, TestHeap);
         let joiner = thread::current();
         let worker = {
             let world = Arc::clone(&world);
@@ -846,11 +842,11 @@ mod model {
                 }
             })
         };
-        let mut open = Vec::new_in(Global);
+        let mut open = Vec::new_in(TestHeap);
         for index in 0..TASKS {
             open.push(u32::try_from(index).expect("two tasks"));
         }
-        let mut sim = Sim { world: Arc::clone(&world), open, delivered: Vec::new_in(Global), next: TASKS, depth: Depth::new(), cap, helped: 0, plant };
+        let mut sim = Sim { world: Arc::clone(&world), open, delivered: Vec::new_in(TestHeap), next: TASKS, depth: Depth::new(), cap, helped: 0, plant };
         drive(&mut sim, plant);
         worker.join().expect("the worker ends");
         for at in 0..TASKS {

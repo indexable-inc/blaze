@@ -17,6 +17,22 @@ use std::alloc::Global;
 
 use super::{Facts, PlaceError, PlacePlant, PlainPlace, StoreAlloc, after_answer, config, open, test_cx};
 
+/// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum TestIgnore {
+    /// The test made the refusal to read its printed line: the line is asserted and printed,
+    /// and the refusal has no other use.
+    LineAsserted,
+}
+
+impl bstd::error::Why for TestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            TestIgnore::LineAsserted => "line-asserted: the test built the refusal to assert its printed line, which it did; the refusal has no other use",
+        }
+    }
+}
+
 fn key(n: u32) -> Key {
     Key(ContentId::of("plain place test key", &n.to_le_bytes()))
 }
@@ -129,7 +145,9 @@ fn a_refused_put_names_its_record_and_where_the_two_differ() {
     let says = |refused: LentError, kept: Option<&[u8]>, side: &str, go_on: &str| {
         let mut clash = Clash::of(kept, &other);
         labelled(&mut clash);
-        let line = crate::store::StoreFailure::TwoValues { key: key(1), lent: refused, clash }.to_string();
+        let failure = crate::store::StoreFailure::TwoValues { key: key(1), lent: refused, clash };
+        let line = failure.to_string();
+        bstd::error::ignored(failure, TestIgnore::LineAsserted);
         for words in [
             std::format!("two values under one key {}: the record of {name} (crate hello_world) made now ({} bytes)", key(1), other.len()),
             std::format!("differs from the one the store holds ({} bytes, {side}), first at byte {at}", held.len()),

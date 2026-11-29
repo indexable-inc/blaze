@@ -21,8 +21,8 @@
 //! hashbrown's layout) and std's SipHash map, each building the codes and values too. Against
 //! blaze-hash's map: not yet measured.
 
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     any::type_name,
     hash::{BuildHasher, Hash},
     marker::PhantomData,

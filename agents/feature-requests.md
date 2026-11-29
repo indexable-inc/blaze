@@ -122,12 +122,205 @@ Format for new entries:
 - **Friction / Bug**: blaze-sql's test did `include_str!("../../../blaze-profile/sql/views.sql")`, so a crate's tests depended on another crate's files with no dependency edge to say so; the graph showed blaze-profile with no users while one existed. The smoke harness diagnosed a failed step with `blaze debug sql`, a command the CLI no longer has, so its diagnosis always failed; blaze-script's list of expected commands still names `debug sql` and `daemon`.
 - **Request**: A lint refuses `include_str!`/`include_bytes!` of a path outside the crate's own directory; a script's `blaze` subcommands are checked against blaze-cli's one command table at build time.
 
+### 2026-11-27 — An unknown `blaze::` attribute gets no advice since the old front end went
+
+- **Area**: `crates/blaze-surface/src/tool_attrs.rs` (`classify`, `KNOWN`), `crates/blaze-scope/src/task/lower.rs` (makes `blaze::` inert via `TOOLS`), `crates/blaze-ladder/src/front2`
+- **Kind**: `diagnostic` + `strictness/lint`
+- **Friction / Bug**: The old ladder front (`BlazeAttrs`, deleted 2026-11-27 with `run::findings`) gave `#[blaze::noaloc]` an advice finding `RefusalRule::UnknownBlazeAttribute` ("not an attribute this build of blaze knows; the nearest known is `blaze::noalloc`") and counted known-but-unchecked uses (`3 blaze:: attributes of 2 kinds are recorded but not checked`). Nothing calls `tool_attrs::classify` now outside blaze-surface's own tests: every `blaze::` path is inert, a typo included, so `#[blaze::noaloc]` silently checks nothing.
+- **Request**: The front end that reads attributes (blaze-scope's lowering or front2's heads) classifies each `blaze::` attribute once with `tool_attrs::classify`, files the unknown ones as the advice finding with the nearest known name, and `blaze check` prints the unchecked-count note; port the deleted test `blaze_attributes_are_inert_and_unknown_ones_advice` (blaze-ladder src/tests.rs at 9fc855e62f) onto it.
+
+### 2026-11-27 — `#[linkage = ".."]` other than `extern_weak` is accepted silently by front2
+
+- **Area**: `crates/blaze-ladder/src/front2/program.rs` (`symbols_of`, the `"linkage"` arm), `crates/blaze-ladder/src/front2/statics.rs` (`static_attrs_of`)
+- **Kind**: `strictness/lint` (correctness)
+- **Friction / Bug**: The old front refused every `#[linkage]` on a fn (test `linkage_extern_weak_refused_in_front`, deleted with front.rs's old body 2026-11-27). front2 refuses `extern_weak` on a fn (program/tabled.rs, program/lazy/fill.rs) and on a non-foreign static (statics.rs), but reads any OTHER value (`"weak"`, `"linkonce"`, `"external"`, `"internal"`, ..) as no attribute: such an item is built with ordinary strong linkage, a different program from the one rustc builds. No front2 test covers the fn refusal either.
+- **Request**: Each `#[linkage = "x"]` value front2 does not implement is a refusal naming the value and the item (rule 3), on fns and statics alike; a front2 test (one per item form) restores the deleted coverage with `#[link_name]` as its control.
+
+### 2026-11-27 — Proc-macro crates that only ran on the deleted host route need wasm64 self-compilation
+
+- **Area**: `crates/blaze-cli/src/wasm64_compile.rs` (`compile_proc_macro`), `crates/blaze-cli/src/macros.rs` (`MacroModule`), `crates/blaze-proc-macro/src/hook.rs`, `crates/blaze-proc-macro/src/module.rs`
+- **Kind**: `tooling` (rules 1 and 9)
+- **Friction / Bug**: `blaze-proc-macro` ran any proc-macro crate whose store folder held a `native.dylib` (written by no code in this tree; 81 such folders were in the owner's `~/.blaze/v2/proc-macro/modules` on 2026-11-27, none with a `module.wasm`) on the HOST through the toolchain's `rust-analyzer-proc-macro-srv`, found by `rustc --print sysroot`, with no sandbox and no read tracing. That route is deleted: such a crate is now a missing module, and the `MacroModule` task's wasm64 self-compile either makes its module or files "wasm64 proc-macro self-compilation failed" naming the crate. The crates those folders served (tempo/reth's derives: serde, clap, thiserror, strum, num_enum, derive_more, prost, alloy-sol-macro `sol!`, alloy-rlp, pin-project, async-trait, tracing `instrument`, tokio `main`/`test`, educe, darling, zerocopy, zerovec/yoke/zerofrom, rust-embed, include_dir, i18n-embed-fl `fl!`, jsonrpsee `rpc`, ouroboros, linkme, modular-bitfield, const_format, paste, indoc, serde_with, test-case, arbitrary, derive_where, ark-serialize, ark-ff, ...) fail the build until wasm64 compiles each.
+- **Request**: `compile_proc_macro` compiles every proc-macro crate of tempo's and reth's graphs to wasm64 (a ladder rung per crate, its refusal cause named); macros that read package files (`rust-embed`, `include_dir`, `i18n-embed-fl`) read them through the sandbox's served package, not a host directory. The coordinator removes the leftover `native.dylib` folders (a wasm64 publish onto one fails its rename, naming the folder).
+
+### 2026-11-27 — A native build script's `$RUSTC` probe has no answer since it was handed the real rustc
+
+- **Area**: `crates/blaze-proc-macro/src/native_script.rs` (`run_script`), `crates/blaze-proc-macro/src/native_facts.rs` (the fact shim), `crates/blaze-proc-macro/src/spawn_route.rs` (`Route::Rustc`)
+- **Kind**: `tooling` (rule 1)
+- **Friction / Bug**: `native_script.rs` ran `rustc +<pin> --print sysroot` (and, if that failed, the active `rustc`'s) and granted the real rustc to every native (Seatbelt) build script as `$RUSTC`, read-and-exec, outside the run's key. That is deleted; `$RUSTC` is now the keyed environment's `rustc`, which no `PATH` folder holds, so a native script that probes it (`autocfg`, `version_check`, `rustversion`, `serde_core`/`thiserror`/`libc`-style probes) sees the start fail. Wasm scripts get these probes answered from the probe table (`spawn_route.rs` `Route::Rustc`); native scripts have no such answer.
+- **Request**: The native fact shim answers `rustc` (`-vV`, `--print cfg`, probe compiles) from the same probe table the wasm route uses, linked under the shim's folder like `sw_vers`, so a native script's `$RUSTC` is blaze and its answers are in the key.
+
+### 2026-11-27 — bstd's `Budget` cannot take an allocator without changing `Net::limit` and `Dir::quota`
+
+- **Area**: `crates/blaze-std/src/budget.rs` (`Budget::new`), `crates/blaze-std/src/net.rs` (`Net::limit`, line 312), `crates/blaze-std/src/fs.rs` (`Dir::quota`, line 1537)
+- **Kind**: `bstd`
+- **Friction / Bug**: `Budget::new(limit, outer)` makes an `alloc::sync::Arc<Budget>` in the global heap (comment `// alloc: once per limit set`). An allocator parameter (`Budget::new(.., alloc)`) means the chain of outer budgets becomes `blaze_own::Arc<Budget, A>`, so `Net` and `Dir` would carry `A`, and their public `limit(&self, bytes)` and `quota(&self, bytes)` would need an allocator argument. The no-std lane of 2026-11-27 was additive only, so this was not built.
+- **Request**: `Net::limit(bytes, alloc)` and `Dir::quota(bytes, alloc)` take the allocator the budget lives in (the `Heap` grant's), or the budget lives inline in the capability with the outer one borrowed, with all callers ported in one batch.
+
+### 2026-11-27 — Piped stdin, a two-pipe wait and byte-held commands for `Spawner::output`
+
+- **Area**: `crates/blaze-core` (`linked::run::Input`, `Command`, `DeadlineFd`), `crates/blaze-std/src/procs/linked/output.rs`, `crates/blaze-std/src/procs/hermetic/native.rs`
+- **Kind**: `bstd`
+- **Friction / Bug**: bstd's `Spawner::output` (2026-11-27) covers std's `Command::output` and `.status()`. Three gaps remain:
+  - stdin: `Input` is only `Inherit | Null`, so the eight files that pipe bytes into a child cannot move: blaze-shell host.rs, bgit lib.rs and remote_transport.rs, harness daemon.rs, github.rs and runs.rs, blaze-core spawn.rs, blaze-cli tests/run_output.rs.
+  - waiting: nothing waits on two descriptors at once, so stdout and stderr are read in 2 ms turns each (JANK, the same in `hermetic/native.rs`).
+  - bytes: `Command` holds std `OsString`/`PathBuf` made from text, so a part that is not UTF-8 is refused (`PartFault::NotText`).
+- **Request**: `Input::Bytes` with a `Started::stdin` write end; `DeadlineFd::read_either(&self, other, a, b, deadline, clock)` over `wait::readable(&mut [PollFd])`, replacing both 2 ms slices; and a `Command` that holds `blaze_own::OsStr` bytes.
+
+### 2026-11-27 — No `blaze-sys` fd pair type; the owned and borrowed descriptors already exist
+
+- **Area**: `crates/blaze-sys` (`OwnedFd`, `Fd`)
+- **Kind**: `bstd`
+- **Friction / Bug**: The no-std lane was asked for an fd pair type in blaze-sys. `OwnedFd` and the borrowed `blaze_sys::Fd` already exist, and `#[blaze::linear]` (must-consume) does not fit a descriptor that closes on drop, so nothing new was built. blaze-core still has 64 matches naming std's `OwnedFd`/`BorrowedFd`/`AsFd`.
+- **Request**: Port blaze-core's std fd uses onto `blaze_sys::{OwnedFd, Fd}` in one batch, then ban `std::os::fd` there with a clippy ban.
+
+### 2026-11-27 — `std-not-bstd` asks crates below bstd to take the blaze edition, which they cannot
+
+- **Area**: `crates/blaze-cli/src/units.rs` (`StdPolicy`, ~:651-720), root `Cargo.toml` `[workspace.metadata.blaze] std-allow-rust`
+- **Kind**: `stricter-is-better` (a check that refuses the right shape)
+- **Friction / Bug**: The first `blaze check` of dedup-1127 refused the new leaf crates `blaze-hex`, `blaze-leb128` and `blaze-sha1` with `error[std-not-bstd]`. They are `#![no_std]`, core-only, and bstd depends on them (it re-exports them), so the blaze edition, which makes `std` name bstd, would be a cycle: they have no way to comply. Every crate in that position (`blaze-sha256`, `blaze-base64`, `blaze-hash`, ...) sits in `std-allow-rust`, a list whose header says it only shrinks, so each new leaf battery has to grow it.
+- **Request**: The check exempts a member that is `#![no_std]`, names no `std`/`alloc`, and is in bstd's own dependency closure (a typed "below bstd" verdict from the unit graph, not a list), and refuses such a crate if it is in `std-allow-rust`, so the list holds only crates that still owe a migration.
+
+### 2026-11-27 — No real-path effect, so bstd has no `canonicalize` (and no stand-in for `current_dir`)
+
+- **Area**: `crates/blaze-core` (`Effect`, its native, sim, guest and layers arms, `disk.rs`), `crates/blaze-sys` (`getcwd`, `realpath` / `F_GETPATH`), `crates/blaze-std/src/fs.rs`, `crates/blaze-std/src/io.rs` (the effect matches near lines 2075-2198)
+- **Kind**: `bstd`
+- **Friction / Bug**: The tree has 77 `std::fs::canonicalize` lines, and `std::env::current_dir` is used across 147 files together with `temp_dir`, `args_os` and `var_os`. None of these can move. blaze-core has no effect that answers a directory's absolute path. std.md also has no current directory: the native root is `.`, made absolute only where a call needs it. So the no-std lane of 2026-11-27 built neither.
+- **Request**: Add `Effect::RealPath { dir, tag }`, answered with `Done::Read` holding the absolute bytes. Its arms are `fcntl(F_GETPATH)` on macOS, `/proc/self/fd/N` on Linux, and a fixed `/sim` root in the sim. Then add `Dir::canonicalize_in(cx, Option<&Path>, alloc) -> Result<Canonical<A>, FsError>`, where `Canonical::as_rooted() -> &RootedPath`, and `Fs::root_path_in(cx, alloc)` in place of `current_dir`.
+
+### 2026-11-27 — bstd `Args` holds only UTF-8, so `args_os` has no replacement
+
+- **Area**: `crates/blaze-std/src/args.rs`
+- **Kind**: `bstd`
+- **Friction / Bug**: `Args` checks every argument is UTF-8 at start and keeps only `&str`s. The OS form is therefore `args.each().map(OsStr::from_text)`, which cannot carry a non-UTF-8 argument.
+- **Request**: Keep the raw argument bytes at start and add `Args::each_os(&self) -> impl Iterator<Item = &OsStr>`. A UTF-8 failure then belongs to the caller who asks for text.
+
+### 2026-11-27 — `Out`'s failure is a `String` from `rt::write_out`, so `OutError` cannot be typed
+
+- **Area**: `crates/blaze-std/src/rt.rs` (`write_out`, `Backend::write_out`), `Io::put_out`, `Io::flush_out`, `crates/blaze-std/src/out.rs` (`OutWhy`)
+- **Kind**: `bstd` (typed errors)
+- **Friction / Bug**: `rt::write_out` returns `Result<_, String>`. The `Put` sink on `Out`'s `Writer` (2026-11-27) can therefore keep only that text, not a `Closed` or `Failed { stream, errno }` a caller could match on.
+- **Request**: Make `write_out` return `blaze_sys::Errno`, port `Backend::write_out`, `put_out` and `flush_out` in one batch, then give `OutWhy` `Closed` and `Failed { stream, errno }`.
+
+### 2026-11-27 — `Dir::txn_in(frame)` is asked for but has no design
+
+- **Area**: `crates/blaze-std/src/fs.rs`, `docs/v2/plan/design/std.md`
+- **Kind**: `bstd`
+- **Friction / Bug**: The no-std lane's brief asked for `Dir::txn_in(frame)`. std.md says nothing about a directory transaction: what it covers, how it commits, or how a crash is recovered. So it was not built. Per rule 43, a durable transaction also needs a DST before it lands.
+- **Request**: First a std.md section on what a `Dir` transaction is (a staged set of writes published by one rename, or a journal), then the API and a crash DST.
+
 ### 2026-11-27 — A workspace's path packages outside its root's folder are not read
 
 - **Area**: `crates/blaze-cli` (the checkout `Dir` is the located workspace root: `run_package::locate`, `units::lay`'s `Layout::new("")`, `LOCK`, `CARGO_CONFIG`, `.blaze/`, `macros::Place::checkout`), `crates/blaze-manifest/src/layout` (`Source::Outside`), `crates/blaze-unit-graph` (`DepSource::OutsideAnchor`, `UnitError::PathOutsideAnchor`, `SourceError::PathNotLaidOut`)
 - **Kind**: `tooling` + `diagnostic`
 - **Friction / Bug**: `blaze check` in `crates/blaze-shell` (its own `[workspace]`, every repo crate by `path = "../x"`) failed with 23 `PathOutsideWorkspace` errors ("the lock does not say where"), naming no manifest line. Cargo finds a path package by the `path` of the dependency line naming it, from that manifest's folder, members first and then through each path package's own manifest; blaze's layout already does exactly that (`Units::path_packages`, anchor-relative like members, through each package's own workspace for inheritance), but only beneath its anchor, and the anchor is the workspace root's folder, since bstd gives no `Dir` above the start folder. So `../bgit` was `Source::Outside`, read by nothing, and the store was asked for a path entry it can never answer. Now a reached one is `UnitError::PathOutsideAnchor` naming the package, the key and the path as written (an unreached `cfg(windows)` one refuses nothing), and a path entry asked of the store is `PathNotLaidOut`.
 - **Request**: Split the anchor from the workspace root in blaze-cli: the checkout `Dir` (what every row, key and file of the names world is relative to) is a folder holding the workspace root AND every path package it reaches, and the workspace is `Layout::new(<root beneath it>)` with the lock, `.cargo/config*` and the root's listing read at that root. The anchor should be canonical, not wherever the command was started, so `crates/bgit/src/lib.rs` has one key whichever workspace reaches it: e.g. the nearest folder above holding `.git`, chosen once from stated facts and reported. That folder is above the start folder when the command starts in `crates/blaze-shell`, so either the start grant covers that folder (a stated grant, not an ambient one), or the command refuses by name with how to start (as `PickError::RootAboveStart` does for a root above). Then `bgit`, `blaze-base64`, ... are `Units::path_packages` with no other change (blaze-manifest test `path_packages_of_a_nested_workspace_found_through_manifests`). Also: a `[patch.*]` `path` that leaves the anchor is skipped quietly by the layout (`if let Some(joined) = join(..)`): make it the same named refusal.
+### 2026-11-27 — a `let`'s closure object: gaps left on the stricter side
+
+- **Area**: `crates/blaze-ladder/src/front2/body.rs` (`written_regions`), `crates/blaze-flow-lower/src/closure.rs` (`lay_let_sig_part`, `object_sig_unread`)
+- **Kind**: stricter-is-better (each refuses or names a refusal; none accepts wrongly)
+- **Friction / Bug**: (1) A `'_` in a `let`'s alias argument (`let f: Named<'_, '_> = &mut |t| ..`) is an inferred region in Rust, but it is recorded `Elided` and laid per call. The body is then refused by `ClosureObjectSigUnread` instead of being checked. (2) A fn pointer or `dyn` nested inside the object's input (`dyn Fn(fn(&u8))`) is laid `Late(None)`. (3) A `let` through a cast, a tuple or array under a layer, a non-`Box` call or a method call records nothing, so the closure falls back to the stricter reading. (4) front2 makes a nested `ObjectDefault` inside `Fn` sugar `'static`.
+- **Request**: (1) Record a `let`'s `'_` as `Inferred` (owner regions), then narrow `object_sig_unread` to no record at all. (2) Have `lay_let_sig_part` descend into a nested binder. (3) Peel by the made type instead of the spelling, so any coercion site is covered (one walk with `unsize_to_object`).
+
+### 2026-11-27 — `[workspace.metadata.blaze.sandbox]` and `.native` have no reader in the engine
+
+- **Area**: root `Cargo.toml` (`sandbox.unsandboxed-build-scripts`, `native.llvm`), `crates/blaze-report/src/rules.rs` (`sandbox:link-arg`, `sandbox:link-dir`, `sandbox:rustc-env`), `crates/blaze-world`, `crates/blaze-proc-macro/src/script_sandbox.rs`
+- **Kind**: `strictness/lint` + `diagnostic`
+- **Friction / Bug**: `harness-native-render` is listed in `unsandboxed-build-scripts` and is still stopped by the path rule: no Rust in `crates/` reads the list (only `scripts/src/bin/proc_macro_modules.rs` has a flag of that name, from its own JSON input), nor `[workspace.metadata.blaze.native.*]`. Both were read by the layer deleted in 8e87a017ff. Yet three blaze-report rule texts still point users to the opt-out as their way out. Unknown manifest metadata is silently accepted.
+- **Request**: The engine parses `[workspace.metadata.blaze]` into a typed struct that refuses unknown keys, so a table nothing reads cannot be written. Either build the native-input table (below) or delete it from the manifest. Delete `unsandboxed-build-scripts` and the rule texts' "way out" sentence (D192 and rule 9 leave no unsandboxed runner to opt into).
+
+### 2026-11-27 — pinned native inputs for build scripts (CEF, LLVM) on the new engine
+
+- **Area**: `crates/blaze-world` (script setting), `crates/blaze-proc-macro/src/script_sandbox.rs` (a mount), `pins/`
+- **Kind**: `tooling`
+- **Friction / Bug**: `cef-dll-sys`'s script reads `$HOME/Library/Caches/inc.indexable.harness/cef/<pin>` (`crates/harness/vendor/cef-dll-sys/build.rs:18-21`). The sandbox's environment has no `HOME` (by design), so the script panics. With `CEF_PATH` given, the path would still be outside `/workspace`. `HARNESS_CEF_DIR` also bakes that machine path into the binary.
+- **Request**: `[workspace.metadata.blaze.native.<name>] { pin, env, packages }` read by the engine. blaze fetches the pin's archive, checks its sha256 and unpacks it read-only under its home. It serves the layout to the named packages' scripts at a fixed guest path (`/native/<name>`), sets `env` to that path, and puts the digest in the run's key. The deferred C compile reads from the same layout. `pins/cef.json` takes `crates/harness/scripts/cef.py`'s `PIN` (URL and sha256). The app finds the framework from its bundle at run time, not from a build-time path.
+
+### 2026-11-27 — a git dependency's script sees only its package, not its checkout
+
+- **Area**: `crates/blaze-expand/src/seen.rs` (`SeenRoot`), `crates/blaze-world/src/list.rs:518-561` (`Place::Pack` -> `SeenRoot::Package`), blaze-fetch's git record (only the package's files; submodules unpopulated, `script_sandbox.rs` `mem_tree_with_submodules`)
+- **Kind**: `language` (rule 4: what cargo builds, blaze builds)
+- **Friction / Bug**: `flecs-c` (git, indexable-inc/flecs-opinionated@959ccd4, `crates/flecs-c/build.rs:23-28`) reads `$CARGO_MANIFEST_DIR/../../vendor/flecs/distr/flecs.c`, a submodule of its repository. cargo serves a git dependency its whole checkout with submodules, so cargo builds it. blaze serves the package at `/package` (D96 (2)), and `script_sandbox.rs:983-985` stops `/package/../..` as "climbs above the root". The rule is right; the root is too small. 240 bodies of `site-render` go unchecked.
+- **Request**: A third root, `SeenRoot::Git { dir }`. The fetched git source's repository tree is served, with its submodules fetched at the commits its tree's gitlinks name (deterministic, network allowed for sources). The package sits at `dir` in it. It is still workspace-independent, so D96's intent holds. It covers `env!`, proc macros and build scripts, with the repository's digest in the key. A path above the repository root stays refused.
+
+### 2026-11-27 — a build-dependency's `env!("CARGO_MANIFEST_DIR")` names the script's own `/package`
+
+- **Area**: `crates/blaze-expand/src/seen.rs`, `crates/blaze-proc-macro/src/script_sandbox/dep_mount.rs`
+- **Kind**: `language` (rule 21)
+- **Friction / Bug**: `hyperion-flecs-c`'s script compiles `flecs_distr::DIR`/`flecs.c`, where `flecs-distr` (git, a build-dependency) defines `DIR = env!("CARGO_MANIFEST_DIR")`. Under D96 (2) every dependency's root is `/package`, so inside the script the const names the script's OWN package. `dep_mount` renames `/package` paths only for `links` producers' `DEP_*` values. A deferred C request then names `/package/flecs.c` in the wrong tree. This is not yet observed: `check` defers the compile, so it surfaces at `run`/`build`.
+- **Request**: Serve each fetched package in a script's build-dependency closure read-only at a distinct, workspace-independent guest root. That root is the package's `CARGO_MANIFEST_DIR` when it is compiled for the script side, with its tree's digest in the key. Until then, a C request naming a `/package` file that the tree lacks fails at the script's run, naming the build-dependency, not later at the compile.
+
+### 2026-11-27 — git dependency root (D230): what stays open after the script side
+
+- **Area**: `crates/blaze-cli/src/fetch.rs` (~1226, `Machine::wanting`), `crates/blaze-drive/src/fetch_task.rs`, `crates/blaze-cli/src/scripts.rs` `files_of`/`tree_of`, `crates/blaze-world/src/list.rs:518-561` + `crate_list.rs:420,713,947`, `crates/blaze-proc-macro/src/native_unit.rs:507-516`
+- **Kind**: `language` (rule 4)
+- **Friction / Bug**: built (uncompiled): `SeenRoot::Git`, `ScriptRoot::git`, `script_sandbox::fetched_tree` (a git dependency's script is served its commit's whole record at `/repo`, the package at `/repo/<dir>`), `blaze_fetch::submodule` (`.gitmodules` + gitlinks to `Unit::Git`s). Not built: the fetch stage does not fetch submodule commits yet, and no caller hands their records to `fetched_tree`, so flecs-c's `vendor/flecs/distr/flecs.c` is now in the tree but inside an unpopulated submodule (refused by name). The crate side still sees `/package` for a git crate, so a script's `cargo:rustc-env` naming its manifest dir is not under the crate's root. The native runner writes a `Tree::Mem` whole and takes the written root as the package folder (wrong for a git tree). A link in a fetched record is served as its target's text, never followed.
+- **Request**: pieces C2, C3, D1-D3 of `docs/v2/plan/design/git-dep-root.md`, each with its file and signature there.
+
+### 2026-11-27 — pinned native inputs (D232): no bzip2 or xz decoder, and an opt-out table nothing read
+
+- **Area**: `crates/blaze-fetch/src/native.rs` (`Format::of`), `crates/blaze-deflate` (siblings wanted), `crates/blaze-report/src/rules.rs`, root `Cargo.toml` `[workspace.metadata.blaze.sandbox]`
+- **Kind**: `tooling` + `strictness/lint`
+- **Friction / Bug**: CEF ships only `.tar.bz2` and LLVM/clang ship `.tar.xz`; the tree decodes gzip and zstd only, so `cef` cannot be unpacked even with the reader, mount and pin written. Separately, `unsandboxed-build-scripts` and `build-script-link-dirs` sat in the root manifest and in three rule texts for weeks with no reader: a `[workspace.metadata.blaze.*]` key nothing reads is silently ignored.
+- **Request**: (1) a streaming, bounded bzip2 decoder crate and an xz/LZMA2 one beside blaze-deflate (native-inputs.md, Open 3). (2) The workspace-metadata reader refuses any `[workspace.metadata.blaze.*]` table or key no reader takes, naming it (the strict `Cursor::fields` check at the table's root, one place), so a dead opt-out fails the load instead of reading as a promise.
+
+### 2026-11-27 — arena family: write-only lanes cannot see a non-compiling generic bound, and Soa/Paths/byte sinks have no arena form
+
+- **Area**: `crates/blaze-own/src/{frame_box.rs, frame_flat.rs, frame_sorted.rs, brand.rs}`, `crates/blaze-hash/src/frame_map.rs`, `crates/blaze-text/src/put.rs`
+- **Kind**: `tooling` + `strictness/lint`
+- **Friction / Bug**: nine commits of new unsafe and generic code (min_specialization impls, `CoerceUnsized`, `#[may_dangle]`, inline-const no-drop asserts, `default_field_values` at use sites) were written without one `blaze check`, so a wrong bound or a feature missing at a use site shows only at the coordinator's build. An options struct with `..` defaults compiles in its crate and fails in a caller's crate without the feature (found by reading, `TestArenaOpts { .. }` in blaze-text).
+- **Request**: (1) a per-file, seconds-long `blaze check --file <path>` a write-only lane may run (no build, no codegen), so signatures and bounds are checked as they are written. (2) A lint on a public `#[derive(Default)]`-with-defaults options struct naming the feature callers need, or bstd enabling `default_field_values` tree-wide. (3) Arena forms still missing: `FrameVec<'a, u8>` as a `blaze_format::cursor::Put` sink (in blaze-format), `ToValue` for the frame types (blaze-data), `Frame: Headed` (blaze-mem).
+
+### 2026-11-27 — unmanaged rewriter: rule targets are checked against the API by hand
+
+- **Area**: `tools/astlog/rules/unmanaged/*.yml`, `crates/blaze-own/src/frame_*.rs`, `crates/blaze-hash/src/frame_map.rs`
+- **Kind**: `tooling`
+- **Friction / Bug**: the rewrite rules name methods by regex over any Frame receiver (`push|extend|insert|reserve_exact|split_off|clone_in|..`, `.leak()` to `into_slice()`), but most are defined only on `FrameVec`: `FrameString`, `FrameDeque`, `FrameMap`/`FrameSet`, `FrameSortedMap` lack `extend`, `clone_in` and others, and `FrameString` has `into_str`, not `into_slice`. Checking it meant listing every `pub fn` per file by hand, before 329 files are rewritten.
+- **Request**: an astlog check that resolves each rule's `fix` method against the receiver's converted type (from pass 30's type table) and lists every pair with no such method, run before the driver; or rules split per receiver type.
+
+### 2026-11-27 — unmanaged rewriter: a `$` in copied source text breaks an ast-grep fix
+
+- **Area**: the unmanaged driver (`conv/drive.py`), `tools/astlog/rules/unmanaged/*.yml`
+- **Kind**: `tooling`
+- **Friction / Bug**: ast-grep reads every `$NAME` in a rule's `fix` as a metavariable and has no escape for a literal `$` (`\$` and `$$` both fail: "Undefined meta var `OUT_DIR`"). The driver writes parameter and argument lists from source text into `fix`, so one string literal `"$OUT_DIR"` made the whole of `crates/blaze-proc-macro/src/probe_clang.rs` fail to convert, and it was listed as hand-converted. The work-around is a `replace` transform over the matched node, where `$$` is a literal `$`.
+- **Request**: astlog (blaze's own rewriter) takes a fix as a literal or as a template explicitly (`fix: {text: ..}`), so source text copied into a fix can never be read as a pattern.
+
+### 2026-11-27 — a lane edited Rust with a Python string replace
+
+- **Area**: lane rules (rule 72, edit-rust-by-syntax)
+- **Kind**: `strictness/lint`
+- **Friction / Bug**: three exact-text replacements in `crates/blaze-scope/src/crate_scope.rs` were made with a Python `str.replace` instead of the Edit tool. The result was the same text, but nothing stopped it: rule 72 is a prompt rule only.
+- **Request**: a pre-commit check (or a harness hook) that refuses a write to a `.rs` file from any process but the edit tools, astlog or ast-grep.
+
+### 2026-11-28 — what the first self-check and first branch-built `run` exposed
+
+Each row: a mistake blaze accepted or hid, found only by running. Model: claude-fable-5-2 (coordinator).
+
+- **`blaze build` exits 0 with an unbuilt function and with printed errors** (`strictness`): build 9 wrote a binary whose `Arena::try_put` instance was not made (a const assert failed for a caller's type); it failed only when run. The same build printed three borrow errors and exited 0. Request: an instance that cannot be made, and any printed error, fails the build and names the calling function and type.
+- **Unbuilt-function errors do not name the caller** (`diagnostics`): "the instance of fn 0x… was not made" gives the callee and the const block, not who instantiated it with which type.
+- **A second process on one home is not refused** (`strictness`): two commands, or a command and a leftover `journal-helper` of another binary, on one `$HOME/.blaze` gave "the store holds no record at its key" later. Request: a home lock naming the holder's pid and binary; and a command stops its helper when it exits or says it left one.
+- **`BLAZE_HOME` is silently ignored** (`strictness`): an unknown `BLAZE_*` variable should be refused, and `--stats` should print the home in use.
+- **Method probe accepts a candidate without evaluating its impl where-clauses** (`correctness`, rule 4): autoref specialisation (`impl<T: Pure> Yes for P<T>` vs `impl<T> No for &P<T>`) is refused; reduced case in `crates/blaze-std/src/sync/memo/tests.rs`.
+- **Implied bound from `&'s self` not used for a returned `impl Trait + 's`** (`correctness`, rule 4): `crates/blaze-manifest/src/native.rs` `granted`; an explicit `where 'a: 's` does not silence it either.
+- **A shadowed lifetime name (E0496) is not diagnosed**, and the inner name is read as the outer one (`strictness`).
+- **A destructor in a `const fn` (E0493) is not diagnosed** (`strictness`): `crates/blaze-own/src/spin.rs`.
+- **Item-level `#[allow(blaze::…)]` is not honoured by the lint engine**, only file-top attributes (`lint`); say which forms suppress a finding in `crates/blaze-lint/src/marks.rs`.
+- **`Paths::path(module, ..)` in head code resolves `$crate` in the caller's crate** (`lint`): a lint that requires `item_site::resolve_written` there; three unmarked sites remain (`receiver.rs:130,193`, `buckets.rs` `file_by_text`, `shape_step`).
+- **The wasm64 linker silently drops duplicate exported C symbols and skips items it cannot read** (`strictness`, `collect_rust_c_exports`). It was NOT why proc-macro environment reads answered "not set" (corrected 2026-11-28): the front end binds std's `libc::getenv` to the one `#[no_mangle]` definition in the lang crates' link closure (front2/export_shim.rs), `wasi_rt`'s, before the linker sees a C call; the shim's `getenv` was outside that closure and never called (fixed by a reader `wasi_rt` asks, library/wasi_rt/src/rt/env.rs).
+- **No tool says which definition a foreign declaration was bound to, or whether a wasm export is ever called** (`tooling`): the first fix rooted and exported a second `getenv` and its import check passed while nothing called it; a scratch decoder of the stored module's call graph found it in minutes. Request: `blaze why <module>::<symbol>` naming the bound definition, and a wasm call-graph dump (imports, exports, callers, table entries) next to the stored module.
+- **A removed fallback needs a typed "not mine" answer, and nothing checked that** (`process`): the fallback sweep made three "ask the next resolver/tier" steps fatal (closure `call_once` track-caller lookup, `inline for` instance resolve, sota tier coverage). Request: hello-world `run` joins the checks a piece must pass before it joins the head.
+- **`Cargo.lock` not matching the workspace's members is found only at check time** (`gate`): a gate row; and blaze should write the lock itself (today `cargo update -w`).
+- **`blaze test` cannot select one integration-test target** (`tooling`): no `--test <name>`.
+- **A lane has no per-crate check** (`tooling`): 35 plain compile errors from a day of uncompiled writing would each have been caught at the time of writing.
+- **Sota selectors: 112 refusal reasons, 205 sites past the coverage check, the subset check run twice** (`design`, rule 74): a generated table of reasons and a proof type from `a64_covers`.
+- **Head-level program errors (E0261, E0107, E0201, now E0496) are refusals, not diagnostics** (`design`): front2 heads refuse the item and its body reads "not checked"; there is no item-level diagnostic channel to the user with rustc's code and both places. Request: a head finding record (code, item-relative ranges, the container's) that `blaze check` prints as an error.
+- **E0493 (a destructor in a `const fn`) is not checked** (`correctness`): needs rustc's value-based NeedsNonConstDrop qualif (a `None` of `Option<String>` may drop in a const fn, a call's result of that type may not), on the flow's `Drop(p)` where `drop_may_run`; a type-only check would refuse valid programs. Met in blaze-own spin.rs (8762f98d4f, fb3a90dda5).
+- **A test whose first call fails in verification stops the whole suite** (`correctness`, rule 20): blaze-cli test_drive.rs `instance_site` places `WalkError::Make` and five other walk errors on their test but not `WalkError::Verify` (body_ids.rs), whose scope (scope.rs) is the inner refusal's (`Scope::One` for an `ImplQuestion`), so it becomes `OneError::Parent` and `DriveError::OneStopped`. A type would catch the class: `instance_site` matched exhaustively over `WalkError` with no `_` arm.
+- **A fn-local static read 0 after a Drop impl beside it bumped it** (`correctness`, unreduced on hardware): blaze-own's four drop-count tests; rows in blaze-ladder tests/local_statics.rs and tests/front2_locals/drop_count_shapes_run.rs.
+- **A linearity finding does not name the value it drops** (`tooling`): "a must-handle error is dropped here" at an early `?`/`continue`/`return` points at the exit, not at the live local (blaze-cli engine_bodies.rs: one `grown: Result<(), EngineCheckError>` held across a 1,100-line loop raised 11 findings at 11 exits). Request: the finding names the local and the line it was made at.
+- **A `FieldRepresentingType` has two `TypeId`s** (`correctness`, rule 21 `TwoValues` class): blaze-consteval `type_id_field_representing_type` answers `frt_hash(base, variant, field)` (record.rs), while `type_id::<FieldRepresentingType<T, V, F>>()` (core reflect.rs `Field::NAME`) answers `type_id_hash` of the ADT; `type_id_eq` calls them unequal. Request: one id (the ADT's), which needs the FRT lang item in `ConstWorld`; `field_offset::<F>()` and `blaze_field_index::<F>()` wait on the same lang item.
+- **`cfg(blaze)` is not set, so `#[cfg(not(blaze))]` blocks are evaluated** (`correctness`): bstd chan.rs `bounded`'s `const { assert!(is_flat::<T>()) }` ran the comptime walk (docs/v2/plan/design/std.md:239).
+- **No pass input lays blocks out of dominance order** (`correctness`, rule 54 class): LIR asks only that a definition dominate its uses (verify.rs), yet 22 simplify passes copy a function block by block in layout order through one value map (soa ifconv vectorize sched amac escape devirt bce gemm slp unroll egraph semproof modulo_sched loopnest prefetch memssa speculate mach_egraph taildup superopt simd_idioms); a use laid out before its dominating definition is copied as an unset operand and the verifier fails the build. modulo_sched now declines such a function by name (`NotPipelined::UseBeforeDefInLayout`); the rest are unread. Wanted: a `ShuffledLayout` shape in `blaze_lir::random::pass_input` so `simplify::sound_tests` finds each, then one typed proof (`LayoutOrdered`, from `reorder_blocks_rpo`) the copying passes take.
 
 ## 2026-11-27 — `names.rs` `ListDiffers` under one graph key after adding a workspace member and editing `.rs` files
 
@@ -155,6 +348,18 @@ Format for new entries:
 - **[2026-11-28] `blaze test -p <no-script-crate>` fails with `Scripts and Names have pending readers with no runnable producer` (`engine_check.rs:6472`):** Running `blaze test -p blaze-machine` or `blaze test -p blaze-int` (crates whose test closure has 0 `Scripts` tasks) fails after stage `Names` with exit 125 (`Scripts and Names have pending readers with no runnable producer`).
 - **[2026-11-28] `blaze-lint` missing linear-in-loop complexity check:** Add a default lint flagging `insert_shift`, `remove_shift`, `.iter().any(...)`, and `.iter().find(...)` inside loops over `Vec` (would have caught `O(N^2)` scans in `consts.rs`, `const_at.rs`, `wasm64.rs`, `promote.rs`, `coroutine_needs.rs`, and `make_one.rs` at check time).
 
+## 2026-11-28 — linear check: an or-pattern that moves a linear binding out of each alternative is read as dropping the later alternative's field (suspected false positive)
+- **Observed**: `crates/bgit/src/machine.rs:477` `State::Init { oid_buf, .. } | State::Locking { oid_buf, .. } => { oid_buf.release(); .. }` (both variants hold `oid_buf: DmaBuf<'a>`, `#[blaze::linear]`, beside non-linear `FileName`s) is refused at the SECOND alternative's `..` (col 68: "a linear value is dropped here"); the first alternative's identical shape is not. The front2_linear `or_binding` rows bind a `Copy` payload only.
+- **Reduced**: `#[blaze::linear] struct Buf; impl Buf { #[blaze::consumes] fn release(self) {} } enum S { A { b: Buf, n: u8 }, B { b: Buf, n: u8 } } fn f(s: S) { match s { S::A { b, .. } | S::B { b, .. } => b.release() } }` should be clean.
+- **Request**: in blaze-flow-lower linear.rs, clear the moved rows of the alternative the binding switch's edge proves (each edge `i` its own alternative's field), and add the moving or-binding row with a control (the second alternative's `b` left unmoved by a guard) to tests/front2_linear.rs.
+
+## 2026-11-28 — no consuming way for a planted-bug control to leak a linear `Lock<'io>` outside blaze-core
+- **Observed**: `crates/bgit/src/machine.rs:215` `RefUpdatePlant::SkipUnlockOnError` leaks the lock on purpose with `drop(lock)` so the driver reports `LeakedHandles`; the checker refuses `drop` of a linear value, and the only consuming method, `Lock::into_id`, is `pub(crate)` (blaze-core's own tests use it for the same control).
+- **Request**: a named, greppable consuming hatch on the handle types for planted leaks (for example `#[blaze::consumes] pub fn leak_planted(self, why: impl bstd::error::Why) -> LockId<'io>`, recorded like `bstd::error::ignored`), then port bgit's plant to it.
+
+## 2026-11-28 — a by-value generic parameter is an unchecked sink for must-handle errors
+- **Observed**: `fn harness(what: &str, error: impl Display) -> Broke` (blaze-cli store/take_tests.rs) and `words_of(error: impl Display)` (tests/engine_check_tests.rs) end a must-handle `CliError`/`TakeError` without `bstd::error::ignored`, and the check accepts it: the generic body's `E` is no marked ADT, and the call site counts the move into the argument as consumed.
+- **Request**: decide whether a generic callee whose parameter's type is a type parameter (no `#[blaze::consumes]`, no bound that consumes) ends a must-handle value at the instantiation; if it should not, refuse it there with a fix naming `ignored`, and give tests a `bstd::test` sink that takes a reason.
 
 ### 2026-11-29 — `#[comptime]` / `blaze_format_core::persisted!` auto-generates layout version checks + previous-version rejection tests
 

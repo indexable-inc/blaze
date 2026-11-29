@@ -38,6 +38,22 @@ use bstd::Cx;
 
 use crate::engine_memory::AtEnd;
 
+/// Why engine_status.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The status file not written: a status is asked by a signal and answered on the watcher's
+    /// thread, which has no caller to return to; the failure is said on stderr by name.
+    SaidOnStderr,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidOnStderr => "said-on-stderr: a status asked by signal is answered on the watcher's thread with no caller to return to; the failure is said on stderr by name and the check goes on",
+        }
+    }
+}
+
 /// Running tasks the board names at once: past it a task is counted, never named.
 pub(crate) const SLOTS: usize = 256;
 /// The bytes of a task's label kept (cut at a character).
@@ -1136,6 +1152,7 @@ fn act_on(cx: &Cx, host: Option<&Host>, root: &Dir<ReadWrite>, err: &Out, board:
     if let Err(why) = put(cx, root, err, text.as_str().as_bytes()) {
         let mut said = FixedString::<512>::new();
         let _ = writeln!(said, "engine-check: the status was not written: {why}");
+        bstd::error::ignored(why, Ignore::SaidOnStderr);
         let _ = err.write_all(cx, said.as_str().as_bytes());
     }
     if let Heading::Stopped { .. } = heading {

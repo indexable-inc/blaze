@@ -348,7 +348,7 @@ impl<T> Mailbox<T> {
             state.waiting -= 1;
         }
         match into.is_empty() {
-            true => std::mem::swap(&mut state.items, into),
+            true => core::mem::swap(&mut state.items, into),
             false => into.append(&mut state.items),
         }
     }
@@ -405,8 +405,8 @@ struct Shared {
 #[cfg(test)]
 #[derive(Default)]
 struct OffThread {
-    allocations: std::sync::atomic::AtomicU64,
-    payload: std::sync::atomic::AtomicU64,
+    allocations: core::sync::atomic::AtomicU64,
+    payload: core::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -416,7 +416,7 @@ impl Shared {
         #[cfg(test)]
         {
             let (result, used) = blaze_alloc_count::measure(f);
-            self.off.allocations.fetch_add(used.allocations, std::sync::atomic::Ordering::Relaxed);
+            self.off.allocations.fetch_add(used.allocations, core::sync::atomic::Ordering::Relaxed);
             result
         }
         #[cfg(not(test))]
@@ -431,7 +431,7 @@ impl Shared {
         #[cfg(test)]
         {
             let (result, used) = blaze_alloc_count::measure(f);
-            self.off.payload.fetch_add(used.allocations, std::sync::atomic::Ordering::Relaxed);
+            self.off.payload.fetch_add(used.allocations, core::sync::atomic::Ordering::Relaxed);
             result
         }
         #[cfg(not(test))]
@@ -631,7 +631,7 @@ impl Threads {
     /// The address the TCP listen `listen` was given (its port, where it asked for port 0);
     /// `None` for a Unix socket or a listen not in flight.
     #[cfg(unix)]
-    pub fn local_addr(&self, listen: Tag) -> Option<std::net::SocketAddr> {
+    pub fn local_addr(&self, listen: Tag) -> Option<core::net::SocketAddr> {
         self.listens.get(listen)?.local
     }
 
@@ -639,7 +639,7 @@ impl Threads {
     /// carry.
     #[cfg(test)]
     pub(crate) fn off_thread(&self) -> (u64, u64) {
-        use std::sync::atomic::Ordering;
+        use core::sync::atomic::Ordering;
         let off = &self.shared.off;
         (off.allocations.swap(0, Ordering::Relaxed), off.payload.swap(0, Ordering::Relaxed))
     }
@@ -873,7 +873,7 @@ impl Threads {
         if self.held.is_empty() {
             return;
         }
-        let mut held = std::mem::take(&mut self.held);
+        let mut held = core::mem::take(&mut self.held);
         // Counted in flight as they were held; `submit` counts each again.
         self.in_flight -= held.len();
         self.submit(&mut held);
@@ -939,7 +939,7 @@ impl Threads {
         self.shared
             .off
             .allocations
-            .fetch_add(watch.take_overhead(), std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(watch.take_overhead(), core::sync::atomic::Ordering::Relaxed);
         self.shared.done.take_all(&mut self.inbox, Duration::ZERO);
         self.take_told();
         while let Some(flush) = self.untold.pop() {
@@ -1953,7 +1953,7 @@ fn run_process(
     let pid = started.pid;
     life.started(pid);
     let crate::process::Started { stdin, stdout, stderr, mut finish, .. } = started;
-    let input = std::mem::take(&mut finish.command.stdin);
+    let input = core::mem::take(&mut finish.command.stdin);
     let communicated = crate::process::communicate(stdin, &input, stdout, stderr);
     if communicated.is_err() {
         crate::process::kill(pid);
@@ -1981,21 +1981,21 @@ fn accept_until_stopped(
     listen: Id<Listening>,
     tag: Tag,
 ) -> Option<Done> {
-    use blaze_sys::posix::io::PollEvents;
+    use blaze_sys::{Fd, posix::io::{PollEvents, PollFd}};
     use std::os::fd::AsRawFd as _;
     // alloc: an error path.
     let failed = |error: io::Error| Some(Done::Failed(IoError(error.to_string())));
     loop {
         let mut fds = [
-            libc::pollfd { fd: listener.fd(), events: PollEvents::IN.bits(), revents: 0 },
-            libc::pollfd { fd: stop.as_raw_fd(), events: PollEvents::IN.bits(), revents: 0 },
+            PollFd::new(Fd::new(listener.fd()), PollEvents::IN),
+            PollFd::new(Fd::new(stop.as_raw_fd()), PollEvents::IN),
         ];
         match crate::raw::poll(&mut fds, -1) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return failed(error),
         }
-        if fds[1].revents != 0 {
+        if fds[1].found() != PollEvents::NONE {
             return Some(Done::Unlistened);
         }
         match listener.accept() {
@@ -2056,7 +2056,7 @@ struct Starting {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use blaze_sys::{Errno, linux::PollEvents};
+    use blaze_sys::{Errno, Fd, linux::{PollEvents, PollFd}};
     use std::{
         io,
         os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd},
@@ -2216,9 +2216,9 @@ mod linux {
         let (stop, wake) = (control.stop.as_raw_fd(), control.wake.as_raw_fd());
         loop {
             let mut fds = [
-                libc::pollfd { fd: tree.raw(), events: PollEvents::IN.bits(), revents: 0 },
-                libc::pollfd { fd: stop, events: PollEvents::IN.bits(), revents: 0 },
-                libc::pollfd { fd: wake, events: PollEvents::IN.bits(), revents: 0 },
+                PollFd::new(Fd::new(tree.raw()), PollEvents::IN),
+                PollFd::new(Fd::new(stop), PollEvents::IN),
+                PollFd::new(Fd::new(wake), PollEvents::IN),
             ];
             match crate::raw::poll(&mut fds, -1) {
                 Ok(_) => {}
@@ -2226,7 +2226,7 @@ mod linux {
                 // alloc: an error path.
                 Err(error) => return Some(Done::Failed(IoError(error.to_string()))),
             }
-            if fds[2].revents != 0 {
+            if fds[2].found() != PollEvents::NONE {
                 reset(control.wake.as_fd());
                 // Drained, not taken: both lists keep their room, so a flush allocates nothing.
                 room.taken.extend(lock(&control.state).flushes.drain(..));
@@ -2253,10 +2253,10 @@ mod linux {
                 }
                 continue;
             }
-            if fds[1].revents != 0 {
+            if fds[1].found() != PollEvents::NONE {
                 return Some(Done::Unwatched);
             }
-            if fds[0].revents != 0 {
+            if fds[0].found() != PollEvents::NONE {
                 let buffer = &mut room.buffer;
                 // A failed read is looked at again by the next poll, as one that read nothing.
                 if let Ok(n @ 1..) = tree.read(buffer) {

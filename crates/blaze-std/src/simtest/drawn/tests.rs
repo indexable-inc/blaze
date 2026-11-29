@@ -151,7 +151,7 @@ fn a_restart_draws_what_the_first_start_drew() {
             tape: &tape,
             replay: Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES),
             record: core::cell::RefCell::new(blaze_sim::Record::new()),
-            values: core::cell::RefCell::new(alloc::vec::Vec::new()),
+            values: core::cell::RefCell::new(blaze_own::Vec::new_in(alloc)),
             starts: Cell::new(0),
             shown: None,
             again,

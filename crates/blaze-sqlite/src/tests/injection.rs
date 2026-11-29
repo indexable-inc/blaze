@@ -9,7 +9,6 @@
 //! positional parameter form, so no such text reaches `prepare`, which takes only a `Checked`.
 
 use std::alloc::Global;
-use std::fmt::Write as _;
 
 use blaze_sim::{Broke, Config, Tape};
 use blaze_sql::desc::{Param, Slot, Storage, ValueRef};
@@ -253,12 +252,7 @@ fn query(
 /// The control's planted bug: the insert written with its values spliced into the text, the
 /// name between quotes as it is, and run as a script.
 fn spliced_insert(id: i64, name: &str, data: &[u8]) -> String {
-    let mut text = format!("insert into note (id, name, data) values ({id}, '{name}', x'");
-    for byte in data {
-        let _ = write!(text, "{byte:02x}");
-    }
-    text.push_str("')");
-    text
+    format!("insert into note (id, name, data) values ({id}, '{name}', x'{}')", blaze_hex::Hex(data))
 }
 
 /// Runs `ops` on a fresh database and on the model, comparing after every one.

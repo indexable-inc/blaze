@@ -73,12 +73,16 @@
 //! Files of one schema as one file, each row group's column chunks copied as their bytes are,
 //! with only their offsets moved in the new footer.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate alloc;
 
 use core::fmt;
 

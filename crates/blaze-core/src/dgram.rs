@@ -357,7 +357,7 @@ pub const NAME_MOST: usize = 253;
 /// name: the system resolver's own default is five seconds a try and two tries a server
 /// (`resolv.conf`'s `timeout` and `attempts`), so a resolve that has not ended in this has no
 /// answer coming.
-pub const RESOLVE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+pub const RESOLVE_WAIT: core::time::Duration = core::time::Duration::from_secs(15);
 
 #[cfg(test)]
 mod tests {

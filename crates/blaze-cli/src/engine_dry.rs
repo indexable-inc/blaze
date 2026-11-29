@@ -32,7 +32,6 @@ use blaze_engine::{Answer, Buffer, CellId, Gen, Overlay, Phase, Planned, SVec, S
 use blaze_ids::ContentId;
 use blaze_own::{SharedAlloc, Vec};
 use bstd::entry::Status;
-use bstd::env::VarName;
 use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -179,10 +178,10 @@ pub(crate) fn run(
     let root = located.root;
     let producers = crate::producers::table(host.build_id()?.as_bytes());
     let tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
-    let var = |name: &str| -> Option<&str> { env?.get(&VarName::new(name).ok()?).ok().flatten() };
+    let var = |name: &str| -> Result<Option<&str>, CliError> { crate::env_var(env, name) };
     let setup = phases.now();
     let max_store_bytes = crate::gc::budget_from_env(env)?;
-    let opened = crate::store::open_for_command(cx, fs, host, rng, var("HOME"), max_store_bytes, &root, located.at, phases.clock(), err, heap)?;
+    let opened = crate::store::open_for_command(cx, fs, host, rng, var("HOME")?, max_store_bytes, &root, located.at, phases.clock(), err, heap)?;
     let erased = blaze_own::Erased::new(frame);
     let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), err, erased.handle())?;
     let request_mem = crate::engine_phase_mem::RequestMem::new()?;
@@ -226,7 +225,10 @@ pub(crate) fn run(
                 // The precondition, as `check` would decide it for this one edited file.
                 let edited = [edit::Changed { kind: LeafKind::Slot, both: true }];
                 let base = if pointer.certifies_under(&tools) { edit::StoredBase::Own } else { edit::StoredBase::ToolsMoved };
-                match edit::choose(driver, Some(&directory), base, &edited) {
+                // One text edit of a file the stored answer holds: the sweep's proof stands, no
+                // build script's read moved, and the lines record is not this command's to read.
+                let facts = edit::DriverFacts { forced: driver, root: Some(&directory), base, changed: &edited, stood: true, lines: true };
+                match edit::choose_driver(&facts, || Ok(false))? {
                     Ok(edit::Chosen::Phases(why)) => line(&mut text, format_args!("{}", edit::EditPath::Phases(why))),
                     Ok(edit::Chosen::Wake { files }) => line(&mut text, format_args!("precondition, from the root: the wake plans {files} edited file(s); the entering kinds decide below")),
                     Err(why) => line(&mut text, format_args!("{why}")),

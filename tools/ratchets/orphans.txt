@@ -1,0 +1,37 @@
+# The workspace's library crates under crates/ that no other package names in its normal or
+# build dependencies (dev-dependencies do not count), each with why it may stay (AGENTS.md
+# rules 24 and 30). Only a person or a deliberate change adds a line, and every line needs a
+# reason: `orphans-write` gives a new orphan "(no reason written)", which the check refuses. A
+# listed crate that is no longer an orphan, or no longer exists, is refused, so the list only
+# shrinks unless a reason is written. Checked by scripts/src/bin/homes.rs
+# (`{"command": "orphans-check"}`) in the gate. `UNKNOWN:` marks a reason the owner must decide.
+# crate dir	why it may stay
+crates/blaze-audit	library product, no in-tree user yet: `blaze audit`'s sans-IO core (sources pinned by digest, RustSec advisories, yanked versions); no command calls it
+crates/blaze-body-build	piece P6 of D119's one lowering, named only by blaze-ladder's and blaze-body-flow's dev-dependencies until the P7 switch: see tools/switches.txt
+crates/blaze-body-drops	drop elaboration of D119's one lowering, named only by blaze-ladder's dev-dependencies until the P7 switch: see tools/switches.txt
+crates/blaze-body-eval	piece P5 of D119's one lowering (the evaluator over the body), named only by blaze-ladder's dev-dependencies until the P7 switch: see tools/switches.txt
+crates/blaze-body-flow	piece P3 of D119's one lowering (the body as the borrow check's flow), named only by blaze-ladder's dev-dependencies until the P7 switch: see tools/switches.txt
+crates/blaze-cad	library product (D183): the CAD library a program imports; no in-tree user (blaze-cad-cloth names blaze-cad-field, -mesh, -out and -picture, not it)
+crates/blaze-cad-cloth	library product: garment CAD and cloth physics over blaze-cad-*; no in-tree user
+crates/blaze-cc	UNKNOWN: D174's C toolchain driver (c.md "The toolchain side"); nothing calls it, and no doc says whether it waits on wiring or was left
+crates/blaze-cert	UNKNOWN: trait-goal certificates (certificates.md; runtime.md rows V1, X2); neither blaze-solve nor the check names it
+crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); nothing calls it
+crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
+crates/blaze-facts	UNKNOWN: D119 rule 9's one question interface for the evaluator and the builder; neither blaze-consteval nor blaze-build names it, and no switch row opens it
+crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
+crates/blaze-macro-run	port of blaze-proc-macro's server (D175), unswitched: see tools/switches.txt
+crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it
+crates/blaze-parquet	UNKNOWN: the profile's tables as Parquet for DuckDB; named only by blaze-squeeze's dev-dependencies, no profile writer uses it
+crates/blaze-pg	library product, no in-tree user yet: blaze-sql's Postgres engine (sql.md); no driver over bstd's net is written
+crates/blaze-real	harness: its examples/stages.rs runs blaze's stages on a real checkout (tempo.md); its library is the macro census those runs print
+crates/blaze-rung-tiers	test crate with no library code: every ladder rung at the Reference and Fast tiers compared (D97, D197); its tests are its product
+crates/blaze-rungs	test data: the ladder's rungs as data, named only by blaze-rung-tiers's dev-dependencies
+crates/blaze-site-wasm	UNKNOWN: wasm32 cdylib leaf over blaze-site; the site builds site/renderer/wasm (package site-wasm), and nothing in the tree builds this one
+crates/blaze-sqlite	library product, no in-tree user yet: blaze-sql's SQLite driver (sql.md)
+crates/blaze-squeeze	measurement: examples/squeeze.rs measures cold-storage schemes for records (columns.md); off the build path by rule 51, nothing names it
+crates/blaze-ui-wasm	UNKNOWN: wasm32 cdylib leaf over blaze-ui::WorkbenchApp; no build script or page in the tree names it
+crates/blaze-v2-proof	test support: named only by blaze-format's dev-dependencies (the old invalidation oracle's shared helpers)
+crates/const-ast	UNKNOWN: typed syntax views for const macros (docs/future/const-macros.md stage 2, #1441), a future design with no user
+crates/rustc_abi	UNKNOWN: rustc's rustc_abi at the pinned toolchain; only vendor/rustc_type_ir names it, and no member reaches that fork
+crates/target-features	test support: named only by blaze-scope's and blaze-tier's dev-dependencies (rustc's target feature tables)
+crates/test-utils	test support: rust-analyzer's testing utilities, named only by dev-dependencies (parser, syntax, rustc_lexer, blaze-fmt, blaze-screen, blaze-graph)

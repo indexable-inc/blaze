@@ -38,14 +38,14 @@ fn give(hot: &mut AVec<'_, SlotId>, tier: &mut tier::Tier<'_>, effects: &mut AVe
 }
 
 fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let mut heat = Heat::new(SLOTS, HeatConfig { bound: 40 }, Alloc::global()).map_err(harness)?;
+    let mut heat = Heat::new(SLOTS, HeatConfig { bound: 40 }, blaze_own::testing::heap().alloc()).map_err(harness)?;
     heat.plant = plant;
-    let mut tier = tier::Tier::new(SLOTS, 2, Snapshot(0), Alloc::global()).map_err(harness)?;
+    let mut tier = tier::Tier::new(SLOTS, 2, Snapshot(0), blaze_own::testing::heap().alloc()).map_err(harness)?;
     // Each count stub's counter, as the stub counts it down, while its stub is in.
     let mut counters: [Option<u32>; SLOTS as usize] = [Some(heat.bound()); SLOTS as usize];
     let mut crossed = BTreeSet::new();
-    let mut hot = Own::new_in(Alloc::global());
-    let mut effects = Own::new_in(Alloc::global());
+    let mut hot = Own::new_in(blaze_own::testing::heap().alloc());
+    let mut effects = Own::new_in(blaze_own::testing::heap().alloc());
     let mut running: Vec<Job> = Vec::new();
     let mut optimized: BTreeMap<SlotId, u32> = BTreeMap::new();
     let mut snapshot = Snapshot(0);
@@ -81,7 +81,7 @@ fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             }
             2 if !running.is_empty() => {
                 let job = running.remove(tape.index(running.len(), "ended"));
-                let mut inlined = Own::new_in(Alloc::global());
+                let mut inlined = Own::new_in(blaze_own::testing::heap().alloc());
                 inlined.push(Inlined { instance: InstanceKey(key(99)), code: CodeId(key(98)) });
                 let lacks = [RecordKey(key(60 + u64::from(job.slot.0)))];
                 let ended = if !lacked.contains(&job.slot) && tape.coin("lacks a record") {
@@ -189,8 +189,8 @@ fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         Function { instance: instance(h), code: CodeId(key(12)) },
     ];
     // Run one: f is hot; the optimizer absorbs g and h at their identities of run one.
-    let mut tier = tier::Tier::new(3, 1, Snapshot(0), Alloc::global()).map_err(harness)?;
-    let mut effects = Own::new_in(Alloc::global());
+    let mut tier = tier::Tier::new(3, 1, Snapshot(0), blaze_own::testing::heap().alloc()).map_err(harness)?;
+    let mut effects = Own::new_in(blaze_own::testing::heap().alloc());
     tier.hot(f, instance(f), &mut effects).map_err(harness)?;
     let Some(tier::Effect::Optimize(job)) = effects.pop() else {
         return Err(Broke::Harness("the tier did not start f".into()));
@@ -199,7 +199,7 @@ fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         Callee { instance: first[1].instance, code: first[1].code },
         Callee { instance: first[2].instance, code: first[2].code },
     ];
-    let ended = match InlinesAll.optimize(job.instance, &callees, Alloc::global()) {
+    let ended = match InlinesAll.optimize(job.instance, &callees, blaze_own::testing::heap().alloc()) {
         Ok(Made::Done(optimized)) => tier::Ended::Record(optimized),
         Ok(Made::Need(_)) => return Err(Broke::Harness("InlinesAll lacks nothing".into())),
         Err(why) => tier::Ended::Failed(why),
@@ -218,9 +218,9 @@ fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         second[2].code = CodeId(key(22));
     }
     let config = ParentConfig { workers: 2, compile_bound: Nanos(1 << 40), most_waiters: 8 };
-    let mut parent = Parent::new(&second, config, Alloc::global()).map_err(harness)?;
+    let mut parent = Parent::new(&second, config, blaze_own::testing::heap().alloc()).map_err(harness)?;
     parent.plant = plant;
-    let mut out = Own::new_in(Alloc::global());
+    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
     parent.start(&[f], &[], Nanos(0), &mut out).map_err(harness)?;
     out.clear();
     let fast = CodeRef(key(700));

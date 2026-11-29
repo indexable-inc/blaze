@@ -2084,7 +2084,7 @@ fn with_shaped_md_spans<R>(
     m: CellMetrics,
     f: impl FnOnce(&[ShapedToken]) -> R,
 ) -> R {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::collections::HashMap;
 
     thread_local! {

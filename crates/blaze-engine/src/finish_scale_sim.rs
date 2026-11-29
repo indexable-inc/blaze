@@ -22,9 +22,9 @@
 //! reader's row is of serial 1: each reader is stale for each owed cell it reads. The scope runs
 //! class 0, so its owed cells, and only those, have every reader made again and settle.
 
-use std::format;
+use ::alloc::format;
+use ::alloc::vec::Vec as StdVec;
 use std::println;
-use std::vec::Vec as StdVec;
 
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::cells::Cell;

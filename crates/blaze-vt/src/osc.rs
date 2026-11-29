@@ -1297,9 +1297,9 @@ pub fn url_percent_decode(buf: &[u8], out: &mut impl FnMut(u8)) -> Result<(), De
         if src + 2 >= buf.len() {
             return Err(DecodeError);
         }
-        let hex = |c: u8| char::from(c).to_digit(16).ok_or(DecodeError);
+        let hex = |c: u8| blaze_hex::nibble(c).ok_or(DecodeError);
         let (hi, lo) = (hex(buf[src + 1])?, hex(buf[src + 2])?);
-        out((hi << 4 | lo) as u8);
+        out(hi << 4 | lo);
         src += 3;
     }
     Ok(())

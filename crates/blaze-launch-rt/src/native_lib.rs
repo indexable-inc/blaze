@@ -142,12 +142,7 @@ pub fn open_refused(record: RecordId, said: &str) -> NativeError {
 
 impl fmt::Display for NativeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hex = |f: &mut fmt::Formatter<'_>, record: &RecordId| -> fmt::Result {
-            for byte in &record.0[..6] {
-                write!(f, "{byte:02x}")?;
-            }
-            Ok(())
-        };
+        let hex = |f: &mut fmt::Formatter<'_>, record: &RecordId| -> fmt::Result { fmt::Display::fmt(&blaze_hex::Hex(&record.0[..6]), f) };
         match self {
             NativeError::Open { record } => {
                 f.write_str("the native library record ")?;
@@ -338,14 +333,9 @@ pub fn record_path(folder: &[u8], id: RecordId, out: &mut [u8; PATH_MOST]) -> Re
     if len + 1 > PATH_MOST {
         return Err(RunModeError::StorePath { len: len + 1 });
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out[..folder.len()].copy_from_slice(folder);
     out[folder.len()] = b'/';
-    for (index, byte) in id.0.iter().enumerate() {
-        let at = folder.len() + 1 + index * 2;
-        out[at] = HEX[usize::from(byte >> 4)];
-        out[at + 1] = HEX[usize::from(byte & 0xf)];
-    }
+    out[folder.len() + 1..len].copy_from_slice(&blaze_hex::encode_array::<32, 64>(&id.0));
     out[len] = 0;
     Ok(len)
 }

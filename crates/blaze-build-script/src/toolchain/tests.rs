@@ -10,7 +10,7 @@ use super::{
 use crate::native::Runner;
 
 fn hex(bytes: &[u8; 32]) -> std::string::String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    format!("{}", blaze_hex::Hex(bytes))
 }
 
 /// Both rows of the checked-in table, as D69 pins them.

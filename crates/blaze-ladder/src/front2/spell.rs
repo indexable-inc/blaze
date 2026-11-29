@@ -124,11 +124,12 @@ pub enum ItemUnspelled {
 
 /// The spelling of `n` in the head of `item` as its own text writes it: a name a finding
 /// carries that the body never wrote (E0063's unwritten field, named by the ADT's head). The
-/// item's head is lowered again from its text and read as a body's is ([`Spelling::of`]).
-pub fn spell_in_item<'n, S: NamesSource<'n>>(names: S, item: LibKey, n: Name) -> Result<Box<str>, ItemUnspelled> {
+/// item's head is lowered again from its text and read as a body's is ([`Spelling::of_in`]),
+/// its table in `alloc` (scratch: gone when this returns).
+pub fn spell_in_item<'n, S: NamesSource<'n>>(names: S, item: LibKey, n: Name, alloc: Alloc<'static>) -> Result<Box<str>, ItemUnspelled> {
     let text = names.text_of(item).ok_or(ItemUnspelled::NoText(item))?.text;
     super::heads::with_lowered(names, item, text, |view| {
-        let spell = Spelling::of(view).map_err(ItemUnspelled::Names)?;
+        let spell = Spelling::of_in(view, alloc).map_err(ItemUnspelled::Names)?;
         spell.get(n).map(Box::from).map_err(|u| ItemUnspelled::Absent(item, u))
     })
     .map_err(ItemUnspelled::Head)?

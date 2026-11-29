@@ -2,7 +2,7 @@
 //! computed over a LIR [`View`] to drive cost-model inlining, specialization scoring, and
 //! incremental ThinLTO early cutoff.
 
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 use core::convert::Infallible;
 
 use blaze_own::Vec;

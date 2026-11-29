@@ -805,7 +805,7 @@ pub(crate) mod folder {
     use blaze_remote::published::{Candidate, Class, Layout, lay_out_bound};
     use blaze_remote::read::form::HEAD_LEN;
     use blaze_remote::read::{Head, Namespace, Object, Sealed};
-    use blaze_remote::trust::Signer;
+    use blaze_remote::trust::{Ledger, Signer};
     use bstd::cx::Cx;
     use bstd::fs::{Content, Dir, FsKind, ReadWrite};
     use bstd::path::Path;
@@ -864,7 +864,7 @@ pub(crate) mod folder {
 
     /// The folder's head, checked as a reader checks it (bound to `set`, signed by `signer`):
     /// `None` when there is none. At most one byte past a head is read.
-    fn current_head(cx: &Cx, dir: &Dir<ReadWrite>, set: &SetName<'_>, signer: &Signer) -> Result<Option<([u8; HEAD_LEN], Head)>, PublishedError> {
+    fn current_head(cx: &Cx, dir: &Dir<ReadWrite>, set: &SetName<'_>, signer: &Signer, ledger: &Ledger<'_>) -> Result<Option<([u8; HEAD_LEN], Head)>, PublishedError> {
         let failed = |error| PublishedError::Folder { what: "the set's head", error };
         let path = Path::new("head").map_err(PublishedError::Path)?;
         let file = match dir.open_read(cx, &path) {
@@ -875,7 +875,7 @@ pub(crate) mod folder {
         let mut bytes = [0u8; HEAD_LEN + 1];
         let n = file.read_into(&mut bytes, 0).wait(cx).map_err(failed)?;
         let keys = [signer.public()];
-        let head = Head::decode(&bytes[..n], Namespace::PUBLIC, &SetCheck { set: set.id(), keys: &keys, seen: 0 }).map_err(PublishedError::Head)?;
+        let head = Head::decode(&bytes[..n], Namespace::PUBLIC, &SetCheck { set: set.id(), keys: &keys, seen: 0, ledger }).map_err(PublishedError::Head)?;
         let mut held = [0u8; HEAD_LEN];
         held.copy_from_slice(&bytes[..HEAD_LEN]);
         Ok(Some((held, head)))
@@ -898,7 +898,9 @@ pub(crate) mod folder {
             let layout = Layout { segment_bytes, page_entries: PAGE_ENTRIES, generation };
             lay_out_bound(&candidates, layout, Some(&id), signer, alloc).map_err(PublishedError::Lay)
         };
-        let current = current_head(cx, dir, set, signer)?;
+        // The publisher's one check of its folder's head, counted in a ledger of its own.
+        let ledger = Ledger::new(alloc);
+        let current = current_head(cx, dir, set, signer, &ledger)?;
         let generation = current.as_ref().map_or(1, |(_, head)| head.generation);
         let laid = lay(generation)?;
         let same = current.as_ref().is_some_and(|(bytes, _)| laid.objects.iter().any(|sealed| sealed.object == Object::Head && sealed.bytes.as_slice() == bytes.as_slice()));

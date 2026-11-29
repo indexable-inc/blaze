@@ -9,7 +9,9 @@
 //! reads the same. With a width, the lines of the box wrap at words; a command never wraps,
 //! so it pastes whole.
 
-use std::borrow::Cow;
+use blaze_data::{ToValue, Value};
+use blaze_json::{BytesAs, KeyOrder, WriteOptions};
+use blaze_own::{AString, Alloc};
 
 use crate::{Report, Severity, Span, Text};
 
@@ -82,22 +84,31 @@ pub fn render_into(out: &mut String, report: &Report, caps: Caps, roots: &Roots<
     body(out, report, caps, roots, 0);
 }
 
-/// `report` as one line of JSON, without its newline: every field, nothing shortened.
-pub fn json(report: &Report) -> String {
-    // A report keys no map by anything but text and holds no float: it always has JSON.
-    sonic_rs::to_string(report).expect("a report has a JSON rendering")
+/// How a report is written as JSON: one line, each map's keys in the order its type declares
+/// them (crate::data), no bytes.
+const JSON: WriteOptions =
+    WriteOptions { style: blaze_json::Style::Compact, keys: KeyOrder::Insertion, bytes: BytesAs::Refuse };
+
+/// `report` as one line of JSON in `alloc`, without its newline: every field, nothing
+/// shortened.
+pub fn json<'a>(report: &Report, alloc: Alloc<'a>) -> AString<'a> {
+    match blaze_json::to_string_of_in(report, JSON, alloc) {
+        Ok(text) => text,
+        Err(error) => unreachable!("a report holds no bytes and no float, so JSON says all of it: {error}"),
+    }
 }
 
-/// `report` as a `--message-format=json` line, without its newline:
+/// `report` as a `--message-format=json` line in `alloc`, without its newline:
 /// `{"reason":"blaze-report","report":{...}}`.
-pub fn json_message(report: &Report) -> String {
-    #[derive(serde::Serialize)]
-    struct Message<'a> {
-        reason: &'static str,
-        report: &'a Report,
+pub fn json_message<'a>(report: &Report, alloc: Alloc<'a>) -> AString<'a> {
+    let message = crate::data::map_of(
+        [("reason", Value::Text(AString::from_str_in("blaze-report", alloc))), ("report", report.to_value(alloc))],
+        alloc,
+    );
+    match blaze_json::to_string_in(&message, JSON, alloc) {
+        Ok(text) => text,
+        Err(error) => unreachable!("a report holds no bytes and no float, so JSON says all of it: {error}"),
     }
-    sonic_rs::to_string(&Message { reason: "blaze-report", report })
-        .expect("a report has a JSON rendering")
 }
 
 /// The headline, its rule in brackets, and the newline.
@@ -255,12 +266,12 @@ fn footer(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inde
     }
     out.push('\n');
     spaces(out, indent + 2);
+    // Styled where there is colour; without, `styled` writes the words alone.
     let explain = |out: &mut String, name: &str| {
-        let command = format!("blaze explain {name}"); // alloc: a report's, once
-        match caps.color {
-            true => painted(out, caps, CODE, &command),
-            false => out.push_str(&command),
-        }
+        styled(out, caps, CODE, |out| {
+            out.push_str("blaze explain ");
+            out.push_str(name);
+        })
     };
     match (&report.log, more) {
         (Some(log), more) => {
@@ -333,48 +344,51 @@ fn piece(out: &mut String, span: &Span, caps: Caps, roots: &Roots<'_>) {
 
 /// A path as shown from `roots`, dim, and a link to the file where the terminal has links.
 fn path(out: &mut String, path: &str, caps: Caps, roots: &Roots<'_>) {
-    let shown = shown(path, roots);
-    let target = match (path.starts_with('/'), roots.workspace) {
-        (true, _) => Some(Cow::Borrowed(path)),
-        (false, Some(workspace)) => {
-            Some(Cow::Owned(format!("{}/{path}", workspace.trim_end_matches('/'))))
-        } // alloc: a report's, once
+    // The file a link names, in pieces written one after another: the path itself when it is
+    // absolute, else the path below the workspace's root; none for a relative path and no
+    // workspace.
+    let target: Option<[&str; 3]> = match (path.starts_with('/'), roots.workspace) {
+        (true, _) => Some(["", "", path]),
+        (false, Some(workspace)) => Some([workspace.trim_end_matches('/'), "/", path]),
         (false, None) => None,
     };
     let link = caps.links && target.is_some();
-    if let (true, Some(target)) = (link, &target) {
+    if let (true, Some(target)) = (link, target) {
         out.push_str("\x1b]8;;file://");
-        for byte in target.bytes() {
+        for byte in target.iter().flat_map(|piece| piece.bytes()) {
             match byte {
                 b'%' | b' ' | 0..=0x1f | 0x7f.. => {
-                    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                    let [high, low] = blaze_hex::byte_upper(byte);
                     out.push('%');
-                    out.push(HEX[(byte >> 4) as usize] as char);
-                    out.push(HEX[(byte & 0xf) as usize] as char);
+                    out.push(char::from(high));
+                    out.push(char::from(low));
                 }
                 _ => out.push(byte as char),
             }
         }
         out.push_str("\x1b\\");
     }
-    painted(out, caps, DIM, &shown);
+    styled(out, caps, DIM, |out| shown_into(out, path, roots));
     if link {
         out.push_str("\x1b]8;;\x1b\\");
     }
 }
 
-/// `path` from the workspace's root (`.` for the root), else from home as `~/...`, else whole.
-pub(crate) fn shown<'p>(path: &'p str, roots: &Roots<'_>) -> Cow<'p, str> {
+/// `path` from the workspace's root (`.` for the root), else from home as `~/...`, else whole,
+/// at the end of `out`.
+fn shown_into(out: &mut String, path: &str, roots: &Roots<'_>) {
     if let Some(rest) = roots.workspace.and_then(|root| below(path, root)) {
-        return Cow::Borrowed(if rest.is_empty() { "." } else { rest });
+        return out.push_str(if rest.is_empty() { "." } else { rest });
     }
     if let Some(rest) = roots.home.and_then(|home| below(path, home)) {
-        return match rest.is_empty() {
-            true => Cow::Borrowed("~"),
-            false => Cow::Owned(format!("~/{rest}")), // alloc: a report's, once
-        };
+        out.push('~');
+        if !rest.is_empty() {
+            out.push('/');
+            out.push_str(rest);
+        }
+        return;
     }
-    Cow::Borrowed(path)
+    out.push_str(path);
 }
 
 /// What of `path` is below `dir`: `""` for `dir` itself, `None` for a path outside it.
@@ -393,7 +407,7 @@ fn below<'p>(path: &'p str, dir: &str) -> Option<&'p str> {
 
 /// A time: `0.12s` below 10 seconds, `38s` below a minute, `1m12s`, `2h05m`.
 pub(crate) fn took_into(out: &mut String, ns: u64) {
-    use std::fmt::Write as _;
+    use core::fmt::Write as _;
     let secs = ns / 1_000_000_000;
     // Writing to a String cannot fail.
     let _ = match secs {
@@ -421,7 +435,7 @@ fn styled(out: &mut String, caps: Caps, style: &str, write: impl FnOnce(&mut Str
 }
 
 fn spaces(out: &mut String, count: usize) {
-    out.extend(std::iter::repeat_n(' ', count));
+    out.extend(core::iter::repeat_n(' ', count));
 }
 
 /// A text cut at its spaces for wrapping: each atom a word or a styled span, the spaces

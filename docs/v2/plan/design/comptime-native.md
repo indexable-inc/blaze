@@ -27,9 +27,11 @@ Paths below are under the tree root; `pm/` is `crates/blaze-proc-macro/src`.
   call, or refused with the real errno; a name not in the table is refused when the record is
   bound, never bound to the real C library. Its core (`sys.rs`) is a sans-IO machine over the
   guest machine.
-- The native run itself (`crates/blaze-launcher/src/comptime.rs`, `pm/native_script.rs`,
-  `pm/native_bridge.rs`) and the wasm-against-native adapter (`pm/comptime_equal.rs`) are built,
-  not wired: only their tests call them.
+- The native run itself (`crates/blaze-launcher/src/comptime.rs`, `pm/native_script.rs`) and the
+  wasm-against-native adapter (`pm/comptime_equal.rs`) are built, not wired: only their tests
+  call them. There is no native proc-macro route: `pm/native_bridge.rs` (the host's
+  rust-analyzer proc-macro server) is deleted, and a proc-macro crate with no wasm module is
+  refused by name.
 
 ## The grants
 

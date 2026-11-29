@@ -86,7 +86,7 @@ mod unix {
     pub(crate) fn wait4(pid: pid_t) -> io::Result<(c_int, libc::rusage)> {
         let mut status = 0;
         // SAFETY: `rusage` is a C struct of integers, for which all-zero bytes is a valid value.
-        let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+        let mut rusage: libc::rusage = unsafe { core::mem::zeroed() };
         // SAFETY: `status` and `rusage` are live locals the call writes and does not keep; a
         // pid that is not a child fails with `ECHILD`, touching neither.
         let reaped = unsafe { proc::wait4(pid, &mut status, 0, (&raw mut rusage).cast()) };
@@ -130,7 +130,7 @@ mod unix {
     /// through `crate::wait::readable` on a deadline made here, so an interrupted wait goes on
     /// for what is left of `ms`, never anew; a caller that waits again in a loop holds its own
     /// `Deadline` and calls `wait::readable` itself.
-    pub(crate) fn poll(fds: &mut [libc::pollfd], ms: c_int) -> io::Result<usize> {
+    pub(crate) fn poll(fds: &mut [sys_io::PollFd], ms: c_int) -> io::Result<usize> {
         use crate::wait::{self, Clock as _, Deadline, Monotonic, Waited};
         if ms == 0 {
             return ready_now(fds);
@@ -138,7 +138,7 @@ mod unix {
         let clock = Monotonic::new();
         let deadline = u64::try_from(ms)
             .ok()
-            .map(|ms| Deadline::after(clock.now(), std::time::Duration::from_millis(ms)));
+            .map(|ms| Deadline::after(clock.now(), core::time::Duration::from_millis(ms)));
         match wait::readable("the descriptors of a blaze-core poll", fds, deadline, &clock) {
             Ok(Waited::Ready(ready)) => Ok(ready),
             Ok(Waited::Deadline) => Ok(0),
@@ -147,14 +147,9 @@ mod unix {
     }
 
     /// Which of `fds` are ready now: one `poll` with a timeout of 0, which never blocks.
-    fn ready_now(fds: &mut [libc::pollfd]) -> io::Result<usize> {
+    fn ready_now(fds: &mut [sys_io::PollFd]) -> io::Result<usize> {
         nfds_t::try_from(fds.len())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: both types are repr(C) pollfd with the same int, short, short fields.
-        // The cast keeps the exclusive borrow and length, including room to write revents.
-        let fds = unsafe {
-            std::slice::from_raw_parts_mut(fds.as_mut_ptr().cast::<sys_io::PollFd>(), fds.len())
-        };
         sys_io::poll(fds, Some(blaze_sys::Timespec::ZERO))
             .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
     }
@@ -181,7 +176,7 @@ mod unix {
         // SAFETY: both IoSliceMut types have the Unix iovec ABI. The exclusive borrow covers
         // every descriptor and its writable buffer for this call, which retains neither.
         let slices =
-            unsafe { std::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
+            unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
         blaze_sys::posix::io::preadv(blaze_sys::Fd::new(fd.as_raw_fd()), slices, at)
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
@@ -337,7 +332,7 @@ mod unix {
         // SAFETY: a NUL-terminated path borrowed across the call; a null `times` means now.
         checked(unsafe {
             blaze_sys::posix::proc::utimensat(
-                blaze_sys::posix::thread::AT_FDCWD, path.as_ptr(), std::ptr::null(),
+                blaze_sys::posix::thread::AT_FDCWD, path.as_ptr(), core::ptr::null(),
                 blaze_sys::posix::thread::AT_SYMLINK_NOFOLLOW,
             )
         })
@@ -390,22 +385,14 @@ mod unix {
     /// `IOPRIO_CLASS_IDLE` (`who` 0 is the calling thread).
     #[cfg(target_os = "linux")]
     pub(crate) fn idle_io<R>(f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
-        const IOPRIO_WHO_PROCESS: core::ffi::c_long = 1;
-        const IOPRIO_CLASS_IDLE: core::ffi::c_long = 3;
-        const IOPRIO_CLASS_SHIFT: core::ffi::c_long = 13;
-        // SAFETY: no pointers; asks the calling thread's IO priority.
-        let was = unsafe { libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0) };
-        if was < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let idle = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
-        // SAFETY: no pointers; sets the calling thread's IO priority.
-        if unsafe { libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, idle) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        use blaze_sys::linux::task::{IoPriority, ioprio_get, ioprio_set};
+        let os = |errno: blaze_sys::Errno| io::Error::from_raw_os_error(i32::from(errno.raw()));
+        // The calling thread's IO priority, put back exactly after.
+        let was = ioprio_get().map_err(os)?;
+        ioprio_set(IoPriority::IDLE).map_err(os)?;
         let result = f();
-        // SAFETY: as above, back to what it was.
-        unsafe { libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, was) };
+        // Back to what it was; as before, a refusal of the restore is not looked at.
+        _ = ioprio_set(was);
         result
     }
 
@@ -534,11 +521,10 @@ mod tests {
         use std::os::fd::AsFd as _;
         let (reader, writer) = std::io::pipe().unwrap();
         assert_eq!(super::write(writer.as_fd(), b"blaze").unwrap(), 5);
-        let mut fds = [libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&reader),
-            events: blaze_sys::posix::io::PollEvents::IN.bits(),
-            revents: 0,
-        }];
+        let mut fds = [blaze_sys::posix::io::PollFd::new(
+            blaze_sys::Fd::new(std::os::fd::AsRawFd::as_raw_fd(&reader)),
+            blaze_sys::posix::io::PollEvents::IN,
+        )];
         assert_eq!(super::poll(&mut fds, 0).unwrap(), 1);
         let mut into = [0; 16];
         assert_eq!(super::read(reader.as_fd(), &mut into).unwrap(), 5);

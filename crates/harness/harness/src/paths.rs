@@ -26,8 +26,8 @@ pub enum KernelMissing {
     NoExe(std::io::Error),
 }
 
-impl std::fmt::Display for KernelMissing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for KernelMissing {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         const HOW: &str = "set HARNESS_ROOT to the directory holding src/mcp.ts (crates/harness/mcp in a blaze checkout)";
         match self {
             Self::Env(p) => write!(f, "harness's kernel: HARNESS_ROOT is {}, which has no {KERNEL}; {HOW}", p.display()),
@@ -41,10 +41,11 @@ impl std::fmt::Display for KernelMissing {
     }
 }
 
-impl std::error::Error for KernelMissing {}
+impl core::error::Error for KernelMissing {}
 
-/// Find the kernel's directory: $HARNESS_ROOT, else the `mcp` directory beside the nearest ancestor of the running
-/// binary that has one (`crates/harness/target*/<profile>/harness` finds `crates/harness/mcp`).
+/// Find the kernel's directory: $HARNESS_ROOT, else the `mcp` directory beside (or, from the repository root,
+/// `crates/harness/mcp` under) the nearest ancestor of the running binary that has one (`target*/<profile>/harness` at
+/// the repository root finds `crates/harness/mcp`).
 fn find_root() -> Result<PathBuf, KernelMissing> {
     if let Some(p) = std::env::var_os("HARNESS_ROOT").map(PathBuf::from) {
         return match p.join(KERNEL).is_file() {
@@ -53,7 +54,7 @@ fn find_root() -> Result<PathBuf, KernelMissing> {
         };
     }
     let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(KernelMissing::NoExe)?;
-    exe.ancestors().map(|a| a.join("mcp")).find(|m| m.join(KERNEL).is_file()).ok_or(KernelMissing::NearExe(exe))
+    exe.ancestors().flat_map(|a| [a.join("mcp"), a.join("crates/harness/mcp")]).find(|m| m.join(KERNEL).is_file()).ok_or(KernelMissing::NearExe(exe))
 }
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();

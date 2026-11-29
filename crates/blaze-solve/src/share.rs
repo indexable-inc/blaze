@@ -44,6 +44,7 @@
 
 use core::hash::{Hash, Hasher};
 
+use blaze_hash::Fnv1a64;
 use blaze_own::{Alloc, Vec};
 
 use crate::assembly::Via;
@@ -213,82 +214,15 @@ pub fn key_digest(words: &[u32]) -> u128 {
 }
 
 /// The digest of a read list, sorted and each once: its length, then each read as its derived
-/// `Hash` writes it through [`Fnv`] (every integer little-endian at a fixed width, so the
-/// digest holds nothing of the machine: rule 25).
+/// `Hash` writes it through blaze-hash's [`Fnv1a64`] (every integer little-endian at a fixed
+/// width, so the digest holds nothing of the machine: rule 25), then the final mix.
 pub fn reads_digest(reads: &[Read]) -> u64 {
-    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut h = Fnv1a64::new();
     h.write_u64(reads.len() as u64);
     for r in reads {
         r.hash(&mut h);
     }
-    h.finish()
-}
-
-/// FNV-1a over bytes, each integer written little-endian at its own width (`usize` and `isize`
-/// as 64 bits).
-struct Fnv(u64);
-
-impl Hasher for Fnv {
-    fn finish(&self) -> u64 {
-        let mut h = self.0;
-        h ^= h >> 31;
-        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        h ^ (h >> 29)
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-
-    fn write_u8(&mut self, v: u8) {
-        self.write(&[v]);
-    }
-
-    fn write_u16(&mut self, v: u16) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn write_u32(&mut self, v: u32) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn write_u64(&mut self, v: u64) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn write_u128(&mut self, v: u128) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn write_usize(&mut self, v: usize) {
-        self.write(&(v as u64).to_le_bytes());
-    }
-
-    fn write_i8(&mut self, v: i8) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn write_i16(&mut self, v: i16) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn write_i32(&mut self, v: i32) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn write_i64(&mut self, v: i64) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn write_i128(&mut self, v: i128) {
-        self.write(&v.to_le_bytes());
-    }
-
-    fn write_isize(&mut self, v: isize) {
-        self.write(&(v as i64).to_le_bytes());
-    }
+    crate::search::finish_mix(h.get())
 }
 
 /// An entry as the solver copies it out of the table ([`GoalShare::get`]'s `see`), in the

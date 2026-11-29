@@ -60,7 +60,7 @@ pub struct Frame {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, gpu::Pod)]
+#[derive(Copy, Clone, Default, gpu::Pod)]
 pub struct PanelInst {
     /// x, y, w, h (points, y down).
     pub rect: Vec4,
@@ -88,7 +88,7 @@ pub struct PanelInst {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, gpu::Pod)]
+#[derive(Copy, Clone, Default, gpu::Pod)]
 pub struct LineInst {
     /// ax, ay, bx, by (points, y down).
     pub seg: Vec4,
@@ -222,7 +222,7 @@ fn clip_pos(pt: Vec2, frame: &Frame) -> Position {
 
 // ---- panels --------------------------------------------------------------------------------------------------
 
-#[derive(Copy, Clone, Debug, gpu::Varyings)]
+#[derive(Copy, Clone, gpu::Varyings)]
 pub struct PanelV {
     pub pos: Position,
     pub local: Vec2,
@@ -420,7 +420,7 @@ pub fn panel_shade(v: PanelV, frame: &Frame, p: PanelInst) -> Vec4 {
 // it that its own end lies on. Beyond the vertex both capsules are the same disc, so the split is
 // invisible and the join is round.
 
-#[derive(Copy, Clone, Debug, gpu::Varyings)]
+#[derive(Copy, Clone, gpu::Varyings)]
 pub struct LineV {
     pub pos: Position,
     pub pt: Vec2,
@@ -492,7 +492,7 @@ pub fn line_fs(v: LineV, frame: &Frame, insts: &[LineInst]) -> Vec4 {
 // as a panel is.
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, gpu::Pod)]
+#[derive(Copy, Clone, Default, gpu::Pod)]
 pub struct PathInst {
     /// The box round the path (points, y down).
     pub rect: Vec4,
@@ -548,7 +548,7 @@ pub fn path_fs(v: LineV, frame: &Frame, insts: &[PathInst], edges: &[Vec4]) -> V
 // ---- pictures -------------------------------------------------------------------------------------------------
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, gpu::Pod)]
+#[derive(Copy, Clone, Default, gpu::Pod)]
 pub struct ImageInst {
     /// x, y, w, h (points).
     pub rect: Vec4,
@@ -566,7 +566,7 @@ pub struct ImageInst {
     pub hdr: Vec4,
 }
 
-#[derive(Copy, Clone, Debug, gpu::Varyings)]
+#[derive(Copy, Clone, gpu::Varyings)]
 pub struct ImageV {
     pub pos: Position,
     pub uv: Vec2,
@@ -725,7 +725,7 @@ pub fn bt2020_to_709(c: Vec3) -> Vec3 {
 // ---- live pictures (media/: a Shader's or a Video's latest finished frame) ------------------------------------------
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, gpu::Pod)]
+#[derive(Copy, Clone, Default, gpu::Pod)]
 pub struct SurfaceInst {
     /// x, y, w, h (points).
     pub rect: Vec4,
@@ -743,7 +743,7 @@ pub struct SurfaceInst {
     pub hdr: Vec4,
 }
 
-#[derive(Copy, Clone, Debug, gpu::Varyings)]
+#[derive(Copy, Clone, gpu::Varyings)]
 pub struct SurfaceV {
     pub pos: Position,
     pub local: Vec2,
@@ -802,7 +802,7 @@ pub fn surface_fs(v: SurfaceV, frame: &Frame, insts: &[SurfaceInst], tex: &Textu
 // distances (in pixels) antialiased over the distance's own screen derivative.
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, gpu::Pod)]
+#[derive(Copy, Clone, Default, gpu::Pod)]
 pub struct SpriteInst {
     /// the cell: x, y, w, h (device pixels).
     pub rect: IVec4,
@@ -824,7 +824,7 @@ pub const SPRITE_DIAGONAL: u32 = 7;
 pub const SPRITE_BRAILLE: u32 = 8;
 pub const SPRITE_POWERLINE: u32 = 9;
 
-#[derive(Copy, Clone, Debug, gpu::Varyings)]
+#[derive(Copy, Clone, gpu::Varyings)]
 pub struct SpriteV {
     pub pos: Position,
     pub inst: Flat<u32>,
@@ -1195,7 +1195,7 @@ pub fn sprite_fs(v: SpriteV, insts: &[SpriteInst]) -> Vec4 {
 
 // ---- text -----------------------------------------------------------------------------------------------------
 
-#[derive(Copy, Clone, Debug, gpu::Varyings)]
+#[derive(Copy, Clone, gpu::Varyings)]
 pub struct GlyphV {
     pub pos: Position,
     pub uv: Vec2,

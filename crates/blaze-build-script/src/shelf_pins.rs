@@ -22,7 +22,7 @@ use blaze_own::{AVec, Alloc, Vec};
 
 use blaze_pins::CLANG_PATH;
 
-use crate::toolchain::{SHELF_MEMBERS, hex32, object, scalar};
+use crate::toolchain::{SHELF_MEMBERS, object, scalar};
 
 /// One program's row: the archive member and its SHA-256.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,16 +54,7 @@ pub enum ShelfPinError<'t> {
     Differs { target: &'t str, member: &'t str, want: [u8; 32], got: [u8; 32] },
 }
 
-struct Hex<'b>(&'b [u8; 32]);
-
-impl core::fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
+use blaze_hex::Hex;
 
 impl core::fmt::Display for ShelfPinError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -111,7 +102,9 @@ fn program_row<'t>(row: &'t str, target: &'t str, program: &'t str) -> Result<Sh
         Some((top, rest)) if !top.is_empty() && SHELF_MEMBERS.iter().any(|m| *m == rest) => rest,
         _ => return Err(malformed("member")),
     };
-    let sha256 = scalar(body, "sha256").and_then(hex32).ok_or(malformed("sha256"))?;
+    let sha256 = scalar(body, "sha256")
+        .and_then(|s| blaze_hex::decode_array::<32>(s.as_bytes()).ok())
+        .ok_or(malformed("sha256"))?;
     Ok(ShelfProgram { name: program, member, shelf_path, sha256 })
 }
 

@@ -6,11 +6,13 @@
 //! number pushed exactly once, an entry reported lost only once the producer had opened the
 //! block of the entry `len` after it (only the oldest are lost, and the gap count is exact).
 
-use std::sync::atomic::Ordering;
+use core::sync::atomic::Ordering;
 
+use blaze_own::testing::TestHeap;
+use blaze_own::{CollectIn, Vec as Own, format_in};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::{Lap, SimCells, harness, key, oracle};
+use super::{List, SimCells, harness, key, oracle};
 use crate::Plant;
 use crate::ring::{Cells, Drain, Event, Got, Op, PUSH_OPS, Ring, Step, push_ops_planted};
 
@@ -43,14 +45,14 @@ struct Reader {
     lane: usize,
     drain: Option<Drain>,
     /// Per lane: the next number the reports must start at.
-    next: std::vec::Vec<u64>,
+    next: List<u64>,
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let lanes = tape.range(1..5, "lanes") as usize;
     let len = 1u64 << tape.range(1..4, "ring length, log 2");
     let cells = SimCells::new(lanes * Ring::words(len));
-    let mut producers: std::vec::Vec<Producer> = (0..lanes)
+    let mut producers: List<Producer> = (0..lanes)
         .map(|lane| Producer {
             ring: Ring { base: lane * Ring::words(len), len },
             lane: lane as u32,
@@ -60,8 +62,8 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             op: PUSH_OPS,
             frontier: 0,
         })
-        .collect();
-    let mut reader = Reader { lane: 0, drain: None, next: vec![0; lanes] };
+        .collect_in(TestHeap);
+    let mut reader = Reader { lane: 0, drain: None, next: Own::from_elem_in(0, lanes, TestHeap) };
     let reader_weight = tape.range(1..8, "reader's share of steps");
     let mut finishing = false;
     // Whether the last pass began at lane 0: a drain running when the pushes ended finishes
@@ -73,8 +75,8 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         if steps > 1_000_000 {
             return Err(harness("the schedule did not end"));
         }
-        let busy: std::vec::Vec<usize> =
-            (0..lanes).filter(|at| producers[*at].n < producers[*at].total).collect();
+        let busy: List<usize> =
+            (0..lanes).filter(|at| producers[*at].n < producers[*at].total).collect_in(TestHeap);
         if busy.is_empty() && !finishing {
             // Every push is done: one last full pass, from lane 0, to account for everything.
             finishing = true;
@@ -92,10 +94,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 p.op = 0;
             }
             if !cells.apply(p.ops[p.op]) {
-                return Err(Broke::Oracle(format!(
-                    "a producer blocked: lane {} waited to push entry {}",
-                    p.lane, p.n
-                )));
+                return Err(Broke::oracle(format_in!(TestHeap, "a producer blocked: lane {} waited to push entry {}", p.lane, p.n)));
             }
             if let Op::Store { at, value, .. } = p.ops[p.op]
                 && at == p.ring.frontier()
@@ -122,28 +121,26 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 let (from, count) = match got {
                     Got::Event { n, event } => {
                         oracle(event == event_of(lane as u32, n), || {
-                            format!("torn: lane {lane} entry {n} was read as {event:?}")
+                            format_in!(TestHeap, "torn: lane {lane} entry {n} was read as {event:?}")
                         })?;
                         (n, 1)
                     }
                     Got::Lost { from, count } => {
                         oracle(from + count + len <= frontier, || {
-                            format!(
-                                "gap count: lane {lane} reported entries {from}..{} lost, but the producer opened entries only below {frontier} (ring of {len})",
-                                from + count
-                            )
+                            format_in!(TestHeap, "gap count: lane {lane} reported entries {from}..{} lost, but the producer opened entries only below {frontier} (ring of {len})",
+                            from + count)
                         })?;
                         (from, count)
                     }
                 };
                 oracle(from == reader.next[lane], || {
-                    format!("gap count: lane {lane} reported from {from} where {} was next", reader.next[lane])
+                    format_in!(TestHeap, "gap count: lane {lane} reported from {from} where {} was next", reader.next[lane])
                 })?;
                 reader.next[lane] = from + count;
             }
             Step::Done { next } => {
                 oracle(next == reader.next[lane], || {
-                    format!("gap count: lane {lane}'s drain ended at {next}, its reports at {}", reader.next[lane])
+                    format_in!(TestHeap, "gap count: lane {lane}'s drain ended at {next}, its reports at {}", reader.next[lane])
                 })?;
                 // Published for the plant that waits for the reader; the clean producer never
                 // reads it.
@@ -164,7 +161,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     }
     for (lane, p) in producers.iter().enumerate() {
         oracle(reader.next[lane] == p.total, || {
-            format!("gap count: lane {lane} pushed {} entries, the reader accounted for {}", p.total, reader.next[lane])
+            format_in!(TestHeap, "gap count: lane {lane} pushed {} entries, the reader accounted for {}", p.total, reader.next[lane])
         })?;
     }
     Ok(())
@@ -173,24 +170,20 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 /// The invariant: producer pushes to the telemetry ring never block, readers never observe torn entries, and reported gaps cover overwritten oldest entries with exact counts.
 #[test]
 fn rings_lose_only_the_oldest_and_never_block() {
-    let lap = Lap::new("ring: only the oldest lost, never blocked");
-    check(Config::cases(3000), |tape| lap.case(run(tape, Plant::None)));
+    check(Config::cases(3000), |tape| run(tape, Plant::None));
 }
 
 #[test]
 fn the_oracle_catches_a_torn_entry() {
-    let lap = Lap::new("ring: control, a torn entry");
-    control(Config::cases(5000), Plant::None, Plant::NoRecheck, "torn", |tape, plant| lap.case(run(tape, plant)));
+    control(Config::cases(5000), Plant::None, Plant::NoRecheck, "torn", |tape, plant| run(tape, plant));
 }
 
 #[test]
 fn the_oracle_catches_a_wrong_gap_count() {
-    let lap = Lap::new("ring: control, a wrong gap count");
-    control(Config::cases(3000), Plant::None, Plant::LostOffByOne, "gap count", |tape, plant| lap.case(run(tape, plant)));
+    control(Config::cases(3000), Plant::None, Plant::LostOffByOne, "gap count", |tape, plant| run(tape, plant));
 }
 
 #[test]
 fn the_oracle_catches_a_producer_that_waits() {
-    let lap = Lap::new("ring: control, a producer that waits");
-    control(Config::cases(3000), Plant::None, Plant::WaitForReader, "blocked", |tape, plant| lap.case(run(tape, plant)));
+    control(Config::cases(3000), Plant::None, Plant::WaitForReader, "blocked", |tape, plant| run(tape, plant));
 }

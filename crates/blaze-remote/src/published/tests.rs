@@ -12,7 +12,9 @@
 //! two publishers of one set write equal origins; no object's name could be a path.
 //!
 //! Every allocation is from an `Inline` arena on the case's own stack (no ambient heap): the
-//! cases run on one thread with a stack large enough for it.
+//! cases run on one thread with a stack large enough for it. Each case's reader counts its
+//! checks in a [`Ledger`] of its own, in the same arena. `std` is named only for the thread and
+//! its stack, and for `println!`.
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
@@ -24,7 +26,7 @@ use crate::published::{Candidate, Class, Laid, Layout, LayOutError, Unpublishabl
 use crate::read::Ed25519Keys;
 use crate::read::form::{Object, PAGE_ENTRIES_MOST, REMOTE_ENTRY};
 use crate::read::machine::{Answer, Ask, Limits, OriginError, Poll, Reader};
-use crate::trust::Signer;
+use crate::trust::{Ledger, Signer};
 use crate::{PLANT, Plant};
 
 /// A case's arena, and the stack it lives on.
@@ -389,7 +391,8 @@ fn case_in(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broke> {
 
     // The reader, its limits at and past what the set needs.
     let keys_given = [trusted.public()];
-    let check = Ed25519Keys { namespace: Namespace::PUBLIC, keys: &keys_given };
+    let ledger = Ledger::new(alloc);
+    let check = Ed25519Keys { namespace: Namespace::PUBLIC, keys: &keys_given, ledger: &ledger };
     let mut limits = Limits { prefix_most: PREFIX_MOST, ..Limits::PUBLISHED };
     let small = tape.below(if fault == Fault::FlipSegment { 2 } else { 4 }, "small limits") == 0;
     if small {
@@ -560,7 +563,8 @@ fn a_small_set_is_three_waves_from_a_fresh_home() {
         origin.put_all(&laid);
         let stored: usize = origin.files.iter().map(|(_, bytes)| bytes.len()).sum();
         let keys_given = [signer.public()];
-        let check = Ed25519Keys { namespace: Namespace::PUBLIC, keys: &keys_given };
+        let ledger = Ledger::new(alloc);
+        let check = Ed25519Keys { namespace: Namespace::PUBLIC, keys: &keys_given, ledger: &ledger };
         let mut reader = Reader::new_in(Namespace::PUBLIC, &check, Limits::PUBLISHED, alloc);
         let mut keys: Vec<ContentId, Alloc<'_>> = Vec::new_in(alloc);
         for rec in recs.iter() {
@@ -570,14 +574,14 @@ fn a_small_set_is_three_waves_from_a_fresh_home() {
         let mut now = 0;
         let waves = batch(&calm, &mut reader, &origin, &keys[..], false, &mut now, alloc).expect("a calm batch");
         let r = reader.report();
-        println!(
+        std::println!(
             "published, a fresh home: {} records in {} segments ({} bytes stored); {} found in {} waves, {} asks (prefix {}, index {}, payload {}), {} bytes fetched for {} used",
             laid.published, laid.segments, stored, r.found, waves, r.asks, r.prefix_asks, r.page_asks, r.payload_asks, r.bytes_fetched, r.bytes_used
         );
         assert_eq!((r.found, waves), (64, 3), "every record found, in three waves");
         let again = batch(&calm, &mut reader, &origin, &keys[..8], false, &mut now, alloc).expect("a calm batch");
         let after = reader.report();
-        println!("published, 8 more keys in the same command: {} waves, {} more asks, {} more bytes", again, after.asks - r.asks, after.bytes_fetched - r.bytes_fetched);
+        std::println!("published, 8 more keys in the same command: {} waves, {} more asks, {} more bytes", again, after.asks - r.asks, after.bytes_fetched - r.bytes_fetched);
         assert!(again <= 2, "a later batch reads no prefix: {again} waves");
     });
 }

@@ -17,7 +17,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Edit, Item, NONE, dead, each, filled, rebuild, reachable},
+    dce::{Edit, Item, NONE, dead, each, filled, for_each_operand_use, for_each_use, rebuild, reachable},
     value_info::ValueInfo,
 };
 use crate::{
@@ -2730,13 +2730,12 @@ fn analyze_loops<A: Allocator + Copy>(
                 }
                 let mut all_invariant = true;
                 let mut has_value_operand = false;
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        has_value_operand = true;
-                        let def_b = get_u32(&inst_block, u32_ix(v)).map(u32_ix).unwrap_or(0);
-                        if in_loop.get(def_b).copied().unwrap_or(false) {
-                            all_invariant = false;
-                        }
+                // `is_licm_pure` admits no terminator, so `inst` has no edge args.
+                for_each_operand_use(view, inst, |v| {
+                    has_value_operand = true;
+                    let def_b = get_u32(&inst_block, u32_ix(v)).map(u32_ix).unwrap_or(0);
+                    if in_loop.get(def_b).copied().unwrap_or(false) {
+                        all_invariant = false;
                     }
                 });
                 if has_value_operand && all_invariant {
@@ -3324,12 +3323,11 @@ fn compute_loop_recurrence_params<A: Allocator + Copy>(
                         continue;
                     }
                     chain.push(u);
-                    each(view, u, |op_item| {
-                        if let Item::Value(v) = op_item {
-                            let vi = u32_ix(v);
-                            if vi < len && work.len() < MAX_CHAIN * 2 {
-                                work.push(vi);
-                            }
+                    // `u` is an Add/Sub/And/Or/Xor: operands only, no edges.
+                    for_each_operand_use(view, u, |v| {
+                        let vi = u32_ix(v);
+                        if vi < len && work.len() < MAX_CHAIN * 2 {
+                            work.push(vi);
                         }
                     });
                 }
@@ -3349,19 +3347,18 @@ fn compute_loop_recurrence_params<A: Allocator + Copy>(
                         }
                         let Some(u) = chain.get(ci).copied() else { continue };
                         let mut uses_p = false;
-                        each(view, u, |op_item| {
-                            if let Item::Value(v) = op_item {
-                                if v == p {
-                                    uses_p = true;
-                                } else {
-                                    let vi = u32_ix(v);
-                                    for cj in 0..chain.len() {
-                                        if chain.get(cj).copied() == Some(vi)
-                                            && dep.get(cj).copied().unwrap_or(false)
-                                        {
-                                            uses_p = true;
-                                            break;
-                                        }
+                        // Chain members are Add/Sub/And/Or/Xor: operands only, no edges.
+                        for_each_operand_use(view, u, |v| {
+                            if v == p {
+                                uses_p = true;
+                            } else {
+                                let vi = u32_ix(v);
+                                for cj in 0..chain.len() {
+                                    if chain.get(cj).copied() == Some(vi)
+                                        && dep.get(cj).copied().unwrap_or(false)
+                                    {
+                                        uses_p = true;
+                                        break;
                                     }
                                 }
                             }
@@ -3873,22 +3870,9 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
         }
     }
     for inst in 0..len {
-        each(&view, inst, |item| match item {
-            Item::Value(v) => {
-                if let Some(u) = uses.get_mut(u32_ix(v)) {
-                    *u = u.saturating_add(1);
-                }
-            }
-            Item::Edge(edge) => {
-                if let Some((start, count)) = edge.args {
-                    for k in 0..count {
-                        if let Some(v) = get_u32(view.extra, start + k)
-                            && let Some(u) = uses.get_mut(u32_ix(v))
-                        {
-                            *u = u.saturating_add(1);
-                        }
-                    }
-                }
+        for_each_use(&view, inst, |v| {
+            if let Some(u) = uses.get_mut(u32_ix(v)) {
+                *u = u.saturating_add(1);
             }
         });
         let op = view.op(inst);
@@ -5869,20 +5853,20 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     continue;
                 }
                 let mut all_ok = true;
-                each(&view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        let vi = u32_ix(v);
-                        let def_b = get_u32(&inst_block, vi).unwrap_or(NONE);
-                        let defined_outside = def_b != NONE
-                            && !in_loop.get(u32_ix(def_b)).copied().unwrap_or(true)
-                            && dom.dominates(def_b, preheader);
-                        let h_blk = get_u32(&hoist_to, vi).unwrap_or(NONE);
-                        let already_hoisted_here = h_blk != NONE
-                            && h_blk <= preheader
-                            && dom.dominates(h_blk, preheader);
-                        if !defined_outside && !already_hoisted_here {
-                            all_ok = false;
-                        }
+                // "Are all operands invariant": `is_licm_pure` admits no terminator, so
+                // `inst` has no edge args.
+                for_each_operand_use(&view, inst, |v| {
+                    let vi = u32_ix(v);
+                    let def_b = get_u32(&inst_block, vi).unwrap_or(NONE);
+                    let defined_outside = def_b != NONE
+                        && !in_loop.get(u32_ix(def_b)).copied().unwrap_or(true)
+                        && dom.dominates(def_b, preheader);
+                    let h_blk = get_u32(&hoist_to, vi).unwrap_or(NONE);
+                    let already_hoisted_here = h_blk != NONE
+                        && h_blk <= preheader
+                        && dom.dominates(h_blk, preheader);
+                    if !defined_outside && !already_hoisted_here {
+                        all_ok = false;
                     }
                 });
                 if all_ok {

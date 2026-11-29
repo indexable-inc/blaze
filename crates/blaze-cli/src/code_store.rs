@@ -121,12 +121,12 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
     pub(crate) fn ensure_persisted(&mut self) -> Result<usize, StoreError> {
         let sentinel = CodeKey(ContentId([0; 32]));
         if self.lent.generation() == self.opened_gen {
-            let disk_gen = self.lent.head_generation_on_disk().map_err(|error| refused(sentinel, &error))?;
+            let disk_gen = self.lent.head_generation_on_disk().map_err(|error| refused(sentinel, error))?;
             if disk_gen == self.opened_gen {
                 return Ok(0);
             }
             if self.lent.needs_commit() {
-                self.lent.commit().map_err(|error| refused(sentinel, &error))?;
+                self.lent.commit().map_err(|error| refused(sentinel, error))?;
                 self.commits += 1;
             }
         }
@@ -143,15 +143,15 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         for (raw, bytes) in entries {
             let cas = CasKey(ContentId(raw));
             let code = CodeKey(ContentId(raw));
-            match self.lent.tag_of(&cas).map_err(|error| refused(code, &error))? {
+            match self.lent.tag_of(&cas).map_err(|error| refused(code, error))? {
                 Some(tag) if ReservedTag::Code.is(tag) => {}
                 Some(_) => return Err(StoreError::Failed { key: code, what: "a record under a code key is filed under another tag than ReservedTag::Code: not a code entry" }),
                 None => {
                     if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-                        self.lent.commit().map_err(|error| refused(code, &error))?;
+                        self.lent.commit().map_err(|error| refused(code, error))?;
                         self.commits += 1;
                     }
-                    self.lent.put(&cas, Namespace::LOCAL, ReservedTag::Code.tag(), bytes).map_err(|error| refused(code, &error))?;
+                    self.lent.put(&cas, Namespace::LOCAL, ReservedTag::Code.tag(), bytes).map_err(|error| refused(code, error))?;
                     restored += 1;
                 }
             }
@@ -167,14 +167,14 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
             let needs_point = match self.lent.pointed(ReservedTag::Code.tag(), &cas) {
                 Ok(Some(cur)) if cur == target => false,
                 Ok(Some(_)) | Ok(None) | Err(LentError::TargetGone { .. }) => true,
-                Err(error) => return Err(refused(code, &error)),
+                Err(error) => return Err(refused(code, error)),
             };
             if needs_point {
                 if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-                    self.lent.commit().map_err(|error| refused(code, &error))?;
+                    self.lent.commit().map_err(|error| refused(code, error))?;
                     self.commits += 1;
                 }
-                self.lent.point(ReservedTag::Code.tag(), &cas, &target).map_err(|error| refused(code, &error))?;
+                self.lent.point(ReservedTag::Code.tag(), &cas, &target).map_err(|error| refused(code, error))?;
                 restored += 1;
             }
         }
@@ -229,11 +229,12 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
 }
 
 /// The store's refusal for `key` as the ladder's typed error: two values stay `TwoValues`
-/// (rule 21); every other stop is `Failed`, naming what the store was doing.
-fn refused(key: CodeKey, error: &LentError) -> StoreError {
+/// (rule 21); every other stop is `Failed`, naming what the store was doing. Taken by value
+/// and matched by variant: the refusal is handled here, never dropped unread by a caller.
+fn refused(key: CodeKey, error: LentError) -> StoreError {
     match error {
         LentError::TwoValues { .. } => StoreError::TwoValues { key },
-        LentError::Store { doing, .. } => StoreError::Failed { key, what: *doing },
+        LentError::Store { doing, .. } => StoreError::Failed { key, what: doing },
         LentError::Arena { .. } => StoreError::Failed { key, what: "the store's arena could not take the entry: its allocator refused" },
         LentError::ArenaReserve { .. } => StoreError::Failed { key, what: "the store's shared arena could not take the entry: its reservation was used up" },
         LentError::NotWritable { .. } => StoreError::Failed { key, what: "the local namespace is not writable by this store" },
@@ -265,21 +266,25 @@ impl<D: Driver> CodeStore for HomeCodeStore<'_, D> {
             // A code key held as a pointer has no entry under it: its entry is the pointer's
             // target, read through `pointed` (`entry_of` asks it first).
             Err(LentError::PointerTag { .. }) => Ok(None),
-            Err(error) => Err(refused(key, &error)),
+            Err(error) => Err(refused(key, error)),
         }
     }
 
     fn put(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
         if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-            self.lent.commit().map_err(|error| refused(key, &error))?;
+            self.lent.commit().map_err(|error| refused(key, error))?;
             self.commits += 1;
         }
-        let wrote = self.lent.put(&CasKey(key.0), Namespace::LOCAL, ReservedTag::Code.tag(), bytes).map_err(|error| refused(key, &error))?;
-        if wrote == Put::Same
-            && let Ok(CommittedLend::Found(lend)) = self.lent.get_committed(&CasKey(key.0))
-            && ReservedTag::Code.is(lend.tag)
-        {
-            self.lent_entries.borrow_mut().insert(key.0.0, lend.bytes);
+        let wrote = self.lent.put(&CasKey(key.0), Namespace::LOCAL, ReservedTag::Code.tag(), bytes).map_err(|error| refused(key, error))?;
+        if wrote == Put::Same {
+            // The store refusing the committed read of the entry it just answered `Same` for is
+            // its fault, named with the key (rule 3), never read as "not kept in place".
+            match self.lent.get_committed(&CasKey(key.0)).map_err(|error| refused(key, error))? {
+                CommittedLend::Found(lend) if ReservedTag::Code.is(lend.tag) => {
+                    self.lent_entries.borrow_mut().insert(key.0.0, lend.bytes);
+                }
+                CommittedLend::Found(_) | CommittedLend::InArena | CommittedLend::Absent => {}
+            }
         }
         self.wrote(class, key, &[CasKey(key.0)])
     }
@@ -310,7 +315,7 @@ impl<D: Driver> CodeStore for HomeCodeStore<'_, D> {
             // ender's, put under their code keys by `RecordRun::getter`/`ender`): no target, as
             // `MemoryStore::pointed` answers; `entry_of` then reads the entry under the key.
             Err(LentError::PointerTag { .. }) => Ok(None),
-            Err(error) => Err(refused(key, &error)),
+            Err(error) => Err(refused(key, error)),
         }
     }
 
@@ -318,10 +323,10 @@ impl<D: Driver> CodeStore for HomeCodeStore<'_, D> {
     /// that entry, unless a commit came between the two (then the entry is durable first).
     fn point(&mut self, class: CodeClass, key: CodeKey, content: CodeKey) -> Result<(), StoreError> {
         if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-            self.lent.commit().map_err(|error| refused(key, &error))?;
+            self.lent.commit().map_err(|error| refused(key, error))?;
             self.commits += 1;
         }
-        self.lent.point(ReservedTag::Code.tag(),&CasKey(key.0), &CasKey(content.0)).map_err(|error| refused(key, &error))?;
+        self.lent.point(ReservedTag::Code.tag(),&CasKey(key.0), &CasKey(content.0)).map_err(|error| refused(key, error))?;
         self.lent_pointers.borrow_mut().insert(key.0.0, CasKey(content.0));
         self.wrote(class, key, &[CasKey(key.0), CasKey(content.0)])
     }

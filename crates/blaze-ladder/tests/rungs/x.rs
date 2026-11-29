@@ -172,7 +172,7 @@ pub fn first_line(text: &str) -> String {
 
 /// The rung in `dir` run to its verdict in this process: `run` is given its files and its
 /// package (name, edition; `shelf` when it builds against the real libraries) and builds and
-/// runs it (`run_with`, or the runner's own path over a library resolved once); its status and
+/// runs it (`run::run`, or the runner's own path over a library resolved once); its status and
 /// what it wrote to fd 1 are judged against `expected`.
 pub fn run_one(dir: &Path, shelf: Option<&str>, run: impl FnOnce(&[SourceFile<'_>], NewFront<'_>) -> Result<u8, RunError>) -> Verdict {
     let files = sources(dir);

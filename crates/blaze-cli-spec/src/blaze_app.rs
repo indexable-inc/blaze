@@ -83,7 +83,7 @@ const CHECK_FLAGS: &[ArgSpec] = &[
     flag_value("origin", "origin", None, "<url|folder>", "Shared remote or folder record origin", false),
     flag_value("origin-key", "origin-key", None, "<hex>", "Trusted Ed25519 public key for origin", false),
     flag_bool("names-oracle", "names-oracle", None, "Run differential names verification oracle", true),
-    flag_value("driver", "driver", None, "auto|ready|phases", "Incremental check driver", true),
+    flag_value("driver", "driver", None, "ready|phases", "Force the check driver; an error if it cannot serve the edit", true),
     flag_value("block-scopes", "block-scopes", None, "bodies|modules", "Block scope resolution strategy", true),
 ];
 
@@ -102,7 +102,7 @@ const BUILD_FLAGS: &[ArgSpec] = &[
     flag_value("origin", "origin", None, "<url|folder>", "Shared remote or folder record origin", true),
     flag_value("origin-key", "origin-key", None, "<hex>", "Trusted Ed25519 public key for origin", true),
     flag_bool("names-oracle", "names-oracle", None, "Run differential names verification oracle", true),
-    flag_value("driver", "driver", None, "auto|ready|phases", "Incremental check driver", true),
+    flag_value("driver", "driver", None, "ready|phases", "Force the check driver; an error if it cannot serve the edit", true),
     flag_value("block-scopes", "block-scopes", None, "bodies|modules", "Block scope resolution strategy", true),
 ];
 
@@ -128,7 +128,7 @@ const RUN_FLAGS: &[ArgSpec] = &[
     flag_value("origin", "origin", None, "<url|folder>", "Shared remote or folder record origin", true),
     flag_value("origin-key", "origin-key", None, "<hex>", "Trusted Ed25519 public key for origin", true),
     flag_bool("names-oracle", "names-oracle", None, "Run differential names verification oracle", true),
-    flag_value("driver", "driver", None, "auto|ready|phases", "Incremental check driver", true),
+    flag_value("driver", "driver", None, "ready|phases", "Force the check driver; an error if it cannot serve the edit", true),
     flag_value("block-scopes", "block-scopes", None, "bodies|modules", "Block scope resolution strategy", true),
 ];
 
@@ -146,7 +146,7 @@ const TEST_FLAGS: &[ArgSpec] = &[
     flag_value("origin", "origin", None, "<url|folder>", "Shared remote or folder record origin", true),
     flag_value("origin-key", "origin-key", None, "<hex>", "Trusted Ed25519 public key for origin", true),
     flag_bool("names-oracle", "names-oracle", None, "Run differential names verification oracle", true),
-    flag_value("driver", "driver", None, "auto|ready|phases", "Incremental check driver", true),
+    flag_value("driver", "driver", None, "ready|phases", "Force the check driver; an error if it cannot serve the edit", true),
     flag_value("block-scopes", "block-scopes", None, "bodies|modules", "Block scope resolution strategy", true),
 ];
 

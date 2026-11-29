@@ -29,7 +29,7 @@ use blaze_lower::{View, form as lf};
 use blaze_surface::Range;
 use blaze_typeck::{List, Name, PNode, PTy, PortableTys};
 
-use super::preds::{SegArgs, lifetime_args};
+use super::preds::{lifetime_args, seg_args_in};
 use super::types::{Builder, Env, Heads, Why, intern, intern_list};
 
 // `'s` is the names source's.
@@ -64,7 +64,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
                 return Err(Why::Unsupported("an associated type bound with type or const arguments on an associated type whose own parameters are not on record", r));
             };
             // The owner's arguments first, then the associated type's own, in writing order.
-            let (mut whole, _, _) = <SegArgs as Default>::default();
+            let (mut whole, _, _) = seg_args_in(tys.alloc());
             let of_trait = tys.view().list(oargs).map_err(|_| Why::Program("a bound's trait arguments are past the type table".into(), r))?;
             whole.extend_from_slice(of_trait);
             let first_own = whole.len();

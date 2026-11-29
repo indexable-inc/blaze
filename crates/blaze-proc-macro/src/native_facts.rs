@@ -71,8 +71,8 @@ pub enum NativeFactsError {
     Receipt { path: std::string::String, subject: std::string::String },
 }
 
-impl std::fmt::Display for NativeFactsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NativeFactsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NativeFactsError::NoShim { path, why } => {
                 write!(f, "{path}: no fact shim ({why}); a native build script's probes are answered only by it (D112, brief N7): build and install `{SHIM_NAME}` beside `blaze`")
@@ -85,7 +85,7 @@ impl std::fmt::Display for NativeFactsError {
     }
 }
 
-impl std::error::Error for NativeFactsError {}
+impl core::error::Error for NativeFactsError {}
 
 fn files(path: &str) -> impl FnOnce(std::io::Error) -> NativeFactsError + '_ {
     move |e| NativeFactsError::Files { path: path.to_owned(), why: e.to_string() }
@@ -98,15 +98,8 @@ fn files(path: &str) -> impl FnOnce(std::io::Error) -> NativeFactsError + '_ {
 pub fn place_shim(work: &str, from: &str) -> Result<std::string::String, NativeFactsError> {
     let bytes = std::fs::read(from).map_err(|e| NativeFactsError::NoShim { path: from.to_owned(), why: e.to_string() })?;
     let digest = file_answer(&bytes);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex_buf = [0u8; 64];
-    for (pair, byte) in hex_buf.chunks_exact_mut(2).zip(digest.0) {
-        if let ([hi, lo], Some(&h), Some(&l)) = (pair, HEX.get(usize::from(byte >> 4)), HEX.get(usize::from(byte & 0x0f))) {
-            *hi = h;
-            *lo = l;
-        }
-    }
-    let hex = core::str::from_utf8(&hex_buf).unwrap_or("");
+    let mut hex_place = [0u8; 2 * 32];
+    let hex = blaze_hex::encode_array_str(&digest.0, &mut hex_place);
     let folder = format!("{work}/{SHIM_IN_WORK}/{hex}");
     std::fs::create_dir_all(&folder).map_err(files(&folder))?;
     let path = format!("{folder}/{SHIM_NAME}");
@@ -203,13 +196,10 @@ fn pkg_config(subject: &str) -> bool {
 
 fn receipt(text: &str) -> Option<(&str, ContentId)> {
     let (hex, subject) = text.split_once('\n')?;
-    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) || !pkg_config(subject) {
+    if !pkg_config(subject) {
         return None;
     }
-    let mut digest = [0; 32];
-    for (i, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
-    }
+    let digest = blaze_hex::decode_array::<32>(hex.as_bytes()).ok()?;
     Some((subject, ContentId(digest)))
 }
 

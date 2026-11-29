@@ -20,7 +20,7 @@
 //! to the allocator, so no other block of the same address can be in the table at once. A
 //! block that moves ([`lift`], [`land`]) takes its samples with it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The buckets: 8192 of 8 addresses hold 65,536 samples, 256 GiB held at one sample in 4 MiB.
 pub const BUCKETS: usize = 1 << 13;
@@ -87,7 +87,7 @@ pub fn put(block: usize, words: impl Iterator<Item = u64>) {
         return;
     };
     let record = &RECORDS[at * WAYS + way];
-    let mut words = words.chain(std::iter::repeat(0));
+    let mut words = words.chain(core::iter::repeat(0));
     for word in record {
         word.store(words.next().unwrap_or(0), Ordering::Relaxed);
     }
@@ -192,7 +192,7 @@ pub fn each(mut each: impl FnMut(&[u64; WORDS])) {
             for (out, word) in words.iter_mut().zip(&RECORDS[at * WAYS + way]) {
                 *out = word.load(Ordering::Relaxed);
             }
-            std::sync::atomic::fence(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
             if place.load(Ordering::Relaxed) == address {
                 each(&words);
             }
@@ -251,7 +251,7 @@ mod tests {
         let lifted = lift(block(3));
         land(lifted, block(3), block(3));
         let lifted = lift(block(3));
-        land(lifted, block(3), std::ptr::null_mut());
+        land(lifted, block(3), core::ptr::null_mut());
         assert_eq!(held(11), 1);
         // Two samples of one block (it grew in place past a second sample) both go at its free.
         put(block(3).addr(), [11].into_iter());
@@ -298,7 +298,7 @@ mod tests {
         const THREADS: u64 = 8;
         const STEPS: u64 = 20_000;
         let lost_before = lost();
-        let stop = std::sync::atomic::AtomicBool::new(false);
+        let stop = core::sync::atomic::AtomicBool::new(false);
         let held: Vec<Vec<(u64, u64)>> = std::thread::scope(|scope| {
             let reader = scope.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {

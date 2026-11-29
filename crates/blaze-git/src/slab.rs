@@ -16,7 +16,7 @@
 #![blaze::sans_io]
 
 use blaze_deflate::crc32;
-use blaze_git_fetch::{Kind as ObjectKind, Oid, sha1::sha1};
+use blaze_git_fetch::{Kind as ObjectKind, Oid};
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_own::{
     AVec, Alloc, String, Vec,
@@ -1334,7 +1334,7 @@ pub fn encode_commit_graph<'a>(
         out.extend_from_slice(&edge_chunk);
     }
     // Trailing 20-byte SHA-1 checksum.
-    let digest = sha1(out);
+    let digest = blaze_sha1::digest(out);
     out.extend_from_slice(&digest);
     Ok(count)
 }

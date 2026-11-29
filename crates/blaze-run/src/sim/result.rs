@@ -8,7 +8,6 @@
 //! `test sim::result::every_cut_of_a_record_is_refused ... ok`,
 //! `test sim::result::a_failure_beside_a_pass_is_one_flaky_finding ... ok`.
 
-use blaze_own::Alloc;
 
 use super::key;
 use crate::plan::{Address, Failure, NotKept};
@@ -88,7 +87,7 @@ fn every_result_round_trips() {
     let long = vec![b'y'; OUTPUT_CAP + 1_000];
     let refused = "/Users/someone/.ssh/known_hosts";
     for value in table(b"hello\n\xff", &long, refused) {
-        let bytes = value.encode(Alloc::global()).expect("a table value encodes");
+        let bytes = value.encode(blaze_own::testing::heap().alloc()).expect("a table value encodes");
         let opened = open(bytes.as_slice()).expect("written bytes open");
         match value {
             Verdict::Pass(p) => {
@@ -99,7 +98,7 @@ fn every_result_round_trips() {
                 assert_eq!(opened, value);
             }
         }
-        let again = opened.encode(Alloc::global()).expect("an opened value encodes");
+        let again = opened.encode(blaze_own::testing::heap().alloc()).expect("an opened value encodes");
         assert_eq!(again.as_slice(), bytes.as_slice());
     }
     // An output over the cap keeps its last bytes and says how many it cut.
@@ -109,7 +108,7 @@ fn every_result_round_trips() {
     let huge = "z".repeat(TEXT_CAP + 1);
     let over = failed(3, Ended::Panicked { message: &huge, at: None }, Captured::NONE);
     assert_eq!(
-        over.encode(Alloc::global()).map(|b| b.len()),
+        over.encode(blaze_own::testing::heap().alloc()).map(|b| b.len()),
         Err(ResultError::TooLong { field: crate::result::Capped::Text, len: TEXT_CAP + 1, cap: TEXT_CAP })
     );
     assert_eq!(crate::result::capped(&huge).len(), TEXT_CAP);
@@ -121,7 +120,7 @@ fn every_result_round_trips() {
 fn every_cut_of_a_record_is_refused() {
     let long = vec![b'y'; OUTPUT_CAP + 10];
     for value in table(b"out", &long, "/etc/passwd") {
-        let bytes = value.encode(Alloc::global()).expect("a table value encodes");
+        let bytes = value.encode(blaze_own::testing::heap().alloc()).expect("a table value encodes");
         let bytes = bytes.as_slice();
         for len in 0..bytes.len() {
             let refused = open(&bytes[..len]);
@@ -138,7 +137,7 @@ fn every_cut_of_a_record_is_refused() {
     }
     // Canonical 16-byte BZTR v2 pass: padding bytes (10..16) that are not zero, an unknown kind
     // (byte 8), an unknown kept reason (byte 9): each named by its byte.
-    let pass = Verdict::Pass(pass(1, Ok(()))).encode(Alloc::global()).expect("a pass encodes");
+    let pass = Verdict::Pass(pass(1, Ok(()))).encode(blaze_own::testing::heap().alloc()).expect("a pass encodes");
     assert_eq!(pass.len(), PASS_LEN);
     let mut bad = pass.as_slice().to_vec();
     bad[10] = 1;
@@ -154,7 +153,7 @@ fn every_cut_of_a_record_is_refused() {
     bad[9] = 9;
     assert_eq!(open(&bad), Err(ResultError::Tag { at: 9, byte: 9 }));
     // A signal number on a panic is a field its ending does not use.
-    let panic = failed(3, Ended::DidNotPanic, Captured::NONE).encode(Alloc::global()).expect("a failure encodes");
+    let panic = failed(3, Ended::DidNotPanic, Captured::NONE).encode(blaze_own::testing::heap().alloc()).expect("a failure encodes");
     let mut bad = panic.as_slice().to_vec();
     bad[60] = 9;
     assert_eq!(open(&bad), Err(ResultError::NotZero { at: 60 }));
@@ -183,7 +182,7 @@ impl Store {
     /// Files `new` as the driver does; the finding, when there is one.
     fn file(&mut self, new: &Verdict<'_>) -> Option<Finding> {
         let filed = file(TEST, ADDRESS, &self.at(), new).expect("a kept pass or a failure files");
-        let bytes = new.encode(Alloc::global()).expect("encodes").as_slice().to_vec();
+        let bytes = new.encode(blaze_own::testing::heap().alloc()).expect("encodes").as_slice().to_vec();
         match filed.filing {
             Filing::Write(Slot::Pass) => {
                 assert!(self.pass.is_none(), "a pass written over a pass");

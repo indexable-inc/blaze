@@ -976,11 +976,14 @@ fn run_git_status<'a>(
             bgit_dir.as_deref(),
             opts,
             alloc,
-        )
+        )?
     {
         return Ok((cached, StatusTiming::default()));
     }
-    let scan_start_gen = worktree.as_deref().and_then(crate::fsmonitor::begin_full_scan);
+    let scan_start_gen = match worktree.as_deref() {
+        Some(wt) => crate::fsmonitor::begin_full_scan(wt)?,
+        None => None,
+    };
 
     let worktree_io = match &worktree {
         Some(wt) => Some(blaze_core::native(wt, default_io_threads())?),
@@ -1022,7 +1025,7 @@ fn run_git_status<'a>(
                         opts,
                         &status,
                         scan_start_gen,
-                    );
+                    )?;
                 }
                 return Ok((status, timing));
             }
@@ -1107,7 +1110,7 @@ fn flatten_bgit_tree<'a>(
         .next_entry()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
     {
-        let Ok(name) = std::str::from_utf8(te.name) else {
+        let Ok(name) = core::str::from_utf8(te.name) else {
             continue;
         };
         let full = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
@@ -1181,7 +1184,7 @@ fn run_bgit_only_status<'a>(
     let mut collapse_roots: Vec<String> = Vec::new();
 
     while !queue.is_empty() {
-        let wave = std::mem::take(&mut queue);
+        let wave = core::mem::take(&mut queue);
         let mut effects = Vec::with_capacity(wave.len());
         for (k, dir) in wave.iter().enumerate() {
             let dir_name = if dir.is_empty() {
@@ -1398,10 +1401,10 @@ fn tracked_has_prefix(tracked: &[TrackedTreeBlob], dir: &str) -> bool {
         let p = t.path.as_bytes();
         let n = p.len().min(dir_bytes.len());
         match p[..n].cmp(&dir_bytes[..n]) {
-            std::cmp::Ordering::Less => true,
-            std::cmp::Ordering::Greater => false,
-            std::cmp::Ordering::Equal if p.len() <= dir_bytes.len() => true,
-            std::cmp::Ordering::Equal => p[dir_bytes.len()] < b'/',
+            core::cmp::Ordering::Less => true,
+            core::cmp::Ordering::Greater => false,
+            core::cmp::Ordering::Equal if p.len() <= dir_bytes.len() => true,
+            core::cmp::Ordering::Equal => p[dir_bytes.len()] < b'/',
         }
     });
     tracked.get(start).is_some_and(|t| {

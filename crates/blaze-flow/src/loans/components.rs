@@ -454,7 +454,6 @@ impl<A: Allocator + Copy> Components<A> {
 #[cfg(test)]
 mod tests {
     use super::{Components, Meter, Origin};
-    use std::alloc::Global;
     use std::vec::Vec;
 
     #[test]
@@ -472,7 +471,7 @@ mod tests {
             (Origin(130), Origin(131)),
             (Origin(131), Origin(130)),
         ]);
-        let g = Global;
+        let g = crate::test_alloc();
         let mut graph = Components::new(g);
         let mut meter = Meter::new(u64::MAX);
         assert!(graph.build(&edges, &mut meter).is_ok());

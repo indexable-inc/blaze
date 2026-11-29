@@ -10,7 +10,7 @@
 #![feature(allocator_api)]
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 
 const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
 
@@ -75,7 +75,7 @@ fn second() -> i32 {
 fn an_exported_fn_declared_in_a_body_is_the_entry() {
     let text = [HEAD, DEEP].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    let status = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("NESTED ENTRY: refused: {e}"));
+    let status = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("NESTED ENTRY: refused: {e}"));
     println!("NESTED ENTRY: status {status}");
     assert_eq!(status, 42);
 }
@@ -93,7 +93,7 @@ fn an_exported_fn_declared_in_a_body_is_the_entry() {
 fn two_nested_exports_of_one_entry_are_refused_naming_both() {
     let text = [HEAD, TWO].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    let refused = match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+    let refused = match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => format!("{e}"),
         Ok(status) => panic!("TWO NESTED: ran to status {status}; two exports of `main` must be refused"),
     };

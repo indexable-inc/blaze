@@ -334,7 +334,7 @@ mod os {
             }
             // SAFETY: the identifier of an entry that lets in starts after its mask, inside the
             // entry, which `size` says holds it.
-            let sid: PSID = unsafe { entry.byte_add(std::mem::offset_of!(Entry, sid_start)) };
+            let sid: PSID = unsafe { entry.byte_add(core::mem::offset_of!(Entry, sid_start)) };
             // SAFETY: `sid` is in the list, which the descriptor keeps alive, and `user` in the
             // gate's buffer; the owner's own rights are the owner's, who was found trusted.
             let known =

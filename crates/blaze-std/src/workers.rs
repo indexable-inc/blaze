@@ -143,6 +143,8 @@
 //!     |cx, io, heap, slots| command(cx, io, heap, &slots));
 //! ```
 
+#![blaze::bound_root = "the worker pool: each worker's scratch frame is a root made once when the pool starts the worker, kept between the tasks it runs"]
+
 use core::{
     cell::UnsafeCell,
     marker::PhantomData,

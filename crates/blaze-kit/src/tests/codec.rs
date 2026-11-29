@@ -9,7 +9,7 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{Failing, Why, counted, ensure, no_leaks, planted, small, step, under_every_failure};
 use crate::{
     Dict, Id,
-    codec::{CodecError, delta_decode, delta_encode, read_uleb128, uleb128_len, unzigzag, write_uleb128, zigzag},
+    codec::{CodecError, delta_decode, delta_encode, read_uleb128, unzigzag, write_uleb128, zigzag},
     plant::Plant,
 };
 
@@ -48,7 +48,7 @@ fn delta_case(tape: &Tape) -> Result<(), Broke> {
             ensure(unzigzag(z) == v, || format!("zigzag of {v} does not come back"))?;
             let mut one: Vec<u8, _> = Vec::new_in(&alloc);
             write_uleb128(z, &mut one).map_err(|e| Broke::Harness(format!("{e}")))?;
-            ensure(one.len() == uleb128_len(z), || format!("uleb128_len of {z} is not the round trip's {}", one.len()))?;
+            ensure(one.len() == blaze_leb128::len_u64(z), || format!("uleb128_len of {z} is not the round trip's {}", one.len()))?;
             let mut at = 0;
             ensure(read_uleb128(&one, &mut at, 0) == Ok(z) && at == one.len(), || format!("the round trip of {z} differs"))?;
         }

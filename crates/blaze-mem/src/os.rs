@@ -27,7 +27,29 @@
 //! A reservation can prefer a NUMA node for its pages ([`reserve_on`], [`bind`]): Linux's
 //! `mbind`, Windows' `VirtualAllocExNuma` at reservation; macOS has one memory node.
 
-use std::{io, ptr::NonNull, sync::atomic};
+use core::{ptr::NonNull, sync::atomic};
+
+// Every kernel call's refusal here is a typed `OsError` over blaze-sys's codes, `MemError`'s
+// OS cause.
+use crate::error::OsError;
+#[cfg(target_os = "linux")]
+use crate::error::HugetlbStep;
+#[cfg(not(unix))]
+use crate::error::SYSTEM;
+#[cfg(unix)]
+use crate::error::SysCode;
+
+/// What a kernel call of this module gives: the value, or the typed refusal.
+type OsResult<T> = Result<T, OsError>;
+
+/// Windows' code of the last refused call (`GetLastError`), as the refusal of `call`.
+#[cfg(windows)]
+#[cold]
+fn last_error(call: &'static str) -> OsError {
+    // SAFETY: `GetLastError` reads the calling thread's last error; it takes nothing.
+    let code = unsafe { blaze_sys::windows::foundation::GetLastError() };
+    OsError::Call { call, code }
+}
 
 #[cfg(unix)]
 use crate::syscalls::{Kind, timed};
@@ -45,28 +67,70 @@ pub(crate) const RESERVE_ALIGN: usize = 64 << 10;
 
 static PAGE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
+/// Why the page size could not be read: on Unix the process's facts' error
+/// (`blaze_sys::facts::AuxError`, naming the source: `prctl(PR_GET_AUXV)`, `/proc/self/auxv`
+/// or `sysconf`); elsewhere it is a constant and cannot fail.
+#[cfg(unix)]
+pub(crate) type PageSizeError = blaze_sys::facts::AuxError;
+#[cfg(not(unix))]
+pub(crate) type PageSizeError = core::convert::Infallible;
+
+/// The base page size, read once and kept. A page size that cannot be read stops here with
+/// the reason (rule no-fallback: a guessed 4096 is wrong on Apple silicon's 16 KiB pages and
+/// on 16 or 64 KiB arm64 Linux kernels, and every region would commit and purge in it).
+/// [`try_page_size`] is the form that returns the error.
 pub(crate) fn page_size() -> usize {
-    let page = PAGE.load(atomic::Ordering::Relaxed);
-    if page != 0 {
-        return page;
+    match try_page_size() {
+        Ok(page) => page,
+        Err(why) => panic!("blaze-mem (os.rs page_size): the page size could not be read: {why}"),
     }
-    let page = query_page_size();
-    PAGE.store(page, atomic::Ordering::Relaxed);
-    page
 }
 
-#[cfg(unix)]
-fn query_page_size() -> usize {
-    // SAFETY: `sysconf` reads a constant of the system; it has no memory preconditions.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(page).ok().filter(|page| page.is_power_of_two()).unwrap_or(4096)
+/// The base page size, read once and kept, or why it could not be read. Nothing is kept on a
+/// failure, and nothing else is tried.
+pub(crate) fn try_page_size() -> Result<usize, PageSizeError> {
+    let page = PAGE.load(atomic::Ordering::Relaxed);
+    if page != 0 {
+        return Ok(page);
+    }
+    let page = query_page_size()?;
+    PAGE.store(page, atomic::Ordering::Relaxed);
+    Ok(page)
+}
+
+/// Linux: `AT_PAGESZ` of the process's auxiliary vector (`blaze_sys::facts::Aux`, checked a
+/// power of two), from the source the kernel's own answer selects, as
+/// `Aux::for_top_level(KernelFacts::get_auxv)` does: one zero-length `prctl(PR_GET_AUXV)` (the
+/// probe `KernelFacts::get_auxv` makes) answers a size on 6.4 and later, and the vector is
+/// then copied by `Aux::from_prctl`; `EINVAL` (a kernel before 6.4: the option is unknown)
+/// selects `Aux::from_proc`; any other refusal is the error. A selection by the kernel's
+/// fact before any read, not a second try after a failed one.
+///
+/// to remove: the end state is the driver's `Aux` handed to blaze-mem at its entry (facts.rs:
+/// "no function looks any of them up"); blaze-mem has no entry that takes one yet.
+#[cfg(target_os = "linux")]
+fn query_page_size() -> Result<usize, PageSizeError> {
+    use blaze_sys::facts::{Aux, AuxError};
+    let aux = match blaze_sys::linux::auxv::prctl_get_auxv(&mut []) {
+        Ok(_) => Aux::from_prctl(),
+        Err(blaze_sys::Errno::Inval) => Aux::from_proc(),
+        Err(errno) => Err(AuxError::Prctl(errno)),
+    }?;
+    Ok(aux.page_size())
+}
+
+/// macOS: `sysconf(_SC_PAGESIZE)` through `blaze_sys::facts::Aux::from_system` (libSystem,
+/// checked a power of two).
+#[cfg(target_os = "macos")]
+fn query_page_size() -> Result<usize, PageSizeError> {
+    blaze_sys::facts::Aux::from_system().map(|aux| aux.page_size())
 }
 
 /// Windows' page is 4 KB on every architecture it runs blaze on (x86-64, arm64); without
 /// virtual memory (wasm32) it is only the unit regions commit in.
 #[cfg(not(unix))]
-fn query_page_size() -> usize {
-    4096
+fn query_page_size() -> Result<usize, PageSizeError> {
+    Ok(4096)
 }
 
 /// A kernel reservation returned by [`reserve`], [`reserve_sparse`] or [`reserve_on`].
@@ -98,7 +162,7 @@ impl Reservation {
 /// [`RESERVE_ALIGN`], none of it committed. With `huge`, the kernel is asked to back it with
 /// transparent huge pages where it can.
 #[cfg(unix)]
-pub(crate) fn reserve(bytes: usize, huge: bool) -> io::Result<Reservation> {
+pub(crate) fn reserve(bytes: usize, huge: bool) -> OsResult<Reservation> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let prot = Prot::READ | Prot::WRITE;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -119,33 +183,31 @@ pub(crate) const RESERVATION_WRITABLE: bool = cfg!(any(target_os = "linux", targ
 /// committed whole and charged ([`crate::Region::reserve_sparse`] counts it so); without
 /// virtual memory it is [`reserve`], which reads zeros already.
 #[cfg(unix)]
-pub(crate) fn reserve_sparse(bytes: usize) -> io::Result<Reservation> {
+pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
     // Base pages, advised so by `reserve_with` (`advise_pages`).
     reserve_with(bytes, false, Prot::READ | Prot::WRITE)
 }
 
 #[cfg(windows)]
-pub(crate) fn reserve_sparse(bytes: usize) -> io::Result<Reservation> {
+pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
     use blaze_sys::windows::memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
     // SAFETY: a fresh reservation at an address the kernel picks, committed whole.
     let base =
         unsafe { VirtualAlloc(core::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
     NonNull::new(base.cast::<u8>())
         .map(|base| Reservation::exact(base, bytes))
-        .ok_or_else(io::Error::last_os_error)
+        .ok_or_else(|| last_error("VirtualAlloc"))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn reserve_sparse(bytes: usize) -> io::Result<Reservation> {
+pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
     reserve(bytes, false)
 }
 
 /// [`reserve`] with the pages' protection `prot`.
 #[cfg(unix)]
-fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> io::Result<Reservation> {
-    let padded = bytes
-        .checked_add(RESERVE_ALIGN)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "reservation overflows"))?;
+fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
+    let padded = bytes.checked_add(RESERVE_ALIGN).ok_or(OsError::Overflow { bytes })?;
     // SAFETY: a fresh anonymous mapping at an address the kernel picks: it overlaps nothing the
     // program holds.
     let raw_base = timed(Kind::Reserve, || unsafe {
@@ -158,8 +220,7 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> io::Result<Reservation>
             0,
         )
     })
-    .map_err(|e| io::Error::from_raw_os_error(e.raw() as i32))
-    .map_err(|why| refused_reservation(padded, prot, why))?;
+    .map_err(|code| refused_reservation(padded, prot, code))?;
     let raw_base = raw_base.cast::<u8>();
     let head = raw_base.align_offset(RESERVE_ALIGN);
     // `raw_base` is non-null (blaze-sys's `mmap` says so in its type); `aligned` is inside the
@@ -178,7 +239,7 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> io::Result<Reservation>
     }
     #[cfg(not(target_os = "linux"))]
     let _ = huge;
-    let base = NonNull::new(aligned).ok_or_else(|| io::Error::other("mmap returned null"))?;
+    let base = NonNull::new(aligned).ok_or(OsError::NullAddress { call: "mmap" })?;
     Ok(Reservation { base, raw_base, raw_len: padded })
 }
 
@@ -188,8 +249,8 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> io::Result<Reservation>
 // to remove: callers pass HostMemory (bstd move): this reads the overcommit mode here.
 #[cfg(unix)]
 #[cold]
-fn refused_reservation(bytes: usize, prot: Prot, why: io::Error) -> io::Error {
-    refused_reservation_in(bytes, prot, why, overcommit_here())
+fn refused_reservation(bytes: usize, prot: Prot, code: SysCode) -> OsError {
+    refused_reservation_in(bytes, prot, code, overcommit_here())
 }
 
 /// As [`refused_reservation`], worded with the host's `overcommit` mode given (a
@@ -199,24 +260,13 @@ fn refused_reservation(bytes: usize, prot: Prot, why: io::Error) -> io::Error {
 fn refused_reservation_in(
     bytes: usize,
     prot: Prot,
-    why: io::Error,
+    code: SysCode,
     overcommit: crate::host::Overcommit,
-) -> io::Error {
-    if !(cfg!(target_os = "linux")
-        && prot != Prot::NONE
-        && why.raw_os_error() == Some(blaze_sys::Errno::NoMem.raw() as i32))
-    {
-        return why;
+) -> OsError {
+    if !(cfg!(target_os = "linux") && prot != Prot::NONE && code == blaze_sys::Errno::NoMem) {
+        return OsError::Call { call: "mmap", code };
     }
-    let mode = overcommit.shown();
-    // alloc: the error of a refused reservation, once
-    io::Error::new(
-        why.kind(),
-        format!(
-            "reserving {bytes} bytes of address space readable and writable (mmap MAP_NORESERVE): {why}; \
-             vm.overcommit_memory is {mode}, and blaze needs 0 or 1 (2 charges every reservation whole)"
-        ),
-    )
+    OsError::Overcommit { bytes, code, mode: overcommit }
 }
 
 /// The host's memory facts as read here, with the process's `huge_pages` choice: the overcommit
@@ -236,11 +286,29 @@ pub(crate) fn host_memory_here(huge_pages: crate::host::HugeChoice) -> crate::Ho
 // to remove: callers pass HostMemory (bstd move).
 #[cfg(target_os = "linux")]
 fn overcommit_here() -> crate::host::Overcommit {
-    // alloc: the setting's few bytes, read once per process
-    match std::fs::read_to_string("/proc/sys/vm/overcommit_memory") {
-        Ok(text) => crate::host::Overcommit::parse(&text).unwrap_or(crate::host::Overcommit::Unread),
-        Err(_) => crate::host::Overcommit::Unread,
-    }
+    let mut buffer = [0u8; SETTING_BYTES];
+    read_setting(c"/proc/sys/vm/overcommit_memory", &mut buffer)
+        .and_then(crate::host::Overcommit::parse)
+        .unwrap_or(crate::host::Overcommit::Unread)
+}
+
+/// The most bytes of a kernel setting file [`read_setting`] reads: each of the three is a
+/// number or one line of bracketed names (`always [madvise] never`), well under it.
+#[cfg(target_os = "linux")]
+const SETTING_BYTES: usize = 128;
+
+/// The text of the small kernel file at `path` (procfs, sysfs), read into `buffer` through
+/// blaze-sys in one `read`, nothing allocated; `None` when it cannot be opened or read, or is
+/// not UTF-8, which each caller words as "unread".
+// to remove: callers pass HostMemory (bstd move): blaze-core reads these files through its
+// `Dir` at boot.
+#[cfg(target_os = "linux")]
+fn read_setting<'b>(path: &core::ffi::CStr, buffer: &'b mut [u8; SETTING_BYTES]) -> Option<&'b str> {
+    use blaze_sys::posix::io::{OpenFlags, open, read};
+    // The descriptor closes when `file` drops.
+    let file = open(blaze_sys::Path::new(path), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0).ok()?;
+    let len = read(file.fd(), buffer).ok()?;
+    core::str::from_utf8(&buffer[..len]).ok()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -253,11 +321,10 @@ fn overcommit_here() -> crate::host::Overcommit {
 // to remove: callers pass HostMemory (bstd move).
 #[cfg(target_os = "linux")]
 fn thp_here() -> crate::host::ThpSetting {
-    // alloc: the setting's few bytes, read once per process
-    match std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") {
-        Ok(text) => crate::host::ThpSetting::parse(&text).unwrap_or(crate::host::ThpSetting::Missing),
-        Err(_) => crate::host::ThpSetting::Missing,
-    }
+    let mut buffer = [0u8; SETTING_BYTES];
+    read_setting(c"/sys/kernel/mm/transparent_hugepage/enabled", &mut buffer)
+        .and_then(crate::host::ThpSetting::parse)
+        .unwrap_or(crate::host::ThpSetting::Missing)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -269,8 +336,8 @@ fn thp_here() -> crate::host::ThpSetting {
 // to remove: callers pass HostMemory (bstd move).
 #[cfg(target_os = "linux")]
 fn pool_here() -> Option<u64> {
-    // alloc: the pool's size, read once per process
-    std::fs::read_to_string(POOL).ok().as_deref().and_then(crate::host::parse_pool)
+    let mut buffer = [0u8; SETTING_BYTES];
+    read_setting(POOL, &mut buffer).and_then(crate::host::parse_pool)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -331,17 +398,18 @@ pub(crate) unsafe fn keep_base_pages(_ptr: NonNull<u8>, _bytes: usize) {}
 /// [`Thp::Unavailable`]: crate::huge::Thp::Unavailable
 #[cfg(target_os = "linux")]
 pub(crate) fn opt_out_unadvised(pages: crate::huge::Pages) -> crate::huge::Thp {
+    use blaze_sys::linux::{Prctl, prctl};
+
     use crate::huge::{Pages, Thp};
-    /// `prctl.h`'s `PR_THP_DISABLE_EXCEPT_ADVISED` (Linux 6.18).
-    const PR_THP_DISABLE_EXCEPT_ADVISED: core::ffi::c_ulong = 1 << 1;
-    let (flags, then) = match pages {
-        Pages::Transparent => (PR_THP_DISABLE_EXCEPT_ADVISED, Thp::AdvisedOnly),
-        Pages::Base | Pages::Reserved => (0, Thp::Off),
+    let (request, then) = match pages {
+        // `PR_THP_DISABLE_EXCEPT_ADVISED` (Linux 6.18).
+        Pages::Transparent => (Prctl::ThpDisableExceptAdvised, Thp::AdvisedOnly),
+        Pages::Base | Pages::Reserved => (Prctl::ThpDisable(true), Thp::Off),
     };
-    let (on, unused): (core::ffi::c_ulong, core::ffi::c_ulong) = (1, 0);
-    // SAFETY: sets one flag of this process's memory descriptor; reads and writes no memory.
-    let set = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, on, flags, unused, unused) };
-    if set == 0 { then } else { Thp::Unavailable }
+    match prctl(request) {
+        Ok(()) => then,
+        Err(_) => Thp::Unavailable,
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -350,28 +418,26 @@ pub(crate) fn opt_out_unadvised(_pages: crate::huge::Pages) -> crate::huge::Thp 
 }
 
 #[cfg(windows)]
-pub(crate) fn reserve(bytes: usize, _huge: bool) -> io::Result<Reservation> {
+pub(crate) fn reserve(bytes: usize, _huge: bool) -> OsResult<Reservation> {
     use blaze_sys::windows::memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
     // SAFETY: a fresh reservation at an address the kernel picks.
     let base = unsafe { VirtualAlloc(core::ptr::null(), bytes, MEM_RESERVE, PAGE_NOACCESS) };
     NonNull::new(base.cast::<u8>())
         .map(|base| Reservation::exact(base, bytes))
-        .ok_or_else(io::Error::last_os_error)
+        .ok_or_else(|| last_error("VirtualAlloc"))
 }
 
 /// Without virtual memory (wasm32's linear memory only grows at its end) a
 /// reservation is the whole range taken at once, zeroed, from the global allocator: it never
 /// moves, as on the kernels, but costs its full size from the start.
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn reserve(bytes: usize, _huge: bool) -> io::Result<Reservation> {
+pub(crate) fn reserve(bytes: usize, _huge: bool) -> OsResult<Reservation> {
     let layout = whole(bytes)?;
     // SAFETY: `layout` has a nonzero size (`whole` refuses zero).
     let base = unsafe { std::alloc::alloc_zeroed(layout) };
     NonNull::new(base)
         .map(|base| Reservation::exact(base, bytes))
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::OutOfMemory, "the reservation is more than memory holds")
-        })
+        .ok_or(OsError::WholeRefused { bytes })
 }
 
 /// As [`reserve`], with the pages the range is backed by preferred on NUMA node `node`.
@@ -383,7 +449,7 @@ pub(crate) fn reserve(bytes: usize, _huge: bool) -> io::Result<Reservation> {
 /// memory, single-socket Intel), so node 0 is a plain reservation and any other is an error;
 /// likewise without virtual memory.
 #[cfg(target_os = "linux")]
-pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> io::Result<Reservation> {
+pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> OsResult<Reservation> {
     let res = reserve(bytes, huge)?;
     // SAFETY: `[res.base, res.base + bytes)` is the reservation just made, which nothing else knows of.
     if let Err(why) = unsafe { bind(res.base, bytes, node) } {
@@ -395,7 +461,7 @@ pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> io::Result<Rese
 }
 
 #[cfg(windows)]
-pub(crate) fn reserve_on(bytes: usize, _huge: bool, node: u32) -> io::Result<Reservation> {
+pub(crate) fn reserve_on(bytes: usize, _huge: bool, node: u32) -> OsResult<Reservation> {
     use blaze_sys::windows::{
         memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAllocExNuma},
         threading::GetCurrentProcess,
@@ -415,17 +481,14 @@ pub(crate) fn reserve_on(bytes: usize, _huge: bool, node: u32) -> io::Result<Res
     NonNull::new(base.cast::<u8>())
         .map(|base| Reservation::exact(base, bytes))
         .ok_or_else(|| {
-            let why = io::Error::last_os_error();
-            // alloc: the error of a reservation refused, once
-            io::Error::new(
-                why.kind(),
-                format!("reserving {bytes} bytes on NUMA node {node} (VirtualAllocExNuma): {why}"),
-            )
+            // SAFETY: `GetLastError` reads the calling thread's last error; it takes nothing.
+            let code = unsafe { blaze_sys::windows::foundation::GetLastError() };
+            OsError::NumaPlace { call: "VirtualAllocExNuma", bytes, node, code }
         })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> io::Result<Reservation> {
+pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> OsResult<Reservation> {
     one_node(node)?;
     reserve(bytes, huge)
 }
@@ -438,48 +501,25 @@ pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> io::Result<Rese
 ///
 /// The range is inside one live reservation of [`reserve`]; changing its policy touches no data.
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> io::Result<()> {
-    /// `mempolicy.h`'s `MPOL_PREFERRED`.
-    const MPOL_PREFERRED: core::ffi::c_long = 1;
+pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> OsResult<()> {
     /// The nodes a mask names: 1024.
     const MASK_WORDS: usize = 16;
-    let bits = core::ffi::c_ulong::BITS as usize;
+    let bits = u64::BITS as usize;
     let at = node as usize;
-    let mut mask = [0 as core::ffi::c_ulong; MASK_WORDS];
+    let mut mask = [0u64; MASK_WORDS];
     let Some(word) = mask.get_mut(at / bits) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            // alloc: an error naming the node, once
-            format!("NUMA node {node} is past the {} nodes a mask names", MASK_WORDS * bits),
-        ));
+        return Err(OsError::NumaPastMask { node, most: MASK_WORDS * bits });
     };
     *word |= 1 << (at % bits);
-    // The kernel reads one bit fewer than `maxnode` says.
-    let maxnode = (MASK_WORDS * bits + 1) as core::ffi::c_ulong;
-    // SAFETY: `mbind` reads `MASK_WORDS` words of `mask`, a live array, and changes only the
-    // policy of the range, which the caller says is a reservation of ours.
-    let status = timed(Kind::Advise, || unsafe {
-        libc::syscall(
-            libc::SYS_mbind,
-            ptr.as_ptr(),
-            bytes,
-            MPOL_PREFERRED,
-            mask.as_ptr(),
-            maxnode,
-            0,
-        )
+    // SAFETY: the caller says the range is a page-aligned reservation of ours; `mbind` reads
+    // the mask, a live array, and changes only the range's policy, no byte of it.
+    let bound = timed(Kind::Advise, || unsafe {
+        blaze_sys::linux::mbind(ptr, bytes, blaze_sys::linux::MemPolicy::Preferred, &mask)
     });
-    if status == 0 {
-        return Ok(());
-    }
-    let why = io::Error::last_os_error();
-    match why.raw_os_error() {
-        Some(code) if node == 0 && code == blaze_sys::Errno::NoSys.raw() as i32 => Ok(()),
-        // alloc: the error of a placement refused, once
-        _ => Err(io::Error::new(
-            why.kind(),
-            format!("binding {bytes} bytes to NUMA node {node} (mbind): {why}"),
-        )),
+    match bound {
+        Ok(()) => Ok(()),
+        Err(blaze_sys::Errno::NoSys) if node == 0 => Ok(()),
+        Err(code) => Err(OsError::NumaPlace { call: "mbind", bytes, node, code }),
     }
 }
 
@@ -487,7 +527,7 @@ pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> io::Resu
 /// node is read only for a new reservation): an existing one is already where it is, which is
 /// node `node` only on a machine of that one node.
 #[cfg(windows)]
-pub(crate) unsafe fn bind(_ptr: NonNull<u8>, _bytes: usize, node: u32) -> io::Result<()> {
+pub(crate) unsafe fn bind(_ptr: NonNull<u8>, _bytes: usize, node: u32) -> OsResult<()> {
     use blaze_sys::windows::threading::GetNumaHighestNodeNumber;
     let mut highest = 0u32;
     // SAFETY: `highest` is a live `u32` to write.
@@ -495,38 +535,26 @@ pub(crate) unsafe fn bind(_ptr: NonNull<u8>, _bytes: usize, node: u32) -> io::Re
     if known && highest == 0 && node == 0 {
         return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        // alloc: an error naming the node, once
-        format!(
-            "Windows places memory on a NUMA node only when it is reserved: reserve this range on \
-             node {node} (Region::reserve_on) rather than binding it after"
-        ),
-    ))
+    Err(OsError::NumaAfterReserve { node })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-pub(crate) unsafe fn bind(_ptr: NonNull<u8>, _bytes: usize, node: u32) -> io::Result<()> {
+pub(crate) unsafe fn bind(_ptr: NonNull<u8>, _bytes: usize, node: u32) -> OsResult<()> {
     one_node(node)
 }
 
 /// Node 0, the one memory node there is where there is no placement call.
 #[cfg(not(any(target_os = "linux", windows)))]
-fn one_node(node: u32) -> io::Result<()> {
+fn one_node(node: u32) -> OsResult<()> {
     if node == 0 {
         return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        // alloc: an error naming the node, once
-        format!("{SYSTEM} has one memory node and no NUMA node {node}"),
-    ))
+    Err(OsError::OneNode { node })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn whole(bytes: usize) -> io::Result<core::alloc::Layout> {
-    core::alloc::Layout::from_size_align(bytes.max(1), RESERVE_ALIGN)
-        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "reservation overflows"))
+fn whole(bytes: usize) -> OsResult<core::alloc::Layout> {
+    core::alloc::Layout::from_size_align(bytes.max(1), RESERVE_ALIGN).map_err(|_| OsError::Overflow { bytes })
 }
 
 /// Makes `[ptr, ptr + bytes)` readable and writable. On Linux and macOS it is already
@@ -542,53 +570,50 @@ fn whole(bytes: usize) -> io::Result<core::alloc::Layout> {
 /// Committing a range that is already committed is allowed and leaves its contents alone
 /// (a populate never replaces a page that is there).
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> io::Result<()> {
+pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     if bytes < crate::HUGE_PAGE {
         return Ok(());
     }
-    /// `mman-common.h`'s `MADV_POPULATE_WRITE`.
-    const MADV_POPULATE_WRITE: core::ffi::c_int = 23;
     // SAFETY: the caller says the range is inside a live reservation of ours, readable and
     // writable; populating makes zero pages where there are none and leaves the rest alone.
-    let _ = timed(Kind::Populate, || unsafe {
-        libc::madvise(ptr.as_ptr().cast(), bytes, MADV_POPULATE_WRITE)
-    });
+    // A refusal is advice declined (above): the pages come at their first touch.
+    let _declined = timed(Kind::Populate, || unsafe { madvise(ptr, bytes, Advice::PopulateWrite) });
     Ok(())
 }
 
 /// On macOS the reservation is already `PROT_READ | PROT_WRITE` (`MAP_NORESERVE`), so fresh
 /// growth needs no `mprotect` syscall.
 #[cfg(target_os = "macos")]
-pub(crate) unsafe fn commit(_ptr: NonNull<u8>, _bytes: usize) -> io::Result<()> {
+pub(crate) unsafe fn commit(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
     Ok(())
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> io::Result<()> {
+pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     // SAFETY: the caller says the range is inside a live reservation of ours, which nothing
     // else maps; changing its protection touches no other memory.
     timed(Kind::Mprotect, || unsafe { mprotect(ptr, bytes, Prot::READ | Prot::WRITE) })
-        .map_err(|e| io::Error::from_raw_os_error(e.raw() as i32))
+        .map_err(|code| OsError::Call { call: "mprotect", code })
 }
 
 #[cfg(windows)]
-pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> io::Result<()> {
+pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     use blaze_sys::windows::memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
     // SAFETY: the caller says the range is inside a live reservation of ours; committing
     // committed pages leaves them as they are.
     let got = unsafe { VirtualAlloc(ptr.as_ptr().cast(), bytes, MEM_COMMIT, PAGE_READWRITE) };
-    if got.is_null() { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if got.is_null() { Err(last_error("VirtualAlloc")) } else { Ok(()) }
 }
 
 /// The whole reservation is memory already.
 #[cfg(not(any(unix, windows)))]
-pub(crate) unsafe fn commit(_ptr: NonNull<u8>, _bytes: usize) -> io::Result<()> {
+pub(crate) unsafe fn commit(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
     Ok(())
 }
 
 /// The sysfs file of the 2 MiB hugetlb pool's size.
 #[cfg(target_os = "linux")]
-const POOL: &str = "/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages";
+const POOL: &core::ffi::CStr = c"/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages";
 
 /// Whether Linux makes transparent huge pages for a region advised `MADV_HUGEPAGE`: the
 /// setting is `always` or `madvise`, not `never`, and the kernel has them at all.
@@ -601,66 +626,24 @@ pub(crate) fn transparent_offered() -> bool {
 /// Checks the 2 MiB hugetlb pool has pages: a commit takes them from it, and a pool of none
 /// would fail the first one.
 // to remove: callers pass HostMemory (bstd move): `reserved_pool_in(host.huge_pool_2m)`.
-pub(crate) fn reserved_pool() -> io::Result<()> {
+pub(crate) fn reserved_pool() -> OsResult<()> {
     reserved_pool_in(pool_here())
 }
 
 /// As [`reserved_pool`], for a pool of `pages` 2 MiB pages (`None`: none to read), a
 /// [`HostMemory`](crate::HostMemory) fact read at boot.
 #[cfg(target_os = "linux")]
-pub(crate) fn reserved_pool_in(pages: Option<u64>) -> io::Result<()> {
+pub(crate) fn reserved_pool_in(pages: Option<u64>) -> OsResult<()> {
     if pages.is_some_and(|pages| pages > 0) {
         return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        // alloc: the error of a pool not set up, once
-        format!(
-            "{}=reserved, but the kernel reserves no 2 MiB pages ({POOL} is 0 or missing): \
-             reserve them first (`sysctl vm.nr_hugepages=4096` holds 8 GiB), or unset it for \
-             transparent huge pages",
-            crate::huge::VAR,
-        ),
-    ))
+    Err(OsError::NoReservedPool)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn reserved_pool_in(_pages: Option<u64>) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        // alloc: the error of a setting this system cannot honor, once
-        format!(
-            "{}=reserved: reserved huge pages (hugetlbfs) are Linux's, and {} has none for \
-             anonymous memory; unset it",
-            crate::huge::VAR,
-            SYSTEM
-        ),
-    ))
+pub(crate) fn reserved_pool_in(_pages: Option<u64>) -> OsResult<()> {
+    Err(OsError::ReservedUnsupported)
 }
-
-/// The system's name for an error's text: the value Rust's `env::consts::OS` has, from `cfg!`.
-#[cfg_attr(target_os = "linux", expect(dead_code, reason = "named only in other systems' errors"))]
-const SYSTEM: &str = if cfg!(target_os = "macos") {
-    "macos"
-} else if cfg!(target_os = "ios") {
-    "ios"
-} else if cfg!(windows) {
-    "windows"
-} else if cfg!(target_os = "freebsd") {
-    "freebsd"
-} else if cfg!(target_os = "openbsd") {
-    "openbsd"
-} else if cfg!(target_os = "netbsd") {
-    "netbsd"
-} else if cfg!(target_os = "android") {
-    "android"
-} else if cfg!(target_os = "linux") {
-    "linux"
-} else if cfg!(target_os = "wasi") {
-    "wasi"
-} else {
-    "this system"
-};
 
 /// Makes `[ptr, ptr + bytes)` readable and writable on 2 MiB pages of the reserved hugetlb
 /// pool, every page made now, preferred on NUMA node `node` when given. Errs, with the range
@@ -681,9 +664,7 @@ pub(crate) unsafe fn commit_reserved(
     ptr: NonNull<u8>,
     bytes: usize,
     node: Option<u32>,
-) -> io::Result<()> {
-    /// `mman-common.h`'s `MADV_POPULATE_WRITE`.
-    const MADV_POPULATE_WRITE: core::ffi::c_int = 23;
+) -> OsResult<()> {
     debug_assert!(ptr.as_ptr().addr() % crate::HUGE_PAGE == 0 && bytes % crate::HUGE_PAGE == 0);
     // SAFETY: the caller says the range is uncommitted space of a live reservation of ours
     // that nothing reaches; the fixed mapping replaces only it. `MAP_NORESERVE` defers the
@@ -704,19 +685,15 @@ pub(crate) unsafe fn commit_reserved(
             0,
         )
     });
-    if let Err(error) = got {
-        return Err(on_reserved(bytes, "mapping", &io::Error::from_raw_os_error(error.raw() as i32)));
+    if let Err(code) = got {
+        return Err(OsError::Hugetlb { step: HugetlbStep::Map, bytes, code });
     }
     let made = (|| {
         // SAFETY: the range just mapped, ours alone; the advice changes what `fork` copies.
-        if let Err(error) = timed(Kind::Advise, || unsafe {
+        if let Err(code) = timed(Kind::Advise, || unsafe {
             madvise(ptr, bytes, Advice::DontFork)
         }) {
-            return Err(on_reserved(
-                bytes,
-                "excluding from fork",
-                &io::Error::from_raw_os_error(error.raw() as i32),
-            ));
+            return Err(OsError::Hugetlb { step: HugetlbStep::ExcludeFork, bytes, code });
         }
         if let Some(node) = node {
             // SAFETY: the range just mapped, holding no page yet; the fresh mapping has the
@@ -725,8 +702,8 @@ pub(crate) unsafe fn commit_reserved(
         }
         // SAFETY: the range just mapped, readable and writable; populating writes zero pages
         // that nothing has read.
-        if timed(Kind::Populate, || unsafe { libc::madvise(ptr.as_ptr().cast(), bytes, MADV_POPULATE_WRITE) }) != 0 {
-            return Err(on_reserved(bytes, "making the pages of", &io::Error::last_os_error()));
+        if let Err(code) = timed(Kind::Populate, || unsafe { madvise(ptr, bytes, Advice::PopulateWrite) }) {
+            return Err(OsError::Hugetlb { step: HugetlbStep::Populate, bytes, code });
         }
         Ok(())
     })();
@@ -739,32 +716,12 @@ pub(crate) unsafe fn commit_reserved(
     Ok(())
 }
 
-/// Names a refused hugetlb step and what to do about it.
-#[cfg(target_os = "linux")]
-#[cold]
-fn on_reserved(bytes: usize, step: &str, why: &io::Error) -> io::Error {
-    let hint = match why.raw_os_error() {
-        Some(code) if code == blaze_sys::Errno::Inval.raw() as i32 && step.starts_with("making") => {
-            "populating needs Linux 5.14 (`MADV_POPULATE_WRITE`)"
-        }
-        Some(code) if code == blaze_sys::Errno::NoMem.raw() as i32 || code == blaze_sys::Errno::Fault.raw() as i32 => {
-            "the pool has too few free 2 MiB pages: reserve more (`sysctl vm.nr_hugepages`)"
-        }
-        _ => "unset BLAZE_HUGE_PAGES for transparent huge pages",
-    };
-    // alloc: the error of a commit refused, once
-    io::Error::new(
-        why.kind(),
-        format!("{step} {bytes} bytes on reserved 2 MiB pages (MAP_HUGETLB): {why}; {hint}"),
-    )
-}
-
 #[cfg(not(target_os = "linux"))]
 pub(crate) unsafe fn commit_reserved(
     _ptr: NonNull<u8>,
     _bytes: usize,
     _node: Option<u32>,
-) -> io::Result<()> {
+) -> OsResult<()> {
     reserved_pool()
 }
 
@@ -777,11 +734,9 @@ pub(crate) unsafe fn commit_reserved(
 /// The range is 2 MiB-aligned, committed, and inside one live reservation of [`reserve`].
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn collapse(ptr: NonNull<u8>, bytes: usize) {
-    /// `mman-common.h`'s `MADV_COLLAPSE`.
-    const MADV_COLLAPSE: core::ffi::c_int = 25;
     // SAFETY: the caller says the range is committed memory of ours; collapsing copies its
     // pages into one, keeping every byte, while other threads may read and write it.
-    let _ = timed(Kind::Advise, || unsafe { libc::madvise(ptr.as_ptr().cast(), bytes, MADV_COLLAPSE) });
+    let _ = timed(Kind::Advise, || unsafe { madvise(ptr, bytes, Advice::Collapse) });
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -820,14 +775,12 @@ pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
     bytes: usize,
     pages: crate::huge::Pages,
-) -> io::Result<bool> {
+) -> OsResult<bool> {
     if pages != crate::huge::Pages::Reserved {
         // SAFETY: the caller says the range is inside a live reservation of ours that nothing
         // uses; dropping its pages loses only contents nobody reads.
         let rc = timed(Kind::Purge, || unsafe { madvise(ptr, bytes, Advice::DontNeed) });
-        return rc
-            .map(|_| false)
-            .map_err(|e| io::Error::from_raw_os_error(e.raw() as i32));
+        return rc.map(|_| false).map_err(|code| OsError::Call { call: "madvise(MADV_DONTNEED)", code });
     }
     // SAFETY: as above; a fixed mapping over it replaces only those pages.
     let got = timed(Kind::MapFixed, || unsafe {
@@ -840,8 +793,8 @@ pub(crate) unsafe fn decommit(
             0,
         )
     });
-    if let Err(error) = got {
-        return Err(io::Error::from_raw_os_error(error.raw() as i32));
+    if let Err(code) = got {
+        return Err(OsError::Call { call: "mmap(MAP_FIXED)", code });
     }
     // The same range, mapped afresh just now: the new mapping lost the advice.
     advise_pages(ptr.as_ptr(), bytes, false);
@@ -853,7 +806,7 @@ pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
     bytes: usize,
     _pages: crate::huge::Pages,
-) -> io::Result<bool> {
+) -> OsResult<bool> {
     // SAFETY: the caller says the range is inside a live reservation of ours that nothing uses;
     // a fixed writable mapping over it atomically replaces only those pages with fresh
     // zero-on-demand anonymous pages while keeping `PROT_READ | PROT_WRITE` so regrow never needs
@@ -868,8 +821,8 @@ pub(crate) unsafe fn decommit(
             0,
         )
     });
-    if let Err(error) = got {
-        return Err(io::Error::from_raw_os_error(error.raw() as i32));
+    if let Err(code) = got {
+        return Err(OsError::Call { call: "mmap(MAP_FIXED)", code });
     }
     Ok(true)
 }
@@ -879,7 +832,7 @@ pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
     bytes: usize,
     _pages: crate::huge::Pages,
-) -> io::Result<bool> {
+) -> OsResult<bool> {
     // SAFETY: the caller says the range is inside a live reservation of ours that nothing uses;
     // a fixed mapping over it replaces only those pages.
     let got = timed(Kind::MapFixed, || unsafe {
@@ -892,8 +845,8 @@ pub(crate) unsafe fn decommit(
             0,
         )
     });
-    if let Err(error) = got {
-        return Err(io::Error::from_raw_os_error(error.raw() as i32));
+    if let Err(code) = got {
+        return Err(OsError::Call { call: "mmap(MAP_FIXED)", code });
     }
     Ok(true)
 }
@@ -903,11 +856,11 @@ pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
     bytes: usize,
     _pages: crate::huge::Pages,
-) -> io::Result<bool> {
+) -> OsResult<bool> {
     use blaze_sys::windows::memory::{MEM_DECOMMIT, VirtualFree};
     // SAFETY: the caller says the range is inside a live reservation of ours that nothing uses.
     let ok = unsafe { VirtualFree(ptr.as_ptr().cast(), bytes, MEM_DECOMMIT) };
-    if ok.is_true() { Ok(false) } else { Err(io::Error::last_os_error()) }
+    if ok.is_true() { Ok(false) } else { Err(last_error("VirtualFree")) }
 }
 
 /// Keeps the memory and zeroes it, so a range committed again reads zeros as on Linux.
@@ -916,7 +869,7 @@ pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
     bytes: usize,
     _pages: crate::huge::Pages,
-) -> io::Result<bool> {
+) -> OsResult<bool> {
     // SAFETY: the caller says the range is inside a live reservation of ours that nothing
     // uses; the reservation is memory we own, so it is writable.
     unsafe { ptr.as_ptr().write_bytes(0, bytes) };
@@ -941,12 +894,12 @@ pub(crate) unsafe fn discard(
     ptr: NonNull<u8>,
     bytes: usize,
     _pages: crate::huge::Pages,
-) -> io::Result<bool> {
+) -> OsResult<bool> {
     // SAFETY: the caller says the range is inside a live reservation of ours that nothing uses;
     // marking it reusable drops `phys_footprint` without splitting the mapping.
     timed(Kind::Purge, || unsafe { madvise(ptr, bytes, Advice::FreeReusable) })
         .map(|_| false)
-        .map_err(|e| io::Error::from_raw_os_error(e.raw() as i32))
+        .map_err(|code| OsError::Call { call: "madvise(MADV_FREE_REUSABLE)", code })
 }
 
 #[cfg(any(
@@ -958,7 +911,7 @@ pub(crate) unsafe fn discard(
     ptr: NonNull<u8>,
     bytes: usize,
     pages: crate::huge::Pages,
-) -> io::Result<bool> {
+) -> OsResult<bool> {
     // SAFETY: caller upholds the same preconditions as `decommit`.
     unsafe { decommit(ptr, bytes, pages) }
 }
@@ -968,7 +921,7 @@ pub(crate) unsafe fn discard(
     _ptr: NonNull<u8>,
     _bytes: usize,
     _pages: crate::huge::Pages,
-) -> io::Result<bool> {
+) -> OsResult<bool> {
     Ok(false)
 }
 
@@ -1080,7 +1033,7 @@ pub(crate) unsafe fn purge(_ptr: NonNull<u8>, _bytes: usize) -> bool {
 ///
 /// As for [`commit`]: the range is inside a live, committed reservation of ours.
 #[cfg(target_os = "macos")]
-pub(crate) unsafe fn reuse(ptr: NonNull<u8>, bytes: usize) -> io::Result<()> {
+pub(crate) unsafe fn reuse(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     // Advice: a refusal leaves the pages counted as reusable, which misstates the footprint
     // and costs no correctness, as libmalloc treats it.
     // SAFETY: the caller says the range is inside a live writable reservation of ours.
@@ -1089,13 +1042,13 @@ pub(crate) unsafe fn reuse(ptr: NonNull<u8>, bytes: usize) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub(crate) unsafe fn reuse(ptr: NonNull<u8>, bytes: usize) -> io::Result<()> {
+pub(crate) unsafe fn reuse(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     // SAFETY: as for `commit`: the range is inside a live reservation of ours.
     unsafe { commit(ptr, bytes) }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-pub(crate) unsafe fn reuse(_ptr: NonNull<u8>, _bytes: usize) -> io::Result<()> {
+pub(crate) unsafe fn reuse(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
     Ok(())
 }
 
@@ -1135,27 +1088,26 @@ pub(crate) const EVICT_BATCH: usize = 256;
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
     let mut given = 0;
     for batch in ranges.chunks(EVICT_BATCH) {
-        let mut iov = [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; EVICT_BATCH];
+        let mut iov = [[0usize; 2]; EVICT_BATCH];
         let mut want = 0;
         for (slot, range) in iov.iter_mut().zip(batch) {
-            slot.iov_base = base.as_ptr().wrapping_add(range.start).cast();
-            slot.iov_len = range.len();
+            *slot = [base.as_ptr().addr() + range.start, range.len()];
             want += range.len();
         }
-        // SAFETY: `iov` holds `batch.len()` live entries the kernel only reads; each names a
-        // range the caller says is page-aligned inside a live reservation of ours that nothing
-        // references, so dropping its pages loses only bytes no one reads through a reference.
+        // `PIDFD_SELF_THREAD_GROUP` (Linux 6.14): the calling process, as a pidfd, with none
+        // opened. A forked child that called this would name itself, never its parent, which a
+        // pidfd opened by the parent and inherited would.
+        // SAFETY: each of the `batch.len()` ranges given is one the caller says is page-aligned
+        // inside a live reservation of ours that nothing references, so dropping its pages
+        // loses only bytes no one reads through a reference.
         let got = timed(Kind::Purge, || unsafe {
-            libc::syscall(
-                libc::SYS_process_madvise,
-                PIDFD_SELF_THREAD_GROUP,
-                iov.as_ptr(),
-                batch.len(),
-                libc::MADV_DONTNEED,
-                0 as core::ffi::c_uint,
+            blaze_sys::linux::process_madvise(
+                blaze_sys::linux::PIDFD_SELF_THREAD_GROUP,
+                &iov[..batch.len()],
+                Advice::DontNeed,
             )
         });
-        let Ok(got) = usize::try_from(got) else { break };
+        let Ok(got) = got else { break };
         given += got;
         if got != want {
             break;
@@ -1164,11 +1116,6 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
     given
 }
 
-/// `fcntl.h`'s `PIDFD_SELF_THREAD_GROUP` (Linux 6.14): the calling process, as a pidfd, with
-/// none opened. A forked child that called [`evict`] would name itself, never its parent, which
-/// a pidfd opened by the parent and inherited would.
-#[cfg(target_os = "linux")]
-const PIDFD_SELF_THREAD_GROUP: core::ffi::c_int = -10001;
 
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
@@ -1269,7 +1216,7 @@ static EVICT_CHECKED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 /// and 6.14 (`PIDFD_SELF_THREAD_GROUP`); blaze's floor is 7.2. An error names the call, what
 /// the kernel said and its release: the store's pool stops on it, since without it no page it
 /// loads would ever leave (rule `no-fallback`).
-pub(crate) fn check_evict() -> io::Result<()> {
+pub(crate) fn check_evict() -> OsResult<()> {
     if EVICT_CHECKED.load(atomic::Ordering::Acquire) {
         return Ok(());
     }
@@ -1279,7 +1226,7 @@ pub(crate) fn check_evict() -> io::Result<()> {
 }
 
 #[cfg(any(unix, windows))]
-fn probe_evict() -> io::Result<()> {
+fn probe_evict() -> OsResult<()> {
     let page = page_size();
     let bytes = 2 * page;
     let res = reserve_sparse(bytes)?;
@@ -1291,7 +1238,6 @@ fn probe_evict() -> io::Result<()> {
     let ranges = [0..page, page..bytes];
     // SAFETY: two page-aligned ranges of the fresh reservation, which nothing else knows of.
     let given = unsafe { evict(base, &ranges) };
-    let why = (given != bytes).then(io::Error::last_os_error);
     // Only Linux promises what a page given back reads (zeros); a Windows page decommitted
     // faults when read.
     let kept = if cfg!(target_os = "linux") {
@@ -1302,78 +1248,86 @@ fn probe_evict() -> io::Result<()> {
     };
     // SAFETY: the reservation just made, released whole, unused after.
     unsafe { release(res) };
-    if let Some(why) = why {
-        return Err(io::Error::new(
-            why.kind(),
-            // alloc: the error of a kernel that cannot give pages back, once
-            format!(
-                "{EVICT_CALL} gave back {given} of {bytes} bytes of this process's own sparse pages: {why}; \
-                 {EVICT_NEEDS} (this is {})",
-                system_release()
-            ),
-        ));
+    // The refusal's code is not kept: `evict` reports the bytes it gave, and the text names the
+    // call and the kernel's release (`OsError::EvictShort`'s display).
+    if given != bytes {
+        return Err(OsError::EvictShort { given, bytes });
     }
     if kept != [0, 0] {
-        return Err(io::Error::other(
-            // alloc: as above
-            format!(
-                "{EVICT_CALL} said it gave back {bytes} bytes of this process's own pages, but they still \
-                 hold what was written ({kept:?}): the pages did not leave ({})",
-                system_release()
-            ),
-        ));
+        return Err(OsError::EvictKept { bytes, kept });
     }
     Ok(())
 }
 
 #[cfg(not(any(unix, windows)))]
-fn probe_evict() -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "without virtual memory a reservation is the global allocator's, and none of its pages can be given back",
-    ))
+fn probe_evict() -> OsResult<()> {
+    Err(OsError::EvictUnsupported)
 }
 
 #[cfg(target_os = "linux")]
-const EVICT_CALL: &str = "process_madvise(PIDFD_SELF_THREAD_GROUP, MADV_DONTNEED)";
+pub(crate) const EVICT_CALL: &str = "process_madvise(PIDFD_SELF_THREAD_GROUP, MADV_DONTNEED)";
 #[cfg(target_os = "linux")]
-const EVICT_NEEDS: &str = "blaze needs Linux 6.13 for any advice to its own process and 6.14 for \
+pub(crate) const EVICT_NEEDS: &str = "blaze needs Linux 6.13 for any advice to its own process and 6.14 for \
      PIDFD_SELF_THREAD_GROUP (its floor is 7.2)";
 #[cfg(target_os = "macos")]
-const EVICT_CALL: &str = "madvise(MADV_FREE_REUSABLE)";
+pub(crate) const EVICT_CALL: &str = "madvise(MADV_FREE_REUSABLE)";
 #[cfg(windows)]
-const EVICT_CALL: &str = "VirtualFree(MEM_DECOMMIT)";
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-const EVICT_CALL: &str = "giving pages back";
-#[cfg(all(any(unix, windows), not(target_os = "linux")))]
-const EVICT_NEEDS: &str = "the store's pool cannot give its pages back on this system";
+pub(crate) const EVICT_CALL: &str = "VirtualFree(MEM_DECOMMIT)";
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) const EVICT_CALL: &str = "giving pages back";
+#[cfg(not(target_os = "linux"))]
+pub(crate) const EVICT_NEEDS: &str = "the store's pool cannot give its pages back on this system";
 
-/// The kernel's name and release, for an error: `uname`'s `sysname` and `release`.
+/// The kernel's name and release, for an error: `uname`'s `sysname` and `release`, asked when
+/// the error's text is written (a cold `uname`, nothing allocated for it).
 #[cfg(unix)]
 #[cold]
-fn system_release() -> std::string::String {
-    let Ok(name) = blaze_sys::posix::thread::system_name() else {
-        return "a kernel uname does not name".to_owned(); // alloc: an error's text, once
-    };
-    #[cfg(target_os = "linux")]
-    let text = |field: &[u8]| {
-        let bytes = field.iter().take_while(|&&c| c != 0).copied();
-        let bytes: Vec<u8> = bytes.collect(); // alloc: an error's text, once
-        std::string::String::from_utf8_lossy(&bytes).into_owned()
-    };
-    #[cfg(target_os = "macos")]
-    let text = |field: &[core::ffi::c_char]| {
-        let bytes = field.iter().take_while(|&&c| c != 0).map(|&c| c as u8);
-        let bytes: Vec<u8> = bytes.collect(); // alloc: an error's text, once
-        std::string::String::from_utf8_lossy(&bytes).into_owned()
-    };
-    format!("{} {}", text(&name.sysname), text(&name.release)) // alloc: as above
+pub(crate) fn system_release() -> SystemRelease {
+    SystemRelease(blaze_sys::posix::thread::system_name())
 }
 
-#[cfg(windows)]
+/// `uname`'s answer, shown as its `sysname` and `release` ([`system_release`]).
+#[cfg(unix)]
+pub(crate) struct SystemRelease(Result<blaze_sys::posix::thread::utsname, blaze_sys::Errno>);
+
+#[cfg(unix)]
+impl core::fmt::Display for SystemRelease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Ok(name) = &self.0 else { return f.write_str("a kernel uname does not name") };
+        #[cfg(target_os = "linux")]
+        let (sysname, release) = (name.sysname.iter().copied(), name.release.iter().copied());
+        // `c_char` is a byte: each is shown as the byte it is.
+        #[cfg(target_os = "macos")]
+        let (sysname, release) = (name.sysname.iter().map(|&c| c as u8), name.release.iter().map(|&c| c as u8));
+        nul_ended(f, sysname)?;
+        f.write_str(" ")?;
+        nul_ended(f, release)
+    }
+}
+
+/// The bytes of a `uname` field before its first NUL (at most 256, the longest field, macOS's),
+/// as UTF-8 with each sequence that is not shown as U+FFFD.
+#[cfg(unix)]
+fn nul_ended(f: &mut core::fmt::Formatter<'_>, field: impl Iterator<Item = u8>) -> core::fmt::Result {
+    let mut bytes = [0u8; 256];
+    let mut len = 0;
+    for (slot, byte) in bytes.iter_mut().zip(field.take_while(|&byte| byte != 0)) {
+        *slot = byte;
+        len += 1;
+    }
+    for chunk in bytes[..len].utf8_chunks() {
+        f.write_str(chunk.valid())?;
+        if !chunk.invalid().is_empty() {
+            f.write_str("\u{FFFD}")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 #[cold]
-fn system_release() -> std::string::String {
-    SYSTEM.to_owned() // alloc: an error's text, once
+pub(crate) fn system_release() -> &'static str {
+    SYSTEM
 }
 
 /// Releases a whole reservation.

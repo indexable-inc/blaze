@@ -478,7 +478,6 @@ pub fn facts_with_buckets<'a>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Alloc;
     use blaze_typeck::{BodyPath, ItemKey, List, Name, PathIdx, Question, ScopeId, Segment};
 
     use super::{Fact, FactKind, ReadsError, facts_of};
@@ -503,7 +502,7 @@ mod tests {
         let segments = [segment("a"), segment("f"), segment("g"), segment("a"), segment("f")];
         let paths = [path(0, 0, 2), path(0, 2, 1), path(0, 3, 2)];
         let questions = [Question::FnSig(G), Question::FnSig(F), Question::Path(ScopeId(0), PathIdx(0)), Question::Path(ScopeId(0), PathIdx(2))];
-        let rows = facts_of(&questions, Some(&[20, 10, 5, 5]), MODULE, &paths, &segments, Alloc::global()).expect("every question names a fact");
+        let rows = facts_of(&questions, Some(&[20, 10, 5, 5]), MODULE, &paths, &segments, blaze_own::testing::heap().alloc()).expect("every question names a fact");
         assert_eq!(rows.len(), 3, "one path written twice is one fact: {rows:?}");
         assert!(rows.windows(2).all(|w| w[0].fact.bytes() < w[1].fact.bytes()), "sorted by the fact's bytes, no duplicate: {rows:?}");
         assert_eq!(rows[1].fact, Fact { kind: FactKind::Head, key: F.0, detail: 0 });
@@ -514,11 +513,11 @@ mod tests {
 
         // The planted bug: the two writings of `a::f` answered differently. One fact with two
         // answers is refused, never merged.
-        let two = facts_of(&questions, Some(&[20, 10, 5, 6]), MODULE, &paths, &segments, Alloc::global());
+        let two = facts_of(&questions, Some(&[20, 10, 5, 6]), MODULE, &paths, &segments, blaze_own::testing::heap().alloc());
         assert!(matches!(two, Err(ReadsError::TwoAnswers { first: 5, second: 6, .. })), "two answers to one fact: {two:?}");
 
         // A path the table does not hold is refused by name.
-        let none = facts_of(&[Question::Path(ScopeId(0), PathIdx(9))], None, MODULE, &paths, &segments, Alloc::global());
+        let none = facts_of(&[Question::Path(ScopeId(0), PathIdx(9))], None, MODULE, &paths, &segments, blaze_own::testing::heap().alloc());
         assert_eq!(none.err(), Some(ReadsError::UnnamedPath(Question::Path(ScopeId(0), PathIdx(9)))));
         println!("READS: {} facts from {} questions; one path written twice is one fact; two answers to one fact refused", rows.len(), questions.len());
     }

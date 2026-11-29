@@ -48,6 +48,76 @@ pub use self::{
     retry::{Clock, Deadline, Once, WaitError, Waited},
 };
 
+/// How one system call of a wait failed, as the sans-IO cores carry it across their
+/// capabilities ([`retry::Kernel::once`], [`reaping::Children::reap_now`]) without naming the
+/// OS's error type: the drivers here wrap the OS's own error, and a world's kernel (a
+/// theorem's) says its refusal by name.
+#[derive(Debug)]
+pub(crate) enum CallError {
+    /// The system call's own error, its kind and OS code kept.
+    Os(std::io::Error),
+    /// A call about `pid`, which is no child of this process or one reaped already (a world's
+    /// `ECHILD`, `crate::world::children`).
+    NoChild { pid: i32 },
+}
+
+impl core::fmt::Display for CallError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CallError::Os(error) => write!(f, "{error}"),
+            CallError::NoChild { pid } => write!(f, "process {pid} is no child of this process, or was reaped already"),
+        }
+    }
+}
+
+impl WaitError {
+    /// The wait's system call failed with `error`.
+    pub fn io(what: &'static str, error: std::io::Error) -> WaitError {
+        WaitError::call(what, CallError::Os(error))
+    }
+
+    /// The system call's error, where the OS's error is what ended the wait.
+    pub fn io_error(&self) -> Option<&std::io::Error> {
+        match &self.why {
+            retry::Why::Io(CallError::Os(error)) => Some(error),
+            retry::Why::Io(CallError::NoChild { .. }) | retry::Why::Stuck { .. } | retry::Why::Ran { .. } => None,
+        }
+    }
+}
+
+impl core::error::Error for WaitError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match &self.why {
+            retry::Why::Io(CallError::Os(error)) => Some(error),
+            retry::Why::Io(CallError::NoChild { .. }) | retry::Why::Stuck { .. } | retry::Why::Ran { .. } => None,
+        }
+    }
+}
+
+/// The system call's own error where it failed, so its kind and OS code stay what they were;
+/// a stuck clock, a child the kernel said exited and then had running, or a world's refusal, as
+/// an error of its own kind with the wait's message.
+impl From<WaitError> for std::io::Error {
+    fn from(error: WaitError) -> std::io::Error {
+        match error.why {
+            retry::Why::Io(CallError::Os(error)) => error,
+            retry::Why::Io(CallError::NoChild { .. }) | retry::Why::Stuck { .. } | retry::Why::Ran { .. } => std::io::Error::other(error),
+        }
+    }
+}
+
+/// A clock and a closure that makes one system call are one [`retry::Kernel`] ([`until`]): the
+/// closure's OS error is the call's ([`CallError::Os`]).
+impl<T, C: Clock, F: FnMut(Option<Duration>) -> std::io::Result<Once<T>>> retry::Kernel<T> for (&C, F) {
+    fn once(&mut self, left: Option<Duration>) -> Result<Once<T>, CallError> {
+        (self.1)(left).map_err(CallError::Os)
+    }
+
+    fn now(&self) -> Duration {
+        self.0.now()
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[expect(
     unsafe_code,
@@ -261,7 +331,7 @@ pub(crate) fn word_wake(word: &crate::atomic::AtomicU32, all: bool) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_shared(
     what: &'static str,
-    word: &std::sync::atomic::AtomicU64,
+    word: &core::sync::atomic::AtomicU64,
     expected: u32,
     deadline: Deadline,
     clock: &impl Clock,
@@ -279,7 +349,7 @@ pub fn wait_shared(
 /// `futex(FUTEX_WAKE)` without `FUTEX_PRIVATE_FLAG` on Linux (from either driver: a wake does
 /// not block), `os_sync_wake_by_address_all` with `OS_SYNC_WAKE_BY_ADDRESS_SHARED` on macOS.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn wake_shared(word: &std::sync::atomic::AtomicU64) {
+pub fn wake_shared(word: &core::sync::atomic::AtomicU64) {
     #[cfg(target_os = "linux")]
     direct::wake_shared(word);
     #[cfg(target_os = "macos")]
@@ -379,6 +449,8 @@ impl Default for Parker {
 
 /// A future's waker that unparks the one thread parked on this [`Parker`]: what
 /// [`block_on`] polls with, and any other thread that polls futures parked on its own.
+// `std::task`, not `core::task`: `Wake` is alloc's (it takes `self: Arc<Self>`), re-exported by
+// std only; core has `Waker` and `RawWaker` but no `Wake`.
 impl std::task::Wake for Parker {
     fn wake(self: std::sync::Arc<Self>) {
         self.unpark();
@@ -398,8 +470,8 @@ pub enum Unfinished {
     Wait(WaitError),
 }
 
-impl std::fmt::Display for Unfinished {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Unfinished::TimedOut { what, within } => {
                 write!(f, "waiting for {what}: not done in {within:?} (rule bounded-progress)")
@@ -409,8 +481,8 @@ impl std::fmt::Display for Unfinished {
     }
 }
 
-impl std::error::Error for Unfinished {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Unfinished {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Unfinished::TimedOut { .. } => None,
             Unfinished::Wait(error) => Some(error),
@@ -423,7 +495,7 @@ impl std::error::Error for Unfinished {
 /// on a [`Monotonic`] clock begun at the call. `None` is for a future whose every wait is
 /// bounded by deadlines of its own (an HTTP request's, which its client ends by its timeout),
 /// and says so in `what`. The tree's one "poll a future on this thread": no runtime under it.
-pub fn block_on<F: std::future::Future>(
+pub fn block_on<F: core::future::Future>(
     what: &'static str,
     within: Option<Duration>,
     future: F,
@@ -436,9 +508,9 @@ pub fn block_on<F: std::future::Future>(
     let clock = Monotonic::new();
     let deadline = within.map(|it| Deadline::after(Clock::now(&clock), it));
     let parker = Arc::new_in(Parker::new(), Global);
-    let waker = std::task::Waker::from(Arc::clone(&parker));
+    let waker = core::task::Waker::from(Arc::clone(&parker));
     let mut cx = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
+    let mut future = core::pin::pin!(future);
     // Bounded by `deadline` (or by the future's own, for `None`): each turn either ends the
     // future, or parks until a wake or the deadline, and the deadline ends the loop.
     loop {
@@ -475,7 +547,7 @@ impl parking::Futex for ThreadPark<'_> {
         clock: &C,
     ) -> Result<Waited<()>, WaitError> {
         until(what, clock, deadline, |left| {
-            if word.load(std::sync::atomic::Ordering::Acquire) != expected {
+            if word.load(core::sync::atomic::Ordering::Acquire) != expected {
                 return Ok(Once::Ready(()));
             }
             match left {
@@ -500,7 +572,7 @@ impl parking::Futex for ThreadPark<'_> {
 #[cfg(target_os = "linux")]
 pub fn exited(
     what: &'static str,
-    pid: libc::pid_t,
+    pid: blaze_sys::posix::types::pid_t,
     deadline: Option<Deadline>,
     clock: &impl Clock,
 ) -> Result<Waited<()>, WaitError> {
@@ -516,10 +588,10 @@ pub fn exited(
 #[cfg(target_os = "linux")]
 pub(crate) fn reap(
     what: &'static str,
-    pid: libc::pid_t,
+    pid: blaze_sys::posix::types::pid_t,
     deadline: Option<Deadline>,
     clock: &impl Clock,
-) -> Result<Waited<(libc::c_int, libc::rusage)>, WaitError> {
+) -> Result<Waited<(core::ffi::c_int, libc::rusage)>, WaitError> {
     let plant = reaping::ReapPlant::None;
     match choice::chosen() {
         Waits::Ring => reaping::reap(what, &mut ring::Kids, pid, deadline, clock, plant),
@@ -536,10 +608,10 @@ pub(crate) fn reap(
 pub fn pollable(
     what: &'static str,
     fd: std::os::fd::RawFd,
-    events: libc::c_short,
+    events: core::ffi::c_short,
     deadline: Option<Deadline>,
     clock: &impl Clock,
-) -> Result<Waited<libc::c_short>, WaitError> {
+) -> Result<Waited<core::ffi::c_short>, WaitError> {
     match choice::chosen() {
         Waits::Ring => ring::poll(what, fd, events, deadline, clock),
         Waits::Direct => direct::poll(what, fd, events, deadline, clock),

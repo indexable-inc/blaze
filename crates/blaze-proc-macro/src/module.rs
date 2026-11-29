@@ -71,8 +71,8 @@ pub enum ClosureError {
     WasmRootMissing { name: String, version: String },
 }
 
-impl std::fmt::Display for ClosureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ClosureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ClosureError::NotLocked { name, version } => write!(f, "the lock has no package {name} {version}"),
             ClosureError::Unpinned { name, version } => {
@@ -88,22 +88,36 @@ impl std::fmt::Display for ClosureError {
 /// A lock's packages as blaze-manifest read them ([`Lock::read`], read once a command), under
 /// the source corrections: what [`LockedPackages::closure`] walks for every macro crate of the
 /// lock.
-pub struct LockedPackages<'l, 'a> {
+///
+/// `A` is the allocator the corrections table and each walk's scratch live in, the caller's
+/// ([`LockedPackages::of_in`]). The default `A` only keeps the old [`LockedPackages::of`]'s
+/// outside callers compiling until they name theirs (`tools/switches.txt`).
+pub struct LockedPackages<'l, 'a, A: core::alloc::Allocator + Copy = std::alloc::Global> {
     lock: &'l Lock<'a>,
     /// The source corrections (D58): a package a row corrects is pinned by its checksum and
     /// the row's digest.
-    corrections: blaze_fetch::correct::Table<std::alloc::Global>,
+    corrections: blaze_fetch::correct::Table<A>,
+    /// Where a walk's scratch (the seen bits, the stack, the lines) is made.
+    alloc: A,
 }
 
 impl<'l, 'a> LockedPackages<'l, 'a> {
-    /// The packages of `lock`, under the checked-in source corrections.
+    /// The packages of `lock`, under the checked-in source corrections, in `Global`. The old
+    /// form: its callers move to [`LockedPackages::of_in`] with their allocator, then it goes.
     pub fn of(lock: &'l Lock<'a>) -> LockedPackages<'l, 'a> {
-        LockedPackages::of_with(lock, blaze_fetch::correct::Table::checked_in(std::alloc::Global))
+        LockedPackages::of_in(lock, std::alloc::Global)
+    }
+}
+
+impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
+    /// The packages of `lock`, under the checked-in source corrections read into `alloc`.
+    pub fn of_in(lock: &'l Lock<'a>, alloc: A) -> LockedPackages<'l, 'a, A> {
+        LockedPackages::of_with(lock, blaze_fetch::correct::Table::checked_in(alloc), alloc)
     }
 
-    /// [`LockedPackages::of`] under another table of corrections (a test's edited row).
-    pub fn of_with(lock: &'l Lock<'a>, corrections: blaze_fetch::correct::Table<std::alloc::Global>) -> LockedPackages<'l, 'a> {
-        LockedPackages { lock, corrections }
+    /// [`LockedPackages::of_in`] under another table of corrections (a test's edited row).
+    pub fn of_with(lock: &'l Lock<'a>, corrections: blaze_fetch::correct::Table<A>, alloc: A) -> LockedPackages<'l, 'a, A> {
+        LockedPackages { lock, corrections, alloc }
     }
 
     /// The digest of the macro crate `name` `version`'s dependency closure as the lock pins it
@@ -138,7 +152,7 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
         else {
             return Ok(Err(ClosureError::NotLocked { name: name.to_owned(), version: version.to_owned() }));
         };
-        let alloc = std::alloc::Global;
+        let alloc = self.alloc;
         let mut seen = blaze_own::Vec::with_capacity_in(lock.packages.len(), alloc);
         seen.resize(lock.packages.len(), false);
         if let Some(slot) = seen.get_mut(root.index()) {
@@ -170,13 +184,13 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
     /// (`dep_packages`, excluding `root`) rather than walking `Cargo.lock`'s `dependencies` lists
     /// (which include `dev-dependencies` and inactive optional/target dependencies of workspace
     /// path packages).
-    pub fn closure_of_packages<D: AsRef<str>, E, A: core::alloc::Allocator + Copy>(
+    pub fn closure_of_packages<D: AsRef<str>, E, B: core::alloc::Allocator + Copy>(
         &self,
         root: blaze_manifest::lock::LockId,
         dep_packages: impl IntoIterator<Item = blaze_manifest::lock::LockId>,
         mut path_pin: impl FnMut(blaze_manifest::lock::LockId) -> Result<Option<D>, E>,
-        alloc: A,
-    ) -> Result<Result<blaze_own::String<A>, ClosureError>, E> {
+        alloc: B,
+    ) -> Result<Result<blaze_own::String<B>, ClosureError>, E> {
         use core::fmt::Write as _;
         let lock = self.lock;
         let mut seen = blaze_own::Vec::with_capacity_in(lock.packages.len(), alloc);
@@ -186,7 +200,7 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
                 *slot = true;
             }
         }
-        let mut lines = blaze_own::Vec::<blaze_own::String<A>, A>::new_in(alloc);
+        let mut lines = blaze_own::Vec::<blaze_own::String<B>, B>::new_in(alloc);
         let mut version = blaze_own::String::new_in(alloc);
         let mut owned_path_pin = blaze_own::String::new_in(alloc);
         for (at, package) in lock.packages.iter().enumerate() {
@@ -231,11 +245,7 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
             joined.push_str(line.as_str());
         }
         let digest = blaze_sha256::digest(joined.as_bytes());
-        let mut out = blaze_own::String::with_capacity_in(digest.len() * 2, alloc);
-        for byte in digest {
-            let _ = write!(out, "{byte:02x}");
-        }
-        Ok(Ok(out))
+        Ok(Ok(blaze_hex::encode_in(&digest, alloc)))
     }
 }
 
@@ -312,13 +322,7 @@ impl FilesHasher {
     }
 
     pub fn finish_hex_in<A: core::alloc::Allocator>(self, alloc: A) -> blaze_own::String<A> {
-        use core::fmt::Write as _;
-        let digest = self.hasher.finish();
-        let mut out = blaze_own::String::with_capacity_in(digest.len() * 2, alloc);
-        for byte in digest {
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
+        blaze_hex::encode_in(&self.hasher.finish(), alloc)
     }
 }
 
@@ -334,7 +338,7 @@ pub fn files_digest(files: &mut [(String, Vec<u8>)]) -> String {
     for (path, bytes) in files.iter() {
         hasher.update_file(path.as_str(), bytes.as_slice());
     }
-    hex(&hasher.finish())
+    blaze_hex::Hex(&hasher.finish()).to_string()
 }
 
 fn io_err(path: &Path, error: IoError) -> ModuleError {
@@ -458,24 +462,15 @@ pub fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ModuleError> 
     Ok(out)
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use core::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 /// The SHA-256 of `bytes`, as hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&blaze_sha256::digest(bytes))
+    blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string()
 }
 
 /// Current proc-macro module identity header (`blaze proc-macro module native 1`): host-arch
 /// and OS-keyed native shared library (`module.dylib` on macOS, `module.so` on Linux) executed
 /// directly in-process via `dlopen` + `dlsym` over `BlazePmHostCallbacks`. Stale `.wasm`
-/// records from pre-native homes (`wasm64 11` and earlier) have distinct keys and are never
+/// records from pre-native homes (`wasm64 12` and earlier) have distinct keys and are never
 /// loaded as native libraries (Rule 21).
 pub const MODULE_HEADER: &str = "blaze proc-macro module native 1";
 
@@ -748,11 +743,7 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         joined.push_str(row.as_str());
     }
     let digest = blaze_sha256::digest(joined.as_str().as_bytes());
-    let mut out = blaze_own::String::with_capacity_in(64, alloc);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    Ok(out)
+    Ok(blaze_hex::encode_in(&digest, alloc))
 }
 
 /// The crate's identity as text: what the module key is the digest of.
@@ -823,9 +814,6 @@ pub struct ModuleRecord {
     /// the module's machine code, keyed by what it is made from (host.rs `Runtime::code_key`),
     /// not by this record's key.
     pub compiled: PathBuf,
-    /// When `Some`, this proc-macro module is a native host `.dylib`/`.so` executed directly
-    /// through `NativeServerPool` (zero Wasmtime, zero `-Zbuild-std`, D175 fast path).
-    pub native_dylib: Option<PathBuf>,
 }
 
 /// A store's folder of compiled module code, under the store (host.rs, "Compiled records").
@@ -966,28 +954,8 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
         let helpers = parts.next().unwrap_or("").split(',').filter(|it| !it.is_empty()).map(str::to_owned).collect();
         macros.push(Exported { index, kind, name: macro_name, helpers });
     }
-    let decls = if is_native {
-        dir.join("decls")
-            .is_file()
-            .then(|| text("decls").ok())
-            .flatten()
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    } else {
-        text("decls")?.trim().to_owned()
-    };
-    Ok(ModuleRecord {
-        key,
-        name: name.to_owned(),
-        version: version.to_owned(),
-        wasm_sha256: held,
-        macros,
-        decls,
-        dir,
-        compiled: store.join(COMPILED_DIR),
-        native_dylib: is_native.then_some(native_path),
-    })
+    let decls = text("decls")?.trim().to_owned();
+    Ok(ModuleRecord { key, name: name.to_owned(), version: version.to_owned(), wasm_sha256: held, macros, decls, dir, compiled: store.join(COMPILED_DIR) })
 }
 
 #[cfg(test)]
@@ -1017,6 +985,7 @@ mod header_tests {
         let host_line = format!("host {}-{}", std::env::consts::ARCH, std::env::consts::OS);
         assert!(native_identity.lines().any(|l| l == host_line), "native identity must carry host arch+os");
         let stale_headers = [
+            "blaze proc-macro module wasm64 12",
             "blaze proc-macro module wasm64 11",
             "blaze proc-macro module wasm64 10",
             "blaze proc-macro module wasm64 9",
@@ -1055,7 +1024,7 @@ mod header_tests {
             write_entry(&store.join("proc-macro/modules").join(stale_key), stale_identity, "wasm-sha256", &format!("dead{i:04}\n"), "");
         }
 
-        // Lookup by current native form 1 misses stale wasm64/wasm32/form 4..11 directories cleanly.
+        // Lookup by current native form 1 misses stale wasm64/wasm32/form 4..12 directories cleanly.
         assert!(matches!(find_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &native_key));
         assert!(matches!(read_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &native_key));
 

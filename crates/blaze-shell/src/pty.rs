@@ -65,10 +65,42 @@ pub fn login_shell() -> Option<String> {
         if pw.is_null() || (*pw).pw_shell.is_null() {
             return None;
         }
-        std::ffi::CStr::from_ptr((*pw).pw_shell)
+        core::ffi::CStr::from_ptr((*pw).pw_shell)
             .to_str()
             .ok()
             .map(str::to_owned)
+    }
+}
+
+/// Why [`Pty::spawn`] started nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PtyError {
+    /// No program was named.
+    EmptyArgv,
+    /// Argument `index` holds a NUL byte, which no C string can carry.
+    NulInArgument { index: usize },
+    /// The working directory's path holds a NUL byte.
+    NulInDir,
+    /// `forkpty` failed with `errno`.
+    Forkpty { errno: i32 },
+}
+
+impl blaze_text::Show for PtyError {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes;
+        match *self {
+            PtyError::EmptyArgv => _ = out.str("empty argv"),
+            PtyError::NulInArgument { index } => _ = out.str("argument ").int(index).str(" holds a NUL byte"),
+            PtyError::NulInDir => _ = out.str("the working directory holds a NUL byte"),
+            PtyError::Forkpty { errno } => _ = out.str("forkpty failed (errno ").int(errno).str(")"),
+        }
+    }
+}
+
+/// The bridge `{}` callers need: the text is `Show`'s.
+impl core::fmt::Display for PtyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 
@@ -93,17 +125,18 @@ impl Pty {
         cols: u16,
         rows: u16,
         px: (u16, u16),
-    ) -> Result<Pty, String> {
+    ) -> Result<Pty, PtyError> {
         if argv.is_empty() {
-            return Err("empty argv".to_owned());
+            return Err(PtyError::EmptyArgv);
         }
         let args: Vec<CString> = argv
             .iter()
-            .map(|a| CString::new(*a).map_err(|e| e.to_string()))
+            .enumerate()
+            .map(|(index, a)| CString::new(*a).map_err(|_| PtyError::NulInArgument { index }))
             .collect::<Result<_, _>>()?;
         let mut ptrs: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
-        ptrs.push(std::ptr::null());
-        let dir = CString::new(dir).map_err(|e| e.to_string())?;
+        ptrs.push(core::ptr::null());
+        let dir = CString::new(dir).map_err(|_| PtyError::NulInDir)?;
         let ws = Winsize {
             ws_row: rows,
             ws_col: cols,
@@ -113,9 +146,10 @@ impl Pty {
         let mut fd: c_int = -1;
         // SAFETY: `fd` and `ws` outlive `forkpty`; in the child branch only async-signal-safe
         // calls (`chdir`, `execvp`, `_exit`) touch buffers prepared before the fork.
-        let pid = unsafe { forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null(), &ws) };
+        let pid = unsafe { forkpty(&mut fd, core::ptr::null_mut(), core::ptr::null(), &ws) };
         if pid < 0 {
-            return Err("forkpty failed".to_owned());
+            // SAFETY: `__error` returns this thread's `errno`, set by the failed `forkpty`.
+            return Err(PtyError::Forkpty { errno: unsafe { *__error() } });
         }
         if pid == 0 {
             // SAFETY: child process; `dir` and `ptrs` are NUL-terminated arrays prepared above.

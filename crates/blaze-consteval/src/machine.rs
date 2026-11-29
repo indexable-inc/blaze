@@ -25,7 +25,7 @@ use crate::arith::{int_bits, smax, smin, umax};
 use crate::error::{At, ConstError, Op as Arith, PanicPart, Refusal};
 use crate::layout::{self, IntRepr, Layout, LayoutCx};
 use crate::mem::{AllocId, Memory, Origin, PTR, Pointer, Scalar};
-use crate::record::{ConstFn, ConstRecord, ConstVtable, DataAlloc, DataRecord, DataReloc, DataTarget, RecordKey};
+use crate::record::{ConstFn, ConstRecord, ConstTypeId, ConstVtable, DataAlloc, DataRecord, DataReloc, DataTarget, RecordKey, TypeIdTarget, frt_hash};
 use crate::soft::Format;
 use crate::{ConstWorld, Intrinsic, Limits};
 
@@ -580,14 +580,6 @@ enum Flow {
 
 const _: () = assert!(core::mem::size_of::<Flow>() <= 8);
 
-/// What a `TypeId` produced during this constant evaluation identifies, for `#[rustc_comptime]`
-/// reflection intrinsics (`core::mem::type_info`).
-#[derive(Clone, Copy, Debug)]
-enum TypeIdTarget {
-    Ty(PTy),
-    Field { base: PTy, variant: u32, field: u32 },
-}
-
 /// The machine's working vectors, kept in [`Codes`] between evaluations of its unit and
 /// borrowed in place (`&mut Work`): each evaluation empties them and keeps their room, so
 /// after the first few nothing grows and nothing moves by value.
@@ -605,7 +597,9 @@ pub(crate) struct Work<K: Allocator + Copy> {
     strs: Vec<(u64, AllocId), K>,
     /// Cached `type_name::<T>()` allocations by ground `PTy`: `(ty, alloc, len)`.
     type_names: Vec<(PTy, AllocId, u64), K>,
-    /// Map of 128-bit `TypeId` values produced in this evaluation back to their ground type or field.
+    /// Map of 128-bit `TypeId` values back to their ground type or field: each made in this
+    /// evaluation (`record_type_id`, `type_id_field_representing_type`) or learned from a record
+    /// it decoded ([`ConstRecord::type_ids`], `decode`).
     type_ids: Vec<(u128, TypeIdTarget), K>,
     reads: Vec<ContentId, K>,
     entered: Vec<u32, K>,
@@ -724,7 +718,32 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         reads.extend_from_slice(&self.work.reads);
         let fns = self.fns_named(&data)?;
         let vtables = self.vtables_named(&data)?;
-        Ok(ConstRecord { key, data, reads, fns, vtables })
+        let type_ids = self.type_ids_named(&data);
+        Ok(ConstRecord { key, data, reads, fns, vtables, type_ids })
+    }
+
+    /// The `TypeId`s `data`'s bytes hold ([`ConstTypeId`]), sorted by bits, each once: every
+    /// id this evaluation made or learned whose 16 little-endian bytes (`write_type_id`'s
+    /// layout) appear at any offset of an allocation. A `TypeId` is plain bytes, not a
+    /// relocation, so the bytes are searched: an id found by a chance match of other bytes is
+    /// still the true id of its type (the bits are the type's hash), so naming it is never
+    /// wrong, only one row more.
+    fn type_ids_named(&self, data: &DataRecord<Alloc<'a>>) -> Vec<ConstTypeId, Alloc<'a>> {
+        let mut named: Vec<ConstTypeId, Alloc<'a>> = Vec::new_in(self.alloc);
+        if self.work.type_ids.is_empty() {
+            return named;
+        }
+        for a in data.allocs.iter() {
+            for window in a.bytes.windows(16) {
+                let Ok(arr) = <[u8; 16]>::try_from(window) else { continue };
+                let bits = u128::from_le_bytes(arr);
+                let Some(&(_, target)) = self.work.type_ids.iter().find(|&&(k, _)| k == bits) else { continue };
+                if let Err(at) = named.binary_search_by_key(&bits, |t| t.bits) {
+                    named.insert_shift(at, ConstTypeId { bits, target });
+                }
+            }
+        }
+        named
     }
 
     /// The instance of each fn word of `data` ([`ConstFn`]), sorted by key, each once: every
@@ -1743,6 +1762,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// `Consts::unit`, run.rs `eval_consts`).
     fn decode<A: core::alloc::Allocator>(&mut self, record: &ConstRecord<A>, root: Option<AllocId>) -> R<'a, AllocId> {
         let rec = &record.data;
+        // The `TypeId`s its bytes hold, learned: a reflection intrinsic asked of one resolves it
+        // here as if this evaluation had made it (the bits are the type's, in every evaluation).
+        for t in record.type_ids.iter() {
+            if !self.work.type_ids.iter().any(|&(k, _)| k == t.bits) {
+                self.work.type_ids.push((t.bits, t.target));
+            }
+        }
         let mut ids: Vec<AllocId, Alloc<'a>> = Vec::new_in(self.alloc);
         for (i, a) in rec.allocs.iter().enumerate() {
             let id = match (i, root) {
@@ -2258,24 +2284,51 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             // (blaze-build type_name.rs), its bytes cached once per ground type per evaluation.
             Intrinsic::TypeName => {
                 let t = t0.ok_or(malformed("`type_name` with no type"))?;
-                let (id, len) = match self.work.type_names.iter().find(|&&(ty, _, _)| ty == t) {
-                    Some(&(_, id, len)) => (id, len),
-                    None => {
-                        let world = self.world;
-                        let names = world.type_names().ok_or(unsupported("`type_name` in a world that names no items (`ConstWorld::type_names`)"))?;
-                        let text = blaze_build::type_name::type_name_text(self.ground.view(), t, names, self.alloc).map_err(|error| match error {
-                            blaze_build::type_name::TypeNameError::NoPath { item } => Stop::Refused(Refusal::Missing { what: "the path of an item `type_name` prints", item }),
-                            other => unsupported(other.what()),
-                        })?;
-                        let len = text.len() as u64;
-                        let id = self.work.mem.allocate(len, 0, true, Origin::Data)?;
-                        self.work.mem.fill(id, text.as_bytes(), &[])?;
-                        self.work.mem.get_mut(id)?.mutable = false;
-                        self.work.type_names.push((t, id, len));
-                        (id, len)
-                    }
+                self.type_name_str(t)
+            }
+            // blaze's `blaze_type_name_of(id)` (library/core/src/reflect.rs): "The type `id` is
+            // of, as a diagnostic names it": `type_name` of the type the id stands for.
+            Intrinsic::BlazeTypeNameOf => {
+                let tid = self.read_type_id(vals.first().ok_or(malformed("`blaze_type_name_of` argument"))?.0)?;
+                let t = self.lookup_type_id_ty(tid)?;
+                self.type_name_str(t)
+            }
+            // The pinned core (library/core/src/intrinsics/mod.rs): `offset_of::<T>(variant,
+            // field)`, "The offset of a field inside a type": the one layout's field offset.
+            Intrinsic::OffsetOf => {
+                let t = t0.ok_or(malformed("`offset_of` with no type"))?;
+                let variant = u32::try_from(int(0)?).map_err(|_| malformed("`offset_of` variant past `u32`"))?;
+                let field = u32::try_from(int(1)?).map_err(|_| malformed("`offset_of` field past `u32`"))?;
+                // The field's type first: a variant or field past `T`'s is refused by name.
+                self.field_ty(t, variant, field)?;
+                s(u128::from(self.field_offset(t, variant, field)?))
+            }
+            // The pinned core, library/core/src/intrinsics/reflection.rs: "Gets the name of the
+            // field represented by the `FieldRepresentingType`'s `TypeId`".
+            Intrinsic::FieldRepresentingTypeName => {
+                let frt = self.read_type_id(vals.first().ok_or(malformed("`field_representing_type_name` argument"))?.0)?;
+                let (base, variant, field) = self.lookup_type_id_field(frt)?;
+                self.field_name_str(base, variant, field)
+            }
+            // "Gets the name of the variant represented by the base `TypeId` and variant_idx".
+            Intrinsic::TypeIdVariantName => {
+                let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_variant_name` arguments"))?.0)?;
+                let ty = self.lookup_type_id_ty(tid)?;
+                let variant = u32::try_from(int(1)?).map_err(|_| malformed("`type_id_variant_name` variant past `u32`"))?;
+                self.variant_name_str(ty, variant)
+            }
+            // "Given a `TypeId` that represents a function pointer returns an
+            // [`core::mem::type_info::FnPtr`]. When called on something else this returns `None`."
+            Intrinsic::TypeIdFunctionPtr => {
+                let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_function_ptr` argument"))?.0)?;
+                let ty = self.lookup_type_id_ty(tid)?;
+                let PNode::FnPtr(sig, header) = self.node(ty)? else {
+                    return self.build_option_val(rt, None);
                 };
-                Ok(Val::pair(Scalar::Ptr(Pointer { alloc: id, offset: 0 }), Scalar::Int(u128::from(len))))
+                let (_, some_v) = self.option_variants(rt)?;
+                let fn_ptr_ty = self.field_ty(rt, some_v, 0)?;
+                let fn_ptr = self.build_fn_ptr(fn_ptr_ty, sig, header)?;
+                self.build_option_val(rt, Some(fn_ptr))
             }
             // The pinned core, library/core/src/intrinsics/reflection.rs: "Gets an identifier which
             // is globally unique to the specified type". The one function the builder calls too
@@ -2568,13 +2621,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         let _ = names.variant_name(adt_key, v_idx, &mut |s| text.push_str(s));
                     }
                 }
-                let len = u64::try_from(text.len()).unwrap_or(0);
-                let id = self.work.mem.allocate(len, 0, true, Origin::Data)?;
-                if len > 0 {
-                    self.work.mem.fill(id, text.as_bytes(), &[])?;
-                }
-                self.work.mem.get_mut(id)?.mutable = false;
-                Ok(Val::pair(Scalar::Ptr(Pointer { alloc: id, offset: 0 }), Scalar::Int(u128::from(len))))
+                self.static_str(text.as_bytes())
             }
             // `raw_eq::<T>(a, b)` ("Determines whether the raw bytes of the two values are
             // equal") and `compare_bytes(left, right, bytes)` ("Lexicographically compare ... as
@@ -2738,7 +2785,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         match self.work.type_ids.iter().find(|&&(k, _)| k == bits).map(|&(_, v)| v) {
             Some(TypeIdTarget::Ty(ty)) => Ok(ty),
             Some(TypeIdTarget::Field { .. }) => Err(malformed("expected a type's `TypeId`, found a `FieldRepresentingType`")),
-            None => Err(unsupported("a `TypeId` whose type was not produced in this constant evaluation")),
+            None => Err(unsupported("a `TypeId` neither made in this constant evaluation nor named by a record it read (bits made from no type: a transmuted integer)")),
         }
     }
 
@@ -2746,7 +2793,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         match self.work.type_ids.iter().find(|&&(k, _)| k == bits).map(|&(_, v)| v) {
             Some(TypeIdTarget::Field { base, variant, field }) => Ok((base, variant, field)),
             Some(TypeIdTarget::Ty(_)) => Err(malformed("expected a `FieldRepresentingType` `TypeId`, found a type")),
-            None => Err(unsupported("a `FieldRepresentingType` `TypeId` not produced in this constant evaluation")),
+            None => Err(unsupported("a `FieldRepresentingType` `TypeId` neither made in this constant evaluation nor named by a record it read")),
         }
     }
 
@@ -2806,6 +2853,217 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             None => None,
         };
         self.build_option_val(rt, payload)
+    }
+
+    /// `text` as a `&'static str`: one immutable allocation of its bytes.
+    fn static_str(&mut self, text: &[u8]) -> R<'a, Val> {
+        let (id, len) = self.static_bytes(text)?;
+        Ok(Val::pair(Scalar::Ptr(Pointer { alloc: id, offset: 0 }), Scalar::Int(u128::from(len))))
+    }
+
+    /// One immutable allocation holding `text`, and its length.
+    fn static_bytes(&mut self, text: &[u8]) -> R<'a, (AllocId, u64)> {
+        let len = u64::try_from(text.len()).map_err(|_| malformed("a string past `u64`"))?;
+        let id = self.work.mem.allocate(len, 0, true, Origin::Data)?;
+        if len > 0 {
+            self.work.mem.fill(id, text, &[])?;
+        }
+        self.work.mem.get_mut(id)?.mutable = false;
+        Ok((id, len))
+    }
+
+    /// `type_name::<t>()`: the ground type printed by the one printer (blaze-build
+    /// type_name.rs), its bytes made once per ground type per evaluation.
+    fn type_name_str(&mut self, t: PTy) -> R<'a, Val> {
+        let (id, len) = match self.work.type_names.iter().find(|&&(ty, _, _)| ty == t) {
+            Some(&(_, id, len)) => (id, len),
+            None => {
+                let world = self.world;
+                let names = world.type_names().ok_or(unsupported("`type_name` in a world that names no items (`ConstWorld::type_names`)"))?;
+                let text = blaze_build::type_name::type_name_text(self.ground.view(), t, names, self.alloc).map_err(|error| match error {
+                    blaze_build::type_name::TypeNameError::NoPath { item } => Stop::Refused(Refusal::Missing { what: "the path of an item `type_name` prints", item }),
+                    other => unsupported(other.what()),
+                })?;
+                let (id, len) = self.static_bytes(text.as_bytes())?;
+                self.work.type_names.push((t, id, len));
+                (id, len)
+            }
+        };
+        Ok(Val::pair(Scalar::Ptr(Pointer { alloc: id, offset: 0 }), Scalar::Int(u128::from(len))))
+    }
+
+    /// The identifier of field `field` of variant `variant` of `base`, as a `&'static str`
+    /// (`field_representing_type_name`). An unnamed field's (a tuple's, a tuple struct's, a
+    /// tuple variant's) is its index in decimal, as the Reference names it (`x.0`); a named
+    /// field's is the text the world gives (`TypeNames::field_name`), and a world that gives
+    /// none is refused naming the ADT: typeck's `Field::name` is a hash, never printed.
+    fn field_name_str(&mut self, base: PTy, variant: u32, field: u32) -> R<'a, Val> {
+        // The field's type first: a variant or field past `base`'s is refused by name.
+        self.field_ty(base, variant, field)?;
+        let named = match self.node(base)? {
+            PNode::Tuple(_) => None,
+            PNode::Adt(key, _) => {
+                let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
+                let v = adt.variants.get(variant as usize).ok_or(malformed("a variant past its ADT"))?;
+                match v.ctor {
+                    blaze_typeck::CtorKind::Tuple => None,
+                    blaze_typeck::CtorKind::Braces | blaze_typeck::CtorKind::Unit => Some(key),
+                }
+            }
+            PNode::Record(..) => return Err(unsupported("`field_representing_type_name` of a structural record's field")),
+            _ => return Err(malformed("a field name of a type with no fields")),
+        };
+        let Some(key) = named else {
+            let mut digits = [0u8; 10];
+            let mut at = digits.len();
+            let mut n = field;
+            loop {
+                at -= 1;
+                digits[at] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            return self.static_str(&digits[at..]);
+        };
+        let world = self.world;
+        let names = world
+            .type_names()
+            .ok_or(unsupported("`field_representing_type_name` in a world that names no items (`ConstWorld::type_names`)"))?;
+        let mut text = blaze_own::String::new_in(self.alloc);
+        if !names.field_name(key, variant, field, &mut |s| text.push_str(s)) {
+            return Err(Stop::Refused(Refusal::Missing { what: "the name of a field `field_representing_type_name` gives", item: key }));
+        }
+        self.static_str(text.as_bytes())
+    }
+
+    /// The identifier of variant `variant` of the enum `ty`, as a `&'static str`
+    /// (`type_id_variant_name`), the text the world gives (`TypeNames::variant_name`).
+    fn variant_name_str(&mut self, ty: PTy, variant: u32) -> R<'a, Val> {
+        let PNode::Adt(key, _) = self.node(ty)? else {
+            return Err(unsupported("`type_id_variant_name` of a type that is not an enum"));
+        };
+        let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
+        if adt.kind != AdtKind::Enum {
+            return Err(unsupported("`type_id_variant_name` of a type that is not an enum"));
+        }
+        let count = adt.variants.len();
+        if usize::try_from(variant).map_or(true, |v| v >= count) {
+            return Err(Stop::Refused(Refusal::OutOfBounds { offset: u64::from(variant), size: 1, len: u64::try_from(count).unwrap_or(u64::MAX) }));
+        }
+        let world = self.world;
+        let names = world
+            .type_names()
+            .ok_or(unsupported("`type_id_variant_name` in a world that names no items (`ConstWorld::type_names`)"))?;
+        let mut text = blaze_own::String::new_in(self.alloc);
+        if !names.variant_name(key, variant, &mut |s| text.push_str(s)) {
+            return Err(Stop::Refused(Refusal::Missing { what: "the name of a variant `type_id_variant_name` gives", item: key }));
+        }
+        self.static_str(text.as_bytes())
+    }
+
+    /// The index of the field written `name` of the struct `t` (a core reflection struct whose
+    /// fields the evaluator fills by name, never by an assumed order).
+    fn field_named(&self, t: PTy, name: &str) -> R<'a, u32> {
+        let PNode::Adt(key, _) = self.node(t)? else {
+            return Err(malformed("a reflection struct that is not an ADT"));
+        };
+        let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
+        let v = adt.variants.first().ok_or(malformed("a reflection struct with no variant"))?;
+        let want = Name::of(name);
+        (0..v.fields.len)
+            .find(|&j| adt.fields.get((v.fields.start + j) as usize).is_some_and(|f| f.name == want))
+            .ok_or(malformed("a core reflection struct without a field the evaluator fills"))
+    }
+
+    /// The variant of the enum `t` written `name`, built with `payload` as its fields in order.
+    fn build_variant(&mut self, t: PTy, name: &str, payload: &[Val]) -> R<'a, Val> {
+        let PNode::Adt(key, _) = self.node(t)? else {
+            return Err(malformed("a reflection enum that is not an ADT"));
+        };
+        let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
+        let want = Name::of(name);
+        let v_idx = adt.variants.iter().position(|v| v.name == want).ok_or(malformed("a core reflection enum without a variant the evaluator builds"))?;
+        let v_idx = u32::try_from(v_idx).map_err(|_| malformed("variant index overflow"))?;
+        let info = self.tyinfo(t)?;
+        let p = self.temp_i(info)?;
+        for (k, &val) in payload.iter().enumerate() {
+            let k = u32::try_from(k).map_err(|_| malformed("field index overflow"))?;
+            let ft = self.field_ty(t, v_idx, k)?;
+            let off = self.field_offset(t, v_idx, k)?;
+            self.store(Place::of(p.at(off)), ft, val)?;
+        }
+        let tag = {
+            let (mut cx, l) = self.cx();
+            l.tag_write(t, v_idx, &mut cx)?
+        };
+        if let Some(w) = tag {
+            self.work.mem.write(p.at(w.offset), w.size, Scalar::Int(w.value))?;
+        }
+        self.load_i(Place::of(p), info)
+    }
+
+    /// `core::mem::type_info::FnPtr` (its type `t`) of the fn pointer type whose inputs and
+    /// output are `sig` (the output last) and whose header is `header`. Its `abi`:
+    /// `ExternRust` for `"Rust"`, `ExternC` for `"C"`, `Named` with the written string for any
+    /// other. A ground fn pointer type splats nothing: `is_splatted` is `false`.
+    fn build_fn_ptr(&mut self, t: PTy, sig: List, header: blaze_typeck::FnPtrHeader) -> R<'a, Val> {
+        let tys: Vec<PTy, Alloc<'a>> = {
+            let list = self.ground.view().list(sig).map_err(|_| malformed("a fn pointer's types past the ground table"))?;
+            let mut v = Vec::with_capacity_in(list.len(), self.alloc);
+            v.extend_from_slice(list);
+            v
+        };
+        let (&output, inputs) = tys.split_last().ok_or(malformed("a fn pointer with no output type"))?;
+        // `inputs: &'static [TypeId]`: one immutable allocation of the ids, each two
+        // little-endian words as `write_type_id` lays them.
+        let count = u64::try_from(inputs.len()).map_err(|_| malformed("a fn pointer's inputs past `u64`"))?;
+        let ids = self.work.mem.allocate(16 * count, 3, true, Origin::Data)?;
+        for (k, &input) in inputs.iter().enumerate() {
+            let bits = self.record_type_id(input)?;
+            let at = Pointer { alloc: ids, offset: 16 * k as u64 };
+            self.work.mem.write(at, 8, Scalar::Int(bits & u128::from(u64::MAX)))?;
+            self.work.mem.write(at.at(8), 8, Scalar::Int(bits >> 64))?;
+        }
+        self.work.mem.get_mut(ids)?.mutable = false;
+        let inputs_val = Val::pair(Scalar::Ptr(Pointer { alloc: ids, offset: 0 }), Scalar::Int(u128::from(count)));
+        let abi_ty = {
+            let j = self.field_named(t, "abi")?;
+            self.field_ty(t, 0, j)?
+        };
+        let abi = match header.abi {
+            blaze_typeck::Abi::Rust => self.build_variant(abi_ty, "ExternRust", &[])?,
+            blaze_typeck::Abi::C => self.build_variant(abi_ty, "ExternC", &[])?,
+            other => {
+                let named = self.static_str(other.name().as_bytes())?;
+                self.build_variant(abi_ty, "Named", &[named])?
+            }
+        };
+        let output_ty = {
+            let j = self.field_named(t, "output")?;
+            self.field_ty(t, 0, j)?
+        };
+        let output_bits = self.record_type_id(output)?;
+        let output_val = self.write_type_id(output_bits, output_ty)?;
+        let fields: [(&str, Val); 7] = [
+            ("is_unsafe", Val::int(u128::from(header.safety == blaze_typeck::Safety::Unsafe))),
+            ("abi", abi),
+            ("inputs", inputs_val),
+            ("output", output_val),
+            ("variadic", Val::int(u128::from(header.c_variadic))),
+            ("is_splatted", Val::int(0)),
+            ("splatted_index", Val::int(0)),
+        ];
+        let info = self.tyinfo(t)?;
+        let p = self.temp_i(info)?;
+        for (name, val) in fields {
+            let j = self.field_named(t, name)?;
+            let ft = self.field_ty(t, 0, j)?;
+            let off = self.field_offset(t, 0, j)?;
+            self.store(Place::of(p.at(off)), ft, val)?;
+        }
+        self.load_i(Place::of(p), info)
     }
 
     fn build_type_info(&mut self, ty: PTy, rt: PTy) -> R<'a, Val> {
@@ -3219,24 +3477,6 @@ pub(crate) fn value_of_planted<'a, W: ConstWorld, L: Layout, A: Allocator + Copy
         Err(Stop::Need(n)) => Ok(Answer::Need(n)),
         Err(Stop::Refused(refusal)) => Err(ConstError { constant: item, at, refusal }),
     }
-}
-
-/// Deterministic 128-bit identifier for a `FieldRepresentingType` `(base_type_id, variant, field)`
-/// during constant evaluation (`type_id_field_representing_type`).
-fn frt_hash(base: u128, variant: u32, field: u32) -> u128 {
-    let mix = |mut z: u64| -> u64 {
-        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = base.to_le_bytes();
-    let lo_in = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-    let hi_in = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
-    let vf = (u64::from(variant) << 32) | u64::from(field);
-    let lo = mix(lo_in ^ vf ^ 0x6672_745f_6c6f_3031);
-    let hi = mix(hi_in ^ lo ^ vf.rotate_left(17) ^ 0x6672_745f_6869_3032);
-    u128::from(lo) | (u128::from(hi) << 64)
 }
 
 /// `eval_discriminant` with a planted bug.

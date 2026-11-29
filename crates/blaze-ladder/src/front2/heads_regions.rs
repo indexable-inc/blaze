@@ -160,6 +160,37 @@ pub enum RegionsRefusal {
     Disagree { what: &'static str },
     /// E0201: an impl defines the associated type `name` twice.
     AssocTwice { name: blaze_typeck::Name },
+    /// E0496: the lifetime declared at `at` (this item's generics, a GAT's, or a `for<..>`
+    /// binder) has the name of one already in scope there, declared at `outer`. The Reference,
+    /// "Generic parameters": a lifetime parameter "may not shadow" one in scope; rustc reports
+    /// "lifetime name `'a` shadows a lifetime name that is already in scope". Refused, never
+    /// read as either declaration.
+    Shadowed { at: Range, outer: DeclaredAt },
+}
+
+/// Where a lifetime name of a [`Scope`] or a `for<..>` binder is declared: the second place
+/// [`RegionsRefusal::Shadowed`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclaredAt {
+    /// In the item's own text (its generics, an outer `for<..>`), at this item-relative range.
+    Here(Range),
+    /// In its container's text (the impl's or trait's generics), at this range relative to the
+    /// container's text; `None` for a scope restored from the container's filed group
+    /// ([`Scope::container`]), which keeps names and not ranges. `param`: which of the
+    /// container's lifetime parameters it is, in declaration order (`None` for a name the
+    /// container's scope holds that is no parameter of it).
+    Container { at: Option<Range>, param: Option<u32> },
+}
+
+impl DeclaredAt {
+    /// The same declaration, region `r`, seen from an item inside the one whose scope recorded
+    /// it.
+    fn from_inside(self, r: Region) -> DeclaredAt {
+        match self {
+            DeclaredAt::Here(at) => DeclaredAt::Container { at: Some(at), param: if let Region::Param(i) = r { Some(i) } else { None } },
+            c @ DeclaredAt::Container { .. } => c,
+        }
+    }
 }
 
 impl From<RegionError> for RegionsRefusal {
@@ -199,6 +230,22 @@ impl core::fmt::Display for RegionsRefusal {
             RegionsRefusal::Walk(why) => write!(f, "a written type's slots were not laid by the head's walk: {why} (D148)"),
             RegionsRefusal::Disagree { what } => write!(f, "the head's two region numberings disagree at {what} (D148, a producer's bug)"),
             RegionsRefusal::AssocTwice { name } => write!(f, "the associated type {name:?} is defined twice in one impl (E0201; D148)"),
+            RegionsRefusal::Shadowed { at, outer } => {
+                write!(f, "the lifetime declared at {at:?} shadows a lifetime name that is already in scope, declared ")?;
+                match outer {
+                    DeclaredAt::Here(r) => write!(f, "at {r:?} of this item")?,
+                    DeclaredAt::Container { at, param } => {
+                        match at {
+                            Some(r) => write!(f, "at {r:?} of its impl or trait")?,
+                            None => f.write_str("by its impl or trait")?,
+                        }
+                        if let Some(i) = param {
+                            write!(f, " (its lifetime parameter {i})")?;
+                        }
+                    }
+                }
+                f.write_str(" (E0496)")
+            }
         }
     }
 }
@@ -232,8 +279,9 @@ fn index(i: usize) -> Result<u32, RegionsRefusal> {
 /// declaration order (`regions::Numbering`'s first two groups), each its `Param`.
 #[derive(Clone, Debug)]
 pub struct Scope {
-    /// (the name's hash, as `View::name` gives it, its region), innermost last.
-    names: Vec<(u64, Region), Mem>,
+    /// (the name's hash, as `View::name` gives it, its region, where it is declared),
+    /// innermost last.
+    names: Vec<(u64, Region, DeclaredAt), Mem>,
     /// The `Param`s numbered so far: the container's and the item's own.
     params: u32,
     /// What `'_` names here: `None` where a name is required (a where clause, a generic
@@ -264,17 +312,22 @@ impl Scope {
     /// `container`'s names (none for a free item), then the item's own lifetime parameters of
     /// `v` (its GENERICS) numbered from `base` in declaration order. `base` is the container's
     /// lifetime count: an impl's own and its header's elided ones (the impl's
-    /// `HeadRegions::params.count()`), a trait's own.
+    /// `HeadRegions::params.count()`), a trait's own. An own lifetime named as one of the
+    /// container's is E0496 ([`RegionsRefusal::Shadowed`]): `impl<'a> L<'a> { fn f<'a>() }`
+    /// was read as the impl's `'a` before.
     pub fn item(v: &View<'_>, container: Option<&Scope>, base: u32, alloc: Mem) -> Result<Scope, RegionsRefusal> {
         let mut s = match container {
-            Some(c) => c.clone_in(alloc),
+            Some(c) => c.inside(alloc),
             None => Scope::new_in(alloc),
         };
+        let outer = s.names.len();
         s.params = base;
         for &n in read(v.rows(v.list(head::GENERICS)), "an item's generics")? {
             if let lf::GenericParam::Lifetime { name, .. } = read(lf::GenericParam::decode(n), "a generic parameter")? {
                 let h = read(v.name(name), "a lifetime's name")?;
-                s.names.push((h, Region::Param(s.params)));
+                let at = name_site(v, name)?;
+                s.refuse_shadow(h, at, outer)?;
+                s.names.push((h, Region::Param(s.params), DeclaredAt::Here(at)));
                 s.params = s.params.checked_add(1).ok_or(RegionError::LifetimePast { index: u32::MAX, count: u32::MAX })?;
             }
         }
@@ -283,18 +336,47 @@ impl Scope {
 
     /// This scope extended with a GAT's own lifetime parameters of `v` (its GENERICS), each
     /// mapped to `Region::Late { binder: u32::MAX, var: j }` so `impl_assoc` can lay GAT values
-    /// without altering the impl's own `Param` count.
+    /// without altering the impl's own `Param` count. A GAT lifetime named as one of the
+    /// container's is E0496 (`impl<'a> Tr for S<'a> { type X<'a> = .. }`).
     pub fn with_gat_lifetimes(&self, v: &View<'_>, alloc: Mem) -> Result<Scope, RegionsRefusal> {
-        let mut s = self.clone_in(alloc);
+        let mut s = self.inside(alloc);
+        let outer = s.names.len();
         let mut gat = 0u32;
         for &n in read(v.rows(v.list(head::GENERICS)), "a GAT's generics")? {
             if let lf::GenericParam::Lifetime { name, .. } = read(lf::GenericParam::decode(n), "a GAT generic parameter")? {
                 let h = read(v.name(name), "a GAT lifetime's name")?;
-                s.names.push((h, Region::Late { binder: u32::MAX, var: gat }));
+                let at = name_site(v, name)?;
+                s.refuse_shadow(h, at, outer)?;
+                s.names.push((h, Region::Late { binder: u32::MAX, var: gat }, DeclaredAt::Here(at)));
                 gat = gat.checked_add(1).ok_or(RegionError::LifetimePast { index: u32::MAX, count: u32::MAX })?;
             }
         }
         Ok(s)
+    }
+
+    /// A copy of this scope for an item inside the one it is of (a member of an impl or trait):
+    /// each name's declaration is its container's.
+    fn inside(&self, alloc: Mem) -> Scope {
+        let mut s = self.clone_in(alloc);
+        for e in s.names.iter_mut() {
+            e.2 = e.2.from_inside(e.1);
+        }
+        s
+    }
+
+    /// E0496 when `name`, declared at `at`, is one of the first `outer` names (the scope it
+    /// is declared inside). A name repeated within one list is another error (E0403), not
+    /// this one, and is not looked for here.
+    fn refuse_shadow(&self, name: u64, at: Range, outer: usize) -> Result<(), RegionsRefusal> {
+        match self.names.get(..outer).and_then(|o| o.iter().rev().find(|e| e.0 == name)) {
+            Some(e) => Err(RegionsRefusal::Shadowed { at, outer: e.2 }),
+            None => Ok(()),
+        }
+    }
+
+    /// Where `name` is declared, if this scope has it.
+    fn declared(&self, name: u64) -> Option<DeclaredAt> {
+        self.names.iter().rev().find(|e| e.0 == name).map(|e| e.2)
     }
 
     /// A container's scope from its filed group (heads.rs `ContainerRegions`): `names[i]` (a
@@ -308,7 +390,8 @@ impl Scope {
         }
         let mut s = Scope { names: Vec::with_capacity_in(names.len(), alloc), params, elided: None };
         for (i, &h) in names.iter().enumerate() {
-            s.names.push((h.0, Region::Param(index(i)?)));
+            let i = index(i)?;
+            s.names.push((h.0, Region::Param(i), DeclaredAt::Container { at: None, param: Some(i) }));
         }
         Ok(s)
     }
@@ -345,12 +428,32 @@ impl ClauseBinder {
         ClauseBinder { names: self.names.clone_in(alloc), vars: self.vars }
     }
 
-    fn of(v: &View<'_>, b: Binders, alloc: Mem) -> Result<ClauseBinder, RegionsRefusal> {
+    /// The binder of a clause written under `b`, inside `scope`. A `for<'a>` naming a lifetime
+    /// of `scope`, or the bound's `for<'a>` naming one of its where predicate's, is E0496
+    /// (`fn f<'a>() where for<'a> &'a u8: Tr` was read as the binder's `'a` before, silently).
+    fn of(v: &View<'_>, scope: &Scope, b: Binders, alloc: Mem) -> Result<ClauseBinder, RegionsRefusal> {
         let mut names = Vec::new_in(alloc);
-        for list in [b.outer, b.inner] {
+        let mut outer_at: Vec<Range, Mem> = Vec::new_in(alloc);
+        for (k, list) in [b.outer, b.inner].into_iter().enumerate() {
+            let outer_len = names.len();
             for &n in read(v.rows(list), "a `for<..>` binder")? {
                 match read(lf::GenericParam::decode(n), "a `for<..>` binder's parameter")? {
-                    lf::GenericParam::Lifetime { name, .. } => names.push(read(v.name(name), "a binder's lifetime name")?),
+                    lf::GenericParam::Lifetime { name, .. } => {
+                        let h = read(v.name(name), "a binder's lifetime name")?;
+                        let at = name_site(v, name)?;
+                        if let Some(outer) = scope.declared(h) {
+                            return Err(RegionsRefusal::Shadowed { at, outer });
+                        }
+                        // The bound's list inside the where predicate's.
+                        if k == 1
+                            && let Some(i) = names.get(..outer_len).and_then(|o| o.iter().position(|&x| x == h))
+                            && let Some(&o) = outer_at.get(i)
+                        {
+                            return Err(RegionsRefusal::Shadowed { at, outer: DeclaredAt::Here(o) });
+                        }
+                        names.push(h);
+                        outer_at.push(at);
+                    }
                     _ => return Err(RegionsRefusal::Unsupported { what: "a type or const in a `for<..>` binder (non-lifetime binders)", at: Range::new(0, 0) }),
                 }
             }
@@ -401,7 +504,7 @@ fn named(v: &View<'_>, scope: &Scope, b: &ClauseBinder, n: lf::NameIdx) -> Resul
 /// variable of the clause's binder, a parameter of `scope`, or `'static`. `'_` is E0637 there.
 /// What preds.rs puts in `PClause::TypeOutlives` and `RegionOutlives`.
 pub fn lifetime(v: &View<'_>, scope: &Scope, binders: Binders, n: lf::NameIdx) -> Result<Region, RegionsRefusal> {
-    let b = ClauseBinder::of(v, binders, scope.alloc())?;
+    let b = ClauseBinder::of(v, scope, binders, scope.alloc())?;
     match named(v, scope, &b, n)? {
         Named::Is(r) => Ok(r),
         Named::Underscore(at) => Err(RegionsRefusal::NotHere { at }),
@@ -928,7 +1031,7 @@ fn trait_clause(
     let own_n = region_arity(node_ty, node, cx.facts).map_err(RegionError::NotKnown)?;
     let seg = last_segment(v, bound)?;
     let at = type_site(v, bound)?;
-    let mut st = St::clause(ClauseBinder::of(v, binders, cx.alloc)?);
+    let mut st = St::clause(ClauseBinder::of(v, cx.scope, binders, cx.alloc)?);
     let mut out: Vec<Region, Mem> = Vec::new_in(cx.alloc);
     // The trait's own lifetime arguments (`Tr<'a, ..>`).
     let mut lts = 0u32;
@@ -1123,7 +1226,7 @@ pub fn fill_clauses(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, preds: &Preds, c
                 Some(binding(cx, tys, nth, (trait_, args, name, term), parent, written_term, gat)?)
             }
             (PClause::TypeOutlives { ty, .. }, Src::TypeOutlives { on, binders, .. }) => {
-                let mut st = St::clause(ClauseBinder::of(cx.v, binders, cx.alloc)?);
+                let mut st = St::clause(ClauseBinder::of(cx.v, cx.scope, binders, cx.alloc)?);
                 let mut out: Vec<Region, Mem> = Vec::new_in(cx.alloc);
                 let view = tys.view();
                 self_col(cx, view, &mut st, nth, on, ty, &parts, &mut out)?;
@@ -1995,5 +2098,85 @@ mod tests {
         assert_eq!(preds.clauses.len(), 2);
         assert_eq!(preds.sources.len(), 2);
         assert_eq!(preds.sources[1], Src::Binding { of: 0, term: None, gat: List::EMPTY }, "CONTROL: a binding's link was not moved");
+    }
+
+    /// The first where predicate's binders (its `for<..>`, then its first bound's).
+    fn first_binders(v: &View<'_>) -> Binders {
+        let lf::WherePred::Type { binder, bounds, .. } = lf::WherePred::decode(v.rows(v.list(head::WHERE)).unwrap()[0]).unwrap() else { panic!("a where predicate") };
+        let lf::Bound::Trait { binder: inner, .. } = lf::Bound::decode(v.rows(bounds).unwrap()[0]).unwrap() else { panic!("a trait bound") };
+        Binders::outer(binder).with(inner).unwrap()
+    }
+
+    /// E0496 (the Reference, "Generic parameters": no shadowing of a lifetime in scope). An
+    /// item's own lifetime, a GAT's and a `for<..>` binder's are each refused when named as one
+    /// in scope, naming both declarations; the impl's `'a` was read for the method's before.
+    /// CONTROLS: other names, and one name in sibling items, each in no other's scope.
+    #[test]
+    fn a_lifetime_shadowing_one_in_scope_is_e0496() {
+        let imp = lower("impl<'a> L<'a> {}");
+        let iv = imp.view();
+        let outer = Scope::item(&iv, None, 0, a()).unwrap();
+        let outer_at = name_site(&iv, match lf::GenericParam::decode(iv.rows(iv.list(head::GENERICS)).unwrap()[0]).unwrap() {
+            lf::GenericParam::Lifetime { name, .. } => name,
+            _ => panic!("the impl's `'a`"),
+        })
+        .unwrap();
+
+        // The brief's method: `fn f<'a>` inside `impl<'a>`.
+        let f = lower("fn f<'a>(&self, x: &'a u8) -> &'a u8 { x }");
+        let fv = f.view();
+        match Scope::item(&fv, Some(&outer), outer.params(), a()) {
+            Err(RegionsRefusal::Shadowed { at, outer: DeclaredAt::Container { at: Some(o), param: Some(0) } }) => {
+                assert!(at.start < at.end && o == outer_at, "both declarations named: {at:?}, {o:?}");
+            }
+            got => panic!("`fn f<'a>` in `impl<'a>` must be E0496 naming the impl's `'a`: {got:?}"),
+        }
+        // The same from a container scope restored from its filed group (no ranges kept).
+        let filed = Scope::container(&[Name(iv.name(match lf::GenericParam::decode(iv.rows(iv.list(head::GENERICS)).unwrap()[0]).unwrap() {
+            lf::GenericParam::Lifetime { name, .. } => name,
+            _ => panic!("the impl's `'a`"),
+        }).unwrap())], 1, a())
+        .unwrap();
+        let got = Scope::item(&fv, Some(&filed), filed.params(), a());
+        assert!(matches!(got, Err(RegionsRefusal::Shadowed { outer: DeclaredAt::Container { at: None, param: Some(0) }, .. })), "restored container: {got:?}");
+
+        // CONTROLS: another name inside the impl; `'b` in two sibling methods; `'a` in two free fns.
+        for text in ["fn g<'b>(&self, x: &'b u8) -> &'b u8 { x }", "fn h<'b>(&self) {}"] {
+            let low = lower(text);
+            let v = low.view();
+            assert!(Scope::item(&v, Some(&outer), outer.params(), a()).is_ok(), "CONTROL: `{text}` in `impl<'a>`");
+        }
+        for text in ["fn p<'a>(x: &'a u8) -> &'a u8 { x }", "fn q<'a>(x: &'a u8) {}"] {
+            let low = lower(text);
+            let v = low.view();
+            assert!(Scope::item(&v, None, 0, a()).is_ok(), "CONTROL: sibling free fn `{text}`");
+        }
+
+        // A GAT's own `'a` inside `impl<'a>`.
+        let gat = lower("type X<'a> = &'a u8;");
+        let gv = gat.view();
+        let got = outer.with_gat_lifetimes(&gv, a());
+        assert!(matches!(got, Err(RegionsRefusal::Shadowed { outer: DeclaredAt::Container { at: Some(_), param: Some(0) }, .. })), "GAT `type X<'a>` in `impl<'a>`: {got:?}");
+        let gat = lower("type X<'b> = &'b u8;");
+        let gv = gat.view();
+        assert!(outer.with_gat_lifetimes(&gv, a()).is_ok(), "CONTROL: GAT `type X<'b>` in `impl<'a>`");
+
+        // A where predicate's `for<'a>` inside `fn f<'a>`, and a bound's `for<'a>` inside the
+        // predicate's.
+        let low = lower("fn f<'a>(x: &'a u8) where for<'a> &'a u8: Tr {}");
+        let v = low.view();
+        let scope = Scope::item(&v, None, 0, a()).unwrap();
+        let got = ClauseBinder::of(&v, &scope, first_binders(&v), a());
+        assert!(matches!(got, Err(RegionsRefusal::Shadowed { outer: DeclaredAt::Here(_), .. })), "`for<'a>` in `fn f<'a>`: {got:?}");
+        let low = lower("fn f() where for<'a> &'a u8: for<'a> Tr<'a> {}");
+        let v = low.view();
+        let scope = Scope::item(&v, None, 0, a()).unwrap();
+        let got = ClauseBinder::of(&v, &scope, first_binders(&v), a());
+        assert!(matches!(got, Err(RegionsRefusal::Shadowed { outer: DeclaredAt::Here(_), .. })), "a bound's `for<'a>` under the predicate's: {got:?}");
+        // CONTROL: a binder of another name.
+        let low = lower("fn f<'b>(x: &'b u8) where for<'a> &'a u8: Tr {}");
+        let v = low.view();
+        let scope = Scope::item(&v, None, 0, a()).unwrap();
+        assert!(ClauseBinder::of(&v, &scope, first_binders(&v), a()).is_ok(), "CONTROL: `for<'a>` in `fn f<'b>`");
     }
 }

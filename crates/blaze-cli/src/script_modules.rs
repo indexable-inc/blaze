@@ -23,45 +23,36 @@ use crate::scripts::RanAs;
 // "4": build scripts include optional `files <sha256>` (path packages) AND optional `deps <sha256>`
 // (transitive build-dependencies, rule 21) so editing `build.rs` or any build-dependency
 // invalidates the module lookup and distinct packages never collide.
-const SUBJECT_DOMAIN: &str = "blaze-cli build-script module subject 4";
-// "7": build-script module lookups moved to direct native host binaries (`script.bin`,
-// `blaze build-script module native 1`), invalidating pre-native cached `MacroModule` task
-// records (Rule 21).
-const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 7";
+// "5": the subject is the graph's alone (placement, package, version, features): the `files` and
+// `deps` digests are of checkout content the graph's key does not cover, so a subject holding
+// them put that content into the crate list sealed under the graph's key (two values under one
+// key, rule 21). The content keys the lookup's SOURCE instead ([`part_source`]).
+const SUBJECT_DOMAIN: &str = "blaze-cli build-script module subject 5";
+// "7": the source holds the lock closure's files digest beside the graph's source and the
+// subject (the content the subject held before subject 5).
+// "8": combines v7's lock-closure files digest with direct native host binaries (`script.bin`,
+// `blaze build-script module native 1`), invalidating pre-native and pre-v7 cached `MacroModule`
+// task records (Rule 21).
+const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 8";
 const OUT_DOMAIN: &str = "blaze-cli build-script module out 2";
 
 /// The rule a lookup's failure names.
 pub(crate) const RULE: &str = "script_modules.rs";
 
 /// What a build script's module is named by: the run's placement (D112: a wasm module or a
-/// host binary), the script unit's package, version, optional path-package `files` digest,
-/// optional transitive `deps` digest (rule 21), and features (sorted and without repeats, as the
-/// graph holds them), each field length-prefixed.
-pub(crate) fn subject(
-    ran_as: RanAs,
-    package: &str,
-    version: &str,
-    features: &[&str],
-    files: Option<&str>,
-    deps: Option<&str>,
-) -> ContentId {
-    let mut text = std::vec::Vec::new_in(std::alloc::Global);
-    text.push(ran_as as u8);
-    text.push(u8::from(files.is_some()));
-    if let Some(hex) = files {
-        text.extend_from_slice(&(hex.len() as u64).to_le_bytes());
-        text.extend_from_slice(hex.as_bytes());
-    }
-    text.push(u8::from(deps.is_some()));
-    if let Some(hex) = deps {
-        text.extend_from_slice(&(hex.len() as u64).to_le_bytes());
-        text.extend_from_slice(hex.as_bytes());
-    }
+/// host binary), the script unit's package, version and features (sorted and without repeats,
+/// as the graph holds them), each field length-prefixed. Only what the graph's key covers: the
+/// subject is in the crate list (blaze-world crate_list.rs, a module row), sealed with the
+/// graph's record, so a fact of the checkout's files here would be two values under one key
+/// (rule 21). The files the module is compiled from key its lookup's source ([`part_source`]).
+pub(crate) fn subject(ran_as: RanAs, package: &str, version: &str, features: &[&str]) -> ContentId {
+    let mut hasher = blaze_ids::Hasher::new(SUBJECT_DOMAIN);
+    hasher.update(&[ran_as as u8]);
     for field in [package, version].into_iter().chain(features.iter().copied()) {
-        text.extend_from_slice(&(field.len() as u64).to_le_bytes());
-        text.extend_from_slice(field.as_bytes());
+        hasher.update(&(field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
     }
-    ContentId::of(SUBJECT_DOMAIN, &text)
+    hasher.finish()
 }
 
 /// The lookup task's name for the module of `subject`.
@@ -69,12 +60,16 @@ pub(crate) fn name(subject: ContentId) -> Name {
     Name::new(Kind::MacroModule, subject)
 }
 
-/// The lookup's part source: the graph's source (which holds the module store's listing) and
-/// the subject.
-pub(crate) fn part_source(graph_source: ContentId, subject: ContentId) -> ContentId {
-    let mut source = [0u8; 64];
+/// The lookup's part source: the graph's source (which holds the module store's listing and the
+/// script's own files, units.rs `lay`), the subject, and `closure`, the files digest of the
+/// checkout path packages the script's package reaches in `Cargo.lock` (units.rs
+/// `script_closure_digests`): every input the module is compiled from (rule 21). Made by names.rs
+/// `Names::script_module_source` alone, which holds the digests.
+pub(crate) fn part_source(graph_source: ContentId, subject: ContentId, closure: ContentId) -> ContentId {
+    let mut source = [0u8; 96];
     source[..32].copy_from_slice(&graph_source.0);
-    source[32..].copy_from_slice(&subject.0);
+    source[32..64].copy_from_slice(&subject.0);
+    source[64..].copy_from_slice(&closure.0);
     ContentId::of(SOURCE_DOMAIN, &source)
 }
 
@@ -339,9 +334,23 @@ mod tests {
         assert_eq!(said, [std::format!("blaze build-script module 3 (asked: {wasm_header})")]);
         assert_eq!(differing(&asked, RanAs::Wasm, &nix).count(), 0, "CONTROL: the record with this host's header and shim answers the ask");
         // A native and a wasm ask of one script are two lookups.
-        assert_ne!(subject(RanAs::Native, "libproc", "0.14.11", &[], None, None), subject(RanAs::Wasm, "libproc", "0.14.11", &[], None, None));
-        // Distinct path-package file digests and build-dep digests produce distinct lookup subjects (rule 21).
-        assert_ne!(subject(RanAs::Wasm, "app", "0.1.0", &[], Some("aaa"), None), subject(RanAs::Wasm, "app", "0.1.0", &[], Some("bbb"), None));
-        assert_ne!(subject(RanAs::Wasm, "app", "0.1.0", &[], Some("aaa"), Some("d1")), subject(RanAs::Wasm, "app", "0.1.0", &[], Some("aaa"), Some("d2")));
+        assert_ne!(subject(RanAs::Native, "libproc", "0.14.11", &[]), subject(RanAs::Wasm, "libproc", "0.14.11", &[]));
+    }
+
+    /// Rule 21, the subject in the crate list: a module's subject is the graph's facts alone,
+    /// and the files its build dependencies hold key the lookup's source. One script, its
+    /// closure's files edited: one subject (so one crate list under one graph key), two sources
+    /// (so the lookup runs again). And two closures under one graph source never share a source.
+    #[test]
+    fn a_closure_edit_moves_the_lookup_s_source_and_not_its_subject() {
+        use super::part_source;
+        use blaze_ids::ContentId;
+        let one = subject(RanAs::Native, "app", "0.1.0", &["default"]);
+        assert_eq!(one, subject(RanAs::Native, "app", "0.1.0", &["default"]), "the subject is a function of the graph's facts");
+        let graph = ContentId::of("test graph source", b"g");
+        let (before, after) = (ContentId::of("test closure", b"dep v1"), ContentId::of("test closure", b"dep v2"));
+        assert_ne!(part_source(graph, one, before), part_source(graph, one, after), "an edit under the closure moves the lookup's source");
+        assert_ne!(part_source(graph, one, before), part_source(ContentId::of("test graph source", b"h"), one, before), "the graph's source is in it");
+        assert_ne!(subject(RanAs::Native, "app", "0.1.0", &[]), one, "features are in the subject");
     }
 }

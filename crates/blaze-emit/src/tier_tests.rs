@@ -10,7 +10,7 @@
 //!   counted, per tier and per reason, printed at the end of the run, and the counts are checked
 //!   to account for every program; a tier that compared no program fails the test (a vacuous
 //!   pass).
-//! - The generator (tests.rs `random::program`) is cut to the Reference tier's subset, so a
+//! - The generator (`blaze_lir::random::flat` with `random::BASELINE`) is cut to the Reference tier's subset, so a
 //!   Reference refusal is a finding, not a count; the Fast tier's refusals are counted.
 //! - The control (rule 8): a `Table` wrapper whose `add` templates have their bytes' bit 30 set
 //!   (arm64 `add` becomes `sub`) is served to the Fast tier, and the run must catch it with "differs
@@ -38,7 +38,7 @@ use blaze_tier::{
 
 use crate::compose::emit::POLL_PAGE;
 use crate::table_gen::EncodedTable;
-use crate::tests::{FUEL, mask, random, run, sum_func};
+use crate::tests::{FUEL, mask, run, sum_func};
 use crate::{Fast, Reference};
 
 /// Register pressure and the 1-bit templates in the Fast tier (fast-evict-1).
@@ -394,7 +394,7 @@ fn evaluated(view: View<'_>, args: &[Val]) -> Result<u64, AString<'static>> {
 /// evaluator: equal returns, or the case is broken. What it could not compare goes to `tally`.
 #[cfg(target_arch = "aarch64")]
 fn tiers_agree(tape: &Tape, plant: Plant, machine: Machine, tally: &RefCell<Tally>) -> Result<(), Broke> {
-    let (func, args) = random::program(tape).map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
+    let (func, args) = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, std::alloc::Global).map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
     let view = func.view();
     blaze_lir::verify(view).map_err(|why| Broke::Harness(format!("a generated program does not verify: {why}")))?;
     tally.borrow_mut().cases += 1;

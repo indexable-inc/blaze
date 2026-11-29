@@ -158,9 +158,9 @@
 //!
 //! What an outline keeps is in the allocator the caller names, at its exact size and copied
 //! there once. What it only works in (the outline as the sink grows it, the token columns, the
-//! sink's stacks, the digests' key counts) is the worker's scratch (`blaze_mem::scratch`, on
-//! the global heap) kept at its high-water mark, like the lexer's and the parser's columns
-//! (tokens, input words, events); all are back on the shelf before [`outline`] returns. In a
+//! sink's stacks, the digests' key counts) is the worker's scratch ([`OutlineScratch`], made by
+//! the caller in its worker's allocator and handed to each outline) kept at its high-water
+//! mark, like the lexer's and the parser's columns (tokens, input words, events). In a
 //! bump frame the kept columns, growing by turns, would copy each other at each doubling, and
 //! the working set would sit beneath them. Bytes per item in the frame, `scratch` example,
 //! 2026-11-16 (before: each part's outline, then assembled and copied, all in the frame):
@@ -182,7 +182,8 @@
 #![feature(allocator_api)]
 #![feature(portable_simd)]
 
-// `thread_local!`: the worker's scratch outline (crate::walk).
+// OLD FORM only: the `thread_local!` of the scratch-less `outline*` functions (crate::walk
+// `Buffers`); it goes when their outside callers pass an `OutlineScratch`.
 extern crate std;
 
 // D189's surface pass: a body call's path and input, a block `use`'s bindings, by tokens.
@@ -249,15 +250,85 @@ pub const SURFACE_DOMAIN: &str = "blaze-cli surface v3";
 ///
 /// A `fn` body is read only as far as it may hold an item or a macro call ([`Bodies::Skipped`]):
 /// the syntax errors are those outside the bodies it leaves unread.
+///
+/// OLD FORM: it grows in a per-thread scratch on the ambient heap; new code calls
+/// [`OutlineScratch::outline`] with the worker's own scratch (tools/switches.txt).
 pub fn outline<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a> {
-    walk::rows::outline::<SideBySide, ByTokens>(text, parser_edition(edition), Bodies::Skipped, alloc)
+    walk::with_shelved(|scratch| scratch.outline(text, edition, alloc))
 }
 
 /// [`outline`], each entry's text fed to its digests as `F` says: [`ByTokens`] is [`outline`];
 /// [`ByBytes`], every entry by its bytes, is the control that puts trivia back in the keys
 /// (tests/outline/token_keys.rs).
+///
+/// OLD FORM: new code calls [`OutlineScratch::outline_fed_by`].
 pub fn outline_fed_by<'a, F: Feed>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a> {
-    walk::rows::outline::<SideBySide, F>(text, parser_edition(edition), Bodies::Skipped, alloc)
+    walk::with_shelved(|scratch| scratch.outline_fed_by::<F>(text, edition, alloc))
+}
+
+pub use walk::OutlineScratch;
+
+/// The outline functions, each growing in the caller's scratch (emptied first) and copying the
+/// outline into `alloc` at its exact size. A worker makes one [`OutlineScratch`] in its own
+/// allocator and hands it to every outline it makes.
+impl OutlineScratch<'_> {
+    /// The outline of `text`, a source file of `edition`, in `alloc` (see [`outline`] for what
+    /// it holds, and its panic).
+    pub fn outline<'a>(&mut self, text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a> {
+        walk::rows::outline::<SideBySide, ByTokens>(text, parser_edition(edition), Bodies::Skipped, self, alloc)
+    }
+
+    /// [`OutlineScratch::outline`], each entry's text fed to its digests as `F` says
+    /// ([`outline_fed_by`]).
+    pub fn outline_fed_by<'a, F: Feed>(&mut self, text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a> {
+        walk::rows::outline::<SideBySide, F>(text, parser_edition(edition), Bodies::Skipped, self, alloc)
+    }
+
+    /// The outline of `text` from its `tokens`, with no lexer ([`outline_tokens`]).
+    pub fn outline_tokens<'a>(
+        &mut self,
+        text: &str,
+        tokens: &TokenColumns<'_>,
+        edition: Edition,
+        alloc: Alloc<'a>,
+    ) -> Result<Outline<'a>, TokensRefused> {
+        walk::rows::outline_tokens::<SideBySide, ByTokens>(text, tokens, parser_edition(edition), self, alloc)
+    }
+
+    /// The outline of one part of a file ([`outline_item`]).
+    pub fn outline_item<'a>(&mut self, part: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a> {
+        self.outline(part, edition, alloc)
+    }
+
+    /// [`OutlineScratch::outline`] with `fn` bodies read as `bodies` says ([`outline_with`]).
+    pub fn outline_with<'a>(&mut self, text: &str, edition: Edition, bodies: Bodies, alloc: Alloc<'a>) -> Outline<'a> {
+        walk::rows::outline::<SideBySide, ByTokens>(text, parser_edition(edition), bodies, self, alloc)
+    }
+
+    /// [`OutlineScratch::outline_with`] with blaze syntax extensions on the parser
+    /// ([`outline_with_extensions`]).
+    pub fn outline_with_extensions<'a>(
+        &mut self,
+        text: &str,
+        edition: Edition,
+        bodies: Bodies,
+        extensions: Extensions,
+        alloc: Alloc<'a>,
+    ) -> Outline<'a> {
+        walk::rows::outline_with_extensions::<SideBySide, ByTokens>(text, parser_edition(edition), bodies, extensions, self, alloc)
+    }
+
+    /// [`OutlineScratch::outline_with_extensions`] with the extensions `text`'s leading inner
+    /// attributes declare ([`outline_auto_extensions`]).
+    pub fn outline_auto_extensions<'a>(&mut self, text: &str, edition: Edition, bodies: Bodies, alloc: Alloc<'a>) -> Outline<'a> {
+        let extensions = detect_blaze_extensions(text);
+        self.outline_with_extensions(text, edition, bodies, extensions, alloc)
+    }
+
+    /// [`OutlineScratch::outline_with`], its digests hashed by `C` ([`outline_hashed_by`]).
+    pub fn outline_hashed_by<'a, C: Compress>(&mut self, text: &str, edition: Edition, bodies: Bodies, alloc: Alloc<'a>) -> Outline<'a> {
+        walk::rows::outline::<C, ByTokens>(text, parser_edition(edition), bodies, self, alloc)
+    }
 }
 
 /// The outline of `text`, a text written from tokens (an expansion rendered), read back with no
@@ -277,7 +348,8 @@ pub fn outline_tokens<'a>(
     edition: Edition,
     alloc: Alloc<'a>,
 ) -> Result<Outline<'a>, TokensRefused> {
-    walk::rows::outline_tokens::<SideBySide, ByTokens>(text, tokens, parser_edition(edition), alloc)
+    // OLD FORM: new code calls `OutlineScratch::outline_tokens`.
+    walk::with_shelved(|scratch| scratch.outline_tokens(text, tokens, edition, alloc))
 }
 
 pub use walk::rows::{DelimToken, LitToken, TokenColumns, TokensRefused};
@@ -301,7 +373,8 @@ pub fn outline_item<'a>(part: &str, edition: Edition, alloc: Alloc<'a>) -> Outli
 /// in every row (tests/outline.rs `skipping_bodies_outlines_as_parsing_them`; examples/oracle.rs
 /// over the corpora).
 pub fn outline_with<'a>(text: &str, edition: Edition, bodies: Bodies, alloc: Alloc<'a>) -> Outline<'a> {
-    walk::rows::outline::<SideBySide, ByTokens>(text, parser_edition(edition), bodies, alloc)
+    // OLD FORM: new code calls `OutlineScratch::outline_with`.
+    walk::with_shelved(|scratch| scratch.outline_with(text, edition, bodies, alloc))
 }
 
 /// [`outline_with`] with explicit blaze syntax extensions ([`Extensions`]) enabled on the parser.
@@ -312,7 +385,8 @@ pub fn outline_with_extensions<'a>(
     extensions: Extensions,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
-    walk::rows::outline_with_extensions::<SideBySide, ByTokens>(text, parser_edition(edition), bodies, extensions, alloc)
+    // OLD FORM: new code calls `OutlineScratch::outline_with_extensions`.
+    walk::with_shelved(|scratch| scratch.outline_with_extensions(text, edition, bodies, extensions, alloc))
 }
 
 /// Scans leading inner attributes (`#![blaze::uniq]`, `#![blaze::records]`,
@@ -393,14 +467,15 @@ pub fn detect_blaze_extensions(text: &str) -> Extensions {
 /// [`outline_with_extensions`] using the blaze syntax extensions declared in `text`'s leading
 /// `#![blaze::...]` inner attributes ([`detect_blaze_extensions`]).
 pub fn outline_auto_extensions<'a>(text: &str, edition: Edition, bodies: Bodies, alloc: Alloc<'a>) -> Outline<'a> {
-    let extensions = detect_blaze_extensions(text);
-    outline_with_extensions(text, edition, bodies, extensions, alloc)
+    // OLD FORM: new code calls `OutlineScratch::outline_auto_extensions`.
+    walk::with_shelved(|scratch| scratch.outline_auto_extensions(text, edition, bodies, alloc))
 }
 
 /// [`outline_with`], its digests hashed by `C`: the seam [`SideBySide`] and its twin
 /// [`OneByOne`] are tested equal at.
 pub fn outline_hashed_by<'a, C: Compress>(text: &str, edition: Edition, bodies: Bodies, alloc: Alloc<'a>) -> Outline<'a> {
-    walk::rows::outline::<C, ByTokens>(text, parser_edition(edition), bodies, alloc)
+    // OLD FORM: new code calls `OutlineScratch::outline_hashed_by`.
+    walk::with_shelved(|scratch| scratch.outline_hashed_by::<C>(text, edition, bodies, alloc))
 }
 
 pub use digest::{ByBytes, ByTokens, Compress, Feed, OneByOne, SideBySide, part_digests};
@@ -673,7 +748,8 @@ mod extensions_tests {
         let detected = detect_blaze_extensions(src);
         assert_eq!(detected, Extensions::UNIQ.with(Extensions::RECORDS));
 
-        let out = outline_auto_extensions(src, Edition::E2024, Bodies::Skipped, alloc);
+        let mut scratch = OutlineScratch::new_in(alloc);
+        let out = scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Skipped, alloc);
         assert_eq!(out.extensions(), Extensions::UNIQ.with(Extensions::RECORDS));
         assert!(out.errors().is_empty(), "expected zero syntax errors with auto extensions, got {:?}", out.errors());
         assert_eq!(out.items().len(), 1);
@@ -682,8 +758,8 @@ mod extensions_tests {
 
         // Surface digest is sensitive to active syntax extensions even without inner attributes.
         let plain = "fn f(x: &u32) {}\n";
-        let s_none = outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::NONE, alloc).surface();
-        let s_uniq = outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::UNIQ, alloc).surface();
+        let s_none = scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::NONE, alloc).surface();
+        let s_uniq = scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::UNIQ, alloc).surface();
         assert_ne!(s_none, s_uniq, "extensions must participate in Outline::surface()");
     }
 }

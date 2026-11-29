@@ -91,13 +91,11 @@ unsafe impl Send for Loaded {}
 
 /// The hex of an id's first bytes, as a refusal names a record.
 fn short(id: &[u8; 32]) -> String {
-    use std::fmt::Write;
+    use core::fmt::Write;
 
     let mut out = String::new(); // alloc: an error's text
-    for byte in &id[..6] {
-        // A `String` takes every write.
-        let _ = write!(out, "{byte:02x}");
-    }
+    // A `String` takes every write.
+    let _ = write!(out, "{}", blaze_hex::Hex(&id[..6]));
     out
 }
 

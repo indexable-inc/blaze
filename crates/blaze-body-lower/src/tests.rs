@@ -1685,3 +1685,5 @@ fn closed_constructs_offset_of_cstr_do_defer_format_args_and_bundle_round_trip()
         assert_eq!(opened.fmt_templates().len(), 1);
     }
 }
+
+mod become_refusals;

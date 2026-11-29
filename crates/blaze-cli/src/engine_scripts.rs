@@ -1007,8 +1007,16 @@ pub(crate) fn plan_dep_probe_tags<'f>(
 ///   disagrees with `planned` (or is missing), so `ready_preflight` refuses ready wake with
 ///   `ReadyRefused::Kind { name }` and `Driver::Auto` routes to the phase path to re-key and
 ///   rerun that `MacroModule` cleanly.
+///
+/// A build-script module's key holds its lock-closure digest: `script_source(subject)` is its
+/// closure-keyed source (the request's `Names::script_module_source` over `graph_source`; a
+/// test's own). When no closure digests were kept this request (the ready setup does not walk
+/// the lock, `ScriptClosure::NotKept`), that module's key cannot be recomputed here, so the wake
+/// is refused by its name and the phase path re-keys it: a stated refusal, never a key compared
+/// without its closure (rule 21).
 pub(crate) fn ready_dep_probe_mismatch(
     cx: &Cx,
+    script_source: impl Fn(ContentId) -> Result<ContentId, crate::names::ScriptClosure>,
     store: &mut dyn crate::store::Store<'_>,
     stored: &crate::engine_answer::Stored<'_>,
     graph_source: ContentId,
@@ -1017,7 +1025,12 @@ pub(crate) fn ready_dep_probe_mismatch(
     use blaze_engine::StoredPages as _;
     for (subject, _) in planned.script_modules.iter() {
         let name = crate::script_modules::name(*subject);
-        let today_source = script_module_task_source(graph_source, *subject, planned.script_modules.as_slice());
+        let closure_source = match script_source(*subject) {
+            Ok(source) => source,
+            Err(crate::names::ScriptClosure::NotKept) => return Ok(Some(name)),
+            Err(why) => return Err(crate::engine_check::EngineCheckError::ScriptClosure(why).into()),
+        };
+        let today_source = script_module_task_source(closure_source, *subject, planned.script_modules.as_slice());
         let header = stored.header(name).map_err(crate::engine_answer::page_error)?;
         if header.is_none_or(|h| h.facts.source != today_source) {
             return Ok(Some(name));
@@ -1053,22 +1066,22 @@ pub(crate) fn ready_dep_probe_mismatch(
     Ok(None)
 }
 
-/// Resolves a build-script `MacroModule` task's source, mixing in any planned dependency-probe
-/// tag from `script_module_probes` (sorted by `subject`).
+/// Resolves a build-script `MacroModule` task's source: `closure_source` is the lookup's
+/// closure-keyed source (names.rs `Names::script_module_source`: graph, subject and lock-closure
+/// digest), with any planned dependency-probe tag from `script_module_probes` (sorted by
+/// `subject`) mixed in on top, so neither the closure nor the probes drop out of the key (rule 21).
 pub(crate) fn script_module_task_source(
-    graph_source: ContentId,
+    closure_source: ContentId,
     subject: ContentId,
     script_module_probes: &[(ContentId, PlannedProbe)],
 ) -> ContentId {
     match script_module_probes.binary_search_by_key(&subject, |(s, _)| *s) {
-        Ok(at) => match script_module_probes.get(at) {
-            Some((_, planned)) => {
-                let hex = planned.source_hex();
-                crate::script_modules::part_source_with_dep_probes(graph_source, subject, hex.as_str())
-            }
-            None => crate::script_modules::part_source(graph_source, subject),
-        },
-        Err(_) => crate::script_modules::part_source(graph_source, subject),
+        Ok(at) => {
+            let hex = script_module_probes[at].1.source_hex();
+            crate::script_modules::part_source_with_dep_probes(closure_source, subject, hex.as_str())
+        }
+        // No dependency probe was planned for this module: the closure-keyed source is its whole key.
+        Err(_) => closure_source,
     }
 }
 
@@ -1349,7 +1362,8 @@ impl<'f> ScriptsStage<'f> {
                 continue;
             }
             let name = crate::script_modules::name(subject);
-            let source = script_module_task_source(graph.source, subject, self.planned_script_probes.as_slice());
+            let closure_source = names.script_module_source(graph.source, subject).map_err(EngineCheckError::ScriptClosure)?;
+            let source = script_module_task_source(closure_source, subject, self.planned_script_probes.as_slice());
             planned.push(Planned { name, phase: Phase::new(Stage::Scripts, 0), source, file: name });
             self.reads.push((name, reads_only(&[])));
         }
@@ -1660,7 +1674,15 @@ impl<'f> ScriptsStage<'f> {
                         Ok::<_, CliError>(())
                     });
                     queue.native_running += usize::from(lane == ScriptLane::Native);
-                    queue.running.insert(name, Running { task, drive, finished, output, handle, lane });
+                    // A script runs once: it was just taken from `waiting`, so a running task under
+                    // its name is the queue's bug, and its handle is never overwritten (an
+                    // overwrite dropped the live task unjoined).
+                    match queue.running.entry(name) {
+                        blaze_own::btree::Entry::Vacant(slot) => {
+                            slot.insert(Running { task, drive, finished, output, handle, lane });
+                        }
+                        blaze_own::btree::Entry::Occupied(_) => panic!("Scripts dispatch: `{name:?}` is already running; a script leaves `waiting` once (engine_scripts.rs `dispatch`)"),
+                    }
                 }
             }
         }
@@ -1702,7 +1724,7 @@ impl<'f> ScriptsStage<'f> {
         // A simulated completion still waits for the real worker to hand over its bytes.
         wait_finished(cx, queue.clock, queue.waiter, || finished.is_set(), "the selected Scripts worker to return", 1)?;
         let Running { task, drive, handle, output, lane, .. } = queue.running.remove(&name)
-            .ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
+            .ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
         queue.slots.release();
         queue.joined_later.push(handle);
         let (answer, start, end) = output.lock().take().ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
@@ -2556,9 +2578,13 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
     }
 
     pub(crate) fn drain(&mut self, cx: &Cx) -> Result<(), CliError> {
-        let stopped = self.names.wait_running(cx).and(self.scripts.wait_running(cx));
-        let joined = self.names.drain(cx).and(self.scripts.drain(cx));
-        joined.and(stopped)
+        let names_waited = self.names.wait_running(cx);
+        let scripts_waited = self.scripts.wait_running(cx);
+        let names_joined = self.names.drain(cx);
+        let scripts_joined = self.scripts.drain(cx);
+        // A join's stop first, then a wait's, each stage Names first (as `joined.and(stopped)`
+        // ranked them); the later ones ignored by name, never dropped unread.
+        crate::engine_names::first_stop([names_joined, scripts_joined, names_waited, scripts_waited])
     }
 }
 

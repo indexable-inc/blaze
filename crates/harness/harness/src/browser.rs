@@ -6,10 +6,13 @@
 //! One start at a time: a request that comes while another starts the host waits behind it and shares its outcome (the
 //! host it started, or the error it got), instead of starting a second one.
 use crate::paths;
+use crate::proto::{H, Reply, Str};
 use anyhow::{Context, Result, anyhow, bail};
-use harness_proto::msg::Reply;
+use blaze_own::HostPath;
 use parking_lot::Mutex;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::LazyLock;
@@ -53,15 +56,15 @@ static STARTING: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 ///
 /// # Errors
 /// Why the host is not running: its bundle is missing, it failed or printed no ready line in time (with its words, its
-/// stderr's tail and where its log is), or a start this request waited behind failed so.
-pub fn request() -> Result<Reply> {
+/// stderr's tail and where its log is), or a start this request waited behind failed so. The reply is in `a`.
+pub fn request(a: H) -> Result<Reply> {
     let seen = STATE.lock().starts;
     let _one = STARTING.lock();
     let start = {
         let mut st = STATE.lock();
         if let Some(h) = st.host.as_mut() {
             match h.child.try_wait() {
-                Ok(None) => return Ok(reply(h.pid)),
+                Ok(None) => return reply(h.pid, a),
                 Ok(Some(status)) => {
                     eprintln!("harness browser: the host (pid {}) {status} since it last answered; starting it again", h.pid);
                     st.host = None;
@@ -77,13 +80,15 @@ pub fn request() -> Result<Reply> {
         st.starts += 1;
         st.starts
     };
-    match start_host() {
+    match start_host(a) {
         Ok(host) => {
             let pid = host.pid;
-            let mut st = STATE.lock();
-            st.host = Some(host);
-            st.failed = None;
-            Ok(reply(pid))
+            {
+                let mut st = STATE.lock();
+                st.host = Some(host);
+                st.failed = None;
+            }
+            reply(pid, a)
         }
         Err(e) => {
             STATE.lock().failed = Some((start, format!("{e:#}")));
@@ -101,13 +106,27 @@ pub fn stop() {
     let _ = h.child.wait();
 }
 
-fn reply(pid: u32) -> Reply {
+/// `path` as the host spells it, for harness-proto's sans-IO path functions.
+fn host_path(path: &Path) -> &HostPath {
+    HostPath::from_bytes(path.as_os_str().as_bytes())
+}
+
+/// The browser's state directory for the daemon at `home` (harness_proto::browser::dir), its bytes in `a`.
+fn browser_dir(home: &Path, a: H) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(&harness_proto::browser::dir(host_path(home), a)))
+}
+
+/// Where the host of this daemon listens, in `a`. A `HARNESS_HOME` that is not UTF-8 cannot be said in a reply (its text
+/// is UTF-8), so it is refused, naming the path.
+fn reply(pid: u32, a: H) -> Result<Reply> {
     let home = paths::home();
-    Reply::Browser {
-        pid,
-        sock: harness_proto::browser::dir(&home).join(harness_proto::browser::SOCK).display().to_string(),
-        service: harness_proto::browser::service_name(&home),
-    }
+    let dir = harness_proto::browser::dir(host_path(&home), a);
+    let mut sock = Str::from_utf8(dir).map_err(|e| {
+        anyhow!("harness browser: the state directory under HARNESS_HOME {} is not UTF-8 ({e}), so a reply cannot name its socket", home.display())
+    })?;
+    sock.push('/');
+    sock.push_str(harness_proto::browser::SOCK);
+    Ok(Reply::Browser { pid, sock, service: harness_proto::browser::service_name(host_path(&home), a) })
 }
 
 /// The bundle: `$HARNESS_BROWSER_APP`, else `Harness Browser.app` beside this executable (`target/<profile>/`, where
@@ -138,15 +157,15 @@ fn find_app() -> Result<PathBuf> {
     let said: Vec<String> = looked.iter().map(|p| p.display().to_string()).collect();
     bail!(
         "harness browser (embedded Chromium) is not built: HARNESS_BROWSER_APP is unset and there is no {APP} at {}; build harness-browser \
-         (cd crates/harness && cargo build --release -p harness-browser) and bundle it with {BUNDLE}",
+         (from the repository root: cargo build --release -p harness-browser) and bundle it with {BUNDLE}",
         said.join(" or ")
     )
 }
 
 /// The browser's state directory, 0700 (README: Processes).
-fn state_dir(home: &Path) -> Result<PathBuf> {
+fn state_dir(home: &Path, a: H) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = harness_proto::browser::dir(home);
+    let dir = browser_dir(home, a);
     std::fs::create_dir_all(&dir).with_context(|| format!("harness browser: creating {}", dir.display()))?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
         .with_context(|| format!("harness browser: making {} private (0700)", dir.display()))?;
@@ -160,11 +179,11 @@ enum Out {
 }
 
 /// Start the host and wait (at most [`READY_WAIT`]) for its ready line.
-fn start_host() -> Result<Host> {
+fn start_host(a: H) -> Result<Host> {
     let home = paths::home();
     let app = find_app()?;
     let exe = app.join(EXE);
-    let dir = state_dir(&home)?;
+    let dir = state_dir(&home, a)?;
     let log = dir.join("cef.log");
     let err_path = dir.join("host.stderr");
     let err_file = std::fs::OpenOptions::new()

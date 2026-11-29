@@ -17,13 +17,8 @@
 //! coroutine runs, and the running coroutine (its own, and the one it switches to) otherwise.
 //! There is one OS thread, so that is one side at a time.
 
-use std::{
-    any::Any,
-    cell::Cell,
-    panic::{self, AssertUnwindSafe},
-    ptr,
-    rc::Rc,
-};
+use core::{any::Any, cell::Cell, panic::AssertUnwindSafe, ptr};
+use std::{panic, rc::Rc};
 
 use crate::clock::MAX_THREADS;
 
@@ -245,7 +240,7 @@ fn entry_point() -> usize {
 
 #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod arch {
-    use std::{io, ptr};
+    use core::ptr;
 
     use super::Shared;
 
@@ -324,20 +319,14 @@ mod arch {
                 )
             }
             .unwrap_or_else(|error| {
-                panic!(
-                    "blaze-check: mapping a {len}-byte coroutine stack: {}",
-                    io::Error::from_raw_os_error(error.raw() as i32)
-                )
+                panic!("blaze-check: mapping a {len}-byte coroutine stack: {error}")
             });
             // SAFETY: the first page of the mapping just made: an overflow faults there.
             let guarded = unsafe {
                 blaze_sys::posix::io::mprotect(base, page, blaze_sys::posix::io::Prot::NONE)
             };
             if let Err(error) = guarded {
-                panic!(
-                    "blaze-check: protecting a coroutine stack's guard page: {}",
-                    io::Error::from_raw_os_error(error.raw() as i32)
-                );
+                panic!("blaze-check: protecting a coroutine stack's guard page: {error}");
             }
             let top = (base.as_ptr() as usize + len) & !15;
             // SAFETY: `top` is the 16-aligned end of the mapping, which is writable for far more
@@ -355,7 +344,7 @@ mod arch {
         fn drop(&mut self) {
             if self.len != 0 {
                 // SAFETY: the mapping `new` made, which no frame uses: the coroutine is idle.
-                let base = unsafe { std::ptr::NonNull::new_unchecked(self.base.cast::<u8>()) };
+                let base = unsafe { core::ptr::NonNull::new_unchecked(self.base.cast::<u8>()) };
                 let _ = unsafe { blaze_sys::posix::io::munmap(base, self.len) };
             }
         }
@@ -484,8 +473,9 @@ mod arch {
 
 #[cfg(windows)]
 mod arch {
-    use std::{ffi::c_void, io, ptr};
+    use core::{cell::Cell, ffi::c_void, ptr};
 
+    use blaze_sys::windows::WinError;
     use blaze_sys::windows::threading::{
         ConvertFiberToThread, ConvertThreadToFiberEx, CreateFiberEx, DeleteFiber, IsThreadAFiber,
         SwitchToFiber,
@@ -499,7 +489,7 @@ mod arch {
 
     thread_local! {
         /// The explorer's fiber: the OS thread, converted by [`Host::new`].
-        static HOST: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(ptr::null_mut()) };
+        static HOST: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
     }
 
     pub(super) struct Context {
@@ -563,7 +553,7 @@ mod arch {
             assert!(
                 !fiber.is_null(),
                 "blaze-check: making a coroutine fiber: {}",
-                io::Error::last_os_error()
+                WinError::last()
             );
             Stack { fiber }
         }
@@ -599,7 +589,7 @@ mod arch {
             assert!(
                 !fiber.is_null(),
                 "blaze-check: making the model's thread a fiber: {}",
-                io::Error::last_os_error()
+                WinError::last()
             );
             HOST.set(fiber);
             Host { converted: true }

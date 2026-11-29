@@ -51,7 +51,7 @@ use crate::error::{
 };
 use crate::proto::{
     self, DECIMAL, INT32_BYTES, MESSAGE_MOST, NONCE_BYTES, NONCE_CHARS, PROTOCOL_3_0, Reader,
-    STARTUP_MESSAGE_MOST, base64_18, put_cstr, put_i32, put_u16, put_u32,
+    STARTUP_MESSAGE_MOST, nonce_chars, put_cstr, put_i32, put_u16, put_u32,
 };
 use crate::scram;
 
@@ -591,7 +591,7 @@ impl<A: Allocator + Copy> Connection<A> {
             phase: Phase::Auth(Auth::Request),
             startup_deadline: config.startup_deadline,
             password: password.into_boxed_slice(),
-            nonce: base64_18(&nonce),
+            nonce: nonce_chars(&nonce),
             inbox: Vec::new_in(alloc),
             base: 0,
             parsed: 0,

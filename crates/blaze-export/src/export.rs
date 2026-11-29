@@ -55,10 +55,6 @@ pub struct Exported {
     pub panics: Panics,
 }
 
-fn hex(f: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
-    bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
-}
-
 impl Exported {
     /// The lines `blaze export` prints, each ending in a newline. The tier line never claims a
     /// tier the records were not made at.
@@ -83,18 +79,20 @@ impl Exported {
         match self.profile {
             None => writeln!(f, "profile: none; functions in call-graph order from the entry")?,
             Some(digest) => {
-                write!(f, "profile: ")?;
-                hex(f, &digest[..6])?;
-                writeln!(f, "; its hot functions first")?;
+                writeln!(f, "profile: {}; its hot functions first", blaze_hex::Hex(&digest[..6]))?;
             }
         }
         let form = match self.platform {
             Platform::MacosArm64 => "Mach-O for arm64 macOS, signed ad hoc",
             Platform::LinuxArm64 => "ELF for arm64 Linux",
         };
-        write!(f, "wrote {} bytes ({form}), {} C names bound at start, identity ", self.len, self.imports)?;
-        hex(f, &self.identity)?;
-        writeln!(f)
+        writeln!(
+            f,
+            "wrote {} bytes ({form}), {} C names bound at start, identity {}",
+            self.len,
+            self.imports,
+            blaze_hex::Hex(&self.identity)
+        )
     }
 }
 
@@ -192,6 +190,11 @@ fn export_par_inner<'a, R: ExportRunner>(
     {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender });
     }
+    if let Some(symbol) = program.bootstrap_init
+        && !has(symbol)
+    {
+        return Err(ExportError::BootstrapInitNotPlaced { symbol });
+    }
     let start = start(program.entry, program.tls, platform, alloc)?;
     let mut members: AVec<'_, Member<'_>> = Vec::with_capacity_in(program.functions.len() + start.records.len(), alloc);
     for f in program.functions {
@@ -225,7 +228,7 @@ fn export_par_inner<'a, R: ExportRunner>(
         Platform::LinuxArm64 => {
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
             let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
-            let has_rust_inits = !program.inits.is_empty();
+            let has_rust_inits = program.bootstrap_init.is_some() || !program.inits.is_empty();
             let has_inits = has_rust_inits || native_inits_len > 0;
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
             let root_off = elf::tls_root_offset(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
@@ -233,7 +236,12 @@ fn export_par_inner<'a, R: ExportRunner>(
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
-    let init_plan = InitPlan { tls_init_fn: start.tls_init, statics: program.inits, native_tail_len };
+    let init_plan = InitPlan {
+        tls_init_fn: start.tls_init,
+        bootstrap_init_fn: program.bootstrap_init,
+        statics: program.inits,
+        native_tail_len,
+    };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);

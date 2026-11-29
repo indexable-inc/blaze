@@ -8,7 +8,7 @@
 
 // FIXME(#2455): Reorder trait items.
 
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 use crate::ast::{self, attr};
 use crate::span::{Span, symbol::sym};

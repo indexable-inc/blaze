@@ -49,6 +49,7 @@ use core::time::Duration;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::code_records::Builder;
+use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
 use blaze_ladder::run::make_one::{ByKind, Maker, NamesRecords};
 use blaze_ladder::run::special::Roots;
 use blaze_ladder::run::special::test_roots::test_roots;
@@ -116,6 +117,33 @@ const OUTPUT_DOMAIN: &str = "blaze test output 1";
 /// Beneath `<HOME>`: the parent of each command's suite and row folders (layout.rs's row).
 pub(crate) const TEMPS: &str = ".blaze/v2/test/tmp";
 
+/// Why test_drive.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A refusal met after the run had already stopped with its own error ([`stopped`]).
+    AfterStop,
+    /// A second cause of the pool's stop, met after the first was kept (`OneEach::keep_stop`).
+    SecondStop,
+    /// A spilled stderr file not removed after the test's run had already failed (`Launched::run`).
+    CaptureAfterFailure,
+    /// A child's stop refused after its test had already failed in blaze ([`stop_after`]).
+    StopAfterFailure,
+    /// A closing step's failure met after an earlier one's was kept ([`first_close`]).
+    SecondClose,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterStop => "after-stop: the run already stopped and its own error is the one returned; saying the stop, its summary or saving verified binary pairs failed after it",
+            Ignore::SecondStop => "second-stop: the pool already stopped on its first cause, which is kept and said; a cause met after it is not the stop's",
+            Ignore::CaptureAfterFailure => "capture-after-failure: the test's run already failed and that error is returned; its spilled stderr file is in the command's own temp folder, removed whole at the command's end (`MineCleanup`)",
+            Ignore::StopAfterFailure => "stop-after-failure: the test already failed in blaze and that error is returned; a child whose explicit stop was refused is still killed and reaped when its run is dropped",
+            Ignore::SecondClose => "second-close: a closing step of a run that did not stop (saying a stop, its summary, saving verified binary pairs) already failed and that error is returned; a later step's failure comes after the command already fails",
+        }
+    }
+}
+
 /// Why the driver stopped the command: each names the step and the thing (rule 19).
 #[derive(Debug)]
 pub(crate) enum DriveError {
@@ -124,8 +152,8 @@ pub(crate) enum DriveError {
     /// A test's run failed in blaze (not in the test), or the run's setup did.
     One(OneError),
     /// A test's own process could not be run, in blaze: the line above names the test and the
-    /// cause ([`run_suites`] prints it).
-    OneStopped,
+    /// cause ([`run_suites`] prints it). `run` is the runner's own stop that came of it.
+    OneStopped { run: RunError },
     /// A capability the command needs is not in its `Io`.
     Missing(Missing),
     /// The loop asked for a head's answers, but every suite is opened without a head.
@@ -163,7 +191,7 @@ impl fmt::Display for DriveError {
             DriveError::Loop(error) => write!(f, "blaze test: {error}"),
             DriveError::Run(error) => write!(f, "blaze test: {error}"),
             DriveError::One(error) => write!(f, "blaze test: {error}"),
-            DriveError::OneStopped => f.write_str("blaze test: the suite stopped: a test's own process could not be run (the line above names the test and why)"),
+            DriveError::OneStopped { run } => write!(f, "blaze test: the suite stopped: blaze could not go on serving the tests' processes (the `could not be run` line above the summary names the test and why; a failure that is one test's is its NOT RUN instead): {run}"),
             DriveError::Missing(missing) => write!(f, "blaze test: {missing}"),
             DriveError::NoHead { effect } => write!(f, "blaze test: the loop asked {effect}, but no suite has a head yet (test_drive.rs opens every suite without one)"),
             DriveError::NoSuite { suite } => write!(f, "blaze test: suite {} is outside the selected inventory", suite.0),
@@ -204,6 +232,9 @@ pub(crate) enum OneError {
     Temp(FsError),
     Home(bstd::fs::HomeError),
     NoHome,
+    /// The command's environment may not read `HOME` (its capability was narrowed): never
+    /// taken for `HOME` unset ([`OneError::NoHome`]).
+    HomeNotAllowed(bstd::env::NotAllowed),
     Parent(ParentError),
     CannotBuild(InstanceRefusal),
     Launcher(crate::own_process::OwnError),
@@ -246,6 +277,7 @@ impl fmt::Display for OneError {
             OneError::Temp(error) => write!(f, "a test's temporary folder: {error}"),
             OneError::Home(error) => write!(f, "the home's folders: {error}"),
             OneError::NoHome => f.write_str("the command's environment names no `HOME`"),
+            OneError::HomeNotAllowed(why) => write!(f, "the command's environment: {why}"),
             OneError::Parent(error) => write!(f, "a test's run parent: {error}"),
             OneError::CannotBuild(refusal) => refusal.fmt(f),
             OneError::Launcher(error) => write!(f, "the launcher: {error}"),
@@ -298,6 +330,38 @@ enum RefusalCause {
     Unresolved,
 }
 
+/// Why blaze could not finish a test it started: that test's NOT RUN (rule 20), never a pass
+/// and never the suite's stop. Its process was stopped and reaped before this is heard.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NotRunCause<'e> {
+    /// A first call whose instance blaze could not make.
+    Code(&'e InstanceRefusal),
+    /// A workspace binary (`CARGO_BIN_EXE_*`) the test started that blaze could not serve
+    /// ([`crate::test_bins::BinServeError::is_tests`]): the first test that needed it carries the
+    /// whole cause, each later one [`crate::test_bins::BinServeWhy::Unservable`].
+    Bin(&'e crate::test_bins::BinServeError),
+}
+
+impl NotRunCause<'_> {
+    /// The cause's class, as the closing lines group the tests not run (test_loop.rs
+    /// `TestLoop::groups`): one group for code not built, one per binary not served.
+    pub(crate) fn group(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        match self {
+            NotRunCause::Code(_) => out.write_str("its code could not be built"),
+            NotRunCause::Bin(why) => write!(out, "its helper binary `{}/{}` could not be served", why.package, why.bin),
+        }
+    }
+}
+
+impl fmt::Display for NotRunCause<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotRunCause::Code(refusal) => fmt::Display::fmt(refusal, f),
+            NotRunCause::Bin(why) => write!(f, "its helper {why}"),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum InstanceSite {
     Source(crate::run_fault::SiteShown),
@@ -319,10 +383,7 @@ impl fmt::Display for InstanceName<'_> {
             Named::Path(path) => f.write_str(path)?,
             Named::Item(item) => write!(f, "fn {:#x}", item.0)?,
             Named::NoRow => {
-                f.write_str("symbol ")?;
-                for byte in self.1 {
-                    write!(f, "{byte:02x}")?;
-                }
+                write!(f, "symbol {}", blaze_hex::Hex(&self.1))?;
             }
         }
         Ok(())
@@ -399,7 +460,11 @@ fn instance_site(cause: &ParentError) -> Option<([u8; 32], Option<(ItemKey, u32)
         return None;
     }
     Some(match cause {
-        ParentError::Walk { symbol, why: WalkError::Make { tabled, why } } => (*symbol, Some((*tabled, refused_byte(why)))),
+        // A stored entry's read list that could not be asked again is the instance's own
+        // failure as much as a failed make is (scope.rs rates both by `why`): one test's.
+        ParentError::Walk { symbol, why: WalkError::Make { tabled, why } | WalkError::Verify { tabled, why } } => {
+            (*symbol, Some((*tabled, refused_byte(why))))
+        }
         ParentError::Walk {
             symbol,
             why:
@@ -444,6 +509,28 @@ pub(crate) mod refusal_tests {
     use blaze_ladder::code_records::{CodeKey, CodeRecordError, StoreError};
     use blaze_ladder::run::{Named, RunError};
 
+    /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        /// A cause the test made only to ask [`instance_site`] where it belongs.
+        Sorted,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::Sorted => "sorted: a cause the test made only to ask `instance_site` whose it is; the assertion reads the answer and nothing else holds the cause",
+            }
+        }
+    }
+
+    /// [`instance_site`] of a cause the test made, the cause ended once its answer is read.
+    fn site_of(cause: ParentError) -> Option<([u8; 32], Option<(ItemKey, u32)>)> {
+        let site = instance_site(&cause);
+        bstd::error::ignored(cause, TestIgnore::Sorted);
+        site
+    }
+
     pub(crate) fn missing_code() -> InstanceRefusal {
         let symbol = [17; 32];
         let item = ItemKey(3);
@@ -458,15 +545,15 @@ pub(crate) mod refusal_tests {
     fn a_store_or_wire_error_is_never_a_test_refusal() {
         let symbol = [17; 32];
         let item = ItemKey(3);
-        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front::At { file: 0, place: 80 } };
+        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front_words::At { file: 0, place: 80 } };
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let store = || StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) };
-        assert_eq!(instance_site(&ParentError::Walk { symbol, why: WalkError::Store(store()) }), None);
-        assert_eq!(instance_site(&make(RunError::CodeRecord { function: named(), error: CodeRecordError::Store(store()) })), None);
-        assert_eq!(instance_site(&ParentError::UndeclaredSlot { slot: 4 }), None);
+        assert_eq!(site_of(ParentError::Walk { symbol, why: WalkError::Store(store()) }), None);
+        assert_eq!(site_of(make(RunError::CodeRecord { function: named(), error: CodeRecordError::Store(store()) })), None);
+        assert_eq!(site_of(ParentError::UndeclaredSlot { slot: 4 }), None);
         let range = blaze_typeck::Range { start: 15, end: 22 };
         let why = RunError::Front2(blaze_ladder::front2::program::Front2Refusal::Literal { function: "lib::callee".into(), what: "an unsupported literal", range });
-        assert_eq!(instance_site(&make(why)), Some((symbol, Some((item, range.start)))));
+        assert_eq!(site_of(make(why)), Some((symbol, Some((item, range.start)))));
     }
 
     /// A test's code blaze refuses (a static's data, a thread local, a lowering, an unwinding
@@ -477,17 +564,17 @@ pub(crate) mod refusal_tests {
     fn a_refusal_of_the_tests_code_is_its_own_and_a_carried_fault_is_not() {
         let symbol = [17; 32];
         let item = ItemKey(3);
-        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front::At { file: 0, place: 80 } };
+        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front_words::At { file: 0, place: 80 } };
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let range = blaze_typeck::Range { start: 15, end: 22 };
-        assert_eq!(instance_site(&make(RunError::UnwindRaised { function: named() })), Some((symbol, Some((item, 0)))));
-        assert_eq!(instance_site(&make(RunError::Lower { refusals: std::vec::Vec::new(), shown: "a lowering".into() })), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(make(RunError::UnwindRaised { function: named() })), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(make(RunError::Lower { refusals: std::vec::Vec::new(), shown: "a lowering".into() })), Some((symbol, Some((item, 0)))));
         let literal = RunError::Front2(blaze_ladder::front2::program::Front2Refusal::Literal { function: "lib::callee".into(), what: "an unsupported literal", range });
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(literal), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), Some((symbol, Some((item, range.start)))), "a carried refusal is judged by what it carries");
+        assert_eq!(site_of(make(carried)), Some((symbol, Some((item, range.start)))), "a carried refusal is judged by what it carries");
         let store = RunError::CodeRecord { function: named(), error: CodeRecordError::Store(StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) }) };
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(store), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), None, "planted: a carried store fault stops the suite");
+        assert_eq!(site_of(make(carried)), None, "planted: a carried store fault stops the suite");
     }
 
     /// Before (tempo a1425, 2026-11-21): a make the names records voided fell to `_` and stopped
@@ -501,11 +588,11 @@ pub(crate) mod refusal_tests {
         let item = ItemKey(3);
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let void = || RunError::Front2(Front2Refusal::Lazy(LazyRefusal::RecordsVoid { tabled: item, first: "no record answers yet".into(), kept: 1, dropped: 0 }));
-        assert_eq!(instance_site(&make(void())), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(make(void())), Some((symbol, Some((item, 0)))));
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(void()), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), Some((symbol, Some((item, 0)))), "twin: a carried void is the test's too");
+        assert_eq!(site_of(make(carried)), Some((symbol, Some((item, 0)))), "twin: a carried void is the test's too");
         let store = StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) };
-        assert_eq!(instance_site(&ParentError::Walk { symbol, why: WalkError::Store(store) }), None, "control: a store fault stops the suite");
+        assert_eq!(site_of(ParentError::Walk { symbol, why: WalkError::Store(store) }), None, "control: a store fault stops the suite");
     }
 
     /// A walk bound the test's code passes (a name past its cap, the names' arena full, an item
@@ -517,12 +604,12 @@ pub(crate) mod refusal_tests {
         let (item, declarer) = (ItemKey(3), ItemKey(4));
         let walk = |why| ParentError::Walk { symbol, why };
         let recursion = WalkError::RecursionLimit { tabled: item, item, declarer: Some(declarer), depth: 129, limit: 128 };
-        assert_eq!(instance_site(&walk(recursion)), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(walk(recursion)), Some((symbol, Some((item, 0)))));
         let large = WalkError::NameTooLarge { tabled: item, declarer: Some(declarer), bytes: 1 << 30, most: 1 << 29, heads: [Some(item), None, None] };
-        assert_eq!(instance_site(&walk(large)), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(walk(large)), Some((symbol, Some((item, 0)))));
         let arena = WalkError::ArenaFull { tabled: item, bytes: 1 << 32, adding: 20 };
-        assert_eq!(instance_site(&walk(arena)), Some((symbol, Some((item, 0)))));
-        assert_eq!(instance_site(&walk(WalkError::Cap { most: 4 })), None, "control: the walk's own cap stops the suite");
+        assert_eq!(site_of(walk(arena)), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(walk(WalkError::Cap { most: 4 })), None, "control: the walk's own cap stops the suite");
     }
 
     /// INVERTED (wave-1119, handoff c8): a failure of making an instance that no stopping class
@@ -537,22 +624,22 @@ pub(crate) mod refusal_tests {
         use blaze_ladder::front2::program::{Front2Refusal, lazy::LazyRefusal};
         let symbol = [17; 32];
         let item = ItemKey(3);
-        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front::At { file: 0, place: 80 } };
+        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front_words::At { file: 0, place: 80 } };
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let not_found = || LazyRefusal::NotFound { key: item, krate: "crate 91".into(), searched: "its item, module and variant rows".into() };
-        assert_eq!(instance_site(&make(RunError::Front2(Front2Refusal::Lazy(not_found())))), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(make(RunError::Front2(Front2Refusal::Lazy(not_found())))), Some((symbol, Some((item, 0)))));
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(RunError::Front2(Front2Refusal::Lazy(not_found()))), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), Some((symbol, Some((item, 0)))), "twin: carried by `NotBuilt`");
+        assert_eq!(site_of(make(carried)), Some((symbol, Some((item, 0)))), "twin: carried by `NotBuilt`");
         let row = Front2Refusal::Lazy(LazyRefusal::Row { function: "lib::callee".into(), refusal: std::boxed::Box::new(Front2Refusal::Lazy(not_found())) });
-        assert_eq!(instance_site(&make(RunError::Front2(row))), Some((symbol, Some((item, 0)))), "twin: through a row's refusal");
+        assert_eq!(site_of(make(RunError::Front2(row))), Some((symbol, Some((item, 0)))), "twin: through a row's refusal");
         let unanswered = Front2Refusal::Lazy(LazyRefusal::Unanswered { question: "each_item", item: "crate 91".into() });
-        assert_eq!(instance_site(&make(RunError::Front2(unanswered))), Some((symbol, Some((item, 0)))), "twin: a class no list names is the test's");
+        assert_eq!(site_of(make(RunError::Front2(unanswered))), Some((symbol, Some((item, 0)))), "twin: a class no list names is the test's");
         let store = RunError::CodeRecord { function: named(), error: CodeRecordError::Store(StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) }) };
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(store), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), None, "planted: a carried store fault stops the suite");
+        assert_eq!(site_of(make(carried)), None, "planted: a carried store fault stops the suite");
         let capped = Front2Refusal::Capped { entry: "lib::main".into(), queued: 9, cap: 8, items: 9, forced: false, report: "".into() };
-        assert_eq!(instance_site(&make(RunError::Front2(capped))), None, "control: the program's queue cap stops the suite");
-        assert_eq!(instance_site(&make(RunError::TooManyInstances)), None, "control: the run's instance bound stops the suite");
+        assert_eq!(site_of(make(RunError::Front2(capped))), None, "control: the program's queue cap stops the suite");
+        assert_eq!(site_of(make(RunError::TooManyInstances)), None, "control: the run's instance bound stops the suite");
     }
 
     #[test]
@@ -730,7 +817,7 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
     cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
     entered_sink: &RefCell<AVec<'a, (SuiteId, crate::test_cache::EnteredFn<'a>)>>,
     read_sink: &RefCell<AVec<'a, (SuiteId, crate::test_cache::RecordedRead<'a>)>>,
-    on_run: &mut dyn FnMut(u32, &mut crate::test_cache::TestCache<'a, 'm, D>),
+    on_run: &mut dyn FnMut(u32, &mut crate::test_cache::TestCache<'a, 'm, D>) -> Result<(), DriveError>,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
     alloc: Alloc<'a>,
 ) -> Result<Status, DriveError> {
@@ -763,7 +850,7 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
                             machine.step(Event::CannotRun { test: *test, why: CannotRun::EntryRefused }, runner.zygotes().now(), &mut out)?;
                         }
                         None => {
-                            on_run(*row, cache);
+                            on_run(*row, cache)?;
                             runner.effect(&effect)?;
                         }
                     }
@@ -843,9 +930,11 @@ pub(crate) trait RunOne {
     async fn run(&self, row: u32, budget: Nanos, output: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError>;
 
     /// Non-blocking pump for workspace binary launcher stubs (`CARGO_BIN_EXE_*`). Returns `Ok(true)`
-    /// when any binary connection was accepted or made progress, or `Err(OneError)` on host-side
-    /// binary serving failure.
-    fn pump_bins(&self) -> Result<bool, OneError> {
+    /// when any binary connection was accepted or made progress, or `Err(OneError)` on a host-side
+    /// binary serving failure that stops the suite. A failure that is one test's
+    /// ([`crate::test_bins::BinServeError::is_tests`]) is handed to `not_served` with the flat row
+    /// of the test that spawned the binary, and the pump goes on.
+    fn pump_bins(&self, _not_served: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
         Ok(false)
     }
 
@@ -1022,6 +1111,8 @@ enum Item {
     Ready,
     Ended { row: u32, test: TestId, micros: u64, how: How, keep: Result<(), NotKept>, text: AString<'static>, entered: AVec<'static, FnName>, reads: AVec<'static, ReadName>, output: Output<'static> },
     CannotBuild { row: u32, test: TestId, why: InstanceRefusal },
+    /// A workspace binary the test started could not be served; the test's process is stopped.
+    NotServed { row: u32, test: TestId, why: crate::test_bins::BinServeError },
     Closed,
     Exited(ZygoteExit),
 }
@@ -1065,6 +1156,9 @@ pub(crate) struct OneEach<'b, R: RunOne, C: Fn() -> Nanos> {
     /// An unattached host-side failure (e.g. a pre-handshake workspace binary server error)
     /// that does not belong to any single test row.
     pub failed_unowned: Option<OneError>,
+    /// One pump's failures that are one test's each (flat row, cause), turned into that test's
+    /// NOT RUN by [`OneEach::bin_not_run`] before anything else of the wait.
+    not_served: AVec<'b, (u32, crate::test_bins::BinServeError)>,
     /// The longest turn any child's poll took ([`Turn`]): printed by [`run_suites`] when the
     /// runner stops, so a zygote "silent" past an allowance says what held the thread.
     pub longest: Option<Turn>,
@@ -1079,7 +1173,69 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
         Ok(OneEach {
             runs, signals, now, heap, suite: SuiteId(0), width: 0,
             pending: Vec::new_in(alloc), batch: Vec::new_in(alloc), running, failed: None, failed_unowned: None, longest: None,
+            not_served: Vec::new_in(alloc),
         })
+    }
+
+    /// Row `row` spawned a workspace binary blaze could not serve (`why`): that test's NOT RUN,
+    /// never its pass, its failure or the suite's stop (rule 20). A test still running is stopped
+    /// (dropping its run kills and reaps its process); an end of it heard but not yet handed on
+    /// is replaced, as that end came of a binary that was not served. An outcome already handed
+    /// on cannot be taken back: the command stops naming the test (rule 3), never keeps it.
+    fn bin_not_run(&mut self, row: u32, why: crate::test_bins::BinServeError) -> Result<(), RunError> {
+        if let Some(at) = self.running.iter().position(|running| running.row == row) {
+            let Running { test, .. } = self.running.swap_remove(at);
+            self.batch.push(Item::NotServed { row, test, why });
+            return Ok(());
+        }
+        let ended = |item: &Item| matches!(item, Item::Ended { row: of, .. } if *of == row);
+        let heard = match (self.batch.iter().position(ended), self.pending.iter().position(ended)) {
+            (Some(at), _) => self.batch.get_mut(at),
+            (None, Some(at)) => self.pending.get_mut(at),
+            (None, None) => None,
+        };
+        if let Some(item) = heard
+            && let Item::Ended { test, .. } = item
+        {
+            let test = *test;
+            *item = Item::NotServed { row, test, why };
+            return Ok(());
+        }
+        self.keep_stop(Some(row), OneError::BinServe(why));
+        Err(RunError::Seam { call: "serving a workspace binary to a test whose outcome was already given", errno: 0, suite: Some(self.suite) })
+    }
+
+    /// The binary pump failed with `error` ([`RunOne::pump_bins`]): kept as the stop's cause, the
+    /// row of the test that spawned the binary its row when it names one of this run.
+    fn pump_failed(&mut self, error: OneError) {
+        let owner_row = match &error {
+            OneError::BinServe(err) => err.owner.and_then(|(suite, row)| self.runs.flat_of(suite, row)),
+            _ => None,
+        };
+        self.keep_stop(owner_row, error);
+    }
+
+    /// Keeps `error`, of the runner's row `row` (`None`: no row's), as the cause the pool stopped
+    /// on ([`OneEach::failed`], [`OneEach::failed_unowned`]): the first one kept, as it is the one
+    /// [`run_dirty`] says. A later one (the pool asked on after it stopped) is ignored by name
+    /// ([`Ignore::SecondStop`]), never written over the first.
+    fn keep_stop(&mut self, row: Option<u32>, error: OneError) {
+        let later = match row {
+            Some(row) => match core::mem::replace(&mut self.failed, Some((row, error))) {
+                None => None,
+                Some(first) => match core::mem::replace(&mut self.failed, Some(first)) {
+                    Some((_, later)) => Some(later),
+                    None => None,
+                },
+            },
+            None => match core::mem::replace(&mut self.failed_unowned, Some(error)) {
+                None => None,
+                Some(first) => core::mem::replace(&mut self.failed_unowned, Some(first)),
+            },
+        };
+        if let Some(later) = later {
+            bstd::error::ignored(later, Ignore::SecondStop);
+        }
     }
 
     fn sweep(&mut self, context: &mut Context<'_>) -> Result<(), RunError> {
@@ -1160,8 +1316,9 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
                     output,
                 },
                 Err(OneError::CannotBuild(why)) => Item::CannotBuild { row, test, why },
+                Err(OneError::BinServe(why)) if why.is_tests() => Item::NotServed { row, test, why },
                 Err(error) => {
-                    self.failed = Some((row, error));
+                    self.keep_stop(Some(row), error);
                     return Err(RunError::Seam { call: "serving a test process", errno: 0, suite: Some(self.suite) });
                 }
             };
@@ -1234,18 +1391,27 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
             self.signals.wait.set(interval.min(left));
             self.signals.progress.set(false);
             let bin_before = (self.now)();
-            let bin_progress = match self.runs.pump_bins() {
+            let runs = self.runs;
+            let not_served = &mut self.not_served;
+            let pumped = runs.pump_bins(&mut |row, why| not_served.push((row, why)));
+            // Each test a binary was not served to gets its own NOT RUN first; the others go on.
+            let alloc = *self.not_served.allocator();
+            let mut refused = core::mem::replace(&mut self.not_served, Vec::new_in(alloc));
+            for (row, why) in refused.drain(..) {
+                if let Err(stop) = self.bin_not_run(row, why) {
+                    // The pump's own failure, when it failed too, is kept after the first cause
+                    // (a `?` here dropped it).
+                    if let Err(error) = pumped {
+                        self.pump_failed(error);
+                    }
+                    return Err(stop);
+                }
+            }
+            self.not_served = refused;
+            let bin_progress = match pumped {
                 Ok(prog) => prog,
                 Err(error) => {
-                    let owner_row = match &error {
-                        OneError::BinServe(err) => err.owner.and_then(|(suite, row)| self.runs.flat_of(suite, row)),
-                        _ => None,
-                    };
-                    if let Some(row) = owner_row {
-                        self.failed = Some((row, error));
-                    } else {
-                        self.failed_unowned = Some(error);
-                    }
+                    self.pump_failed(error);
                     return Err(RunError::Seam {
                         call: "serving workspace binary stub",
                         errno: 0,
@@ -1309,7 +1475,8 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
                 reads: reads.as_slice(),
                 output: output.captured(),
             }),
-            Item::CannotBuild { row, test, why } => Heard::CannotBuild { row: *row, test: *test, why },
+            Item::CannotBuild { row, test, why } => Heard::NotRun { row: *row, test: *test, why: NotRunCause::Code(why) },
+            Item::NotServed { row, test, why } => Heard::NotRun { row: *row, test: *test, why: NotRunCause::Bin(why) },
             Item::Closed => Heard::Closed,
             Item::Exited(status) => Heard::Exited(*status),
         })
@@ -1337,6 +1504,39 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
 fn key_of(tests: &TestRows<'_>, row: u32) -> Result<LibKey, OneError> {
     let found = tests.row(row as usize).map_err(OneError::Record)?;
     found.map(|row| row.key).ok_or(OneError::NoRow { row })
+}
+
+/// The last segment `blaze_sim::kind_test!` gives a process test's path (blaze-sim kind.rs
+/// `Kind::Process.leaf()`, the one home; `the_process_leaf_is_blaze_sims` pins this copy to it,
+/// since blaze-sim is a dev-dependency of this crate only).
+#[cfg(any(target_os = "macos", test))]
+const PROCESS_LEAF: &str = "kind_process";
+
+/// Whether row `row` is a process test (blaze-sim kind.rs `Kind::Process`: "a real child
+/// process, a real disk"), which starts and confines its own children. On macOS it runs
+/// outside the runner's seatbelt, since a process under a seatbelt cannot apply another
+/// (`sandbox-exec: sandbox_apply: Operation not permitted`, exit 71), and its pass is not kept
+/// (`NotKept::Unsandboxed`, test.md "Not kept, refused, own": "Not sandboxed"). Decided from
+/// the declared kind before the start, never after a refusal (rule 3). Linux: Landlock and
+/// namespaces nest, so a process test there stays under the runner's sandbox.
+#[cfg(target_os = "macos")]
+fn confines_itself(tests: &TestRows<'_>, row: u32) -> Result<bool, OneError> {
+    let found = tests.row(row as usize).map_err(OneError::Record)?;
+    let found = found.ok_or(OneError::NoRow { row })?;
+    Ok(found.path.rsplit("::").next() == Some(PROCESS_LEAF))
+}
+
+#[cfg(test)]
+mod process_kind_tests {
+    use super::PROCESS_LEAF;
+
+    /// The copy is the kind's own leaf; a renamed kind fails here, not as tests that refuse
+    /// their own sandbox under the runner's.
+    #[test]
+    fn the_process_leaf_is_blaze_sims() {
+        assert_eq!(PROCESS_LEAF, blaze_sim::Kind::Process.leaf());
+        assert_eq!(blaze_sim::Kind::of_test("procs::hermetic::process_tests::seatbelt_x::kind_process"), Some(blaze_sim::Kind::Process));
+    }
 }
 
 #[cfg(test)]
@@ -1377,7 +1577,10 @@ mod pool_tests {
         pool.start(SuiteId(4), 2).expect("two slots");
         pool.ask(3, TestId([3; 32]), Nanos(100)).expect("first");
         pool.ask(7, TestId([7; 32]), Nanos(100)).expect("second");
-        assert!(pool.ask(9, TestId([9; 32]), Nanos(100)).is_err());
+        match pool.ask(9, TestId([9; 32]), Nanos(100)) {
+            Err(RunError::Seam { .. }) => {}
+            other => panic!("a third child asked of two slots was not refused by the seam: {other:?}"),
+        }
         pool.wait(Nanos(100)).expect("ready");
         assert!(matches!(pool.heard(0), Some(Heard::Ready)));
         pool.clear();
@@ -1411,7 +1614,7 @@ mod pool_tests {
                 })
             }
 
-            fn pump_bins(&self) -> Result<bool, OneError> {
+            fn pump_bins(&self, _: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
                 if self.pumped.replace(true) {
                     return Ok(false);
                 }
@@ -1441,7 +1644,10 @@ mod pool_tests {
         pool.ask(7, TestId([7; 32]), Nanos(100)).expect("row 7");
         pool.wait(Nanos(100)).expect("ready");
         pool.clear();
-        assert!(pool.wait(Nanos(100)).is_err());
+        match pool.wait(Nanos(100)) {
+            Err(RunError::Seam { call: "serving workspace binary stub", .. }) => {}
+            other => panic!("an owned pump failure did not stop the wait at the binary stub: {other:?}"),
+        }
         assert!(matches!(pool.failed, Some((7, OneError::BinServe(_)))));
         assert!(pool.failed_unowned.is_none());
 
@@ -1452,9 +1658,116 @@ mod pool_tests {
         pool.ask(3, TestId([3; 32]), Nanos(100)).expect("row 3");
         pool.wait(Nanos(100)).expect("ready");
         pool.clear();
-        assert!(pool.wait(Nanos(100)).is_err());
+        match pool.wait(Nanos(100)) {
+            Err(RunError::Seam { call: "serving workspace binary stub", .. }) => {}
+            other => panic!("an unowned pump failure did not stop the wait at the binary stub: {other:?}"),
+        }
         assert!(pool.failed.is_none());
         assert!(matches!(pool.failed_unowned, Some(OneError::BinServe(_))));
+    }
+
+    /// Tests whose helper binary (`CARGO_BIN_EXE_*`) blaze cannot serve: each such row waits on
+    /// its helper until blaze stops it, every other row returns. The pump reports each bad row
+    /// once it has started, the first with the whole cause, each later one `Unservable`, as
+    /// test_bins.rs `BinProtocol` does (its own test: `a_binary_whose_code_cannot_be_made_is_diagnosed_once`).
+    struct Unserved {
+        bad: &'static [u32],
+        /// Rows whose run was polled, and rows already reported (bit per row).
+        started: Cell<u32>,
+        told: Cell<u32>,
+    }
+
+    impl RunOne for Unserved {
+        async fn run(&self, row: u32, _: Nanos, _: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError> {
+            signals.started.set(true);
+            signals.begin(Doing::Relaying);
+            self.started.set(self.started.get() | 1 << row);
+            if self.bad.contains(&row) {
+                // Waits on its helper binary: only blaze's stop ends it.
+                loop {
+                    next_turn().await;
+                }
+            }
+            next_turn().await;
+            let heap = blaze_own::testing::heap().alloc();
+            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(heap), entered: Vec::new_in(heap) })
+        }
+
+        fn pump_bins(&self, not_served: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
+            let heap = blaze_own::testing::heap().alloc();
+            let mut any = false;
+            for &row in self.bad {
+                let bit = 1 << row;
+                if self.started.get() & bit == 0 || self.told.get() & bit != 0 {
+                    continue;
+                }
+                let why = if self.told.get() == 0 {
+                    crate::test_bins::BinServeWhy::Parent(crate::run_parent::ParentError::NoPersonality { function: None, path: None, symbol: [7; 32] })
+                } else {
+                    crate::test_bins::BinServeWhy::Unservable
+                };
+                self.told.set(self.told.get() | bit);
+                not_served(row, crate::test_bins::BinServeError {
+                    owner: Some((0, row)),
+                    package: String::from_str_in("bgit", heap),
+                    bin: String::from_str_in("bgit", heap),
+                    why,
+                });
+                any = true;
+            }
+            Ok(any)
+        }
+
+        fn flat_of(&self, _: u32, row: u32) -> Option<u32> {
+            Some(row)
+        }
+    }
+
+    /// Brief test (a): the first test's helper binary cannot be served; the second still runs.
+    /// 1 passed, 1 not run, and the status is not a pass (`blaze test` exits 1). Removing the
+    /// `self.bin_not_run(row, why)?` loop in `OneEach::wait` leaves row 0 running forever and
+    /// this test panics at the step bound (before 2026-11-27 the real pump's `Err` stopped the
+    /// suite instead: CI run 46051980331, exit 125).
+    #[test]
+    fn an_unservable_helper_binary_is_its_tests_not_run_and_the_rest_runs() {
+        let heap = blaze_own::testing::heap().alloc();
+        let signals = Signals::default();
+        let tick = Cell::new(0u64);
+        let clock = || {
+            tick.set(tick.get() + 1);
+            Nanos(tick.get())
+        };
+        let children = Unserved { bad: &[0], started: Cell::new(0), told: Cell::new(0) };
+        let pool = OneEach::new(&children, &signals, clock, heap, heap).expect("process heap");
+        let (status, text) = drive_one_each(pool, 2, Nanos(1_000_000_000), 2).expect("the suite goes on");
+        assert_eq!((status.passed, status.failed, status.not_run), (1, 0, 1), "{text}");
+        assert!(!status.passed(), "a test not run is not a pass: {text}");
+        assert!(text.contains("NOT RUN m::sibling: its helper binary `bgit/bgit` code serving failed"), "{text}");
+        assert!(text.contains("1 not run (helper binary not served)"), "{text}");
+        assert!(text.contains("NOT RUN by cause: 1 tests, 1 causes"), "{text}");
+        assert!(text.contains("  1 its helper binary `bgit/bgit` could not be served: m::sibling\n"), "{text}");
+    }
+
+    /// Brief test (b), the pool half: two tests need the same unservable binary, a third does
+    /// not. Both are not run, the whole cause is printed once (for the first), the other's line
+    /// points at it, and the third passes.
+    #[test]
+    fn two_tests_of_one_unservable_binary_are_both_not_run_with_one_diagnosis() {
+        let heap = blaze_own::testing::heap().alloc();
+        let signals = Signals::default();
+        let tick = Cell::new(0u64);
+        let clock = || {
+            tick.set(tick.get() + 1);
+            Nanos(tick.get())
+        };
+        let children = Unserved { bad: &[0, 1], started: Cell::new(0), told: Cell::new(0) };
+        let pool = OneEach::new(&children, &signals, clock, heap, heap).expect("process heap");
+        let (status, text) = drive_one_each(pool, 3, Nanos(1_000_000_000), 3).expect("the suite goes on");
+        assert_eq!((status.passed, status.failed, status.not_run), (1, 0, 2), "{text}");
+        assert_eq!(text.matches("code serving failed").count(), 1, "one diagnosis: {text}");
+        assert_eq!(text.matches("could not be served: its code could not be made for an earlier test").count(), 1, "{text}");
+        assert!(text.contains("2 not run (helper binary not served)"), "{text}");
+        assert!(text.contains("  2 its helper binary `bgit/bgit` could not be served: m::sibling, m::staller\n"), "{text}");
     }
 
     /// A child whose first turn makes its roots' code for a long time (the clock moved 5000 in
@@ -1727,8 +2040,11 @@ mod pool_tests {
         let silent = Hung { tick: Cell::new(0), honor_deadline: false, observed_stall: Cell::new(u64::MAX), timed_out_at: Cell::new(0) };
         let clock = || Nanos(silent.tick.get());
         let pool = OneEach::new(&silent, &signals, clock, heap, heap).expect("process heap");
-        let stopped = drive_one_each(pool, 1, BUDGET, 1).expect_err("silent child must trip ZygoteSilent");
-        assert!(matches!(stopped, RunError::ZygoteSilent { row: 0, .. }), "expected ZygoteSilent, got {stopped:?}");
+        match drive_one_each(pool, 1, BUDGET, 1) {
+            Err(RunError::ZygoteSilent { row: 0, .. }) => {}
+            Err(stopped) => panic!("expected ZygoteSilent, got {stopped:?}"),
+            Ok(_) => panic!("silent child must trip ZygoteSilent"),
+        }
         assert_eq!(silent.observed_stall.get(), 0, "idle Doing::Relaying must never credit stall time");
     }
 
@@ -1922,9 +2238,26 @@ impl Refuse for EntryCheck<'_, '_, '_> {
 /// to `Serial` when `--workers 1`, only one test runs, or the thread pool has 1 thread).
 pub(crate) const CODES: Codes = Codes::Pooled;
 
-/// Upper cap on concurrent `CodePool` compiler workers so per-worker `Maker` memory stays bounded
-/// while scaling parallel JIT compilation across 64-core runners (still bounded by `config.plan.width`,
-/// dirty test count, and available pool threads beside the command thread).
+/// Upper cap on concurrent `CodePool` compiler workers, added (#2439) so per-worker `Maker`
+/// memory stays bounded. A constant that bounds memory by limiting work is what rule 50 forbids;
+/// it stays until its cause is gone (docs/v2/plan/design/test-serving.md, "What a code worker
+/// holds"): each worker opens its OWN `NamesRecords` per suite (run_names.rs `names_in`, into
+/// its frame of up to [`WORKER_FRAME_HARD_RESET_AT`]) and its own `RecordsProgram` per kept
+/// maker, because blaze-ladder's `front2::source::Records` is one thread's. The pieces that
+/// keep it so, each outside this file (test-serving.md, "What blocks sharing the names
+/// records", lists them with their classification): every memo allocates into the worker's
+/// frame (`Frame` is not `Sync`); blaze-scope's `ItemsRecord` memos (`seen`, `current`) and
+/// `RecordItems`' `Rc` loader; the `Log` every make is voided by; the take-once origin parts
+/// `text_marks` removes; the held glob-walk scratch; the caller's `Load` (front_load.rs
+/// `StoreLoad`) and body sources. And a make's lowering cannot be reset per entry: the lazy
+/// program keeps its memo (store, bodies' local items and expansions) in that same frame.
+/// When both change, `pooled` opens each suite's names records ONCE, every worker's maker reads
+/// them in place, and the width is `config.plan.width.min(pending)` beside
+/// `cx.workers() - 1`, decided once in `DirtySuites::run`, and nothing else. What is shared
+/// already: the suite's lowered heads, constants and member indexes ([`SuiteFront`], handed to
+/// each maker before its first make). Raised from 16 to 64 (#2864) to scale JIT compilation
+/// across 64-core runners; still bounded by `config.plan.width`, the dirty test count, and the
+/// pool threads beside the command thread.
 const MAX_CODE_WORKERS: usize = 64;
 
 /// How long one test's ask for its code may wait for a worker's make (rule 18): past it the test
@@ -2745,6 +3078,73 @@ pub(crate) struct SuiteSide<'s> {
     pub builder: Builder,
     /// The command's make watch (run_parent.rs `command_make_watch`): every worker's makers are handed it.
     pub make_watch: blaze_ladder::run::make_one::MakeWatch<'static>,
+    /// The suite's lowered heads, constants and member indexes, one for all its workers.
+    pub front: &'s SuiteFront,
+}
+
+/// One suite's [`SharedLazyFront`], shared by every code worker's makers of that suite (the
+/// mechanism parallel export runs 128 workers on, engine_export.rs `SharedExportTyping`), so
+/// no head is lowered and no constant evaluated twice across workers or worker frame resets.
+/// Per suite, never per command: a type's members are the impls its program's crates hold, so
+/// two suites' heads of one item may differ. Each maker is handed it as it is made
+/// (`Maker::share_front`), so its program reads it from its first make on. It lives while some
+/// worker's maker holds it: the slot keeps only a weak one, so a suite
+/// whose makers every worker has dropped frees its front with them (rule 50: nothing kept for
+/// memory's sake, nothing kept past its use).
+pub(crate) struct SuiteFront {
+    live: blaze_core::lock::Lock<Option<std::sync::Weak<SharedLazyFront, SharedAlloc<'static>>>>,
+    alloc: SharedAlloc<'static>,
+}
+
+impl SuiteFront {
+    pub(crate) fn new(alloc: SharedAlloc<'static>) -> SuiteFront {
+        SuiteFront { live: blaze_core::lock::Lock::new("blaze test: a suite's shared lazy front", None), alloc }
+    }
+
+    /// The suite's front: the live one, or a new one stored for the next worker to find. The
+    /// lock is held for a pointer's upgrade or store, never for the making.
+    fn handle(&self) -> SharedLazyFrontHandle {
+        if let Some(live) = self.live.lock().as_ref().and_then(std::sync::Weak::upgrade) {
+            return live;
+        }
+        let made: SharedLazyFrontHandle = std::sync::Arc::new_in(SharedLazyFront::new_in(self.alloc), self.alloc);
+        let mut live = self.live.lock();
+        // Another worker of the suite made one meanwhile: that one is the suite's.
+        if let Some(raced) = live.as_ref().and_then(std::sync::Weak::upgrade) {
+            return raced;
+        }
+        *live = Some(std::sync::Arc::downgrade(&made));
+        made
+    }
+}
+
+/// The sizes a code worker's frame is said to have reached, one span each in `--stats` the
+/// first time a worker's frame holds that many bytes (`Frame::committed`): a row's count is how
+/// many workers reached it, so the rows are the workers' peak footprint by level (test-serving.md,
+/// "Measurement"). The frame is where a worker's names records, programs and makes live.
+const FRAME_LEVELS: [(usize, &str); 8] = [
+    (64 << 20, "blaze test: a code worker's frame reached 64 MiB"),
+    (128 << 20, "blaze test: a code worker's frame reached 128 MiB"),
+    (256 << 20, "blaze test: a code worker's frame reached 256 MiB"),
+    (512 << 20, "blaze test: a code worker's frame reached 512 MiB"),
+    (1 << 30, "blaze test: a code worker's frame reached 1 GiB"),
+    (2 << 30, "blaze test: a code worker's frame reached 2 GiB"),
+    (3 << 30, "blaze test: a code worker's frame reached 3 GiB"),
+    (4 << 30, "blaze test: a code worker's frame reached 4 GiB"),
+];
+
+/// One span per level `frame` newly reached, from `reached` (the levels said already).
+fn say_frame_levels(cx: &Cx, frame: &Frame, reached: &Cell<usize>) {
+    let committed = frame.committed();
+    let mut at = reached.get();
+    while let Some(&(bytes, name)) = FRAME_LEVELS.get(at) {
+        if committed < bytes {
+            break;
+        }
+        let _reached = cx.span(name);
+        at += 1;
+    }
+    reached.set(at);
 }
 
 /// The words of a make whose suite's names records could not be made on its worker.
@@ -2771,9 +3171,12 @@ pub(crate) struct SuiteMakers<'w> {
     makes: usize,
     reset_at: usize,
     evict_reset_at: usize,
+    /// The [`FRAME_LEVELS`] this worker's frame was said to reach, across its frame's resets.
+    reached: &'w Cell<usize>,
 }
 
 impl<'w> SuiteMakers<'w> {
+    #[expect(clippy::too_many_arguments, reason = "a worker's makers take the shared suite sides, typed lookup, procs, frame and its level count")]
     pub(crate) fn new(
         cx: &'w Cx,
         root: &'w Dir<ReadWrite>,
@@ -2781,6 +3184,7 @@ impl<'w> SuiteMakers<'w> {
         typed: crate::engine_body_record::SyncTypedFrom<'w>,
         procs: crate::job_texts::Procs<'w>,
         frame: &'w Frame,
+        reached: &'w Cell<usize>,
         heap: &'static blaze_own::Heap,
     ) -> SuiteMakers<'w> {
         let mut names = Vec::with_capacity_in(sides.len(), heap.alloc());
@@ -2799,6 +3203,7 @@ impl<'w> SuiteMakers<'w> {
             makes: 0,
             reset_at: WORKER_FRAME_RESET_AT,
             evict_reset_at: WORKER_FRAME_EVICT_RESET_AT,
+            reached,
         }
     }
 }
@@ -2827,10 +3232,14 @@ impl KeptMakers for SuiteMakers<'_> {
         let before_makers = self.makers.len();
         let maker = self.makers.of(job, || {
             let reader = typed.reader(cx, side.crates.snapshot(), tables);
-            Ok(Maker::of_start(names, job.entry, job.start, ByKind::new(reader), &side.builder, Some(side.make_watch), tables))
+            let mut made = Maker::of_start(names, job.entry, job.start, ByKind::new(reader), &side.builder, Some(side.make_watch), tables);
+            // Before its program exists: the first make lowers through the suite's front too.
+            made.share_front(side.front.handle());
+            Ok(made)
         })?;
         maker.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
         let out = job.order.make(maker, &job.proof, job.name.as_slice(), entry);
+        say_frame_levels(self.cx, self.frame, self.reached);
         let cold_resident = self.makers.len() > before_makers && !self.makers.evicted();
         self.makes = self.makes.saturating_add(1);
         if cold_resident {
@@ -2875,6 +3284,8 @@ struct SuiteMakersFactory<'w, 'p> {
     typed: crate::engine_body_record::SyncTypedFrom<'w>,
     procs: ProcsSide<'p>,
     by_need: WorkerProcs<'w, 'p>,
+    /// The worker's [`FRAME_LEVELS`] said so far: the factory outlives each epoch's makers.
+    reached: Cell<usize>,
     heap: &'static blaze_own::Heap,
 }
 
@@ -2889,9 +3300,13 @@ impl<'w, 'p: 'w> MakerFactory for SuiteMakersFactory<'w, 'p> {
             ProcsSide::Made(made) => crate::job_texts::Procs::Made(made),
             ProcsSide::ByNeed => crate::job_texts::Procs::ByNeed(&self.by_need),
         };
-        SuiteMakers::new(self.cx, self.root, self.sides, self.typed, procs, frame, self.heap)
+        SuiteMakers::new(self.cx, self.root, self.sides, self.typed, procs, frame, &self.reached, self.heap)
     }
 }
+
+/// The span each code worker opens once as it starts: in `--stats` its count is the command's
+/// code-worker width (test-serving.md, "Measurement").
+const CODE_WORKER_STARTED: &str = "blaze test: a code worker started (the count is the code workers' width)";
 
 /// One code worker's task (D194 piece 2): its reusable frame, its proc-macro runner by need,
 /// its makers over every suite, then its loop until the command closes its lane.
@@ -2906,6 +3321,7 @@ pub(crate) fn work<'p>(
     procs: ProcsSide<'p>,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), WorkerEnd> {
+    drop(cx.span(CODE_WORKER_STARTED));
     let mut frame = Frame::new(bstd::mem::Tag::Other).map_err(WorkerEnd::Frame)?;
     let factory = SuiteMakersFactory {
         cx,
@@ -2914,6 +3330,7 @@ pub(crate) fn work<'p>(
         typed,
         procs,
         by_need: WorkerProcs { cx, clock, lane, got: core::cell::OnceCell::new() },
+        reached: Cell::new(0),
         heap,
     };
     lane.run_with_frame(cx, clock, &mut frame, WORKER_FRAME_KEEP, &factory, heap)
@@ -3152,12 +3569,22 @@ impl RunOne for Launched<'_, '_, '_> {
         // replace the evidence. Quiet tests create no file.
         let mut stderr = StderrCapture { dir: suite_dir, path, prefix: Vec::new_in(&frame), spilled: false, bytes: 0 };
         let result = self.run_captured(row, budget, output, signals, suite_dir, &mut stderr, &unwound_path, &frame).await;
-        if stderr.spilled {
-            stderr.dir.remove(self.cx, &stderr.path, Durable::No).map_err(OneError::Capture)?;
-        }
+        let removed = if stderr.spilled { stderr.dir.remove(self.cx, &stderr.path, Durable::No) } else { Ok(()) };
         // Best-effort cleanup of the unwind marker on any early-return or non-101 path.
         let _ = suite_dir.remove(self.cx, &unwound_path, Durable::No);
-        result
+        // The run's own error first: a `?` on the removal before it dropped `result`.
+        match result {
+            Ok(outcome) => {
+                removed.map_err(OneError::Capture)?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                if let Err(why) = removed {
+                    bstd::error::ignored(why, Ignore::CaptureAfterFailure);
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -3312,6 +3739,16 @@ fn stop_child<C: RunChild>(run: C) -> Result<Stopped<C::Left>, ProcError> {
     classify_kill(running.kill())
 }
 
+/// Stops `run` after its test failed in blaze with `error`, and gives `error` back to be
+/// returned: a refused stop is ignored by name ([`Ignore::StopAfterFailure`]), never returned
+/// in the failure's place (`stop_child(run)?; return Err(error)` dropped `error`).
+fn stop_after<C: RunChild, E>(run: C, error: E) -> E {
+    if let Err(why) = stop_child(run) {
+        bstd::error::ignored(why, Ignore::StopAfterFailure);
+    }
+    error
+}
+
 impl<'c> Launched<'c, '_, '_> {
     /// Unified suite-cached test execution path for BOTH `Codes::Serial` (`self.codes.is_none()`)
     /// and `Codes::Pooled` (`self.codes.is_some()`):
@@ -3400,6 +3837,15 @@ impl<'c> Launched<'c, '_, '_> {
         } else {
             Ok(())
         };
+        // A process test that confines its own child (macOS forbids a second seatbelt inside
+        // one: `sandbox_apply` is refused EPERM) runs outside the runner's, decided here from
+        // its declared kind before it starts; its pass is never kept ([`confines_itself`]).
+        #[cfg(target_os = "macos")]
+        let own_sandbox = confines_itself(&self.tests, row)?;
+        #[cfg(target_os = "macos")]
+        if own_sandbox {
+            keep = Err(NotKept::Unsandboxed);
+        }
         let mut entered_fns: AVec<'_, crate::test_cache::EnteredFn<'_>> = Vec::new_in(self.cache_alloc);
         // If this test is already impure at launch (eager native C image or custom harness), batch
         // pre-publish the suite's warm functions into `ahead` before spawning.
@@ -3483,6 +3929,10 @@ impl<'c> Launched<'c, '_, '_> {
         if let Some(map) = bin_map_text.as_ref() {
             vars.push(("BLAZE_LAUNCH_BIN_MAP", map.as_str()));
         }
+        // D96 (3): the test's compiled-in `env!("CARGO_MANIFEST_DIR")` is `/workspace/<dir>`;
+        // the launcher serves `/workspace` from this checkout, so a path built from it opens the
+        // package's file and no key holds the machine's path.
+        vars.push(("BLAZE_LAUNCH_WORKSPACE", self.place.checkout));
         #[cfg(target_os = "macos")]
         let unwound_full = self.tests.harnessed().then(|| bstd::mem::format_in!(frame, "{}/unwound-{row}", self.temp));
         #[cfg(target_os = "macos")]
@@ -3506,7 +3956,11 @@ impl<'c> Launched<'c, '_, '_> {
         let _ = &bin_dir_text;
         // 4. Sandbox + spawn.
         #[cfg(target_os = "macos")]
-        let Started { child: mut run, pipes: given } = {
+        let Started { child: mut run, pipes: given } = if own_sandbox {
+            let spec = RunSpec { program: self.launcher, arg0: None, args: self.args, env: vars.as_slice(), dir: self.place.dir, streams: Streams::PIPED, own_group: true, parent_death: ParentDeath::STRONGEST };
+            signals.begin(Doing::Starting);
+            self.spawner.start_served(cx, &spec).map_err(OneError::Start)?
+        } else {
             let profile = seatbelt_profile(
                 temp.as_str(),
                 self.store,
@@ -3697,8 +4151,7 @@ impl<'c> Launched<'c, '_, '_> {
                                     RetryDecision::Submit(job) => {
                                         if let Err(error) = code.ask(child, None, job) {
                                             self.suite_cache.borrow_mut().release_in_flight(park.row, park.epoch, true);
-                                            stop_child(run).map_err(child_error)?;
-                                            return Err(error);
+                                            return Err(stop_after(run, error));
                                         }
                                         let repark_at = run.now();
                                         let elapsed = repark_at.saturating_sub(answering);
@@ -3719,16 +4172,14 @@ impl<'c> Launched<'c, '_, '_> {
                             }
                             Came::Failed(cause) => {
                                 let error = test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause);
-                                stop_child(run).map_err(child_error)?;
-                                return Err(error);
+                                return Err(stop_after(run, error));
                             }
                             Came::Late { waited } => {
                                 let mut sc = self.suite_cache.borrow_mut();
                                 sc.release_in_flight(park.row, park.epoch, park.private_retry);
                                 let error = OneError::CodeLate { instance: sc.name_of(park.symbol), symbol: park.symbol, waited };
                                 drop(sc);
-                                stop_child(run).map_err(child_error)?;
-                                return Err(error);
+                                return Err(stop_after(run, error));
                             }
                         }
                     }
@@ -3779,8 +4230,7 @@ impl<'c> Launched<'c, '_, '_> {
                         Stopped::ZombieRace => break (How::TimedOut { after: budget }, None),
                     },
                     Err(error) => {
-                        stop_child(run).map_err(child_error)?;
-                        return Err(error);
+                        return Err(stop_after(run, error));
                     }
                 }
             }
@@ -3801,8 +4251,7 @@ impl<'c> Launched<'c, '_, '_> {
                             Stopped::ZombieRace => break (How::TimedOut { after: budget }, None),
                         },
                         Err(error) => {
-                            stop_child(run).map_err(child_error)?;
-                            return Err(error);
+                            return Err(stop_after(run, error));
                         }
                     }
                 }
@@ -3860,8 +4309,8 @@ impl<'c> Launched<'c, '_, '_> {
                         Ok(taken) => taken,
                         Err(cause) => {
                             signals.add_host_nanos(run.now().saturating_sub(serving));
-                            stop_child(run).map_err(child_error)?;
-                            return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
+                            let error = test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause);
+                            return Err(stop_after(run, error));
                         }
                     };
                     let requested = resolver.requested.take();
@@ -3889,8 +4338,8 @@ impl<'c> Launched<'c, '_, '_> {
                                 // warm suite functions (which may include foreign callers from earlier tests).
                                 if let Err(cause) = needs.flush_pending_native(&mut reply) {
                                     signals.add_host_nanos(run.now().saturating_sub(serving));
-                                    stop_child(run).map_err(child_error)?;
-                                    return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
+                                    let error = test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause);
+                                    return Err(stop_after(run, error));
                                 }
                                 if let Err(cause) = self.suite_cache.borrow().prepublish_warm(
                                     test_entry,
@@ -3902,8 +4351,8 @@ impl<'c> Launched<'c, '_, '_> {
                                     alloc,
                                 ) {
                                     signals.add_host_nanos(run.now().saturating_sub(serving));
-                                    stop_child(run).map_err(child_error)?;
-                                    return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
+                                    let error = test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause);
+                                    return Err(stop_after(run, error));
                                 }
                             }
                             let elapsed = run.now().saturating_sub(serving);
@@ -3929,8 +4378,7 @@ impl<'c> Launched<'c, '_, '_> {
                                     signals.add_host_nanos(elapsed);
                                     if let Err(error) = asked {
                                         self.suite_cache.borrow_mut().release_in_flight(ask.row, ask.epoch, false);
-                                        stop_child(run).map_err(child_error)?;
-                                        return Err(error);
+                                        return Err(stop_after(run, error));
                                     }
                                     parked_guard.parked = Some(Parked {
                                         since: park_at,
@@ -3984,8 +4432,7 @@ impl<'c> Launched<'c, '_, '_> {
                                 Stopped::ZombieRace => break (How::TimedOut { after: budget }, None),
                             },
                             Err(error) => {
-                                stop_child(run).map_err(child_error)?;
-                                return Err(error);
+                                return Err(stop_after(run, error));
                             }
                         }
                     }
@@ -4549,7 +4996,7 @@ pub(crate) fn list(cx: &Cx, suites: &[(Found<'_>, TestUnit<'_>)], config: LoopCo
         Format::Text => out.line(cx, format_args!("{tests} tests, {benches} benchmarks")),
         Format::Json => out.line(cx, format_args!("{{\"event\":\"listed_summary\",\"tests\":{tests},\"benches\":{benches}}}")),
     }.map_err(|_| DriveError::Print)?;
-    Ok(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0 })
+    Ok(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false })
 }
 
 pub(crate) struct Suite<'s, 'h> {
@@ -4584,6 +5031,11 @@ pub(crate) struct Suite<'s, 'h> {
 pub(crate) struct PackageRun<'s> {
     /// The package's root, absolute: the tests' working directory.
     pub dir: &'s str,
+    /// The checkout's root, absolute, no trailing `/`: what the guest root `/workspace` names in
+    /// the test process, so a path built from the compiled-in `env!("CARGO_MANIFEST_DIR")`
+    /// (`/workspace/<member dir>`) opens the package's file (the launcher's
+    /// `BLAZE_LAUNCH_WORKSPACE`, bin_remap.rs `install_workspace`).
+    pub checkout: &'s str,
     /// Each variable, sorted by name, each name once.
     pub vars: &'s [(&'s str, &'s str)],
 }
@@ -4617,7 +5069,8 @@ pub(crate) fn package_run<'a>(checkout: Option<&str>, facts: blaze_scope::crate_
     let krate = facts.crate_name;
     let blaze_scope::crate_env::SeenRoot::Member { dir: member } = facts.seen else { return Err(PackageRunError::NotMember { krate }) };
     let Some(root) = checkout else { return Err(PackageRunError::NoRoot { krate }) };
-    let mut dir: String<blaze_own::Bump<'a>> = String::from_str_in(root.trim_end_matches('/'), bump);
+    let checkout: &'a str = bump.alloc_str(root.trim_end_matches('/'));
+    let mut dir: String<blaze_own::Bump<'a>> = String::from_str_in(checkout, bump);
     if !member.is_empty() {
         dir.push_str("/");
         dir.push_str(member);
@@ -4635,7 +5088,7 @@ pub(crate) fn package_run<'a>(checkout: Option<&str>, facts: blaze_scope::crate_
     }
     vars.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let vars: &'a [(&'a str, &'a str)] = vars.into_bump_slice();
-    Ok(PackageRun { dir, vars })
+    Ok(PackageRun { dir, checkout, vars })
 }
 
 /// The child pool addresses rows across the request. Each launch and precheck uses
@@ -4670,12 +5123,20 @@ impl RunOne for Selected<'_, Option<Launched<'_, '_, '_>>> {
         launched.run(loc.row, budget, output, signals).await
     }
 
-    fn pump_bins(&self) -> Result<bool, OneError> {
+    fn pump_bins(&self, not_served: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
         let Some(first) = self.suites.iter().find_map(|s| s.as_ref()) else { return Ok(false) };
         let Some(bins) = first.bins else { return Ok(false) };
-        bins.borrow_mut()
-            .pump(first.cx, first.ids, first.lent, first.watch)
-            .map_err(OneError::BinServe)
+        let mut bins = bins.borrow_mut();
+        let pumped = bins.pump(first.cx, first.ids, first.lent, first.watch);
+        for why in bins.not_served() {
+            // A test's own failure names its spawning test; one naming no row of this run is
+            // blaze's own fault and stops the command.
+            match why.owner.and_then(|(suite, row)| self.flat_of(suite, row)) {
+                Some(row) => not_served(row, why),
+                None => return Err(OneError::BinServe(why)),
+            }
+        }
+        pumped.map_err(OneError::BinServe)
     }
 
     fn flat_of(&self, suite: u32, row: u32) -> Option<u32> {
@@ -4820,7 +5281,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
 ) -> Result<PreparedSuites<'a, 'm, D>, DriveError> {
     let alloc = bump.alloc();
     let (mut cache, heads_vec, postings_list, moved) =
-        crate::test_cache::TestCache::open_with(lent, specs, ids, certificate, tools_digest, opts, alloc);
+        crate::test_cache::TestCache::open_with(lent, specs, ids, certificate, tools_digest, opts, alloc)?;
     let mut heads_bump: Vec<Head<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(heads_vec.len(), bump);
     for head in heads_vec {
         heads_bump.push(head);
@@ -5103,9 +5564,12 @@ fn pooled<'h>(
         return Err(DriveError::NoCodeWorkers { have });
     };
     let lanes = Lanes::new(most, heap);
+    // One shared front a suite, read and filled by all its workers ([`SuiteFront`]).
+    let mut fronts: AVec<'static, SuiteFront> = Vec::with_capacity_in(suites.len(), heap.alloc());
+    fronts.extend(suites.iter().map(|_| SuiteFront::new(heap.shared())));
     let mut sides: AVec<'static, Option<SuiteSide<'_>>> = Vec::with_capacity_in(suites.len(), heap.alloc());
-    sides.extend(suites.iter().map(|suite| {
-        suite.as_ref().map(|suite| SuiteSide { crates: suite.crates, builder: suite.builder, make_watch })
+    sides.extend(suites.iter().zip(fronts.iter()).map(|(suite, front)| {
+        suite.as_ref().map(|suite| SuiteSide { crates: suite.crates, builder: suite.builder, make_watch, front })
     }));
     let sides = sides.as_slice();
     let side = ProcsSide::of(procs);
@@ -5153,6 +5617,124 @@ fn pooled<'h>(
     Ok(status)
 }
 
+/// Before the first run of a suite's test (row `flat`), loads that suite's verified pairs into
+/// its suite cache, once per suite (`loaded`), on a host with a sandbox. A row or suite outside
+/// the selection and a refused or malformed verified record are returned, never read as nothing
+/// verified (rule 3); a suite with no suite cache (`None`: none was built for it) loads nothing.
+fn load_suite_verified_once<D: blaze_core::Driver>(
+    flat: u32,
+    active_cache: &mut crate::test_cache::TestCache<'_, '_, D>,
+    locations: &[Location],
+    loaded: &mut [bool],
+    suite_caches: &[Option<RefCell<suite_cache::SuiteCache<'_>>>],
+) -> Result<(), DriveError> {
+    if !TestHost::THIS.has_sandbox() {
+        return Ok(());
+    }
+    let loc = usize::try_from(flat).ok().and_then(|i| locations.get(i)).ok_or(DriveError::One(OneError::NoRow { row: flat }))?;
+    let suite_idx = usize::try_from(loc.suite.0).map_err(|_| DriveError::NoSuite { suite: loc.suite })?;
+    let done = loaded.get_mut(suite_idx).ok_or(DriveError::NoSuite { suite: loc.suite })?;
+    if *done {
+        return Ok(());
+    }
+    *done = true;
+    let Some(sc) = suite_caches.get(suite_idx).ok_or(DriveError::NoSuite { suite: loc.suite })? else { return Ok(()) };
+    let mut sc = sc.borrow_mut();
+    let (closed_set, ws_set) = sc.verified_sets_mut();
+    active_cache.load_verified(loc.suite, closed_set, ws_set)?;
+    Ok(())
+}
+
+/// The lines a stopped run says of its cause, before its summary ([`run_dirty`]): the test whose
+/// process blaze could not serve (`failed`), the binary server's own failure (`unowned`), or
+/// the turn that held the command thread past a silence (`longest`). `Ok(true)` when a test's
+/// or the server's failure was said: the command's error is then [`DriveError::OneStopped`].
+#[expect(clippy::too_many_arguments, reason = "the stop's three causes and what names a row are each the run's own")]
+fn say_stopped(
+    cx: &Cx,
+    err: &bstd::out::Out,
+    status: &Result<Status, DriveError>,
+    failed: Option<&(u32, OneError)>,
+    unowned: Option<&OneError>,
+    longest: Option<Turn>,
+    locations: &[Location],
+    suites: &[Option<Suite<'_, '_>>],
+) -> Result<bool, DriveError> {
+    let one = DriveError::One;
+    if let (Err(DriveError::Run(_)), Some((row, failed))) = (status, failed) {
+        let row_idx = usize::try_from(*row).map_err(|_| one(OneError::NoRow { row: *row }))?;
+        let location = locations.get(row_idx).ok_or_else(|| one(OneError::NoRow { row: *row }))?;
+        let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
+        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
+        let tests = unit.tests;
+        let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
+        let path = record_row(tests, loc_row)?.path;
+        err.line(cx, format_args!("blaze test: the test `{}/{}/{path}` could not be run: {failed}", unit.package, unit.target)).map_err(|_| DriveError::Print)?;
+        return Ok(true);
+    }
+    if let (Err(DriveError::Run(_)), Some(failed)) = (status, unowned) {
+        err.line(cx, format_args!("blaze test: workspace binary server failed: {failed}")).map_err(|_| DriveError::Print)?;
+        return Ok(true);
+    }
+    if let (Err(DriveError::Run(RunError::ZygoteSilent { .. })), Some(turn)) = (status, longest) {
+        let row_idx = usize::try_from(turn.row).map_err(|_| one(OneError::NoRow { row: turn.row }))?;
+        let location = locations.get(row_idx).ok_or_else(|| one(OneError::NoRow { row: turn.row }))?;
+        let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
+        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
+        let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
+        let path = record_row(unit.tests, loc_row)?.path;
+        err.line(cx, format_args!(
+            "blaze test: the command thread, which serves every test's process, was held {}.{} s in one turn of `{}/{}/{path}` (row {}): {}; while a turn runs no test is answered (test_drive.rs `OneEach`)",
+            turn.nanos / 1_000_000_000, turn.nanos % 1_000_000_000 / 100_000_000, unit.package, unit.target, turn.row, turn.doing,
+        )).map_err(|_| DriveError::Print)?;
+    }
+    Ok(false)
+}
+
+/// The command's error when its run stopped with `stop` ([`run_dirty`]): `stop` itself, or
+/// [`DriveError::OneStopped`] holding it when [`say_stopped`] named the test. What failed after
+/// the stop (saying it, its summary, saving the verified binary pairs) is ignored by name
+/// ([`Ignore::AfterStop`]), never returned in the stop's place.
+fn stopped(stop: DriveError, said: Result<bool, DriveError>, summed: Result<(), DriveError>, bin_saved: Result<(), DriveError>) -> DriveError {
+    let one_stopped = match said {
+        Ok(one_stopped) => one_stopped,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::AfterStop);
+            false
+        }
+    };
+    if let Err(why) = summed {
+        bstd::error::ignored(why, Ignore::AfterStop);
+    }
+    if let Err(why) = bin_saved {
+        bstd::error::ignored(why, Ignore::AfterStop);
+    }
+    match stop {
+        DriveError::Run(run) if one_stopped => DriveError::OneStopped { run },
+        stop => stop,
+    }
+}
+
+/// The first error of a run's closing steps when the run itself did not stop ([`run_dirty`]):
+/// saying a stop, its summary, saving the verified binary pairs, in that order. A later one is
+/// ignored by name ([`Ignore::SecondClose`]), never written over the first (a `?` on each
+/// dropped the later ones).
+fn first_close(said: Result<bool, DriveError>, summed: Result<(), DriveError>, bin_saved: Result<(), DriveError>) -> Result<(), DriveError> {
+    let mut first: Option<DriveError> = None;
+    for step in [said.map(|_| ()), summed, bin_saved] {
+        if let Err(why) = step {
+            match first {
+                None => first = Some(why),
+                Some(_) => bstd::error::ignored(why, Ignore::SecondClose),
+            }
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(why) => Err(why),
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "the command supplies the dirty test loop, records, and specific runtime capabilities")]
 fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     cx: &Cx,
@@ -5172,7 +5754,7 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     // 1. The records folder and this command's test folder, under the command's own home
     // (rule 75: read here, at the edge). Per-suite subfolders are created lazily on first run.
     let home_name = bstd::env::VarName::new("HOME").map_err(|_| one(OneError::NoHome))?;
-    let home = env.get(&home_name).ok().flatten().ok_or(one(OneError::NoHome))?;
+    let home = env.get(&home_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?.ok_or_else(|| one(OneError::NoHome))?;
     let home = home.trim_end_matches('/');
     let v2 = fs.home(cx, home, &Path::new(".blaze/v2").map_err(|why| one(OneError::Path(why)))?).map_err(|why| one(OneError::Home(why)))?;
     let test = made_or_there(cx, &v2, "test").map_err(one)?;
@@ -5316,22 +5898,7 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     let mut verified_loaded: AVec<'_, bool> = Vec::with_capacity_in(suites.len(), alloc);
     verified_loaded.resize(suites.len(), false);
     let mut on_run = |flat: u32, active_cache: &mut crate::test_cache::TestCache<'a, 'm, D>| {
-        if !TestHost::THIS.has_sandbox() {
-            return;
-        }
-        if let Ok(flat_idx) = usize::try_from(flat)
-            && let Some(loc) = locations.get(flat_idx)
-            && let Ok(suite_idx) = usize::try_from(loc.suite.0)
-            && let Some(loaded) = verified_loaded.get_mut(suite_idx)
-            && !*loaded
-        {
-            *loaded = true;
-            if let Some(Some(sc)) = suite_caches.get(suite_idx) {
-                let mut sc = sc.borrow_mut();
-                let (closed_set, ws_set) = sc.verified_sets_mut();
-                let _ = active_cache.load_verified(loc.suite, closed_set, ws_set);
-            }
-        }
+        load_suite_verified_once(flat, active_cache, locations, verified_loaded.as_mut_slice(), suite_caches.as_slice())
     };
     let status = drive_pending(
         machine,
@@ -5348,35 +5915,25 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
         alloc,
     );
     watch.see(blaze_screen::Step::Says);
-    let mut one_stopped = false;
-    if let (Err(DriveError::Run(_)), Some((row, failed))) = (&status, runner.zygotes().failed.as_ref()) {
-        let row_idx = usize::try_from(*row).map_err(|_| one(OneError::NoRow { row: *row }))?;
-        let location = locations.get(row_idx).ok_or(one(OneError::NoRow { row: *row }))?;
-        let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
-        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
-        let tests = unit.tests;
-        let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
-        let path = record_row(tests, loc_row)?.path;
-        err.line(cx, format_args!("blaze test: the test `{}/{}/{path}` could not be run: {failed}", unit.package, unit.target)).map_err(|_| DriveError::Print)?;
-        one_stopped = true;
-    } else if let (Err(DriveError::Run(_)), Some(failed)) = (&status, runner.zygotes().failed_unowned.as_ref()) {
-        err.line(cx, format_args!("blaze test: workspace binary server failed: {failed}")).map_err(|_| DriveError::Print)?;
-        one_stopped = true;
-    } else if let (Err(DriveError::Run(RunError::ZygoteSilent { .. })), Some(turn)) = (&status, runner.zygotes().longest) {
-        let row_idx = usize::try_from(turn.row).map_err(|_| one(OneError::NoRow { row: turn.row }))?;
-        let location = locations.get(row_idx).ok_or(one(OneError::NoRow { row: turn.row }))?;
-        let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
-        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
-        let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
-        let path = record_row(unit.tests, loc_row)?.path;
-        err.line(cx, format_args!(
-            "blaze test: the command thread, which serves every test's process, was held {}.{} s in one turn of `{}/{}/{path}` (row {}): {}; while a turn runs no test is answered (test_drive.rs `OneEach`)",
-            turn.nanos / 1_000_000_000, turn.nanos % 1_000_000_000 / 100_000_000, unit.package, unit.target, turn.row, turn.doing,
-        )).map_err(|_| DriveError::Print)?;
-    }
+    // What a stop says is said before anything returns, and a refusal to say it is kept, never
+    // returned in the run's place (a `?` here dropped `status`, the run's own error).
+    let pool = runner.zygotes();
+    let said = say_stopped(cx, err, &status, pool.failed.as_ref(), pool.failed_unowned.as_ref(), pool.longest, locations, suites);
+    // A stop still ends in a summary: the outcomes so far, counted and grouped, just above
+    // the command's own error line; a summary that cannot be written is said.
+    let summed = match &status {
+        Ok(_) => Ok(()),
+        Err(_) => match machine.stopped_summary() {
+            Ok(text) => print(text.as_slice()),
+            Err(why) => err.line(cx, format_args!("blaze test: the summary of the outcomes so far could not be written: {why}")).map_err(|_| DriveError::Print),
+        },
+    };
     // Persist verified binary stub pairs (`BZTV`) before dropping `bin_server` so even a failed
     // first run warms subsequent spawns of the same workspace binary under today's certificate.
-    let bin_saved = bin_server.as_ref().map(|server| server.borrow().save_verified(lent, &certificate));
+    let bin_saved = match bin_server.as_ref() {
+        Some(server) => server.borrow().save_verified(lent, &certificate),
+        None => Ok(()),
+    };
     // Close the binary stub listener and drop any remaining connections before `_mine_cleanup`
     // removes `<mine>` (`v2/test/tmp/<pid>-<ns>`).
     drop(runner);
@@ -5384,13 +5941,13 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     drop(launches);
     drop(bin_server);
     drop(_mine_cleanup);
-    if let Some(Err(err)) = bin_saved {
-        return Err(err);
-    }
-    if one_stopped {
-        return Err(DriveError::OneStopped);
-    }
-    let status = status?;
+    let status = match status {
+        Ok(status) => {
+            first_close(said, summed, bin_saved)?;
+            status
+        }
+        Err(stop) => return Err(stopped(stop, said, summed, bin_saved)),
+    };
     for (index, sc) in suite_caches.iter().enumerate() {
         let Some(sc) = sc.as_ref() else { continue };
         let sc = sc.borrow();
@@ -5491,17 +6048,24 @@ mod native_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let plain = || blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc).unwrap_or_else(|why| panic!("{why}"));
         let bare = plain();
-        let kept = with_native(plain(), "/h/.blaze/v2/records", None).unwrap_or_else(|why| panic!("{why}"));
+        let kept = bstd::test::expect_ok(with_native(plain(), "/h/.blaze/v2/records", None));
         assert_eq!(kept.as_str(), bare.as_str(), "no image: the test profile unchanged");
 
-        let granted = with_native(plain(), "/h/.blaze/v2/records", Some(send(HEX))).unwrap_or_else(|why| panic!("{why}"));
+        let granted = bstd::test::expect_ok(with_native(plain(), "/h/.blaze/v2/records", Some(send(HEX))));
         let line = "(allow file-map-executable (literal \"/h/.blaze/v2/records/00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"))\n";
         assert_eq!(granted.as_str().strip_prefix(bare.as_str()), Some(line), "the test profile, then the one grant");
         assert_eq!(granted.as_str().matches("file-map-executable").count(), 1, "one file, nothing wider");
 
         // PLANTED: a store path with a quote would end the profile's string early.
-        assert!(matches!(with_native(plain(), "/h/\"/records", Some(send(HEX))), Err(OneError::Profile { .. })));
-        assert!(matches!(with_native(plain(), "/h/records", Some(send("../x"))), Err(OneError::Profile { .. })));
+        // Matched by variant with the rest bound: `matches!` left a must-handle `OneError` unread.
+        match with_native(plain(), "/h/\"/records", Some(send(HEX))) {
+            Err(OneError::Profile { .. }) => {}
+            other => panic!("a quote in the store path is refused by name: {:?}", other.map(|profile| profile.len())),
+        }
+        match with_native(plain(), "/h/records", Some(send("../x"))) {
+            Err(OneError::Profile { .. }) => {}
+            other => panic!("a library name that is not hex is refused by name: {:?}", other.map(|profile| profile.len())),
+        }
     }
 
     #[test]
@@ -5617,9 +6181,7 @@ mod should_panic_tests {
             tick.set(next);
             Nanos(next)
         };
-        let Ok(pool) = OneEach::new(&scripted, &signals, clock, g, g) else {
-            return Err(RunError::NothingOwed);
-        };
+        let pool = bstd::test::expect_ok(OneEach::new(&scripted, &signals, clock, g, g));
         let mut runner = Runner::new(pool, &config.plan, TestHost::Macos, g);
         let mut machine = TestLoop::new(config, g)?;
         let mut out: AVec<'static, Effect<'static>> = Vec::new_in(g);
@@ -5748,37 +6310,30 @@ mod should_panic_tests {
             },
         ];
 
-        let outcome = run_cases(&cases);
-        assert!(outcome.is_ok(), "driver failed: {outcome:?}");
-        if let Ok((status, report)) = outcome {
-            assert_eq!((status.passed, status.failed), (2, 6), "{report}");
-            assert!(!report.contains("FAILED m::should_panic_ok"), "{report}");
-            assert!(!report.contains("FAILED m::expected_matches"), "{report}");
-            assert!(report.contains("m::should_panic_did_not_panic") && report.contains("did not panic"), "{report}");
-            assert!(report.contains("m::expected_wrong_text") && report.contains("without the expected text: actual bar"), "{report}");
-            assert!(report.contains("m::expected_did_not_panic") && report.contains("did not panic"), "{report}");
-            assert!(report.contains("m::real_sigabrt_under_should_panic") && report.contains("ended by signal 6"), "{report}");
-            assert!(report.contains("m::exit_101_without_unwind") && report.contains("exited with code 101"), "{report}");
-            assert!(report.contains("m::normal_test_panics") && report.contains("panicked: boom in normal test"), "{report}");
-        }
+        let (status, report) = bstd::test::expect_ok(run_cases(&cases));
+        assert_eq!((status.passed, status.failed), (2, 6), "{report}");
+        assert!(!report.contains("FAILED m::should_panic_ok"), "{report}");
+        assert!(!report.contains("FAILED m::expected_matches"), "{report}");
+        assert!(report.contains("m::should_panic_did_not_panic") && report.contains("did not panic"), "{report}");
+        assert!(report.contains("m::expected_wrong_text") && report.contains("without the expected text: actual bar"), "{report}");
+        assert!(report.contains("m::expected_did_not_panic") && report.contains("did not panic"), "{report}");
+        assert!(report.contains("m::real_sigabrt_under_should_panic") && report.contains("ended by signal 6"), "{report}");
+        assert!(report.contains("m::exit_101_without_unwind") && report.contains("exited with code 101"), "{report}");
+        assert!(report.contains("m::normal_test_panics") && report.contains("panicked: boom in normal test"), "{report}");
     }
 
     #[test]
     fn with_unwound_allows_exact_marker_and_rejects_unsafe_paths() {
         let alloc = blaze_own::testing::heap().alloc();
-        let plain = blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc);
-        assert!(plain.is_ok());
-        if let Ok(base) = plain {
-            let marker = "/h/.blaze/v2/test/tmp/1/0/unwound-3";
-            let granted = with_unwound(base, Some(marker));
-            assert!(granted.is_ok());
-            if let Ok(profile) = granted {
-                assert!(profile.as_str().ends_with("(allow file-write* (literal \"/h/.blaze/v2/test/tmp/1/0/unwound-3\"))\n"));
-            }
-        }
-        let plain2 = blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc);
-        if let Ok(base) = plain2 {
-            assert!(matches!(with_unwound(base, Some("/h/\"bad/unwound-3")), Err(OneError::Profile { .. })));
+        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc));
+        let marker = "/h/.blaze/v2/test/tmp/1/0/unwound-3";
+        let profile = bstd::test::expect_ok(with_unwound(base, Some(marker)));
+        assert!(profile.as_str().ends_with("(allow file-write* (literal \"/h/.blaze/v2/test/tmp/1/0/unwound-3\"))\n"));
+        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc));
+        match with_unwound(base, Some("/h/\"bad/unwound-3")) {
+            Err(OneError::Profile { .. }) => {}
+            Err(other) => panic!("a marker with a quote, refused otherwise: {other:?}"),
+            Ok(_) => panic!("a marker with a quote was granted"),
         }
     }
 }
@@ -5888,7 +6443,7 @@ mod zero_spawn_tests {
     fn open_sim_lent(sim: Sim, nonce: u64, alloc: Alloc<'static>) -> Option<Lent<Sim, StoreAlloc>> {
         let name = FileName::new("store")?;
         let cfg = config(name, &StoreSettings::default(), Facts { boot: Some(1), nonce }, alloc);
-        open(sim, cfg, alloc).ok()
+        Some(bstd::test::expect_ok(open(sim, cfg, alloc)))
     }
 
     fn build_ids<'a>(
@@ -5901,7 +6456,7 @@ mod zero_spawn_tests {
         proofs: &'a StandingProofs,
         asked: &'a IdsAsked,
         bump: blaze_own::Bump<'a>,
-    ) -> Option<RunIds<'a>> {
+    ) -> RunIds<'a> {
         let file0 = Name::file(b"a/src/lib.rs");
         let file1 = Name::file(b"b/src/lib.rs");
         let bodies = [
@@ -5909,8 +6464,8 @@ mod zero_spawn_tests {
             WorkspaceBody { item: item_of(S1, 1), check: chk1, text: key1, file: file1 },
         ];
         let mut ans = CleanBody { chk0, key0, chk1, key1 };
-        let ids = RunIds::new(cx, ToolchainId(blaze_toolchain::PINNED.0), &TwoCrates, tools, &bodies, &[], &mut ans, None, Most::USUAL, bump).ok()?;
-        ids.reading::<ByNeed>(ReadsFrom::new(proofs, asked, Most::USUAL)).ok()
+        let ids = bstd::test::expect_ok(RunIds::new(cx, ToolchainId(blaze_toolchain::PINNED.0), &TwoCrates, tools, &bodies, &[], &mut ans, None, Most::USUAL, bump));
+        bstd::test::expect_ok(ids.reading::<ByNeed>(ReadsFrom::new(proofs, asked, Most::USUAL)))
     }
 
     struct NoRefusal;
@@ -6035,7 +6590,7 @@ mod zero_spawn_tests {
 
         let proofs = StandingProofs;
         let asked1 = IdsAsked::default();
-        let Some(ids1) = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked1, blaze_own::testing::bump()) else { panic!("ids1") };
+        let ids1 = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked1, blaze_own::testing::bump());
         let specs1 = make_specs(&ids1);
         let name0 = instance_name_bytes(item0);
         let name1 = instance_name_bytes(item1);
@@ -6081,7 +6636,7 @@ mod zero_spawn_tests {
                 let Ok(pool) = OneEach::new(&mock_runs, &signals, &clock, dirty1.alloc, heap) else { panic!("OneEach") };
                 let mut runner = Runner::new(pool, &cfg1.plan, TestHost::Macos, dirty1.alloc);
                 let mut refuse = NoRefusal;
-                let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| {};
+                let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| Ok::<(), DriveError>(());
                 let cold_status = drive_pending(
                     &mut dirty1.machine,
                     dirty1.pending_runs,
@@ -6096,15 +6651,13 @@ mod zero_spawn_tests {
                     &mut cold_print,
                     dirty1.alloc,
                 );
-                assert!(cold_status.is_ok(), "cold drive failed: {cold_status:?}");
-                if let Ok(status) = cold_status {
-                    assert_eq!((status.passed, status.failed), (2, 0), "{cold_out}");
-                }
+                let status = bstd::test::expect_ok(cold_status);
+                assert_eq!((status.passed, status.failed), (2, 0), "{cold_out}");
                 assert_eq!(mock_runs.spawns.get(), 2, "cold run executes both tests");
             }
-            assert!(dirty1.cache.commit(&ids1).is_ok(), "cache commit");
+            bstd::test::expect_ok(dirty1.cache.commit(&ids1));
         }
-        assert!(after_answer(&cx, &lent1, 0).is_ok(), "commit lent1");
+        bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
 
         // 2. Repeat run after restart: all tests hit `TestCache` -> `PreparedSuites::Done` with
         // ZERO spawns, ZERO suite materialization, exact output line & exit status.
@@ -6119,7 +6672,7 @@ mod zero_spawn_tests {
         let prepared2 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, make_config(0xaa), &[], &lent2, &clock, &mut warm_print, blaze_own::testing::bump());
         match prepared2 {
             Ok(PreparedSuites::Done(status)) => {
-                assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 0 });
+                assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false });
                 assert!(warm_out.contains("test result: ok. ran 0:"), "missing ran 0 summary: {warm_out}");
                 assert!(warm_out.contains("2 reused from kept results"), "missing reused count: {warm_out}");
             }
@@ -6129,7 +6682,7 @@ mod zero_spawn_tests {
 
         // 3. Partial edit: only suite 0's body key moves (`0x11` -> `0x99`); suite 1 stays identical.
         let asked2 = IdsAsked::default();
-        let Some(ids2) = build_ids(&cx, &tools, chk0, ContentId([0x99; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked2, blaze_own::testing::bump()) else { panic!("ids2") };
+        let ids2 = build_ids(&cx, &tools, chk0, ContentId([0x99; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked2, blaze_own::testing::bump());
         let specs2 = make_specs(&ids2);
         let cert2 = crate::start_list::Certificate::for_tests([0xbb; 32]);
         let mut partial_out = String::new_in(heap);
@@ -6215,12 +6768,10 @@ mod zero_spawn_tests {
         let asked_ids = IdsAsked::default();
         let chk0 = Name::new(Kind::BodyCheck, ContentId([0x61; 32]));
         let chk1 = Name::new(Kind::BodyCheck, ContentId([0x62; 32]));
-        let Some(ids) = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked_ids, blaze_own::testing::bump()) else {
-            panic!("ids");
-        };
+        let ids = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked_ids, blaze_own::testing::bump());
         let cert = crate::start_list::Certificate::for_tests([0xaa; 32]);
         let Some(lent) = open_sim_lent(Sim::new(77, Faults::default()), 1, heap) else { panic!("open sim lent") };
-        let (mut cache, _, _, _) = crate::test_cache::TestCache::open(&lent, &[], &ids, &cert, [0; 32], heap);
+        let (mut cache, _, _, _) = crate::test_cache::TestCache::open(&lent, &[], &ids, &cert, [0; 32], heap).expect("an empty suite list opens over a fresh store");
         let config = LoopConfig {
             plan: blaze_run::plan::Config {
                 width: WIDTH,
@@ -6267,7 +6818,7 @@ mod zero_spawn_tests {
         let entered_sink: RefCell<AVec<'static, (SuiteId, crate::test_cache::EnteredFn<'static>)>> = RefCell::new(Vec::new_in(heap));
         let read_sink: RefCell<AVec<'static, (SuiteId, crate::test_cache::RecordedRead<'static>)>> = RefCell::new(Vec::new_in(heap));
         let mut refuse = NoRefusal;
-        let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| {};
+        let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| Ok::<(), DriveError>(());
         let mut printed = String::new_in(heap);
         let mut print = |bytes: &[u8]| -> Result<(), DriveError> {
             if let Ok(s) = core::str::from_utf8(bytes) {
@@ -6289,10 +6840,11 @@ mod zero_spawn_tests {
             &mut print,
             heap,
         );
-        assert!(
-            matches!(result, Err(DriveError::Interrupted { stopped: WIDTH })),
-            "expected DriveError::Interrupted {{ stopped: {WIDTH} }}, got {result:?}"
-        );
+        // Matched by variant with the rest bound: `matches!` left a must-handle `DriveError` unread.
+        match result {
+            Err(DriveError::Interrupted { stopped: WIDTH }) => {}
+            other => panic!("expected DriveError::Interrupted {{ stopped: {WIDTH} }}, got {other:?}"),
+        }
         assert_eq!(runs.started.get(), WIDTH, "remaining queued tests must never start after termination signal");
         assert_eq!(runs.dropped.get(), WIDTH, "all running children must be stopped/dropped on abort");
         assert!(printed.is_empty(), "interrupted tests must not spam failure/signal reports: {printed}");

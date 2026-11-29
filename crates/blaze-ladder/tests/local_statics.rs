@@ -141,7 +141,7 @@ fn fixture(text: &str) -> Fixture {
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the fixture's one solve: {e}"));
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, a).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.items.push(aligned(&items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -215,7 +215,7 @@ fn try_walk(f: &Fixture) -> Result<String, String> {
 fn run_whole(text: &str) -> u8 {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("the whole program's run: {e}"))
 }
 
@@ -294,7 +294,7 @@ fn runs_to_three(label: &str, items: &str, ret: &str) {
 
 /// [`runs_to_three`] without the whole-program run: walked over the records with no refusal
 /// and nothing filed. For a program whose fact the whole-program walk cannot reach by design:
-/// that walk (`run_with` over `Front2Program::new`, run.rs `build_from`) checks only what it
+/// that walk (`run::run` over `Front2Program::new`, run.rs `build_from`) checks only what it
 /// foresees from `main`'s bodies, and no binary runs it (`blaze run` and `blaze test` make
 /// each fn on demand, run/make_one.rs); D159 and D197 (8) delete it (audit F12), and D197
 /// refuses a fix that adds a planner's scan to it. The record walk builds the same fns, so a
@@ -338,6 +338,65 @@ fn a_static_mut_in_a_fn_body_is_written_then_read() {
     }
 }",
         "write_then_read()",
+    );
+}
+
+/// dedup-1127 (blaze-own's four drop-count tests, `thin_arc::tests::zst_drop_count` and the
+/// rest, each "left: 0"): a `static` declared in a fn body is ONE static to every body in its
+/// block's scope (the Reference, "Item declarations": "otherwise identical in meaning to
+/// declaring the item outside the statement block"). Each failing test declares the counter
+/// static in the test fn, bumps it from a `Drop` impl declared beside it, and reads it in the
+/// test fn; the module-level counter of `tests.rs` (`UNIT_DROPS`) and a counter handed in
+/// through an `Arc` (`thin_vec::tests::drop_counts_and_panic_safety`) both pass. Here a nested
+/// fn item writes the static and the outer fn reads it: a key of the static made relative to
+/// the body that names it gives the nested fn a static of its own and the run status 0.
+#[test]
+fn a_static_in_a_fn_body_written_by_a_nested_fn_is_the_one_read() {
+    runs_to_three(
+        "written by a nested fn",
+        "fn outer() -> i32 {
+    static mut N: i32 = 0;
+    fn set() {
+        unsafe {
+            let p = &raw mut N;
+            *p = 3;
+        }
+    }
+    set();
+    unsafe {
+        let p = &raw mut N;
+        *p
+    }
+}",
+        "outer()",
+    );
+}
+
+/// The same written by a method of an impl declared in the same body (the drop-count tests'
+/// shape: `struct ZstDrop; impl Drop for ZstDrop { fn drop(&mut self) { ZST_DROPS... } }`),
+/// called on a unit struct of that body.
+#[test]
+fn a_static_in_a_fn_body_written_by_a_nested_impls_method_is_the_one_read() {
+    runs_to_three(
+        "written by a nested impl's method",
+        "fn outer() -> i32 {
+    static mut N: i32 = 0;
+    struct Setter;
+    impl Setter {
+        fn set(self) {
+            unsafe {
+                let p = &raw mut N;
+                *p = 3;
+            }
+        }
+    }
+    Setter.set();
+    unsafe {
+        let p = &raw mut N;
+        *p
+    }
+}",
+        "outer()",
     );
 }
 
@@ -1091,6 +1150,147 @@ pub extern \"C-unwind\" fn main() -> i32 {
         program.static_item(*ext_key),
         Some(blaze_build::StaticItem { thread_local: false, mutable: false, extern_weak: false })
     );
+}
+
+/// Regression for cached-record verification (`make_one.rs` `ReadKind::Static` / `ReadKind::ForeignStatic`
+/// -> `LazyProgram::make_static_value`) on in-body foreign statics:
+/// - `std/src/sys/env/unix.rs:57`: `unsafe extern "C" { static mut environ: *const *const u8; }`
+/// - `std/src/sys/thread_local/destructors/linux_like.rs:15`: `#[linkage = "extern_weak"] static __dso_handle`
+///   beside a local struct in the same block
+/// - `std/src/sys/fs/unix.rs:117`: macro-expanded `#[linkage = "extern_weak"] static statx` inside a local fn
+/// - top-level `extern "C" { #[linkage = "extern_weak"] static TOP_WEAK; }`
+/// - CONTROL: regular in-body Rust `static LOCAL_VAL: i32 = 42;` (must evaluate as a Rust static, not foreign)
+///
+/// Cold walk builds every entry; a second warm walk with a fresh `Maker` against the same store
+/// must verify every entry with 0 re-makes instead of trying to constant-evaluate `environ`'s
+/// non-existent body (`its text has no body`).
+#[test]
+fn warm_cached_walk_verifies_in_body_foreign_statics_and_extern_weak() {
+    use blaze_ladder::seam::FrontEnd;
+
+    let text = "#![feature(no_core, lang_items, linkage)]
+#![no_core]
+#![no_main]
+
+#[lang = \"sized\"]
+trait Sized {}
+
+#[lang = \"copy\"]
+trait Copy {}
+
+impl Copy for i32 {}
+impl Copy for usize {}
+impl<T> Copy for *const T {}
+impl<T> Copy for *mut T {}
+
+unsafe extern \"C\" {
+    #[linkage = \"extern_weak\"]
+    static TOP_WEAK: *const u8;
+}
+
+macro_rules! weak_syscall {
+    (fn $name:ident() -> i32;) => {
+        unsafe fn $name() -> usize {
+            unsafe extern \"C\" {
+                #[linkage = \"extern_weak\"]
+                static $name: *const u8;
+            }
+            unsafe { (&raw const $name) as usize }
+        }
+    };
+}
+
+#[inline(never)]
+pub unsafe fn environ() -> *mut *const *const u8 {
+    unsafe extern \"C\" {
+        static mut environ: *const *const u8;
+    }
+    &raw mut environ
+}
+
+#[inline(never)]
+pub unsafe fn register() -> usize {
+    #[repr(transparent)]
+    pub struct LocalInt(pub i32);
+    let _x = LocalInt(1);
+    unsafe extern \"C\" {
+        #[linkage = \"extern_weak\"]
+        static __dso_handle: *mut u8;
+    }
+    unsafe { (&raw const __dso_handle) as usize }
+}
+
+#[inline(never)]
+pub unsafe fn try_statx() -> usize {
+    weak_syscall!(fn statx() -> i32;);
+    unsafe { statx() }
+}
+
+#[inline(never)]
+pub fn local_rust_static() -> i32 {
+    static LOCAL_VAL: i32 = 42;
+    LOCAL_VAL
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    unsafe {
+        let a = environ() as usize;
+        let b = register();
+        let c = try_statx();
+        let d = (&raw const TOP_WEAK) as usize;
+        ((a ^ b ^ c ^ d) & 1) as i32 + local_rust_static()
+    }
+}
+";
+
+    let f = fixture(text);
+    let b = builder();
+    let main_key = fn_named(&f, "main");
+    let environ_key = fn_named(&f, "environ");
+    let register_key = fn_named(&f, "register");
+
+    let mut store = MemoryStore::new_in(alloc());
+
+    // 1. Cold walk: compiles all functions and the control Rust static `LOCAL_VAL`.
+    let cold_names = reader(&f);
+    let mut cold_maker = Maker::new(cold_names, Some(main_key), &b, alloc());
+    let (cold_walk, cold_counts) = walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut cold_maker, alloc())
+        .unwrap_or_else(|e| panic!("cold walk failed: {e}"));
+    assert!(cold_counts.made > 0, "expected cold makes: {cold_counts}");
+    let cold_prog = cold_maker.program().expect("cold program");
+
+    // Verify `environ` emitted `Space::Outside("environ")` and `register` emitted `Space::WeakOutside("__dso_handle")`.
+    let check_target = |fn_key, want_space, want_name| {
+        let row = (0..cold_walk.len()).find(|&r| cold_walk.tabled(r) == fn_key).expect("fn reached");
+        let code_key = cold_walk.key(row).expect("fn code key");
+        let bytes = blaze_ladder::code_records::entry_of(&store, code_key).expect("store read").expect("entry bytes");
+        let entry = blaze_ladder::code_records::EntryView::read(bytes).expect("valid EntryView");
+        let found = (0..entry.record.targets()).any(|i| {
+            let t = entry.record.target(i);
+            t.space == want_space && entry.record.name(t.symbol) == Some(want_name)
+        });
+        assert!(found, "expected {want_space:?} `{want_name}` in fn {fn_key:?}");
+    };
+    check_target(environ_key, blaze_code::record::Space::Outside, "environ");
+    check_target(register_key, blaze_code::record::Space::WeakOutside, "__dso_handle");
+
+    // Control: `LOCAL_VAL` must be walked as a Rust static datum (not foreign).
+    let local_static_row = (0..cold_walk.len())
+        .find(|&r| cold_walk.kind(r) == blaze_ladder::body_ids::RowKind::Static)
+        .expect("control in-body Rust static LOCAL_VAL must be walked as a Rust static datum");
+    let local_static_key = cold_walk.tabled(local_static_row);
+    assert_eq!(cold_prog.foreign_static(local_static_key), None, "control Rust static must not be foreign");
+
+    // 2. Warm walk with a fresh `Maker` against the SAME store: verifies every cached record
+    // (`ReadKind::Static` and `ReadKind::ForeignStatic` -> `make_static_value`), including
+    // in-body `extern "C" { static mut environ; }` and `#[linkage = "extern_weak"]`, with 0 re-makes.
+    let warm_names = reader(&f);
+    let mut warm_maker = Maker::new(warm_names, Some(main_key), &b, alloc());
+    let (warm_walk, warm_counts) = walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut warm_maker, alloc())
+        .unwrap_or_else(|e| panic!("warm cached walk failed on in-body foreign statics: {e}"));
+    assert_eq!(warm_counts.made, 0, "warm walk must reuse all cached records without re-making: {warm_counts}");
+    assert_eq!(warm_walk.len(), cold_walk.len(), "warm walk must reach the exact same rows");
 }
 
 /// Regression for cold cached-`Typed` lazy runs of bodies performing overloaded `Deref`,

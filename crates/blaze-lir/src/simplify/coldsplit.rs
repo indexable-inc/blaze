@@ -732,7 +732,7 @@ block3 normal:
 block4 normal:
   return (v6)
 ";
-        let func = crate::parse::parse(src).expect("parses non-RPO LIR");
+        let func = crate::parse::parse_in(src, TestHeap).expect("parses non-RPO LIR");
         verify(func.view()).expect("valid SSA CFG despite non-RPO block order");
         assert!(matches!(
             eval::run_in(func.view(), &[], 10_000, TestHeap).unwrap(),

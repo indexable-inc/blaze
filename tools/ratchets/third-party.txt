@@ -54,7 +54,6 @@ blaze-core	1	0	1
 blaze-ctx	0	0	1
 blaze-cunit	0	0	8
 blaze-data	0	0	1
-blaze-dbsp	0	0	8
 blaze-deflate	0	1	1
 blaze-diag-parse	0	0	1
 blaze-drive	0	0	86
@@ -106,8 +105,6 @@ blaze-macro-run	0	0	41
 blaze-manifest	3	0	86
 blaze-math	0	0	1
 blaze-mem	1	0	1
-blaze-memo	1	0	65
-blaze-memo-macros	3	0	5
 blaze-native	0	0	8
 blaze-new	1	0	87
 blaze-own	0	0	1

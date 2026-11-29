@@ -18,8 +18,9 @@ pub mod video;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
+use std::time::Instant;
 
 use crate::gpu::{Dev, Tex};
 use objc2_metal::MTLTexture as _;

@@ -1,0 +1,505 @@
+//! `blaze::capability_shadowed` (docs/v2/plan/design/identity-not-spelling.md, "Hidden
+//! capabilities"): a binding in a function's body that takes the name of one of the function's
+//! capabilities (an allocator, the context, a heap or frame, a file system or directory, a
+//! clock, the environment, the network, randomness, the output). After it the name means the
+//! new value, and a later use that meant the capability takes whatever the binding holds:
+//! cf139f903d's `fn feed(.., a: Alloc<'_>)` with `for &(kind, a, b) in ops { .. a .. }`, where
+//! `a` became a `u8` and the allocator was no longer reachable by its name (the use that meant
+//! it compiled because both were in scope under one name somewhere else).
+//!
+//! What is a capability, read from the signature's tokens: a parameter whose type names one of
+//! [`CAPABILITY_TYPES`] (`a: Alloc<'_>`, `cx: &Cx`, `out: &mut Out`, `fs: &dyn Fs`), or a
+//! generic bounded by `Allocator` (`<A: Allocator>`, `where A: Allocator`); and in the body a
+//! `let` typed so (`let frame: Alloc<'_> = ..`) or set by `.alloc()` / `.frame()`.
+//!
+//! The bindings checked: `let` (and `if let`, `while let`), `for <pattern> in`, a closure's
+//! parameters, a `match` arm's pattern. Not reported: `let x = x..` (a binding made from the
+//! capability itself: a narrowed or reborrowed one, `let alloc = &*alloc;`, keeps meaning it).
+//!
+//! A token rule cannot see that a binding is in a block the capability's use is not, so it
+//! reports every rebinding in the body: the name is the hazard, whatever the scope. It does not
+//! see a capability reached through `self`, nor a type alias of one. `Env`, `Dir` and `Out`
+//! are also the names of a type environment, a direction and an output buffer in some crates;
+//! such a parameter is treated as a capability all the same (rename the binding).
+//!
+//! Test code IS read (`exempt: TestBits::NONE`): the bug it was made from was in a test.
+
+use crate::rules::{Kind, Module, Sink, View};
+use crate::{Rule, Template, TestBits};
+
+pub(crate) const RULE: Module = Module {
+    rule: Rule::CapabilityShadowed,
+    template: Template::CapabilityShadowed,
+    name: "capability-shadowed",
+    lint: "capability_shadowed",
+    version: 1,
+    exempt: TestBits::NONE,
+    kinds: &[
+        Kind { name: "let", message: "rebinds a capability of this function: after it the name means the new value, and a use that meant the capability takes it; name the binding apart" },
+        Kind { name: "for", message: "a loop's pattern rebinds a capability of this function: inside the loop the name means the item; name the binding apart" },
+        Kind { name: "closure", message: "a closure's parameter rebinds a capability of this function: inside the closure the name means the argument; name the parameter apart" },
+        Kind { name: "arm", message: "a match arm's pattern rebinds a capability of this function: inside the arm the name means the matched value; name the binding apart" },
+    ],
+    check,
+};
+
+const LET: u8 = 0;
+const FOR: u8 = 1;
+const CLOSURE: u8 = 2;
+const ARM: u8 = 3;
+
+/// The type names that make a parameter a capability.
+const CAPABILITY_TYPES: [&str; 11] = ["Alloc", "Cx", "Heap", "Frame", "Fs", "Dir", "Clock", "Env", "Net", "Rng", "Out"];
+
+/// The most capabilities one function's names are kept for (parameters, generics bounded by
+/// `Allocator`, capability `let`s). A function with more is reported on the first ones only.
+const MAX: usize = 32;
+
+/// A function's capability names (and its allocator generics, kept apart).
+struct Names<'u> {
+    names: [&'u str; MAX],
+    len: usize,
+}
+
+impl<'u> Names<'u> {
+    const fn new() -> Self {
+        Names { names: [""; MAX], len: 0 }
+    }
+
+    fn push(&mut self, name: &'u str) {
+        if self.len < MAX && !self.has(name) {
+            self.names[self.len] = name;
+            self.len += 1;
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.names[..self.len].contains(&name)
+    }
+}
+
+fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
+    let n = view.len();
+    let mut i = 0;
+    // Bounded: one turn per token; a function moves `i` past its body.
+    while i < n {
+        if view.is_ident(i, "fn")
+            && view.ident(i + 1).is_some()
+            && let Some(end) = function(view, sink, i + 1)
+        {
+            i = end;
+        }
+        i += 1;
+    }
+}
+
+/// The function whose name is at `name`: its capabilities from the signature, then its body's
+/// bindings. Returns the body's closing brace.
+fn function(view: &View<'_>, sink: &mut Sink<'_, '_>, name: usize) -> Option<usize> {
+    let mut generics = Names::new();
+    let mut at = name + 1;
+    if view.punct(at, b'<') {
+        let close = angle_close(view, at)?;
+        allocator_bounds(view, at + 1, close, &mut generics);
+        at = close + 1;
+    }
+    if !view.punct(at, b'(') {
+        return None;
+    }
+    let params_close = view.closing(at)?;
+    // The body: the first `{` after the parameters outside brackets (past `-> T` and `where`);
+    // a `;` first is a declaration without one.
+    let mut open = params_close + 1;
+    let mut where_at = None;
+    // Bounded: each turn moves `open` forward; a bracket jumps to its close.
+    loop {
+        if open >= view.len() || view.punct(open, b';') {
+            return None;
+        }
+        if view.punct(open, b'{') {
+            break;
+        }
+        if view.is_ident(open, "where") {
+            where_at = Some(open);
+        }
+        if view.punct(open, b'(') || view.punct(open, b'[') {
+            open = view.closing(open)?;
+        }
+        open += 1;
+    }
+    if let Some(at) = where_at {
+        allocator_bounds(view, at + 1, open, &mut generics);
+    }
+    let body_close = view.closing(open)?;
+    let mut caps = Names::new();
+    each_part(view, at + 1, params_close, |from, to| {
+        let Some(colon) = top_colon(view, from, to) else { return };
+        if capability_type(view, colon + 1, to, &generics) {
+            each_binding(view, from, colon, |k| caps.push(view.str_at(k)));
+        }
+    });
+    if caps.len == 0 {
+        return Some(body_close);
+    }
+    body(view, sink, open + 1, body_close, &mut caps, &generics);
+    Some(body_close)
+}
+
+/// The bindings of the body `from..to`, each checked against `caps`.
+fn body<'u>(view: &View<'u>, sink: &mut Sink<'_, '_>, from: usize, to: usize, caps: &mut Names<'u>, generics: &Names<'u>) {
+    let mut j = from;
+    // Bounded: one turn per token of the body.
+    while j < to {
+        match view.ident(j) {
+            Some("let") => let_binding(view, sink, j, to, caps, generics),
+            Some("for") if !view.punct(j + 1, b'<') => {
+                if let Some(end) = find_word(view, j + 1, to, "in") {
+                    each_binding(view, j + 1, end, |k| report_if(view, sink, caps, k, FOR));
+                }
+            }
+            Some("match") => arms(view, sink, j, to, caps),
+            _ if closure_opens(view, j) => {
+                if let Some(end) = closure_close(view, j + 1, to) {
+                    each_part(view, j + 1, end, |from, to| {
+                        let to = top_colon(view, from, to).unwrap_or(to);
+                        each_binding(view, from, to, |k| report_if(view, sink, caps, k, CLOSURE));
+                    });
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+}
+
+/// `let <pattern> [: T] [= init] ..`, `at` the `let`.
+fn let_binding<'u>(view: &View<'u>, sink: &mut Sink<'_, '_>, at: usize, to: usize, caps: &mut Names<'u>, generics: &Names<'u>) {
+    // The pattern ends at the first top-level `:` (not `::`), `=` (not `==`/`=>`), `;` or `else`.
+    let mut k = at + 1;
+    // Bounded: each turn moves `k` forward; a bracket jumps to its close.
+    while k < to {
+        if (view.punct(k, b':') && !view.colons(k) && !view.colons(k.wrapping_sub(1)))
+            || (view.punct(k, b'=') && !view.pair(k, b'=', b'=') && !view.pair(k, b'=', b'>'))
+            || view.punct(k, b';')
+            || view.is_ident(k, "else")
+        {
+            break;
+        }
+        if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
+            match view.closing(k) {
+                Some(close) => k = close,
+                None => return,
+            }
+        }
+        k += 1;
+    }
+    let pattern_end = k;
+    // The statement's end: its `;` (an `if let`'s is past its block, which is no matter here).
+    let end = (pattern_end..to).find(|&e| view.punct(e, b';')).unwrap_or(to);
+    let typed = view.punct(pattern_end, b':') && {
+        let ty_end = (pattern_end + 1..end).find(|&e| view.punct(e, b'=')).unwrap_or(end);
+        capability_type(view, pattern_end + 1, ty_end, generics)
+    };
+    let init = (pattern_end..end).find(|&e| {
+        view.punct(e, b'=') && !view.pair(e, b'=', b'=') && !view.pair(e, b'=', b'>') && !view.punct(e.wrapping_sub(1), b'=')
+    });
+    let init_head = init.and_then(|e| first_name(view, e + 1, to));
+    let made_by_frame = init.is_some_and(|e| ends_in_frame(view, e + 1, to));
+    each_binding(view, at + 1, pattern_end, |b| {
+        let name = view.str_at(b);
+        // `let x = x..`: made from the capability itself.
+        if init_head != Some(name) {
+            report_if(view, sink, caps, b, LET);
+        }
+    });
+    if typed || made_by_frame {
+        each_binding(view, at + 1, pattern_end, |b| caps.push(view.str_at(b)));
+    }
+}
+
+/// `match <scrutinee> { <pattern> [if ..] => <body>, .. }`, `at` the `match`.
+fn arms(view: &View<'_>, sink: &mut Sink<'_, '_>, at: usize, to: usize, caps: &Names<'_>) {
+    let mut open = at + 1;
+    // Bounded: each turn moves `open` forward; a bracket jumps to its close.
+    while open < to && !view.punct(open, b'{') {
+        if view.punct(open, b'(') || view.punct(open, b'[') {
+            let Some(close) = view.closing(open) else { return };
+            open = close;
+        }
+        if view.punct(open, b';') {
+            return;
+        }
+        open += 1;
+    }
+    let Some(close) = view.closing(open) else { return };
+    let mut k = open + 1;
+    // Bounded: each turn passes one arm (its pattern, then its body).
+    while k < close {
+        // The pattern: to the top-level `=>`, cut at a guard's `if`.
+        let mut arrow = k;
+        // Bounded: each turn moves `arrow` forward; a bracket jumps to its close.
+        while arrow < close && !view.pair(arrow, b'=', b'>') {
+            if view.punct(arrow, b'(') || view.punct(arrow, b'[') || view.punct(arrow, b'{') {
+                let Some(inner) = view.closing(arrow) else { return };
+                arrow = inner;
+            }
+            arrow += 1;
+        }
+        if arrow >= close {
+            return;
+        }
+        let pattern_end = find_word(view, k, arrow, "if").unwrap_or(arrow);
+        each_binding(view, k, pattern_end, |b| report_if(view, sink, caps, b, ARM));
+        // The body: a block (then an optional `,`) or an expression to the top-level `,`.
+        let mut b = arrow + 2;
+        if view.punct(b, b'{') {
+            let Some(inner) = view.closing(b) else { return };
+            b = inner + 1;
+            if view.punct(b, b',') {
+                b += 1;
+            }
+        } else {
+            // Bounded: each turn moves `b` forward; a bracket jumps to its close.
+            while b < close && !view.punct(b, b',') {
+                if view.punct(b, b'(') || view.punct(b, b'[') || view.punct(b, b'{') {
+                    let Some(inner) = view.closing(b) else { return };
+                    b = inner;
+                }
+                b += 1;
+            }
+            b += 1;
+        }
+        k = b;
+    }
+}
+
+fn report_if(view: &View<'_>, sink: &mut Sink<'_, '_>, caps: &Names<'_>, at: usize, kind: u8) {
+    if caps.has(view.str_at(at)) {
+        sink.report(view.span(at, at), kind);
+    }
+}
+
+/// Each binding identifier of the pattern `from..to`: a lowercase identifier that is not a path
+/// segment, a field's name, a call or struct's head, a macro, or `mut`/`ref`/`box`/`_`.
+fn each_binding(view: &View<'_>, from: usize, to: usize, mut found: impl FnMut(usize)) {
+    for k in from..to {
+        let Some(word) = view.ident(k) else { continue };
+        let lower = word.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_');
+        let keyword = matches!(word, "mut" | "ref" | "box" | "_" | "true" | "false" | "in" | "if" | "let" | "self" | "crate" | "super");
+        let head = view.punct(k + 1, b'(') || view.punct(k + 1, b'{') || view.punct(k + 1, b'!') || view.colons(k + 1);
+        let segment = k > 0 && view.colons(k.wrapping_sub(2)) && view.touching(k - 1);
+        let field = view.punct(k + 1, b':') && !view.colons(k + 1);
+        if lower && !keyword && !head && !segment && !field {
+            found(k);
+        }
+    }
+}
+
+/// Each top-level comma-separated part of `from..to` (a parameter, a generic, a bound).
+fn each_part(view: &View<'_>, from: usize, to: usize, mut part: impl FnMut(usize, usize)) {
+    let mut start = from;
+    let mut k = from;
+    let mut angle = 0usize;
+    // Bounded: each turn moves `k` forward; a bracket jumps to its close.
+    while k < to {
+        if view.punct(k, b'<') {
+            angle += 1;
+        } else if view.punct(k, b'>') && !view.punct(k.wrapping_sub(1), b'-') {
+            angle = angle.saturating_sub(1);
+        } else if view.punct(k, b',') && angle == 0 {
+            if start < k {
+                part(start, k);
+            }
+            start = k + 1;
+        } else if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
+            match view.closing(k) {
+                Some(close) => k = close,
+                None => return,
+            }
+        }
+        k += 1;
+    }
+    if start < to {
+        part(start, to);
+    }
+}
+
+/// The first top-level single `:` of `from..to`.
+fn top_colon(view: &View<'_>, from: usize, to: usize) -> Option<usize> {
+    let mut k = from;
+    // Bounded: each turn moves `k` forward; a bracket jumps to its close.
+    while k < to {
+        if view.colons(k) {
+            k += 2;
+            continue;
+        }
+        if view.punct(k, b':') {
+            return Some(k);
+        }
+        if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
+            k = view.closing(k)?;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The type `from..to` names a capability type, or an allocator generic.
+fn capability_type(view: &View<'_>, from: usize, to: usize, generics: &Names<'_>) -> bool {
+    (from..to).any(|k| match view.ident(k) {
+        Some(word) => CAPABILITY_TYPES.contains(&word) || generics.has(word),
+        None => false,
+    })
+}
+
+/// The generics among `from..to` bounded by `Allocator` (`A: Allocator`, `A: Allocator + Copy`).
+fn allocator_bounds<'u>(view: &View<'u>, from: usize, to: usize, generics: &mut Names<'u>) {
+    each_part(view, from, to, |from, to| {
+        if let Some(colon) = top_colon(view, from, to)
+            && (colon + 1..to).any(|k| view.is_ident(k, "Allocator"))
+            && let Some(name) = view.ident(colon - 1)
+        {
+            generics.push(name);
+        }
+    });
+}
+
+/// The `>` that closes the `<` at `open`, `->` passed over.
+fn angle_close(view: &View<'_>, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut k = open;
+    // Bounded: each turn moves `k` forward, to the last token at most.
+    while k < view.len() {
+        if view.punct(k, b'<') {
+            depth += 1;
+        } else if view.punct(k, b'>') && !(k > 0 && view.punct(k - 1, b'-') && view.touching(k - 1)) {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(k);
+            }
+        } else if view.punct(k, b'(') || view.punct(k, b'[') {
+            k = view.closing(k)?;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The first `word` among `from..to` outside brackets.
+fn find_word(view: &View<'_>, from: usize, to: usize, word: &str) -> Option<usize> {
+    let mut k = from;
+    // Bounded: each turn moves `k` forward; a bracket jumps to its close.
+    while k < to {
+        if view.is_ident(k, word) {
+            return Some(k);
+        }
+        if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
+            k = view.closing(k)?;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The identifier an expression at `from` starts with, past `&`, `*` and `mut`.
+fn first_name<'u>(view: &View<'u>, from: usize, to: usize) -> Option<&'u str> {
+    let mut k = from;
+    // Bounded: each turn moves `k` forward, past one prefix token.
+    while k < to && (view.punct(k, b'&') || view.punct(k, b'*') || view.is_ident(k, "mut")) {
+        k += 1;
+    }
+    view.ident(k)
+}
+
+/// The initialiser at `from` ends (at its statement's `;`) in `.alloc()` or `.frame()`.
+fn ends_in_frame(view: &View<'_>, from: usize, to: usize) -> bool {
+    let Some(semi) = (from..to).find(|&k| view.punct(k, b';')) else { return false };
+    semi >= 4
+        && view.punct(semi - 1, b')')
+        && view.punct(semi - 2, b'(')
+        && (view.is_ident(semi - 3, "alloc") || view.is_ident(semi - 3, "frame"))
+        && view.punct(semi - 4, b'.')
+}
+
+/// A closure's parameter list opens at `at`: a `|` (not `||`, not `|=`) where an expression
+/// starts.
+fn closure_opens(view: &View<'_>, at: usize) -> bool {
+    if !view.punct(at, b'|') || view.pair(at, b'|', b'|') || view.pair(at, b'|', b'=') || at == 0 {
+        return false;
+    }
+    let before = at - 1;
+    view.punct(before, b'(')
+        || view.punct(before, b',')
+        || (view.punct(before, b'=') && !view.touching(before.wrapping_sub(1)))
+        || view.punct(before, b'{')
+        || view.punct(before, b';')
+        || view.pair(before.wrapping_sub(1), b'=', b'>')
+        || view.is_ident(before, "move")
+        || view.is_ident(before, "return")
+}
+
+/// The `|` that ends a closure's parameters starting at `from`.
+fn closure_close(view: &View<'_>, from: usize, to: usize) -> Option<usize> {
+    let mut k = from;
+    // Bounded: each turn moves `k` forward; a bracket jumps to its close.
+    while k < to {
+        if view.punct(k, b'|') {
+            return Some(k);
+        }
+        if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
+            k = view.closing(k)?;
+        }
+        k += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::rules::tests::{FILE, found, kinds, none};
+    use crate::{Rule, Scope, TestBits};
+
+    const R: Rule = Rule::CapabilityShadowed;
+
+    #[test]
+    fn the_bug_it_was_made_from() {
+        // cf139f903d: the allocator `a` hidden by a loop's `u8`.
+        let text = "fn feed(ops: &[(u8, u8, u8)], a: Alloc<'_>) { for &(kind, a, b) in ops { push(a, kind, b); } }";
+        assert_eq!(found(R, text, FILE), [("for", "a")]);
+        // The rejected control: the loop names it `pick` (the fix), nothing is found.
+        none(R, &["fn feed(ops: &[(u8, u8, u8)], a: Alloc<'_>) { for &(kind, pick, b) in ops { push(a, kind, pick, b); } }"]);
+        // Test code is read: `exempt: TestBits::NONE` (set ANY and this flips).
+        assert_eq!(found(R, text, Scope::file(TestBits::ATTR, false, false)).len(), 1);
+    }
+
+    #[test]
+    fn each_binding_form() {
+        assert_eq!(kinds(R, "fn f(cx: &Cx) { let cx = 3; }"), ["let"]);
+        assert_eq!(kinds(R, "fn f(out: &mut Out) { if let Some(out) = next() {} }"), ["let"]);
+        assert_eq!(kinds(R, "fn f(clock: &dyn Clock) { xs.iter().map(|clock| clock + 1); }"), ["closure"]);
+        assert_eq!(kinds(R, "fn f(rng: Rng, x: E) { match x { E::A(rng) => {} _ => {} } }"), ["arm"]);
+        assert_eq!(kinds(R, "fn f<A: Allocator>(alloc: A) { let (alloc, n) = pair(); }"), ["let"]);
+        assert_eq!(kinds(R, "fn f<A>(alloc: A) where A: Allocator + Copy { for alloc in 0..3 {} }"), ["for"]);
+        // A `let` made by `.frame()` is a capability for the rest of the body.
+        assert_eq!(kinds(R, "fn f(heap: &Heap) { let scratch = heap.frame(); let scratch = 1; }"), ["let"]);
+    }
+
+    #[test]
+    fn accepted_controls() {
+        none(R, &[
+            // Made from the capability itself (`init_head` in `let_binding`: drop that check
+            // and the first two flip).
+            "fn f(alloc: Alloc<'_>) { let alloc = alloc.frame(); }",
+            "fn f(cx: &mut Cx) { let cx = &*cx; }",
+            // Not a capability: no capability type, no allocator bound.
+            "fn f(a: u8, ops: &[u8]) { for a in ops {} }",
+            "fn f<A: Copy>(alloc: A) { let alloc = 1; }",
+            // A field's name, a path's segment, a variant are not bindings.
+            "fn f(out: &mut Out) { let S { out: o } = s(); let x = out::thing(); }",
+            // `||` is no closure's parameter list; `a | b` is an operator.
+            "fn f(out: &mut Out, a: u8) { let k = || 1; let m = a | out_bits(); }",
+            // `self` is no parameter a body can rebind by name.
+            "fn f(&self, n: u8) { let n = 2; }",
+        ]);
+    }
+}

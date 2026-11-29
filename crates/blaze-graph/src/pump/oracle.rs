@@ -1,13 +1,8 @@
 //! The table ([`super::Flights`]) against the design it replaced ([`super::sharded::Sharded`]):
 //! the same steps by the same tasks give the same answers. And the microbench of the two.
 
-use std::{
-    cell::Cell,
-    io::Write as _,
-    panic::AssertUnwindSafe,
-    thread::Scope,
-    time::{Duration, Instant},
-};
+use core::{cell::Cell, panic::AssertUnwindSafe, time::Duration};
+use std::{io::Write as _, thread::Scope, time::Instant};
 
 use blaze_core::chan::{Receiver, Sender, unbounded};
 use blaze_sim::{Config, Tape};
@@ -595,10 +590,10 @@ impl Watch {
     }
 
     /// Where the case is now, for the message if it hangs here.
-    fn at(&self, now: std::fmt::Arguments<'_>) {
+    fn at(&self, now: core::fmt::Arguments<'_>) {
         let mut at = PLACE.lock();
         at.clear();
-        _ = std::fmt::Write::write_fmt(&mut *at, now);
+        _ = core::fmt::Write::write_fmt(&mut *at, now);
     }
 
     fn end(mut self) {
@@ -657,7 +652,7 @@ fn apply(
     actor: usize,
     todo: Do,
     watch: &Watch,
-    when: std::fmt::Arguments<'_>,
+    when: core::fmt::Arguments<'_>,
 ) {
     let retry = match todo {
         Do::Ask(..) => expect.retry_waits_for(actor),

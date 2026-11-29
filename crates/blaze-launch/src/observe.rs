@@ -48,10 +48,7 @@ use blaze_own::Vec;
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
 use crate::Slot;
-
-/// The driver's list of stores: `alloc`'s vector in the allocator the driver names (the
-/// drivers' type until the vector seam moves them to blaze-own's; D170).
-type Out<B> = alloc::vec::Vec<ObserveWrite, B>;
+use crate::sink::Items;
 
 /// A kind of stub a slot's word can point at. The bytes of each are the driver's
 /// (`blaze-launch-rt`'s `observe`); the core knows only that a slot shows one.
@@ -245,7 +242,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     }
 
     /// Emits the body-word and (if plain/lazy) slot-word stores to make `slot` execute `body`.
-    fn switch_active<B: Allocator>(&mut self, slot: Slot, body: Addr, out: &mut Out<B>) {
+    fn switch_active<O: Items<ObserveWrite>>(&mut self, slot: Slot, body: Addr, out: &mut O) {
         let plant = self.plant;
         let func = &mut self.funcs[slot.0 as usize];
         func.active = Some(body);
@@ -267,7 +264,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     /// stub of the slot reaches the new body; moves the slot word to it only when the slot is
     /// plain, so a slot under observation keeps its stub (which reads the new body word).
     /// Also clears any superseded optimized body for `slot`.
-    pub fn publish<B: Allocator>(&mut self, slot: Slot, body: Addr, out: &mut Out<B>) {
+    pub fn publish<O: Items<ObserveWrite>>(&mut self, slot: Slot, body: Addr, out: &mut O) {
         self.ensure_slots(slot.0.saturating_add(1));
         {
             let func = &mut self.funcs[slot.0 as usize];
@@ -287,12 +284,12 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     /// If any callee in `inlined_callees` is currently observed, `slot` records the optimized
     /// body and its `deopt_refs` count but stays on its `fast` body until all those callees
     /// become plain.
-    pub fn publish_optimized<B: Allocator>(
+    pub fn publish_optimized<O: Items<ObserveWrite>>(
         &mut self,
         slot: Slot,
         body: Addr,
         inlined_callees: &[Slot],
-        out: &mut Out<B>,
+        out: &mut O,
     ) {
         self.ensure_slots(slot.0.saturating_add(1));
         if self.funcs[slot.0 as usize].fast.is_none() {
@@ -354,12 +351,12 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     /// call resolves): the stub would read an unset body word. Stores each slot's body word
     /// before its slot word, and retreats any optimized caller that inlined a newly-observed
     /// slot back to its fast body.
-    pub fn observe<B: Allocator>(
+    pub fn observe<O: Items<ObserveWrite>>(
         &mut self,
         slots: &[Slot],
         kind: Kind,
         mut at: impl FnMut(Slot) -> Addr,
-        out: &mut Out<B>,
+        out: &mut O,
     ) {
         let skip_deopt = self.plant.has(ObservePlant::SkipDeoptOnObserve);
         for &slot in slots {
@@ -407,7 +404,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     /// Takes the stub out of each of `slots`: stores the plain body address back in the slot
     /// word, and re-promotes any deoptimized caller whose inlined callees are now all plain.
     /// A slot with no body, or already plain, is left alone.
-    pub fn plain<B: Allocator>(&mut self, slots: &[Slot], out: &mut Out<B>) {
+    pub fn plain<O: Items<ObserveWrite>>(&mut self, slots: &[Slot], out: &mut O) {
         for &slot in slots {
             let idx = slot.0 as usize;
             if idx >= self.funcs.len() {

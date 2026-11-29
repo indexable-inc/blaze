@@ -39,7 +39,7 @@ fn func(name: &str) -> Target {
 
 /// A sealed, encoded record of `code` with sites `(at, kind, target)` and calls of C names.
 fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut r = CodeRecord::new_in(alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -69,7 +69,7 @@ fn tiny() -> (AVec<'static, u8>, AVec<'static, u8>) {
 }
 
 fn program<'r>(functions: &'r [Function<'r>], data: &'r [Data<'r>], profile: Option<Profile<'r>>) -> ProgramIn<'r> {
-    ProgramIn { name: "tiny", functions, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile, natives: None, exports: &[], inits: &[], symbol_names: &[], producer: None }
+    ProgramIn { name: "tiny", functions, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[], producer: None }
 }
 
 fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [Function<'r>; 2] {
@@ -80,8 +80,8 @@ fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [Function<'r>; 2] {
 }
 
 fn exported(program: &ProgramIn<'_>, platform: Platform) -> AVec<'static, u8> {
-    let mut out = Vec::new_in(Alloc::global());
-    export(program, platform, &mut out, Alloc::global()).unwrap();
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    export(program, platform, &mut out, blaze_own::testing::heap().alloc()).unwrap();
     out
 }
 
@@ -91,7 +91,7 @@ fn calls_in_reach_are_direct() {
     let (main, second) = tiny();
     let fs = functions(&main, &second);
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
-    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
     let (m, s) = (home("main"), home("second"));
     assert_eq!(laid.entry, m);
@@ -122,9 +122,9 @@ fn macho_is_deterministic_and_valid() {
     let facts = check::macho(&one).unwrap();
     assert_eq!((facts.binds, facts.rebases), (1, 0));
     assert_eq!(facts.entry % 16, 0);
-    let mut out = Vec::new_in(Alloc::global());
-    let summary = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
-    let mut report = blaze_own::String::new_in(Alloc::global());
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    let summary = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+    let mut report = blaze_own::String::new_in(blaze_own::testing::heap().alloc());
     summary.report(&mut report).unwrap();
     let first = report.lines().next().unwrap();
     assert_eq!(first, "exported at the fast tier: 2 functions; the optimized tier is not built yet");
@@ -189,8 +189,8 @@ fn signing_before_the_last_fixup_is_caught() {
 fn a_call_out_of_reach_is_refused() {
     let (main, _) = tiny();
     let fs = [Function { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Tier::Fast }];
-    let mut out = Vec::new_in(Alloc::global());
-    let Err(error) = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, Alloc::global()) else {
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    let Err(error) = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()) else {
         panic!("a call of a function not given was exported");
     };
     assert_eq!(error, ExportError::OutOfReach { from: sym("main"), target: func("second") });
@@ -211,7 +211,7 @@ fn equal_records_are_placed_once() {
         Member { symbol: sym("f"), record: CodeView::read(&a).unwrap(), tier: Some(Tier::Fast) },
         Member { symbol: sym("g"), record: CodeView::read(&a).unwrap(), tier: Some(Tier::Fast) },
     ];
-    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let home = |name: &str| *laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap();
     assert_eq!(home("f").at, home("g").at);
     assert_eq!(laid.placed.iter().filter(|p| p.folded).count(), 1);
@@ -226,11 +226,11 @@ fn the_profile_orders_and_is_in_the_identity() {
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
     let hot = [sym("second")];
     let profile = Profile { digest: [7; 32], hot: &hot };
-    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     assert_eq!(laid.placed[0].symbol, sym("second"));
-    let mut out = Vec::new_in(Alloc::global());
-    let with = export(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
-    let without = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    let with = export(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+    let without = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
     assert_ne!(with.identity, without.identity);
     assert_eq!(with.profile, Some([7; 32]));
     println!("profile: second placed first; the identity moves with the profile's digest");
@@ -251,7 +251,7 @@ fn statics_and_vtables_are_placed_and_fixed() {
         Data { target: vt, bytes: &table, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
     ];
     let members = [Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) }];
-    let laid = lay_out(&members, &data, sym("main"), None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &data, sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let m = laid.entry;
     let x = |pc: u64| read32(&laid.text, pc - laid.text_at);
     let to = adrp_add_target(x(m), x(m + 4), m).unwrap();
@@ -383,6 +383,7 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
         producer: None,
     };
@@ -439,6 +440,7 @@ fn rust_tls_refusals_are_named() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
         producer: None,
     };
@@ -735,6 +737,7 @@ fn elf_native_merge_full_end_to_end() {
         natives: Some(&img),
         exports: &c_exports,
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
         producer: None,
     };
@@ -982,6 +985,7 @@ fn elf_native_merge_coexists_with_rust_tls() {
         natives: Some(&img_unaligned),
         exports: &c_exports,
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
         producer: None,
     };
@@ -1104,11 +1108,11 @@ fn macho_emits_local_n_sect_function_symbols() {
         };
         let indirect_off = usize::try_from(dysym[12]).unwrap();
         let indirect_n = usize::try_from(dysym[13]).unwrap();
-        let mut indirect = Vec::with_capacity_in(indirect_n, Alloc::global());
+        let mut indirect = Vec::with_capacity_in(indirect_n, blaze_own::testing::heap().alloc());
         for k in 0..indirect_n {
             indirect.push(u32_at(indirect_off + 4 * k));
         }
-        let mut entries = Vec::with_capacity_in(nsyms, Alloc::global());
+        let mut entries = Vec::with_capacity_in(nsyms, blaze_own::testing::heap().alloc());
         for i in 0..nsyms {
             entries.push(nlist(i));
         }
@@ -1123,7 +1127,7 @@ fn macho_emits_local_n_sect_function_symbols() {
     assert_eq!((facts.binds, facts.rebases), (1, 0));
 
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
-    let laid = lay_out(&members, &[], main_sym, None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], main_sym, None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let main_placed = laid.placed.iter().find(|p| p.symbol == main_sym).unwrap();
     let second_placed = laid.placed.iter().find(|p| p.symbol == second_sym).unwrap();
     let fn_off = main_placed.at - laid.text_at;
@@ -1197,7 +1201,7 @@ fn macho_emits_local_n_sect_function_symbols() {
 ///    and across Code + Data references!
 #[test]
 fn extern_weak_elf_macho_and_strong_overrides_weak() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let make_load_rec = |strong: &[&str], weak: &[&str]| -> AVec<'static, u8> {
         let mut r = CodeRecord::new_in(alloc);
         let mut at = 0u32;
@@ -1472,7 +1476,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
 
 #[test]
 fn unused_strong_outside_target_does_not_override_weak_import() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     // Build a record with a USED `WeakOutside("opt_sym")` load site and an UNUSED strong
     // `Outside("opt_sym")` target retained in the target table by `CodeRecord::seal`.
     let make_rec = |use_strong: bool| {
@@ -1533,7 +1537,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
 
 #[test]
 fn macho_refuses_out_of_range_chained_import_index() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let (main, second) = tiny();
     let members = [
         Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) },
@@ -1733,7 +1737,7 @@ fn make_synthetic_export_records(
 
 #[test]
 fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     // 400 functions × ~12 KiB (~4.8 MiB text) crosses multiple 2 MiB parallel reloc partitions,
     // parallel BLAKE3 fold chunks, parallel Mach-O/ELF __text writes, and >1,200 4 KiB sign pages!
     let (records, owned_names) = make_synthetic_export_records(400, 3000, alloc);
@@ -1761,6 +1765,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &sym_names,
         producer: None,
     };
@@ -1806,7 +1811,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
 #[test]
 #[ignore]
 fn export_par_scaling_benchmark() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     // 8,000 functions × ~8 KiB = ~64 MiB Mach-O binary (~16,400 4 KiB sign pages, 32 reloc splits).
     let num_fns = 8_000usize;
     let (records, owned_names) = make_synthetic_export_records(num_fns, 2040, alloc);
@@ -1834,6 +1839,7 @@ fn export_par_scaling_benchmark() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &sym_names,
         producer: None,
     };
@@ -1985,6 +1991,7 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         natives: None,
         exports: &[],
         inits: &inits_a,
+        bootstrap_init: None,
         symbol_names: &[],
         producer: None,
     };
@@ -2043,6 +2050,90 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         export(&ProgramIn { data: &bad_zero, inits: &bad_zero_init, ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
         Err(ExportError::InitBadDatum { symbol, .. }) if symbol == sym("BAD_ZERO")
     ));
+    assert_eq!(
+        export(&ProgramIn { bootstrap_init: Some(sym("NO_SUCH_BOOTSTRAP")), ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
+        Err(ExportError::BootstrapInitNotPlaced { symbol: sym("NO_SUCH_BOOTSTRAP") })
+    );
+}
+
+/// A standalone Linux AArch64 ELF exported with NO native image still declares both
+/// `DT_NEEDED libc.so.6` and `DT_NEEDED libm.so.6` so Rust `f64`/`f32` math calls (`log2`, etc.)
+/// bind at load time without requiring an explicit `-lm` native library.
+#[test]
+fn elf_without_native_image_needs_libc_and_libm() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let main_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "log2")]);
+    let fs = [Function { symbol: sym("main"), record: CodeView::read(&main_rec).expect("view"), tier: Tier::Fast }];
+    let prog = ProgramIn {
+        name: "elf-libm",
+        functions: &fs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let mut out = Vec::new_in(alloc);
+    export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("export Linux ELF");
+    let facts = check::elf(&out).expect("check::elf");
+    assert_eq!(facts.needed, 2, "DT_NEEDED: libc.so.6 and libm.so.6");
+
+    let u16_at = |at: usize| u16::from_le_bytes(out[at..at + 2].try_into().expect("u16"));
+    let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().expect("u32"));
+    let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().expect("u64"));
+    let phoff = usize::try_from(u64_at(32)).expect("phoff");
+    let phnum = usize::from(u16_at(56));
+    let mut loads: AVec<'_, (u64, u64, u64)> = Vec::new_in(alloc);
+    let mut dyn_ph = None;
+    for k in 0..phnum {
+        let p = phoff + 56 * k;
+        let kind = u32_at(p);
+        let off = u64_at(p + 8);
+        let va = u64_at(p + 16);
+        let filesz = u64_at(p + 32);
+        match kind {
+            1 => loads.push((off, va, filesz)),
+            2 => dyn_ph = Some((usize::try_from(off).expect("dyn off"), usize::try_from(filesz).expect("dyn len"))),
+            _ => {}
+        }
+    }
+    let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
+    let mut strtab_va = None;
+    let mut needed_offs: AVec<'_, usize> = Vec::new_in(alloc);
+    let mut off = 0usize;
+    while off + 16 <= dyn_len {
+        let tag = u64_at(dyn_off + off);
+        let val = u64_at(dyn_off + off + 8);
+        match tag {
+            0 => break,
+            1 => needed_offs.push(usize::try_from(val).expect("needed off")),
+            5 => strtab_va = Some(val),
+            _ => {}
+        }
+        off += 16;
+    }
+    let strtab_va = strtab_va.expect("DT_STRTAB");
+    let strtab_off = loads
+        .iter()
+        .find_map(|&(p_off, p_va, p_filesz)| {
+            (strtab_va >= p_va && strtab_va < p_va + p_filesz)
+                .then(|| usize::try_from(p_off + (strtab_va - p_va)).expect("strtab off"))
+        })
+        .expect("DT_STRTAB in PT_LOAD");
+    let mut needed_names: AVec<'_, &[u8]> = Vec::new_in(alloc);
+    for &name_off in needed_offs.iter() {
+        let start = strtab_off + name_off;
+        let len = out[start..].iter().position(|&b| b == 0).expect("NUL");
+        needed_names.push(&out[start..start + len]);
+    }
+    assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..]]);
 }
 
 /// Walks a Mach-O `LC_DYLD_EXPORTS_TRIE` blob to look up `name` -> `(flags, address)`.
@@ -2184,6 +2275,7 @@ fn export_dylib_macos_and_linux_exports_func_and_static() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
         producer: Some(custom_producer),
     };
@@ -2521,90 +2613,11 @@ fn producer_stamp_roundtrips_for_macho_and_elf_executables() {
     assert_eq!(read_producer(b"not a binary"), None);
 }
 
-/// A standalone Linux AArch64 ELF exported with NO native image still declares both
-/// `DT_NEEDED libc.so.6` and `DT_NEEDED libm.so.6` so Rust `f64`/`f32` math calls (`log2`, etc.)
-/// bind at load time without requiring an explicit `-lm` native library.
-#[test]
-fn elf_without_native_image_needs_libc_and_libm() {
-    let alloc = blaze_own::testing::heap().alloc();
-    let main_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "log2")]);
-    let fs = [Function { symbol: sym("main"), record: CodeView::read(&main_rec).expect("view"), tier: Tier::Fast }];
-    let prog = ProgramIn {
-        name: "elf-libm",
-        functions: &fs,
-        data: &[],
-        entry: Entry::CMain { main: sym("main") },
-        panic: Panic::Abort,
-        personality: None,
-        tls: None,
-        profile: None,
-        natives: None,
-        exports: &[],
-        inits: &[],
-        symbol_names: &[],
-        producer: None,
-    };
-    let mut out = Vec::new_in(alloc);
-    export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("export Linux ELF");
-    let facts = check::elf(&out).expect("check::elf");
-    assert_eq!(facts.needed, 2, "DT_NEEDED: libc.so.6 and libm.so.6");
-
-    let u16_at = |at: usize| u16::from_le_bytes(out[at..at + 2].try_into().expect("u16"));
-    let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().expect("u32"));
-    let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().expect("u64"));
-    let phoff = usize::try_from(u64_at(32)).expect("phoff");
-    let phnum = usize::from(u16_at(56));
-    let mut loads: AVec<'_, (u64, u64, u64)> = Vec::new_in(alloc);
-    let mut dyn_ph = None;
-    for k in 0..phnum {
-        let p = phoff + 56 * k;
-        let kind = u32_at(p);
-        let off = u64_at(p + 8);
-        let va = u64_at(p + 16);
-        let filesz = u64_at(p + 32);
-        match kind {
-            1 => loads.push((off, va, filesz)),
-            2 => dyn_ph = Some((usize::try_from(off).expect("dyn off"), usize::try_from(filesz).expect("dyn len"))),
-            _ => {}
-        }
-    }
-    let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
-    let mut strtab_va = None;
-    let mut needed_offs: AVec<'_, usize> = Vec::new_in(alloc);
-    let mut off = 0usize;
-    while off + 16 <= dyn_len {
-        let tag = u64_at(dyn_off + off);
-        let val = u64_at(dyn_off + off + 8);
-        match tag {
-            0 => break,
-            1 => needed_offs.push(usize::try_from(val).expect("needed off")),
-            5 => strtab_va = Some(val),
-            _ => {}
-        }
-        off += 16;
-    }
-    let strtab_va = strtab_va.expect("DT_STRTAB");
-    let strtab_off = loads
-        .iter()
-        .find_map(|&(p_off, p_va, p_filesz)| {
-            (strtab_va >= p_va && strtab_va < p_va + p_filesz)
-                .then(|| usize::try_from(p_off + (strtab_va - p_va)).expect("strtab off"))
-        })
-        .expect("DT_STRTAB in PT_LOAD");
-    let mut needed_names: AVec<'_, &[u8]> = Vec::new_in(alloc);
-    for &name_off in needed_offs.iter() {
-        let start = strtab_off + name_off;
-        let len = out[start..].iter().position(|&b| b == 0).expect("NUL");
-        needed_names.push(&out[start..start + len]);
-    }
-    assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..]]);
-}
-
 #[test]
 fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
     use crate::{SLOT_TABLE_MAGIC, SlotTable, SlotTableCodecError, export_with_slots};
 
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let ro_sym = sym("slot_codec_ro");
     let ro_bytes = [0x11u8; 32];
     let data_items = [Data {
@@ -2641,6 +2654,7 @@ fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &sym_names,
         producer: None,
     };
@@ -2799,7 +2813,7 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
         out
     }
 
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let main_sym = sym("delta_live_main");
     let callee_sym = sym("delta_live_callee");
     let folded_a = sym("delta_folded_a");
@@ -2874,6 +2888,7 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
         natives: None,
         exports: &[],
         inits: &[],
+        bootstrap_init: None,
         symbol_names: &[],
         producer: None,
     };

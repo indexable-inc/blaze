@@ -2,8 +2,8 @@
 //! perturbed and can be held back (typeck.md, "Proof"). The type context is the real one,
 //! `InferCtx`; the toy type context was deleted when blaze-ladder switched to it.
 
-use blaze_own::{Alloc, Vec};
-use std::alloc::Global;
+use blaze_own::Vec;
+use blaze_own::testing::TestHeap;
 
 use crate::error::CheckError;
 use crate::ids::{ItemKey, LangItem, List, Name, PathIdx, ScopeId};
@@ -25,13 +25,13 @@ pub(crate) enum FieldTy {
 
 /// One struct of the world: its fields' names and types.
 pub(crate) struct ToyStruct {
-    pub fields: Vec<(Name, FieldTy), Global>,
+    pub fields: Vec<(Name, FieldTy), TestHeap>,
 }
 
 /// One answer table per question, owned.
 struct Owned {
-    nodes: Vec<PNode, Global>,
-    lists: Vec<PTy, Global>,
+    nodes: Vec<PNode, TestHeap>,
+    lists: Vec<PTy, TestHeap>,
 }
 
 impl Owned {
@@ -41,8 +41,8 @@ impl Owned {
 }
 
 struct AdtAnswer {
-    variants: Vec<Variant, Global>,
-    fields: Vec<Field, Global>,
+    variants: Vec<Variant, TestHeap>,
+    fields: Vec<Field, TestHeap>,
     types: Owned,
 }
 
@@ -50,15 +50,15 @@ struct AdtAnswer {
 /// the questions it holds back.
 pub(crate) struct ToyWorld {
     pub owner: ItemKey,
-    sig_inputs: Vec<PTy, Global>,
+    sig_inputs: Vec<PTy, TestHeap>,
     sig_output: PTy,
     sig_types: Owned,
-    adts: Vec<(ItemKey, AdtAnswer), Global>,
+    adts: Vec<(ItemKey, AdtAnswer), TestHeap>,
     /// The opaques this world reveals, each with its hidden type (node 0 of its own table);
     /// every other opaque is seen as itself (`opaque_hidden` answers `None`).
-    revealed: Vec<(ItemKey, Owned), Global>,
+    revealed: Vec<(ItemKey, Owned), TestHeap>,
     /// Questions answered `Missing`.
-    pub missing: Vec<Question, Global>,
+    pub missing: Vec<Question, TestHeap>,
 }
 
 /// The key of struct `i`.
@@ -68,9 +68,9 @@ pub(crate) fn struct_key(i: u32) -> ItemKey {
 
 fn to_owned(t: PortableTys<'_>) -> Owned {
     let v = t.view();
-    let mut nodes = Vec::with_capacity_in(v.len(), Global);
+    let mut nodes = Vec::with_capacity_in(v.len(), TestHeap);
     nodes.extend(v.nodes().copied());
-    let mut lists = Vec::with_capacity_in(v.lists_len(), Global);
+    let mut lists = Vec::with_capacity_in(v.lists_len(), TestHeap);
     lists.extend(v.lists());
     Owned { nodes, lists }
 }
@@ -87,20 +87,20 @@ fn field_pty(t: &mut PortableTys<'_>, f: FieldTy) -> Result<PTy, CheckError> {
 impl ToyWorld {
     /// A world whose owner takes one parameter of each type in `params` and returns `output`.
     pub(crate) fn new(structs: &[ToyStruct], params: &[FieldTy], output: FieldTy) -> Result<ToyWorld, CheckError> {
-        let mut sig = PortableTys::new_in(Alloc::global());
-        let mut sig_inputs = Vec::new_in(Global);
+        let mut sig = PortableTys::new_in(blaze_own::testing::heap().alloc());
+        let mut sig_inputs = Vec::new_in(TestHeap);
         for &p in params {
             sig_inputs.push(field_pty(&mut sig, p)?);
         }
         let sig_output = field_pty(&mut sig, output)?;
-        let mut adts = Vec::new_in(Global);
+        let mut adts = Vec::new_in(TestHeap);
         for (i, s) in structs.iter().enumerate() {
-            let mut t = PortableTys::new_in(Alloc::global());
-            let mut fields = Vec::new_in(Global);
+            let mut t = PortableTys::new_in(blaze_own::testing::heap().alloc());
+            let mut fields = Vec::new_in(TestHeap);
             for &(name, f) in s.fields.iter() {
                 fields.push(Field { name, ty: field_pty(&mut t, f)? });
             }
-            let mut variants = Vec::new_in(Global);
+            let mut variants = Vec::new_in(TestHeap);
             variants.push(Variant {
                 key: struct_key(i as u32),
                 name: Name(i as u64),
@@ -115,8 +115,8 @@ impl ToyWorld {
             sig_output,
             sig_types: to_owned(sig),
             adts,
-            revealed: Vec::new_in(Global),
-            missing: Vec::new_in(Global),
+            revealed: Vec::new_in(TestHeap),
+            missing: Vec::new_in(TestHeap),
         })
     }
 

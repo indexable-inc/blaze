@@ -5832,11 +5832,7 @@ fn find_flame<'a>(node: &'a FlameNode, name: &str) -> Option<&'a FlameNode> {
 }
 
 fn hash_flame_color(name: &str) -> col::Rgba {
-    let mut h: u32 = 2166136261;
-    for b in name.as_bytes() {
-        h ^= *b as u32;
-        h = h.wrapping_mul(16777619);
-    }
+    let h = blaze_hash::fnv1a_32(name.as_bytes());
     const PALETTE: [col::Rgba; 6] = [
         [0.165, 0.435, 0.722, 0.92],
         [0.106, 0.541, 0.392, 0.92],

@@ -19,7 +19,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, copy_remapped, each, filled},
+    dce::{Item, NONE, copy_remapped, each, filled, for_each_use},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -457,10 +457,8 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                         if inst == bi {
                             continue;
                         }
-                        each(view, inst, |item| {
-                            if let Item::Value(v) = item
-                                && v == p_inst
-                            {
+                        for_each_use(view, inst, |v| {
+                            if v == p_inst {
                                 other_use = true;
                             }
                         });
@@ -528,21 +526,21 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                 continue;
             }
             for inst in view.block(Block(b_u32)) {
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        let vi = to_idx(v);
-                        if is_loop_blk(at(&inst_block, vi)) && !(vi >= h_params.start && vi < h_params.end) {
-                            if can_promote_exit
-                                && b_u32 >= exit_blk_id
-                                && let Some(ridx) = reductions.iter().position(|r| r.update_inst == v)
-                            {
-                                if promoted_exits.scan_for(&ridx).is_none() {
-                                    promoted_exits.push(ridx);
-                                }
-                                return;
+                // Every use, a `jump`'s or `br`'s block arguments included: a loop value passed
+                // on an edge out of a block past the loop escapes as surely as an operand does.
+                for_each_use(view, inst, |v| {
+                    let vi = to_idx(v);
+                    if is_loop_blk(at(&inst_block, vi)) && !(vi >= h_params.start && vi < h_params.end) {
+                        if can_promote_exit
+                            && b_u32 >= exit_blk_id
+                            && let Some(ridx) = reductions.iter().position(|r| r.update_inst == v)
+                        {
+                            if promoted_exits.scan_for(&ridx).is_none() {
+                                promoted_exits.push(ridx);
                             }
-                            bad_escape = true;
+                            return;
                         }
+                        bad_escape = true;
                     }
                 });
             }
@@ -570,12 +568,9 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
         let mut is_unit_addr_helper = filled(len, false, &alloc);
         let mut use_cnt = filled(len, 0u32, &alloc);
         for inst in body_start..body_end {
-            each(view, inst, |item| {
-                if let Item::Value(v) = item {
-                    let vi = to_idx(v);
-                    if let Some(slot) = use_cnt.get_mut(vi) {
-                        *slot = slot.saturating_add(1);
-                    }
+            for_each_use(view, inst, |v| {
+                if let Some(slot) = use_cnt.get_mut(to_idx(v)) {
+                    *slot = slot.saturating_add(1);
                 }
             });
         }
@@ -686,10 +681,8 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                         if at(&is_unit_load_or_addr, u_inst) || u_inst == iv_next_idx || u_inst == ci {
                             continue;
                         }
-                        each(view, u_inst, |item| {
-                            if let Item::Value(v) = item
-                                && to_idx(v) == inst
-                            {
+                        for_each_use(view, u_inst, |v| {
+                            if to_idx(v) == inst {
                                 any_kept_use = true;
                             }
                         });
@@ -709,10 +702,8 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
             }
             // Also make sure no replicated instruction depends on `iv_next_inst` directly!
             let mut uses_iv_next = false;
-            each(view, inst, |item| {
-                if let Item::Value(v) = item
-                    && v == iv_next_inst
-                {
+            for_each_use(view, inst, |v| {
+                if v == iv_next_inst {
                     uses_iv_next = true;
                 }
             });
@@ -899,10 +890,8 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             let mut needs_iv_u = plan.reductions.iter().any(|r| r.kind != RedKind::Serial && r.elem_val == plan.iv_inst);
             if !needs_iv_u {
                 for &bi in &plan.body_insts {
-                    each(&view, to_idx(bi), |item| {
-                        if let Item::Value(v) = item
-                            && v == plan.iv_inst
-                        {
+                    for_each_use(&view, to_idx(bi), |v| {
+                        if v == plan.iv_inst {
                             needs_iv_u = true;
                         }
                     });
@@ -1365,10 +1354,148 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
     })
 }
 
+/// Why [`rotate_loops`] left a loop as it was: the pass's own legality check (a shape the
+/// rewrite does not take), never a fallback. Counted per reason in [`RotateDeclines`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotRotated {
+    /// The header is not a `Normal` block (a landing pad, a cold block).
+    HeaderKind,
+    /// The header branches to itself (already a one-block bottom-tested loop).
+    SelfLoop,
+    /// Not exactly one block laid out before the header enters it.
+    NotOnePreheader,
+    /// More than four back edges (the most the rewrite copies the guard into).
+    TooManyLatches,
+    /// The header does not end in a `br`.
+    HeaderNotBr,
+    /// The preheader ends in neither a `jump` to the header nor a `br` with exactly one edge to it.
+    PreheaderEdge,
+    /// A back edge is not a `jump` to the header: a bottom-tested loop (rotated already, by
+    /// this pass or as built).
+    LatchNotJump,
+    /// The preheader is inside the loop (the loop is not single-entry).
+    PreheaderInLoop,
+    /// The header's `br` does not have one argument-free target in the loop and one outside.
+    HeaderTargets,
+    /// The body's first block has a predecessor besides the header, has parameters, or is
+    /// laid out before the header.
+    BodyEntry,
+    /// A loop block is laid out before the body's first block, or has a predecessor outside
+    /// the loop.
+    LoopShape,
+    /// The header does more than a guard of at most four pure operations, or reads a value
+    /// defined inside the loop.
+    HeaderNotPureGuard,
+    /// An argument on the edge into the header is laid out after that edge.
+    ArgsNotReady,
+    /// A value the header defines, other than its parameters, is used outside the header (the
+    /// rewrite has no copy of the header to define it).
+    HeaderValueEscapes,
+    /// A value defined in the loop is used outside the loop (operand or edge argument).
+    LoopValueEscapes,
+    /// A header parameter is used outside the loop in a block laid out before the exit.
+    HeaderParamBeforeExit,
+    /// The header's exit edge passes a value neither a header parameter nor defined before the
+    /// preheader's end.
+    ExitArgNotAvailable,
+    /// A header parameter is live past the loop, but the exit does not have the header as its
+    /// one predecessor, the loop has another exit, or the exit is laid out inside the loop: the
+    /// exit cannot take the parameter as a block parameter fed by the guard and every latch.
+    ExitNotDedicated,
+    /// A value is used at an instruction laid out before its definition (the rewrite copies
+    /// the function in one pass in layout order).
+    UseBeforeDefInLayout,
+}
+
+impl NotRotated {
+    /// How many reasons there are.
+    pub const COUNT: usize = 19;
+
+    /// Every reason, in declaration order (the index [`RotateDeclines`] counts at).
+    pub const ALL: [NotRotated; Self::COUNT] = [
+        NotRotated::HeaderKind,
+        NotRotated::SelfLoop,
+        NotRotated::NotOnePreheader,
+        NotRotated::TooManyLatches,
+        NotRotated::HeaderNotBr,
+        NotRotated::PreheaderEdge,
+        NotRotated::LatchNotJump,
+        NotRotated::PreheaderInLoop,
+        NotRotated::HeaderTargets,
+        NotRotated::BodyEntry,
+        NotRotated::LoopShape,
+        NotRotated::HeaderNotPureGuard,
+        NotRotated::ArgsNotReady,
+        NotRotated::HeaderValueEscapes,
+        NotRotated::LoopValueEscapes,
+        NotRotated::HeaderParamBeforeExit,
+        NotRotated::ExitArgNotAvailable,
+        NotRotated::ExitNotDedicated,
+        NotRotated::UseBeforeDefInLayout,
+    ];
+
+    /// The reason's place in [`NotRotated::ALL`].
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The reason's name, for a stats row.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NotRotated::HeaderKind => "header_kind",
+            NotRotated::SelfLoop => "self_loop",
+            NotRotated::NotOnePreheader => "not_one_preheader",
+            NotRotated::TooManyLatches => "too_many_latches",
+            NotRotated::HeaderNotBr => "header_not_br",
+            NotRotated::PreheaderEdge => "preheader_edge",
+            NotRotated::LatchNotJump => "latch_not_jump",
+            NotRotated::PreheaderInLoop => "preheader_in_loop",
+            NotRotated::HeaderTargets => "header_targets",
+            NotRotated::BodyEntry => "body_entry",
+            NotRotated::LoopShape => "loop_shape",
+            NotRotated::HeaderNotPureGuard => "header_not_pure_guard",
+            NotRotated::ArgsNotReady => "args_not_ready",
+            NotRotated::HeaderValueEscapes => "header_value_escapes",
+            NotRotated::LoopValueEscapes => "loop_value_escapes",
+            NotRotated::HeaderParamBeforeExit => "header_param_before_exit",
+            NotRotated::ExitArgNotAvailable => "exit_arg_not_available",
+            NotRotated::ExitNotDedicated => "exit_not_dedicated",
+            NotRotated::UseBeforeDefInLayout => "use_before_def_in_layout",
+        }
+    }
+}
+
+/// How many loops [`rotate_loops`] left unrotated, per [`NotRotated`] reason: the loops the
+/// last scan of a call found and declined (the scan that found nothing left to rotate).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct RotateDeclines {
+    counts: [u32; NotRotated::COUNT],
+}
+
+impl RotateDeclines {
+    /// The loops declined for `reason`.
+    pub const fn get(&self, reason: NotRotated) -> u32 {
+        self.counts[reason.index()]
+    }
+
+    /// Every loop declined, whatever the reason.
+    pub fn total(&self) -> u32 {
+        self.counts.iter().sum()
+    }
+
+    fn count(&mut self, reason: NotRotated) {
+        let slot = &mut self.counts[reason.index()];
+        *slot = slot.saturating_add(1);
+    }
+}
+
 /// Telemetry returned by [`rotate_loops`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct RotateStats {
     pub loops_rotated: u32,
+    /// The loops left as they were, per reason. Empty when the call stopped at its rotation
+    /// bound before a scan found nothing to rotate (the pipeline calls the pass again).
+    pub declined: RotateDeclines,
 }
 
 /// Output of [`rotate_loops`].
@@ -1387,36 +1514,116 @@ pub struct RotateOutput<A: Allocator> {
 /// Eliminates the unconditional back-edge `b header` on EVERY iteration (both inner and outer
 /// loops like `bsearch_batch`'s unswitched `h_q` & `h_bs`) and frees loop-header accumulators
 /// from exit-block liveness interference, unlocking zero-copy register coalescing!
+///
+/// Correct by construction, not by repair: a loop is rotated only in the one shape the rewrite
+/// takes (`plan_rotation` checks it up front; any other shape is declined with a
+/// [`NotRotated`] reason counted in [`RotateStats::declined`]). Every value live across the
+/// exit is either defined before the preheader's end (it dominates the guard and every latch)
+/// or a header parameter, which becomes a new parameter of a dedicated exit fed from the guard
+/// and from every latch (LCSSA form); the use scan sees every use, block arguments included
+/// (`dce::for_each_use`).
 pub fn rotate_loops<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<RotateOutput<A>, SimplifyError> {
     let mut cur = view.to_func_in(alloc);
     let mut total_rotated = 0u32;
+    let mut declined = RotateDeclines::default();
     const MAX_ROTATIONS: usize = 16;
     for _ in 0..MAX_ROTATIONS {
-        let Some(next) = rotate_one_loop(cur.view(), alloc)? else {
-            break;
-        };
-        cur = next;
-        total_rotated += 1;
+        match rotate_one_loop(cur.view(), alloc)? {
+            Scan::Rotated(next) => {
+                cur = next;
+                total_rotated += 1;
+            }
+            Scan::Done(last) => {
+                declined = last;
+                break;
+            }
+        }
     }
     Ok(RotateOutput {
         func: cur,
-        stats: RotateStats { loops_rotated: total_rotated },
+        stats: RotateStats { loops_rotated: total_rotated, declined },
     })
+}
+
+/// What one scan of [`rotate_one_loop`] did.
+enum Scan<A: Allocator> {
+    /// It rotated the first loop it could (layout order); the function after it.
+    Rotated(Func<A>),
+    /// It found no loop to rotate; the loops it declined, per reason.
+    Done(RotateDeclines),
+}
+
+/// Why [`plan_rotation`] made no plan for a block.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Refusal {
+    /// The block heads no loop (no back edge into it): nothing to count.
+    NotLoopHeader,
+    /// The block heads a loop the rewrite does not take.
+    Declined(NotRotated),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreEdge {
+    Jump,
+    BrThen,
+    BrElse,
+}
+
+/// A loop [`plan_rotation`] proved the rewrite takes, with where its pieces are.
+struct RotatePlan<A: Allocator> {
+    preheader: u32,
+    pre_edge: PreEdge,
+    header: u32,
+    body_entry: u32,
+    exit: u32,
+    body_on_then: bool,
+    cond_v: u32,
+    pre_args_at: usize,
+    latches: Vec<(u32, usize), A>,
+    exit_args_at: usize,
+    exit_argc: usize,
+    /// Header parameters live past the loop: each becomes a new parameter of `exit`, its
+    /// argument the initial value on the guard's edge and the next value on each latch's.
+    promoted_params: Vec<usize, A>,
 }
 
 fn rotate_one_loop<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
-) -> Result<Option<Func<A>>, SimplifyError> {
+) -> Result<Scan<A>, SimplifyError> {
+    let blocks = view.blocks();
+    let mut declines = RotateDeclines::default();
+    if blocks < 3 {
+        return Ok(Scan::Done(declines));
+    }
+    let cfg = rotate_cfg(view, alloc);
+    // Rotate the first loop (layout order) whose header is a pure guard; count the others.
+    for h in 1..blocks {
+        match plan_rotation(view, h, &cfg, alloc) {
+            Ok(plan) => return rewrite_rotation(view, &plan, alloc).map(Scan::Rotated),
+            Err(Refusal::NotLoopHeader) => {}
+            Err(Refusal::Declined(reason)) => declines.count(reason),
+        }
+    }
+    Ok(Scan::Done(declines))
+}
+
+/// What [`plan_rotation`] reads of the whole function, computed once per scan.
+struct RotateCfg<A: Allocator> {
+    /// Each block's predecessors, each once.
+    preds: Vec<Vec<u32, A>, A>,
+    /// Each instruction's block.
+    inst_block: Vec<u32, A>,
+    /// Every use is laid out after its definition (see [`NotRotated::UseBeforeDefInLayout`]).
+    layout_ok: bool,
+}
+
+fn rotate_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> RotateCfg<A> {
     let blocks = view.blocks();
     let len = view.len();
-    if blocks < 3 {
-        return Ok(None);
-    }
-
     let mut inst_block = filled(len, 0u32, &alloc);
     let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
     for _ in 0..blocks {
@@ -1440,362 +1647,359 @@ fn rotate_one_loop<A: Allocator + Copy>(
         });
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum PreEdge {
-        Jump,
-        BrThen,
-        BrElse,
+    // The rewrite copies the function once in layout order through a value map, so every use
+    // must come after its definition in layout; a function laid out otherwise has every loop
+    // declined (`reorder_blocks_rpo` runs before this pass, so this holds in the pipeline).
+    let mut layout_ok = true;
+    for inst in 0..len {
+        for_each_use(&view, inst, |v| {
+            if to_idx(v) >= inst {
+                layout_ok = false;
+            }
+        });
+        if !layout_ok {
+            break;
+        }
+    }
+    RotateCfg { preds, inst_block, layout_ok }
+}
+
+/// The plan for rotating the loop headed by block `h`, or why there is none. Every condition
+/// the rewrite ([`rewrite_rotation`]) relies on is checked here; it checks nothing again.
+fn plan_rotation<A: Allocator + Copy>(
+    view: View<'_>,
+    h: usize,
+    cfg: &RotateCfg<A>,
+    alloc: A,
+) -> Result<RotatePlan<A>, Refusal> {
+    use NotRotated as No;
+    let no = |reason: NotRotated| Err(Refusal::Declined(reason));
+    let preds: &[Vec<u32, A>] = &cfg.preds;
+    let inst_block: &[u32] = &cfg.inst_block;
+    let layout_ok = cfg.layout_ok;
+    let blocks = view.blocks();
+    let header = to_u32(h);
+    let Some(h_preds) = preds.get(h) else {
+        return Err(Refusal::NotLoopHeader);
+    };
+    let mut preheaders = 0usize;
+    let mut preheader = 0u32;
+    let mut has_self_loop = false;
+    let mut latch_blks: Vec<u32, A> = Vec::new_in(alloc);
+    for &p in h_preds {
+        if p < header {
+            preheaders += 1;
+            preheader = p;
+        } else if p > header {
+            latch_blks.push(p);
+        } else {
+            has_self_loop = true;
+        }
+    }
+    if latch_blks.is_empty() && !has_self_loop {
+        return Err(Refusal::NotLoopHeader);
+    }
+    if view.block_kind(Block(header)) != BlockKind::Normal {
+        return no(No::HeaderKind);
+    }
+    if has_self_loop {
+        return no(No::SelfLoop);
+    }
+    if preheaders != 1 {
+        return no(No::NotOnePreheader);
+    }
+    if latch_blks.len() > 4 {
+        return no(No::TooManyLatches);
+    }
+    if !layout_ok {
+        return no(No::UseBeforeDefInLayout);
     }
 
-    struct RotatePlan<A: Allocator> {
-        preheader: u32,
-        pre_edge: PreEdge,
-        header: u32,
-        body_entry: u32,
-        exit: u32,
-        body_on_then: bool,
-        cond_v: u32,
-        pre_args_at: usize,
-        latches: Vec<(u32, usize), A>,
-        exit_args_at: usize,
-        exit_argc: usize,
-        promoted_params: Vec<usize, A>,
+    let pre_term = view.terminator(Block(preheader));
+    let h_term = view.terminator(Block(header));
+    if view.op(h_term) != Op::Br {
+        return no(No::HeaderNotBr);
+    }
+    let h_params = view.params(Block(header));
+    let n_params = h_params.len();
+    let (pre_edge, pre_args_at) = match view.op(pre_term) {
+        Op::Jump => {
+            let pre_at = to_idx(at(view.data, pre_term));
+            if at(view.extra, pre_at) != header || to_idx(at(view.extra, pre_at + 1)) != n_params {
+                return no(No::PreheaderEdge);
+            }
+            (PreEdge::Jump, pre_at + 2)
+        }
+        Op::Br => {
+            let pidx = to_idx(at(view.data, pre_term));
+            let t_blk = at(view.extra, pidx + 1);
+            let t_argc = to_idx(at(view.extra, pidx + 2));
+            let e_at = pidx + 3 + t_argc;
+            let e_blk = at(view.extra, e_at);
+            let e_argc = to_idx(at(view.extra, e_at + 1));
+            if t_blk == header && e_blk != header && t_argc == n_params {
+                (PreEdge::BrThen, pidx + 3)
+            } else if e_blk == header && t_blk != header && e_argc == n_params {
+                (PreEdge::BrElse, e_at + 2)
+            } else {
+                return no(No::PreheaderEdge);
+            }
+        }
+        _ => return no(No::PreheaderEdge),
+    };
+
+    let mut latches: Vec<(u32, usize), A> = Vec::with_capacity_in(latch_blks.len(), alloc);
+    for &lb in &latch_blks {
+        let l_term = view.terminator(Block(lb));
+        if view.op(l_term) != Op::Jump {
+            return no(No::LatchNotJump);
+        }
+        let lat = to_idx(at(view.data, l_term));
+        if at(view.extra, lat) != header || to_idx(at(view.extra, lat + 1)) != n_params {
+            return no(No::LatchNotJump);
+        }
+        latches.push((lb, lat + 2));
     }
 
-    // Find any reducible natural loop whose header is a pure guard (`params` + pure `icmp`/`br`).
-    let mut found: Option<RotatePlan<A>> = None;
-    for h in 1..blocks {
-        let header = to_u32(h);
-        if view.block_kind(Block(header)) != BlockKind::Normal {
-            continue;
+    // The natural loop: backward reachability from the latches, stopping at `header`.
+    let mut in_loop = filled(blocks, false, &alloc);
+    set_at(&mut in_loop, h, true);
+    let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    for &(lb, _) in &latches {
+        let li = to_idx(lb);
+        if !at(&in_loop, li) {
+            set_at(&mut in_loop, li, true);
+            work.push(lb);
         }
-        let Some(h_preds) = preds.get(h) else {
-            continue;
-        };
-        let mut preheader: Option<u32> = None;
-        let mut multi_entry = false;
-        let mut has_self_loop = false;
-        let mut latch_blks: Vec<u32, A> = Vec::new_in(alloc);
-        for &p in h_preds {
-            if p < header {
-                if preheader.is_some() {
-                    multi_entry = true;
-                    break;
+    }
+    while let Some(cur) = work.pop() {
+        if let Some(cp) = preds.get(to_idx(cur)) {
+            for &p in cp {
+                let pi = to_idx(p);
+                if !at(&in_loop, pi) {
+                    set_at(&mut in_loop, pi, true);
+                    work.push(p);
                 }
-                preheader = Some(p);
-            } else if p > header {
-                latch_blks.push(p);
-            } else {
-                has_self_loop = true;
-                break;
             }
         }
-        let Some(preheader) = preheader else {
-            continue;
-        };
-        if multi_entry || has_self_loop || latch_blks.is_empty() || latch_blks.len() > 4 {
-            continue;
-        }
+    }
+    if at(&in_loop, to_idx(preheader)) {
+        return no(No::PreheaderInLoop);
+    }
 
-        let pre_term = view.terminator(Block(preheader));
-        let h_term = view.terminator(Block(header));
-        if view.op(h_term) != Op::Br {
-            continue;
-        }
-        let h_params = view.params(Block(header));
-        let n_params = h_params.len();
-        let (pre_edge, pre_args_at) = match view.op(pre_term) {
-            Op::Jump => {
-                let pre_at = to_idx(at(view.data, pre_term));
-                if at(view.extra, pre_at) != header || to_idx(at(view.extra, pre_at + 1)) != n_params {
-                    continue;
-                }
-                (PreEdge::Jump, pre_at + 2)
-            }
-            Op::Br => {
-                let pidx = to_idx(at(view.data, pre_term));
-                let t_blk = at(view.extra, pidx + 1);
-                let t_argc = to_idx(at(view.extra, pidx + 2));
-                let e_at = pidx + 3 + t_argc;
-                let e_blk = at(view.extra, e_at);
-                let e_argc = to_idx(at(view.extra, e_at + 1));
-                if t_blk == header && e_blk != header && t_argc == n_params {
-                    (PreEdge::BrThen, pidx + 3)
-                } else if e_blk == header && t_blk != header && e_argc == n_params {
-                    (PreEdge::BrElse, e_at + 2)
-                } else {
-                    continue;
-                }
-            }
-            _ => continue,
+    let hat = to_idx(at(view.data, h_term));
+    let cond_v = at(view.extra, hat);
+    let t_blk = at(view.extra, hat + 1);
+    let t_argc = to_idx(at(view.extra, hat + 2));
+    let e_at = hat + 3 + t_argc;
+    let e_blk = at(view.extra, e_at);
+    let e_argc = to_idx(at(view.extra, e_at + 1));
+    if t_blk == header || e_blk == header || t_blk == e_blk {
+        return no(No::HeaderTargets);
+    }
+
+    let (body_entry, exit, body_on_then, exit_args_at, exit_argc) =
+        if at(&in_loop, to_idx(t_blk)) && !at(&in_loop, to_idx(e_blk)) && t_argc == 0 {
+            (t_blk, e_blk, true, e_at + 2, e_argc)
+        } else if at(&in_loop, to_idx(e_blk)) && !at(&in_loop, to_idx(t_blk)) && e_argc == 0 {
+            (e_blk, t_blk, false, hat + 3, t_argc)
+        } else {
+            return no(No::HeaderTargets);
         };
 
-        let mut latches: Vec<(u32, usize), A> = Vec::with_capacity_in(latch_blks.len(), alloc);
-        let mut latches_ok = true;
-        for &lb in &latch_blks {
-            let l_term = view.terminator(Block(lb));
-            if view.op(l_term) != Op::Jump {
-                latches_ok = false;
-                break;
+    if body_entry < header
+        || preds.get(to_idx(body_entry)).map(Vec::as_slice) != Some(&[header])
+        || !view.params(Block(body_entry)).is_empty()
+    {
+        return no(No::BodyEntry);
+    }
+
+    // A reducible single-entry natural loop in layout order: every loop block but `header` is
+    // laid out at or after `body_entry` and has all its predecessors in the loop.
+    let mut max_loop_blk = header;
+    for b in 0..blocks {
+        if b != h && at(&in_loop, b) {
+            let bu = to_u32(b);
+            if bu < body_entry {
+                return no(No::LoopShape);
             }
-            let lat = to_idx(at(view.data, l_term));
-            if at(view.extra, lat) != header || to_idx(at(view.extra, lat + 1)) != n_params {
-                latches_ok = false;
-                break;
+            if bu > max_loop_blk {
+                max_loop_blk = bu;
             }
-            latches.push((lb, lat + 2));
+            if let Some(bp) = preds.get(b)
+                && bp.iter().any(|&p| !at(&in_loop, to_idx(p)))
+            {
+                return no(No::LoopShape);
+            }
         }
-        if !latches_ok {
+    }
+
+    // The header is just the guard (at most four pure operations), reading only its
+    // parameters and values defined in blocks laid out at or before `preheader` (those
+    // dominate `header`, so `preheader` and every latch, where the guard is copied).
+    let h_range = view.block(Block(header));
+    let h_body_start = h_params.end;
+    let h_body_end = h_range.end - 1;
+    if h_body_end - h_body_start == 0 || h_body_end - h_body_start > 4 {
+        return no(No::HeaderNotPureGuard);
+    }
+    for hi in h_body_start..h_body_end {
+        if !matches!(
+            view.op(hi),
+            Op::Icmp
+                | Op::Fcmp
+                | Op::Iconst
+                | Op::IconstWide
+                | Op::Add
+                | Op::Sub
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::Zext
+                | Op::Trunc
+        ) {
+            return no(No::HeaderNotPureGuard);
+        }
+        let mut reads_loop = false;
+        for_each_use(&view, hi, |v| {
+            let vb = at(inst_block, to_idx(v));
+            if vb != header && vb > preheader {
+                reads_loop = true;
+            }
+        });
+        if reads_loop {
+            return no(No::HeaderNotPureGuard);
+        }
+    }
+    let cond_blk = at(inst_block, to_idx(cond_v));
+    if cond_blk != header && cond_blk > preheader {
+        return no(No::HeaderNotPureGuard);
+    }
+
+    // `pre_args` and each latch's `back_args` are laid out before their edges.
+    for k in 0..n_params {
+        let pa = at(view.extra, pre_args_at + k);
+        if at(inst_block, to_idx(pa)) > preheader {
+            return no(No::ArgsNotReady);
+        }
+    }
+    for &(lb, bat) in &latches {
+        for k in 0..n_params {
+            let ba = at(view.extra, bat + k);
+            if at(inst_block, to_idx(ba)) > lb {
+                return no(No::ArgsNotReady);
+            }
+        }
+    }
+
+    // Every use outside `header`, operands AND block arguments ([`for_each_use`]; matching only
+    // `Item::Value` missed the arguments, and a header parameter passed on the exit block's
+    // `jump` was rewired to the body's copy, which the guard's path to the exit never defines:
+    // "v98 (`jump`): a use its value does not dominate", 2026-11-28):
+    // - a header value other than a parameter has no copy after the rewrite: declined;
+    // - a loop value used outside the loop: declined;
+    // - a header parameter used outside the loop: it is live across the exit, so it becomes a
+    //   new parameter of `exit` (`promoted_params`), fed from the guard and every latch; a use
+    //   laid out before `exit` cannot see that parameter: declined.
+    let mut promoted_params: Vec<usize, A> = Vec::new_in(alloc);
+    let mut escape: Option<NotRotated> = None;
+    for ob in 0..blocks {
+        let ob_u32 = to_u32(ob);
+        if ob_u32 == header {
             continue;
         }
-
-        // Compute natural loop body via backward reachability from `latches` stopping at `header`.
-        let mut in_loop = filled(blocks, false, &alloc);
-        set_at(&mut in_loop, h, true);
-        let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        for &(lb, _) in &latches {
-            let li = to_idx(lb);
-            if !at(&in_loop, li) {
-                set_at(&mut in_loop, li, true);
-                work.push(lb);
-            }
-        }
-        while let Some(cur) = work.pop() {
-            if let Some(cp) = preds.get(to_idx(cur)) {
-                for &p in cp {
-                    let pi = to_idx(p);
-                    if !at(&in_loop, pi) {
-                        set_at(&mut in_loop, pi, true);
-                        work.push(p);
+        let ob_in_loop = at(&in_loop, ob);
+        for inst in view.block(Block(ob_u32)) {
+            for_each_use(&view, inst, |v| {
+                let vi = to_idx(v);
+                let v_blk = at(inst_block, vi);
+                if v_blk == header {
+                    let is_hparam = vi >= h_params.start && vi < h_params.end;
+                    if !is_hparam {
+                        escape = escape.or(Some(No::HeaderValueEscapes));
+                    } else if !ob_in_loop {
+                        if ob_u32 >= exit {
+                            let ppos = vi - h_params.start;
+                            if promoted_params.scan_for(&ppos).is_none() {
+                                promoted_params.push(ppos);
+                            }
+                        } else {
+                            escape = escape.or(Some(No::HeaderParamBeforeExit));
+                        }
                     }
-                }
-            }
-        }
-        if at(&in_loop, to_idx(preheader)) {
-            continue;
-        }
-
-        let hat = to_idx(at(view.data, h_term));
-        let cond_v = at(view.extra, hat);
-        let t_blk = at(view.extra, hat + 1);
-        let t_argc = to_idx(at(view.extra, hat + 2));
-        let e_at = hat + 3 + t_argc;
-        let e_blk = at(view.extra, e_at);
-        let e_argc = to_idx(at(view.extra, e_at + 1));
-        if t_blk == header || e_blk == header || t_blk == e_blk {
-            continue;
-        }
-
-        let (body_entry, exit, body_on_then, exit_args_at, exit_argc) =
-            if at(&in_loop, to_idx(t_blk)) && !at(&in_loop, to_idx(e_blk)) && t_argc == 0 {
-                (t_blk, e_blk, true, e_at + 2, e_argc)
-            } else if at(&in_loop, to_idx(e_blk)) && !at(&in_loop, to_idx(t_blk)) && e_argc == 0 {
-                (e_blk, t_blk, false, hat + 3, t_argc)
-            } else {
-                continue;
-            };
-
-        if body_entry < header
-            || preds.get(to_idx(body_entry)).map(Vec::as_slice) != Some(&[header])
-            || !view.params(Block(body_entry)).is_empty()
-        {
-            continue;
-        }
-
-        // Verify reducible single-entry natural loop in layout order:
-        // every loop block `!= header` satisfies `body_entry <= b` and all its preds are in `in_loop`.
-        let mut max_loop_blk = header;
-        let mut loop_shape_ok = true;
-        for b in 0..blocks {
-            if b != h && at(&in_loop, b) {
-                let bu = to_u32(b);
-                if bu < body_entry {
-                    loop_shape_ok = false;
-                    break;
-                }
-                if bu > max_loop_blk {
-                    max_loop_blk = bu;
-                }
-                if let Some(bp) = preds.get(b) {
-                    if bp.iter().any(|&p| !at(&in_loop, to_idx(p))) {
-                        loop_shape_ok = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if !loop_shape_ok {
-            continue;
-        }
-
-        // Header body must be tiny & pure (just the loop guard, e.g. `icmp`), reading only
-        // `h_params` and values defined in blocks `<= preheader`.
-        let h_range = view.block(Block(header));
-        let h_body_start = h_params.end;
-        let h_body_end = h_range.end - 1;
-        if h_body_end - h_body_start == 0 || h_body_end - h_body_start > 4 {
-            continue;
-        }
-        let mut header_pure = true;
-        for hi in h_body_start..h_body_end {
-            if !matches!(
-                view.op(hi),
-                Op::Icmp
-                    | Op::Fcmp
-                    | Op::Iconst
-                    | Op::IconstWide
-                    | Op::Add
-                    | Op::Sub
-                    | Op::And
-                    | Op::Or
-                    | Op::Xor
-                    | Op::Zext
-                    | Op::Trunc
-            ) {
-                header_pure = false;
-                break;
-            }
-            each(&view, hi, |item| {
-                if let Item::Value(v) = item {
-                    let vb = at(&inst_block, to_idx(v));
-                    if vb != header && vb > preheader {
-                        header_pure = false;
-                    }
+                } else if !ob_in_loop && at(&in_loop, to_idx(v_blk)) {
+                    escape = escape.or(Some(No::LoopValueEscapes));
                 }
             });
-            if !header_pure {
-                break;
-            }
         }
-        let cond_blk = at(&inst_block, to_idx(cond_v));
-        if !header_pure || (cond_blk != header && cond_blk > preheader) {
-            continue;
+    }
+    if let Some(reason) = escape {
+        return no(reason);
+    }
+    // The header's own exit arguments: a header parameter (the guard passes its initial value,
+    // a latch its next one) or a value laid out at or before `preheader` (it dominates the
+    // guard and every latch).
+    for k in 0..exit_argc {
+        let ea = to_idx(at(view.extra, exit_args_at + k));
+        let eb = at(inst_block, ea);
+        let available = if eb == header { ea >= h_params.start && ea < h_params.end } else { eb <= preheader };
+        if !available {
+            return no(No::ExitArgNotAvailable);
         }
+    }
 
-        // Verify `pre_args` and each latch's `back_args` are defined in layout order before their edges.
-        let mut args_ready = true;
-        for k in 0..n_params {
-            let pa = at(view.extra, pre_args_at + k);
-            if at(&inst_block, to_idx(pa)) > preheader {
-                args_ready = false;
-                break;
-            }
+    // A promoted parameter's uses are dominated by `exit` only when `header -> exit` is the one
+    // edge out of the loop and `exit` has no other predecessor; it is mapped for every block
+    // copied after `exit`, so `exit` must be laid out after every loop block.
+    if !promoted_params.is_empty() {
+        if preds.get(to_idx(exit)).map(Vec::as_slice) != Some(&[header]) || exit <= max_loop_blk {
+            return no(No::ExitNotDedicated);
         }
-        if args_ready {
-            for &(lb, bat) in &latches {
-                for k in 0..n_params {
-                    let ba = at(view.extra, bat + k);
-                    if at(&inst_block, to_idx(ba)) > lb {
-                        args_ready = false;
-                        break;
-                    }
-                }
-                if !args_ready {
-                    break;
-                }
-            }
-        }
-        if !args_ready {
-            continue;
-        }
-
-        // Check value escapes across all blocks:
-        // - Non-param header defs may NEVER be used outside `header` (nor in `exit_args`).
-        // - Outside `!in_loop` blocks: no body-block def may escape, and any `h_param` used
-        //   directly outside the loop is promoted to a new `Op::Param` on `exit`!
-        let mut promoted_params: Vec<usize, A> = Vec::new_in(alloc);
-        let mut bad_escape = false;
-        for ob in 0..blocks {
-            let ob_u32 = to_u32(ob);
-            if ob_u32 == header {
-                continue;
-            }
-            let ob_in_loop = at(&in_loop, ob);
-            for inst in view.block(Block(ob_u32)) {
-                each(&view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        let vi = to_idx(v);
-                        let v_blk = at(&inst_block, vi);
-                        if v_blk == header {
-                            let is_hparam = vi >= h_params.start && vi < h_params.end;
-                            if !is_hparam {
-                                bad_escape = true;
-                            } else if !ob_in_loop {
-                                if ob_u32 >= exit {
-                                    let ppos = vi - h_params.start;
-                                    if promoted_params.scan_for(&ppos).is_none() {
-                                        promoted_params.push(ppos);
-                                    }
-                                } else {
-                                    bad_escape = true;
-                                }
-                            }
-                        } else if !ob_in_loop && at(&in_loop, to_idx(v_blk)) {
-                            bad_escape = true;
-                        }
+        let mut has_other_exit = false;
+        for b in 0..blocks {
+            if b != h && at(&in_loop, b) {
+                let bterm = view.terminator(Block(to_u32(b)));
+                each(&view, bterm, |item| {
+                    if let Item::Edge(edge) = item
+                        && !at(&in_loop, to_idx(edge.block))
+                    {
+                        has_other_exit = true;
                     }
                 });
             }
         }
-        for k in 0..exit_argc {
-            let ea = to_idx(at(view.extra, exit_args_at + k));
-            let eb = at(&inst_block, ea);
-            if eb == header {
-                if !(ea >= h_params.start && ea < h_params.end) {
-                    bad_escape = true;
-                }
-            } else if eb > preheader {
-                bad_escape = true;
-            }
+        if has_other_exit {
+            return no(No::ExitNotDedicated);
         }
-        if bad_escape {
-            continue;
-        }
-
-        // Promoting `h_params` onto `exit` requires `header -> exit` to be the sole exit edge
-        // of `in_loop`, `exit` to have `header` as its sole predecessor, and `exit > max_loop_blk`.
-        if !promoted_params.is_empty() {
-            if preds.get(to_idx(exit)).map(Vec::as_slice) != Some(&[header]) || exit <= max_loop_blk {
-                continue;
-            }
-            let mut has_other_exit = false;
-            for b in 0..blocks {
-                if b != h && at(&in_loop, b) {
-                    let bterm = view.terminator(Block(to_u32(b)));
-                    each(&view, bterm, |item| {
-                        if let Item::Edge(edge) = item
-                            && !at(&in_loop, to_idx(edge.block))
-                        {
-                            has_other_exit = true;
-                        }
-                    });
-                }
-            }
-            if has_other_exit {
-                continue;
-            }
-        }
-
-        found = Some(RotatePlan {
-            preheader,
-            pre_edge,
-            header,
-            body_entry,
-            exit,
-            body_on_then,
-            cond_v,
-            pre_args_at,
-            latches,
-            exit_args_at,
-            exit_argc,
-            promoted_params,
-        });
-        break;
     }
 
-    let Some(plan) = found else {
-        return Ok(None);
-    };
+    Ok(RotatePlan {
+        preheader,
+        pre_edge,
+        header,
+        body_entry,
+        exit,
+        body_on_then,
+        cond_v,
+        pre_args_at,
+        latches,
+        exit_args_at,
+        exit_argc,
+        promoted_params,
+    })
+}
+
+/// Rotates the loop `plan` names: the guard copied onto the preheader's edge (the header's
+/// block dropped, or kept as the guard block when the preheader ends in a `br`) and onto every
+/// latch, the header's parameters made the parameters of the body's first block, and each
+/// promoted parameter a new parameter of `exit`. Takes only a plan [`plan_rotation`] made.
+fn rewrite_rotation<A: Allocator + Copy>(
+    view: View<'_>,
+    plan: &RotatePlan<A>,
+    alloc: A,
+) -> Result<Func<A>, SimplifyError> {
+    let blocks = view.blocks();
+    let len = view.len();
 
     // For `PreEdge::Jump`, omit the dead `header` block (shifting indices `> header` down by 1).
     // For `PreEdge::BrThen`/`PreEdge::BrElse`, reuse `header`'s block index as `rot_guard` so
@@ -2018,12 +2222,14 @@ fn rotate_one_loop<A: Allocator + Copy>(
     }
 
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
-    Ok(Some(func))
+    Ok(func)
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
     use blaze_own::testing::TestHeap;
+    use blaze_sim::{Broke, Config, Tape};
     use super::*;
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -2664,5 +2870,345 @@ mod tests {
             };
             assert_eq!(a, c, "unswitched preheader-Br rotation mismatch at n_q={nq}, n_arr={na}");
         }
+    }
+
+    /// `before` and `after` return the same on every `n` in `ns` (one `i64` argument each).
+    fn agree_on(before: &Func<TestHeap>, after: &Func<TestHeap>, ns: &[u128], what: &str) {
+        for &n in ns {
+            let args = [Val::Int(n)];
+            let a = eval::run_in(before.view(), &args, 50_000, TestHeap).unwrap();
+            let b = eval::run_in(after.view(), &args, 50_000, TestHeap).unwrap();
+            assert!(matches!(a, Outcome::Returned(_)), "{what}: the input did not return at n={n}: {a:?}");
+            assert_eq!(a, b, "{what}: the rotated function differs at n={n}");
+        }
+    }
+
+    /// `f(n)`: `while i < n { s = (s ^ i) + (s ^ i); i += 1 }`, the exit block forwarding the
+    /// header parameter `s` on its `jump` to `join` (no operand reads `s` past the loop). The
+    /// shape of the 2026-11-28 `blaze-launcher` failure ("v98 (`jump`): a use its value does
+    /// not dominate"). Blocks: 0 entry, 1 header, 2 body, 3 exit, 4 join.
+    fn exit_jump_passes_header_param() -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, header, body, exit, join] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let z = b.iconst(Ty::I64, 0);
+        let seed = b.iconst(Ty::I64, 0x9e37_79b9);
+        b.jump((header, &[z, seed]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let s = b.param(Ty::I64);
+        let keep = b.icmp(IntCond::Ult, i, n);
+        b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
+
+        b.begin(body);
+        let c1 = b.iconst(Ty::I64, 1);
+        let s1 = b.binary(Op::Xor, Flags::NONE, s, i);
+        let s2 = b.binary(Op::Add, Flags::NONE, s1, s1);
+        let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+        b.jump((header, &[i2, s2]));
+
+        b.begin(exit);
+        b.jump((join, &[s]));
+
+        b.begin(join);
+        let r = b.param(Ty::I64);
+        b.ret(&[r]);
+        b.finish_checked().unwrap()
+    }
+
+    /// Shape (2) of the brief: a header parameter live past the loop only as an edge argument.
+    /// It becomes a parameter of the exit, fed by the guard and the latch; the result verifies
+    /// and computes what the input does.
+    #[test]
+    fn rotate_loops_makes_an_exit_param_for_a_header_param_passed_on_the_exit_jump() {
+        let func = exit_jump_passes_header_param();
+        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        assert_eq!(out.stats.loops_rotated, 1);
+        let rv = out.func.view();
+        assert!(verify(rv).is_ok());
+        // Block 3 was the exit (the header's block dropped, so the exit is now block 2): it has
+        // the one new parameter.
+        assert_eq!(rv.params(Block(2)).len(), 1, "the exit must take `s` as a block parameter");
+        agree_on(&func, &out.func, &[0, 1, 2, 3, 5, 9, 16], "exit jump forwards a header param");
+    }
+
+    /// The planted control: the rewiring before the fix (the header parameter used past the
+    /// loop not made an exit parameter) on the same input fails verify with the dominance rule
+    /// the launcher build hit. And the cause: the old operand-only scan does not see `s` on the
+    /// exit's `jump` (`for_each_operand_use`); the full use walk does. Remove
+    /// `promoted_params.clear()` and the rewrite verifies; replace `for_each_use` in
+    /// `plan_rotation`'s escape scan with `for_each_operand_use` and the first test above fails
+    /// the same way.
+    #[test]
+    fn rotate_loops_old_rewiring_of_an_exit_jump_argument_fails_verify() {
+        let func = exit_jump_passes_header_param();
+        let view = func.view();
+        let s = to_u32(view.params(Block(1)).start + 1);
+        let exit_term = view.terminator(Block(3));
+        let mut seen_as_operand = false;
+        super::super::dce::for_each_operand_use(&view, exit_term, |v| {
+            if v == s {
+                seen_as_operand = true;
+            }
+        });
+        let mut seen_as_use = false;
+        for_each_use(&view, exit_term, |v| {
+            if v == s {
+                seen_as_use = true;
+            }
+        });
+        assert!(!seen_as_operand, "an operand-only scan must not see the edge argument (the cause)");
+        assert!(seen_as_use, "the full use walk must see the edge argument");
+
+        let cfg = rotate_cfg(view, TestHeap);
+        let mut plan = match plan_rotation(view, 1, &cfg, TestHeap) {
+            Ok(plan) => plan,
+            Err(why) => panic!("the loop must be planned: {why:?}"),
+        };
+        assert_eq!(plan.promoted_params.as_slice(), &[1usize], "`s` (parameter 1) is live past the loop");
+        plan.promoted_params.clear();
+        match rewrite_rotation(view, &plan, TestHeap) {
+            Err(SimplifyError::Verify(why)) => assert_eq!(why.rule, "a use its value does not dominate"),
+            Err(other) => panic!("the old rewiring must fail verify on dominance, got {other:?}"),
+            Ok(_) => panic!("the old rewiring must fail verify on dominance, and it verified"),
+        }
+    }
+
+    /// Shape (4): two exits, the second a `break` out of the body carrying a body value as a
+    /// block argument, the first passing a header parameter as the exit's argument. Rotated:
+    /// the guard passes the initial value, the latch the next one; the break edge is untouched.
+    #[test]
+    fn rotate_loops_two_exits_with_a_break_argument_matches_eval() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, header, body, latch, exit, brk, join] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let z = b.iconst(Ty::I64, 0);
+        let seed = b.iconst(Ty::I64, 5);
+        b.jump((header, &[z, seed]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let keep = b.icmp(IntCond::Ult, i, n);
+        b.br(Flags::NONE, keep, (body, &[]), (exit, &[acc]));
+
+        b.begin(body);
+        let t = b.binary(Op::Add, Flags::NONE, acc, i);
+        let seven = b.iconst(Ty::I64, 7);
+        let three = b.iconst(Ty::I64, 3);
+        let low = b.binary(Op::And, Flags::NONE, t, seven);
+        let out = b.icmp(IntCond::Eq, low, three);
+        b.br(Flags::NONE, out, (brk, &[t]), (latch, &[]));
+
+        b.begin(latch);
+        let c1 = b.iconst(Ty::I64, 1);
+        let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+        b.jump((header, &[i2, t]));
+
+        b.begin(exit);
+        let r = b.param(Ty::I64);
+        b.jump((join, &[r]));
+
+        b.begin(brk);
+        let bv = b.param(Ty::I64);
+        b.jump((join, &[bv]));
+
+        b.begin(join);
+        let x = b.param(Ty::I64);
+        b.ret(&[x]);
+        let func = b.finish_checked().unwrap();
+
+        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        assert_eq!(out.stats.loops_rotated, 1);
+        assert!(verify(out.func.view()).is_ok());
+        agree_on(&func, &out.func, &[0, 1, 2, 3, 4, 5, 8], "two exits");
+    }
+
+    /// A header parameter live past a loop that has a second exit: the exit cannot take it as
+    /// a parameter fed by the guard and the latches alone, so the loop is declined with the
+    /// typed reason, counted, and the function is left as it was.
+    #[test]
+    fn rotate_loops_declines_a_header_param_live_past_a_loop_with_two_exits() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, header, body, latch, exit, brk, join] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let z = b.iconst(Ty::I64, 0);
+        let seed = b.iconst(Ty::I64, 5);
+        b.jump((header, &[z, seed]));
+
+        b.begin(header);
+        let i = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let keep = b.icmp(IntCond::Ult, i, n);
+        b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
+
+        b.begin(body);
+        let t = b.binary(Op::Add, Flags::NONE, acc, i);
+        let seven = b.iconst(Ty::I64, 7);
+        let three = b.iconst(Ty::I64, 3);
+        let low = b.binary(Op::And, Flags::NONE, t, seven);
+        let out = b.icmp(IntCond::Eq, low, three);
+        b.br(Flags::NONE, out, (brk, &[t]), (latch, &[]));
+
+        b.begin(latch);
+        let c1 = b.iconst(Ty::I64, 1);
+        let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+        b.jump((header, &[i2, t]));
+
+        b.begin(exit);
+        b.jump((join, &[acc]));
+
+        b.begin(brk);
+        let bv = b.param(Ty::I64);
+        b.jump((join, &[bv]));
+
+        b.begin(join);
+        let x = b.param(Ty::I64);
+        b.ret(&[x]);
+        let func = b.finish_checked().unwrap();
+
+        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        assert_eq!(out.stats.loops_rotated, 0);
+        assert_eq!(out.stats.declined.get(NotRotated::ExitNotDedicated), 1);
+        assert_eq!(out.stats.declined.total(), 1);
+        agree_on(&func, &out.func, &[0, 1, 4, 8], "declined two-exit loop");
+    }
+
+    /// Shape (3): nested loops whose inner exit is the outer latch, the outer latch passing
+    /// the inner header parameter `s` straight on its back edge (after the outer rotation, on
+    /// both edges of its `br`). The inner rotation makes `s` a parameter of the outer latch.
+    #[test]
+    fn rotate_loops_nested_inner_param_passed_on_the_outer_latch_edge_matches_eval() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, oh, ob, ih, ib, ol, done] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let nq = b.param(Ty::I64);
+        let z = b.iconst(Ty::I64, 0);
+        let seed = b.iconst(Ty::I64, 3);
+        b.jump((oh, &[z, seed]));
+
+        b.begin(oh);
+        let q = b.param(Ty::I64);
+        let acc = b.param(Ty::I64);
+        let kq = b.icmp(IntCond::Ult, q, nq);
+        b.br(Flags::NONE, kq, (ob, &[]), (done, &[acc]));
+
+        b.begin(ob);
+        b.jump((ih, &[z, acc]));
+
+        b.begin(ih);
+        let j = b.param(Ty::I64);
+        let s = b.param(Ty::I64);
+        let kj = b.icmp(IntCond::Ult, j, q);
+        b.br(Flags::NONE, kj, (ib, &[]), (ol, &[]));
+
+        b.begin(ib);
+        let c1 = b.iconst(Ty::I64, 1);
+        let t = b.binary(Op::Xor, Flags::NONE, s, j);
+        let t2 = b.binary(Op::Add, Flags::NONE, t, c1);
+        let j2 = b.binary(Op::Add, Flags::NONE, j, c1);
+        b.jump((ih, &[j2, t2]));
+
+        b.begin(ol);
+        let one = b.iconst(Ty::I64, 1);
+        let q2 = b.binary(Op::Add, Flags::NONE, q, one);
+        b.jump((oh, &[q2, s]));
+
+        b.begin(done);
+        let r = b.param(Ty::I64);
+        b.ret(&[r]);
+        let func = b.finish_checked().unwrap();
+
+        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        assert_eq!(out.stats.loops_rotated, 2, "the outer and the inner loop rotate");
+        assert!(verify(out.func.view()).is_ok());
+        agree_on(&func, &out.func, &[0, 1, 2, 3, 4, 6], "nested, inner param on the outer latch");
+    }
+
+    /// Which rewiring [`rotation_agrees`] runs: the pass, or (the planted control) the
+    /// rewiring before 2026-11-28, which made no exit parameter for a header parameter live
+    /// past the loop.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Rewire {
+        Pass,
+        DropExitParams,
+    }
+
+    /// One rotation of the first loop the planner takes, with `promoted_params` dropped: the
+    /// old rewiring, for the control only.
+    fn rotate_dropping_exit_params(view: View<'_>) -> Result<Func<TestHeap>, SimplifyError> {
+        let cfg = rotate_cfg(view, TestHeap);
+        for h in 1..view.blocks() {
+            if let Ok(mut plan) = plan_rotation(view, h, &cfg, TestHeap) {
+                plan.promoted_params.clear();
+                return rewrite_rotation(view, &plan, TestHeap);
+            }
+        }
+        Ok(view.to_func_in(TestHeap))
+    }
+
+    /// The property: `rewire` on the crate's one generator's pass inputs
+    /// ([`crate::random::pass_input`]: loop nests to depth 3 whose header values reach the code
+    /// after them as exit arguments, exit operands and arguments of the exit's `jump`, the
+    /// 2026-11-28 shape) gives LIR that verifies and runs as the input does on every argument
+    /// vector of [`crate::random::pass_args`]. The pass itself, over every pass input, is
+    /// `rotate_loops_is_sound` (src/simplify/sound_tests.rs); this is its control's half that
+    /// needs the planner's internals.
+    fn rotation_agrees(tape: &Tape, rewire: Rewire) -> Result<(), Broke> {
+        let input = crate::random::pass_input(tape, TestHeap)
+            .map_err(|why| Broke::Harness(format!("a generated pass input does not build: {why:?}")))?;
+        let view = input.func.view();
+        let rotated = match rewire {
+            Rewire::Pass => rotate_loops(view, TestHeap).map(|out| out.func),
+            Rewire::DropExitParams => rotate_dropping_exit_params(view),
+        }
+        .map_err(|why| Broke::Oracle(format!("rotation failed: {why:?}\n{}", crate::print(view))))?;
+        verify(rotated.view())
+            .map_err(|why| Broke::Oracle(format!("the rotated function is not LIR: {why}\n{}", crate::print(view))))?;
+        let callees = input.callees();
+        for args in crate::random::pass_args() {
+            let run = |v: View<'_>, fuel: u64| {
+                eval::run_calls_in(v, crate::random::ROOT, &args, fuel, &callees, TestHeap)
+            };
+            let a = run(view, 2_000_000)
+                .map_err(|why| Broke::Harness(format!("the evaluator refused a generated pass input: {why:?}")))?;
+            if matches!(a, Outcome::Undefined { .. } | Outcome::OutOfFuel) {
+                continue;
+            }
+            let b = run(rotated.view(), 8_000_000)
+                .map_err(|why| Broke::Oracle(format!("the evaluator refused the rotated function: {why:?}")))?;
+            if a != b {
+                return Err(Broke::Oracle(format!(
+                    "the rotated function differs at {args:?}: {b:?} against {a:?}\n{}",
+                    crate::print(view)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The oracle catches the old rewiring (no exit parameter for a header parameter live past
+    /// the loop) on the same generator.
+    #[test]
+    fn the_rotation_oracle_catches_the_dropped_exit_params() {
+        blaze_sim::control(
+            Config::cases(512),
+            Rewire::Pass,
+            Rewire::DropExitParams,
+            "does not dominate",
+            rotation_agrees,
+        );
     }
 }

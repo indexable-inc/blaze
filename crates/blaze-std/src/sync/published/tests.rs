@@ -183,7 +183,13 @@ fn a_reader_before_the_publish_waits_charged_and_one_after_reads_in_place() {
     let value = Published::<u64>::new("test.published");
     assert_eq!(value.get(), None);
     let publisher = value.publisher().expect("the one publisher");
-    assert_eq!(value.publisher().err(), Some(PublishedError::PublisherTaken { published: "test.published" }));
+    match value.publisher() {
+        Err(refused) => assert_eq!(refused, PublishedError::PublisherTaken { published: "test.published" }),
+        Ok(second) => {
+            second.abandon();
+            panic!("a second publisher was handed out while the first is held");
+        }
+    }
     let waits_before = cx.on_worker(|w| w.meter().waits().total().0);
     let short = cx.until(clock.after(Duration::from_millis(5)));
     let early = value.need(&short);

@@ -16,18 +16,16 @@ pub mod host;
 mod query;
 mod reflect;
 mod script;
-mod shared;
 mod string;
 mod system;
 mod world;
 
 pub use harness_native_flecs_derive::{Component, Layout};
 pub use checked::{FlecsError, checked, clear_error, set_message_source, take_error};
-pub use entity::{Entity, EntityView};
+pub use entity::{Entity, EntityPath, EntityView};
 pub use query::{Query, QueryBuilder, QueryTuple, Term};
 pub use reflect::HOST_OWNED;
 pub use script::{Prop, ScriptBuilder, ScriptEntityView};
-pub use shared::{Json, Shared};
 pub use string::ScriptString;
 pub use system::{Event, ObserverBuilder, Phase, SystemBuilder, TableIter};
 pub use world::{ComponentView, World, WorldRef};
@@ -40,7 +38,6 @@ use hyperion_ecs::{Id, sys};
 #[doc(hidden)]
 pub mod __private {
     pub use hyperion_api_layouts::ApiComponent;
-    pub use crate::shared::json_of;
     pub use crate::migrate::{Golden, GoldenField};
     pub use inventory;
     pub use hyperion_layout::layout::{EnumKind, Field, Form, Layout, Prim, Recipe, Variant, raw_name, serialize};
@@ -49,7 +46,7 @@ pub mod __private {
 pub mod prelude {
     pub use crate::flecs;
     pub use crate::{
-        Component, ComponentId, Entity, EntityView, Get, IntoId, Layout, Phase, Prop, Query, QueryBuilder, ScriptEntityView, ScriptString, Shared, TableIter, World, WorldRef,
+        Component, ComponentId, Entity, EntityView, Get, IntoId, Layout, Phase, Prop, Query, QueryBuilder, ScriptEntityView, ScriptString, TableIter, World, WorldRef,
     };
 }
 
@@ -212,7 +209,7 @@ pub mod flecs {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub enum Builtin {
     Wildcard,
     OrderedChildren,

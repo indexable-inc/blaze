@@ -94,20 +94,43 @@ pub mod context;
 pub mod models;
 
 use crate::daemon::Ev;
+use crate::proto::{self, Body, Event, H, Str};
 use bytes::Bytes;
-#[cfg(test)]
-use harness_chat::Item;
-use harness_chat::Transcript;
-use harness_proto::event::{Body, Detail, Event, Kind};
+use harness_proto::event::Kind;
 use harness_proto::{log, migrate};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::broadcast;
+
+/// harness-chat's reducer, its state in [`H`].
+pub type Transcript = harness_chat::Transcript<H>;
+/// One thing a [`Transcript`] shows.
+pub type Item = harness_chat::Item<H>;
+/// A `context` event's figures, in [`H`].
+pub type ContextUse = harness_proto::event::ContextUse<H>;
+/// One part of what the context holds, in [`H`].
+pub type ContextPart = harness_proto::event::ContextPart<H>;
+/// One window of the person's plan, in [`H`].
+pub type PlanWindow = harness_proto::event::PlanWindow<H>;
+/// A `tool_detail` event's REPL cell, in [`H`].
+pub type Detail = harness_proto::event::Detail<H>;
+
+/// An `error` event saying `text`, in `a`.
+#[must_use]
+pub(crate) fn error(text: &str, a: H) -> Body {
+    Body::Error { text: proto::text(text, a) }
+}
+
+/// A `note` event saying `text`, in `a`.
+#[must_use]
+pub(crate) fn note(text: &str, a: H) -> Body {
+    Body::Note { text: proto::text(text, a) }
+}
 
 /// How many lines of the conversation `screen` returns (its tail).
 const SCREEN_LINES: usize = 200;
@@ -119,8 +142,8 @@ pub trait Adapter: Send {
     fn start(&mut self) -> Vec<String> {
         Vec::new()
     }
-    /// The events one line of the agent's output stands for (none for what the model has no place for).
-    fn events(&mut self, line: &str) -> Vec<Body>;
+    /// The events one line of the agent's output stands for (none for what the model has no place for), built in `a`.
+    fn events(&mut self, line: &str, a: H) -> Vec<Body>;
     /// The lines to write now that [`Adapter::events`] read a line: answers to the child's requests, messages it can
     /// take now. Drained.
     fn replies(&mut self) -> Vec<String> {
@@ -180,7 +203,7 @@ pub fn check_pictures(images: &[String]) -> anyhow::Result<()> {
 pub struct NoAdapter;
 
 impl Adapter for NoAdapter {
-    fn events(&mut self, _: &str) -> Vec<Body> {
+    fn events(&mut self, _: &str, _: H) -> Vec<Body> {
         Vec::new()
     }
     fn user(&mut self, _: &str, _: &[String]) -> Vec<String> {
@@ -195,17 +218,18 @@ impl Adapter for NoAdapter {
     }
 }
 
-/// Startup: chats indexed before the index kept titles get theirs, from the first `user` event of their log.
-pub fn backfill_titles() {
+/// Startup: chats indexed before the index kept titles get theirs, from the first `user` event of their log (each log
+/// read in `a`).
+pub fn backfill_titles(a: H) {
     for oid in crate::db::chats_without_title() {
         let Ok(bytes) = std::fs::read(crate::db::object_dir(&oid).join("chat")) else { continue };
-        let Ok(l) = log::read(&bytes) else { continue };
+        let Ok(l) = log::read(&bytes, a) else { continue };
         let first = l.records.iter().find_map(|r| match &r.event {
-            Ok(Event { body: Body::User { text, .. }, .. }) => Some(harness_chat::title_of(text)),
+            Ok(Event { body: Body::User { text, .. }, .. }) => Some(harness_chat::title_of(text, a)),
             _ => None,
         });
         if let Some(t) = first.filter(|t| !t.is_empty()) {
-            crate::db::set_meta(&oid, "title", &serde_json::json!(t));
+            crate::db::set_meta(&oid, "title", &serde_json::json!(t.as_str()));
         }
     }
 }
@@ -214,16 +238,16 @@ pub fn backfill_titles() {
 /// one (harness-proto's `migrate`: written beside, synced, renamed over, the directory synced, then marked), so a crash
 /// anywhere leaves the old log or the new one. A chat's `messages` file, which chats no longer write (the kernel
 /// projects it from the log), is removed with its index row. A log that is neither format is reported and left alone;
-/// [`Chat::open`] refuses it, naming it.
-pub fn migrate_logs() {
+/// [`Chat::open`] refuses it, naming it. Each log is read and converted in `a`.
+pub fn migrate_logs(a: H) {
     for oid in crate::db::chats_unmarked(harness_proto::SCHEMA) {
-        if let Err(e) = migrate_one(&oid) {
+        if let Err(e) = migrate_one(&oid, a) {
             eprintln!("{oid} chat: migrating its log to harness schema {}: {e:#}", harness_proto::SCHEMA);
         }
     }
 }
 
-fn migrate_one(oid: &str) -> anyhow::Result<()> {
+fn migrate_one(oid: &str, a: H) -> anyhow::Result<()> {
     use anyhow::Context;
     let dir = crate::db::object_dir(oid);
     let (chat, tmp) = (dir.join("chat"), dir.join(migrate::TMP));
@@ -232,11 +256,11 @@ fn migrate_one(oid: &str) -> anyhow::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", chat.display())),
     };
-    let steps = migrate::plan(false, bytes.as_deref()).map_err(|e| anyhow::anyhow!("{}: {e}", chat.display()))?;
+    let steps = migrate::plan(false, bytes.as_deref(), a).map_err(|e| anyhow::anyhow!("{}: {e}", chat.display()))?;
     let converts = steps.iter().any(|s| matches!(s, migrate::Step::WriteTmp(_)));
     for step in steps {
         match step {
-            migrate::Step::WriteTmp(b) => std::fs::write(&tmp, b).with_context(|| format!("writing {}", tmp.display()))?,
+            migrate::Step::WriteTmp(b) => std::fs::write(&tmp, b.as_slice()).with_context(|| format!("writing {}", tmp.display()))?,
             migrate::Step::SyncTmp => File::open(&tmp)?.sync_all().with_context(|| format!("fsync {}", tmp.display()))?,
             migrate::Step::Rename => std::fs::rename(&tmp, &chat).with_context(|| format!("renaming {} over {}", tmp.display(), chat.display()))?,
             migrate::Step::SyncDir => File::open(&dir)?.sync_all().with_context(|| format!("fsync {}", dir.display()))?,
@@ -272,6 +296,8 @@ struct Store {
     /// Timestamp of its latest context event, recovered by the same reducer path when the existing log is replayed.
     context_updated_ms: u64,
     adapter: Box<dyn Adapter>,
+    /// What the frames it writes are made in (the chat's allocator).
+    a: H,
 }
 
 impl Store {
@@ -305,7 +331,7 @@ impl Store {
 
     /// Append one event to the log and fold it: its frame.
     fn append(&mut self, oid: &str, ev: &Event) -> Arc<[u8]> {
-        let frame: Arc<[u8]> = ev.frame().into();
+        let frame: Arc<[u8]> = Arc::from(ev.frame(self.a).as_slice());
         if let Err(e) = self.log.write_all(&frame) {
             eprintln!("{oid} chat: {e}");
         }
@@ -319,6 +345,8 @@ pub struct Chat {
     store: Mutex<Store>,
     /// A turn is in flight.
     pub busy: AtomicBool,
+    /// What its events, its transcript and the frames it reads back are held in.
+    a: H,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -329,11 +357,12 @@ impl Chat {
     /// Chat `oid`'s record in `dir` (`objects/sN`), opened for appending, its log folded back in (a past chat restored, a
     /// chat resumed; nothing for a new one). A torn last frame (a crash mid-append) is cut off and an `error` recorded
     /// naming it; a whole frame that does not decode is reported, to the daemon's log and as an `error` in the history a
-    /// reattach replays, and skipped; the rest of the log stands. Read through `adapter` from here on.
+    /// reattach replays, and skipped; the rest of the log stands. Read through `adapter` from here on; everything it
+    /// holds and records is in `a`.
     ///
     /// # Errors
     /// The file's IO, or a log that is not this schema's (an NDJSON one the start's migration did not convert), named.
-    pub fn open(oid: &str, dir: &Path, adapter: Box<dyn Adapter>) -> anyhow::Result<Self> {
+    pub fn open(oid: &str, dir: &Path, adapter: Box<dyn Adapter>, a: H) -> anyhow::Result<Self> {
         use anyhow::Context;
         std::fs::create_dir_all(dir)?;
         let path = dir.join("chat");
@@ -342,7 +371,7 @@ impl Chat {
             // New, or cut inside its magic by a crash: nothing recorded yet.
             std::fs::write(&path, log::MAGIC).with_context(|| format!("starting {}", path.display()))?;
         }
-        let l = log::read(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let l = log::read(&bytes, a).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let file = std::fs::OpenOptions::new().append(true).open(&path)?;
         if let Some((at, len)) = l.torn {
             file.set_len(l.end as u64).with_context(|| format!("cutting the torn tail off {}", path.display()))?;
@@ -354,18 +383,19 @@ impl Chat {
             replay: Vec::new(),
             partials: HashMap::new(),
             details: HashMap::new(),
-            transcript: Transcript::default(),
+            transcript: Transcript::new_in(a),
             context_updated_ms: 0,
             adapter,
+            a,
         };
-        for r in &l.records {
+        for r in l.records.iter() {
             match &r.event {
                 Ok(ev) => store.absorb(r.frame.into(), ev),
                 Err(e) => {
                     let why = format!("record {} of this chat's log ({} bytes) is not an event ({e}); skipped", r.n, r.frame.len());
                     eprintln!("{oid} chat: {why}");
-                    let ev = Event { ts: 0, body: Body::Error { text: why } };
-                    store.replay.push(Some(ev.frame().into()));
+                    let ev = Event { ts: 0, body: error(&why, a) };
+                    store.replay.push(Some(Arc::from(ev.frame(a).as_slice())));
                 }
             }
         }
@@ -373,10 +403,10 @@ impl Chat {
             let text = format!(
                 "the last {len} bytes of this chat's log (from byte {at}) were a torn frame, likely a crash mid-append; cut off"
             );
-            store.append(oid, &Event { ts: now_ms(), body: Body::Error { text } });
+            store.append(oid, &Event { ts: now_ms(), body: error(&text, a) });
         }
         let busy = AtomicBool::new(store.transcript.busy);
-        Ok(Self { oid: oid.to_owned(), store: Mutex::new(store), busy })
+        Ok(Self { oid: oid.to_owned(), store: Mutex::new(store), busy, a })
     }
 
     /// The agent's process (re)starts: its protocol from here on, its raw lines appended to `objects/sN/raw`.
@@ -389,16 +419,16 @@ impl Chat {
     }
 
     pub fn title(&self) -> String {
-        self.store.lock().transcript.title.clone()
+        proto::owned(&self.store.lock().transcript.title)
     }
 
     pub fn model(&self) -> String {
-        self.store.lock().transcript.model.clone()
+        proto::owned(&self.store.lock().transcript.model)
     }
 
     /// The reasoning effort its agent runs with; empty when its `session` event did not say.
     pub fn effort(&self) -> String {
-        self.store.lock().transcript.effort.clone()
+        proto::owned(&self.store.lock().transcript.effort)
     }
 
     /// The latest provider context event as fixed-size metadata for list watchers. No transcript copy or attachment.
@@ -413,7 +443,7 @@ impl Chat {
     /// starts the agent with.
     pub fn chosen(&self) -> (Option<String>, Option<String>) {
         let st = self.store.lock();
-        let some = |s: &String| Some(s.clone()).filter(|s| !s.is_empty());
+        let some = |s: &Str| Some(proto::owned(s)).filter(|s| !s.is_empty());
         (some(&st.transcript.chosen_model), some(&st.transcript.chosen_effort))
     }
 
@@ -438,11 +468,11 @@ impl Chat {
             let t = &st.transcript;
             let kind = if kind.is_empty() { t.agent.as_str() } else { kind };
             let kept;
-            let listed: &[harness_proto::event::ModelChoice] = if t.models.is_empty() {
+            let listed: &[proto::ModelChoice] = if t.models.is_empty() {
                 kept = models::snapshot();
-                kept.get(kind).map_or(&[], Vec::as_slice)
+                kept.get(kind).map_or(&[], |l| l.as_slice())
             } else {
-                &t.models
+                t.models.as_slice()
             };
             if listed.is_empty() {
                 anyhow::bail!("chat {oid}: no {kind} has listed its models to harness yet; the list arrives when a {kind} chat starts");
@@ -463,7 +493,7 @@ impl Chat {
             }
             if live { st.adapter.choose(model, effort).map_err(|why| anyhow::anyhow!("chat {oid}: {why}"))? } else { Vec::new() }
         };
-        self.record(Body::Choice { model: model.map(str::to_owned), effort: effort.map(str::to_owned) }, tx);
+        self.record(Body::Choice { model: proto::opt_text(model, self.a), effort: proto::opt_text(effort, self.a) }, tx);
         Ok(lines)
     }
 
@@ -471,13 +501,12 @@ impl Chat {
     /// no turn of which reached its agent: Claude writes a conversation only once a turn runs, so there is none to
     /// resume and a relaunch starts it instead.
     pub fn agent_spoke(&self) -> bool {
-        use harness_chat::Item;
         self.store.lock().transcript.items.iter().any(|i| matches!(i, Item::Text { .. } | Item::Thinking { .. } | Item::Tool { .. }))
     }
 
     /// The agent's own id for this conversation (what resumes it), when its log said one.
     pub fn session_id(&self) -> Option<String> {
-        Some(self.store.lock().transcript.session_id.clone()).filter(|s| !s.is_empty())
+        Some(proto::owned(&self.store.lock().transcript.session_id)).filter(|s| !s.is_empty())
     }
 
     /// The lines to write to the child as it starts.
@@ -499,7 +528,7 @@ impl Chat {
             {
                 eprintln!("{} raw: {e}", self.oid);
             }
-            let evs = st.adapter.events(line);
+            let evs = st.adapter.events(line, self.a);
             (evs, st.adapter.replies(), st.adapter.agent())
         };
         let mut flipped = false;
@@ -515,7 +544,7 @@ impl Chat {
     /// The lines that send `text` and the pictures at `images` to the agent, after recording its `user` event (and the turn
     /// starting).
     pub fn user_lines(&self, text: &str, images: &[String], tx: &broadcast::Sender<Ev>) -> Vec<String> {
-        self.record(Body::User { text: text.to_owned(), images: images.to_vec() }, tx);
+        self.record(Body::User { text: proto::text(text, self.a), images: proto::texts(images, self.a) }, tx);
         self.record(Body::Busy { busy: true }, tx);
         self.store.lock().adapter.user(text, images)
     }
@@ -558,20 +587,20 @@ impl Chat {
     /// The conversation as plain text, its last [`SCREEN_LINES`] lines.
     pub fn screen(&self) -> String {
         let history: Vec<Arc<[u8]>> = self.store.lock().replay.iter().flatten().cloned().collect();
-        let out = text_of_frames(history.iter().map(|f| &f[..]));
+        let out = text_of_frames(history.iter().map(|f| &f[..]), self.a);
         let lines: Vec<&str> = out.lines().collect();
         lines[lines.len().saturating_sub(SCREEN_LINES)..].join("\n") + "\n"
     }
 }
 
-/// Whole T_EVENT frames as the conversation's plain text.
-pub fn text_of_frames<'a>(frames: impl IntoIterator<Item = &'a [u8]>) -> String {
+/// Whole T_EVENT frames as the conversation's plain text, each event read in `a`.
+pub fn text_of_frames<'f>(frames: impl IntoIterator<Item = &'f [u8]>, a: H) -> String {
     let mut out = String::new();
     for f in frames {
         let mut rest = f;
         while let Ok(Some((_, payload, used))) = harness_proto::frame::split(rest) {
-            if let Ok(ev) = harness_proto::cbor::decode::<Event>(payload) {
-                out.push_str(&text_of(&ev));
+            if let Ok(ev) = harness_proto::cbor::decode::<Event, H>(payload, a) {
+                out.push_str(&text_of(&ev, a));
             }
             rest = &rest[used..];
         }
@@ -579,15 +608,16 @@ pub fn text_of_frames<'a>(frames: impl IntoIterator<Item = &'a [u8]>) -> String 
     out
 }
 
-/// The `tool_detail` event of tool call `block` from a REPL cell's post (`repl_task`).
+/// The `tool_detail` event of tool call `block` from a REPL cell's post (`repl_task`), in `a`.
 #[must_use]
-pub fn tool_detail(block: &str, task: &serde_json::Value) -> Body {
-    Body::ToolDetail(Detail::of_task(block, task))
+pub fn tool_detail(block: &str, task: &proto::Map, a: H) -> Body {
+    Body::ToolDetail(Detail::of_task(block, task, a))
 }
 
-/// One event as plain text (empty for partials and what a reader skips).
+/// One event as plain text (empty for partials and what a reader skips); `a` holds the main argument a tool call's
+/// line shows while it is made.
 #[must_use]
-pub fn text_of(ev: &Event) -> String {
+pub fn text_of(ev: &Event, a: H) -> String {
     match &ev.body {
         Body::User { text, images } => {
             let mut out = String::from("\n");
@@ -603,7 +633,7 @@ pub fn text_of(ev: &Event) -> String {
         }
         Body::Block { kind: Kind::Thinking, .. } => "(thinking)\n".into(),
         Body::Block { text, .. } => format!("{text}\n"),
-        Body::ToolCall { name, input, .. } => format!("\u{25CF} {name}({})\n", harness_chat::main_arg(input)),
+        Body::ToolCall { name, input, .. } => format!("\u{25CF} {name}({})\n", harness_chat::main_arg(input, a)),
         Body::ToolResult { text, .. } => {
             let first: String = text.lines().next().unwrap_or("").chars().take(100).collect();
             let more = text.lines().count().saturating_sub(1);
@@ -645,9 +675,54 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The test heap's shared handle: what the daemon's `heap.shared()` is in a test.
+    fn h() -> H {
+        blaze_own::testing::heap().shared()
+    }
+
+    /// What the reducer holds, as text: the fields its `PartialEq` compares (but `at`, which is private), each in a form
+    /// with no allocator in it, so two transcripts compare though `H` (a handle) has no `PartialEq` of its own.
+    fn digest(t: &Transcript) -> String {
+        let a = t.allocator();
+        let mut out = format!(
+            "{:?}\nbusy {} agent {} model {} effort {} session {} title {} chosen {} {} plan_at {} cost {:?} queued {:?}\n",
+            t.items,
+            t.busy,
+            t.agent,
+            t.model,
+            t.effort,
+            t.session_id,
+            t.title,
+            t.chosen_model,
+            t.chosen_effort,
+            t.plan_at,
+            t.cost_usd,
+            t.queued.as_slice()
+        );
+        for m in t.models.iter() {
+            out += &proto::describe(m, a);
+        }
+        if let Some(c) = &t.context {
+            out += &proto::describe(c, a);
+        }
+        for w in t.plan.iter() {
+            out += &proto::describe(w, a);
+        }
+        for (b, d) in t.details.iter() {
+            out += &format!("\n{b}: {} {} {:?} {} {} {:?} {:?} {}", d.cell, d.status, d.ms, d.code, d.dropped, *d.value, *d.ui, d.logs);
+            for e in d.effects.iter() {
+                out += &format!(
+                    " [{} {} {} {} {} {:?} {:?} {} {:?}]",
+                    e.kind, e.doing, e.done, e.target, e.status, e.started_ms, e.ms, e.detail, *e.value
+                );
+            }
+        }
+        out
+    }
+
     struct Quiet;
     impl Adapter for Quiet {
-        fn events(&mut self, _: &str) -> Vec<Body> {
+        fn events(&mut self, _: &str, _: H) -> Vec<Body> {
             Vec::new()
         }
         fn user(&mut self, _: &str, _: &[String]) -> Vec<String> {
@@ -702,7 +777,7 @@ mod tests {
             json!({"ev": "context", "used": 18000, "window": 200000}),
         ]
         .iter()
-        .map(|v| Event::from_json(v).expect("a test event").body)
+        .map(|v| Event::from_json(&proto::from_json(v, h()), h()).expect("a test event").body)
         .collect()
     }
 
@@ -727,27 +802,28 @@ mod tests {
     fn a_restored_chat_is_the_chat_it_was() {
         let d = dir("roundtrip");
         let (tx, mut rx) = broadcast::channel(1024);
-        let chat = Chat::open("s1", &d, Box::new(Quiet)).unwrap();
-        assert_eq!(chat.context_summary(), None, "an older log without context metadata stays unknown");
-        let mut live = Transcript::default();
+        let chat = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
+        assert!(chat.context_summary().is_none(), "an older log without context metadata stays unknown");
+        let mut live = Transcript::new_in(h());
         let mut feed = Vec::new();
         let check = |chat: &Chat, live: &Transcript, feed: &[u8]| {
             let log = std::fs::read(d.join("chat")).unwrap();
             assert_eq!(&log[log::MAGIC.len()..], feed, "the log is the live feed's bytes");
-            let back = Chat::open("s1", &d, Box::new(Quiet)).unwrap();
+            let back = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
             let (history, _) = back.history_and_subscribe(&tx);
-            let live_frames: std::collections::HashSet<&[u8]> = log::read(&log).unwrap().records.iter().map(|r| r.frame).collect();
+            let live_frames: std::collections::HashSet<&[u8]> = log::read(&log, h()).unwrap().records.iter().map(|r| r.frame).collect();
             assert!(history.iter().all(|f| live_frames.contains(&f[..])), "every replayed frame is a live frame as it was sent");
-            let mut restored = Transcript::default();
-            restored.feed(&history.concat());
-            assert_eq!(&restored, live, "restored from the log vs fed live");
-            assert_eq!(back.store.lock().transcript, *live, "the daemon's fold of the file");
-            assert_eq!(chat.store.lock().transcript, *live, "the daemon's fold of the live events");
+            let mut restored = Transcript::new_in(h());
+            assert!(restored.feed(&history.concat()).is_clean());
+            let want = digest(live);
+            assert_eq!(digest(&restored), want, "restored from the log vs fed live");
+            assert_eq!(digest(&back.store.lock().transcript), want, "the daemon's fold of the file");
+            assert_eq!(digest(&chat.store.lock().transcript), want, "the daemon's fold of the live events");
             let summary = back.context_summary();
-            assert_eq!(summary, chat.context_summary(), "list context metadata restores from the same log events");
+            assert!(summary == chat.context_summary(), "list context metadata restores from the same log events");
             let expected = live.context.as_ref().map(|c| (c.used, c.window));
             assert_eq!(summary.map(|c| (c.used, c.window)), expected);
-            let latest_context_ts = log::read(&log).unwrap().records.iter().filter_map(|r| match &r.event {
+            let latest_context_ts = log::read(&log, h()).unwrap().records.iter().filter_map(|r| match &r.event {
                 Ok(Event { ts, body: Body::Context(_), .. }) => Some(*ts), _ => None,
             }).last();
             assert_eq!(summary.map(|c| c.updated_ms), latest_context_ts, "freshness is the recorded event time, not restore time");
@@ -762,7 +838,7 @@ mod tests {
             if matches!(ev, Body::Context(_)) { assert!(changed, "a context-only update must wake list watchers"); }
         }
         let got = drain(&mut rx);
-        live.feed(&got);
+        assert!(live.feed(&got).is_clean());
         feed.extend_from_slice(&got);
         assert_eq!(live.items.len(), 5, "{:#?}", live.items);
         assert!(matches!(&live.items[2], Item::Text { text, .. } if text == "Counting."), "the text before the call it streamed beside");
@@ -776,7 +852,7 @@ mod tests {
             if matches!(ev, Body::Context(_)) { assert!(changed, "a context-only update must wake list watchers"); }
         }
         let got = drain(&mut rx);
-        live.feed(&got);
+        assert!(live.feed(&got).is_clean());
         feed.extend_from_slice(&got);
         assert!(live.busy);
         assert_eq!(back.context_summary().map(|c| (c.used, c.window)), Some((18000, 200000)));
@@ -784,12 +860,12 @@ mod tests {
         // Without partials to replace, the replay is the live feed itself.
         let d2 = dir("whole");
         let (tx2, mut rx2) = broadcast::channel(1024);
-        let whole = Chat::open("s2", &d2, Box::new(Quiet)).unwrap();
+        let whole = Chat::open("s2", &d2, Box::new(Quiet), h()).unwrap();
         for ev in evs.iter().filter(|e| !e.partial() && !matches!(e, Body::ToolDetail(_))) {
             whole.record(ev.clone(), &tx2);
         }
         let sent = drain(&mut rx2);
-        let (history, _) = Chat::open("s2", &d2, Box::new(Quiet)).unwrap().history_and_subscribe(&tx2);
+        let (history, _) = Chat::open("s2", &d2, Box::new(Quiet), h()).unwrap().history_and_subscribe(&tx2);
         assert_eq!(history.concat(), sent, "a replay of the log is the live feed, byte for byte");
         std::fs::remove_dir_all(&d).unwrap();
         std::fs::remove_dir_all(&d2).unwrap();
@@ -802,33 +878,33 @@ mod tests {
     fn a_torn_last_frame_is_cut_and_reported() {
         let d = dir("torn");
         let (tx, _rx) = broadcast::channel(1024);
-        let chat = Chat::open("s1", &d, Box::new(Quiet)).unwrap();
+        let chat = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
         for ev in &events()[..3] {
             chat.record(ev.clone(), &tx);
         }
         drop(chat);
         let mut f = std::fs::OpenOptions::new().append(true).open(d.join("chat")).unwrap();
         // A whole frame that is not an event (CBOR 0xff is a break: never a value), then the next event, then half of one.
-        f.write_all(&harness_proto::frame::frame(harness_proto::frame::T_EVENT, &[0xff])).unwrap();
+        f.write_all(harness_proto::frame::frame(harness_proto::frame::T_EVENT, &[0xff], h()).as_slice()).unwrap();
         let next = events()[5].clone();
-        f.write_all(&Event { ts: 3, body: next }.frame()).unwrap();
-        let torn = Event { ts: 4, body: Body::Note { text: "never whole".into() } }.frame();
+        f.write_all(Event { ts: 3, body: next }.frame(h()).as_slice()).unwrap();
+        let torn = Event { ts: 4, body: note("never whole", h()) }.frame(h());
         f.write_all(&torn[..torn.len() - 3]).unwrap();
         drop(f);
-        let back = Chat::open("s1", &d, Box::new(Quiet)).unwrap();
+        let back = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
         let (history, _) = back.history_and_subscribe(&tx);
-        let mut t = Transcript::default();
-        t.feed(&history.concat());
+        let mut t = Transcript::new_in(h());
+        assert!(t.feed(&history.concat()).is_clean());
         assert_eq!(t.title, "count the files");
         let errors: Vec<&str> = t.items.iter().filter_map(|i| if let Item::Error { text } = i { Some(text.as_str()) } else { None }).collect();
         assert_eq!(errors.len(), 2, "{:#?}", t.items);
         assert!(errors[0].starts_with("record 4 of this chat's log"), "{errors:?}");
         assert!(errors[1].contains("torn frame"), "{errors:?}");
         assert!(t.items.iter().any(|i| matches!(i, Item::Thinking { text, .. } if text == "list them")), "the event after the bad frame stands: {:#?}", t.items);
-        back.record(Body::Note { text: "after the crash".into() }, &tx);
+        back.record(note("after the crash", h()), &tx);
         drop(back);
         let bytes = std::fs::read(d.join("chat")).unwrap();
-        let l = log::read(&bytes).unwrap();
+        let l = log::read(&bytes, h()).unwrap();
         assert_eq!(l.torn, None, "the torn tail was cut off");
         let bad: Vec<usize> = l.records.iter().filter(|r| r.event.is_err()).map(|r| r.n).collect();
         assert_eq!(bad, [4], "only the bad frame is bad; the report and the next event are whole");
@@ -841,18 +917,20 @@ mod tests {
     #[test]
     fn an_ndjson_log_is_converted_once() {
         let d = dir("ndjson");
-        let lines: String = events().iter().map(|b| format!("{}\n", serde_json::to_string(&Event { ts: 7, body: b.clone() }).unwrap())).collect();
+        // Each event as its NDJSON line: its JSON object (`ev`, `ts` and its fields), as the reducer of before wrote it.
+        let lines: String = events().iter().map(|b| format!("{}\n", proto::describe(&Event { ts: 7, body: b.clone() }, h()))).collect();
         std::fs::write(d.join("chat"), &lines).unwrap();
-        let err = Chat::open("s1", &d, Box::new(Quiet)).err().expect("an NDJSON log is refused");
+        let err = Chat::open("s1", &d, Box::new(Quiet), h()).err().expect("an NDJSON log is refused");
         assert!(format!("{err:#}").contains("NDJSON"), "{err:#}");
-        let steps = migrate::plan(false, Some(lines.as_bytes())).unwrap();
+        let steps = migrate::plan(false, Some(lines.as_bytes()), h()).unwrap();
         assert_eq!(steps.len(), 5);
-        std::fs::write(d.join("chat"), migrate::convert(lines.as_bytes())).unwrap();
-        let back = Chat::open("s1", &d, Box::new(Quiet)).unwrap();
+        std::fs::write(d.join("chat"), migrate::convert(lines.as_bytes(), h()).as_slice()).unwrap();
+        let back = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
         assert_eq!(back.title(), "count the files");
         let bytes = std::fs::read(d.join("chat")).unwrap();
-        assert_eq!(log::read(&bytes).unwrap().records.len(), events().len());
-        assert_eq!(migrate::plan(false, Some(&bytes)).unwrap(), [migrate::Step::Mark], "a converted log is only marked");
+        assert_eq!(log::read(&bytes, h()).unwrap().records.len(), events().len());
+        let again = migrate::plan(false, Some(&bytes), h()).unwrap();
+        assert!(matches!(again.as_slice(), [migrate::Step::Mark]), "a converted log is only marked");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

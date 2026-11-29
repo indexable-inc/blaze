@@ -1,0 +1,27 @@
+[package]
+name = "blaze-hex"
+description = "hexadecimal (RFC 4648 section 8), the one implementation: bytes and integers encoded into the caller's buffer or a fixed array (sixteen bytes at a time by a vector table lookup), into a `String<A>` in the caller's allocator or through `Display`; decoded either case or lowercase only into a buffer or fixed array, with typed errors naming the byte offset; `no_std`, no `alloc`"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# `String<A>` and `Vec<u8, A>` for the forms that allocate, in the allocator the caller names.
+blaze-own.workspace = true
+
+[dev-dependencies]
+# Properties: decode(encode(x)) == x, and the vector path equals the scalar one.
+blaze-sim.workspace = true
+# `blaze_own::testing::heap()`: a test's root allocator (D102), in place of `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

@@ -228,13 +228,22 @@ impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
             }
             found
         } else {
+            // A row past `u32`/`usize` or missing is absent here (the world is asked); a row
+            // whose signature the table cannot read fails by name, never asks the world instead.
             let row = usize::try_from(ordinal - crate::coroutine_id::CLOSURE_BASE).ok();
-            row.and_then(|r| own.sigs.get(r).copied()).and_then(|sig| match types.node(sig).ok()? {
-                PNode::FnPtr(io, _) => types.list(io).ok()?.last().copied(),
-                _ => None,
-            })
+            match row.and_then(|r| own.sigs.get(r).copied()) {
+                Some(sig) => match types.node(sig)? {
+                    PNode::FnPtr(io, _) => types.list(io)?.last().copied(),
+                    _ => None,
+                },
+                None => None,
+            }
         };
-        let Some(PNode::Future(_, output, interior)) = ty.and_then(|t| types.node(t).ok()) else {
+        let node = match ty {
+            Some(t) => Some(types.node(t)?),
+            None => None,
+        };
+        let Some(PNode::Future(_, output, interior)) = node else {
             return self.asked.coroutine_of(cx, owner, ordinal, args, depth);
         };
         let n = cx.list_len(args);
@@ -978,7 +987,11 @@ pub(crate) fn select_owning_owner<W: World>(
     args: &[PTy],
     ground: &mut PortableTys<'_>,
 ) -> Result<Option<(ItemKey, List)>, ResolveError> {
-    if let Ok(preds) = reads.predicates(owner) {
+    // The owner's where-clauses are assumed before selection: a `Need` or an error is passed
+    // up (`ResolveError::Missing` / `Check`), never read as "no where-clauses", which could
+    // select an impl a where-clause excludes.
+    {
+        let preds = reads.predicates(owner)?;
         for clause in preds.clauses {
             let goal = match *clause {
                 PClause::Trait { trait_, args } => Goal::Trait {

@@ -88,9 +88,9 @@ pub(crate) enum DeltaError {
 }
 
 fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64, DeltaError> {
-    blaze_kit::codec::read_uleb128(bytes, at, 0).map_err(|error| match error {
-        blaze_kit::codec::CodecError::Truncated { .. } => DeltaError::Truncated,
-        _ => DeltaError::Corrupt("a varint past ten bytes"),
+    blaze_leb128::read_u64(bytes, at).map_err(|error| match error {
+        blaze_leb128::LebError::Truncated => DeltaError::Truncated,
+        _ => DeltaError::Corrupt("a varint past ten bytes or 64 bits"),
     })
 }
 

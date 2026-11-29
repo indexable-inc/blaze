@@ -48,12 +48,14 @@ use super::mfunc::{
 #[cfg(any(debug_assertions, test))]
 use super::mfunc::{MVerifyError, mverify};
 use super::mopt::{MOptStats, optimize_mfunc};
-use super::mra::{MRaError, MRaOpts, MRaOut, MRaStats, allocate_mfunc};
+use super::mra::{LivenessPhase, MRaError, MRaOpts, MRaOut, MRaStats, allocate_mfunc};
 use super::msched::{MSchedStats, TargetModel, schedule_mfunc};
 
 const TIER: TierName = TierName::Sota;
 
-/// Maximum supported stack frame size (16 MiB, addressable by two 12-bit `sub`/`add sp` immediates).
+/// Twice the largest stacked call-argument (or `byval` copy) area a signature may take, decided
+/// before selection by `check_misel_subset`. The frame itself has no limit below `u32`: every
+/// `SP`-relative address and adjustment takes `super::FrameOffForm`.
 const FRAME_LIMIT: u32 = 1 << 24;
 
 /// Maximum stack slot alignment exponent (`2^12 = 4 KiB`, matching `pass.rs` and `isel.rs`).
@@ -245,26 +247,16 @@ pub fn emit_mfunc_ssa_a64<'a>(
         }
         (MOptStats::default(), MSchedStats::default())
     } else {
-        #[cfg(any(debug_assertions, test))]
-        mverify(&sel.mfunc).map_err(map_verify_err)?;
+        mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::Selected, e, Some(&sel.origin)))?;
         let target_model = TargetModel::from_machine(opts.machine);
         let mopt_pre = optimize_mfunc(&mut sel.mfunc, alloc);
         if !sel.unwind_entries.is_empty() {
             add_unwind_cfg_edges(&mut sel.mfunc, &sel.unwind_entries, alloc);
         }
-        #[cfg(any(debug_assertions, test))]
-        mverify(&sel.mfunc).map_err(|_| TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel internal post-mopt_pre mverify failure",
-        })?;
+        // `mopt` renumbers instructions: from here an `MInst` names no LIR instruction.
+        mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::AfterMoptPre, e, None))?;
         let msched_pre = schedule_mfunc(&mut sel.mfunc, target_model, alloc);
-        #[cfg(any(debug_assertions, test))]
-        mverify(&sel.mfunc).map_err(|_| TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel internal post-msched_pre mverify failure",
-        })?;
+        mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::AfterMschedPre, e, None))?;
         (mopt_pre, msched_pre)
     };
 
@@ -282,7 +274,12 @@ pub fn emit_mfunc_ssa_a64<'a>(
         spill_base_off: sel.spill_base_off,
         fast_mode: opts.fast_mode,
     };
-    let mra_out = allocate_mfunc(&mut sel.mfunc, mra_opts, alloc).map_err(map_mra_err)?;
+    // In fast mode no pass ran between selection and `mra`: the input's `MInst`s are the
+    // selection's, so a refusal naming one names the LIR instruction it was selected for, and
+    // `mra`'s input check is the first check of the selection's output.
+    let mra_origin = if opts.fast_mode { Some(&sel.origin) } else { None };
+    let mra_out = allocate_mfunc(&mut sel.mfunc, mra_opts, alloc)
+        .map_err(|e| map_mra_err(e, opts.fast_mode, mra_origin))?;
 
     // 8. Exact AAPCS64 / preserve_all_cold prologue & epilogue lowering + incoming stack-arg patching.
     let frame_info = insert_prologue_epilogue(
@@ -309,10 +306,8 @@ pub fn emit_mfunc_ssa_a64<'a>(
         (mopt_post, msched_post)
     };
 
-    // 10. Post-RA structural verification (debug/test; `mencode` also verifies before encoding)
-    //     & 1-pass binary encoding with >32KB branch relaxation.
-    #[cfg(any(debug_assertions, test))]
-    mverify(&sel.mfunc).map_err(map_verify_err)?;
+    // 10. Post-RA structural verification & 1-pass binary encoding with >32KB branch relaxation.
+    mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::PostRa, e, None))?;
     let encoded = mencode(&sel.mfunc, alloc).map_err(map_encode_err)?;
 
     // 11. Assemble final `Emitted<'a>` code record directly from `EncodedMFunc` + side tables.
@@ -337,52 +332,196 @@ pub fn emit_mfunc_ssa_a64<'a>(
     Ok((emitted, frame_info.final_clobbers, stats))
 }
 
-#[cfg(any(debug_assertions, test))]
-fn map_verify_err(_err: MVerifyError) -> TierError {
-    TierError::Refused {
-        tier: TIER,
-        inst: None,
-        what: "misel internal mverify failure",
+/// Which LIR instruction each run of selected machine instructions came from: rows of `(first
+/// MInst, LIR instruction or NONE_U32)` in instruction order, one per lowered LIR instruction,
+/// and a `NONE_U32` row where code no single LIR instruction owns begins (a block's entry copies,
+/// the tail's edge-split and trap blocks). True of the selection's numbering only: a pass that
+/// renumbers instructions (`mopt`, `msched`, `mra`'s rewrite) ends it.
+struct LirOrigin<'a> {
+    rows: Vec<(u32, u32), Alloc<'a>>,
+}
+
+impl LirOrigin<'_> {
+    /// Code from machine instruction `at` on was selected for LIR instruction `lir` (or for none:
+    /// `NONE_U32`).
+    fn mark(&mut self, at: usize, lir: u32) {
+        self.rows.push((u32_of(at).unwrap_or(u32::MAX), lir));
+    }
+
+    /// The LIR instruction machine instruction `m` was selected for, where one was.
+    fn lir_inst_of(&self, m: MInst) -> Option<u32> {
+        let after = self.rows.partition_point(|&(start, _)| start <= m.0);
+        let &(_, lir) = self.rows.get(after.checked_sub(1)?)?;
+        (lir != NONE_U32).then_some(lir)
     }
 }
 
-fn map_mra_err(err: MRaError) -> TierError {
-    match err {
-        MRaError::FunctionTooLarge | MRaError::InvalidSpillOffset { .. } => TierError::TooLarge {
-            tier: TIER,
-            what: "register allocation frame or function size",
-        },
-        MRaError::UndefinedVReg { .. } => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: UndefinedVReg",
-        },
-        MRaError::UninitializedSpillSlot { .. } => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: UninitializedSpillSlot",
-        },
-        MRaError::SpillScratchExhausted { .. } => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: SpillScratchExhausted",
-        },
-        MRaError::LivenessDidNotConverge => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: LivenessDidNotConverge",
-        },
-        MRaError::InvalidParallelCopy { .. } => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: InvalidParallelCopy",
-        },
-        MRaError::VerifyFailed(_) | MRaError::NotInSsa | MRaError::UnsupportedVRegClass { .. } => {
-            TierError::Refused {
-                tier: TIER,
-                inst: None,
-                what: "misel register allocation refused function",
+/// Where in `misel`'s pipeline an `mverify` refusal was met, which says whose bug it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VerifyStage {
+    /// The selection's output, checked before `mopt` (full mode).
+    Selected,
+    /// `mra`'s check of what it is handed, in fast mode: no pass ran after the selection, so this
+    /// is the first check of the selection's output and its bug is the selection's.
+    MraInputFast,
+    /// `mra`'s check of what it is handed, in full mode (after `msched_pre`, which was checked).
+    MraInputFull,
+    AfterMoptPre,
+    AfterMschedPre,
+    /// What `mra` rewrote: its bug.
+    MraOutput,
+    /// After the prologue, the epilogue and the post-RA passes.
+    PostRa,
+}
+
+/// `$stage: <the MVerifyError variant>`, a `&'static str` for each variant (`TierError::Refused`
+/// holds no more): exhaustive, so a new variant is named here or does not build.
+macro_rules! mverify_variant_what {
+    ($stage:literal, $err:expr) => {
+        match $err {
+            MVerifyError::ColumnLengthMismatch => concat!($stage, ": ColumnLengthMismatch"),
+            MVerifyError::EmptyFunction => concat!($stage, ": EmptyFunction"),
+            MVerifyError::BlockOutOfBounds { .. } => concat!($stage, ": BlockOutOfBounds"),
+            MVerifyError::DuplicateBlockInOrder { .. } => concat!($stage, ": DuplicateBlockInOrder"),
+            MVerifyError::InvalidBlockRange { .. } => concat!($stage, ": InvalidBlockRange"),
+            MVerifyError::InvalidCfgCsr { .. } => concat!($stage, ": InvalidCfgCsr"),
+            MVerifyError::InvalidBranchTarget { .. } => concat!($stage, ": InvalidBranchTarget"),
+            MVerifyError::InvalidTerminatorPlacement { .. } => {
+                concat!($stage, ": InvalidTerminatorPlacement (an instruction after a terminator)")
             }
+            MVerifyError::MissingExitTerminator { .. } => {
+                concat!($stage, ": MissingExitTerminator (the last block falls off the function)")
+            }
+            MVerifyError::InvalidNoteChain { .. } => concat!($stage, ": InvalidNoteChain"),
+            MVerifyError::UnloweredVReg { .. } => concat!($stage, ": UnloweredVReg"),
+            MVerifyError::UnloweredParallelCopy { .. } => concat!($stage, ": UnloweredParallelCopy"),
+            MVerifyError::InvalidParallelCopyRange { .. } => concat!($stage, ": InvalidParallelCopyRange"),
+            MVerifyError::VRegOutOfBounds { .. } => concat!($stage, ": VRegOutOfBounds"),
+            MVerifyError::VRegClassMismatch { .. } => {
+                concat!($stage, ": VRegClassMismatch (a vreg of the wrong register class for its operand)")
+            }
+            MVerifyError::InvalidPReg { .. } => concat!($stage, ": InvalidPReg"),
+            MVerifyError::ReservedPlatformReg { .. } => concat!($stage, ": ReservedPlatformReg (x18)"),
+            MVerifyError::IllegalPRegForOperand { .. } => concat!(
+                $stage,
+                ": IllegalPRegForOperand (SP where the operand reads register 31 as XZR, XZR where it reads SP, or NZCV as a register)"
+            ),
+            MVerifyError::InvalidEncodingOperand { .. } => {
+                concat!($stage, ": InvalidEncodingOperand (an immediate, shift or address mode AArch64 does not encode)")
+            }
+            MVerifyError::VFlagDefOnNonFlagWriter { .. } => concat!($stage, ": VFlagDefOnNonFlagWriter"),
+            MVerifyError::VFlagUseOnNonFlagReader { .. } => concat!($stage, ": VFlagUseOnNonFlagReader"),
+            MVerifyError::OverlappingLiveVFlags { .. } => {
+                concat!($stage, ": OverlappingLiveVFlags (flags read after another flag write in the block)")
+            }
+            MVerifyError::UndefinedVFlagUse { .. } => {
+                concat!($stage, ": UndefinedVFlagUse (flags read with no write earlier in the block)")
+            }
+        }
+    };
+}
+
+fn mverify_what(stage: VerifyStage, err: MVerifyError) -> &'static str {
+    match stage {
+        VerifyStage::Selected => mverify_variant_what!("misel's selection made machine code that does not verify", err),
+        VerifyStage::MraInputFast => mverify_variant_what!(
+            "misel's selection made machine code that does not verify (met by mra's input check: fast mode checks nothing before it)",
+            err
+        ),
+        VerifyStage::MraInputFull => mverify_variant_what!("misel mra was handed machine code that does not verify", err),
+        VerifyStage::AfterMoptPre => mverify_variant_what!("misel's pre-RA mopt made machine code that does not verify", err),
+        VerifyStage::AfterMschedPre => mverify_variant_what!("misel's pre-RA msched made machine code that does not verify", err),
+        VerifyStage::MraOutput => mverify_variant_what!("misel mra rewrote the function into machine code that does not verify", err),
+        VerifyStage::PostRa => mverify_variant_what!("misel's post-RA machine code does not verify", err),
+    }
+}
+
+/// The machine instruction an `mverify` refusal names, where it names one.
+const fn mverify_inst(err: MVerifyError) -> Option<MInst> {
+    match err {
+        MVerifyError::ColumnLengthMismatch
+        | MVerifyError::EmptyFunction
+        | MVerifyError::BlockOutOfBounds { .. }
+        | MVerifyError::DuplicateBlockInOrder { .. }
+        | MVerifyError::InvalidBlockRange { .. }
+        | MVerifyError::InvalidCfgCsr { .. }
+        | MVerifyError::MissingExitTerminator { .. } => None,
+        MVerifyError::InvalidBranchTarget { inst, .. }
+        | MVerifyError::InvalidTerminatorPlacement { inst, .. }
+        | MVerifyError::InvalidNoteChain { inst, .. }
+        | MVerifyError::UnloweredVReg { inst, .. }
+        | MVerifyError::UnloweredParallelCopy { inst }
+        | MVerifyError::InvalidParallelCopyRange { inst }
+        | MVerifyError::VRegOutOfBounds { inst, .. }
+        | MVerifyError::VRegClassMismatch { inst, .. }
+        | MVerifyError::InvalidPReg { inst, .. }
+        | MVerifyError::ReservedPlatformReg { inst, .. }
+        | MVerifyError::IllegalPRegForOperand { inst, .. }
+        | MVerifyError::InvalidEncodingOperand { inst }
+        | MVerifyError::VFlagDefOnNonFlagWriter { inst, .. }
+        | MVerifyError::VFlagUseOnNonFlagReader { inst, .. }
+        | MVerifyError::OverlappingLiveVFlags { inst, .. }
+        | MVerifyError::UndefinedVFlagUse { inst, .. } => Some(inst),
+    }
+}
+
+/// `err`, met at `stage`, as `misel`'s refusal: the stage and the variant named, and the LIR
+/// instruction the machine instruction it names was selected for when `origin` still numbers
+/// the function's instructions.
+fn mverify_refusal(stage: VerifyStage, err: MVerifyError, origin: Option<&LirOrigin<'_>>) -> TierError {
+    let inst = match (origin, mverify_inst(err)) {
+        (Some(origin), Some(m)) => origin.lir_inst_of(m),
+        _ => None,
+    };
+    TierError::Refused { tier: TIER, inst, what: mverify_what(stage, err) }
+}
+
+/// `mra`'s refusal as `misel`'s, every variant named. `origin` is the selection's numbering when
+/// no pass renumbered the function before `mra` (fast mode): a variant naming an input `MInst`
+/// then names the LIR instruction it was selected for.
+fn map_mra_err(err: MRaError, fast_mode: bool, origin: Option<&LirOrigin<'_>>) -> TierError {
+    let at = |m: MInst| origin.and_then(|o| o.lir_inst_of(m));
+    let refused = |inst: Option<u32>, what: &'static str| TierError::Refused { tier: TIER, inst, what };
+    match err {
+        MRaError::InputMalformed(e) => {
+            let stage = if fast_mode { VerifyStage::MraInputFast } else { VerifyStage::MraInputFull };
+            mverify_refusal(stage, e, origin)
+        }
+        MRaError::OutputMalformed(e) => mverify_refusal(VerifyStage::MraOutput, e, None),
+        MRaError::NotInSsa => refused(None, "misel mra: the function handed in is not in SSA form (NotInSsa)"),
+        MRaError::FunctionTooLarge => TierError::TooLarge {
+            tier: TIER,
+            what: "misel mra: an instruction, range or register index past u32 (FunctionTooLarge)",
+        },
+        MRaError::InvalidSpillOffset { .. } => TierError::TooLarge {
+            tier: TIER,
+            what: "misel mra: a spill slot offset past u32, or a misaligned spill base (InvalidSpillOffset)",
+        },
+        MRaError::UnsupportedVRegClass { .. } => {
+            refused(None, "misel mra: a live vreg of class Nzcv, which has no register or spill form (UnsupportedVRegClass)")
+        }
+        MRaError::InvalidParallelCopy { inst } => refused(
+            at(inst),
+            "misel mra: a ParallelCopy with a duplicate destination, mismatched banks or an illegal register (InvalidParallelCopy)",
+        ),
+        MRaError::LivenessDidNotConverge { phase: LivenessPhase::PhysDefReach, .. } => refused(
+            None,
+            "misel mra: the physical-register reach dataflow passed its lattice height (LivenessDidNotConverge: a dataflow bug)",
+        ),
+        MRaError::LivenessDidNotConverge { phase: LivenessPhase::PhysLive, .. } => refused(
+            None,
+            "misel mra: the physical-register liveness worklist passed its lattice height (LivenessDidNotConverge: a dataflow bug)",
+        ),
+        MRaError::SpillScratchExhausted { inst } => refused(
+            at(inst),
+            "misel mra: one instruction needs more spilled operands than the reserved scratch registers (SpillScratchExhausted)",
+        ),
+        MRaError::UndefinedVReg { .. } => refused(None, "misel mra: a vreg used with no definition (UndefinedVReg)"),
+        MRaError::UninitializedSpillSlot { .. } => {
+            refused(None, "misel mra: a spill slot read that no store writes (UninitializedSpillSlot)")
+        }
+        MRaError::MissingCallClobbers { inst, .. } => {
+            refused(at(inst), "misel mra: a call instruction has no CallClobbers row (MissingCallClobbers)")
         }
     }
 }
@@ -2236,11 +2375,14 @@ const fn float_cond_to_mcond(c: FloatCond) -> Option<MCond> {
     }
 }
 
+/// The clobbers of the direct call at `lir_inst`: its callee's summary from `table`, or for a
+/// callee with none the bound every convention keeps within (`super::UNSUMMARISED_CALLEE_CLOBBERS`
+/// says why that is not a guess at the callee's ABI).
 fn lookup_lir_call_clobbers(table: &[(u32, CallClobbers)], lir_inst: u32) -> CallClobbers {
-    if let Ok(pos) = table.binary_search_by_key(&lir_inst, |&(idx, _)| idx) {
-        return table[pos].1;
+    match table.binary_search_by_key(&lir_inst, |&(idx, _)| idx) {
+        Ok(pos) => table[pos].1,
+        Err(_) => super::UNSUMMARISED_CALLEE_CLOBBERS,
     }
-    CallClobbers::C_ABI_ARM64
 }
 
 /// Converts a LIR block's `BlockLayout` frequency/cold/depth info into a `mra` block weight.
@@ -2305,6 +2447,9 @@ enum CallCallee {
 
 struct SelectOut<'a> {
     mfunc: MFunc<'a>,
+    /// Which LIR instruction each run of `mfunc`'s instructions was selected for, until a pass
+    /// renumbers them.
+    origin: LirOrigin<'a>,
     targets: TargetTable<'a>,
     relro: RelroData<'a>,
     trap_kinds: Vec<(TrapKind, Option<u32>, Held), Alloc<'a>>,
@@ -2397,6 +2542,8 @@ struct Selector<'a, 'v> {
     opts: MIseOpts<'v>,
     alloc: Alloc<'a>,
     mfunc: MFunc<'a>,
+    /// Which LIR instruction each run of `mfunc`'s instructions was selected for.
+    origin: LirOrigin<'a>,
     targets: TargetTable<'a>,
     relro: RelroData<'a>,
     data_relro_off: Vec<Option<u32>, Alloc<'a>>,
@@ -2913,67 +3060,38 @@ impl<'a, 'v> Selector<'a, 'v> {
         Ok(())
     }
 
-    /// Emits `dst = SP + off` (using 1 or 2 `AddImm`s, marked `REMATERIALIZABLE` when single).
+    /// Emits `dst = SP + off` for any frame offset ([`super::FrameOffForm`]): one `AddImm`
+    /// (marked `REMATERIALIZABLE`) when it encodes, else two instructions through a fresh vreg.
     fn emit_sp_plus_off(&mut self, dst: MReg, off: u32) {
-        let hi = off >> 12;
-        let lo = off & 0xfff;
-        if hi == 0 {
-            let lo16 = u16_of(lo).unwrap_or(0);
-            self.push_op(
-                MOp::AddImm {
-                    dst,
-                    rn: MReg::SP,
-                    imm12: lo16,
-                    shift12: false,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::REMATERIALIZABLE,
-            );
-        } else if lo == 0 {
-            let hi16 = u16_of(hi).unwrap_or(0);
-            self.push_op(
-                MOp::AddImm {
-                    dst,
-                    rn: MReg::SP,
-                    imm12: hi16,
-                    shift12: true,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::REMATERIALIZABLE,
-            );
-        } else {
-            let tmp = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-            let hi16 = u16_of(hi).unwrap_or(0);
-            let lo16 = u16_of(lo).unwrap_or(0);
-            self.push_op(
-                MOp::AddImm {
-                    dst: MReg::V(tmp),
-                    rn: MReg::SP,
-                    imm12: hi16,
-                    shift12: true,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-            );
-            self.push_op(
-                MOp::AddImm {
-                    dst,
-                    rn: MReg::V(tmp),
-                    imm12: lo16,
-                    shift12: false,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-            );
+        let form = super::FrameOffForm::of(off);
+        let mid = match form {
+            super::FrameOffForm::HighLow(..) => MReg::V(self.mfunc.alloc_vreg(VRegClass::Gpr64)),
+            super::FrameOffForm::Reg(_) => MReg::V(self.mfunc.alloc_vreg(VRegClass::Gpr32)),
+            super::FrameOffForm::Low(_) | super::FrameOffForm::High(_) => dst,
+        };
+        let (ops, len) = super::frame_off_ops(dst, MReg::SP, off, mid, false);
+        let flags = if form.needs_mid() { MInstFlags::NONE } else { MInstFlags::REMATERIALIZABLE };
+        for &op in ops.iter().take(len) {
+            self.push_op(op, flags);
         }
     }
 
     /// Emits `dst = rn + off` (signed 64-bit byte offset), choosing `AddImm`/`SubImm` when small.
+    /// `SP` as `base` takes the frame-offset forms: `mov` and the shifted-register `add` this
+    /// falls to for a far offset read register 31 as `XZR`, never `SP`.
     fn emit_ptr_add_const(&mut self, dst: MReg, base: MReg, off: i64) {
+        if base == MReg::SP {
+            if let Ok(frame_off) = u32::try_from(off) {
+                self.emit_sp_plus_off(dst, frame_off);
+                return;
+            }
+            // Below `SP` or past 4 GiB above it: no frame offset; copy `SP` to a general register
+            // (`add x, sp, #0`) and take the general path from it.
+            let sp_copy = MReg::V(self.mfunc.alloc_vreg(VRegClass::Gpr64));
+            self.emit_sp_plus_off(sp_copy, 0);
+            self.emit_ptr_add_const(dst, sp_copy, off);
+            return;
+        }
         if off == 0 {
             self.push_op(MOp::Mov { dst, src: base, wide: true }, MInstFlags::NONE);
             return;
@@ -3072,6 +3190,21 @@ impl<'a, 'v> Selector<'a, 'v> {
             self.emit_ptr_add_const(MReg::V(tmp), base, off);
             AddrMode::BaseOff { base: MReg::V(tmp), off: 0 }
         }
+    }
+
+    /// `[base + off]` and `[base + off + 8]` for the two `X64` halves of an `I128` access: both
+    /// direct when both encode, else `base + off` formed once (`base` may be `SP`) and the halves
+    /// at `+0`/`+8` from it (so Pass 3 can still pair them into one `Stp`).
+    fn addr_pair_x64(&mut self, base: MReg, off: i64) -> (AddrMode, AddrMode) {
+        let hi_off = off.saturating_add(8);
+        if let (Some(lo), Some(hi)) =
+            (fits_base_off_checked(off, MemSize::X64), fits_base_off_checked(hi_off, MemSize::X64))
+        {
+            return (AddrMode::BaseOff { base, off: lo }, AddrMode::BaseOff { base, off: hi });
+        }
+        let tmp = MReg::V(self.mfunc.alloc_vreg(VRegClass::Gpr64));
+        self.emit_ptr_add_const(tmp, base, off);
+        (AddrMode::BaseOff { base: tmp, off: 0 }, AddrMode::BaseOff { base: tmp, off: 8 })
     }
 
     /// Lazily gets or creates the cold trap block for div-by-zero (`BRK_DIV_ZERO`).
@@ -4130,16 +4263,12 @@ impl<'a, 'v> Selector<'a, 'v> {
     fn lower_i128_store(&mut self, val: Value, ptr: Value, off: i32, flags: Flags, pat: SelPattern) {
         let (lo, hi) = self.get_i128_pair(val, true);
         let (addr_lo, addr_hi) = match pat {
-            SelPattern::MemSp { off: sp_off } => (
-                self.addr_base_off(MReg::SP, i64::from(sp_off), MemSize::X64),
-                self.addr_base_off(MReg::SP, i64::from(sp_off) + 8, MemSize::X64),
-            ),
+            // `MemSp` was matched at `Q128` (scaled reach 65520): past the `X64` reach of 32760
+            // the halves' address is formed once from `SP`.
+            SelPattern::MemSp { off: sp_off } => self.addr_pair_x64(MReg::SP, i64::from(sp_off)),
             SelPattern::MemBaseOff { base, off: comb_off } => {
                 let br = self.get_val(Value(base), false);
-                (
-                    self.addr_base_off(br, i64::from(comb_off), MemSize::X64),
-                    self.addr_base_off(br, i64::from(comb_off) + 8, MemSize::X64),
-                )
+                self.addr_pair_x64(br, i64::from(comb_off))
             }
             SelPattern::MemScaledIdx { base, idx, shift } => {
                 let br = self.get_val(Value(base), false);
@@ -4164,10 +4293,7 @@ impl<'a, 'v> Selector<'a, 'v> {
             }
             _ => {
                 let br = self.get_val(ptr, false);
-                (
-                    self.addr_base_off(br, i64::from(off), MemSize::X64),
-                    self.addr_base_off(br, i64::from(off) + 8, MemSize::X64),
-                )
+                self.addr_pair_x64(br, i64::from(off))
             }
         };
         let is_vol = flags.contains(Flags::VOLATILE);
@@ -10858,9 +10984,8 @@ fn select_mfunc_ssa<'a>(
         tier: TIER,
         what: "stack frame",
     })?;
-    if spill_base_off >= FRAME_LIMIT / 2 {
-        return Err(TierError::TooLarge { tier: TIER, what: "local stack frame" });
-    }
+    // No cap on the frame below `u32`: every `SP`-relative address and adjustment takes
+    // `super::FrameOffForm`, which reaches any `u32` offset.
 
     // 3. Populate per-instruction metadata (`inst_sel`, `inst_lower`) in two single-slab SoAs.
     let mut inst_sel = InstSelSoa::from_elem_in(
@@ -11105,6 +11230,7 @@ fn select_mfunc_ssa<'a>(
         opts,
         alloc,
         mfunc,
+        origin: LirOrigin { rows: Vec::with_capacity_in(n_insts.saturating_add(n_blocks).saturating_add(1), alloc) },
         targets: TargetTable::new(alloc),
         relro: RelroData::new(alloc),
         data_relro_off: vec_filled(view.datas.len(), None, alloc),
@@ -11165,6 +11291,9 @@ fn select_mfunc_ssa<'a>(
         sel.cur_weight = mra_weight_for_lir_block(layout, lir_b);
         sel.live_cmp = None;
         sel.mfunc.begin_block(entry_mblk);
+        // The block's entry copies (parameters, the landing pad's exception pointer) are no
+        // one LIR instruction's.
+        sel.origin.mark(sel.mfunc.ops.len(), NONE_U32);
 
         // Entry block: lower incoming register & stack parameters cleanly!
         if lir_b == 0 {
@@ -11264,6 +11393,7 @@ fn select_mfunc_ssa<'a>(
         let range = view.block(Block(b_u32));
         let start_inst = view.params(Block(b_u32)).end;
         for inst in start_inst..range.end {
+            sel.origin.mark(sel.mfunc.ops.len(), u32_of(inst).unwrap_or(NONE_U32));
             sel.lower_inst(inst, next_lir, &mut scratch_pairs)?;
         }
 
@@ -11285,7 +11415,9 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    // 6. Emit deferred non-fallthrough `Br` edge-split blocks at the tail.
+    // 6. Emit deferred non-fallthrough `Br` edge-split blocks at the tail (no one LIR
+    // instruction's code, nor are the trap blocks after them).
+    sel.origin.mark(sel.mfunc.ops.len(), NONE_U32);
     let n_splits = sel.deferred_splits.len();
     for si in 0..n_splits {
         let Some(&sp) = sel.deferred_splits.get(si) else {
@@ -11296,7 +11428,11 @@ fn select_mfunc_ssa<'a>(
         let pe = ps.saturating_add(usize::from(sp.copy_len)).min(sel.deferred_pairs.len());
         if ps < pe {
             let start = u32_of(sel.mfunc.copy_pairs.len()).unwrap_or(u32::MAX);
-            let len = u16::try_from(pe - ps).unwrap_or(u16::MAX);
+            // `ParallelCopy`'s length is a u16: more pairs on one edge are refused, never cut.
+            let len = u16::try_from(pe - ps).map_err(|_| TierError::TooLarge {
+                tier: TIER,
+                what: "misel: one edge's parallel copy (past 65535 pairs)",
+            })?;
             for k in ps..ps + usize::from(len) {
                 if let Some(&pair) = sel.deferred_pairs.get(k) {
                     sel.mfunc.copy_pairs.push(pair);
@@ -11335,6 +11471,7 @@ fn select_mfunc_ssa<'a>(
 
     Ok(SelectOut {
         mfunc: sel.mfunc,
+        origin: sel.origin,
         targets: sel.targets,
         relro: sel.relro,
         trap_kinds: sel.trap_kinds,
@@ -11571,55 +11708,21 @@ enum SaveEntry {
     FpSingle { v: u8, off: u32, size: MemSize },
 }
 
+/// `sp -= bytes` (`is_sub`) or `sp += bytes`, any `u32` ([`super::FrameOffForm`]): below 16 MiB
+/// through `SP` alone, from 16 MiB through `X16` (free in a prologue and an epilogue: `IP0`
+/// holds no argument and no return value).
 fn push_sp_adjust(func: &mut MFunc<'_>, is_sub: bool, bytes: u32) {
-    let hi = bytes >> 12;
-    let lo = bytes & 0xfff;
-    let fl = MInstFlags::PINNED;
-    if hi != 0 {
-        let hi16 = u16_of(hi).unwrap_or(0);
-        let op = if is_sub {
-            MOp::SubImm {
-                dst: MReg::SP,
-                rn: MReg::SP,
-                imm12: hi16,
-                shift12: true,
-                wide: true,
-                sets_flags: false,
-            }
-        } else {
-            MOp::AddImm {
-                dst: MReg::SP,
-                rn: MReg::SP,
-                imm12: hi16,
-                shift12: true,
-                wide: true,
-                sets_flags: false,
-            }
-        };
-        func.push_inst(op, fl);
+    if bytes == 0 {
+        return;
     }
-    if lo != 0 {
-        let lo16 = u16_of(lo).unwrap_or(0);
-        let op = if is_sub {
-            MOp::SubImm {
-                dst: MReg::SP,
-                rn: MReg::SP,
-                imm12: lo16,
-                shift12: false,
-                wide: true,
-                sets_flags: false,
-            }
-        } else {
-            MOp::AddImm {
-                dst: MReg::SP,
-                rn: MReg::SP,
-                imm12: lo16,
-                shift12: false,
-                wide: true,
-                sets_flags: false,
-            }
-        };
-        func.push_inst(op, fl);
+    let mid = if matches!(super::FrameOffForm::of(bytes), super::FrameOffForm::Reg(_)) {
+        MReg::p(PReg::X16)
+    } else {
+        MReg::SP
+    };
+    let (ops, len) = super::frame_off_ops(MReg::SP, MReg::SP, bytes, mid, is_sub);
+    for &op in ops.iter().take(len) {
+        func.push_inst(op, MInstFlags::PINNED);
     }
 }
 
@@ -11657,47 +11760,10 @@ fn push_base_mem_single(
         return;
     }
 
-    let hi = off >> 12;
-    let lo = off & 0xfff;
-    let hi16 = u16_of(hi).unwrap_or(0);
-    let lo16 = u16_of(lo).unwrap_or(0);
-    if hi != 0 {
-        func.push_inst(
-            MOp::AddImm {
-                dst: MReg::p(PReg::X16),
-                rn: base,
-                imm12: hi16,
-                shift12: true,
-                wide: true,
-                sets_flags: false,
-            },
-            extra_flags,
-        );
-        if lo != 0 {
-            func.push_inst(
-                MOp::AddImm {
-                    dst: MReg::p(PReg::X16),
-                    rn: MReg::p(PReg::X16),
-                    imm12: lo16,
-                    shift12: false,
-                    wide: true,
-                    sets_flags: false,
-                },
-                extra_flags,
-            );
-        }
-    } else {
-        func.push_inst(
-            MOp::AddImm {
-                dst: MReg::p(PReg::X16),
-                rn: base,
-                imm12: lo16,
-                shift12: false,
-                wide: true,
-                sets_flags: false,
-            },
-            extra_flags,
-        );
+    let x16 = MReg::p(PReg::X16);
+    let (ops, len) = super::frame_off_ops(x16, base, off, x16, false);
+    for &op in ops.iter().take(len) {
+        func.push_inst(op, extra_flags);
     }
     let op = if is_load {
         MOp::Ldr {
@@ -12083,9 +12149,6 @@ fn insert_prologue_epilogue<'a>(
 
     let frame_size = align_up_u32(cursor, 16)
         .ok_or(TierError::TooLarge { tier: TIER, what: "stack frame" })?;
-    if frame_size >= FRAME_LIMIT {
-        return Err(TierError::TooLarge { tier: TIER, what: "stack frame (>= 16 MiB)" });
-    }
 
     // Compute final caller-visible `CallClobbers`: subtract registers restored by our epilogue!
     let saved_full_mask = u64::from(saved_gpr_mask) | (u64::from(saved_fp_mask) << 32);
@@ -12196,9 +12259,6 @@ fn insert_prologue_epilogue<'a>(
             .checked_add(saved_pair_bytes)
             .and_then(|v| v.checked_add(align_pad))
             .ok_or(TierError::TooLarge { tier: TIER, what: "stack frame" })?;
-        if total_drop >= FRAME_LIMIT {
-            return Err(TierError::TooLarge { tier: TIER, what: "stack frame (>= 16 MiB)" });
-        }
 
         let canon_saved_full =
             u64::from(canonical_saved_gpr_mask) | (u64::from(canonical_saved_fp_mask) << 32);
@@ -12480,51 +12540,18 @@ fn insert_prologue_epilogue<'a>(
     let mut patched_stack_params = 0usize;
     for (ord_pos, &blk) in func.block_order.iter().enumerate() {
         framed.begin_block(blk);
+        let mut active_blk = blk;
 
-        // Insert prologue at the start of entry block (`ord_pos == 0`).
+        // Insert prologue at the start of entry block (`ord_pos == 0`). A leaf's frame is probed
+        // page by page like a calling function's: one `sub` past 4 KiB could step over the guard.
         if ord_pos == 0 && frame_size > 0 {
-            push_sp_adjust(&mut framed, true, frame_size);
+            active_blk = push_sp_sub_probed(&mut framed, active_blk, frame_size, frame_size);
             emit_save_entries(&mut framed, &save_entries, false);
             if let Some(fp_off) = fp_lr_off {
-                let hi = fp_off >> 12;
-                let lo = fp_off & 0xfff;
-                if hi != 0 {
-                    framed.push_inst(
-                        MOp::AddImm {
-                            dst: MReg::p(PReg::FP),
-                            rn: MReg::SP,
-                            imm12: u16_of(hi).unwrap_or(0),
-                            shift12: true,
-                            wide: true,
-                            sets_flags: false,
-                        },
-                        MInstFlags::PINNED,
-                    );
-                    if lo != 0 {
-                        framed.push_inst(
-                            MOp::AddImm {
-                                dst: MReg::p(PReg::FP),
-                                rn: MReg::p(PReg::FP),
-                                imm12: u16_of(lo).unwrap_or(0),
-                                shift12: false,
-                                wide: true,
-                                sets_flags: false,
-                            },
-                            MInstFlags::PINNED,
-                        );
-                    }
-                } else {
-                    framed.push_inst(
-                        MOp::AddImm {
-                            dst: MReg::p(PReg::FP),
-                            rn: MReg::SP,
-                            imm12: u16_of(lo).unwrap_or(0),
-                            shift12: false,
-                            wide: true,
-                            sets_flags: false,
-                        },
-                        MInstFlags::PINNED,
-                    );
+                let fp = MReg::p(PReg::FP);
+                let (ops, len) = super::frame_off_ops(fp, MReg::SP, fp_off, fp, false);
+                for &op in ops.iter().take(len) {
+                    framed.push_inst(op, MInstFlags::PINNED);
                 }
             }
         }
@@ -12583,7 +12610,7 @@ fn insert_prologue_epilogue<'a>(
             }
         }
 
-        framed.end_block(blk);
+        framed.end_block(active_blk);
     }
 
     framed.rebuild_cfg(alloc);
@@ -17412,6 +17439,366 @@ mod tests {
             let f: extern "C" fn(extern "C" fn(u64, u64) -> u64, u64, u64) -> u64 =
                 unsafe { exec.as_fn() };
             assert_eq!(f(add_mul, 10, 5), 11 * 3 + 5);
+        }
+    }
+
+    /// Names the two callees of `blaze_lir::random::pass_input` (`PURE_REF`, `LOG_REF`: places
+    /// 0 and 1).
+    struct PassCallees;
+    impl Names for PassCallees {
+        fn name(&self, of: Outside) -> Option<Named<'_>> {
+            match of {
+                Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("pass_input_pure"))),
+                Outside::Func(1) => Some(Named::Symbol(Symbol::of_name("pass_input_log"))),
+                _ => None,
+            }
+        }
+
+        fn routines(&self) -> RoutinePlaces {
+            RoutinePlaces::NONE
+        }
+    }
+
+    /// `a64_covers` answers `Yes(Misel)` exactly when `check_misel_subset` accepts (sota/mod.rs),
+    /// and a refusal after it is `EmitError::Selector`, a hard error. So over every generated
+    /// function of both corpora (`random::flat` over the whole integer core, and `pass_input`'s
+    /// loops, switches, memory and calls), in both modes (fast mode is the tests' profile and
+    /// runs no `mverify` of the selection before `mra`): accepted implies made. A failure
+    /// prints the refusal, which names the stage, the `MVerifyError` or `MRaError` variant and
+    /// (fast mode, selection) the LIR instruction. Counted: at least one flat function was
+    /// accepted, so the check ran.
+    #[test]
+    fn every_function_misel_accepts_is_made_in_both_modes() {
+        use blaze_sim::{Broke, Config, Tape};
+
+        /// One generated function, both modes: accepted implies made; `accepted[corpus]` counts
+        /// the accepted function-modes.
+        fn one(view: blaze_lir::View<'_>, names: &dyn Names, accepted: &core::cell::Cell<[u32; 2]>, corpus: usize) -> Result<(), Broke> {
+            let alloc = test_alloc();
+            let verified = verify(view).map_err(|why| Broke::Harness(std::format!("the generator made LIR that does not verify: {why:?}")))?;
+            for fast_mode in [false, true] {
+                let opts = MIseOpts { fast_mode, ..default_opts() };
+                if super::check_misel_subset(&view, names, opts).is_err() {
+                    continue;
+                }
+                let mut n = accepted.get();
+                n[corpus] += 1;
+                accepted.set(n);
+                if let Err(refused) = emit_mfunc_ssa_a64(verified, names, opts, alloc) {
+                    return Err(Broke::Oracle(std::format!(
+                        "misel's subset check accepted the function (fast_mode {fast_mode}) and misel refused it: {refused}\n{}",
+                        blaze_lir::print(view)
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        let accepted = core::cell::Cell::new([0u32; 2]);
+        blaze_sim::check(Config::cases(300), |tape: &Tape| {
+            let (func, _args) = blaze_lir::random::flat(tape, &blaze_lir::random::FULL, test_alloc())
+                .map_err(|why| Broke::Harness(std::format!("flat: {why:?}")))?;
+            one(func.view(), &NoNames, &accepted, 0)
+        });
+        blaze_sim::check(Config::cases(300), |tape: &Tape| {
+            let input = blaze_lir::random::pass_input(tape, test_alloc())
+                .map_err(|why| Broke::Harness(std::format!("pass_input: {why:?}")))?;
+            one(input.func.view(), &PassCallees, &accepted, 1)
+        });
+
+        let [flat_n, pass_n] = accepted.get();
+        std::eprintln!("misel accepted {flat_n} flat and {pass_n} pass_input function-modes; every one was made");
+        // The proof the check ran; `pass_n` is printed (misel may refuse a whole corpus's forms).
+        assert!(flat_n > 0, "misel accepted no flat function: {flat_n} flat, {pass_n} pass_input");
+    }
+
+    /// Calls the leaf `(u64, u64) -> u64` in `code` on a thread whose stack holds a frame past
+    /// 16 MiB (a test thread's stack is smaller).
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn call2_on_big_stack(code: &[u8], a: u64, b: u64) -> u64 {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn_scoped(s, || {
+                    let exec = blaze_inproc::exec::Executable::new(code, 0).expect("exec map");
+                    // SAFETY: an AAPCS64 leaf `(u64, u64) -> u64` with no relocation or data.
+                    let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
+                    f(a, b)
+                })
+                .expect("a thread for the run")
+                .join()
+                .expect("the run returns")
+        })
+    }
+
+    /// The cause of `lower_node`'s refusal (store 2188, `IllegalPRegForOperand`, met by mra's
+    /// input check in fast mode): an `I128` stored to a stack slot past the `X64` reach (32760)
+    /// but inside the `Q128` one (65520) takes the `MemSp` pattern, and its two `X64` halves were
+    /// each formed as `SP + off` by `emit_ptr_add_const`'s shifted-register `add`, which reads
+    /// register 31 as `XZR`. Now the address is formed once through the frame-offset forms. Pads
+    /// past 1 MiB and 16 MiB take the slot-address forms (`HighLow`, `Reg`). Both modes, run on
+    /// hardware against the LIR evaluator. Removing `emit_ptr_add_const`'s `SP` branch fails the
+    /// first two pads with the old refusal.
+    #[test]
+    fn i128_store_to_far_stack_slot_selects_verifies_and_runs() {
+        let alloc = test_alloc();
+        for pad in [40_000u32, 65_504, (1 << 20) + 48, (17 << 20) + 48] {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let s_pad = b.slot(pad, 4, SlotKind::Temp);
+            let s_wide = b.slot(16, 4, SlotKind::Temp);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let pad_p = b.slot_addr(s_pad);
+            b.store(Flags::NONE, y, pad_p, 0, MemAttrs::aligned(3));
+            let lo = b.convert(Op::Zext, Flags::NONE, Ty::I128, x);
+            let hi = b.convert(Op::Zext, Flags::NONE, Ty::I128, y);
+            let k64 = b.iconst(Ty::I128, 64);
+            let hi_sh = b.binary(Op::Shl, Flags::NONE, hi, k64);
+            let wide = b.binary(Op::Add, Flags::NONE, lo, hi_sh);
+            let p = b.slot_addr(s_wide);
+            b.store(Flags::NONE, wide, p, 0, MemAttrs::aligned(4));
+            let got_lo = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+            let got_hi = b.load(Ty::I64, Flags::NONE, p, 8, MemAttrs::aligned(3));
+            let got_pad = b.load(Ty::I64, Flags::NONE, pad_p, 0, MemAttrs::aligned(3));
+            let k3 = b.iconst(Ty::I64, 3);
+            let hi3 = b.binary(Op::Mul, Flags::NONE, got_hi, k3);
+            let d = b.binary(Op::Sub, Flags::NONE, got_lo, hi3);
+            let r = b.binary(Op::Add, Flags::NONE, d, got_pad);
+            b.ret(&[r]);
+            let func = b.finish_checked().expect("far i128 store LIR finishes");
+            let verified = verify(func.view()).expect("far i128 store LIR verifies");
+            for fast_mode in [false, true] {
+                let opts = MIseOpts { fast_mode, ..default_opts() };
+                let made = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc);
+                let (emitted, _, _) = made.unwrap_or_else(|e| {
+                    panic!("pad {pad} fast_mode {fast_mode}: misel must select an i128 store to a far slot: {e}")
+                });
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                for (xv, yv) in [(5u64, 3u64), (u64::MAX, 0x1234_5678_9abc_def0), (0, u64::MAX)] {
+                    let want = eval_u64(func.view(), &[xv, yv], alloc);
+                    assert_eq!(want, xv.wrapping_sub(yv.wrapping_mul(2)), "the evaluator: x - 3y + y");
+                    let got = call2_on_big_stack(&emitted.code[..], xv, yv);
+                    assert_eq!(got, want, "pad {pad} fast_mode {fast_mode}: ({xv:#x}, {yv:#x})");
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                let _ = emitted;
+            }
+        }
+    }
+
+    /// Control for the test above: the selection it replaced (`add xD, sp, xM`, the
+    /// shifted-register form) does not verify, with the variant and numbers `lower_node` met.
+    #[test]
+    fn control_shifted_register_add_from_sp_does_not_verify() {
+        use super::{MOp, MReg, PReg};
+        let mut f = super::MFunc::new(super::MFuncOpts {
+            os: Os::MacOs,
+            is_ssa: true,
+            ret_live_gprs: super::DEFAULT_RET_LIVE_GPRS,
+            alloc: test_alloc(),
+        });
+        let off = f.alloc_vreg(super::VRegClass::Gpr64);
+        let addr = f.alloc_vreg(super::VRegClass::Gpr64);
+        let b0 = f.new_block(false);
+        f.begin_block(b0);
+        f.push_inst(MOp::MovImm { dst: MReg::V(off), imm: 40_000, wide: true }, super::MInstFlags::NONE);
+        let bad = f.push_inst(
+            MOp::AddReg { dst: MReg::V(addr), rn: MReg::SP, rm: MReg::V(off), shift: None, wide: true, sets_flags: false },
+            super::MInstFlags::NONE,
+        );
+        f.push_inst(MOp::Ret, super::MInstFlags::TERMINATOR);
+        f.end_block(b0);
+        assert_eq!(
+            super::mverify(&f),
+            Err(super::MVerifyError::IllegalPRegForOperand {
+                inst: bad,
+                preg: PReg::Sp,
+                expected: super::super::mfunc::OperandRole::GprOrZr,
+            })
+        );
+    }
+
+    /// Every frame-offset form ([`super::super::FrameOffForm`]) at its edges, adding and
+    /// subtracting, from `SP` and from a general register: verifies, encodes, and on hardware
+    /// computes exactly `off` (the function returns `(base + off) - base` or `base - (base - off)`).
+    #[test]
+    fn frame_offset_forms_verify_encode_and_compute_the_offset() {
+        use super::super::{FrameOffForm, frame_off_ops};
+        use super::{MOp, MReg, PReg};
+        let alloc = test_alloc();
+        let cases: [(u32, FrameOffForm); 10] = [
+            (0, FrameOffForm::Low(0)),
+            (4095, FrameOffForm::Low(4095)),
+            (4096, FrameOffForm::High(1)),
+            (4104, FrameOffForm::HighLow(1, 8)),
+            (40_000, FrameOffForm::HighLow(9, 3136)),
+            (0xfff000, FrameOffForm::High(0xfff)),
+            (0xffffff, FrameOffForm::HighLow(0xfff, 0xfff)),
+            (1 << 24, FrameOffForm::Reg(1 << 24)),
+            ((17 << 20) + 48, FrameOffForm::Reg((17 << 20) + 48)),
+            (u32::MAX & !15, FrameOffForm::Reg(u32::MAX & !15)),
+        ];
+        for (off, form) in cases {
+            assert_eq!(FrameOffForm::of(off), form, "the form of {off:#x}");
+            for from_sp in [true, false] {
+                for is_sub in [false, true] {
+                    let mut f = super::MFunc::new(super::MFuncOpts {
+                        os: Os::MacOs,
+                        is_ssa: false,
+                        ret_live_gprs: super::DEFAULT_RET_LIVE_GPRS,
+                        alloc,
+                    });
+                    let (x0, x1, x2) = (MReg::p(PReg::X0), MReg::p(PReg::X1), MReg::p(PReg::X2));
+                    let b0 = f.new_block(false);
+                    f.begin_block(b0);
+                    // x1 = sp (`add x1, sp, #0`): the base read back.
+                    let (copy, n) = frame_off_ops(x1, MReg::SP, 0, x1, false);
+                    for &op in copy.iter().take(n) {
+                        f.push_inst(op, super::MInstFlags::NONE);
+                    }
+                    let base = if from_sp { MReg::SP } else { x1 };
+                    let (ops, len) = frame_off_ops(x0, base, off, x2, is_sub);
+                    for &op in ops.iter().take(len) {
+                        f.push_inst(op, super::MInstFlags::NONE);
+                    }
+                    let (rn, rm) = if is_sub { (x1, x0) } else { (x0, x1) };
+                    f.push_inst(
+                        MOp::SubReg { dst: x0, rn, rm, shift: None, wide: true, sets_flags: false },
+                        super::MInstFlags::NONE,
+                    );
+                    f.push_inst(MOp::Ret, super::MInstFlags::TERMINATOR);
+                    f.end_block(b0);
+                    assert_eq!(super::mverify(&f), Ok(()), "{off:#x} from_sp {from_sp} is_sub {is_sub}: verifies");
+                    let encoded = super::mencode(&f, alloc).expect("the forms encode");
+                    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                    {
+                        let mut code: Vec<u8, Alloc<'static>> = Vec::with_capacity_in(encoded.words.len() * 4, alloc);
+                        for w in encoded.words.iter() {
+                            code.extend_from_slice(&w.to_le_bytes());
+                        }
+                        let exec = blaze_inproc::exec::Executable::new(&code[..], 0).expect("exec map");
+                        // SAFETY: an AAPCS64 leaf `() -> u64` touching no memory.
+                        let run: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
+                        assert_eq!(run(), u64::from(off), "{off:#x} from_sp {from_sp} is_sub {is_sub}: computes off");
+                    }
+                    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                    let _ = encoded;
+                }
+            }
+        }
+    }
+
+    /// mra's spill slots past the 16 MiB its `add #hi, lsl #12` reached (its 16 MiB cap is gone):
+    /// 40 products live at once over a 17 MiB local put the spill area past 16 MiB. Fast mode
+    /// (no scheduler to shorten the live ranges) must spill; run against the evaluator.
+    #[test]
+    fn spills_past_a_17_mib_local_reach_their_slots() {
+        let alloc = test_alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(256, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let s_big = b.slot((17 << 20) + 16, 4, SlotKind::Temp);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let big = b.slot_addr(s_big);
+        b.store(Flags::NONE, y, big, 0, MemAttrs::aligned(3));
+        let mut live: Vec<blaze_lir::Value, Alloc<'static>> = Vec::with_capacity_in(40, alloc);
+        for i in 0..40u32 {
+            let k = b.iconst(Ty::I64, u128::from(2 * i + 3));
+            let xk = b.binary(Op::Mul, Flags::NONE, x, k);
+            let v = b.binary(Op::Xor, Flags::NONE, xk, y);
+            live.push(v);
+        }
+        let back = b.load(Ty::I64, Flags::NONE, big, 0, MemAttrs::aligned(3));
+        let k3 = b.iconst(Ty::I64, 3);
+        let mut r = back;
+        for &v in live.iter() {
+            let r3 = b.binary(Op::Mul, Flags::NONE, r, k3);
+            r = b.binary(Op::Add, Flags::NONE, r3, v);
+        }
+        b.ret(&[r]);
+        let func = b.finish_checked().expect("spill LIR finishes");
+        let verified = verify(func.view()).expect("spill LIR verifies");
+        for fast_mode in [true, false] {
+            let opts = MIseOpts { fast_mode, ..default_opts() };
+            let made = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc);
+            let (emitted, _, stats) = made.unwrap_or_else(|e| {
+                panic!("fast_mode {fast_mode}: misel must spill past a 17 MiB local: {e}")
+            });
+            if fast_mode {
+                assert!(stats.mra.spill_slots_used > 0, "the proof the far spill path ran: {stats:?}");
+            }
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            for (xv, yv) in [(3u64, 5u64), (0xdead_beef_0000_0001, u64::MAX)] {
+                let want = eval_u64(func.view(), &[xv, yv], alloc);
+                let got = call2_on_big_stack(&emitted.code[..], xv, yv);
+                assert_eq!(got, want, "fast_mode {fast_mode}: ({xv:#x}, {yv:#x})");
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+            let _ = emitted;
+        }
+    }
+
+    /// A frame of any size: a leaf whose big local spans 4 KiB, 32 KiB, 1 MiB and 17 MiB (past
+    /// the 8 MiB the selector used to refuse as "local stack frame", the
+    /// `large_body_with_many_closures_stays_within_small_bump_frame` refusal, and past the 16 MiB
+    /// two `imm12`s reach), with a second local after it: both ends of the big one and the
+    /// second are stored and loaded. Both modes, run on hardware against the evaluator.
+    #[test]
+    fn frames_past_4k_32k_1m_and_16m_store_and_load_at_both_ends() {
+        let alloc = test_alloc();
+        for big in [4096u32 + 16, (32 << 10) + 16, (1 << 20) + 16, (17 << 20) + 16] {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let s_big = b.slot(big, 4, SlotKind::Temp);
+            let s_after = b.slot(8, 3, SlotKind::Temp);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let first = b.slot_addr(s_big);
+            let last_off = b.iconst(Ty::I64, u128::from(big - 8));
+            let last = b.ptr_add(Flags::NONE, first, last_off);
+            let after = b.slot_addr(s_after);
+            let k7 = b.iconst(Ty::I64, 7);
+            let x7 = b.binary(Op::Add, Flags::NONE, x, k7);
+            b.store(Flags::NONE, x, first, 0, MemAttrs::aligned(3));
+            b.store(Flags::NONE, x7, last, 0, MemAttrs::aligned(3));
+            b.store(Flags::NONE, y, after, 0, MemAttrs::aligned(3));
+            let a = b.load(Ty::I64, Flags::NONE, first, 0, MemAttrs::aligned(3));
+            let c = b.load(Ty::I64, Flags::NONE, last, 0, MemAttrs::aligned(3));
+            let e = b.load(Ty::I64, Flags::NONE, after, 0, MemAttrs::aligned(3));
+            let ac = b.binary(Op::Add, Flags::NONE, a, c);
+            let k5 = b.iconst(Ty::I64, 5);
+            let e5 = b.binary(Op::Mul, Flags::NONE, e, k5);
+            let r = b.binary(Op::Sub, Flags::NONE, ac, e5);
+            b.ret(&[r]);
+            let func = b.finish_checked().expect("big-frame LIR finishes");
+            let verified = verify(func.view()).expect("big-frame LIR verifies");
+            for fast_mode in [false, true] {
+                let opts = MIseOpts { fast_mode, ..default_opts() };
+                let made = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc);
+                let (emitted, _, _) = made.unwrap_or_else(|e| {
+                    panic!("big {big} fast_mode {fast_mode}: misel must select a frame of any size: {e}")
+                });
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                for (xv, yv) in [(20u64, 3u64), (u64::MAX - 3, 0x0123_4567_89ab_cdef)] {
+                    let want = eval_u64(func.view(), &[xv, yv], alloc);
+                    let closed = xv.wrapping_mul(2).wrapping_add(7).wrapping_sub(yv.wrapping_mul(5));
+                    assert_eq!(want, closed, "the evaluator: 2x + 7 - 5y");
+                    let got = call2_on_big_stack(&emitted.code[..], xv, yv);
+                    assert_eq!(got, want, "big {big} fast_mode {fast_mode}: ({xv:#x}, {yv:#x})");
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                let _ = emitted;
+            }
         }
     }
 }

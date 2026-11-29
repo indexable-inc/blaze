@@ -101,7 +101,7 @@ const REASONS: u32 = USN_REASON_DATA_OVERWRITE
 // The records and requests as winioctl.h lays them out; records are read field by field from
 // the read's bytes at these offsets.
 const _: () = {
-    use std::mem::offset_of;
+    use core::mem::offset_of;
     assert!(size_of::<READ_USN_JOURNAL_DATA_V1>() == 48);
     assert!(size_of::<USN_JOURNAL_DATA_V1>() == 64);
     assert!(size_of::<FILE_ID_INFO>() == 24);
@@ -306,7 +306,7 @@ impl Names {
     /// What was gathered, each once, sorted, and the gathering begun again.
     pub(super) fn drain(&mut self) -> (Vec<FileName>, Vec<(FileName, Lost)>) {
         let (mut files, mut lost) =
-            (std::mem::take(&mut self.files), std::mem::take(&mut self.lost));
+            (core::mem::take(&mut self.files), core::mem::take(&mut self.lost));
         files.sort_unstable();
         files.dedup();
         lost.sort_unstable_by(|a, b| a.0.cmp(&b.0).then((a.1 as u8).cmp(&(b.1 as u8))));
@@ -606,7 +606,7 @@ impl System for Volume {
                 &descriptor,
                 0,
                 SHARE_ALL,
-                std::ptr::null(),
+                core::ptr::null(),
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             )
         });
@@ -691,10 +691,10 @@ fn volume_info(handle: &OwnedHandle) -> io::Result<(String, u32)> {
     sys::check(unsafe {
         GetVolumeInformationByHandleW(
             sys::handle_of(handle),
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
             &mut flags,
             name.as_mut_ptr(),
             name.len() as u32,
@@ -713,7 +713,7 @@ fn open(wide: &[u16], rights: u32, flags: u32) -> io::Result<OwnedHandle> {
             wide.as_ptr(),
             rights,
             SHARE_ALL,
-            std::ptr::null(),
+            core::ptr::null(),
             OPEN_EXISTING,
             flags,
             Handle::NULL,
@@ -731,12 +731,12 @@ fn query(handle: &OwnedHandle) -> io::Result<USN_JOURNAL_DATA_V1> {
         DeviceIoControl(
             sys::handle_of(handle),
             FSCTL_QUERY_USN_JOURNAL,
-            std::ptr::null(),
+            core::ptr::null(),
             0,
             (&raw mut data).cast(),
             size_of::<USN_JOURNAL_DATA_V1>() as u32,
             &mut returned,
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
         )
     })?;
     Ok(data)
@@ -985,7 +985,7 @@ impl Journal {
                 size_of::<READ_USN_JOURNAL_DATA_V1>() as u32,
                 self.buffer.as_mut_ptr().cast(),
                 (self.buffer.len() * 8) as u32,
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 overlapped,
             )
         })
@@ -1000,7 +1000,7 @@ impl Journal {
             Err(error) => return self.failed(error),
         };
         let bytes = &crate::pod::bytes_of_slice(&self.buffer)[..got.min(BUFFER)];
-        let mut records = std::mem::take(&mut self.records);
+        let mut records = core::mem::take(&mut self.records);
         records.clear();
         let parsed = parse(bytes, &mut records);
         let next = match parsed {

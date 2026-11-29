@@ -45,7 +45,6 @@ blaze-core	748
 blaze-ctx	27
 blaze-cunit	62
 blaze-data	1
-blaze-dbsp	38
 blaze-deflate	152
 blaze-drive	64
 blaze-dust	5
@@ -88,7 +87,6 @@ blaze-lower	303
 blaze-manifest	6
 blaze-math	15
 blaze-mem	171
-blaze-memo	62
 blaze-meter	35
 blaze-native	233
 blaze-own	191

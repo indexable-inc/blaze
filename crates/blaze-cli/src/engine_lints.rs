@@ -1191,12 +1191,13 @@ fn lint_text_in(
         asked.extend(units.iter().map(|unit| (unit.name, unit.place)));
     }
     // 2. The asked units linted. The same marks the outline's parts were keyed with (work.rs
-    // `outline_file`): the file stands as its own crate root, as there.
+    // `outline_file`): the file stands as its own crate root, as there (OWED there: a module
+    // file's `FileIn::Module`).
     let mut relinted = blaze_own::Vec::with_capacity_in(asked.len(), Global);
     let mut cost = (0u64, Cost::NONE);
     if !asked.is_empty() {
         let subject = crate::signature::file_subject(path);
-        let marks = crate::lints::marks_of(text, text);
+        let marks = crate::lints::marks_in(crate::lints::FileIn::CrateRoot, text);
         let mut did: blaze_own::AVec<'_, Result<crate::lints::SparseUnit<Global>, Why>> = blaze_own::AVec::with_capacity_in(asked.len(), alloc);
         crate::lints::lint_units_sparse::<crate::lints::Splitting, _>(cx, &entries, &chain_of, text, path, subject, &asked, rules, marks, alloc, Global, counts, &mut did)
             .map_err(|err| refused(err.as_str()))?;

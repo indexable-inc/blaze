@@ -26,6 +26,9 @@ code-builder = ["blaze-export"]
 doctest = false
 
 [dependencies]
+# front2's names records hold their pure caches in `bstd::sync::Memo`; tests/hosted.rs also
+# takes the host table a hosted rung is started with from it.
+blaze-std.workspace = true
 # The profile's `panic` as the root manifest writes it (`layout::panic::ProfilePanic`):
 # `panic_strategy::of_profile` maps it to the builder's strategy. The bare reader only.
 blaze-manifest = { workspace = true, default-features = false }
@@ -54,6 +57,8 @@ blaze-own = { workspace = true, features = ["std"] }
 # Signatures and bodies lowered from text, and bodies converted to the checker's form.
 blaze-lower.workspace = true
 blaze-hash.workspace = true
+# Keys, symbols and record ids as hex (a native record's identifier, error lines).
+blaze-hex.workspace = true
 # The command's frame: a body's local items are kept in it for the command (front2/locals.rs).
 blaze-mem.workspace = true
 # A checked body to LIR, and LIR to AArch64 code (the baseline tier).
@@ -65,6 +70,9 @@ blaze-flow-lower.workspace = true
 # (front2 tables/task.rs `keep_checked`).
 blaze-body.workspace = true
 blaze-body-lower.workspace = true
+# A fn head's declared effect row (front2 heads.rs `FnHead::effects`, blaze-effects marks.rs)
+# and, once the check hook lands, the effect check itself (docs/v2/plan/design/effect-check.md).
+blaze-effects.workspace = true
 blaze-emit.workspace = true
 # The code record's form (`bzcode03`) and its declared section (D106): `declare`, `Declares`.
 blaze-tier.workspace = true
@@ -120,8 +128,6 @@ blaze-lir = { workspace = true, features = ["eval"] }
 # write and read records through it.
 blaze-cas.workspace = true
 blaze-sim.workspace = true
-# tests/hosted.rs: the host table a hosted rung is started with, its calls recorded.
-blaze-std.workspace = true
 # tests/front2_borrows.rs: `blaze_own::testing::heap()`, the test's root allocator.
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # tests/per_fn_bump_frame_allocs.rs: per-function Global heap allocation budget proof.

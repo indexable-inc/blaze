@@ -2,7 +2,7 @@
 
 // Format with vertical alignment.
 
-use std::cmp;
+use core::cmp;
 
 use crate::ast;
 use crate::span::{BytePos, Span};

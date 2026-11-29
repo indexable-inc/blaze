@@ -23,7 +23,7 @@
 //! proof covers, never more.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use core::time::Duration;
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
@@ -690,7 +690,7 @@ fn holds(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
             let cuts = sim.crash_cut();
             let sectors_landed = landings(&sim, &asks)?;
             // What was in flight is gone, but for the sectors a write from memory landed.
-            for was in std::mem::take(&mut flying).into_values() {
+            for was in core::mem::take(&mut flying).into_values() {
                 if let Effect::WriteFrom { file, .. } = &was.effect {
                     landed(&sim, &mut world, file)?;
                 }

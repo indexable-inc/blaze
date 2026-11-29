@@ -40,6 +40,7 @@ mod entry;
 mod extern_crate_shadow;
 mod failed_call;
 mod failed_record;
+mod failures_kept;
 mod implicit_main;
 mod main_call;
 mod include_data;

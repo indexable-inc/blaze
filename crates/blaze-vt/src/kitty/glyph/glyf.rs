@@ -279,7 +279,7 @@ fn delta(
 mod tests {
     use super::*;
     use crate::kitty::storage::tests::alloc;
-    use std::vec::Vec;
+    use alloc::vec::Vec;
 
     fn header(buf: &mut Vec<u8>, contours: i16, x_min: i16, y_min: i16, x_max: i16, y_max: i16) {
         for v in [contours, x_min, y_min, x_max, y_max] {
@@ -501,7 +501,7 @@ mod tests {
     // ghostty glyf.zig:1033 "glyf: zero-contour glyph rejects instructions"
     #[test]
     fn glyf_zero_contour_glyph_rejects_instructions() {
-        let mut b = std::vec![0u8; 10];
+        let mut b = alloc::vec![0u8; 10];
         u16s(&mut b, &[1]);
         let glyph = Entry::new(&b).unwrap();
         assert_eq!(glyph.size(), Err(GlyfError::InstructionsNotSupported));

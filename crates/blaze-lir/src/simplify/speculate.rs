@@ -20,7 +20,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled},
+    dce::{Item, NONE, each, filled, for_each_use},
     vectorize::auto_vectorize_loops,
 };
 use crate::{
@@ -671,25 +671,11 @@ pub fn synthesize_osr_entry<A: Allocator + Copy>(
     let mut outside_vals: Vec<u32, A> = Vec::new_in(alloc);
     for &old_b in &kept_blocks {
         for inst in view.block(Block(old_b)) {
-            each(&view, inst, |item| match item {
-                Item::Value(v) => {
-                    let vi = to_idx(v);
-                    if !at(&reached, to_idx(at(&inst_block, vi))) && !at(&outside_seen, vi) {
-                        set_at(&mut outside_seen, vi, true);
-                        outside_vals.push(v);
-                    }
-                }
-                Item::Edge(edge) => {
-                    if let Some((start, count)) = edge.args {
-                        for k in 0..count {
-                            let v = at(view.extra, start + k);
-                            let vi = to_idx(v);
-                            if !at(&reached, to_idx(at(&inst_block, vi))) && !at(&outside_seen, vi) {
-                                set_at(&mut outside_seen, vi, true);
-                                outside_vals.push(v);
-                            }
-                        }
-                    }
+            for_each_use(&view, inst, |v| {
+                let vi = to_idx(v);
+                if !at(&reached, to_idx(at(&inst_block, vi))) && !at(&outside_seen, vi) {
+                    set_at(&mut outside_seen, vi, true);
+                    outside_vals.push(v);
                 }
             });
         }

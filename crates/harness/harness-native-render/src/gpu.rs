@@ -1,4 +1,5 @@
-//! The Metal renderer: pipelines from the Slang metallib, instance rings, one pass per target a frame draws (the window,
+//! The Metal renderer: pipelines from the Slang shaders' checked-in MSL (shaders/gen/, written by `scripts shaders`;
+//! Metal compiles it when the renderer is made: [`library`]), instance rings, one pass per target a frame draws (the window,
 //! and each windowed overlay's window: [`Pass`]), all in one command buffer.
 //!
 //! Copied from den-native's gpu.rs (github.com/andrewgazelka/den) and stripped to what harness draws: panels, glyphs and
@@ -11,25 +12,28 @@ use crate::media::Media;
 use crate::pack::{GlyphInst, ImageInst, LineInst, PanelInst, PathInst, SpriteInst, SurfaceInst};
 use block2::RcBlock;
 use bytemuck::Pod;
-use dispatch2::{DispatchData, DispatchRetained, DispatchSemaphore, DispatchTime};
+use dispatch2::{DispatchRetained, DispatchSemaphore, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
 use objc2_quartz_core::CAMetalDrawable as _;
-use std::cell::RefCell;
-use std::ffi::c_void;
-use std::ptr::NonNull;
+use blaze_text::{Put, Show, Shown, Writes};
+use core::cell::RefCell;
+use core::ffi::c_void;
+use core::ptr::NonNull;
 use std::rc::Rc;
 
 /// The one pixel format of the layer and every pipeline's colour attachment. Half floats: sRGB-encoded colour.
 pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 pub const FRAMES: usize = 3;
 
-static METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/harness.metallib"));
-include!(concat!(env!("OUT_DIR"), "/harness_bindings.rs"));
+/// shaders/harness.slang as MSL, as slangc wrote it (scripts/src/bin/shaders.rs, `{"command": "write", ..}`); its first
+/// line names the `.slang` digest it was made from, which the gate's `shaders stale` row holds to the source.
+const HARNESS_MSL: &str = include_str!("../shaders/gen/harness.metal");
+include!("../shaders/gen/harness_bindings.rs");
 
-/// Slot of an entry point's parameter, from the table build.rs read out of the generated MSL.
+/// Slot of an entry point's parameter, from the table `scripts shaders` read out of the generated MSL.
 fn slot(entry: &str, param: &str) -> usize {
     BINDINGS
         .iter()
@@ -89,7 +93,7 @@ pub struct Renderer {
     sem: DispatchRetained<DispatchSemaphore>,
     /// The last finished command buffer's GPU time (GPUEndTime - GPUStartTime), milliseconds as f32 bits: two reads in
     /// the completion handler the frame already has. F3's overlay (src/app/stats.rs) reads it.
-    gpu_ms: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    gpu_ms: std::sync::Arc<core::sync::atomic::AtomicU32>,
     /// Shaders' and videos' live pictures (media/), shared with the host, which reads their status and states.
     media: Rc<RefCell<Media>>,
 }
@@ -98,14 +102,124 @@ fn s(x: &str) -> Retained<NSString> {
     NSString::from_str(x)
 }
 
-fn pipeline(dev: &Dev, lib: &Retained<ProtocolObject<dyn MTLLibrary>>, vs: &str, fs: &str) -> Pso {
+pub type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
+
+/// Why one of the renderer's shaders could not be made ready, naming it (`harness` or `mascot`: shaders/<name>.slang,
+/// compiled from shaders/gen/<name>.metal).
+pub struct ShaderError {
+    pub shader: &'static str,
+    pub why: ShaderWhy,
+}
+
+pub enum ShaderWhy {
+    /// Metal refused the checked-in MSL.
+    Compile(Retained<NSError>),
+    /// An entry point the renderer binds is not in the compiled library.
+    NoEntry(&'static str),
+    /// Metal could not make the pipeline of these two entries.
+    Pipeline { vs: &'static str, fs: &'static str, error: Retained<NSError> },
+}
+
+impl Show for ShaderError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("shaders/").str(self.shader).str(".slang (its MSL shaders/gen/").str(self.shader).str(".metal): ");
+        match &self.why {
+            ShaderWhy::Compile(e) => out.str("Metal could not compile it: ").str(&e.localizedDescription().to_string()),
+            ShaderWhy::NoEntry(n) => out.str("its entry point ").str(n).str(" is not in the compiled library"),
+            ShaderWhy::Pipeline { vs, fs, error } => out
+                .str("Metal could not make the pipeline ")
+                .str(vs)
+                .str("/")
+                .str(fs)
+                .str(": ")
+                .str(&error.localizedDescription().to_string()),
+        };
+    }
+}
+
+impl core::fmt::Display for ShaderError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+/// Why [`Renderer::compiled`] could not make a renderer: a shader (its [`ShaderError`]), a brand mark (icons.rs), or a
+/// Metal object the device did not make.
+pub enum RendererError {
+    Shader(ShaderError),
+    Mark(crate::icons::MarkError),
+    /// The device made no command queue.
+    NoQueue,
+    /// The device made no sampler for the atlas and pictures.
+    NoSampler,
+    /// The device made no `ATLAS_SIZE`-square RGBA8 glyph atlas texture.
+    NoAtlas,
+    /// The device made no shared buffer for the brand marks' outline `curves` or `bands`.
+    NoOutlineBuffer(&'static str),
+}
+
+impl From<ShaderError> for RendererError {
+    fn from(e: ShaderError) -> Self {
+        Self::Shader(e)
+    }
+}
+
+impl Show for RendererError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("the harness renderer: ");
+        match self {
+            Self::Shader(e) => out.show(e),
+            Self::Mark(e) => out.show(e),
+            Self::NoQueue => out.str("Metal made no command queue"),
+            Self::NoSampler => out.str("Metal made no sampler"),
+            Self::NoAtlas => out.str("Metal made no glyph atlas texture"),
+            Self::NoOutlineBuffer(which) => out.str("Metal made no buffer for the brand marks' ").str(which),
+        };
+    }
+}
+
+impl core::fmt::Display for RendererError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+/// The options shaders/gen/'s MSL is compiled with: what the build script's `xcrun metal -std=metal3.1 -ffast-math` gave.
+/// No SDK is chosen: the device's own compiler builds for the OS it runs on, so the old per-SDK table (macosx,
+/// iphoneos, iphonesimulator with `-mios-version-min=17.0`) has no counterpart; Metal 3.1 is still iOS 17's and macOS 14's.
+#[allow(deprecated, reason = "`mathMode` is macOS 15's and iOS 18's; the harness loads on iOS 17, where only `fastMathEnabled` exists")]
+fn compile_options() -> Retained<MTLCompileOptions> {
+    let opts = MTLCompileOptions::new();
+    opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
+    opts.setFastMathEnabled(true);
+    opts
+}
+
+/// `shader`'s library, compiled from its checked-in MSL `msl` on this thread before the first frame (as media/shader.rs
+/// compiles an element's MSL, but waited for: the renderer has no frame without it). This costs start-up time that the
+/// old prebuilt `.metallib` did not: unmeasured, likely tens of milliseconds for harness.metal on a cold start; Metal
+/// keeps compiled libraries in its own on-disk shader cache, keyed by the source, so later starts read them back.
+pub fn library(dev: &Dev, shader: &'static str, msl: &'static str) -> Result<Library, ShaderError> {
+    dev.newLibraryWithSource_options_error(&s(msl), Some(&compile_options()))
+        .map_err(|e| ShaderError { shader, why: ShaderWhy::Compile(e) })
+}
+
+/// The function `name` of `shader`'s library `lib`.
+pub fn entry(
+    lib: &Library,
+    shader: &'static str,
+    name: &'static str,
+) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, ShaderError> {
+    lib.newFunctionWithName(&s(name)).ok_or(ShaderError { shader, why: ShaderWhy::NoEntry(name) })
+}
+
+fn pipeline(dev: &Dev, lib: &Library, vs: &'static str, fs: &'static str) -> Result<Pso, ShaderError> {
     let desc = MTLRenderPipelineDescriptor::new();
-    let f = |n: &str| {
-        lib.newFunctionWithName(&s(n))
-            .unwrap_or_else(|| panic!("shader entry {n} missing from the metallib"))
-    };
-    desc.setVertexFunction(Some(&f(vs)));
-    desc.setFragmentFunction(Some(&f(fs)));
+    // Bound first: `Some(&entry(..)?)` is refused, since `&`'s expected `ProtocolObject` reaches the `?` match's arm.
+    let vs_fn = entry(lib, "harness", vs)?;
+    let fs_fn = entry(lib, "harness", fs)?;
+    desc.setVertexFunction(Some(&vs_fn));
+    desc.setFragmentFunction(Some(&fs_fn));
     // SAFETY: attachment 0 always exists.
     let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     att.setPixelFormat(PIXEL_FORMAT);
@@ -116,20 +230,26 @@ fn pipeline(dev: &Dev, lib: &Retained<ProtocolObject<dyn MTLLibrary>>, vs: &str,
     att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     dev.newRenderPipelineStateWithDescriptor_error(&desc)
-        .unwrap_or_else(|e| panic!("pipeline {vs}/{fs}: {e}"))
+        .map_err(|error| ShaderError { shader: "harness", why: ShaderWhy::Pipeline { vs, fs, error } })
 }
 
 impl Renderer {
-    pub fn new(dev: Dev) -> Self {
-        let queue = dev.newCommandQueue().expect("command queue");
-        let data = DispatchData::from_bytes(METALLIB);
-        let lib = dev.newLibraryWithData_error(&data).expect("metallib");
+    /// A renderer on `dev`, its shaders compiled from their checked-in MSL ([`library`]). The brand marks' outlines
+    /// (icons.rs) are built in `scratch` and copied into Metal buffers; nothing of `scratch` is kept.
+    ///
+    /// # Errors
+    /// A shader Metal does not compile, an entry point missing from it, or a pipeline Metal does not make, naming the
+    /// shader ([`RendererError::Shader`]); a brand mark that does not load ([`RendererError::Mark`]); or a queue,
+    /// sampler, atlas or outline buffer the device does not make.
+    pub fn compiled(dev: Dev, scratch: blaze_own::Alloc<'_>) -> Result<Self, RendererError> {
+        let queue = dev.newCommandQueue().ok_or(RendererError::NoQueue)?;
+        let lib = library(&dev, "harness", HARNESS_MSL)?;
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sd.setMagFilter(MTLSamplerMinMagFilter::Linear);
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = dev.newSamplerStateWithDescriptor(&sd).expect("sampler");
+        let sampler = dev.newSamplerStateWithDescriptor(&sd).ok_or(RendererError::NoSampler)?;
         // SAFETY: a plain 2D descriptor of a supported format and a positive size.
         let ad = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
@@ -140,37 +260,37 @@ impl Renderer {
             )
         };
         ad.setUsage(MTLTextureUsage::ShaderRead);
-        let atlas = dev.newTextureWithDescriptor(&ad).expect("atlas");
-        let marks = crate::icons::marks();
-        let fixed = |bytes: &[u8]| {
+        let atlas = dev.newTextureWithDescriptor(&ad).ok_or(RendererError::NoAtlas)?;
+        let marks = crate::icons::Marks::new(scratch, scratch).map_err(RendererError::Mark)?;
+        let fixed = |which: &'static str, bytes: &[u8]| -> Result<Buf, RendererError> {
             let b = dev
                 .newBufferWithLength_options(
                     bytes.len().max(256),
                     MTLResourceOptions::StorageModeShared,
                 )
-                .expect("outline buffer");
+                .ok_or(RendererError::NoOutlineBuffer(which))?;
             // SAFETY: the buffer holds at least bytes.len() bytes of CPU-visible memory no GPU work uses yet.
             unsafe {
-                std::ptr::copy_nonoverlapping(
+                core::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
                     b.contents().as_ptr().cast::<u8>(),
                     bytes.len(),
                 )
             };
-            b
+            Ok(b)
         };
-        let curves = fixed(bytemuck::cast_slice(&marks.curves));
-        let bands = fixed(bytemuck::cast_slice(&marks.bands));
+        let curves = fixed("curves", bytemuck::cast_slice(&marks.curves[..]))?;
+        let bands = fixed("bands", bytemuck::cast_slice(&marks.bands[..]))?;
         let media = Rc::new(RefCell::new(Media::new(&dev)));
-        Self {
-            panel: pipeline(&dev, &lib, "panel_vs", "panel_fs"),
-            glyph: pipeline(&dev, &lib, "glyph_vs", "glyph_fs"),
-            line: pipeline(&dev, &lib, "line_vs", "line_fs"),
-            path: pipeline(&dev, &lib, "path_vs", "path_fs"),
-            sprite: pipeline(&dev, &lib, "sprite_vs", "sprite_fs"),
-            image: pipeline(&dev, &lib, "image_vs", "image_fs"),
-            kips: crate::kip::Mascots::new(&dev),
-            surface: pipeline(&dev, &lib, "surface_vs", "surface_fs"),
+        Ok(Self {
+            panel: pipeline(&dev, &lib, "panel_vs", "panel_fs")?,
+            glyph: pipeline(&dev, &lib, "glyph_vs", "glyph_fs")?,
+            line: pipeline(&dev, &lib, "line_vs", "line_fs")?,
+            path: pipeline(&dev, &lib, "path_vs", "path_fs")?,
+            sprite: pipeline(&dev, &lib, "sprite_vs", "sprite_fs")?,
+            image: pipeline(&dev, &lib, "image_vs", "image_fs")?,
+            kips: crate::kip::Mascots::new(&dev)?,
+            surface: pipeline(&dev, &lib, "surface_vs", "surface_fs")?,
             dev,
             queue,
             sampler,
@@ -182,7 +302,7 @@ impl Renderer {
             sem: DispatchSemaphore::new(FRAMES as isize),
             gpu_ms: std::sync::Arc::default(),
             media,
-        }
+        })
     }
 
     /// The live pictures Surface nodes show: the host reads shader status and video state from it (and, in the offscreen
@@ -192,7 +312,7 @@ impl Renderer {
     }
 
     /// Where the last frame's GPU time lands (milliseconds as f32 bits).
-    pub fn gpu_clock(&self) -> std::sync::Arc<std::sync::atomic::AtomicU32> {
+    pub fn gpu_clock(&self) -> std::sync::Arc<core::sync::atomic::AtomicU32> {
         self.gpu_ms.clone()
     }
 
@@ -272,7 +392,7 @@ impl Renderer {
         if self.rings.len() <= which {
             self.rings.resize_with(which + 1, || None);
         }
-        let need = std::mem::size_of_val(items).max(256);
+        let need = core::mem::size_of_val(items).max(256);
         if self.rings[which].as_ref().is_none_or(|r| r.cap < need) {
             let cap = need.next_power_of_two();
             let bufs = (0..FRAMES)
@@ -287,10 +407,10 @@ impl Renderer {
         let buf = self.rings[which].as_ref().unwrap().bufs[slot].clone();
         // SAFETY: the buffer holds at least `need` bytes of CPU-visible memory, and the semaphore guarantees the GPU is done with this slot.
         unsafe {
-            std::ptr::copy_nonoverlapping(
+            core::ptr::copy_nonoverlapping(
                 bytemuck::cast_slice::<T, u8>(items).as_ptr(),
                 buf.contents().as_ptr().cast::<u8>(),
-                std::mem::size_of_val(items),
+                core::mem::size_of_val(items),
             )
         };
         buf
@@ -329,7 +449,7 @@ impl Renderer {
         }
         let Some(cmd) = self.queue.commandBuffer() else {
             // Nothing of this frame reaches the GPU: what it marked sampled is free.
-            frames_done.fetch_max(serial, std::sync::atomic::Ordering::Release);
+            frames_done.fetch_max(serial, core::sync::atomic::Ordering::Release);
             self.sem.signal();
             return;
         };
@@ -401,33 +521,33 @@ impl Renderer {
                     let (pso, vs, fs, buf, stride) = match sg.kind {
                         SegKind::Kip => continue,
                         SegKind::Panel => {
-                            (&self.panel, "panel_vs", "panel_fs", &pb, std::mem::size_of::<PanelInst>())
+                            (&self.panel, "panel_vs", "panel_fs", &pb, core::mem::size_of::<PanelInst>())
                         }
                         SegKind::Glyph => {
-                            (&self.glyph, "glyph_vs", "glyph_fs", &gb, std::mem::size_of::<GlyphInst>())
+                            (&self.glyph, "glyph_vs", "glyph_fs", &gb, core::mem::size_of::<GlyphInst>())
                         }
                         SegKind::Line => {
-                            (&self.line, "line_vs", "line_fs", &lb, std::mem::size_of::<LineInst>())
+                            (&self.line, "line_vs", "line_fs", &lb, core::mem::size_of::<LineInst>())
                         }
                         SegKind::Path => {
-                            (&self.path, "path_vs", "path_fs", &ab, std::mem::size_of::<PathInst>())
+                            (&self.path, "path_vs", "path_fs", &ab, core::mem::size_of::<PathInst>())
                         }
                         SegKind::Sprite => (
                             &self.sprite,
                             "sprite_vs",
                             "sprite_fs",
                             &sb,
-                            std::mem::size_of::<SpriteInst>(),
+                            core::mem::size_of::<SpriteInst>(),
                         ),
                         SegKind::Image => {
-                            (&self.image, "image_vs", "image_fs", &ib, std::mem::size_of::<ImageInst>())
+                            (&self.image, "image_vs", "image_fs", &ib, core::mem::size_of::<ImageInst>())
                         }
                         SegKind::Surface => (
                             &self.surface,
                             "surface_vs",
                             "surface_fs",
                             &fb_surf,
-                            std::mem::size_of::<SurfaceInst>(),
+                            core::mem::size_of::<SurfaceInst>(),
                         ),
                     };
                     // A Surface with nothing finished to show yet (a shader building or on its first render, a video before
@@ -542,9 +662,9 @@ impl Renderer {
             // SAFETY: Metal hands the completed command buffer, alive for the handler.
             let cb = unsafe { cb.as_ref() };
             let ms = ((cb.GPUEndTime() - cb.GPUStartTime()) * 1000.0) as f32;
-            gpu_ms.store(ms.max(0.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+            gpu_ms.store(ms.max(0.0).to_bits(), core::sync::atomic::Ordering::Relaxed);
             // Media may now write over or let go what this frame sampled.
-            frames_done.fetch_max(serial, std::sync::atomic::Ordering::Release);
+            frames_done.fetch_max(serial, core::sync::atomic::Ordering::Release);
             sem.signal();
         });
         // SAFETY: Metal copies the block.

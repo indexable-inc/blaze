@@ -31,6 +31,7 @@ use super::super::{PTR_BITS, Repr, Shape, Walk, malformed};
 use crate::layout::Variants;
 use super::At;
 use crate::BuildError;
+use crate::data::DataRead;
 
 /// The most parts (scalars, fields, array/slice elements, and dereferenced references) one
 /// constant pattern's structural comparison may walk (rule 18).
@@ -49,8 +50,8 @@ struct ConstPart {
 }
 
 /// Reads `n` little-endian bytes (`n <= 16`) at `off` from allocation `alloc` of `record`.
-fn const_word<B: Allocator>(record: &crate::data::DataRecord<B>, alloc: usize, off: u32, n: u32) -> Result<u128, BuildError> {
-    let bytes = &record.allocs.get(alloc).ok_or(malformed("a const's allocation index past its record"))?.bytes[..];
+fn const_word(record: &dyn DataRead, alloc: usize, off: u32, n: u32) -> Result<u128, BuildError> {
+    let bytes = record.alloc(alloc).ok_or(malformed("a const's allocation index past its record"))?.bytes;
     let start = usize::try_from(off).map_err(|_| malformed("a const's offset past `usize`"))?;
     let width = usize::try_from(n).map_err(|_| malformed("a const's width past `usize`"))?;
     let end = start.checked_add(width).ok_or(malformed("a const's offset overflow"))?;
@@ -61,14 +62,14 @@ fn const_word<B: Allocator>(record: &crate::data::DataRecord<B>, alloc: usize, o
 /// The local target allocation index of the pointer relocation at `off` in `record.allocs[alloc]`.
 /// A pointer targeting a static, function, or vtable outside the constant's own record is refused
 /// by name: no record here holds its pointee bytes.
-fn local_pointee<B: Allocator>(p: PatId, record: &crate::data::DataRecord<B>, alloc: usize, off: u32) -> Result<usize, BuildError> {
-    let entry = record.allocs.get(alloc).ok_or(malformed("a const's allocation index past its record"))?;
+fn local_pointee(p: PatId, record: &dyn DataRead, alloc: usize, off: u32) -> Result<usize, BuildError> {
+    let entry = record.alloc(alloc).ok_or(malformed("a const's allocation index past its record"))?;
     let reloc = entry.relocs.iter().find(|r| r.offset == off).ok_or(malformed("a reference constant whose address word holds no relocation"))?;
     let crate::data::DataTarget::Local(n) = reloc.target else {
         return Err(BuildError::UnsupportedPat { pat: p, what: "a constant holding a reference pointing outside its own record (a static's bytes) as a pattern" });
     };
     let idx = usize::try_from(n).map_err(|_| malformed("a reference constant's relocation past `usize`"))?;
-    if idx >= record.allocs.len() {
+    if idx >= record.allocs() {
         return Err(malformed("a reference constant's relocation past its record's allocations"));
     }
     Ok(idx)
@@ -94,9 +95,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let refuse = |what| BuildError::UnsupportedPat { pat: p, what };
         let args = self.pat_const_args(p)?;
         let adts = self.adts;
-        let record = adts.const_value(item, &args[..]).ok_or(BuildError::NoPatConstValue { pat: p, item })?;
+        let record = adts.const_record(item, &args[..]).ok_or(BuildError::NoPatConstValue { pat: p, item })?;
         record.check().map_err(|_| malformed("a const's record that breaks the data form"))?;
-        if record.allocs.is_empty() {
+        if record.allocs() == 0 {
             return Err(malformed("a const's record with no allocation"));
         }
         let mut all: Option<Value> = None;
@@ -133,8 +134,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                             .and_then(|l| start.checked_add(l))
                             .ok_or(malformed("a `&str` constant's length past a usize"))?;
                         let bytes = record
-                            .allocs
-                            .get(target)
+                            .alloc(target)
                             .and_then(|a| a.bytes.get(start..end))
                             .ok_or(malformed("a `&str` constant's bytes past its allocation"))?;
                         if let Some(c) = all.take() {
@@ -181,8 +181,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                 .and_then(|l| start.checked_add(l))
                                 .ok_or(malformed("a `&[u8]` constant's length past a usize"))?;
                             let bytes = record
-                                .allocs
-                                .get(target)
+                                .alloc(target)
                                 .and_then(|a| a.bytes.get(start..end))
                                 .ok_or(malformed("a `&[u8]` constant's bytes past its allocation"))?;
                             if let Some(c) = all.take() {
@@ -401,9 +400,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn const_bits(&mut self, p: PatId, item: blaze_typeck::ItemKey, width: u32) -> Result<u128, BuildError> {
         let args = self.pat_const_args(p)?;
         let adts = self.adts;
-        let record = adts.const_value(item, &args[..]).ok_or(BuildError::NoPatConstValue { pat: p, item })?;
+        let record = adts.const_record(item, &args[..]).ok_or(BuildError::NoPatConstValue { pat: p, item })?;
         record.check().map_err(|_| malformed("a const's record that breaks the data form"))?;
-        let root = record.allocs.first().ok_or(malformed("a const's record with no allocation"))?;
+        let root = record.alloc(0).ok_or(malformed("a const's record with no allocation"))?;
         if !root.relocs.is_empty() {
             return Err(malformed("a scalar constant's record that holds a relocation"));
         }

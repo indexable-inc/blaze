@@ -16,7 +16,9 @@
 //! ones only at a batch's end, where lanes go idle: a lane takes the next input the step after
 //! its last block, so mixed lengths cost little.
 
-use std::{hint::black_box, time::Instant};
+use core::hint::black_box;
+// The clock: the example cannot run on bstd (bstd's facade depends on this crate: two copies).
+use std::time::Instant;
 
 const INPUTS: usize = 200_000;
 const BATCH: usize = 64;

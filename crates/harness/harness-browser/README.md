@@ -22,7 +22,7 @@ directory, and fails naming `cef.py` when it is not there.
 ## Fetch, build, bundle
 
     uv run --frozen crates/harness/scripts/cef.py '{"op": "fetch"}'      # once per pin, ~135 MB
-    cd crates/harness && cargo build --release -p harness-browser -p harness -p harness-native
+    cargo build --release -p harness-browser -p harness -p harness-native   # from the repository root
     uv run --frozen crates/harness/scripts/cef.py '{"op": "bundle", "profile": "release"}'
 
 - `fetch` downloads the archive, checks both hashes, and extracts it to
@@ -33,7 +33,7 @@ directory, and fails naming `cef.py` when it is not there.
   reads that directory (or `CEF_PATH`), compiles the one wrapper file cef-rs's C API needs on macOS
   (`libcef_dll/wrapper/libcef_dll_dylib.cc`, the stubs that call into the framework once it is loaded) with the `cc`
   crate at `CEF_API_VERSION` 15600, and links AppKit. A missing or unverified CEF is an error naming `cef.py fetch`.
-- `bundle` makes `crates/harness/target/<profile>/Harness Browser.app`, the layout CEF requires on macOS:
+- `bundle` makes `target/<profile>/Harness Browser.app`, the layout CEF requires on macOS:
 
 ```text
 Harness Browser.app/Contents/

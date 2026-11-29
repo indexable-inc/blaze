@@ -266,26 +266,70 @@ pub(crate) fn debug<F: Float, P: Put + ?Sized>(x: F, out: &mut P) {
     }
 }
 
-/// `digits * 10^e10` laid out as `{:?}` does, into `text`.
-fn lay_out(digits: &[u8], e10: i32, scientific: bool, text: &mut Ascii<64>) {
+/// `x` as `{:e}` writes it (`upper`: `{:E}`): the shortest digits, one before the point, then
+/// the exponent: `1e0`, `1.5e-7`, `1e300`, `0e0`, `-0e0`, `inf`, `NaN` (the last two alike
+/// in both cases).
+pub(crate) fn exp<F: Float, P: Put + ?Sized>(x: F, upper: bool, out: &mut P) {
+    let mark = if upper { b'E' } else { b'e' };
+    let mut text = Ascii::<64>::at_start();
+    match shortest_of(x) {
+        Shortest::Special(special) => {
+            out.put_str(special);
+            return;
+        }
+        Shortest::Zero { negative } => {
+            if negative {
+                text.back(b'-');
+            }
+            text.back(b'0');
+            text.back(mark);
+            text.back(b'0');
+        }
+        Shortest::Digits { negative, digits, e10 } => {
+            if negative {
+                text.back(b'-');
+            }
+            exponent_form(digits.as_bytes(), e10, mark, &mut text);
+        }
+    }
+    out.put_str(text.as_str());
+}
+
+/// Whether `{:+}` writes a `+` before `x`: before every value but a negative one (`-0`
+/// keeps its `-`) and `NaN`, which `core` writes with no sign.
+pub(crate) fn plus_sign<F: Float>(x: F) -> bool {
+    let (negative, exponent, mantissa) = fields(x);
+    let nan = exponent == (1u32 << F::EXPONENT_BITS) - 1 && mantissa != 0;
+    !negative && !nan
+}
+
+/// `digits * 10^e10` as `d.ddd` and an exponent after `mark` (`e` or `E`), into `text`.
+fn exponent_form(digits: &[u8], e10: i32, mark: u8, text: &mut Ascii<64>) {
     // At most 17 digits.
     let n = digits.len().narrow_or_stop::<i32>();
+    text.back(digits[0]);
+    if digits.len() > 1 {
+        text.back(b'.');
+        text.back_all(&digits[1..]);
+    }
+    text.back(mark);
+    let exp = n - 1 + e10;
+    let mut e = Decimal::at_end();
+    u64_into(u64::from(exp.unsigned_abs()), &mut e);
+    if exp < 0 {
+        text.back(b'-');
+    }
+    text.back_all(e.as_bytes());
+}
+
+/// `digits * 10^e10` laid out as `{:?}` does, into `text`.
+fn lay_out(digits: &[u8], e10: i32, scientific: bool, text: &mut Ascii<64>) {
     if scientific {
-        text.back(digits[0]);
-        if digits.len() > 1 {
-            text.back(b'.');
-            text.back_all(&digits[1..]);
-        }
-        text.back(b'e');
-        let exp = n - 1 + e10;
-        let mut e = Decimal::at_end();
-        u64_into(u64::from(exp.unsigned_abs()), &mut e);
-        if exp < 0 {
-            text.back(b'-');
-        }
-        text.back_all(e.as_bytes());
+        exponent_form(digits, e10, b'e', text);
         return;
     }
+    // At most 17 digits.
+    let n = digits.len().narrow_or_stop::<i32>();
     // Digits before the point.
     let point = n + e10;
     if e10 >= 0 {

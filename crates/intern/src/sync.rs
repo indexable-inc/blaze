@@ -9,7 +9,9 @@
 )]
 pub(crate) use blaze_core::lock::{Lock, LockGuard};
 #[cfg(not(blaze_check))]
-pub(crate) use std::sync::{OnceLock, atomic};
+pub(crate) use core::sync::atomic;
+#[cfg(not(blaze_check))]
+pub(crate) use std::sync::OnceLock;
 
 #[cfg(blaze_check)]
 pub(crate) use blaze_check::sync::{OnceLock, atomic, lot::MutexGuard as LockGuard};

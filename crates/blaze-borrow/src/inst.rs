@@ -28,7 +28,8 @@ use core::alloc::Allocator;
 
 use blaze_flow::Origin;
 use blaze_own::{FixedVec, Vec};
-use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, ParamsView};
+use blaze_query::Answer;
+use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, ParamsView, RegionsUnread};
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ItemKey, Mutbl, Name, PTy};
 
@@ -1197,6 +1198,50 @@ pub enum RpititTarget<'s> {
     },
 }
 
+/// What a fact asked of [`Selected`] needs made first: the head record of `item` (its regions:
+/// clauses, lifetime parameters, header, signature), not filed when the call was related. The
+/// need of a [`blaze_query::Answer`]; passed up as [`Refused::Unmade`], never read as "no
+/// clause" (docs/v2/plan/design/query-answers.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeadNeed {
+    pub item: ItemKey,
+}
+
+/// Why a fact asked of [`Selected`] has no answer at all (not absent, not unmade): an error,
+/// passed up as [`Refused::Fact`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FactRefused {
+    /// The head is filed and its regions are refused (`HeadRefused`, `RecordForm`, `Refused`),
+    /// or a part asked of it is not in it.
+    Regions(RegionsUnread),
+    /// An input that does not fit its own description: a type list the table does not hold, a
+    /// selected trait impl whose header has no trait reference, a count past `u32`.
+    Malformed { item: ItemKey },
+    /// Two rows the ask cannot tell apart name two different impls for `opaque`'s trait: no
+    /// answer, never a pick (as [`NotSelected::TwoSources`]).
+    TwoSources { opaque: ItemKey },
+}
+
+/// A trait's, an associated type's or an opaque type's declared clauses and its lifetime
+/// parameter count, as [`Selected`] answers them.
+pub type Clauses<'s> = Result<Answer<(u32, &'s [ClauseView<'s>]), HeadNeed>, FactRefused>;
+
+/// An RPITIT opaque's normalization target at a call, as [`Selected::rpitit_target`] answers it.
+pub type Rpitit<'s> = Result<Answer<RpititTarget<'s>, HeadNeed>, FactRefused>;
+
+/// A region read of a head record as a query's answer: made (have), not filed (the head is the
+/// need), or refused (the error). The one map from [`RegionsUnread`] to [`Answer`], for every
+/// [`Selected`] that reads a [`blaze_typeck::region_facts::RegionFacts`]: `NoHead` is "not
+/// filed" for the reads the four clause facts make (`clauses`, `lifetime_params`, an impl's
+/// header, a fn's signature: every such item has the part once its head is filed).
+pub fn head_read<T>(read: Result<T, RegionsUnread>) -> Result<Answer<T, HeadNeed>, FactRefused> {
+    match read {
+        Ok(t) => Ok(Answer::have(t)),
+        Err(RegionsUnread { item, why: blaze_typeck::region_facts::UnreadWhy::NoHead }) => Ok(Answer::need(HeadNeed { item })),
+        Err(unread) => Err(FactRefused::Regions(unread)),
+    }
+}
+
 /// The answer to an [`Ask`].
 #[derive(Clone, Copy, Debug)]
 pub enum Selection<'s> {
@@ -1206,6 +1251,13 @@ pub enum Selection<'s> {
 
 /// The one question the call rule asks of the type checker's selections (`Checked::selected`,
 /// blaze-typeck selected.rs): never selected again here (rule 77).
+///
+/// The four clause facts (`trait_clauses`, `assoc_clauses`, `opaque_clauses`,
+/// `rpitit_target`) answer [`Answer`]: have, absent, or the head to make ([`HeadNeed`]), with
+/// errors outside ([`FactRefused`]); no provided body, so a table that forgets one does not
+/// answer "none" for it. Not marked `#[blaze::query]` yet: the eight `bool` facts below forward
+/// blaze-flow-lower `Facts`' (`trait_relates_nothing`, `is_auto_trait`, ..), whose `false` is
+/// "not known" and "no" at once, and are ported with `Facts` (tools/switches.txt).
 pub trait Selected {
     fn select(&self, ask: Ask) -> Selection<'_>;
     /// [`Selected::select`] keyed by the ask's whole erased trait reference: a row whose
@@ -1281,29 +1333,20 @@ pub trait Selected {
         Err(NotSelected::Builtin)
     }
     /// The declared supertrait and associated-type bound clauses of `trait_` (`regions.clauses(trait_)`),
-    /// along with `trait_`'s declared lifetime parameter count (`ParamsView::count()`).
-    fn trait_clauses(&self, trait_: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-        let _ = trait_;
-        None
-    }
+    /// along with `trait_`'s declared lifetime parameter count (`ParamsView::count()`). The need
+    /// is the trait's head when it is not filed.
+    fn trait_clauses(&self, trait_: ItemKey) -> Clauses<'_>;
     /// The declared item-bound clauses of associated type `trait_::name` (filed under
-    /// `AssocTyDef::item`), along with its total lifetime parameter count (trait + GAT lifetimes).
-    fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Option<(u32, &[ClauseView<'_>])> {
-        let _ = (trait_, name);
-        None
-    }
+    /// `AssocTyDef::item`), along with its total lifetime parameter count (trait + GAT
+    /// lifetimes). Absent: the trait has no such associated item.
+    fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Clauses<'_>;
     /// The declared bound clauses of an opaque type `opaque` (`regions.clauses(opaque)`),
     /// along with its defining item's lifetime parameter count (`regions.lifetime_params(opaque).count()`).
-    fn opaque_clauses(&self, opaque: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-        let _ = opaque;
-        None
-    }
+    fn opaque_clauses(&self, opaque: ItemKey) -> Clauses<'_>;
     /// If `opaque` is an RPITIT opaque of a trait fn whose impl was selected at this call
-    /// (`args` = `[Self, trait_args.., fn_args..]`), returns its concrete normalization target.
-    fn rpitit_target(&self, opaque: ItemKey, args: &dyn AskArgs) -> Option<RpititTarget<'_>> {
-        let _ = (opaque, args);
-        None
-    }
+    /// (`args` = `[Self, trait_args.., fn_args..]`), its concrete normalization target. Absent:
+    /// `opaque` is no RPITIT opaque, or no impl was selected for its trait at this call.
+    fn rpitit_target(&self, opaque: ItemKey, args: &dyn AskArgs) -> Rpitit<'_>;
     /// Whether `opaque` is the trait-fn RPITIT opaque corresponding to the synthetic RPITIT
     /// associated type `(trait_, name)` (written as `Opaque` in the trait signature and as
     /// `Alias { trait_, name, .. }` in typeck).

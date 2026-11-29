@@ -796,7 +796,7 @@ mod tests {
         t.s.cursor = ActivePoint { row: 1, col: 2 };
         // 20x20 pixels in 10x10 cells: 2x2 cells. The cursor is indexed twice, then put right
         // of the image.
-        let mut data = std::string::String::from("a=t,f=24,i=1,s=20,v=20;");
+        let mut data = alloc::string::String::from("a=t,f=24,i=1,s=20,v=20;");
         data.push_str(&"AAAA".repeat(400));
         assert!(t.reply(&data).unwrap().ok());
         let out = t.run("a=p,i=1,p=5");

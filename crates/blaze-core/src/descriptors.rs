@@ -114,7 +114,7 @@ pub(crate) struct Descriptors {
     /// Every read opens its file and keeps nothing: the control of the test that a thousand
     /// reads open a file once.
     #[cfg(test)]
-    bypass: std::sync::atomic::AtomicBool,
+    bypass: core::sync::atomic::AtomicBool,
 }
 
 /// One descriptor a name, cache mode and access: `F_NOCACHE` (macOS) and `O_DIRECT` (Linux)
@@ -335,7 +335,7 @@ impl Descriptors {
             table: Table::new(bound),
             opened: AtomicU64::new(0),
             #[cfg(test)]
-            bypass: std::sync::atomic::AtomicBool::new(false),
+            bypass: core::sync::atomic::AtomicBool::new(false),
         }
     }
 

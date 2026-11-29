@@ -1,5 +1,5 @@
-//! The bytes of one message, sans IO: what [`encode`] lays out for `mach_msg` to send and what [`RecvBuf::decode`] reads
-//! back from a receive. Always a complex message (`MACH_MSGH_BITS_COMPLEX`, even with no ports), so one layout covers
+//! The bytes of one message, sans IO: what [`encode`] lays out for `mach_msg` to send and what [`decode`] reads back
+//! from a receive. Always a complex message (`MACH_MSGH_BITS_COMPLEX`, even with no ports), so one layout covers
 //! every message:
 //!
 //! ```text
@@ -10,8 +10,14 @@
 //! body                  len bytes, then zeros to a 4-byte boundary
 //! ```
 //!
-//! A received message has the kernel's trailer after it, which [`RecvBuf::decode`] ignores; port names in it are the
-//! receiver's own, each one send right.
+//! A received message has the kernel's trailer after it, which [`decode`] ignores; port names in it are the
+//! receiver's own, each one send right. [`decode`] borrows the body from the receive buffer and allocates nothing;
+//! the driver copies it out (crate root, `RecvPort::recv_with`).
+#![blaze::sans_io]
+
+use blaze_own::{AVec, Alloc, AllocFailure, FixedVec, Vec};
+use blaze_text::{Put, Show, Writes};
+
 use crate::{MAX_BODY, MAX_PORTS};
 
 /// The message id every harness message carries (`'hbrw'`), checked on receive.
@@ -33,109 +39,174 @@ fn pad4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-/// The message to send to `dest` carrying `ports` (copied send rights) and `body`, as `u32`s so it is 4-aligned.
-#[must_use]
-pub fn encode(dest: u32, ports: &[u32], body: &[u8]) -> Vec<u32> {
+/// The message to send to `dest` carrying `ports` (copied send rights) and `body`, as `u32`s so it is 4-aligned, in
+/// `alloc` (one block, sized exactly; a refusal is the caller's to report).
+pub fn encode<'a>(dest: u32, ports: &[u32], body: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, u32>, AllocFailure> {
     let size = HEADER + BODY_COUNT + PORT_DESC * ports.len() + LEN + pad4(body.len());
-    let mut bytes = Vec::with_capacity(size); // alloc: one message, sent and dropped
+    let mut words = Vec::try_with_capacity_in(size / 4, alloc)?;
     let bits = MACH_MSG_TYPE_COPY_SEND | MACH_MSGH_BITS_COMPLEX;
     for w in [bits, size as u32, dest, 0, 0, MSG_ID as u32, ports.len() as u32] {
-        bytes.extend_from_slice(&w.to_ne_bytes());
+        words.push(w);
     }
     for &p in ports {
-        bytes.extend_from_slice(&p.to_ne_bytes());
-        bytes.extend_from_slice(&0u32.to_ne_bytes());
+        words.push(p);
+        words.push(0);
         // pad2 (u16), disposition (u8), type (u8), as the struct's bitfields lay out on a little-endian Mac.
-        bytes.extend_from_slice(&0u16.to_ne_bytes());
-        bytes.push(MACH_MSG_TYPE_COPY_SEND as u8);
-        bytes.push(MACH_MSG_PORT_DESCRIPTOR);
+        words.push(u32::from_ne_bytes([0, 0, MACH_MSG_TYPE_COPY_SEND as u8, MACH_MSG_PORT_DESCRIPTOR]));
     }
-    bytes.extend_from_slice(&(body.len() as u32).to_ne_bytes());
-    bytes.extend_from_slice(body);
-    bytes.resize(size, 0);
-    bytes.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect()
+    words.push(body.len() as u32);
+    let mut chunks = body.chunks_exact(4);
+    for c in &mut chunks {
+        words.push(u32::from_ne_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
+        let mut last = [0u8; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        words.push(u32::from_ne_bytes(last));
+    }
+    debug_assert_eq!(words.len() * 4, size, "encode: the words written are the size the header says");
+    Ok(words)
 }
 
-/// A decoded message: its body and the port names it carried (send rights the caller now owns).
-#[derive(Debug, PartialEq, Eq)]
-pub struct Decoded {
-    pub body: Vec<u8>,
-    pub ports: Vec<u32>,
+/// A decoded message: its body, borrowed from the bytes decoded, and the port names it carried (send rights the
+/// caller now owns).
+pub struct Decoded<'b> {
+    pub body: &'b [u8],
+    pub ports: FixedVec<u32, MAX_PORTS>,
 }
 
-/// A buffer a receive fills: the largest message plus the trailer, 8-aligned.
-pub struct RecvBuf(Box<[u64]>);
+/// Why received bytes are not a harness message, naming the field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    /// The bytes end before the word or byte at `at`.
+    Short { at: usize },
+    /// The header's id is `id`, not [`MSG_ID`].
+    Id { id: u32 },
+    /// The header lacks `MACH_MSGH_BITS_COMPLEX`.
+    NotComplex,
+    /// The body count says `n` descriptors, over [`MAX_PORTS`].
+    Descriptors { n: usize },
+    /// Descriptor `i` is of type `kind`, not a port.
+    NotPort { i: usize, kind: u8 },
+    /// Descriptor `i` carries disposition `disposition`, not a send right.
+    NotSend { i: usize, disposition: u8 },
+    /// The body's length word says `len` bytes, past the message's `size` (or past [`MAX_BODY`]).
+    BodyPast { len: usize, size: usize },
+}
 
-impl RecvBuf {
+impl Show for DecodeError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            Self::Short { at } => _ = out.str("cut short at byte ").int(at),
+            Self::Id { id } => _ = out.str("its id is 0x").hex(id).str(", not harness's 0x").hex(MSG_ID as u32),
+            Self::NotComplex => _ = out.str("it is not a complex message"),
+            Self::Descriptors { n } => _ = out.str("it carries ").int(n).str(" descriptors, over ").int(MAX_PORTS),
+            Self::NotPort { i, kind } => _ = out.str("descriptor ").int(i).str(" is of type ").int(kind).str(", not a port"),
+            Self::NotSend { i, disposition } => {
+                out.str("descriptor ").int(i).str(" carries disposition ").int(disposition).str(", not a send right");
+            }
+            Self::BodyPast { len, size } => {
+                out.str("its body says ").int(len).str(" bytes, past the message's ").int(size);
+            }
+        }
+    }
+}
+
+/// The bridge `{}` and `core::error::Error` need; the text is [`Show`]'s.
+impl core::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+/// For `unwrap` in tests: the same text.
+impl core::fmt::Debug for DecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+impl core::error::Error for DecodeError {}
+
+/// A buffer a receive fills: the largest message plus the trailer, 8-aligned, in the allocator it was made in.
+pub struct RecvBuf<'a>(AVec<'a, u64>);
+
+impl<'a> RecvBuf<'a> {
     pub const LEN: usize = HEADER + BODY_COUNT + PORT_DESC * MAX_PORTS + LEN + MAX_BODY + TRAILER;
+    const WORDS: usize = Self::LEN.div_ceil(8);
 
-    #[must_use]
-    pub fn new() -> Self {
-        Self(vec![0u64; Self::LEN.div_ceil(8)].into_boxed_slice()) // alloc: one receive buffer per drain
+    /// A zeroed buffer in `alloc` (one block of [`Self::LEN`] bytes, rounded up to words; a drain keeps one).
+    pub fn new_in(alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+        let mut words = Vec::try_with_capacity_in(Self::WORDS, alloc)?;
+        // Within the capacity just reserved: no second allocation.
+        words.resize(Self::WORDS, 0);
+        Ok(Self(words))
     }
 
-    pub fn as_mut_ptr(&mut self) -> *mut std::ffi::c_void {
+    pub fn as_mut_ptr(&mut self) -> *mut core::ffi::c_void {
         self.0.as_mut_ptr().cast()
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: a u64 slice viewed as its bytes.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 8) }
+        // SAFETY: a u64 slice viewed as its bytes (u8 has no alignment and every bit pattern is a u8).
+        unsafe { core::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 8) }
     }
 
-    /// The message the kernel wrote, or why it is not one of ours (naming the field). On an error the ports it carried
-    /// are still returned to the caller's ownership through `Err`'s words only: the caller should treat the sender as
-    /// broken.
-    pub fn decode(&self) -> Result<Decoded, String> {
+    /// The message the kernel wrote, or why it is not one of ours (naming the field). On an error the port names it
+    /// carried are not handed back: the caller should treat the sender as broken.
+    pub fn decode(&self) -> Result<Decoded<'_>, DecodeError> {
         decode(self.bytes())
     }
 }
 
-impl Default for RecvBuf {
-    fn default() -> Self {
-        Self::new()
+fn word(b: &[u8], at: usize) -> Result<u32, DecodeError> {
+    match b.get(at..at + 4) {
+        Some(c) => Ok(u32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
+        None => Err(DecodeError::Short { at }),
     }
 }
 
-fn word(b: &[u8], at: usize) -> Result<u32, String> {
-    b.get(at..at + 4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).ok_or_else(|| format!("cut short at byte {at}"))
+fn byte(b: &[u8], at: usize) -> Result<u8, DecodeError> {
+    b.get(at).copied().ok_or(DecodeError::Short { at })
 }
 
-/// Read a message laid out as [`encode`] does (the bytes from its header on).
-pub fn decode(b: &[u8]) -> Result<Decoded, String> {
+/// Read a message laid out as [`encode`] does (the bytes from its header on). The body borrows from `b`.
+pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
     let bits = word(b, 0)?;
     let size = word(b, 4)? as usize;
-    let id = word(b, 20)? as i32;
-    if id != MSG_ID {
-        return Err(format!("its id is 0x{id:x}, not harness's 0x{MSG_ID:x}"));
+    let id = word(b, 20)?;
+    if id != MSG_ID as u32 {
+        return Err(DecodeError::Id { id });
     }
     if bits & MACH_MSGH_BITS_COMPLEX == 0 {
-        return Err("it is not a complex message".into());
+        return Err(DecodeError::NotComplex);
     }
     let n = word(b, HEADER)? as usize;
     if n > MAX_PORTS {
-        return Err(format!("it carries {n} descriptors, over {MAX_PORTS}"));
+        return Err(DecodeError::Descriptors { n });
     }
-    let mut ports = Vec::with_capacity(n); // alloc: at most MAX_PORTS names
+    let mut ports = FixedVec::new();
     for i in 0..n {
         let at = HEADER + BODY_COUNT + PORT_DESC * i;
         let name = word(b, at)?;
-        let kind = *b.get(at + 11).ok_or("cut short in a descriptor")?;
-        let disposition = *b.get(at + 10).ok_or("cut short in a descriptor")?;
+        let kind = byte(b, at + 11)?;
+        let disposition = byte(b, at + 10)?;
         if kind != MACH_MSG_PORT_DESCRIPTOR {
-            return Err(format!("descriptor {i} is of type {kind}, not a port"));
+            return Err(DecodeError::NotPort { i, kind });
         }
         if disposition != MACH_MSG_TYPE_PORT_SEND {
-            return Err(format!("descriptor {i} carries disposition {disposition}, not a send right"));
+            return Err(DecodeError::NotSend { i, disposition });
         }
-        ports.push(name);
+        // n <= MAX_PORTS, the FixedVec's room, was checked above; a refusal would be that same count.
+        ports.push(name).map_err(|_| DecodeError::Descriptors { n })?;
     }
     let at = HEADER + BODY_COUNT + PORT_DESC * n;
     let len = word(b, at)? as usize;
     if len > MAX_BODY || at + LEN + len > size {
-        return Err(format!("its body says {len} bytes, past the message's {size}"));
+        return Err(DecodeError::BodyPast { len, size });
     }
-    let body = b.get(at + LEN..at + LEN + len).ok_or("cut short in the body")?.to_vec(); // alloc: the message's bytes, handed to the caller
+    let body = b.get(at + LEN..at + LEN + len).ok_or(DecodeError::Short { at: at + LEN + len })?;
     Ok(Decoded { body, ports })
 }
 
@@ -144,8 +215,11 @@ mod tests {
     use super::*;
 
     /// What the kernel does to a sent message's descriptors on receive: COPY_SEND arrives as PORT_SEND, names renamed.
-    fn as_received(sent: &[u32], names: &[u32]) -> Vec<u8> {
-        let mut b: Vec<u8> = sent.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    fn as_received(sent: &[u32], names: &[u32]) -> AVec<'static, u8> {
+        let mut b = Vec::with_capacity_in(sent.len() * 4, blaze_own::testing::heap().alloc());
+        for w in sent {
+            b.extend_from_slice(&w.to_ne_bytes());
+        }
         for (i, &n) in names.iter().enumerate() {
             let at = HEADER + BODY_COUNT + PORT_DESC * i;
             b[at..at + 4].copy_from_slice(&n.to_ne_bytes());
@@ -156,22 +230,31 @@ mod tests {
 
     #[test]
     fn round_trips() {
-        for (ports, body) in [(vec![], vec![]), (vec![5u32], b"x".to_vec()), (vec![7, 9, 11], vec![1u8; 1001])] {
-            let sent = encode(3, &ports, &body);
+        let alloc = blaze_own::testing::heap().alloc();
+        let long = [1u8; 1001];
+        let cases: [(&[u32], &[u8]); 3] = [(&[], &[]), (&[5], b"x"), (&[7, 9, 11], &long)];
+        for (ports, body) in cases {
+            let sent = encode(3, ports, body, alloc).unwrap();
             assert_eq!(sent.len() * 4, word(&as_received(&sent, &[]), 4).unwrap() as usize);
-            let renamed: Vec<u32> = ports.iter().map(|p| p + 100).collect();
-            let d = decode(&as_received(&sent, &renamed)).unwrap();
-            assert_eq!(d, Decoded { body, ports: renamed });
+            let mut renamed: FixedVec<u32, MAX_PORTS> = FixedVec::new();
+            for p in ports {
+                renamed.push(p + 100).unwrap();
+            }
+            let received = as_received(&sent, &renamed);
+            let Ok(d) = decode(&received) else { panic!("a message encode laid out decodes") };
+            assert_eq!(d.body, body);
+            assert_eq!(d.ports.as_slice(), renamed.as_slice());
         }
     }
 
     #[test]
     fn refuses_what_is_not_ours() {
-        let mut b = as_received(&encode(3, &[], b"hi"), &[]);
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = as_received(&encode(3, &[], b"hi", alloc).unwrap(), &[]);
         b[20] ^= 1;
-        assert!(decode(&b).unwrap_err().contains("id"));
-        let mut b = as_received(&encode(3, &[], b"hi"), &[]);
+        assert!(matches!(decode(&b), Err(DecodeError::Id { .. })));
+        let mut b = as_received(&encode(3, &[], b"hi", alloc).unwrap(), &[]);
         b[HEADER + BODY_COUNT] = 200;
-        assert!(decode(&b).unwrap_err().contains("past the message"));
+        assert!(matches!(decode(&b), Err(DecodeError::BodyPast { len: 200, .. })));
     }
 }

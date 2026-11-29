@@ -24,8 +24,14 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
+// The tests' oracles and messages: `alloc`'s collections and `format!`. Rust's `std` only for
+// what bstd's edition does not give a test yet (std.md row S5b): `println!`/`eprintln!`,
+// `Mutex`, and shell_sim's real threads, machine clock and `catch_unwind`.
+#[cfg(test)]
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 

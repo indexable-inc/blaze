@@ -1,0 +1,193 @@
+# unmanaged conversion, pass 20: calls that may grow a converted collection take the arena
+# first; calls with no arena form go.
+#
+# Run ONLY through the driver: it replaces each receiver placeholder with the receivers of that
+# KIND inside each converting function, and adds the function's `inside:` range. The kind is the
+# Frame type the receiver holds, read from its binding (a pass-10 constructor, a `let` type, a
+# parameter type pass 30 wrote, a converted struct's field type):
+#
+#   __VEC__     FrameVec (Small/LargeFrameVec)   __STR__    FrameString
+#   __DEQ__     FrameDeque                       __MAP__    FrameMap, FrameSet (blaze-hash)
+#   __SORTED__  FrameSortedMap, FrameSortedSet   __TEXTS__  FrameTexts
+#   __LISTS__   FrameLists                       __SINK__   __VEC__ and __STR__ (`sink`)
+#   __ANY__     every kind
+#
+# Each kind's method list is what that Frame type takes `&arena` on (crates/blaze-own/src/
+# frame_*.rs, crates/blaze-hash/src/frame_map.rs): a method one kind lacks is never written on
+# it. A receiver whose kind the driver cannot tell (a name bound twice with different kinds) is
+# in no list: its sites are logged, not rewritten. A receiver it cannot name (an element of a
+# Vec of Vecs, a field of a local struct) is left alone; the compiler names it (E0061).
+id: unmanaged-grow-vec
+language: rust
+rule:
+  pattern: $V.$M($$$A)
+constraints:
+  V: {regex: '^(__VEC__)$'}
+  M: {regex: '^(push|try_push|extend|try_extend|extend_from_slice|try_extend_from_slice|extend_from_within|try_extend_from_within|insert|try_insert|reserve|try_reserve|reserve_exact|try_reserve_exact|resize|try_resize|resize_with|try_resize_with|append|try_append|split_off|try_split_off|replace_range|try_replace_range|sorted_insert|try_sorted_insert|sorted_insert_by_key|try_sorted_insert_by_key)$'}
+fix: $V.$M(&arena, $$$A)
+---
+id: unmanaged-grow-string
+language: rust
+rule:
+  pattern: $V.$M($$$A)
+constraints:
+  V: {regex: '^(__STR__)$'}
+  M: {regex: '^(push|try_push|push_str|try_push_str|reserve|try_reserve|extend|try_extend)$'}
+fix: $V.$M(&arena, $$$A)
+---
+id: unmanaged-grow-deque
+language: rust
+rule:
+  pattern: $V.$M($$$A)
+constraints:
+  V: {regex: '^(__DEQ__)$'}
+  M: {regex: '^(push_back|try_push_back|push_front|try_push_front|reserve|try_reserve|extend|try_extend)$'}
+fix: $V.$M(&arena, $$$A)
+---
+id: unmanaged-grow-map
+language: rust
+rule:
+  pattern: $V.$M($$$A)
+constraints:
+  V: {regex: '^(__MAP__)$'}
+  M: {regex: '^(insert|try_insert|reserve|try_reserve|extend|try_extend|get_or_insert_with)$'}
+fix: $V.$M(&arena, $$$A)
+---
+id: unmanaged-grow-sorted
+language: rust
+rule:
+  pattern: $V.$M($$$A)
+constraints:
+  V: {regex: '^(__SORTED__)$'}
+  M: {regex: '^(insert|try_insert|get_or_insert_with)$'}
+fix: $V.$M(&arena, $$$A)
+---
+id: unmanaged-grow-texts
+language: rust
+rule:
+  pattern: $V.$M($$$A)
+constraints:
+  V: {regex: '^(__TEXTS__)$'}
+  M: {regex: '^(push|try_push)$'}
+fix: $V.$M(&arena, $$$A)
+---
+id: unmanaged-grow-lists
+language: rust
+rule:
+  pattern: $V.$M($$$A)
+constraints:
+  V: {regex: '^(__LISTS__)$'}
+  M: {regex: '^(push_row|try_push_row)$'}
+fix: $V.$M(&arena, $$$A)
+---
+# A copy names the arena it goes into: Frame types have no `Clone` (the arena is not stored).
+id: unmanaged-clone-in
+language: rust
+rule:
+  pattern: $V.clone_in($P)
+constraints:
+  V: {regex: '^(__VEC__|__STR__|__MAP__)$'}
+fix: $V.clone_in(&arena)
+---
+id: unmanaged-clone
+language: rust
+rule:
+  pattern: $V.clone()
+constraints:
+  V: {regex: '^(__VEC__|__STR__|__MAP__)$'}
+fix: $V.clone_in(&arena)
+---
+# `FrameMap::entry(&arena, key)` (41dd851635) reserves room before handing out the entry, so
+# `or_insert`, `or_insert_with`, `or_default` and `and_modify` keep their spelling. The sorted
+# map's entry is the same shape.
+id: unmanaged-entry
+language: rust
+rule:
+  pattern: $V.entry($K)
+constraints:
+  V: {regex: '^(__MAP__|__SORTED__)$'}
+fix: $V.entry(&arena, $K)
+---
+id: unmanaged-try-entry
+language: rust
+rule:
+  pattern: $V.try_entry($K)
+constraints:
+  V: {regex: '^(__MAP__|__SORTED__)$'}
+fix: $V.try_entry(&arena, $K)
+---
+# `shrink_to_fit`/`shrink_to` have no arena form (UNMANAGED-RULES-v4 section 2): the statement goes.
+id: unmanaged-shrink
+language: rust
+rule:
+  kind: expression_statement
+  any:
+    - pattern: $V.shrink_to_fit();
+    - pattern: $V.shrink_to($N);
+constraints:
+  V: {regex: '^(__ANY__)$'}
+fix: ''
+---
+# A finished vector: `into_slice` refuses, at compile time, a `T` that needs drop (an
+# inline-const assert); such a vector becomes `into_boxed_slice()` (a `FrameBox<'a, [T]>` that
+# drops the elements), which keeps its spelling and so is not rewritten here.
+id: unmanaged-into-slice
+language: rust
+rule:
+  any:
+    - pattern: $V.leak()
+    - pattern: $V.into_bump_slice()
+constraints:
+  V: {regex: '^(__VEC__)$'}
+fix: $V.into_slice()
+---
+# A finished string: `FrameString::into_str` is the `&'a str` the old freezes gave.
+id: unmanaged-into-str
+language: rust
+rule:
+  any:
+    - pattern: $V.leak()
+    - pattern: $V.into_bump_slice()
+    - pattern: $V.into_bump_str()
+constraints:
+  V: {regex: '^(__STR__)$'}
+fix: $V.into_str()
+---
+# Formatting into a converted string or byte vector goes through its sink (v4 section 2):
+# `FrameString::sink` is a `FrameSink`, `FrameVec<u8>::sink` a `FrameBytes`, both `fmt::Write`.
+id: unmanaged-write
+language: rust
+rule:
+  pattern: write!($V, $$$R)
+constraints:
+  V: {regex: '^(__SINK__)$'}
+fix: write!($V.sink(&arena), $$$R)
+---
+id: unmanaged-writeln
+language: rust
+rule:
+  pattern: writeln!($V, $$$R)
+constraints:
+  V: {regex: '^(__SINK__)$'}
+fix: writeln!($V.sink(&arena), $$$R)
+---
+# `format_into!(&mut buf, ..)` is how the macro is called (it takes `&mut W`); both spellings.
+id: unmanaged-format-into
+language: rust
+rule:
+  any:
+    - pattern: format_into!($V, $$$R)
+    - pattern: format_into!(&mut $V, $$$R)
+constraints:
+  V: {regex: '^(__SINK__)$'}
+fix: format_into!(&mut $V.sink(&arena), $$$R)
+---
+id: unmanaged-format-into-qualified
+language: rust
+rule:
+  any:
+    - pattern: blaze_own::format_into!($V, $$$R)
+    - pattern: blaze_own::format_into!(&mut $V, $$$R)
+constraints:
+  V: {regex: '^(__SINK__)$'}
+fix: blaze_own::format_into!(&mut $V.sink(&arena), $$$R)

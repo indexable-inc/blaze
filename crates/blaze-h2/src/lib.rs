@@ -28,6 +28,9 @@
 // `#![blaze::sans_io]` in the modules names blaze's tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
+// Below bstd (bstd depends on it): core and blaze-own only, every `std`/`alloc` path outside the
+// tests an error at the lint stage.
+#![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;

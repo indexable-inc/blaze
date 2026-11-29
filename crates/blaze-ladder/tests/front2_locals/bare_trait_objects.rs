@@ -1,7 +1,7 @@
 //! Rust 2015 and Rust 2018 bare trait objects (trait object types written without `dyn`, e.g.
 //! `glob 0.3.3`'s `impl Error for GlobError { fn cause(&self) -> Option<&Error> { Some(&self.error) } }`),
 //! verified end-to-end through `Front2Program`, `LazyProgram` (including vtable construction and
-//! native execution via `run_with`), and head region laying.
+//! native execution via `run::run`), and head region laying.
 //!
 //! Negative control (Rule 23): the exact same bare trait object in Rust 2021 and Rust 2024 is
 //! refused (E0782), and `LazyProgram` surfaces the `fn_gaps` head refusal directly instead of
@@ -17,7 +17,7 @@ use blaze_ladder::front2::program::Front2Program;
 use blaze_ladder::front2::program::lazy::LazyProgram;
 use blaze_ladder::front2::source::NamesSource;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 use blaze_ladder::seam::FrontEnd;
 use blaze_own::Alloc;
 use blaze_scope::graph::Sysroot;
@@ -252,7 +252,7 @@ fn run_for_edition(edition: &'static str) -> Result<u8, String> {
         SourceFile { path: "src/main.rs", text: GLOB_RUN_PROGRAM },
         SourceFile { path: "src/prelude.rs", text: PRELUDE },
     ];
-    run_with(&files, "src/main.rs", None, FrontChoice::New(new), blaze_own::testing::heap().shared())
+    run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .map_err(|e| format!("{e}"))
 }
 
@@ -357,7 +357,7 @@ fn bare_trait_object_heads_regions_and_lazy_program_succeed_in_2015_and_2018() {
 }
 
 /// Negative control (Rule 23): in Rust 2021 and Rust 2024, bare trait objects without `dyn` are
-/// invalid (E0782). `run_with` must refuse the program, and `LazyProgram` must surface the
+/// invalid (E0782). `run::run` must refuse the program, and `LazyProgram` must surface the
 /// `fn_gaps` head refusal naming E0782 instead of the opaque `has no head in the store` (`NoHead`).
 #[test]
 fn bare_trait_object_refused_in_2021_and_2024_with_head_reason() {

@@ -65,8 +65,11 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     /// `BZIR01` `PTysView` + overlay types iteratively with zero `Vec<PNode>` decode.
     pub(crate) fn ground(&mut self, ty: PTy) -> Result<PTy, BuildError> {
         const MAX_OVERLAY_DEPTH: u32 = 64;
-        if let crate::TySource::Borrowed(from) = self.from
-            && !matches!(self.v.own_ty(ty), Ok(Some(_)))
+        // A handle past the overlay (`Err(BadRow)`) is a malformed body, never a record handle:
+        // reading it in `from` would ground another type.
+        let own = self.v.own_ty(ty).map_err(|_| self.malformed("a type handle past the body's own overlay"))?;
+        if own.is_none()
+            && let crate::TySource::Borrowed(from) = self.from
         {
             return ground(from, ty, self.subst.args, self.subst.ground, self.subst.scratch, self.adts.facts()).map_err(|e| self.facts(e));
         }
@@ -98,15 +101,15 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         let mut cur_ty = ty;
         let mut cur_depth: u32 = 0;
         loop {
-            let opt_node = match self.v.own_ty(cur_ty) {
-                Ok(Some(n)) => Some(n),
-                Ok(None) => match self.from {
+            let own = self.v.own_ty(cur_ty).map_err(|_| self.malformed("a type handle past the body's own overlay"))?;
+            let opt_node = match own {
+                Some(n) => Some(n),
+                None => match self.from {
                     crate::TySource::Borrowed(_) => None,
                     crate::TySource::Unified(view) => {
                         Some(view.node(cur_ty).map_err(|_| self.malformed("a type handle past the unified type table"))?)
                     }
                 },
-                Err(_) => return Err(self.malformed("an overlay type handle past its table")),
             };
             let mut resolved = if let Some(node) = opt_node {
                 if cur_depth >= MAX_OVERLAY_DEPTH {

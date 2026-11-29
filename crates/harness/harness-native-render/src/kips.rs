@@ -98,8 +98,11 @@ pub fn setup(w: WorldRef<'_>) -> Result<Option<Setup>, String> {
             .ok_or(format!("{LOOK} needs a `{}` child with MascotClip (kip.flecs)", mood.name()))?;
         if c.blend < 0.0 || c.speed <= 0.0 || (mood.one_shot() && c.length <= 0.0) {
             return Err(format!(
-                "{LOOK}.{}: blend is seconds from 0, speed above 0, and a one-shot lasts above 0 s: {c:?}",
-                mood.name()
+                "{LOOK}.{}: blend is seconds from 0, speed above 0, and a one-shot lasts above 0 s: blend {}, speed {}, length {}",
+                mood.name(),
+                c.blend,
+                c.speed,
+                c.length
             ));
         }
         clips[i] = Clip { blend: c.blend, speed: c.speed, amount: c.amount, length: c.length };

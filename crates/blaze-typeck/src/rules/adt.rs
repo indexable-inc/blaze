@@ -13,19 +13,30 @@
 //! coerces each field to its declared type (E0560 for a name the variant lacks), checks the base
 //! of `..base` as the struct's type, and without a base reports missing fields (E0063).
 //!
-//! Omitted for now: the `Copy` requirement of `[x; N]` with `N > 1` (rustc defers it and allows
-//! constants), the `Sized` obligation of the struct, union single-field rules, and
-//! `#[non_exhaustive]` construction from other crates.
+//! A repeat's operand must be `Copy` unless its length is 0 or 1 or it is a constant: checked
+//! once after the walk and fallback ([`Machine::check_repeat_exprs`], rules/fallback.rs).
+//!
+//! Omitted for now:
+//! - the `Sized` obligation of a struct expression's type (rustc's `require_type_is_sized`
+//!   with `StructInitializerSized`: `S::<str> { tail: *s }` is E0277). It is one site of a
+//!   class this checker registers nowhere (a value's type must be `Sized` at a `let`, an
+//!   argument, a return, a field initializer); an unsized value reaching the builder is
+//!   refused by a typed error (blaze-build walk/unsized_tail.rs `UNSIZED_BY_VALUE`), so it is
+//!   a missing E0277, not a miscompile;
+//! - the definition rule that only a struct's last field may be unsized (E0277, rustc's
+//!   wfcheck `check_type_defn`): a rule of the ADT item, not of a body, so no body check here
+//!   reaches it; blaze-build layout.rs refuses such a layout as `Refusal::Malformed`;
+//! - union single-field rules, and `#[non_exhaustive]` construction from other crates.
 
 use blaze_own::Alloc;
 
-use crate::body::Segment;
+use crate::body::{Expr, Segment};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Stop};
-use crate::ids::{ExprId, ItemKey, List, Name, PathIdx, RecordSchema};
+use crate::error::{CheckError, Malformed, Stop};
+use crate::ids::{ExprId, ItemKey, LangItem, List, Mutbl, Name, PathIdx};
 use crate::machine::{Expectation, FieldNameSet, Flow, Frame, Lower, Machine, Then};
 use crate::portable::PTy;
-use crate::ty::{Ty, TyList, TyView, TypeCtx};
+use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx, Var, VarKind};
 use crate::world::{AdtKind, Def, PathRes, World};
 
 /// The segment `Self` (the Reference, "Paths", "`Self`").
@@ -136,6 +147,69 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let len = self.lower_len(len, At::Expr(e))?;
         Ok(Flow::Done(self.mk(TyView::Array(f.t, len))?))
+    }
+
+    /// The `Copy` requirement of every array repeat `[x; N]` of the body, after the walk and
+    /// fallback (rustc defers it the same way, `check_repeat_exprs`), so a length `_` a later
+    /// use fixed is known by then.
+    ///
+    /// The Reference, "Array expressions": "If the length operand has a value greater than 1
+    /// then this requires the type of the repeat operand to be `Copy` or that it must be a path
+    /// to a constant item." So `x: Copy` is registered at the operand (E0277 when unmet) unless:
+    /// the length is the value 0 (no element is made) or 1 (the one element is the operand,
+    /// moved); or the operand is a constant, evaluated afresh for each element: a path to a
+    /// `const` item or an associated const, or an inline `const { .. }` (rustc's own reading,
+    /// `enforce_repeat_element_needs_copy_bound`), through parentheses. A length that is a
+    /// generic parameter, or a variable still open, may be more than 1: the bound is required.
+    ///
+    /// Nothing after the checker asks again: the builder stores the one value `N` times
+    /// bitwise (blaze-build walk.rs `repeat`) and the borrow lowering moves it once
+    /// (blaze-flow-lower `Expr::Repeat`), so a `[String::new(); 2]` admitted here frees one
+    /// buffer twice.
+    pub(crate) fn check_repeat_exprs(&mut self) -> Result<(), Stop> {
+        let body = self.body;
+        // The `Copy` lang item, read only when a repeat needs it.
+        let mut copy: Option<Option<ItemKey>> = None;
+        for (ix, &node) in body.exprs.iter().enumerate() {
+            let Expr::Repeat { elem, .. } = node else { continue };
+            let TyView::Array(elem_ty, len) = self.view(self.expr_ty[ix]) else { continue };
+            let len = self.ty.shallow_resolve(len);
+            if matches!(self.len_of(len), Some(0 | 1)) || self.repeat_operand_is_const(elem)? {
+                continue;
+            }
+            let elem_ty = self.ty.shallow_resolve(elem_ty);
+            if language_copy(self.view(elem_ty)) || self.is_err(elem_ty) {
+                continue;
+            }
+            let tr = match copy {
+                Some(known) => known,
+                None => {
+                    let got = self.need_lang(LangItem::Copy, At::Expr(elem))?;
+                    copy = Some(got);
+                    got
+                }
+            };
+            // `need_lang` filed the one finding naming the lang item; the body is tainted.
+            let Some(tr) = tr else { return Ok(()) };
+            let args = self.mk_list(&[elem_ty])?;
+            self.register_trait(tr, args, Cause::Expr(elem))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a repeat operand is a constant re-evaluated per element: a path to a `const`
+    /// item or associated const, or an inline `const { .. }`, under any parentheses.
+    fn repeat_operand_is_const(&self, mut x: ExprId) -> Result<bool, Stop> {
+        // Each step goes to a child: a body of `n` expressions has at most `n` of them.
+        for _ in 0..=self.body.exprs.len() {
+            match self.body.expr(x)? {
+                Expr::Paren(inner) => x = inner,
+                Expr::ConstBlock { .. } => return Ok(true),
+                Expr::Path(_) => return Ok(matches!(self.expr_def(x), Some(Def::Const(_)))),
+                _ => return Ok(false),
+            }
+        }
+        Err(CheckError::Malformed(crate::error::Malformed::Expr(x)).into())
     }
 
     /// `check_struct_path`: the ADT, the variant and its arguments, or `None` after a
@@ -489,7 +563,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Structural record literal `{ b: 1u8, a: 2i32 }` and record update `{ a: 9, ..base }`.
     /// States:
     /// - 0: dispatch `StructBase::Expr` (push base -> state 1) vs `StructBase::None`/`Defaults`
-    ///   (expected record -> state 3, inferred anonymous record -> state 4).
+    ///   (expected record -> state 3, inferred anonymous record -> state 4; `Defaults` with no
+    ///   expected record -> a finding at the literal, then state 3 with `f.b == 1`).
     /// - 1: base finished; resolve base record type, fall through to state 2.
     /// - 2: check written fields against base record type, then record `fru_fields` and finish.
     /// - 3: check written fields against expected record type, check missing fields, finish.
@@ -549,6 +624,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             f.b = 0;
                             f.state = 3;
                         }
+                    } else if base == StructBase::Defaults {
+                        // `{ a: 1, .. }` takes its other fields' defaults from its type, so it
+                        // needs a known expected record type (records.md, "Values"); the
+                        // lowering files no schema for it (its names are a subset of the
+                        // type's). A user's error at the literal, never `Malformed`: an
+                        // undecided variable is E0282 with its origin, another type E0308,
+                        // no type at all `RecordDefaultsNeedType`. The literal is the error
+                        // type; state 3 with `f.b == 1` still checks each written field's
+                        // expression, with no expectation and no field findings.
+                        match f.expect.only_has_type() {
+                            Some(t) => {
+                                let r = self.structurally_resolve(t, At::Expr(e))?;
+                                if !matches!(self.view(r), TyView::Error) {
+                                    self.diag(DiagCode::Mismatch, At::Expr(e), About::expected(r));
+                                }
+                            }
+                            None => {
+                                let about = match inits.first() {
+                                    Some(init) => About::Name(init.name),
+                                    None => About::found(self.common.err),
+                                };
+                                self.diag(DiagCode::RecordDefaultsNeedType, At::Expr(e), about);
+                            }
+                        }
+                        f.t = self.common.err;
+                        f.b = 1;
+                        f.state = 3;
                     } else {
                         f.b = 2;
                         f.state = 4;
@@ -696,51 +798,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.push_expr(init.expr, hint, Then::Nothing)?;
             return Ok(Flow::Wait);
         }
-        let schema = match self.body.record_expr_schema(e) {
-            Some(s) => s,
-            None => self.infer_record_schema(inits)?,
-        };
-        let field_count = self.record_names(schema).map_or(inits.len(), |ns| ns.len());
+        // The lowering files each record literal's canonical schema (`BodyView::
+        // record_expr_schemas`, blaze-lower typeck.rs); a literal without one, a schema whose
+        // names are not registered, or a field outside it is the lowering's bug, refused by
+        // the expression, never a schema guessed from the field names.
+        let schema = self.body.record_expr_schema(e).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(e)))?;
+        let field_count = self.record_names(schema).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(e)))?.len();
         let mut canonical: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(field_count, self.alloc);
         canonical.resize(field_count, self.common.err);
         for init in inits {
-            if let Some(idx) = self.record_field_index(schema, init.name)
-                && let Some(ix) = usize::try_from(idx).ok()
-                && let Some(slot) = canonical.get_mut(ix)
-                && let Some(&ety) = self.expr_ty.get(init.expr.ix())
-            {
-                *slot = ety;
-            }
+            let outside = CheckError::Malformed(Malformed::RecordFieldOutsideSchema { expr: e, name: init.name });
+            let idx = self.record_field_index(schema, init.name).ok_or(outside)?;
+            let slot = usize::try_from(idx).ok().and_then(|ix| canonical.get_mut(ix)).ok_or(outside)?;
+            // State 4 pushed every init above, so each has its type.
+            let &ety = self.expr_ty.get(init.expr.ix()).ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
+            *slot = ety;
         }
         let list = self.mk_list(&canonical)?;
         Ok(Flow::Done(self.mk(TyView::Record(schema, list))?))
-    }
-
-    /// Fallback canonical schema lookup/creation for hand-built unit-test bodies without
-    /// `BodyView::record_expr_schemas`: reuses any already-registered schema matching the exact
-    /// set of field names, otherwise sorts by `Name` and registers a fresh schema.
-    fn infer_record_schema(&mut self, inits: &[crate::body::FieldInit]) -> Result<RecordSchema, Stop> {
-        if inits.is_empty() {
-            self.register_record_schema(RecordSchema::EMPTY, &[])?;
-            return Ok(RecordSchema::EMPTY);
-        }
-        let init_set = FieldNameSet::new(inits, self.alloc);
-        for &(schema, list) in self.record_schemas.iter() {
-            let Some(names) = self.record_names.get(list.range()) else { continue };
-            if names.len() == inits.len() && names.iter().all(|&nm| init_set.contains(nm)) {
-                return Ok(schema);
-            }
-        }
-        drop(init_set);
-        let mut names: blaze_own::Vec<Name, Alloc<'a>> = blaze_own::Vec::with_capacity_in(inits.len(), self.alloc);
-        for init in inits {
-            names.push(init.name);
-        }
-        names.sort_unstable();
-        names.dedup();
-        let schema = RecordSchema::of_sorted_names(&names);
-        self.register_record_schema(schema, &names)?;
-        Ok(schema)
     }
 
     /// `fru_field_types`: after the base of `S { a: x, ..base }` unified with `S<args>`, one
@@ -838,6 +913,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 }
 
+/// Whether a type is `Copy` by the language, with no impl to select (the Reference, "Special
+/// types and traits", "`Copy`": the numeric types, `char`, `bool`, `!`, shared references,
+/// raw pointers, fn items and fn pointers; an integer or float variable is one of the numeric
+/// types whatever it becomes). Every other type asks the solver.
+fn language_copy(v: TyView) -> bool {
+    matches!(
+        v,
+        TyView::Bool
+            | TyView::Char
+            | TyView::Int(_)
+            | TyView::Uint(_)
+            | TyView::Float(_)
+            | TyView::Never
+            | TyView::Ref(Mutbl::Not, _)
+            | TyView::Ptr(..)
+            | TyView::FnDef(..)
+            | TyView::FnPtr(..)
+            | TyView::Infer(Var { kind: VarKind::Int | VarKind::Float, .. })
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::format;
@@ -854,7 +950,7 @@ mod tests {
     use crate::portable::PNode;
 
     fn run_check(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId) -> crate::Checked<'static> {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
         match crate::check_with(&b.view(owner, root), fx, &mut cx, &crate::world::Needs::new_in(alloc), crate::machine::Plant::None, alloc).expect("check") {
             crate::Outcome::Done(c) => c,

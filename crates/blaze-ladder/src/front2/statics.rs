@@ -33,8 +33,9 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_build::StaticItem;
-use blaze_build::data::{DataAlloc, DataRecord, DataTarget};
+use blaze_build::data::{DataRecord, DataTarget};
 use blaze_lower::head;
+use blaze_own::Alloc;
 use blaze_typeck as tc;
 use blaze_typeck::{Checked, ItemKey};
 
@@ -82,8 +83,12 @@ impl Statics {
 /// it is a place at that symbol (code_records.rs `InstanceNames::c_statics`). secp256k1-sys's
 /// `extern "C" { pub static secp256k1_context_no_precomp: *const Context; }` was evaluated
 /// as a Rust static and refused for its missing initializer (tempo t1855d).
-pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bodies: impl Iterator<Item = &'c Checked<'static>>) -> (Statics, Vec<(ItemKey, Box<str>), Global>) {
-    let mut todo: Vec<ItemKey, Global> = Vec::new_in(Global);
+pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bodies: impl Iterator<Item = &'c Checked<'static>>) -> (Statics, Vec<(ItemKey, Box<str>), Alloc<'static>>) {
+    // The work list, the done set and the refusals live across `ensure_want`, which may check
+    // bodies and so reset the per-body scratch (`work_alloc`), and the refusals are returned:
+    // they take the store's own allocator.
+    let lists = r.store.tys.alloc();
+    let mut todo: Vec<ItemKey, Alloc<'static>> = Vec::new_in(lists);
     for c in bodies {
         todo.extend(c.expr_defs.column::<1>().iter().filter_map(|d| match d {
             tc::Def::Static(k, _) => Some(*k),
@@ -93,10 +98,10 @@ pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bod
     // Popped from the end: sorted descending, so the smallest key is evaluated first.
     todo.sort_unstable_by(|a, b| b.cmp(a));
     todo.dedup();
-    let mut done: Vec<ItemKey, Global> = Vec::new_in(Global);
+    let mut done: Vec<ItemKey, Alloc<'static>> = Vec::new_in(lists);
     let mut values: Vec<(ItemKey, DataRecord<Global>), Global> = Vec::new_in(Global);
     let mut kinds: Vec<(ItemKey, StaticItem), Global> = Vec::new_in(Global);
-    let mut refused: Vec<(ItemKey, Box<str>), Global> = Vec::new_in(Global);
+    let mut refused: Vec<(ItemKey, Box<str>), Alloc<'static>> = Vec::new_in(lists);
     let mut foreign: Vec<(ItemKey, Box<str>), Global> = Vec::new_in(Global);
     while let Some(k) = todo.pop() {
         let Err(at) = done.binary_search(&k) else { continue };
@@ -105,37 +110,16 @@ pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bod
             refused.push((k, format!("more than {MOST_STATICS} statics reached (the work list's bound)").into_boxed_str()));
             break;
         }
-        if let Err(err) = ensure_static_head(r, k) {
-            let mut msg = blaze_own::String::new_in(r.store.work_alloc());
-            match err {
-                StaticHeadError::Want(e) => {
-                    let _ = core::fmt::write(&mut msg, format_args!("{e}"));
-                }
-                StaticHeadError::Ensure(want, super::program::WantError::Const { key: c, error: e }) => {
-                    let _ = core::fmt::write(&mut msg, format_args!("static head asked {want:?}: the constant {c:x} its head names: {e:?}"));
-                }
-                StaticHeadError::Ensure(want, super::program::WantError::Head(e)) => {
-                    let shown = super::item_shown::head_error_shown(r.names, &e);
-                    let _ = core::fmt::write(&mut msg, format_args!("static head asked {want:?}: {shown}"));
-                }
-            }
-            refused.push((k, msg.as_str().into()));
-            continue;
-        }
-        match super::program::foreign_static_symbol(r.names, &*r.keys, &*r.store, k) {
-            Ok(Some(symbol)) => {
-                match foreign_kind(r, k) {
-                    Ok(kind) => {
-                        kinds.push((k, kind));
-                        foreign.push((k, symbol));
-                    }
-                    Err(why) => refused.push((k, why)),
-                }
+        let mut out = blaze_own::String::new_in(lists);
+        match foreign_static_of(r, k, &mut out) {
+            Ok(Some(kind)) => {
+                kinds.push((k, kind));
+                foreign.push((k, out.as_str().into()));
                 continue;
             }
             Ok(None) => {}
-            Err(why) => {
-                refused.push((k, why));
+            Err(()) => {
+                refused.push((k, out.as_str().into()));
                 continue;
             }
         }
@@ -167,6 +151,49 @@ enum StaticHeadError {
     Ensure(super::heads::Want, super::program::WantError),
 }
 
+/// The ONE home for deciding whether static `k` is declared in an `extern` block (module-level
+/// or inside a body; shared by [`static_values`], `LazyProgram::make_static_value`, and
+/// `LazyProgram::ensure_foreign_static`). Ensures `k`'s head is filed first:
+/// - `Ok(Some(kind))`: `k` is a foreign static; its C symbol is written into `out` (never
+///   evaluated as a Rust constant body).
+/// - `Ok(None)`: `k` is a Rust static (`out` untouched).
+/// - `Err(())`: `k`'s head or attributes were refused; the refusal words are written into `out`.
+pub(crate) fn foreign_static_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: ItemKey, out: &mut blaze_own::String<Alloc<'a>>) -> Result<Option<StaticItem>, ()> {
+    out.clear();
+    if let Err(err) = ensure_static_head(r, k) {
+        match err {
+            StaticHeadError::Want(e) => {
+                let _ = core::fmt::write(out, format_args!("{e}"));
+            }
+            StaticHeadError::Ensure(want, super::program::WantError::Const { key: c, error: e }) => {
+                let _ = core::fmt::write(out, format_args!("static head asked {want:?}: the constant {c:x} its head names: {e:?}"));
+            }
+            StaticHeadError::Ensure(want, super::program::WantError::Head(e)) => {
+                let shown = super::item_shown::head_error_shown(r.names, &e);
+                let _ = core::fmt::write(out, format_args!("static head asked {want:?}: {shown}"));
+            }
+        }
+        return Err(());
+    }
+    match super::program::foreign_static_symbol(r.names, &*r.keys, &*r.store, k) {
+        Ok(Some(symbol)) => match foreign_kind(r, k) {
+            Ok(kind) => {
+                out.push_str(&symbol);
+                Ok(Some(kind))
+            }
+            Err(why) => {
+                out.push_str(&why);
+                Err(())
+            }
+        },
+        Ok(None) => Ok(None),
+        Err(why) => {
+            out.push_str(&why);
+            Err(())
+        }
+    }
+}
+
 /// Ensures static `k`'s head is filed in `r.store.fns` and `r.store.statics` (including for
 /// cold cached-`Typed` runs and transitive `DataTarget::Static` relocations pointing to foreign
 /// statics whose heads were never loaded by `check_body`), via the shared [`super::program::ensure_want`].
@@ -184,17 +211,8 @@ pub(crate) fn one_static<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: 
     let Some((consts, prepared)) = r.consts.take() else {
         return Err(Box::from("no evaluator: the program's records hold none"));
     };
-    let made = consts.value(r, prepared, k).map(|record| {
-        let mut allocs = Vec::with_capacity_in(record.data.allocs.len(), Global);
-        for a in record.data.allocs.iter() {
-            let mut bytes = Vec::with_capacity_in(a.bytes.len(), Global);
-            bytes.extend_from_slice(&a.bytes);
-            let mut relocs = Vec::with_capacity_in(a.relocs.len(), Global);
-            relocs.extend_from_slice(&a.relocs);
-            allocs.push(DataAlloc { bytes, align: a.align, mutable: a.mutable, relocs });
-        }
-        DataRecord { allocs }
-    });
+    // The one copy of an evaluator's record into the builder's form (const_at.rs).
+    let made = consts.value(r, prepared, k).map(super::const_at::data_record);
     r.consts = Some((consts, prepared));
     // The refusal WHOLE, on one line (rule 19: a cut at 200 characters hid Class Q's gap, the
     // key that had no row, in the middle of its number; hello run 8s, 2026-11-16).
@@ -230,7 +248,8 @@ pub(crate) fn foreign_kind<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: It
 }
 
 /// Whether static `k`'s signature carries `#[thread_local]` and/or `#[linkage = "extern_weak"]`
-/// (its attribute rows, read as program.rs `symbols_of` reads a fn's), plus whether its crate
+/// (its attribute rows, read as program.rs `symbols_of` reads a fn's; any other `#[linkage]`
+/// but `external` is refused, program.rs `Linkage::carried`), plus whether its crate
 /// targets single-threaded WebAssembly (`target_family = "wasm"` without `target_feature = "atomics"`).
 fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -> Result<(bool, bool, bool), Box<str>> {
     let refuse = |why: String| Box::<str>::from(format!("its attributes: {why}"));
@@ -253,6 +272,7 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
     let v = sig.view();
     let mut thread_local = false;
     let mut extern_weak = false;
+    let mut weak = false;
     let text = |r| v.text_at(r).map_err(|e| refuse(format!("{e:?}")));
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
         let a = v.attr(n).map_err(|e| refuse(format!("{e:?}")))?;
@@ -260,11 +280,22 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
         if path == "thread_local" {
             thread_local = true;
         } else if path == "linkage" {
-            let val = text(a.args)?.trim().trim_start_matches('=').trim().trim_matches('"');
-            if val == "extern_weak" {
-                extern_weak = true;
+            // Every value read, none taken as absent (program.rs `linkage_of_for`): `external` is
+            // what the static already is, `extern_weak` is a foreign static's (refused on a Rust
+            // static by `one_static`), `weak` is carried only on `target_arch = "wasm64"` for
+            // non-thread-local statics (closed-world wasm64 linker resolves strong over weak), and
+            // the rest are refused.
+            let is_wasm64 = super::program::is_wasm64_target(atoms);
+            match super::program::linkage_of_for(a.meta, text(a.args)?, is_wasm64).map_err(|refused| refuse(format!("{refused}")))? {
+                super::program::Linkage::ExternWeak => extern_weak = true,
+                super::program::Linkage::Weak => weak = true,
+                super::program::Linkage::External => {}
+                value => return Err(refuse(format!("{}", super::program::LinkageRefused::Unsupported { value }))),
             }
         }
+    }
+    if thread_local && weak {
+        return Err(refuse(format!("{}", super::program::LinkageRefused::Unsupported { value: super::program::Linkage::Weak })));
     }
     Ok((thread_local, extern_weak, single_threaded_wasm))
 }

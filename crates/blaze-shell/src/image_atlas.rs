@@ -9,11 +9,11 @@
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
-use std::ffi::c_void;
+use core::ffi::c_void;
 #[cfg(target_os = "macos")]
 use std::path::Path;
 #[cfg(target_os = "macos")]
-use std::ptr::NonNull;
+use core::ptr::NonNull;
 
 #[cfg(target_os = "macos")]
 use blaze_ui::shaders::GlyphInst;
@@ -65,7 +65,7 @@ fn probe_image_size_uncached(path: &Path) -> Option<(u32, u32)> {
         return None;
     }
     if is_svg_path(path) {
-        let text = std::str::from_utf8(&bytes).ok()?;
+        let text = core::str::from_utf8(&bytes).ok()?;
         return parse_svg_dims(text);
     }
     if let Some(seq) = crate::avif_dav1d::parse_avif_sequence(&bytes) {
@@ -174,7 +174,7 @@ mod mac_imageio {
             // SAFETY: `cf_data` is a live `CFData`; `CGImageSourceCreateWithData` returns either
             // NULL or a +1 retained `CGImageSourceRef` (a `CFTypeRef`).
             unsafe {
-                let raw = CGImageSourceCreateWithData(&cf_data, std::ptr::null())?;
+                let raw = CGImageSourceCreateWithData(&cf_data, core::ptr::null())?;
                 Some(Self(CFRetained::from_raw(raw)))
             }
         }
@@ -188,7 +188,7 @@ mod mac_imageio {
             // SAFETY: `self.0` is a live `CGImageSourceRef`; `CGImageSourceCreateImageAtIndex`
             // returns either NULL or a +1 retained `CGImageRef`.
             unsafe {
-                let raw = CGImageSourceCreateImageAtIndex(&self.0, index, std::ptr::null())?;
+                let raw = CGImageSourceCreateImageAtIndex(&self.0, index, core::ptr::null())?;
                 Some(CFRetained::from_raw(raw))
             }
         }
@@ -197,7 +197,7 @@ mod mac_imageio {
             // SAFETY: `self.0` is a live `CGImageSourceRef`; `CGImageSourceCopyPropertiesAtIndex`
             // returns either NULL or a +1 retained `CFDictionaryRef`.
             unsafe {
-                let raw = CGImageSourceCopyPropertiesAtIndex(&self.0, index, std::ptr::null())?;
+                let raw = CGImageSourceCopyPropertiesAtIndex(&self.0, index, core::ptr::null())?;
                 Some(CFRetained::from_raw(raw))
             }
         }
@@ -279,12 +279,12 @@ mod mac_imageio {
                 let provider = CGDataProvider::with_cf_data(Some(&cf_data))?;
                 let cg_font = CGFont::with_data_provider(&provider)?;
                 // SAFETY: `cg_font` is a valid `CGFont`; null transform and descriptor are valid.
-                Some(unsafe { CTFont::with_graphics_font(&cg_font, size, std::ptr::null(), None) })
+                Some(unsafe { CTFont::with_graphics_font(&cg_font, size, core::ptr::null(), None) })
             }
             FontSpec::Named(name) => {
                 let cf_name = CFString::from_str(name);
                 // SAFETY: `cf_name` is a valid `CFString`; null transform is valid.
-                Some(unsafe { CTFont::with_name(&cf_name, size, std::ptr::null()) })
+                Some(unsafe { CTFont::with_name(&cf_name, size, core::ptr::null()) })
             }
             FontSpec::Ui { bold } => {
                 let ui_type = if bold {
@@ -554,22 +554,16 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
             let hex = s.strip_prefix('#')?;
             match hex.len() {
                 3 => {
-                    let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                    let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                    let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                    let digit = |at: usize| blaze_hex::nibble(hex.as_bytes()[at]).map(|d| d * 17);
+                    let (r, g, b) = (digit(0)?, digit(1)?, digit(2)?);
                     Some([f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0, 1.0])
                 }
                 6 => {
-                    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                    let [r, g, b] = blaze_hex::decode_array::<3>(hex.as_bytes()).ok()?;
                     Some([f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0, 1.0])
                 }
                 8 => {
-                    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                    let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                    let [r, g, b, a] = blaze_hex::decode_array::<4>(hex.as_bytes()).ok()?;
                     Some([
                         f64::from(r) / 255.0,
                         f64::from(g) / 255.0,
@@ -1389,11 +1383,11 @@ mod tests {
                 circle: false,
                 clip_id: 0,
             };
-            let (insts, anim) = atlas.rasterize_quads(std::slice::from_ref(&q), 0, 1000.0);
+            let (insts, anim) = atlas.rasterize_quads(core::slice::from_ref(&q), 0, 1000.0);
             assert_eq!(insts.len(), 1);
             assert!(anim, "header-dark.webp must be recognized as animated");
             atlas.pending.clear();
-            let (_, _) = atlas.rasterize_quads(std::slice::from_ref(&q), 400, 1000.0);
+            let (_, _) = atlas.rasterize_quads(core::slice::from_ref(&q), 400, 1000.0);
             assert!(!atlas.pending.is_empty(), "advancing timestamp must upload next animation frame");
         }
         if life.is_file() {
@@ -1409,7 +1403,7 @@ mod tests {
                 circle: false,
                 clip_id: 0,
             };
-            let (insts, anim) = atlas.rasterize_quads(std::slice::from_ref(&q), 0, 1000.0);
+            let (insts, anim) = atlas.rasterize_quads(core::slice::from_ref(&q), 0, 1000.0);
             assert_eq!(insts.len(), 1);
             assert!(anim, "docs/demo.avif must be recognized as animated");
         }

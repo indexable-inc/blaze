@@ -1,18 +1,26 @@
 //! [`SmolStr`]: an immutable string that is cheap to clone, in place of the smol_str crate. A
 //! text of up to [`INLINE`] bytes is stored in the value itself, a `&'static str` is borrowed,
-//! and a longer text is one shared `Arc<str>`. The tree uses it for the names attribute helpers
-//! return (`simple_name`, `as_one_segment`), which are short.
+//! and a longer text is one shared blaze-own `Arc<str>` in blaze-mem's kept heap under
+//! [`Tag::Parse`] ([`HELD`]), not the global heap: it is a parsed tree's name, kept as long as
+//! whoever holds it, so its bytes count to the parse. The tree uses it for the names attribute
+//! helpers return (`simple_name`, `as_one_segment`), which are short.
 
-use std::{borrow::Borrow, fmt, hash, ops::Deref, sync::Arc};
+use core::{borrow::Borrow, fmt, hash, ops::Deref};
+
+use blaze_mem::{Kept, Tag};
+use blaze_own::Arc;
 
 /// The most bytes stored inline.
 pub(crate) const INLINE: usize = 23;
+
+/// Where a text longer than [`INLINE`] is held: a parse's kept value (blaze-mem `Kept`).
+const HELD: Kept = Kept(Tag::Parse);
 
 #[derive(Clone)]
 enum Repr {
     Inline { len: u8, bytes: [u8; INLINE] },
     Static(&'static str),
-    Heap(Arc<str>),
+    Heap(Arc<str, Kept>),
 }
 
 /// An immutable string; see the module's text.
@@ -29,7 +37,7 @@ impl SmolStr {
             // `text.len() <= INLINE`, which is under `u8::MAX`.
             SmolStr(Repr::Inline { len: text.len() as u8, bytes })
         } else {
-            SmolStr(Repr::Heap(Arc::from(text)))
+            SmolStr(Repr::Heap(Arc::from_str_in(text, HELD)))
         }
     }
 
@@ -43,7 +51,7 @@ impl SmolStr {
             Repr::Inline { len, bytes } => {
                 let bytes = &bytes[..usize::from(*len)];
                 // SAFETY: `new` copied these bytes from a `str` whole, so they are UTF-8.
-                unsafe { std::str::from_utf8_unchecked(bytes) }
+                unsafe { core::str::from_utf8_unchecked(bytes) }
             }
             Repr::Static(text) => text,
             Repr::Heap(text) => text,
@@ -121,13 +129,13 @@ impl PartialEq<SmolStr> for &str {
 }
 
 impl PartialOrd for SmolStr {
-    fn partial_cmp(&self, other: &SmolStr) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &SmolStr) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for SmolStr {
-    fn cmp(&self, other: &SmolStr) -> std::cmp::Ordering {
+    fn cmp(&self, other: &SmolStr) -> core::cmp::Ordering {
         self.as_str().cmp(other.as_str())
     }
 }

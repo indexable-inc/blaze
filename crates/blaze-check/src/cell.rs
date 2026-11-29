@@ -3,7 +3,7 @@
 //! with another thread's read) is a data race, a finding. Accesses are not schedule points:
 //! whether two race depends only on the clocks the atomics gave each thread.
 
-use std::{panic::Location, sync::atomic::AtomicU64 as Id};
+use core::{panic::Location, sync::atomic::AtomicU64 as Id};
 
 use crate::rt::{
     self, At, Object,
@@ -52,12 +52,12 @@ pub fn free(ptr: *const u8, len: usize) {
 /// methods, calling the closure on `get()`.
 pub struct UnsafeCell<T: ?Sized> {
     id: Id,
-    data: std::cell::UnsafeCell<T>,
+    data: core::cell::UnsafeCell<T>,
 }
 
 impl<T> UnsafeCell<T> {
     pub const fn new(value: T) -> UnsafeCell<T> {
-        UnsafeCell { id: Id::new(0), data: std::cell::UnsafeCell::new(value) }
+        UnsafeCell { id: Id::new(0), data: core::cell::UnsafeCell::new(value) }
     }
 
     pub fn into_inner(self) -> T {

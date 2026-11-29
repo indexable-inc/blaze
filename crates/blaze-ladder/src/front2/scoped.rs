@@ -244,6 +244,7 @@ where
     match kept {
         Kept::Prepared(prepared) => Resolved::Prepared(prepared),
         Kept::Written(def) => Resolved::Def(def.clone()),
+        Kept::Failed { def, error } => Resolved::Failed { def, error },
     }
 }
 

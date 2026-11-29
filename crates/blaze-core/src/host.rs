@@ -236,7 +236,7 @@ mod unix {
             clear: bool,
             peer: Option<SocketAddr>,
             error: Option<&io::Error>,
-            why: impl std::fmt::Display,
+            why: impl core::fmt::Display,
         ) -> Done {
             let errno = error.and_then(io::Error::raw_os_error);
             Done::dgram_failed(batch, clear, self.sock, Some(self.local), peer, errno, why)
@@ -689,18 +689,19 @@ mod unix {
         stop: Option<&Stop>,
         shared: &Shared,
     ) -> Woke {
+        use blaze_sys::{Fd, posix::io::PollFd};
         let mut fds = [
-            libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 },
-            libc::pollfd { fd: shared.stop.read.as_raw_fd(), events: PollEvents::IN.bits(), revents: 0 },
+            PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::from_bits(events)),
+            PollFd::new(Fd::new(shared.stop.read.as_raw_fd()), PollEvents::IN),
             // A second look at the host's stop where there is no socket's: the same either way.
-            libc::pollfd {
-                fd: stop.unwrap_or(&shared.stop).read.as_raw_fd(),
-                events: PollEvents::IN.bits(),
-                revents: 0,
-            },
+            PollFd::new(Fd::new(stop.unwrap_or(&shared.stop).read.as_raw_fd()), PollEvents::IN),
         ];
         match wait::readable(what, &mut fds, None, &Monotonic::new()) {
-            Ok(Waited::Ready(_)) if fds[1].revents != 0 || fds[2].revents != 0 => Woke::Stopped,
+            Ok(Waited::Ready(_))
+                if fds[1].found() != PollEvents::NONE || fds[2].found() != PollEvents::NONE =>
+            {
+                Woke::Stopped
+            }
             Ok(Waited::Ready(_)) => Woke::Ready,
             // No deadline: it does not pass.
             Ok(Waited::Deadline) => Woke::Ready,

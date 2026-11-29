@@ -32,7 +32,8 @@
 use super::*;
 use harness_native_ui_look_api::Stroke;
 use harness_native_ui_text_api::Vector;
-use harness_proto::event::ModelChoice;
+use super::wire::ModelChoice;
+use blaze_own::DefaultIn as _;
 use harness_native_ui_view::level::{self, Swipe};
 use harness_native_ui_view::search::{self, Edit, Entry};
 use crate::haptic::Haptic;
@@ -237,7 +238,7 @@ pub(in crate::app) fn model_icon(slot: View<'_>, family: &str, agent: &str) {
 fn sidebar_model(
     transcript: Option<&Transcript>, kind: &str, kept: &BTreeMap<String, Vec<ModelChoice>>, listed: (&str, &str),
 ) -> (String, String, Option<(usize, usize)>) {
-    let empty = Transcript::default();
+    let empty = Transcript::new_in(super::wire::test_al());
     let label = Label::of(transcript.unwrap_or(&empty), kind, kept, listed);
     sidebar_label(&label, label.effort)
 }
@@ -290,7 +291,7 @@ fn arc(f: f64) -> String {
     if f >= 0.999 {
         return "M6 1 A5 5 0 1 1 6 11 A5 5 0 1 1 6 1".to_owned();
     }
-    let a = std::f64::consts::TAU * f;
+    let a = core::f64::consts::TAU * f;
     let (x, y) = (6.0 + 5.0 * a.sin(), 6.0 - 5.0 * a.cos());
     format!("M6 1 A5 5 0 {} 1 {x:.3} {y:.3}", u8::from(f > 0.5))
 }
@@ -361,11 +362,13 @@ impl EffortState {
 
 /// The efforts the model chat `t` runs takes, lowest first (none when unknown or it takes none).
 fn efforts_of(t: &Transcript, kind: &str, kept: &BTreeMap<String, Vec<ModelChoice>>) -> Vec<String> {
-    current(t, models_of(t, kind, kept), shown(t, ("", "")).0).map(|m| m.efforts.clone()).unwrap_or_default()
+    current(t, models_of(t, kind, kept), shown(t, ("", "")).0)
+        .map(|m| m.efforts.iter().map(|e| e.as_str().to_owned()).collect())
+        .unwrap_or_default()
 }
 
 /// Every chat reserves the same context column. Unknown usage is an empty, non-actionable ring, never a reported zero.
-fn sidebar_meter(slot: View<'_>, sid: u64, context: Option<&harness_proto::event::ContextUse>, working: bool) {
+fn sidebar_meter(slot: View<'_>, sid: u64, context: Option<&super::wire::ContextUse>, working: bool) {
     let w = slot.entity().world();
     view::for_each_of(slot, [("meter", "hn.SidebarContext", ())], |v, (), _| {
         meter(v, context.map_or((0, 1), |c| (c.used, c.window)), tone(w, "ink"));
@@ -438,7 +441,9 @@ impl App {
             });
         }
         // A loaded transcript supplies the breakdown when it is current; else the daemon's summary.
-        let summary = summary.filter(|c| c.window > 0).map(|c| harness_proto::event::ContextUse { used: c.used, window: c.window, ..Default::default() });
+        let summary = summary
+            .filter(|c| c.window > 0)
+            .map(|c| super::wire::ContextUse { used: c.used, window: c.window, ..super::wire::ContextUse::default_in(t.allocator()) });
         let rich = t.context.as_ref().filter(|c| c.window > 0);
         let context = match (rich, summary.as_ref()) {
             (Some(rich), Some(summary)) if rich.used != summary.used || rich.window != summary.window => Some(summary),
@@ -447,7 +452,7 @@ impl App {
         if let Some(slot) = bar.part("context") {
             sidebar_meter(slot, sid, context, t.busy);
             if let Some(pop) = bar.part("context_pop") {
-                let agent = if t.agent.is_empty() { kind } else { &t.agent };
+                let agent = if t.agent.is_empty() { kind } else { t.agent.as_str() };
                 super::context::fill_context_pop(pop, slot.part("meter"), context, agent, menu_open || self.palette.is_some(), ctx_open, (self.pointer.x, self.pointer.y));
             }
         }
@@ -521,7 +526,7 @@ impl App {
         self.genui_blur();
         let w = self.world.world_ref();
         if let Some(e) = self.entity_of(sid) {
-            for parent in std::iter::successors(w.entity_from_id(e).parent(), |p| p.parent()).take(64) {
+            for parent in core::iter::successors(w.entity_from_id(e).parent(), |p| p.parent()).take(64) {
                 if parent.has(model::Device::id()) { model::set_folded(w, *parent.id(), false); break; }
             }
         }
@@ -532,7 +537,7 @@ impl App {
                 st.pick = None;
             }
         }
-        let st = states.entry(sid).or_default();
+        let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         st.pick = if st.pick == Some(page) { None } else { Some(page) };
         st.pick_nav = PickNav::default();
         drop(states);
@@ -619,9 +624,9 @@ impl App {
             let Some(t) = chats.get(&sid) else { return };
             let kept = self.link.agent_models();
             let kind = self.agent_kind_of(sid, t);
-            let cur = current(t, models_of(t, &kind, &kept), "").map(|c| c.id.clone());
+            let cur = current(t, models_of(t, &kind, &kept), "").map(|c| c.id.as_str().to_owned());
             let same = model.is_none() || model == cur;
-            let effort = effort.or_else(|| Some(t.effort.clone()).filter(|e| same && !e.is_empty()));
+            let effort = effort.or_else(|| Some(t.effort.as_str().to_owned()).filter(|e| same && !e.is_empty()));
             (kind, model.or(cur), effort)
         };
         self.remember_choice(&kind, model.as_deref(), effort.as_deref());
@@ -631,7 +636,7 @@ impl App {
     fn agent_kind_of(&self, sid: u64, t: &Transcript) -> String {
         match self.entity_of(sid) {
             Some(e) if t.agent.is_empty() => model::kind_name(self.world.world_ref().entity_from_id(e)).to_owned(),
-            _ => t.agent.clone(),
+            _ => t.agent.as_str().to_owned(),
         }
     }
 
@@ -653,7 +658,7 @@ impl App {
     /// Open chat `sid`'s models with `why` at their top (cmd+N's remembered model is no longer offered).
     pub(in crate::app) fn chat_pick_refuse(&mut self, sid: u64, why: String) {
         let mut states = self.chat.borrow_mut();
-        let st = states.entry(sid).or_default();
+        let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         st.pick = Some(Pick::Model);
         st.pick_nav = PickNav { error: Some(why), ..PickNav::default() };
         drop(states);
@@ -688,7 +693,7 @@ impl App {
                 || menus.iter().flatten().any(|m| n.owns((flecs::IsA::ID, *m.id())))
         };
         let hovered = w.entity_named(APP).target(Hovered::id(), 0);
-        let inside = hovered.is_some_and(|h| std::iter::successors(Some(h), |n| n.parent()).take(64).any(ours));
+        let inside = hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(ours));
         if !inside {
             self.chat_pick_close();
         }
@@ -762,7 +767,7 @@ impl App {
         let now = self.time;
         let changed = {
             let mut states = self.chat.borrow_mut();
-            let st = states.entry(sid).or_default();
+            let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
             let changed = st.effort.shown != effort;
             if changed || st.effort.wish.is_some() {
                 st.effort.wish = Some(Wish { effort: effort.to_owned(), at: now, sent: false, held });
@@ -822,7 +827,7 @@ impl App {
         let feel: PickFeel = crate::look::pick_feel(self.world.world_ref());
         // The fingers' way: AppKit's deltas follow the content, which follows the fingers only under natural scrolling.
         let k = if ev.precise { 1.0 / z } else { 1.0 } * if ev.inverted { 1.0 } else { -1.0 };
-        let steps = self.chat.borrow_mut().entry(sid).or_default().effort.swipe.wheel(
+        let steps = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).effort.swipe.wheel(
             ev.dx * k,
             ev.dy * k,
             ev.precise,
@@ -838,13 +843,13 @@ impl App {
         if steps != 0 {
             let moved = self.chat_effort_step(sid, steps.signum(), false, held, true);
             if moved == Some(false) {
-                self.chat.borrow_mut().entry(sid).or_default().effort.swipe.hold();
+                self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).effort.swipe.hold();
             }
             for _ in 1..steps.unsigned_abs() {
                 self.chat_effort_step(sid, steps.signum(), false, held, true);
             }
         }
-        if !held && let Some(w) = self.chat.borrow_mut().entry(sid).or_default().effort.wish.as_mut().filter(|w| w.held) {
+        if !held && let Some(w) = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).effort.wish.as_mut().filter(|w| w.held) {
             w.held = false;
             w.at = self.time;
         }
@@ -862,7 +867,7 @@ impl App {
         });
         slider.or_else(|| {
             let hovered = w.lookup(APP).target(Hovered::id(), 0)?;
-            std::iter::successors(Some(hovered), |e| e.parent()).take(64).find_map(|e| {
+            core::iter::successors(Some(hovered), |e| e.parent()).take(64).find_map(|e| {
                 let action = e.try_cloned::<&Action>()?;
                 let mut parts = action.name.as_str().strip_prefix("chat:pick:")?.split(':');
                 let sid = parts.next()?.parse().ok()?;
@@ -942,7 +947,7 @@ impl App {
         let (page, query) = page.split_once(':').unwrap_or((page, ""));
         if let Some(p) = Pick::parse(page) {
             let mut states = self.chat.borrow_mut();
-            let st = states.entry(sid).or_default();
+            let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
             st.pick = Some(p);
             st.pick_nav.search.edit(Edit::Type(query));
         }
@@ -1142,7 +1147,7 @@ fn newer(a: &str, b: &str) -> bool {
 fn model_order(models: &[ModelChoice], words: &[(String, String, String)], running: Option<&str>) -> Vec<usize> {
     let older = |i: usize| words.iter().any(|(f, v, _)| *f == words[i].0 && newer(v, &words[i].1));
     let mut order: Vec<usize> = (0..models.len()).collect(); // alloc: indices of one open menu's models
-    order.sort_by_cached_key(|&i| (older(i) && running != Some(models[i].id.as_str()), std::cmp::Reverse(Capability::of(&models[i]))));
+    order.sort_by_cached_key(|&i| (older(i) && running != Some(models[i].id.as_str()), core::cmp::Reverse(Capability::of(&models[i]))));
     order
 }
 
@@ -1154,7 +1159,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     let mut marks: BTreeMap<String, &'static str> = BTreeMap::new(); // alloc: a mark per head, once a frame
     let others = c.kept.iter().filter(|(k, _)| k.as_str() != c.kind).map(|(k, m)| (k.as_str(), m.as_slice()));
     let mut own_detail = String::new();
-    for (kind, models) in std::iter::once((c.kind, c.own)).chain(others) {
+    for (kind, models) in core::iter::once((c.kind, c.own)).chain(others) {
         if !rows.is_empty() {
             rows.push(Entry::Sep);
         }
@@ -1224,7 +1229,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     let rows = search::filter(&nav.search.query, rows);
     // An error leads (cmd+N's remembered model no longer offered), until something is typed.
     let rows: Vec<Entry<Choice>> = match nav.error.as_ref().filter(|_| nav.search.query.is_empty()) {
-        Some(e) => std::iter::once(Entry::Note(e.clone())).chain(rows).collect(),
+        Some(e) => core::iter::once(Entry::Note(e.clone())).chain(rows).collect(),
         None => rows,
     };
     // The highlight and the pointer's row are kept by what they pick, not by index: the rows are rebuilt as things are
@@ -1253,7 +1258,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     // The row the pointer is on (one of the items' children, or inside one), if it can be chosen.
     let items_id = items.id();
     let under = hovered
-        .and_then(|h| std::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
+        .and_then(|h| core::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
         .and_then(|row| row.name().strip_prefix('r').and_then(|i| i.parse::<usize>().ok()))
         .filter(|&i| nav.picks.get(i).is_some_and(Option::is_some));
     nav.search.nav.pointer(under);
@@ -1319,7 +1324,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
 /// The menu's effort (its `effort` slot): unless it opened on the models alone, a hairline under the models (when they
 /// show) and the level slider on the model's efforts (hn.ChatPickEffort), or a note saying why there is none.
 fn effort_section(slot: View<'_>, c: &MenuCtx<'_>, page: Pick, nav: &mut PickNav) {
-    let efforts: &[String] = c.cur.map_or(&[], |m| m.efforts.as_slice());
+    let efforts: &[super::wire::Str] = c.cur.map_or(&[], |m| m.efforts.as_slice());
     let note = match c.cur {
         _ if page == Pick::Model => None,
         Some(_) if !efforts.is_empty() => None,
@@ -1340,7 +1345,7 @@ fn effort_section(slot: View<'_>, c: &MenuCtx<'_>, page: Pick, nav: &mut PickNav
     let s = slot.part("level").and_then(|l| l.part("slider"));
     nav.slider = s.map(View::id);
     nav.efforts.clear();
-    nav.efforts.extend(efforts.iter().cloned());
+    nav.efforts.extend(efforts.iter().map(|e| e.as_str().to_owned()));
     let Some(s) = s else { return };
     // An effort the model does not list sits on its default, else the first.
     let at = efforts
@@ -1355,6 +1360,18 @@ fn effort_section(slot: View<'_>, c: &MenuCtx<'_>, page: Pick, nav: &mut PickNav
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::chat::wire::{Al, Str};
+    use blaze_own::DefaultIn as _;
+
+    /// The test heap's handle, what the tests' protocol values live in.
+    fn a() -> Al {
+        crate::app::chat::wire::test_al()
+    }
+
+    /// `s` in [`a`].
+    fn txt(s: &str) -> Str {
+        Str::from_str_in(s, a())
+    }
 
     /// The invariant: missing, zero and reported context occupy identical columns; zero never paints a usage arc.
     /// Activity and optional effort must not push the model controls away from the row's trailing edge.
@@ -1378,7 +1395,12 @@ mod tests {
         assert_eq!(family_version("claude-fable-5-2"), ("Fable".into(), "5.2".into()));
         assert_eq!(family_version("gpt-5.6"), ("GPT".into(), "5.6".into()));
         assert_eq!(family_version("o4-mini"), ("o4 Mini".into(), String::new()));
-        let m = |name: &str, about: &str| ModelChoice { id: name.to_ascii_lowercase(), name: name.into(), about: about.into(), ..ModelChoice::default() };
+        let m = |name: &str, about: &str| ModelChoice {
+            id: txt(&name.to_ascii_lowercase()),
+            name: txt(name),
+            about: txt(about),
+            ..ModelChoice::default_in(a())
+        };
         assert_eq!(row_words(&m("GPT-6.1 Terra", "GPT-6.1 Terra Codex model.")), ("Terra".into(), "6.1".into(), String::new()));
         assert_eq!(row_words(&m("GPT-6-Luna", "Fast and affordable model for easier tasks.")), ("Luna".into(), "6".into(), "Fast and affordable model for easier tasks.".into()));
         assert_eq!(row_words(&m("Opus", "Opus 5.5 · Best for everyday, complex tasks")), ("Opus".into(), "5.5".into(), "Best for everyday, complex tasks".into()));
@@ -1388,22 +1410,24 @@ mod tests {
     /// Sorting by capability keeps provider ties and the older-generation fold; the running old model stays visible.
     #[test]
     fn capable_models_lead_without_losing_old_or_unknown_models() {
+        let named = |name: &str| ModelChoice { id: txt(name), name: txt(name), ..ModelChoice::default_in(a()) };
         let models: Vec<ModelChoice> = ["GPT-6.1-Sol", "GPT-6-Luna", "GPT-6-Astra", "GPT-6.1-Terra", "Unknown-A", "GPT-6-Sol", "Unknown-B"]
-            .into_iter().map(|name| ModelChoice { id: name.to_owned(), name: name.to_owned(), ..ModelChoice::default() }).collect();
+            .into_iter().map(named).collect();
         let words: Vec<_> = models.iter().map(row_words).collect();
         assert_eq!(model_order(&models, &words, None), [2, 0, 3, 1, 4, 6, 5]);
         assert_eq!(model_order(&models, &words, Some("GPT-6-Sol")), [2, 0, 3, 5, 1, 4, 6]);
         assert_eq!(Capability::of(&models[4]), None, "an unfamiliar family has no guessed capability");
         let claude: Vec<ModelChoice> = ["Fable 5.2", "Haiku 5.5", "Opus 5.5", "Sonnet 5.5"]
-            .into_iter().map(|name| ModelChoice { id: name.to_owned(), name: name.to_owned(), ..ModelChoice::default() }).collect();
+            .into_iter().map(named).collect();
         assert_eq!(model_order(&claude, &claude.iter().map(row_words).collect::<Vec<_>>(), None), [0, 2, 3, 1]);
     }
 
-    use harness_proto::event::{Body, Event};
+    use crate::app::chat::wire::{Body, Event};
 
     fn kept() -> BTreeMap<String, Vec<ModelChoice>> {
-        let efforts = ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec();
-        let opus = ModelChoice { id: "opus".into(), model: "claude-opus-5-5".into(), name: "Opus 5.5".into(), efforts, ..ModelChoice::default() };
+        let mut efforts = blaze_own::Vec::new_in(a());
+        efforts.extend(["low", "medium", "high", "xhigh"].map(txt));
+        let opus = ModelChoice { id: txt("opus"), model: txt("claude-opus-5-5"), name: txt("Opus 5.5"), efforts, ..ModelChoice::default_in(a()) };
         BTreeMap::from([("claude".to_owned(), vec![opus])])
     }
 
@@ -1411,7 +1435,7 @@ mod tests {
     #[test]
     fn sidebar_model_profile_uses_the_chats_actual_choice() {
         let kept = kept();
-        let mut t = Transcript::default();
+        let mut t = Transcript::new_in(a());
         t.start_on(Some("opus"), Some("high"));
         let (words, tip, meter) = sidebar_model(Some(&t), "claude", &kept, ("", ""));
         assert_eq!(words, "Opus");
@@ -1432,25 +1456,27 @@ mod tests {
     fn a_new_chat_shows_its_remembered_choice_from_its_first_frame() {
         let kept = kept();
         let said = |l: &Label<'_>| (l.name.to_owned(), level(l.cur, l.effort));
-        let unseeded = Transcript::default();
+        let unseeded = Transcript::new_in(a());
         assert_eq!(Label::of(&unseeded, "claude", &kept, ("", "")).name, "", "the cause: nothing names a model yet");
 
-        let mut t = Transcript::default();
+        let mut t = Transcript::new_in(a());
         t.start_on(Some("opus"), Some("high"));
         let first = said(&Label::of(&t, "claude", &kept, ("", "")));
         assert_eq!(first, ("Opus 5.5".to_owned(), Some((2, 4))));
 
         // The agent is up: its `session` names the model as it runs; then the daemon's listing; then its own list.
         let ev = |body: Body| Event { ts: 1, body };
-        t.apply(&ev(Body::Session { agent: "claude".into(), model: "claude-opus-5-5".into(), session_id: None, effort: Some("high".into()) }));
+        t.apply(&ev(Body::Session { agent: txt("claude"), model: txt("claude-opus-5-5"), session_id: None, effort: Some(txt("high")) }));
         assert_eq!(said(&Label::of(&t, "claude", &kept, ("", ""))), first);
         assert_eq!(said(&Label::of(&t, "claude", &kept, ("claude-opus-5-5", "high"))), first);
-        t.apply(&ev(Body::Models { models: kept["claude"].clone() }));
+        let mut models = blaze_own::Vec::new_in(a());
+        models.extend(kept["claude"].iter().cloned());
+        t.apply(&ev(Body::Models { models }));
         assert_eq!(said(&Label::of(&t, "claude", &kept, ("claude-opus-5-5", "high"))), first);
 
         // A choice in the log (a Codex spawn's, or one the person made) is the chat's own and wins over the seed.
-        let mut c = Transcript::default();
-        c.apply(&ev(Body::Choice { model: Some("opus".into()), effort: Some("low".into()) }));
+        let mut c = Transcript::new_in(a());
+        c.apply(&ev(Body::Choice { model: Some(txt("opus")), effort: Some(txt("low")) }));
         c.start_on(Some("opus"), Some("high"));
         assert_eq!(said(&Label::of(&c, "claude", &kept, ("", ""))).1, Some((0, 4)));
     }

@@ -1,7 +1,7 @@
 // Follows `src/tools/rustfmt/src/rustfmt_diff.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use std::collections::VecDeque;
-use std::fmt;
+use core::fmt;
 use std::io;
 use std::io::Write;
 
@@ -107,7 +107,7 @@ impl fmt::Display for ModifiedLines {
 }
 
 // Allows to convert `Display`ed `ModifiedLines` back to the structural data.
-impl std::str::FromStr for ModifiedLines {
+impl core::str::FromStr for ModifiedLines {
     type Err = ();
 
     fn from_str(s: &str) -> Result<ModifiedLines, ()> {

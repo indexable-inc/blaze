@@ -277,10 +277,32 @@ pub struct ProcCall<'a> {
     /// The file holding the call, as `file!()` shows it there ([`PlaceOf::File`], D96: a
     /// member's workspace-relative path, a dependency's `<name>-<version>/<path>`), or why the
     /// host does not answer it. What `Span::file` answers for a token written in that file
-    /// (blaze-proc-macro server.rs). Asked of the host before the run, but no read until the
+    /// and for the call site of a call written there (blaze-proc-macro server.rs). Asked of the host before the run, but no read until the
     /// macro asks it: the run records it then, and a kept answer that read it is taken for a
     /// call only where it is answered the same (blaze-proc-macro table.rs).
     pub file: Result<&'a str, HostError>,
+    /// Whether the call itself (the `m!` path, the attribute, the `#[derive]`'s name) was
+    /// written in [`ProcCall::file`] or made by an expansion: `Span::call_site().file()` (and
+    /// `mixed_site`'s, the same place) is `file` only for a written call (rustc's call site is
+    /// where the call's path sits; a made path sits in the file of the macro that made it,
+    /// which is not shown). An input of the answer, so in the expansion's base key.
+    pub call_path: CallPath,
+}
+
+/// Where a proc macro call's own path was written ([`ProcCall::call_path`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CallPath {
+    /// In the file holding the call: the call site's context is a root.
+    Written,
+    /// By an expansion (a `macro_rules!` body, another proc macro's output).
+    Made,
+}
+
+impl CallPath {
+    /// The call path of a call whose path has the context `ctx` ([`crate::CallSite::ctx`]).
+    pub fn of(ctx: crate::tokens::Ctx) -> CallPath {
+        if ctx.root_edition().is_some() { CallPath::Written } else { CallPath::Made }
+    }
 }
 
 /// What a proc macro gave back: its tokens, each one's origin, and the outside reads its run

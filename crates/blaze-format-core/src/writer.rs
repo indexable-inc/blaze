@@ -21,6 +21,8 @@
 use core::alloc::Allocator;
 use core::mem::{align_of, offset_of};
 
+// The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
+// (tools/switches.txt).
 #[cfg(feature = "alloc")]
 use alloc::{alloc::Global, vec::Vec as AllocVec};
 
@@ -153,8 +155,9 @@ fn align_up(at: usize, align: usize) -> usize {
 }
 
 /// DEPRECATED: a writer on the global heap, for the callers that had no allocator in scope when
-/// `Writer`'s `Global` default was removed (D170 C1). Each such call is listed in the wave's
-/// report with the conversion that removes it; no new caller may use it. The replacement is
+/// `Writer`'s `Global` default was removed (D170 C1): left in blaze-keyed (src/record.rs, six
+/// writers) and blaze-lir (src/persist.rs, `to_bytes`), each listed in tools/switches.txt; no new
+/// caller may use it. The replacement is
 /// [`Writer::new`] with the caller's allocator.
 #[cfg(feature = "alloc")]
 impl Writer<Global> {
@@ -330,10 +333,9 @@ impl<A: Allocator> core::fmt::Debug for AlignedIn<A> {
 }
 
 /// DEPRECATED: [`AlignedIn`] on the global heap, for the callers that held one before the
-/// allocator was named (D170 C1): about a hundred calls in blaze-keyed, blaze-expand,
-/// blaze-surface, blaze-impls, blaze-scope, blaze-file-items, blaze-run, blaze-lir and
-/// blaze-hashcons, each moved to [`AlignedIn::copy_from`] with its own
-/// allocator by its crate's conversion. No new caller may use it.
+/// allocator was named (D170 C1): left in blaze-expand (src/failed.rs and its tests) and
+/// blaze-surface (src/testing.rs and its tests), each moved to [`AlignedIn::copy_from`] with its
+/// own allocator by its crate's conversion (tools/switches.txt). No new caller may use it.
 #[cfg(feature = "alloc")]
 #[derive(Clone)]
 pub struct Aligned(AlignedIn<Global>);

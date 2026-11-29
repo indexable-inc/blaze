@@ -21,25 +21,41 @@ use crate::RowFacts;
 use crate::overlay::{CellDelta, ModBloom};
 use crate::task_table::{TaskId, TaskTable};
 
+/// THE INVARIANT of every field decoder below (`id`, `name`, `cell`, `word`, `serial`,
+/// `phase`), held in this one helper: the bytes are an entry of a page whose digest proved them
+/// to be what blaze's own encoder wrote ([`VerifiedPage::open`] checks the head and the start
+/// table; the entries are the writer's, read in place without a walk: the pages' module docs,
+/// "Checked once"), or the encoder's own staging bytes. A field cut short, an unknown kind byte
+/// or an unknown stage byte is therefore a writer's bug: it stops here, naming what was cut,
+/// and is never read as zeros, `Kind::Units` or `Stage::Units`. A caller's `.get(at..)
+/// .unwrap_or(&[])` for an entry too short to reach `at` lands here as an empty field.
+#[track_caller]
+fn fixed<const N: usize>(bytes: &[u8], field: &'static str) -> [u8; N] {
+    let Some(src) = bytes.get(..N) else {
+        panic!(
+            "invariant (verify-once): a page's {field} needs {N} bytes and its entry has {} left: blaze-engine's page writer wrote it short",
+            bytes.len()
+        )
+    };
+    let mut out = [0u8; N];
+    out.copy_from_slice(src);
+    out
+}
+
 pub(super) fn id(bytes: &[u8]) -> ContentId {
-    let mut out = [0u8; ID];
-    if let Some(src) = bytes.get(..ID) {
-        out.copy_from_slice(src);
-    }
-    ContentId(out)
+    ContentId(fixed::<ID>(bytes, "content id"))
 }
 
 pub(super) fn name(bytes: &[u8]) -> Name {
-    let kind = bytes.first().copied().and_then(Kind::from_u8).unwrap_or(Kind::Units);
+    let [byte] = fixed::<1>(bytes, "name's kind");
+    let Some(kind) = Kind::from_u8(byte) else {
+        panic!("invariant (verify-once): a page's name has kind byte {byte}, no kind: blaze-engine's page writer wrote it")
+    };
     Name::new(kind, id(bytes.get(1..).unwrap_or(&[])))
 }
 
 fn cell(bytes: &[u8]) -> Cell {
-    let mut out = [0u8; CELL];
-    if let Some(src) = bytes.get(..CELL) {
-        out.copy_from_slice(src);
-    }
-    Cell(out)
+    Cell(fixed::<CELL>(bytes, "cell"))
 }
 
 fn cell_id(bytes: &[u8]) -> CellId {
@@ -47,11 +63,7 @@ fn cell_id(bytes: &[u8]) -> CellId {
 }
 
 pub(super) fn word(bytes: &[u8]) -> u32 {
-    let mut w = [0u8; 4];
-    if let Some(src) = bytes.get(..4) {
-        w.copy_from_slice(src);
-    }
-    u32::from_le_bytes(w)
+    u32::from_le_bytes(fixed::<4>(bytes, "u32 word"))
 }
 
 pub(super) fn u16_le(bytes: &[u8]) -> u16 {
@@ -71,24 +83,15 @@ pub(super) fn u128_le(bytes: &[u8]) -> u128 {
 }
 
 fn serial(bytes: &[u8]) -> Gen {
-    let mut w = [0u8; 8];
-    if let Some(src) = bytes.get(..8) {
-        w.copy_from_slice(src);
-    }
-    Gen(u64::from_le_bytes(w))
+    Gen(u64::from_le_bytes(fixed::<8>(bytes, "serial")))
 }
 
 fn phase(bytes: &[u8]) -> Phase {
-    let stage = bytes
-        .first()
-        .copied()
-        .and_then(|b| Stage::ALL.get(usize::from(b)).copied())
-        .unwrap_or(Stage::Units);
-    let wave = u16::from_le_bytes([
-        bytes.get(1).copied().unwrap_or(0),
-        bytes.get(2).copied().unwrap_or(0),
-    ]);
-    Phase::new(stage, wave)
+    let [stage, wave_lo, wave_hi] = fixed::<3>(bytes, "phase");
+    let Some(stage) = Stage::ALL.get(usize::from(stage)).copied() else {
+        panic!("invariant (verify-once): a page's phase has stage byte {stage}, no stage: blaze-engine's page writer wrote it")
+    };
+    Phase::new(stage, u16::from_le_bytes([wave_lo, wave_hi]))
 }
 
 /// Borrowed slices of a `BEP7` page's three sorted unique dictionaries (48 bytes, `Copy`, zero
@@ -423,7 +426,7 @@ pub(super) fn row_facts(b: &[u8]) -> RowFacts {
     const OUT: usize = SOURCE + ID;
     const SERIAL: usize = OUT + ID;
     const FINDINGS: usize = SERIAL + 8;
-    let flags = b.get(FINDINGS + 4).copied().unwrap_or(0);
+    let [flags] = fixed::<1>(b.get(FINDINGS + 4..).unwrap_or(&[]), "row flags");
     RowFacts {
         key: Key(id(b.get(NAME..).unwrap_or(&[]))),
         phase: phase(b.get(PHASE..).unwrap_or(&[])),
@@ -438,7 +441,7 @@ pub(super) fn row_facts(b: &[u8]) -> RowFacts {
 }
 
 fn row_facts_v7(b: &[u8], dicts: PageDicts<'_>, tasks: Option<&TaskTable<'_>>) -> RowFacts {
-    let flags = b.get(ROW_FIXED_V7 - 9).copied().unwrap_or(0);
+    let [flags] = fixed::<1>(b.get(ROW_FIXED_V7 - 9..).unwrap_or(&[]), "row flags");
     let file_raw = word(b.get(11..).unwrap_or(&[]));
     let file = match tasks {
         Some(t) => t.name_of(TaskId(file_raw)).unwrap_or_else(|| Name::new(Kind::FileItems, ContentId([0; 32]))),
@@ -1077,9 +1080,12 @@ impl<'b> VerifiedPage<'b> {
         }
         for b in self.entries(CAUSES) {
             let n = self.dicts.name(word(b));
-            if let Ok(c) = read_cause_v7(&mut Rd { bytes: b, at: IDX, page: 0 }, self.dicts, None) {
-                kept.causes.insert(n, c);
-            }
+            // `restore` runs only on a page `open_whole` walked, and that walk read every cause
+            // with `?` (its `CAUSES` arm): a cause that does not decode here is no input this
+            // can meet, so it is the invariant's breach, never a cause quietly dropped.
+            let c = read_cause_v7(&mut Rd { bytes: b, at: IDX, page: 0 }, self.dicts, None)
+                .expect("invariant: restore's page was walked whole by open_whole, which decoded every cause");
+            kept.causes.insert(n, c);
         }
         kept.records.extend(self.records());
         for b in self.entries(READERS) {
@@ -1178,9 +1184,9 @@ impl<'b> VerifiedPage<'b> {
         }
         for b in self.entries(CAUSES) {
             let Some(n) = tasks.name_of(TaskId(word(b))) else { continue };
-            if let Ok(c) = read_cause_v7(&mut Rd { bytes: b, at: IDX, page: 0 }, self.dicts, Some(tasks)) {
-                kept.causes.insert(n, c);
-            }
+            let c = read_cause_v7(&mut Rd { bytes: b, at: IDX, page: 0 }, self.dicts, Some(tasks))
+                .expect("invariant: restore's compact page was walked whole by open_whole, which decoded every cause");
+            kept.causes.insert(n, c);
         }
         for b in self.entries(RECORDS) {
             if let Some(n) = tasks.name_of(TaskId(word(b))) {
@@ -1672,16 +1678,19 @@ impl<'b> VerifiedPage<'b> {
         })
     }
 
-    pub fn cause(&self, wanted: Name) -> Option<(Gen, Cause)> {
-        let b = self.find_name(CAUSES, wanted)?;
-        read_cause_v7(&mut Rd { bytes: b, at: IDX, page: 0 }, self.dicts, None).ok()
+    /// Why `wanted` last reran, `None` when the page holds no cause for it. A cause that does
+    /// not decode is the page's error (its head was checked, not its entries: a writer's bug),
+    /// never `None`, which would read as "no cause" and lose why it reran.
+    pub fn cause(&self, wanted: Name) -> Result<Option<(Gen, Cause)>, PagesError> {
+        let Some(b) = self.find_name(CAUSES, wanted) else { return Ok(None) };
+        read_cause_v7(&mut Rd { bytes: b, at: IDX, page: 0 }, self.dicts, None).map(Some)
     }
 
     /// Looks up `wanted`'s cause on either a compact `TaskTable` or self-contained `BEP7` page.
-    pub fn cause_with_tasks(&self, wanted: Name, tasks: &TaskTable<'_>) -> Option<(Gen, Cause)> {
+    pub fn cause_with_tasks(&self, wanted: Name, tasks: &TaskTable<'_>) -> Result<Option<(Gen, Cause)>, PagesError> {
         let t = if self.is_compact() { Some(tasks) } else { None };
-        let b = self.find_name_with_tasks(CAUSES, wanted, t)?;
-        read_cause_v7(&mut Rd { bytes: b, at: IDX, page: 0 }, self.dicts, t).ok()
+        let Some(b) = self.find_name_with_tasks(CAUSES, wanted, t) else { return Ok(None) };
+        read_cause_v7(&mut Rd { bytes: b, at: IDX, page: 0 }, self.dicts, t).map(Some)
     }
 
     pub fn record(&self, wanted: Name) -> Option<Key> {
@@ -1935,5 +1944,33 @@ impl<'b> VerifiedPage<'b> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::{name, phase, word};
+
+    /// THE INVARIANT of `fixed`: a field cut short stops by name; TWIN: a whole field decodes.
+    /// Putting back the zero default `fixed` replaced makes the cut read `0` and this test fail.
+    #[test]
+    #[should_panic(expected = "invariant (verify-once): a page's u32 word needs 4 bytes")]
+    fn a_cut_field_is_the_writers_bug_not_zero() {
+        assert_eq!(word(&[1, 0, 0, 0, 9]), 1);
+        let _ = word(&[1, 0]);
+    }
+
+    /// A kind byte no kind has (0, which the old decoder read as `Kind::Units`) stops by name.
+    #[test]
+    #[should_panic(expected = "kind byte 0, no kind")]
+    fn an_unknown_kind_is_the_writers_bug_not_units() {
+        let _ = name(&[0u8; 1 + super::ID]);
+    }
+
+    /// A stage byte no stage has stops by name, never `Stage::Units`.
+    #[test]
+    #[should_panic(expected = "no stage")]
+    fn an_unknown_stage_is_the_writers_bug_not_units() {
+        let _ = phase(&[u8::MAX, 0, 0]);
     }
 }

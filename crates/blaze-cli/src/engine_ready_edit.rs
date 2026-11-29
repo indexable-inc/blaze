@@ -54,13 +54,13 @@ pub(crate) fn file_tasks<'h>(outlined: &[crate::engine_tasks::Outlined<'_>], ski
     into.extend(crate::engine_lints::plan(outlined, external, rules, alloc));
 }
 
-/// Which driver `check` runs an edit on (`--driver=auto|ready|phases`, main.rs `Flags::driver`):
-/// `Auto` (the default) runs the fast ready path whenever the edit is eligible and falls back
-/// cleanly to the phase path on any typed [`ReadyRefused`]; `Ready` is strict (refuses rather than
-/// falling back, for tests and diagnostics); `Phases` runs the phase path explicitly (D187).
+/// The driver a `check` runs an edit on (D187). Chosen once per request, before any task is
+/// planned, by [`choose_driver`] (and, for an edit the root admits, [`decide_ready`] before the
+/// ready path writes anything); never switched after. `--driver=ready|phases` (main.rs
+/// `Flags::driver`, `Some` of one) forces one: a forced driver that cannot serve the request is
+/// the request's error ([`ReadyRefused`]), never the other driver run in its place (rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Driver {
-    Auto,
     Phases,
     Ready,
 }
@@ -68,7 +68,6 @@ pub(crate) enum Driver {
 impl Driver {
     pub(crate) fn parse(word: &str) -> Option<Driver> {
         match word {
-            "auto" => Some(Driver::Auto),
             "phases" => Some(Driver::Phases),
             "ready" => Some(Driver::Ready),
             _ => None,
@@ -132,7 +131,7 @@ pub(crate) struct Changed {
     pub(crate) both: bool,
 }
 
-/// The sweep's changed leaves ([`choose`]'s input): each row of the stored table whose state
+/// The sweep's changed leaves ([`choose_driver`]'s input): each row of the stored table whose state
 /// today differs (sweep.rs `Followed::changed`), by its kind, and whether it is present both in
 /// the table and today. A moved layout with no row of its own moved is a manifest's change.
 pub(crate) fn changed_leaves<'h>(followed: &crate::sweep::Followed<'_>, alloc: blaze_own::SharedAlloc<'h>) -> SVec<'h, Changed> {
@@ -152,11 +151,15 @@ pub(crate) fn changed_leaves<'h>(followed: &crate::sweep::Followed<'_>, alloc: b
 
 /// Which path a `check` takes, decided before any task runs and named on the profile's
 /// `driver:` line: the edit path on `Ready` over exactly the names the forward wake entered, or
-/// the phase path and why. Made in two steps, each a typed decision: [`choose`] from the stored
-/// answer's root alone (no row read), then [`admit`] from the wake's entering names (their kinds
-/// alone). Under `--driver=ready` either step's refusal is the request's error
-/// ([`ReadyRefused`]), never the phase path run quietly in its place (rule 3); the phase path is
-/// the first-check path while its stages are unported, never a second try.
+/// the phase path and why. Made in two steps, each a typed decision: [`choose_driver`] from the
+/// facts read before anything is planned (no row read but a build script's readers), then
+/// [`decide_ready`] over the ready preflight's refusal, whose last step is [`admit`] over the
+/// wake's entering names (their kinds alone); the preflight writes nothing, so its decision is
+/// made before the ready path mutates or publishes anything. Under `--driver=ready` either
+/// step's refusal is the request's error ([`ReadyRefused`]), never the phase path run in its
+/// place (rule 3); a refusal that is a failure ([`ReadyRefused::not_ready_edit`] `None`) is the
+/// request's error under every driver. The phase path is the first-check path while its stages
+/// are unported, never a second try.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum EditPath<'e> {
     /// Only source files' texts moved, every one already in the stored answer, the answer owes
@@ -166,8 +169,9 @@ pub(crate) enum EditPath<'e> {
     Phases(PhasesWhy),
 }
 
-/// What [`choose`] decided from the root: plan the edit forward (the wake reads the pages of
-/// `files` edited files and their readers), or take the phase path, and why.
+/// What [`choose_driver`] decided, the driver and why: the ready driver because only the texts
+/// of `files` edited files moved (the wake reads their pages and their readers'), or the phase
+/// path and why. Recorded on the profile's `driver:` line every request.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Chosen {
     Wake { files: usize },
@@ -188,12 +192,14 @@ pub(crate) const READY_KINDS: [blaze_drive::Kind; 6] = [
     blaze_drive::Kind::BodyCheck,
 ];
 
-/// Why `--driver=ready` cannot serve this request: the flag asked for a driver that cannot, so
-/// the request stops and says why (rule 3: the other driver is never run in its place; rule
-/// 19: the first entering name of another kind is named).
+/// Why the ready driver cannot serve this request. Under `--driver=ready` every one stops the
+/// request and says why (rule 3: the other driver is never run in its place; rule 19: the first
+/// entering name of another kind is named); with no override, [`ReadyRefused::not_ready_edit`]
+/// says which choose the phase path (decided before the ready path writes anything) and which
+/// are failures, the request's error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ReadyRefused {
-    /// The stored answer's root says this is no text edit the wake plans ([`choose`]).
+    /// The facts say this is no text edit the wake plans ([`choose_driver`]).
     Root(PhasesWhy),
     /// The first entering task, by name, of a kind the `Ready` path does not run yet.
     Kind { name: Name },
@@ -226,43 +232,54 @@ pub(crate) enum ReadyRefused {
     /// (engine_body_plan.rs `Reach::of_members`, D191), and none opens over today's graph
     /// (`unit: None`), or it holds no entry of member `unit`: the phase path walks the trees.
     Members { unit: Option<Name> },
+    /// The last members record is there but its bytes do not read (a form or version of its
+    /// own, [`crate::engine_members_record::MembersRefused::Magic`], is `Members { unit: None }`:
+    /// made again by D160): the stored answer contradicts itself.
+    MembersRecord(crate::engine_members_record::MembersRefused),
 }
 
 impl core::fmt::Display for ReadyRefused {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ReadyRefused::Root(why) => write!(f, "--driver=ready cannot serve this request: {} (engine_ready_edit.rs `choose`)", why.words()),
+            ReadyRefused::Root(why) => write!(f, "--driver=ready cannot serve this request: {} (engine_ready_edit.rs `choose_driver`)", why.words()),
             ReadyRefused::Kind { name } => write!(f, "--driver=ready cannot serve this request: the edit enters {name}, a {} task, and the ready path runs only FileItems, Given, Signature, ImplBucket, Lint and BodyCheck tasks yet (engine_ready_edit.rs `admit`)", name.kind.name()),
             ReadyRefused::Unsorted { at } => write!(f, "the entering names are not sorted and each once at {at} (engine_ready_edit.rs `admit`)"),
-            ReadyRefused::NoRow { name } => write!(f, "--driver=ready cannot serve this request: the stored answer holds no row of {name}, which the ready setup reads in place of the units stage (engine_check.rs `ready_setup`)"),
-            ReadyRefused::Graph(why) => write!(f, "--driver=ready cannot serve this request: {why} (engine_check.rs `ready_setup`)"),
+            ReadyRefused::NoRow { name } => write!(f, "the stored answer has a root but holds no row of {name}, which the ready setup reads in place of the units stage (engine_check.rs `ready_setup`): the answer contradicts itself"),
+            ReadyRefused::Graph(why) => write!(f, "the stored answer's unit graph record does not read back for the ready setup: {why} (engine_check.rs `ready_setup`)"),
             ReadyRefused::NoList => f.write_str("--driver=ready cannot serve this request: the unit graph's record holds no crate list (its world was not made) (engine_check.rs `ready_setup`)"),
-            ReadyRefused::ListFact { row, what } => write!(f, "--driver=ready cannot serve this request: the crate list's row {row}: {what} (names.rs `of_list`)"),
-            ReadyRefused::NoPlace { file } => write!(f, "--driver=ready cannot serve this request: the edited file {file} has no place in the stored answer's root (engine_check.rs `ready_setup`)"),
+            ReadyRefused::ListFact { row, what } => write!(f, "the stored unit graph's crate list does not read at row {row}: {what} (names.rs `of_list`, engine_check.rs `ready_setup`)"),
+            ReadyRefused::NoPlace { file } => write!(f, "the file {file}, in the stored answer's sweep, has no place in its root (engine_check.rs `ready_setup`): the answer contradicts itself"),
             ReadyRefused::SkippedTargets { targets } => write!(f, "--driver=ready cannot serve this request: {targets} target(s) skipped by their features have no note in the last lines record, which the ready path carries (engine_check.rs `ready_setup`; a request on the phase path writes it)"),
             ReadyRefused::ModuleTree { file } => write!(f, "--driver=ready cannot serve this request: the edited file {file} names other files than its stored outline (its module tree moved), and the ready path walks no module tree (engine_ready_edit.rs `wake`)"),
             ReadyRefused::Members { unit: None } => f.write_str("--driver=ready cannot serve this request: no members record opens over today's unit graph, and the ready plan reads which units reach each file from it (engine_bodies.rs `plan_reach`; a request on the phase path writes it)"),
             ReadyRefused::Members { unit: Some(unit) } => write!(f, "--driver=ready cannot serve this request: the last members record holds no entry of the member unit {unit}, and the ready plan reads which files its module tree reaches from it (engine_bodies.rs `plan_reach`; a request on the phase path writes it)"),
+            ReadyRefused::MembersRecord(why) => write!(f, "the stored answer's members record does not read for the ready plan: {why} (engine_bodies.rs `plan_reach`): the answer contradicts itself"),
         }
     }
 }
 
 impl ReadyRefused {
-    /// The [`PhasesWhy`] recorded on the profile's `driver:` line when [`Driver::Auto`] routes a
-    /// ready-ineligible request to the phase path.
-    pub(crate) fn phases_why(self) -> PhasesWhy {
+    /// What this refusal is to a request that forced no driver ([`decide_ready`]): `Some(why)`
+    /// when it says this edit is not one the ready path serves yet (a fact of the edit, or of a
+    /// stored answer whole and true that a request on the phase path completes), so the phase
+    /// path is chosen and `why` is its `driver:` line; `None` when it is a failure (a caller's
+    /// bug, or a stored answer that contradicts itself: a row, a record or a place it names
+    /// that is not there or does not decode), the request's error under every driver, never
+    /// papered over by the phases rebuilding it (rule 3).
+    pub(crate) fn not_ready_edit(self) -> Option<PhasesWhy> {
         match self {
-            ReadyRefused::Root(why) => why,
-            ReadyRefused::Kind { name } => PhasesWhy::ReadyKind(name.kind),
-            ReadyRefused::ModuleTree { .. } => PhasesWhy::ModuleTree,
-            ReadyRefused::Members { .. } => PhasesWhy::Members,
+            ReadyRefused::Root(why) => Some(why),
+            ReadyRefused::Kind { name } => Some(PhasesWhy::ReadyKind(name.kind)),
+            ReadyRefused::ModuleTree { .. } => Some(PhasesWhy::ModuleTree),
+            ReadyRefused::Members { .. } => Some(PhasesWhy::Members),
+            ReadyRefused::NoList => Some(PhasesWhy::NoList),
+            ReadyRefused::SkippedTargets { targets } => Some(PhasesWhy::SkippedTargets { targets }),
             ReadyRefused::Unsorted { .. }
             | ReadyRefused::NoRow { .. }
             | ReadyRefused::Graph(_)
-            | ReadyRefused::NoList
             | ReadyRefused::ListFact { .. }
             | ReadyRefused::NoPlace { .. }
-            | ReadyRefused::SkippedTargets { .. } => PhasesWhy::ReadySetup,
+            | ReadyRefused::MembersRecord(_) => None,
         }
     }
 }
@@ -318,11 +335,16 @@ pub(crate) enum PhasesWhy {
     ReadyKind(blaze_drive::Kind),
     /// An edited file's outline changed the module tree (`mod ...;` added, removed, or moved).
     ModuleTree,
-    /// No compatible members record opened over today's unit graph.
+    /// No members record over today's unit graph, or none with an entry of a member unit
+    /// (engine_bodies.rs `plan_reach`): the phase path walks the trees and writes it.
     Members,
-    /// The stored answer lacked a ready-setup precondition (graph row, crate list, file place, or
-    /// skipped-target note).
-    ReadySetup,
+    /// The stored answer has no last lines record read (the ready tail carries notes from it).
+    NoLines,
+    /// The unit graph's record was sealed with no crate list (its world was not made then).
+    NoList,
+    /// `targets` target(s) skipped by their features have no note in the last lines record
+    /// (written by a request on the phase path).
+    SkippedTargets { targets: usize },
 }
 
 /// What the stored answer a request starts from is to it: a precondition of the certificate
@@ -362,8 +384,10 @@ impl PhasesWhy {
                 _ => "the edit enters a task kind not on the ready path yet",
             },
             PhasesWhy::ModuleTree => "an edited file's module tree moved",
-            PhasesWhy::Members => "no compatible members record opens over today's unit graph",
-            PhasesWhy::ReadySetup => "the stored answer lacked a ready-setup precondition",
+            PhasesWhy::Members => "no members record over today's unit graph holds every member unit",
+            PhasesWhy::NoLines => "no last lines record was read",
+            PhasesWhy::NoList => "the stored unit graph was sealed with no crate list",
+            PhasesWhy::SkippedTargets { .. } => "a target skipped by its features has no note in the last lines record",
         }
     }
 }
@@ -377,22 +401,44 @@ impl core::fmt::Display for EditPath<'_> {
     }
 }
 
-/// The first step of the precondition, from the driver chosen, the stored answer's root
-/// (`None`: none stored), what that answer is to this request ([`StoredBase`]), and the sweep's
-/// changed leaves. Reads no row and no header. Under `--driver=phases` the phase path; under
-/// `--driver=auto` the wake when eligible else the phase path; under `--driver=ready` the wake,
-/// or the refusal that stops the request ([`ReadyRefused::Root`]).
-pub(crate) fn choose(driver: Driver, root: Option<&blaze_engine::pages::Root<'_>>, base: StoredBase, changed: &[Changed]) -> Result<Chosen, ReadyRefused> {
-    if driver == Driver::Phases {
-        return Ok(Chosen::Phases(PhasesWhy::Chosen));
+/// The facts [`choose_driver`] decides from, every one known before any task is planned or any
+/// row read: the override, the stored answer's root and what it is to this request, the sweep's
+/// changed leaves and what they prove.
+#[derive(Clone, Copy)]
+pub(crate) struct DriverFacts<'r, 'a> {
+    /// `--driver=ready|phases` (main.rs `Flags::driver`), or `None`: chosen from the facts.
+    pub(crate) forced: Option<Driver>,
+    /// The stored answer's root (`None`: none stored).
+    pub(crate) root: Option<&'r blaze_engine::pages::Root<'a>>,
+    /// What that answer is to this request.
+    pub(crate) base: StoredBase,
+    /// The sweep's changed leaves ([`changed_leaves`]).
+    pub(crate) changed: &'r [Changed],
+    /// The sweep proved no layout row moved (engine_units.rs `Stood::of`): what the ready setup
+    /// stands on in place of the units stage.
+    pub(crate) stood: bool,
+    /// The last request's lines record was read: the ready tail carries notes from it.
+    pub(crate) lines: bool,
+}
+
+/// THE ONE CHOICE OF A CHECK'S DRIVER (rule 78: chosen once, up front, from stated facts, and
+/// reported): from [`DriverFacts`], and, last and only when every other fact admits the wake,
+/// `script_wakes` (engine_check.rs passes [`wakes_script`] over the moved build-script leaves:
+/// whether a `Script` task reads a moved `Given` cell, read from the stored pages, nothing
+/// planned). Under `--driver=phases` the phase path; with no override the wake when the facts
+/// admit it, else the phase path and why; under `--driver=ready` the wake, or the refusal that
+/// stops the request (`Ok(Err(`[`ReadyRefused::Root`]`))`), never the phase path in its place.
+/// The decision is the profile's `driver:` line (engine_check.rs `DriverLine`) every request.
+pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOnce() -> Result<bool, CliError>) -> Result<Result<Chosen, ReadyRefused>, CliError> {
+    if facts.forced == Some(Driver::Phases) {
+        return Ok(Ok(Chosen::Phases(PhasesWhy::Chosen)));
     }
-    let refuse = |why: PhasesWhy| match driver {
-        Driver::Auto => Ok(Chosen::Phases(why)),
-        Driver::Ready => Err(ReadyRefused::Root(why)),
-        Driver::Phases => Ok(Chosen::Phases(PhasesWhy::Chosen)),
+    let refuse = |why: PhasesWhy| match facts.forced {
+        Some(Driver::Ready) => Ok(Err(ReadyRefused::Root(why))),
+        None | Some(Driver::Phases) => Ok(Ok(Chosen::Phases(why))),
     };
-    let Some(root) = root else { return refuse(PhasesWhy::NoAnswer) };
-    match base {
+    let Some(root) = facts.root else { return refuse(PhasesWhy::NoAnswer) };
+    match facts.base {
         StoredBase::Own | StoredBase::OtherCheckout => {}
         StoredBase::ToolsMoved => return refuse(PhasesWhy::ToolsMoved),
         StoredBase::ScopedNarrow => return refuse(PhasesWhy::OtherCheckout),
@@ -400,24 +446,44 @@ pub(crate) fn choose(driver: Driver, root: Option<&blaze_engine::pages::Root<'_>
     if !root.owed_tasks.is_empty() || !root.owed_cells.is_empty() {
         return refuse(PhasesWhy::Owed { tasks: root.owed_tasks.len(), cells: root.owed_cells.len() });
     }
+    let changed = facts.changed;
     if changed.is_empty() {
         return refuse(PhasesWhy::NothingMoved);
     }
-    if changed.iter().any(|one| !matches!(one.kind, crate::sweep::LeafKind::Slot) && !one.kind.by_script()) {
+    if !facts.stood || changed.iter().any(|one| !matches!(one.kind, crate::sweep::LeafKind::Slot) && !one.kind.by_script()) {
         return refuse(PhasesWhy::Layout);
     }
     if changed.iter().any(|one| matches!(one.kind, crate::sweep::LeafKind::Slot) && !one.both) {
         return refuse(PhasesWhy::FileAddedOrRemoved);
     }
-    Ok(Chosen::Wake { files: changed.len() })
+    if !facts.lines {
+        return refuse(PhasesWhy::NoLines);
+    }
+    if changed.iter().any(|one| one.kind.by_script()) && script_wakes()? {
+        return refuse(PhasesWhy::ScriptRead);
+    }
+    Ok(Ok(Chosen::Wake { files: changed.len() }))
 }
 
-/// Fast pre-check before `ready_preflight` when the sweep reports a moved `by_script()` leaf
+/// The second step of the choice: the ready preflight's refusal (engine_check.rs, the ready
+/// setup, the reach, the wake and [`admit`], none of which writes to the store, the answer or
+/// the stages) decided once. With no override, a refusal that is a fact of the edit or of the
+/// stored answer ([`ReadyRefused::not_ready_edit`]) chooses the phase path, named on the
+/// profile's `driver:` line; under `--driver=ready` every refusal is the request's error; a
+/// refusal that is a failure is the request's error under every driver (rule 3).
+pub(crate) fn decide_ready(forced: Option<Driver>, refused: ReadyRefused) -> Result<PhasesWhy, crate::engine_check::EngineCheckError> {
+    match (forced, refused.not_ready_edit()) {
+        (None, Some(why)) => Ok(why),
+        _ => Err(crate::engine_check::EngineCheckError::ReadyRefused(refused)),
+    }
+}
+
+/// [`choose_driver`]'s last fact, read when the sweep reports a moved `by_script()` leaf
 /// (`ScriptFile`, `ScriptListing`, `ScriptStat`, `ScriptGit`): checks whether any moved or
 /// removed `Kind::Given` cell wakes a `Kind::Script` task whose stored read list saw another
 /// digest (exact short-circuit of [`wake`] + [`forward`] + [`admit`] for
-/// [`PhasesWhy::ScriptRead`]). Avoids running and discarding `ready_setup`, `plan_reach`,
-/// outlining, and `wake` when a build script's checkout read moved.
+/// [`PhasesWhy::ScriptRead`]), so the choice is made before the ready setup, the reach, the
+/// outlining and the wake run.
 pub(crate) fn wakes_script(
     stored: &Stored<'_>,
     followed: &crate::sweep::Followed<'_>,
@@ -459,6 +525,8 @@ pub(crate) fn wakes_script(
     moved.sort_unstable_by_key(|one| one.id);
     let mut scripts: SVec<'_, Name> = SVec::new_in(alloc);
     for item in moved.iter() {
+        // No readers page for the cell's slot: the stored answer holds no reader of it, so it
+        // wakes no script (a page the root names but the store lacks is the `?`'s error).
         let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&item.id), blaze_engine::Ask::Readers)? else {
             continue;
         };
@@ -476,6 +544,10 @@ pub(crate) fn wakes_script(
     scripts.sort_unstable();
     scripts.dedup();
     for &script in scripts.iter() {
+        // A reader the readers section names with no row: [`forward`] enters it neither (it is
+        // no keyed part) and counts it (`Forward::no_row`, the `wake:` line's "woken with no
+        // row") when the ready path this answer chooses runs. Skipped here as there, so this
+        // short-circuit and the wake decide alike; it is said on that line, not dropped.
         let Some(row) = row_for(stored, script)? else {
             continue;
         };
@@ -504,7 +576,7 @@ pub(crate) fn wakes_script(
 
 /// The edit's scope on `Ready`: exactly the names the forward wake entered ([`forward`]'s
 /// `entering`, sorted and each once), and nothing else. A task outside it keeps its stored row:
-/// the precondition ([`choose`]) admitted only edits whose every other row the stored answer
+/// the precondition ([`choose_driver`]) admitted only edits whose every other row the stored answer
 /// certifies, so nothing outside is owed by leaving it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Entering<'e> {

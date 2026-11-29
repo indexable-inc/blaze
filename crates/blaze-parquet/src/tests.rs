@@ -1,10 +1,17 @@
 //! Bytes-level tests of the Thrift encoder and the level encoding against vectors computed by
 //! hand from the specs, and round trips of the writer through the reader and the merge.
 
-use std::alloc::Global;
+// The tests' own scratch is Rust's `alloc` (the crate's `#[cfg(test)] extern crate alloc;`):
+// no Rust `std` path in the tests' library code (bstd's test surface is not built: S5b).
+use alloc::{
+    borrow::ToOwned,
+    format,
+    string::{String, ToString},
+    vec,
+};
 
 use blaze_columns::{Batch, Column, Field, Scalar, Texts, Type};
-use blaze_own::Vec;
+use blaze_own::{Vec, testing::TestHeap};
 
 use blaze_columns::Values;
 use blaze_int::Int;
@@ -15,8 +22,8 @@ use crate::{
     write,
 };
 
-fn bytes(f: impl FnOnce(&mut Struct<'_, Global>)) -> std::vec::Vec<u8> {
-    let mut out = Vec::new_in(Global);
+fn bytes(f: impl FnOnce(&mut Struct<'_, TestHeap>)) -> alloc::vec::Vec<u8> {
+    let mut out = Vec::new_in(TestHeap);
     let mut s = Struct::new(&mut out);
     f(&mut s);
     s.end();
@@ -116,13 +123,13 @@ fn a_truncated_or_deep_footer_is_refused() {
     assert!(matches!(err, ParquetError::Thrift { .. }), "{err:?}");
 }
 
-fn encode(values: &[u8], width: u8) -> std::vec::Vec<u8> {
-    let mut out = Vec::new_in(Global);
+fn encode(values: &[u8], width: u8) -> alloc::vec::Vec<u8> {
+    let mut out = Vec::new_in(TestHeap);
     levels::encode(&mut out, values.len(), width, |i| u32::from(values[i])).unwrap();
     out.as_slice().to_vec()
 }
 
-fn decode(bytes: &[u8], width: u8, count: usize) -> std::vec::Vec<u8> {
+fn decode(bytes: &[u8], width: u8, count: usize) -> alloc::vec::Vec<u8> {
     let mut out = vec![];
     levels::decode(bytes, width, count, |it| out.push(u8::try_from(it).unwrap())).unwrap();
     out
@@ -169,7 +176,7 @@ fn levels_that_end_early_are_refused() {
     assert!(levels::decode(&[0x05, 0xFE], 1, 12, |_| {}).is_err());
 }
 
-fn fields() -> std::vec::Vec<Field<Global>> {
+fn fields() -> alloc::vec::Vec<Field<TestHeap>> {
     vec![
         Field::new("flag", Type::One(Scalar::Bool), false),
         Field::new("small", Type::One(Scalar::I32), true),
@@ -185,8 +192,8 @@ fn fields() -> std::vec::Vec<Field<Global>> {
     ]
 }
 
-fn texts(values: &[&str]) -> Texts<Global> {
-    let mut out = Texts::new_in(Global);
+fn texts(values: &[&str]) -> Texts<TestHeap> {
+    let mut out = Texts::new_in(TestHeap);
     for value in values {
         out.push(value);
     }
@@ -195,34 +202,34 @@ fn texts(values: &[&str]) -> Texts<Global> {
 
 /// Three rows of every type, nulls and an empty list among them; `dict` keeps the kinds as a
 /// dictionary column (as written) or as text (as read).
-fn three(dict: bool) -> Batch<Global> {
+fn three(dict: bool) -> Batch<TestHeap> {
     let kind = if dict {
-        Column::dict([Some(1), Some(0), Some(1)], texts(&["a", "bb"]), Global).unwrap()
+        Column::dict([Some(1), Some(0), Some(1)], texts(&["a", "bb"]), TestHeap).unwrap()
     } else {
-        Column::texts(&["bb", "a", "bb"], Global)
+        Column::texts(&["bb", "a", "bb"], TestHeap)
     };
-    let stack_offsets = Vec::from_slice_in(&[0, 2, 2, 2], Global);
+    let stack_offsets = Vec::from_slice_in(&[0, 2, 2, 2], TestHeap);
     let stack = Column::list(
         stack_offsets,
-        Some(Vec::from_slice_in(&[true, true, false], Global)),
+        Some(Vec::from_slice_in(&[true, true, false], TestHeap)),
         blaze_columns::Values::Text(texts(&["main", "f"])),
     )
     .unwrap();
     let pcs = Column::list(
-        Vec::from_slice_in(&[0, 1, 1, 3], Global),
+        Vec::from_slice_in(&[0, 1, 1, 3], TestHeap),
         None,
-        blaze_columns::Values::U64(Vec::from_slice_in(&[1, u64::MAX, 7], Global)),
+        blaze_columns::Values::U64(Vec::from_slice_in(&[1, u64::MAX, 7], TestHeap)),
     )
     .unwrap();
     let columns = [
-        Column::values([true, false, true], Global),
-        Column::options([Some(-1), None, Some(i32::MAX)], Global),
-        Column::values([i64::MIN, 0, 5], Global),
-        Column::values([0u16, 7, u16::MAX], Global),
-        Column::options([Some(u32::MAX), None, Some(1)], Global),
-        Column::options([Some(u64::MAX), Some(1), None], Global),
-        Column::options([Some(1.5), Some(-0.0), None], Global),
-        Column::opt_texts(&[Some("x"), None, Some("")], Global),
+        Column::values([true, false, true], TestHeap),
+        Column::options([Some(-1), None, Some(i32::MAX)], TestHeap),
+        Column::values([i64::MIN, 0, 5], TestHeap),
+        Column::values([0u16, 7, u16::MAX], TestHeap),
+        Column::options([Some(u32::MAX), None, Some(1)], TestHeap),
+        Column::options([Some(u64::MAX), Some(1), None], TestHeap),
+        Column::options([Some(1.5), Some(-0.0), None], TestHeap),
+        Column::opt_texts(&[Some("x"), None, Some("")], TestHeap),
         kind,
         stack,
         pcs,
@@ -231,16 +238,16 @@ fn three(dict: bool) -> Batch<Global> {
     if !dict {
         fields[8] = Field::new("kind", Type::One(Scalar::Text), false);
     }
-    Batch::try_new(Vec::from_iter_in(fields, Global), Vec::from_iter_in(columns, Global)).unwrap()
+    Batch::try_new(Vec::from_iter_in(fields, TestHeap), Vec::from_iter_in(columns, TestHeap)).unwrap()
 }
 
 #[test]
 fn a_file_reads_back_as_it_was_written() {
     let options = Options { row_group_rows: 2, page_rows: 1, ..Options::DEFAULT };
-    let file = write(&fields(), &[three(true)], &[("blaze.schema", "5")], options, Global).unwrap();
+    let file = write(&fields(), &[three(true)], &[("blaze.schema", "5")], options, TestHeap).unwrap();
     assert_eq!(&file[..4], b"PAR1");
     assert_eq!(&file[file.len() - 4..], b"PAR1");
-    let read = File::open(&file, Global).unwrap();
+    let read = File::open(&file, TestHeap).unwrap();
     assert_eq!(read.value("blaze.schema"), Some("5"));
     assert_eq!((read.num_rows(), read.row_groups()), (3, 2));
     let batches = read.read_all().unwrap();
@@ -272,37 +279,37 @@ fn a_file_reads_back_as_it_was_written() {
 
 #[test]
 fn the_same_batches_write_the_same_bytes() {
-    let a = write(&fields(), &[three(true)], &[], Options::DEFAULT, Global).unwrap();
-    let b = write(&fields(), &[three(true)], &[], Options::DEFAULT, Global).unwrap();
+    let a = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
+    let b = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
     assert_eq!(a.as_slice(), b.as_slice());
 }
 
 #[test]
 fn an_empty_file_has_its_schema_and_no_row_group() {
-    let file = write(&fields(), &[], &[], Options::DEFAULT, Global).unwrap();
-    let read = File::open(&file, Global).unwrap();
+    let file = write(&fields(), &[], &[], Options::DEFAULT, TestHeap).unwrap();
+    let read = File::open(&file, TestHeap).unwrap();
     assert_eq!((read.num_rows(), read.row_groups()), (0, 0));
-    let names: std::vec::Vec<_> = read.fields().iter().map(|it| it.name().to_owned()).collect();
-    assert_eq!(names, fields().iter().map(|it| it.name().to_owned()).collect::<std::vec::Vec<_>>());
+    let names: alloc::vec::Vec<_> = read.fields().iter().map(|it| it.name().to_owned()).collect();
+    assert_eq!(names, fields().iter().map(|it| it.name().to_owned()).collect::<alloc::vec::Vec<_>>());
     assert_eq!(read.fields()[9].ty, Type::List(Scalar::Text));
 }
 
 #[test]
 fn a_merge_holds_every_input_row_and_counts_them() {
     let options = Options { row_group_rows: 2, ..Options::DEFAULT };
-    let a = write(&fields(), &[three(true)], &[("blaze.schema", "5"), ("rows", "9")], options, Global).unwrap();
-    let b = write(&fields(), &[three(true)], &[("blaze.schema", "5")], options, Global).unwrap();
+    let a = write(&fields(), &[three(true)], &[("blaze.schema", "5"), ("rows", "9")], options, TestHeap).unwrap();
+    let b = write(&fields(), &[three(true)], &[("blaze.schema", "5")], options, TestHeap).unwrap();
     let inputs = Vec::from_iter_in(
-        [Input::open(a.as_slice(), &Global).unwrap(), Input::open(b.as_slice(), &Global).unwrap()],
-        Global,
+        [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()],
+        TestHeap,
     );
-    let merged = Concat::new(inputs, "rows", 1, Compression::None, Global).unwrap().all().unwrap();
-    let read = File::open(&merged, Global).unwrap();
+    let merged = Concat::new(inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().unwrap();
+    let read = File::open(&merged, TestHeap).unwrap();
     assert_eq!((read.num_rows(), read.row_groups()), (6, 4));
     assert_eq!(read.value("rows"), Some("6"));
     assert_eq!(read.value("blaze.schema"), Some("5"));
     let all = read.read_all().unwrap();
-    let names: std::vec::Vec<_> =
+    let names: alloc::vec::Vec<_> =
         all.iter().flat_map(|batch| (0..batch.num_rows()).map(|i| batch.column(7).text(i).map(str::to_owned))).collect();
     let one = [Some("x".to_owned()), None, Some(String::new())];
     assert_eq!(names, [one.clone(), one].concat());
@@ -314,14 +321,14 @@ fn a_merge_recompresses_chunks_of_another_codec() {
     for from in CODECS {
         for to in CODECS {
             let options = Options { row_group_rows: 1000, page_rows: 300, compression: from, ..Options::DEFAULT };
-            let a = write(&fields(), &[many(3000)], &[], options, Global).unwrap();
-            let b = write(&fields(), &[many(3000)], &[], Options { compression: to, ..options }, Global).unwrap();
+            let a = write(&fields(), &[many(3000)], &[], options, TestHeap).unwrap();
+            let b = write(&fields(), &[many(3000)], &[], Options { compression: to, ..options }, TestHeap).unwrap();
             let inputs = Vec::from_iter_in(
-                [Input::open(a.as_slice(), &Global).unwrap(), Input::open(b.as_slice(), &Global).unwrap()],
-                Global,
+                [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()],
+                TestHeap,
             );
-            let merged = Concat::new(inputs, "rows", 1 << 16, to, Global).unwrap().all().unwrap();
-            let read = File::open(&merged, Global).unwrap();
+            let merged = Concat::new(inputs, "rows", 1 << 16, to, TestHeap).unwrap().all().unwrap();
+            let read = File::open(&merged, TestHeap).unwrap();
             for group in read.meta().row_groups.iter() {
                 let sum: i64 = group.columns.iter().map(|it| it.meta.as_ref().unwrap().total_compressed_size).sum();
                 assert_eq!(group.total_compressed_size, Some(sum));
@@ -334,39 +341,39 @@ fn a_merge_recompresses_chunks_of_another_codec() {
 
 #[test]
 fn a_merge_of_another_schema_is_refused() {
-    let a = write(&fields(), &[three(true)], &[], Options::DEFAULT, Global).unwrap();
+    let a = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
     let other = [Field::new("flag", Type::One(Scalar::Bool), true)];
-    let b = write(&other, &[], &[], Options::DEFAULT, Global).unwrap();
+    let b = write(&other, &[], &[], Options::DEFAULT, TestHeap).unwrap();
     let inputs = Vec::from_iter_in(
-        [Input::open(a.as_slice(), &Global).unwrap(), Input::open(b.as_slice(), &Global).unwrap()],
-        Global,
+        [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()],
+        TestHeap,
     );
-    let err = Concat::new(inputs, "rows", 1 << 20, Compression::None, Global).unwrap().all().unwrap_err();
+    let err = Concat::new(inputs, "rows", 1 << 20, Compression::None, TestHeap).unwrap().all().unwrap_err();
     assert_eq!((err.input, err.error), (Some(1), ParquetError::SchemaDiffers));
 }
 
 #[test]
 fn a_cut_file_is_refused_not_read() {
-    let file = write(&fields(), &[three(true)], &[], Options::DEFAULT, Global).unwrap();
+    let file = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
     for cut in [0, 7, 11, file.len() / 2, file.len() - 1] {
-        assert!(File::open(&file[..cut], Global).is_err(), "cut at {cut}");
+        assert!(File::open(&file[..cut], TestHeap).is_err(), "cut at {cut}");
     }
     // A footer that says its chunks lie elsewhere: the data before it cut out.
     let mut moved = file[..4].to_vec();
     let footer_len =
         usize::try_from(u32::from_le_bytes(file[file.len() - 8..file.len() - 4].try_into().unwrap())).unwrap();
     moved.extend_from_slice(&file[file.len() - 8 - footer_len..]);
-    let read = File::open(&moved, Global).unwrap();
+    let read = File::open(&moved, TestHeap).unwrap();
     assert!(read.read_all().is_err());
 }
 
-fn delta_bytes(values: &[i64], narrow: bool) -> std::vec::Vec<u8> {
-    let mut out = Vec::new_in(Global);
+fn delta_bytes(values: &[i64], narrow: bool) -> alloc::vec::Vec<u8> {
+    let mut out = Vec::new_in(TestHeap);
     delta::encode(&mut out, values.len(), narrow, |i| values[i]).unwrap();
     out.as_slice().to_vec()
 }
 
-fn delta_values(bytes: &[u8], most: usize) -> std::vec::Vec<i64> {
+fn delta_values(bytes: &[u8], most: usize) -> alloc::vec::Vec<i64> {
     let mut out = vec![];
     let (total, used) = delta::decode(bytes, most, |it| out.push(it)).unwrap();
     assert_eq!((total, used), (out.len(), bytes.len()));
@@ -400,18 +407,18 @@ fn delta_round_trips_across_blocks_and_extremes() {
         seed ^= seed << 17;
         seed
     };
-    let wide: std::vec::Vec<i64> =
+    let wide: alloc::vec::Vec<i64> =
         (0..1000).map(|i| if i % 97 == 0 { i64::MIN } else if i % 89 == 0 { i64::MAX } else { next().cast_signed() >> (i % 60) }).collect();
     assert_eq!(delta_values(&delta_bytes(&wide, false), wide.len()), wide);
-    let rising: std::vec::Vec<i64> = (0..777).map(|i| 1_700_000_000_000_000_000 + i * 1_000 + (i % 13)).collect();
+    let rising: alloc::vec::Vec<i64> = (0..777).map(|i| 1_700_000_000_000_000_000 + i * 1_000 + (i % 13)).collect();
     let got = delta_bytes(&rising, false);
     assert!(got.len() < rising.len() * 2, "{} bytes for {} rising values", got.len(), rising.len());
     assert_eq!(delta_values(&got, rising.len()), rising);
     // INT32s wrap in 32 bits: the reader's 64-bit sums keep the right low half.
-    let narrow: std::vec::Vec<i64> = (0..300).map(|i| i64::from(if i % 2 == 0 { i32::MIN } else { i32::MAX }) + i).collect();
+    let narrow: alloc::vec::Vec<i64> = (0..300).map(|i| i64::from(if i % 2 == 0 { i32::MIN } else { i32::MAX }) + i).collect();
     let back = delta_values(&delta_bytes(&narrow, true), narrow.len());
-    let low: std::vec::Vec<i32> = back.iter().map(|it| it.truncate_to::<i32>()).collect();
-    let want: std::vec::Vec<i32> = narrow.iter().map(|it| it.truncate_to::<i32>()).collect();
+    let low: alloc::vec::Vec<i32> = back.iter().map(|it| it.truncate_to::<i32>()).collect();
+    let want: alloc::vec::Vec<i32> = narrow.iter().map(|it| it.truncate_to::<i32>()).collect();
     assert_eq!(low, want);
     // More values than the page holds, and bytes cut short, are refused.
     let five = delta_bytes(&[1, 2, 3, 4, 50], false);
@@ -421,7 +428,7 @@ fn delta_round_trips_across_blocks_and_extremes() {
 
 #[test]
 fn lz4_round_trips_and_refuses_what_lies() {
-    let mut cases: std::vec::Vec<std::vec::Vec<u8>> = vec![vec![], b"a".to_vec(), b"abcdefghijkl".to_vec(), vec![7; 100_000]];
+    let mut cases: alloc::vec::Vec<alloc::vec::Vec<u8>> = vec![vec![], b"a".to_vec(), b"abcdefghijkl".to_vec(), vec![7; 100_000]];
     cases.push((0..70_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect());
     cases.push(b"crate::module::function_".repeat(500));
     let mut seed = 1u64;
@@ -434,7 +441,7 @@ fn lz4_round_trips_and_refuses_what_lies() {
             .collect(),
     );
     for case in &cases {
-        let mut packed = Vec::new_in(Global);
+        let mut packed = Vec::new_in(TestHeap);
         lz4::compress(case, &mut packed);
         assert!(packed.len() <= lz4::bound(case.len()));
         let mut back = vec![0; case.len()];
@@ -446,7 +453,7 @@ fn lz4_round_trips_and_refuses_what_lies() {
             assert!(lz4::decompress(&packed[..packed.len() / 2], &mut back).is_err());
         }
     }
-    let mut repeat = Vec::new_in(Global);
+    let mut repeat = Vec::new_in(TestHeap);
     lz4::compress(&[7; 100_000], &mut repeat);
     assert!(repeat.len() < 500, "{} bytes for 100 000 sevens", repeat.len());
     // An offset before the start.
@@ -454,7 +461,7 @@ fn lz4_round_trips_and_refuses_what_lies() {
 }
 
 /// Row `at` of `values` as text.
-fn cell(values: &Values<Global>, at: usize) -> String {
+fn cell(values: &Values<TestHeap>, at: usize) -> String {
     match values {
         Values::Bool(it) => it[at].to_string(),
         Values::I32(it) => it[at].to_string(),
@@ -469,7 +476,7 @@ fn cell(values: &Values<Global>, at: usize) -> String {
 }
 
 /// Every row of `batches`, each column as text.
-fn rows(batches: &[Batch<Global>]) -> std::vec::Vec<String> {
+fn rows(batches: &[Batch<TestHeap>]) -> alloc::vec::Vec<String> {
     let mut out = vec![];
     for batch in batches {
         for row in 0..batch.num_rows() {
@@ -479,7 +486,7 @@ fn rows(batches: &[Batch<Global>]) -> std::vec::Vec<String> {
                     line.push_str("NULL");
                 } else if let Some(lists) = column.lists() {
                     let range = lists.row(row).unwrap();
-                    let items: std::vec::Vec<_> = range.map(|at| cell(lists.elements(), at)).collect();
+                    let items: alloc::vec::Vec<_> = range.map(|at| cell(lists.elements(), at)).collect();
                     line.push_str(&format!("{items:?}"));
                 } else {
                     line.push_str(&cell(column.buffer(), row));
@@ -494,13 +501,13 @@ fn rows(batches: &[Batch<Global>]) -> std::vec::Vec<String> {
 
 /// `n` rows of every type, as a profile's: rising times, a few names, paths that share
 /// prefixes, nulls and empty lists.
-fn many(n: usize) -> Batch<Global> {
-    let names: std::vec::Vec<String> = (0..n).map(|i| format!("blaze_query::passes::item_{}", (i * 7) % 40)).collect();
-    let mut stack_texts = Texts::new_in(Global);
-    let mut stack_offsets = Vec::new_in(Global);
+fn many(n: usize) -> Batch<TestHeap> {
+    let names: alloc::vec::Vec<String> = (0..n).map(|i| format!("blaze_query::passes::item_{}", (i * 7) % 40)).collect();
+    let mut stack_texts = Texts::new_in(TestHeap);
+    let mut stack_offsets = Vec::new_in(TestHeap);
     stack_offsets.push(0u32);
-    let mut pcs = Vec::new_in(Global);
-    let mut pc_offsets = Vec::new_in(Global);
+    let mut pcs = Vec::new_in(TestHeap);
+    let mut pc_offsets = Vec::new_in(TestHeap);
     pc_offsets.push(0u32);
     for i in 0..n {
         for depth in 0..i % 4 {
@@ -512,25 +519,25 @@ fn many(n: usize) -> Batch<Global> {
         }
         pc_offsets.push(u32::try_from(pcs.len()).unwrap());
     }
-    let stack_valid: std::vec::Vec<bool> = (0..n).map(|i| i % 11 != 3).collect();
-    let mut kinds = Texts::new_in(Global);
+    let stack_valid: alloc::vec::Vec<bool> = (0..n).map(|i| i % 11 != 3).collect();
+    let mut kinds = Texts::new_in(TestHeap);
     for kind in ["span", "event", "counter"] {
         kinds.push(kind);
     }
     let columns = [
-        Column::values((0..n).map(|i| i % 3 == 0 || i % 50 > 40), Global),
-        Column::options((0..n).map(|i| (i % 5 != 0).then(|| i32::try_from(i * 7919 % 1000).unwrap() - 500)), Global),
-        Column::values((0..n).map(|i| 1_700_000_000_000_000_000i64 + i64::try_from(i * 1_000 + i % 13).unwrap()), Global),
-        Column::values((0..n).map(|i| u16::try_from(i % 7).unwrap()), Global),
-        Column::options((0..n).map(|i| (i % 9 != 0).then_some(4242u32)), Global),
-        Column::options((0..n).map(|i| (i % 17 != 0).then(|| u64::MAX - u64::try_from(i / 100).unwrap())), Global),
-        Column::options((0..n).map(|i| (i % 6 != 0).then(|| f64::from(u32::try_from(i % 300).unwrap()) / 8.0)), Global),
-        Column::opt_texts(&names.iter().enumerate().map(|(i, it)| (i % 13 != 0).then_some(it.as_str())).collect::<std::vec::Vec<_>>(), Global),
-        Column::dict((0..n).map(|i| Some(u32::try_from(i % 3).unwrap())), kinds, Global).unwrap(),
-        Column::list(stack_offsets, Some(Vec::from_iter_in(stack_valid, Global)), Values::Text(stack_texts)).unwrap(),
+        Column::values((0..n).map(|i| i % 3 == 0 || i % 50 > 40), TestHeap),
+        Column::options((0..n).map(|i| (i % 5 != 0).then(|| i32::try_from(i * 7919 % 1000).unwrap() - 500)), TestHeap),
+        Column::values((0..n).map(|i| 1_700_000_000_000_000_000i64 + i64::try_from(i * 1_000 + i % 13).unwrap()), TestHeap),
+        Column::values((0..n).map(|i| u16::try_from(i % 7).unwrap()), TestHeap),
+        Column::options((0..n).map(|i| (i % 9 != 0).then_some(4242u32)), TestHeap),
+        Column::options((0..n).map(|i| (i % 17 != 0).then(|| u64::MAX - u64::try_from(i / 100).unwrap())), TestHeap),
+        Column::options((0..n).map(|i| (i % 6 != 0).then(|| f64::from(u32::try_from(i % 300).unwrap()) / 8.0)), TestHeap),
+        Column::opt_texts(&names.iter().enumerate().map(|(i, it)| (i % 13 != 0).then_some(it.as_str())).collect::<alloc::vec::Vec<_>>(), TestHeap),
+        Column::dict((0..n).map(|i| Some(u32::try_from(i % 3).unwrap())), kinds, TestHeap).unwrap(),
+        Column::list(stack_offsets, Some(Vec::from_iter_in(stack_valid, TestHeap)), Values::Text(stack_texts)).unwrap(),
         Column::list(pc_offsets, None, Values::U64(pcs)).unwrap(),
     ];
-    Batch::try_new(Vec::from_iter_in(fields(), Global), Vec::from_iter_in(columns, Global)).unwrap()
+    Batch::try_new(Vec::from_iter_in(fields(), TestHeap), Vec::from_iter_in(columns, TestHeap)).unwrap()
 }
 
 const ENCODINGS: [Encoding; 5] = [Encoding::Auto, Encoding::Plain, Encoding::Dictionary, Encoding::Delta, Encoding::DeltaLength];
@@ -544,8 +551,8 @@ fn every_encoding_and_codec_reads_back_as_written() {
         for compression in CODECS {
             for (batches, page_rows) in [(&small[..], 1), (&big[..], 700)] {
                 let options = Options { row_group_rows: 2000, page_rows, encoding, compression, ..Options::DEFAULT };
-                let file = write(&fields(), batches, &[], options, Global).unwrap();
-                let read = File::open(&file, Global).unwrap();
+                let file = write(&fields(), batches, &[], options, TestHeap).unwrap();
+                let read = File::open(&file, TestHeap).unwrap();
                 let got = rows(&read.read_all().unwrap());
                 assert_eq!(got, rows(batches), "{encoding:?} {compression:?} pages of {page_rows}");
             }
@@ -555,14 +562,14 @@ fn every_encoding_and_codec_reads_back_as_written() {
 
 #[test]
 fn auto_picks_the_encoding_each_column_suits() {
-    let file = write(&fields(), &[many(5000)], &[], Options { row_group_rows: 10_000, ..Options::DEFAULT }, Global).unwrap();
-    let read = File::open(&file, Global).unwrap();
+    let file = write(&fields(), &[many(5000)], &[], Options { row_group_rows: 10_000, ..Options::DEFAULT }, TestHeap).unwrap();
+    let read = File::open(&file, TestHeap).unwrap();
     let mut got = vec![];
     for chunk in read.meta().row_groups[0].columns.iter() {
         let meta = chunk.meta.as_ref().unwrap();
         got.push((meta.path.last().unwrap().as_str().to_owned(), meta.encodings.as_slice().to_vec()));
     }
-    let want: std::vec::Vec<(&str, std::vec::Vec<i32>)> = vec![
+    let want: alloc::vec::Vec<(&str, alloc::vec::Vec<i32>)> = vec![
         ("flag", vec![3]),
         ("small", vec![3, 5]),
         ("t_ns", vec![3, 5]),
@@ -576,12 +583,12 @@ fn auto_picks_the_encoding_each_column_suits() {
         ("element", vec![3, 0, 8]),
         ("element", vec![3, 5]),
     ];
-    let got: std::vec::Vec<(&str, std::vec::Vec<i32>)> = got.iter().map(|(name, it)| (name.as_str(), it.clone())).collect();
+    let got: alloc::vec::Vec<(&str, alloc::vec::Vec<i32>)> = got.iter().map(|(name, it)| (name.as_str(), it.clone())).collect();
     assert_eq!(got, want);
     // A dictionary past its bound gives way to the best encoding that is not one.
     let options = Options { row_group_rows: 10_000, page_rows: 500, dictionary_bytes: 16, ..Options::DEFAULT };
-    let file = write(&fields(), &[many(5000)], &[], options, Global).unwrap();
-    let read = File::open(&file, Global).unwrap();
+    let file = write(&fields(), &[many(5000)], &[], options, TestHeap).unwrap();
+    let read = File::open(&file, TestHeap).unwrap();
     let name = read.meta().row_groups[0].columns[7].meta.as_ref().unwrap();
     assert!(!name.encodings.contains(&8), "{:?}", name.encodings.as_slice());
     assert_eq!(rows(&read.read_all().unwrap()), rows(&[many(5000)]));

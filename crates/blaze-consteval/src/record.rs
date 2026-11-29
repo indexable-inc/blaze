@@ -11,6 +11,7 @@ use blaze_build::{Instance, InstanceKey};
 pub use blaze_build::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::Vec;
+use blaze_typeck::PTy;
 
 /// The key of a value's record: the item's code identity and its ground generic arguments,
 /// known from text before the evaluation runs (rule 65). Equal keys evaluate to equal bytes.
@@ -55,19 +56,66 @@ pub struct ConstVtable {
     pub vtable: VtableRef,
 }
 
+/// What a `TypeId`'s 128 bits stand for, for the `#[rustc_comptime]` reflection intrinsics
+/// (`core::mem::type_info`): a ground type (the bits are blaze-build
+/// `instance::type_id_hash` of it: a Merkle hash of its tree, content-derived, no table index,
+/// so one type has one id in every evaluation and every table), or a field of one, a
+/// `FieldRepresentingType` (`type_id_field_representing_type`: the bits are [`frt_hash`] of
+/// the base's id and the indices). The one home of the concept for both evaluators
+/// (blaze-consteval machine.rs and blaze-body-eval), rule 30.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TypeIdTarget {
+    Ty(PTy),
+    Field { base: PTy, variant: u32, field: u32 },
+}
+
+/// A `TypeId` a value's bytes hold and what it stands for: the hash has no inverse, so a
+/// record names each id its bytes carry, as it names each fn and vtable word ([`ConstFn`],
+/// [`ConstVtable`]). An evaluation that decodes the record learns the ids with it, so a
+/// `TypeId` made by ANOTHER evaluation (an associated constant `Q::ASK` holding
+/// `TypeId::of::<dyn Trait>()`, read by a `const { .. }` block) is resolved where it is read.
+/// Its types are of the evaluation's ground table, as [`ConstFn::instance`]'s are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ConstTypeId {
+    pub bits: u128,
+    pub target: TypeIdTarget,
+}
+
+/// The 128 bits of the `FieldRepresentingType` `(base, variant, field)`, `base` the 128 bits of
+/// the base type's id (`type_id_field_representing_type`): deterministic, from the base's
+/// content-derived id and the two indices only. The one function both evaluators call.
+pub fn frt_hash(base: u128, variant: u32, field: u32) -> u128 {
+    let mix = |mut z: u64| -> u64 {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = base.to_le_bytes();
+    let lo_in = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let hi_in = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let vf = (u64::from(variant) << 32) | u64::from(field);
+    let lo = mix(lo_in ^ vf ^ 0x6672_745f_6c6f_3031);
+    let hi = mix(hi_in ^ lo ^ vf.rotate_left(17) ^ 0x6672_745f_6869_3032);
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
 /// One constant's record: its value, what the evaluation read, by content (each other value's
 /// key and each body's text hash), sorted, each once (rule 25), the fn instances its words
 /// name ([`ConstFn`], sorted by key, each once: exactly the keys of the value's
-/// `DataTarget::Fn` words, a value read from another record's included), and the vtables its
+/// `DataTarget::Fn` words, a value read from another record's included), the vtables its
 /// words name ([`ConstVtable`], sorted by key, each once: exactly the keys of the value's
-/// `DataTarget::Vtable` words). The record stands while every read is unchanged (AGENTS.md:
-/// "valid by its key, or else by its read list").
+/// `DataTarget::Vtable` words), and the `TypeId`s its bytes hold ([`ConstTypeId`], sorted by
+/// bits, each once: every id the evaluation made or learned whose 16 little-endian bytes
+/// appear in an allocation of the value). The record stands while every read is unchanged
+/// (AGENTS.md: "valid by its key, or else by its read list").
 pub struct ConstRecord<A: Allocator> {
     pub key: RecordKey,
     pub data: DataRecord<A>,
     pub reads: Vec<ContentId, A>,
     pub fns: Vec<ConstFn, A>,
     pub vtables: Vec<ConstVtable, A>,
+    pub type_ids: Vec<ConstTypeId, A>,
 }
 
 impl<A: Allocator> ConstRecord<A> {

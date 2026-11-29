@@ -50,27 +50,13 @@ pub const THUNK: usize = 16;
 #[cfg(target_arch = "x86_64")]
 pub const THUNK: usize = 8;
 
-/// A branch or a load the instruction set cannot encode from `from` to `to`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct OutOfReach {
-    pub what: &'static str,
-    pub from: u64,
-    pub to: u64,
-}
-
-impl core::fmt::Display for OutOfReach {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let OutOfReach { what, from, to } = *self;
-        write!(f, "{what}: {to:#x} is out of reach of {from:#x}")
-    }
-}
-
-impl core::error::Error for OutOfReach {}
+/// A branch or a load the instruction set cannot encode from `from` to `to`: the one in
+/// `blaze_code::a64`, its home.
+pub use blaze_code::a64::OutOfReach;
 
 #[cfg(target_arch = "aarch64")]
 mod encode {
-    /// `br x16`.
-    pub(super) const BR_X16: u32 = 0xd61f_0200;
+    pub(super) use blaze_code::a64::BR_X16;
     /// `br x15`.
     pub(super) const BR_X15: u32 = 0xd61f_01e0;
     /// `adr x16, .`: x16 is this instruction's own address.

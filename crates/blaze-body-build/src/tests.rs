@@ -83,7 +83,7 @@ impl Adts for World {
 
 /// The `from` table of the module doc, rows in order.
 fn from_table() -> PortableTys<'static> {
-    let mut t = PortableTys::new_in(Alloc::global());
+    let mut t = PortableTys::new_in(heap());
     let i64_ = t.intern(PNode::Int(IntTy::I64)).unwrap();
     let bool_ = t.intern(PNode::Bool).unwrap();
     let both = t.intern_list(&[i64_, i64_]).unwrap();
@@ -97,11 +97,11 @@ fn from_table() -> PortableTys<'static> {
 /// `text` parsed, verified and built as `ITEM` at no arguments, under `panic`.
 fn built(text: &str, panic: Panic) -> Result<Built<Alloc<'static>>, BuildError> {
     let from = from_table();
-    let body = blaze_body::text::parse(text, Alloc::global()).unwrap();
+    let body = blaze_body::text::parse(text, heap()).unwrap();
     let verified = blaze_body::verify(&body).unwrap();
-    let mut ground = PortableTys::new_in(Alloc::global());
-    let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    build(verified, from.view(), ITEM, &mut subst, &World { panic }, Alloc::global())
+    let mut ground = PortableTys::new_in(heap());
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap() };
+    build(verified, from.view(), ITEM, &mut subst, &World { panic }, heap())
 }
 
 fn printed(b: &Built<Alloc<'static>>) -> impl core::ops::Deref<Target = str> + core::fmt::Display {
@@ -119,17 +119,14 @@ fn returned(outcome: Outcome<Alloc<'static>>) -> blaze_own::Vec<Val, Alloc<'stat
     }
 }
 
-trait DefaultAlloc {
-    type A: core::alloc::Allocator;
-}
-impl<A: core::alloc::Allocator> DefaultAlloc for Vec<u8, A> {
-    type A = A;
-}
-type PromotedRecord = blaze_build::data::DataRecord<<Vec<u8> as DefaultAlloc>::A>;
+/// The record `Adts::promoted_value` answers with: blaze-build's signature names Rust's
+/// `Global` (blaze-build lib.rs `promoted_value`), so the test world's record is in it too,
+/// named here rather than hidden behind a default type parameter.
+type PromotedRecord = blaze_build::data::DataRecord<alloc::alloc::Global>;
 
 /// A body of one block that traps: what every panic entry is here.
 fn trapping() -> blaze_lir::Func<Alloc<'static>> {
-    let mut b: Builder<Alloc<'static>, Full> = Builder::new_in(64, Alloc::global());
+    let mut b: Builder<Alloc<'static>, Full> = Builder::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -172,7 +169,7 @@ fn add_two_integers() {
     let text = printed(&b);
     assert!(text.contains("add"), "{text}");
     assert!(!text.contains("slot"), "value locals took a slot:\n{text}");
-    let out = run_in(b.func.view(), &[Val::Int(40), Val::Int(2)], 1000, Alloc::global()).unwrap();
+    let out = run_in(b.func.view(), &[Val::Int(40), Val::Int(2)], 1000, heap()).unwrap();
     assert_eq!(returned(out), [Val::Int(42)]);
 }
 
@@ -198,10 +195,10 @@ fn overflow_assert_taken_and_not() {
     assert!(text.contains("cold"), "{text}");
     let panic = trapping();
     let bodies = One { callee: panic.view() };
-    let ok = run_calls_in(b.func.view(), BodyId([0; 32]), &[Val::Int(5)], 1000, &bodies, Alloc::global()).unwrap();
+    let ok = run_calls_in(b.func.view(), BodyId([0; 32]), &[Val::Int(5)], 1000, &bodies, heap()).unwrap();
     assert_eq!(returned(ok), [Val::Int(6)]);
     let max = i64::MAX as u128;
-    let taken = run_calls_in(b.func.view(), BodyId([0; 32]), &[Val::Int(max)], 1000, &bodies, Alloc::global()).unwrap();
+    let taken = run_calls_in(b.func.view(), BodyId([0; 32]), &[Val::Int(max)], 1000, &bodies, heap()).unwrap();
     assert!(matches!(taken, Outcome::Trapped { .. }), "the overflow did not reach the panic entry");
 }
 
@@ -234,7 +231,7 @@ fn loop_sums_through_block_parameters() {
     let b = built(LOOP, Panic::Abort).unwrap();
     let lir = printed(&b);
     assert!(!lir.contains("slot"), "the loop's values went to memory:\n{lir}");
-    let out = run_in(b.func.view(), &[], 1000, Alloc::global()).unwrap();
+    let out = run_in(b.func.view(), &[], 1000, heap()).unwrap();
     assert_eq!(returned(out), [Val::Int(45)]);
 }
 
@@ -259,7 +256,7 @@ fn struct_in_a_slot() {
     let b = built(SLOT, Panic::Abort).unwrap();
     let text = printed(&b);
     assert!(text.contains("slot"), "{text}");
-    let out = run_in(b.func.view(), &[], 1000, Alloc::global()).unwrap();
+    let out = run_in(b.func.view(), &[], 1000, heap()).unwrap();
     assert_eq!(returned(out), [Val::Int(5)]);
 }
 
@@ -292,7 +289,7 @@ fn call_and_return() {
     let text = printed(&caller);
     assert!(text.contains("call"), "{text}");
     let bodies = One { callee: callee.func.view() };
-    let out = run_calls_in(caller.func.view(), BodyId([0; 32]), &[], 1000, &bodies, Alloc::global()).unwrap();
+    let out = run_calls_in(caller.func.view(), BodyId([0; 32]), &[], 1000, &bodies, heap()).unwrap();
     assert_eq!(returned(out), [Val::Int(42)]);
 }
 
@@ -1301,8 +1298,10 @@ fn synthetic_drop_glue_and_shims_build_and_verify() {
         let Err(missing_dip_err) = build_drop_glue(&mut Subst { args: &[g_drop], ground: &mut g, scratch: heap() }, &w_unwind, heap()) else {
             panic!("tracked Drop::drop glue without `drop_in_place` lang fn must fail instead of falling back");
         };
+        let mut said = blaze_own::FixedString::<512>::new();
+        core::fmt::Write::write_fmt(&mut said, format_args!("{missing_dip_err}")).expect("the error's text fits 512 bytes");
         assert!(
-            format!("{missing_dip_err}").contains("drop_in_place"),
+            said.contains("drop_in_place"),
             "missing drop_in_place error should name `drop_in_place`: {missing_dip_err}"
         );
         w_unwind.has_drop_in_place = true;
@@ -2754,3 +2753,5 @@ fn build_unified_bzir01_offset_of_and_cstr_zero_copy() {
     assert_eq!(vals.len(), 1);
     assert_eq!(vals[0], Val::Int(8), "offset_of!((u8, u64), 1) must be 8");
 }
+
+mod become_refusals;

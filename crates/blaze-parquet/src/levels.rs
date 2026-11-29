@@ -180,14 +180,8 @@ pub(crate) fn unpack(data: &[u8], len: usize, w: u8, count: usize, scratch: &mut
 
 /// A varint at `at` in `bytes`, at most five bytes (a run's header fits 32 bits).
 fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64, LevelError> {
-    let start = *at;
-    let value = blaze_kit::codec::read_uleb128(bytes, at, 0).map_err(|error| match error {
-        blaze_kit::codec::CodecError::Truncated { .. } => LevelError::Truncated,
+    blaze_leb128::read_u32(bytes, at).map(u64::from).map_err(|error| match error {
+        blaze_leb128::LebError::Truncated => LevelError::Truncated,
         _ => LevelError::Header,
-    })?;
-    if (*at).saturating_sub(start) > 5 {
-        *at = start;
-        return Err(LevelError::Header);
-    }
-    Ok(value)
+    })
 }

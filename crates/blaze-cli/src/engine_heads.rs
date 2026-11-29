@@ -117,6 +117,29 @@ use crate::names::expansion_texts::ExpansionTexts;
 use crate::run_names::Crate;
 use crate::work;
 
+/// Why engine_heads.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The error is written into the words of the refusal returned or filed for its tasks (head
+    /// notes and `CliError::Text` carry words).
+    SaidInRefusal,
+    /// One of several members' unread scopes: the first cause is said in the refusal, the rest
+    /// counted in it (`unread_count`).
+    CountedAfterFirst,
+    /// A member's own records unread while listing another crate's files: the member's own head
+    /// tasks and bodies are refused with this cause by name (the same `records_of`).
+    SaidByItsOwnTasks,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInRefusal => "said-in-refusal: the scope's cause is written into the head task's refusal, a notes record of words by design (`refuse`, `pre_refused`: the task's stored refusal text); the task is refused, never run as if it had read",
+            Ignore::CountedAfterFirst => "counted-after-first: the refusal says the first member's cause and counts every other member whose scope was not read",
+            Ignore::SaidByItsOwnTasks => "said-by-its-own-tasks: the member's own head tasks and bodies are refused with this cause by name; here it only lists no file",        }
+    }
+}
+
 /// A task's frame: its scope's records opened, its filing's scratch (blocks taken as used).
 const HEADS_FRAME: usize = 1 << 30;
 
@@ -257,7 +280,6 @@ impl<'r> HeadsScopeCache<'r> {
         list: &blaze_world::crate_list::CrateList<'static>,
         at: usize,
         unreadable: Option<&'static str>,
-        g: Alloc<'static>,
     ) -> Result<Result<crate::front_load::Unopened, crate::engine_bodies::CutWhy>, CliError> {
         if let Some(cached) = self.present.get(at).copied().flatten() {
             return Ok(Ok(cached));
@@ -281,9 +303,12 @@ impl<'r> HeadsScopeCache<'r> {
                 Ok(Ok(unopened))
             }
             Ok(Err(error)) => Ok(Err(crate::engine_bodies::CutWhy::Unreadable(error))),
-            Err(error) => Err(CliError::Text {
-                what: crate::engine_head_notes::leak(g, format_args!("`{}`: its check scope's crate `{name}` does not read from the store's snapshot: {error:?} (front_load.rs `present`)", list.root(at))),
-            }),
+            Err(why) => Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                reading: "check scope's names record (front_load.rs `present`)",
+                of: name,
+                key: input.at,
+                why,
+            })),
         }
     }
 }
@@ -411,7 +436,7 @@ fn scope_by_need_heads<'r, 'p>(
                 Err(crate::engine_bodies::ScopeRefusal::CheckScope { error }) => return Ok(Err(crate::engine_bodies::ScopeRefusal::CheckScope { error })),
             }
         } else {
-            match cache.unopened_of(snapshot, names, list, one, read.unreadable(), g)? {
+            match cache.unopened_of(snapshot, names, list, one, read.unreadable())? {
                 Ok(unopened) => {
                     scope.push(unopened.input.name);
                     rest.push(unopened);
@@ -938,7 +963,9 @@ impl HeadsStage {
                     }
                     Err(cause) => {
                         let cells = scope_cells(graph.name, &list, at, None, at_phase);
-                        pre_refused.push((idx, crate::engine_head_notes::leak(g, format_args!("its crate's check scope was not read: {cause}")), cells));
+                        let why = crate::engine_head_notes::leak(g, format_args!("its crate's check scope was not read: {cause}"));
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
+                        pre_refused.push((idx, why, cells));
                     }
                 }
             }
@@ -1051,7 +1078,11 @@ impl HeadsStage {
                 }
                 // `scope_by_need_heads` reads the crate's own names record (ABSENT when its task failed)
                 // and the check scope the graph makes: both cells. Its cause printed, typed.
-                Err(cause) => refuse(task, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), &scope_cells(graph.name, &list, at, None, at_phase), buffer),
+                Err(cause) => {
+                    let why = crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}"));
+                    bstd::error::ignored(cause, Ignore::SaidInRefusal);
+                    refuse(task, why, &scope_cells(graph.name, &list, at, None, at_phase), buffer);
+                }
             }
         }
         // Source text belongs to its outline under either names-read strategy; only member crates
@@ -2424,7 +2455,8 @@ pub(crate) enum HeadAt {
     /// outline entry covers where it stands. A body that needs it is refused by these words
     /// (engine_seeds.rs `StretchHeads::known`), never frozen by the body (rule 3); a read of it
     /// is its crate's names record whole, the reads of the refusal.
-    Unlisted { scope: Name, why: &'static str },
+    /// `why`: the listing's words, or the store's refusal of its record ([`ListingError`]).
+    Unlisted { scope: Name, why: ListingError },
 }
 
 /// Each head of the member crates a task reads, by its item's head name: each crate's listing
@@ -2443,7 +2475,7 @@ pub(crate) struct Owners<'s> {
     listings: &'s Listings,
     /// The crates (by key prefix) asked of so far, sorted by prefix: each one's listing, or the
     /// words its listing was refused with ([`HeadAt::Unlisted`]).
-    filled: Vec<([u8; 8], Result<&'static Listing, &'static str>), Alloc<'static>>,
+    filled: Vec<([u8; 8], Result<&'static Listing, ListingError>), Alloc<'static>>,
 }
 
 impl<'s> Owners<'s> {
@@ -2504,9 +2536,9 @@ impl<'s> Owners<'s> {
         }
         let Some(one) = self.over.records(k).filter(|one| one.key == key) else {
             if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
-                self.filled.insert_shift(at, (prefix, Err(OVER_NOT_RECORDS)));
+                self.filled.insert_shift(at, (prefix, Err(ListingError::Said(OVER_NOT_RECORDS))));
             }
-            return Some(HeadAt::Unlisted { scope, why: OVER_NOT_RECORDS });
+            return Some(HeadAt::Unlisted { scope, why: ListingError::Said(OVER_NOT_RECORDS) });
         };
         // Fast path: if this crate's listing is already cached in `Listings` (e.g. built during
         // `crate_setup`), store it in `self.filled` and place via one binary search instead of
@@ -2733,8 +2765,8 @@ impl Listing {
             // `signature_name`), byte 8 its `INNER` mark.
             Err(_) if id.of.subject.0[8] & blaze_id::ItemKey::INNER != 0 => HeadAt::OfTheBody(scope),
             Err(_) => match self.unlisted.binary_search_by_key(&id.of, |(sig, _)| *sig) {
-                Ok(at) => HeadAt::Unlisted { scope, why: self.unlisted[at].1 },
-                Err(_) => HeadAt::Unlisted { scope, why: NO_HEAD_ROW },
+                Ok(at) => HeadAt::Unlisted { scope, why: ListingError::Said(self.unlisted[at].1) },
+                Err(_) => HeadAt::Unlisted { scope, why: ListingError::Said(NO_HEAD_ROW) },
             },
         }
     }
@@ -2856,8 +2888,8 @@ pub(crate) struct ListingCounts {
     /// Files' parts made from their text ([`file_rows`]), and read from their records.
     pub(crate) parts_made: u32,
     pub(crate) parts_read: u32,
-    /// Records found at their key that did not open (or a store read that failed): each made
-    /// again, counted, and not put over.
+    /// Records found at their key that did not open: each made again, counted, and not put
+    /// over. A store read that failed is no count: it is the listing's error (`ListingError`).
     pub(crate) damaged: u32,
     /// Listings and parts made with no store to read or put (no snapshot was handed, or the
     /// expansion directory gave no key): made, counted, never stored.
@@ -2966,7 +2998,8 @@ struct Held {
     join: bool,
 }
 
-/// What a listing record's key found ([`Listings::stored`]).
+/// What a listing record's key found ([`Listings::stored`]). A read that failed is not here: it
+/// is a [`ListingError`], never a cue to make the listing again (rule 3).
 enum Found {
     /// Its bytes, from the store or made this request, on the request heap.
     Bytes(&'static [u8]),
@@ -2974,8 +3007,48 @@ enum Found {
     Absent,
     /// No store to read: made, not put.
     NoStore,
-    /// The store's read failed: made again, not put over.
-    Fault,
+}
+
+/// Why a crate's listing could not be had ([`Listings::listing`]): plain data (`Copy`), so a
+/// reader's table of listings holds it and a head placed on it carries it ([`HeadAt::Unlisted`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ListingError {
+    /// The listing's own refusal, by its words (the table full, two values under one key, a head
+    /// no row lists, its crate's records not those of the walk).
+    Said(&'static str),
+    /// The store snapshot refused the read of the listing record at `key`: the store's reason,
+    /// mirrored as plain data (front_load.rs `store_refusal`).
+    StoreRead { key: Key, why: blaze_scope::items_record::OpenRefusal },
+    /// The listing record at `key` is a `BZR1` envelope that does not decode.
+    Decode { key: Key, why: crate::store::record_codec::RecordCodecError },
+}
+
+impl ListingError {
+    /// JANK, INTERIM: the words of a heads-stage step whose own error is words (`crate_setup`,
+    /// `heads_of`: `Result<_, &'static str>`, as `OpenScopeRefused::message` is): `Said` as is, a
+    /// store fault said once on `g`. Goes when those steps return a typed error.
+    fn words(self, g: Alloc<'static>) -> &'static str {
+        match self {
+            ListingError::Said(said) => said,
+            ListingError::StoreRead { .. } | ListingError::Decode { .. } => crate::engine_head_notes::leak(g, format_args!("{self}")),
+        }
+    }
+}
+
+impl From<&'static str> for ListingError {
+    fn from(said: &'static str) -> ListingError {
+        ListingError::Said(said)
+    }
+}
+
+impl core::fmt::Display for ListingError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ListingError::Said(said) => f.write_str(said),
+            ListingError::StoreRead { key, why } => write!(f, "the store refused the read of the listing record {key:?}: {why:?} (engine_heads.rs `Listings::stored`)"),
+            ListingError::Decode { key, why } => write!(f, "the listing record {key:?} does not decode: {why} (engine_heads.rs `Listings::stored`)"),
+        }
+    }
 }
 
 impl Listings {
@@ -3020,12 +3093,14 @@ impl Listings {
     }
 
     /// The record at `key`: one this request holds, else the store's (transparently decoding a
-    /// `BZR1` envelope when compressed), copied/decoded onto the request heap.
-    fn stored(&self, key: Key) -> Found {
+    /// `BZR1` envelope when compressed), copied/decoded onto the request heap. Only "not there"
+    /// is [`Found::Absent`]; a read the store refused, or an envelope that does not decode, is the
+    /// error by key and reason (making the listing again over it would be a fallback, rule 3).
+    fn stored(&self, key: Key) -> Result<Found, ListingError> {
         if let Some(HeldVal::Record(held)) = self.held.pin().get(&HeldKey::Record(key)).copied() {
-            return Found::Bytes(held.bytes);
+            return Ok(Found::Bytes(held.bytes));
         }
-        let Some(snapshot) = self.snapshot.as_ref() else { return Found::NoStore };
+        let Some(snapshot) = self.snapshot.as_ref() else { return Ok(Found::NoStore) };
         match snapshot.get(key) {
             Ok(Some(bytes)) => match crate::store::record_codec::decode_if_envelope_in(
                 bytes,
@@ -3035,13 +3110,13 @@ impl Listings {
                 Ok(crate::store::record_codec::Decoded::Borrowed(raw)) => {
                     let mut copy: Vec<u8, Alloc<'static>> = Vec::with_capacity_in(raw.len(), self.heap.alloc());
                     copy.extend_from_slice(raw);
-                    Found::Bytes(copy.leak_static())
+                    Ok(Found::Bytes(copy.leak_static()))
                 }
-                Ok(crate::store::record_codec::Decoded::Owned(decompressed)) => Found::Bytes(decompressed.leak_static()),
-                Err(_) => Found::Fault,
+                Ok(crate::store::record_codec::Decoded::Owned(decompressed)) => Ok(Found::Bytes(decompressed.leak_static())),
+                Err(why) => Err(ListingError::Decode { key, why }),
             },
-            Ok(None) => Found::Absent,
-            Err(_) => Found::Fault,
+            Ok(None) => Ok(Found::Absent),
+            Err(why) => Err(ListingError::StoreRead { key, why: crate::front_load::store_refusal(key, why) }),
         }
     }
 
@@ -3067,7 +3142,7 @@ impl Listings {
     /// Crate `k` of `records`' listing (`key`: its key there; `over`: its records, whose items,
     /// names and expansion directory the walk reads), from the table, from its join record, or
     /// made now; `Err`: why none (rule 3).
-    fn listing<'n>(&self, records: &'n Records<'n>, over: &crate::front_load::CrateRecords<'n>, k: usize, key: blaze_id::CrateItemKey, subjects: &Subjects) -> Result<&'static Listing, &'static str> {
+    fn listing<'n>(&self, records: &'n Records<'n>, over: &crate::front_load::CrateRecords<'n>, k: usize, key: blaze_id::CrateItemKey, subjects: &Subjects) -> Result<&'static Listing, ListingError> {
         self.listing_with_cx(None, records, over, k, key, subjects)
     }
 
@@ -3081,7 +3156,7 @@ impl Listings {
         k: usize,
         key: blaze_id::CrateItemKey,
         subjects: &Subjects,
-    ) -> Result<&'static Listing, &'static str> {
+    ) -> Result<&'static Listing, ListingError> {
         self.asks.fetch_add(1, Ordering::Relaxed);
         let prefix = key.prefix();
         let at = ListingKey { krate: key.0.0, subjects: subjects_digest(subjects, prefix).0 };
@@ -3097,7 +3172,7 @@ impl Listings {
         let lists = self.lists.pin();
         if lists.len() >= MOST_LISTINGS {
             self.full.fetch_add(1, Ordering::Relaxed);
-            return Err(LISTINGS_FULL);
+            return Err(ListingError::Said(LISTINGS_FULL));
         }
         match lists.try_insert(at, made) {
             Ok(_) => Ok(made),
@@ -3110,7 +3185,7 @@ impl Listings {
                     }
                     false => {
                         self.unequal.fetch_add(1, Ordering::Relaxed);
-                        Err(LISTINGS_UNEQUAL)
+                        Err(ListingError::Said(LISTINGS_UNEQUAL))
                     }
                 }
             }
@@ -3128,7 +3203,7 @@ impl Listings {
         k: usize,
         key: blaze_id::CrateItemKey,
         subjects: &Subjects,
-    ) -> Result<&'static Listing, &'static str> {
+    ) -> Result<&'static Listing, ListingError> {
         let g = self.heap.alloc();
         let prefix = key.prefix();
         let edition = NamesSource::edition_of(records, k);
@@ -3167,7 +3242,7 @@ impl Listings {
         // READ FIRST: a join at its key is the listing; no walk, no text.
         let mut put_join = join_key.is_some();
         if let Some(at) = join_key {
-            match self.stored(at) {
+            match self.stored(at)? {
                 Found::Bytes(bytes) => match listing_record::open_join(bytes, listing_record::Check::Store, g) {
                     Ok(joined) => {
                         self.hold(at, bytes, false, true)?;
@@ -3182,10 +3257,6 @@ impl Listings {
                 Found::Absent => {}
                 Found::NoStore => {
                     self.unstored.fetch_add(1, Ordering::Relaxed);
-                    put_join = false;
-                }
-                Found::Fault => {
-                    self.damaged.fetch_add(1, Ordering::Relaxed);
                     put_join = false;
                 }
             }
@@ -3221,7 +3292,11 @@ impl Listings {
                 let part_key = join_key.map(|_| listing_record::part_key(&listing_record::PartKey { krate, file: files[at], heads: &placed, calls: &called }));
                 let slot = file_slots.len();
                 let mut queued_key: Option<Option<Key>> = None;
-                match part_key.map(|at| (at, self.stored(at))) {
+                let stored = match part_key {
+                    Some(at) => Some((at, self.stored(at)?)),
+                    None => None,
+                };
+                match stored {
                     Some((at, Found::Bytes(bytes))) => match listing_record::open_part(bytes, g) {
                         Ok(rows) => {
                             self.hold(at, bytes, false, false)?;
@@ -3240,11 +3315,6 @@ impl Listings {
                     }
                     Some((_, Found::NoStore)) => {
                         self.unstored.fetch_add(1, Ordering::Relaxed);
-                        file_slots.push(None);
-                        queued_key = Some(None);
-                    }
-                    Some((_, Found::Fault)) => {
-                        self.damaged.fetch_add(1, Ordering::Relaxed);
                         file_slots.push(None);
                         queued_key = Some(None);
                     }
@@ -3326,11 +3396,11 @@ impl Listings {
                     }
                 }
                 if scope.join(cx).is_err() || pool_failed {
-                    return Err("parallel file-part listing worker failed (engine_heads.rs `Listings::list_crate`)");
+                    return Err(ListingError::Said("parallel file-part listing worker failed (engine_heads.rs `Listings::list_crate`)"));
                 }
                 for (idx, part) in pending.iter().enumerate() {
                     let Some(bytes) = built_slice.get(idx).and_then(|s| s.get().copied()) else {
-                        return Err("parallel file-part listing missed an encoded part (engine_heads.rs `Listings::list_crate`)");
+                        return Err(ListingError::Said("parallel file-part listing missed an encoded part (engine_heads.rs `Listings::list_crate`)"));
                     };
                     let opened = listing_record::open_part(bytes, g).map_err(|_| LISTING_NOT_OPENED)?;
                     self.parts_made.fetch_add(1, Ordering::Relaxed);
@@ -3377,7 +3447,11 @@ impl Listings {
                 let mut called: Vec<listing_record::PlacedCall, Alloc<'static>> = Vec::with_capacity_in(calls.len(), g);
                 called.extend(calls.iter().map(|(_, one)| *one));
                 let part_key = join_key.map(|_| listing_record::part_key(&listing_record::PartKey { krate, file: files[at], heads: &placed, calls: &called }));
-                let rows = match part_key.map(|at| (at, self.stored(at))) {
+                let stored = match part_key {
+                    Some(at) => Some((at, self.stored(at)?)),
+                    None => None,
+                };
+                let rows = match stored {
                     Some((at, Found::Bytes(bytes))) => match listing_record::open_part(bytes, g) {
                         Ok(rows) => {
                             self.hold(at, bytes, false, false)?;
@@ -3392,10 +3466,6 @@ impl Listings {
                     Some((at, Found::Absent)) => self.make_part(records, k, subject, edition, heads, calls, Some(at))?,
                     Some((_, Found::NoStore)) => {
                         self.unstored.fetch_add(1, Ordering::Relaxed);
-                        self.make_part(records, k, subject, edition, heads, calls, None)?
-                    }
-                    Some((_, Found::Fault)) => {
-                        self.damaged.fetch_add(1, Ordering::Relaxed);
                         self.make_part(records, k, subject, edition, heads, calls, None)?
                     }
                     None => self.make_part(records, k, subject, edition, heads, calls, None)?,
@@ -4052,7 +4122,13 @@ fn member_subjects<'r, 'p, 'h>(
         // A member whose own records cannot be read lists no file here (its heads placed as a
         // dependency's, coarser, never missed); its typed cause is printed by the refusal of
         // that member's own head tasks and bodies.
-        let Ok((_, own_records)) = cache.records_of(read, cx, store, names, list, member, g) else { continue };
+        let own_records = match cache.records_of(read, cx, store, names, list, member, g) {
+            Ok((_, own_records)) => own_records,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::SaidByItsOwnTasks);
+                continue;
+            }
+        };
         let items = ItemsRecord::from_verified(own_records.items_proof, fa);
         let prefix = list.key(member).prefix();
         let root = list.root(member);
@@ -4542,7 +4618,10 @@ impl HeadsStage {
                 Err(cause) => {
                     every_member_read = false;
                     unread_count = unread_count.saturating_add(1);
-                    unread.get_or_insert_with(|| crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                    if unread.is_none() {
+                        unread = Some(crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                    }
+                    bstd::error::ignored(cause, Ignore::CountedAfterFirst);
                     continue;
                 }
             };
@@ -4579,7 +4658,10 @@ impl HeadsStage {
                     Err(cause) => {
                         every_member_read = false;
                         unread_count = unread_count.saturating_add(1);
-                        unread.get_or_insert_with(|| crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                        if unread.is_none() {
+                            unread = Some(crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                        }
+                        bstd::error::ignored(cause, Ignore::CountedAfterFirst);
                         continue;
                     }
                 };
@@ -4604,7 +4686,10 @@ impl HeadsStage {
                     Err(cause) => {
                         every_member_read = false;
                         unread_count = unread_count.saturating_add(1);
-                        unread.get_or_insert_with(|| crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                        if unread.is_none() {
+                            unread = Some(crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                        }
+                        bstd::error::ignored(cause, Ignore::CountedAfterFirst);
                         continue;
                     }
                 };
@@ -4804,7 +4889,15 @@ impl HeadsStage {
             if !dep_members.is_empty() {
                 let mut pending_deps: Vec<([u8; 8], u32, usize), &Frame> = Vec::new_in(frame);
                 for member in dep_members.iter().copied() {
-                    let Ok((_, own_records)) = cache.records_of(read, cx, store, names, &list, member, g) else { continue };
+                    // As in `member_subjects`: a member whose own records cannot be read lists no
+                    // file here; its own head tasks and bodies are refused with the cause by name.
+                    let own_records = match cache.records_of(read, cx, store, names, &list, member, g) {
+                        Ok((_, own_records)) => own_records,
+                        Err(why) => {
+                            bstd::error::ignored(why, Ignore::SaidByItsOwnTasks);
+                            continue;
+                        }
+                    };
                     let items = ItemsRecord::from_verified(own_records.items_proof, fa);
                     let prefix = list.key(member).prefix();
                     let root = list.root(member);
@@ -5601,7 +5694,6 @@ fn crate_setup<'p>(
     let lang_recorder = Recorder::new(RecorderOpts { alloc: fa });
     let index_in = blaze_ladder::front2::index::IndexIn::from_source_in(base.reading_into(&lang_recorder), lang, heap.shared())
         .map_err(|_| "two crates of its scope declare one lang item, so its constants have no index (front2 index.rs `LangTwice`)")?;
-    let index = index_in.borrow();
     // The scope names of the job's crates that are members, sorted: every other crate's names
     // reads are kept at its record's `WHOLE` (engine_heads_once.rs `coarse`).
     let mut members: SVec<'p, Name> = SVec::new_in(at_phase);
@@ -5639,7 +5731,10 @@ fn crate_setup<'p>(
     // every cell's read (engine_heads_once.rs `JobCx::pointer_reads`); the lang rows they take are
     // `lang_reads`', which every cell then reads too.
     let pointer_recorder = Recorder::new(RecorderOpts { alloc: fa });
-    let pointers = blaze_ladder::front2::receiver::Pointers::find(&index, blaze_ladder::resolve::Paths { names: base.reading_into(&pointer_recorder) });
+    // The borrowed view is a temporary of this statement: an `Index<'n>`'s drop glue reaches
+    // its `Alloc<'n>` (front2 index.rs IndexOwned; Vec's `Drop` takes no `#[may_dangle]`
+    // allocator), so a view kept in scope where `index_in` moves into the setup is E0505.
+    let pointers = blaze_ladder::front2::receiver::Pointers::find(&index_in.borrow(), blaze_ladder::resolve::Paths { names: base.reading_into(&pointer_recorder) });
     let mut pointer_reads: SVec<'p, CellId> = SVec::with_capacity_in(lang_reads.len(), at_phase);
     pointer_reads.extend_from_slice(&lang_reads);
     for one in pointer_recorder.finish().map_err(|_| "finding its receiver pointer types read more names cells than the recorder holds (front2 tables/recorder.rs)")?.iter() {
@@ -5653,7 +5748,7 @@ fn crate_setup<'p>(
         return Err(NOT_OWN_FIRST);
     }
     let over = (job.own.records.key == crate_key).then_some(&job.own.records).ok_or("its crate is not the first of the crates its records were opened over (run_names.rs `names_records`)")?;
-    let listing = listings.listing_with_cx(Some(cx), records, over, 0, crate_key, subjects)?;
+    let listing = listings.listing_with_cx(Some(cx), records, over, 0, crate_key, subjects).map_err(|why| why.words(heap.alloc()))?;
     if let Some((_, why)) = opened.load.refused() {
         return Err(why);
     }
@@ -6039,7 +6134,11 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                             }
                             // The crate's listing: the setup's, or under the plant one made for this task alone
                             // (the control of engine_owners_once_tests.rs).
-                            let listing = if env.plant == ListingsPlant::PerAsk { env.listings.listing(records, over, 0, crate_key, env.subjects)? } else { listing };
+                            let listing = if env.plant == ListingsPlant::PerAsk {
+                                env.listings.listing(records, over, 0, crate_key, env.subjects).map_err(|why| why.words(g))?
+                            } else {
+                                listing
+                            };
                             let mine = listing.of_entry(name);
                             // Shown on the board by the one unit that shows it, labelled by its entry's name.
                             let entry_name = mine.first().map(|one| one.label.entry_name).filter(|s| !s.is_empty());

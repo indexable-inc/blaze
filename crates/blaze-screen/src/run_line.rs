@@ -12,20 +12,16 @@
 //!
 //! [`RunStatus`] is the line's sans-IO core: it takes the events and the injected clock's
 //! milliseconds and answers with the frame to write now ([`StatusFrame`]: the line drawn, or
-//! erased) and the time it may next have one ([`RunStatus::next_ms`]). It is not [`Screen`]:
-//! `Screen` draws a region of rows below the scrollback, each ending in a line feed, and erases
-//! it by moving the cursor up over them, which assumes the cursor sits where the region ended.
-//! Once a program runs, the cursor is the program's: it may have left it in the middle of a
-//! line, and the line feed would move its text. The run's line is drawn at the cursor with the
-//! cursor saved and restored and autowrap off ([`crate::encode_status`]), and erased in place,
-//! so nothing the program wrote moves and no partial line is left.
-//!
-//! [`Screen`]: crate::Screen
+//! erased) and the time it may next have one ([`RunStatus::next_ms`]). Once a program runs, the
+//! cursor is the program's: it may have left it in the middle of a line, and a line feed would
+//! move its text. So the line is drawn at the cursor with the cursor saved and restored and
+//! autowrap off ([`crate::encode_status`]), and erased in place, so nothing the program wrote
+//! moves and no partial line is left.
 
 use core::fmt;
 
-use crate::event::Command;
-use crate::screen::Caps;
+use crate::caps::Caps;
+use crate::command::Command;
 
 /// Nothing is drawn before the work has gone on this long: a fast command (< 150 ms,
 /// such as warm `blaze check` or warm `blaze run hello-world`) prints nothing at all,
@@ -1139,7 +1135,7 @@ mod tests {
             line.see(61_000, Step::Resolving { path: Some(long) });
             for terminal in [&Terminal::PIPE, &colour] {
                 let text = shown(line.line(), terminal);
-                let width = crate::text::width(text.as_str());
+                let width = blaze_unicode::str_width(text.as_str());
                 assert!(width < usize::from(cols).max(1), "{cols} columns: {width} wide: {:?}", text.as_str());
             }
         }
@@ -1368,7 +1364,7 @@ mod tests {
             for terminal in [&Terminal::PIPE, &colour] {
                 let (rows, count) = shown_block(block, terminal);
                 for row in rows.iter().take(count) {
-                    let w = crate::text::width(row.as_str());
+                    let w = blaze_unicode::str_width(row.as_str());
                     assert!(w < usize::from(cols).max(1), "{cols} cols: row width {w} for {:?}", row.as_str());
                 }
             }

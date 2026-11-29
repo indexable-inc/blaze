@@ -100,7 +100,7 @@ impl Side {
         let mut side = Side { bytes: Vec::new(), keys: Vec::new(), tables: Vec::new(), with_items: Vec::new(), items: Vec::new() };
         for (i, s) in solved.iter().enumerate() {
             assert!(s.names.notes.is_empty(), "crate {i}: notes {:?}", s.names.notes);
-            let bytes = aligned(&encode(s.names, g).unwrap_or_else(|e| panic!("encode: {e:?}")), bump);
+            let bytes = aligned(&encode(blaze_own::Arena::of(bump), s.names).unwrap_or_else(|e| panic!("encode: {e:?}")), bump);
             let record = side.record_of(bytes);
             side.tables.push(table(&record, None, &[], g).unwrap_or_else(|e| panic!("crate {i}'s cell table: {e:?}")).to_vec());
             let items_bytes = aligned(&items_encode(s.names, g).unwrap_or_else(|e| panic!("items encode: {e:?}")), bump);
@@ -469,7 +469,7 @@ fn foreign_side(texts: &'static Texts) -> (&'static [u8], &'static [u8]) {
     let (solved, _) = resolve_by_records(&inputs, Sysroot::default(), texts, &Serial, &Ready::serial(WAIT), bump).unwrap_or_else(|e| panic!("solve: {e:?}"));
     let s = &solved[0];
     assert!(s.names.notes.is_empty(), "notes {:?}", s.names.notes);
-    let names = aligned(&encode(s.names, g).unwrap_or_else(|e| panic!("encode: {e:?}")), bump);
+    let names = aligned(&encode(blaze_own::Arena::of(bump), s.names).unwrap_or_else(|e| panic!("encode: {e:?}")), bump);
     let items = aligned(&items_encode(s.names, g).unwrap_or_else(|e| panic!("items encode: {e:?}")), bump);
     (names, items)
 }
@@ -684,7 +684,7 @@ fn extensions_and_cfg_atoms_cells_stand_on_private_fn_and_move_on_own_change() {
         let solved = super::items_record::solve_one(src, None);
         let bump = super::SyncFrame::leaked();
         let g = bump.alloc();
-        let names_bytes = aligned(&encode(solved, g).expect("encode names"), bump);
+        let names_bytes = aligned(&encode(blaze_own::Arena::of(bump), solved).expect("encode names"), bump);
         let items_bytes = aligned(&items_encode(solved, g).expect("encode items"), bump);
         let wholes = [(Section::Items, items_bytes)];
         let tbl = crate::names_cells::crate_table(solved, names_bytes, items_bytes, &wholes, bump).expect("crate_table");
@@ -727,7 +727,7 @@ fn exports_cell_is_absent_without_exports_and_moves_only_on_exported_fns() {
         let solved = super::items_record::solve_one(src, None);
         let bump = super::SyncFrame::leaked();
         let g = bump.alloc();
-        let names_bytes = aligned(&encode(solved, g).expect("encode names"), bump);
+        let names_bytes = aligned(&encode(blaze_own::Arena::of(bump), solved).expect("encode names"), bump);
         let items_bytes = aligned(&items_encode(solved, g).expect("encode items"), bump);
         let wholes = [(Section::Items, items_bytes)];
         let tbl = crate::names_cells::crate_table(solved, names_bytes, items_bytes, &wholes, bump).expect("crate_table");

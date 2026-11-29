@@ -369,6 +369,7 @@ mod front2_locals {
     mod closure_uncaptured_place_run;
     mod deep_interior_stall;
     mod deref_dyn_run;
+    mod drop_count_shapes_run;
     mod local_inner_hygiene;
     mod or_pat_whole_local_move;
     mod scope_end_adjusted_run;

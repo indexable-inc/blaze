@@ -55,6 +55,9 @@ blaze-id = { workspace = true, optional = true }
 blaze-record.workspace = true
 # The module record's key, as the bootstrap builder computes it.
 blaze-sha256.workspace = true
+# Digests and keys as file names and text (records, the file area, shelf folders). Already below
+# blaze-std; no new crate is built.
+blaze-hex.workspace = true
 # A compiler probe's answer is read into a frame (spawn_route.rs `spawn_probe`).
 blaze-mem.workspace = true
 # The bridge's byte cursor (`wire.rs`).
@@ -86,6 +89,8 @@ blaze-lex.workspace = true
 blaze-file-items.workspace = true
 # The simulation tests' tapes and planted-bug controls.
 blaze-sim.workspace = true
+# tests.rs and script_tests.rs: the hand-built wasm modules' LEB128, by its one home.
+blaze-leb128.workspace = true
 # `native_unit`'s test builds a unit graph by hand: a unit's edition.
 edition.workspace = true
 # `tempo_scripts`: the graph of a workspace (blaze-unit-graph, a dependency, over the lock

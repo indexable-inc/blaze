@@ -23,8 +23,8 @@
 //!   and scanlines.
 
 use alloc::sync::Arc;
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     fmt,
     mem::size_of,
     ops::Range,

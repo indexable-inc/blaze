@@ -6,19 +6,22 @@
 //! from a native process. The host asks because it is the native process the kernel already talks to (location.rs).
 //!
 //! One search a request, on the UI thread (MapKit calls its completion handler on the main queue). The search object is
-//! kept until its handler ran; MapKit always calls it, with places or an error (its own network timeout). The kernel
-//! bounds its wait (cdp.ts `HOST_MS`). MapKit is called by name through the Objective-C runtime, as location.rs calls
-//! Core Location.
-use crate::host;
+//! kept in the host's `searches` field (it was a thread-local) until its handler ran; MapKit always calls it, with
+//! places or an error (its own network timeout). The kernel bounds its wait (cdp.ts `HOST_MS`). MapKit is called by
+//! name through the Objective-C runtime, as location.rs calls Core Location.
+//!
+//! [`KernelUp::Places`]: harness_proto::browser::KernelUp::Places
+use blaze_own::Vec;
+use blaze_text::{Put, Show, Writes};
 use block2::RcBlock;
 use harness_proto::browser::{KernelDown, Place};
 use objc2::encode::{Encode, Encoding};
+use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::msg_send;
 use objc2_foundation::NSString;
-use std::cell::RefCell;
-use std::collections::HashMap;
+
+use crate::host::{self, Al, Host, Text};
 
 #[link(name = "MapKit", kind = "framework")]
 unsafe extern "C" {}
@@ -67,44 +70,90 @@ const DEGREE_M: f64 = 111_320.0;
 /// The most places one answer carries.
 pub const MAX_PLACES: usize = 50;
 
-thread_local! {
-    /// The searches under way, by (connection, request): MapKit does not keep a search alive itself.
-    static SEARCHES: RefCell<HashMap<(u64, u64), Retained<AnyObject>>> = RefCell::new(HashMap::new());
+/// Why a search was refused or failed.
+enum Refusal<'q> {
+    EmptyQuery,
+    NoPlace { latitude: f64, longitude: f64, radius_m: f64 },
+    NoMapKit,
+    NeitherNor,
+    Failed { query: &'q str, why: Why<'q> },
 }
 
-fn refuse(conn: u64, req: u64, why: &str) {
-    host::answer(conn, &KernelDown::Error { req: Some(req), error: format!("places: {why}") });
+enum Why<'d> {
+    Network,
+    Throttled,
+    TimedOut,
+    Offline,
+    Other { domain: &'d str, code: isize },
+}
+
+impl Show for Refusal<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::EmptyQuery => out.str("the query is empty"),
+            Self::NoPlace { latitude, longitude, radius_m } => {
+                out.str("near ").float(*latitude).str(", ").float(*longitude).str(" within ").float(*radius_m).str(" m is no place on Earth")
+            }
+            Self::NoMapKit => out.str("MapKit's MKLocalSearch is not loaded"),
+            Self::NeitherNor => out.str("Apple Maps' search gave neither places nor an error"),
+            Self::Failed { query, why } => {
+                let out = out.str("Apple Maps' search for ").json_str(query).str(" failed: ");
+                match why {
+                    Why::Network => out.str("a network failure"),
+                    Why::Throttled => out.str("Apple's servers are throttling this Mac's searches (wait a little)"),
+                    Why::TimedOut => out.str("the request to Apple's servers timed out (a slow network)"),
+                    Why::Offline => out.str("this Mac is offline"),
+                    Why::Other { domain, code } => out.str(domain).str(" error ").int(*code),
+                }
+            }
+        };
+    }
+}
+
+fn refuse(h: &Host, conn: u64, req: u64, why: &Refusal<'_>) {
+    let error = blaze_text::text_in(h.alloc(), |out| out.str("places: ").show(why));
+    h.to_conn(conn, &KernelDown::Error { req: Some(req), error });
+}
+
+fn refuse_now(conn: u64, req: u64, why: &Refusal<'_>) {
+    host::with("refusing a places request", |h| refuse(h, conn, req, why));
 }
 
 /// An `NSString` property of `obj` as text; empty when it has none.
 ///
 /// # Safety
 /// `obj` is a live object whose `sel` getter returns an NSString or nil.
-unsafe fn text(obj: &AnyObject, sel: objc2::runtime::Sel) -> String {
+unsafe fn text(obj: &AnyObject, sel: objc2::runtime::Sel, alloc: Al) -> Text {
     // A getter this object does not have is no text, never an exception: an unrecognised selector would end the host.
     // SAFETY: -respondsToSelector: on a live object.
     let has: bool = unsafe { msg_send![obj, respondsToSelector: sel] };
     if !has {
         eprintln!("harness-browser: places: {:?} has no -{}", obj.class().name(), sel.name().to_string_lossy());
-        return String::new();
+        return Text::new_in(alloc);
     }
     // SAFETY: the caller's contract.
     let s: Option<Retained<NSString>> = unsafe { msg_send![obj, performSelector: sel] };
-    s.map(|s| s.to_string()).unwrap_or_default()
+    let mut out = Text::new_in(alloc);
+    if let Some(s) = s {
+        // Foundation's own UTF-8 view of the string (no std String in between).
+        out.push_str(&s.to_string());
+    }
+    out
 }
 
 /// The kernel's request `req` on connection `conn`: the places Apple Maps finds for `query` within `radius_m` of the
 /// point, at most `limit` (and [`MAX_PLACES`]), as Maps ranks them.
 pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, radius_m: f64, limit: u32) {
     if query.trim().is_empty() {
-        return refuse(conn, req, "the query is empty");
+        return refuse_now(conn, req, &Refusal::EmptyQuery);
     }
     if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) || !(radius_m > 0.0) {
-        return refuse(conn, req, &format!("near {latitude}, {longitude} within {radius_m} m is no place on Earth"));
+        return refuse_now(conn, req, &Refusal::NoPlace { latitude, longitude, radius_m });
     }
     let (Some(request_cls), Some(search_cls)) = (AnyClass::get(c"MKLocalSearchRequest"), AnyClass::get(c"MKLocalSearch")) else {
-        return refuse(conn, req, "MapKit's MKLocalSearch is not loaded");
+        return refuse_now(conn, req, &Refusal::NoMapKit);
     };
+    let Some(alloc) = host::with("taking the host's allocator", |h| h.alloc()) else { return };
     let span = Span { latitude: 2.0 * radius_m / DEGREE_M, longitude: 2.0 * radius_m / (DEGREE_M * latitude.to_radians().cos().max(0.01)) };
     let region = Region { center: Coordinate { latitude, longitude }, span };
     // SAFETY: +new, the request's setters (an NSString, an MKCoordinateRegion by value), and MKLocalSearch's
@@ -113,40 +162,45 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
         let r: Retained<AnyObject> = msg_send![request_cls, new];
         let _: () = msg_send![&*r, setNaturalLanguageQuery: &*NSString::from_str(query)];
         let _: () = msg_send![&*r, setRegion: region];
-        let alloc: objc2::rc::Allocated<AnyObject> = msg_send![search_cls, alloc];
-        msg_send![alloc, initWithRequest: &*r]
+        let objc_alloc: objc2::rc::Allocated<AnyObject> = msg_send![search_cls, alloc];
+        msg_send![objc_alloc, initWithRequest: &*r]
     };
-    SEARCHES.with_borrow_mut(|s| s.insert((conn, req), search.clone()));
+    // An Objective-C object: `clone` retains it for the host's table.
+    let kept = search.clone();
+    host::with("keeping a places search", move |h| h.searches.insert((conn, req), kept));
     let limit = (limit as usize).clamp(1, MAX_PLACES);
-    let query = query.to_owned();
+    let query = Text::from_str_in(query, alloc);
     let done = RcBlock::new(move |response: *mut AnyObject, error: *mut AnyObject| {
-        SEARCHES.with_borrow_mut(|s| s.remove(&(conn, req)));
+        // The search object is released outside the host's borrow.
+        let finished = host::with("ending a places search", |h| h.searches.remove(&(conn, req)));
+        drop(finished);
         if response.is_null() {
             if error.is_null() {
-                return refuse(conn, req, "Apple Maps' search gave neither places nor an error");
+                return refuse_now(conn, req, &Refusal::NeitherNor);
             }
             // SAFETY: an NSError when there is no response (the handler's contract): -code is an NSInteger, -domain an
             // NSString.
-            let (code, domain): (isize, String) = unsafe { (msg_send![&*error, code], text(&*error, objc2::sel!(domain))) };
+            let (code, domain): (isize, Text) = unsafe { (msg_send![&*error, code], text(&*error, objc2::sel!(domain), alloc)) };
             // MKErrorPlacemarkNotFound (4): nothing matched, which is an answer, not a failure.
-            if domain == "MKErrorDomain" && code == 4 {
-                return host::answer(conn, &KernelDown::Places { req, places: Vec::new() });
+            if domain.as_str() == "MKErrorDomain" && code == 4 {
+                host::with("answering a places request", |h| h.to_conn(conn, &KernelDown::Places { req, places: Vec::new_in(alloc) }));
+                return;
             }
             let why = match (domain.as_str(), code) {
-                ("MKErrorDomain", 2) => "a network failure".to_owned(),
-                ("MKErrorDomain", 3) => "Apple's servers are throttling this Mac's searches (wait a little)".to_owned(),
-                ("NSURLErrorDomain", -1001) => "the request to Apple's servers timed out (a slow network)".to_owned(),
-                ("NSURLErrorDomain", -1009) => "this Mac is offline".to_owned(),
-                _ => format!("{domain} error {code}"),
+                ("MKErrorDomain", 2) => Why::Network,
+                ("MKErrorDomain", 3) => Why::Throttled,
+                ("NSURLErrorDomain", -1001) => Why::TimedOut,
+                ("NSURLErrorDomain", -1009) => Why::Offline,
+                (domain, code) => Why::Other { domain, code },
             };
-            return refuse(conn, req, &format!("Apple Maps' search for {query:?} failed: {why}"));
+            return refuse_now(conn, req, &Refusal::Failed { query: query.as_str(), why });
         }
         // SAFETY: an MKLocalSearchResponse; mapItems is an NSArray of MKMapItem, whose getters return NSStrings, an
         // NSURL and an MKPlacemark (each possibly nil), and the placemark's coordinate a struct of two doubles.
         let places = unsafe {
             let items: Retained<AnyObject> = msg_send![&*response, mapItems];
             let n: usize = msg_send![&*items, count];
-            let mut out = Vec::with_capacity(n.min(limit)); // alloc: one answer's places
+            let mut out = Vec::with_capacity_in(n.min(limit), alloc);
             for i in 0..n.min(limit) {
                 let item: Retained<AnyObject> = msg_send![&*items, objectAtIndex: i];
                 let mark: Option<Retained<AnyObject>> = msg_send![&*item, placemark];
@@ -156,22 +210,23 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
                 // MKMapItem.identifier (macOS 15): an MKMapItemIdentifier, or nil; its identifierString is the id's text
                 // (Swift's rawValue; Objective-C has no selector of that name).
                 let ident: Option<Retained<AnyObject>> = msg_send![&*item, identifier];
+                let category = text(&item, objc2::sel!(pointOfInterestCategory), alloc);
                 out.push(Place {
-                    id: ident.map(|i| text(&i, objc2::sel!(identifierString))).unwrap_or_default(),
-                    name: text(&item, objc2::sel!(name)),
+                    id: ident.map_or_else(|| Text::new_in(alloc), |i| text(&i, objc2::sel!(identifierString), alloc)),
+                    name: text(&item, objc2::sel!(name), alloc),
                     latitude: at.latitude,
                     longitude: at.longitude,
-                    address: text(&mark, objc2::sel!(title)),
-                    phone: text(&item, objc2::sel!(phoneNumber)),
-                    url: url.map(|u| text(&u, objc2::sel!(absoluteString))).unwrap_or_default(),
-                    category: text(&item, objc2::sel!(pointOfInterestCategory)).trim_start_matches("MKPOICategory").to_owned(),
+                    address: text(&mark, objc2::sel!(title), alloc),
+                    phone: text(&item, objc2::sel!(phoneNumber), alloc),
+                    url: url.map_or_else(|| Text::new_in(alloc), |u| text(&u, objc2::sel!(absoluteString), alloc)),
+                    category: Text::from_str_in(category.as_str().trim_start_matches("MKPOICategory"), alloc),
                 });
             }
             out
         };
-        host::answer(conn, &KernelDown::Places { req, places });
+        host::with("answering a places request", |h| h.to_conn(conn, &KernelDown::Places { req, places }));
     });
     // SAFETY: -startWithCompletionHandler: with a block of (MKLocalSearchResponse*, NSError*), called once on the main
-    // queue; the search is kept in SEARCHES until then.
+    // queue; the search is kept in the host's searches until then.
     let _: () = unsafe { msg_send![&*search, startWithCompletionHandler: &*done] };
 }

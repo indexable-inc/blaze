@@ -66,14 +66,28 @@ use blaze_build::data::DataRecord;
 use blaze_build::layout::{ClosureFacts, IntRepr, LayoutFacts, Missing, ReprAttrs, ValidRange};
 use blaze_build::coroutine_state::{LaidState, StateName};
 use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, StateNiche, StateShape, StaticItem};
-use blaze_ids::{ContentId, Hasher};
+use blaze_ids::key::{Field, KeyPart, KeyWriter, PartWriter, Read, Refusal, RefusalTag, Seq, kinds};
+use blaze_ids::{ContentId, Domain, Hasher};
 use blaze_own::{AVec, Alloc};
-use blaze_typeck::{Adt, ExprId, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, PTys, PatId, PortableTys};
+use blaze_typeck::{Adt, ExprId, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, PTys, PatId, PortableTys, ResolveError};
 
 use crate::code_records::EntryView;
 use crate::symbols::{SymbolError, decode_instance, encode_instance};
 
-const ANSWER_DOMAIN: &str = "blaze-ladder code entry read answer 1";
+/// Every answer's digest: the question's kind ([`KIND`]) and the answer ([`VALUE`]), written by
+/// `blaze_ids::key` (docs/v2/plan/design/key-parts.md), so a refusal, "none" and a value are
+/// three parts that never meet. Version 2: version 1 fed hand-made parts (a refused question's
+/// `b"refused"` beside `None`'s discriminant), whose bytes these are not. No stored answer of
+/// version 1 is ever compared with one of version 2: a read list lives only in a code entry,
+/// found by its code key, and that key holds `ProducerId<CodeBuilder>`, the digest of the
+/// sources of blaze-ladder and every crate it is built of (blaze-cli build.rs,
+/// `CODE_BUILDER_SOURCE`), which this file and blaze-ids are; the version moves anyway, so the
+/// claim does not rest on that table alone.
+static ANSWER: Domain = Domain::new("blaze-ladder code entry read answer 2");
+/// An answer's first field: its question's kind.
+const KIND: Field = Field::new(1);
+/// An answer's second field: the answer.
+const VALUE: Field = Field::new(2);
 
 /// The most nodes one type in an answer may have.
 pub const TERM_NODES: usize = 1 << 16;
@@ -260,27 +274,33 @@ struct Asked {
 }
 
 /// Flat reusable backing buffers for [`ReadLog`]: cleared without freeing capacity between
-/// functions so steady-state logging makes zero `Global` heap allocations.
-struct LogBuf {
-    asked: Vec<Asked, Global>,
-    args: Vec<PTy, Global>,
+/// functions so steady-state logging makes no allocation; both in the log's allocator.
+struct LogBuf<'a> {
+    asked: Vec<Asked, Alloc<'a>>,
+    args: Vec<PTy, Alloc<'a>>,
 }
 
-/// The questions one build asked ([`Recorded`]), in the order asked.
-pub struct ReadLog {
-    buf: RefCell<LogBuf>,
+/// The questions one build asked ([`Recorded`]), in the order asked. `'a` is its allocator's:
+/// `'static` for a log kept across builds (the record walk's, the maker's, a coroutine's
+/// stashed parts), a verify's scratch for the log [`verify_today`] asks through.
+pub struct ReadLog<'a> {
+    buf: RefCell<LogBuf<'a>>,
     /// The first question whose answer could not be digested: the build's read list is then
     /// refused ([`ReadLog::seal`]), never made short.
     stopped: Cell<Option<ReadsError>>,
     plant: ReadPlant,
+    /// The log's allocator: its buffers', and the node stack of each answer it digests
+    /// ([`term`]).
+    alloc: Alloc<'a>,
 }
 
-impl ReadLog {
-    pub fn new(plant: ReadPlant) -> ReadLog {
+impl<'a> ReadLog<'a> {
+    pub fn new(plant: ReadPlant, alloc: Alloc<'a>) -> ReadLog<'a> {
         ReadLog {
-            buf: RefCell::new(LogBuf { asked: Vec::new_in(Global), args: Vec::new_in(Global) }),
+            buf: RefCell::new(LogBuf { asked: Vec::new_in(alloc), args: Vec::new_in(alloc) }),
             stopped: Cell::new(None),
             plant,
+            alloc,
         }
     }
 
@@ -330,39 +350,42 @@ impl ReadLog {
         buf.asked.push(Asked { kind, item, extra, args_start, args_len, answer });
     }
 
-    /// The instance call `called` runs, as the front end's `resolve` answered it (`None`: it
-    /// refused), its instance names made from `ground`.
-    pub fn ask_resolve(&self, called: Instance, resolved: Option<(ItemKey, List)>, ground: PTys<'_>, scratch: Alloc<'_>) {
+    /// The instance call `called` runs, as the front end's `resolve` answered it, its instance
+    /// names made from `ground`. Each answer has its own digest (rule 21, [`resolve_answer`]):
+    /// an instance ([`Read::Have`] of its name); "no impl holds" ([`Read::Absent`]: `NoImpl`, an
+    /// answer the build acts on, the language's `Clone` shims); each other refusal by its kind
+    /// ([`Read::Refused`]), never digested as "no impl"; and a question the world has no answer
+    /// to yet (`Missing`) is a need ([`ReadsError::Unmade`]), no digest at all.
+    pub fn ask_resolve(&self, called: Instance, resolved: Result<(ItemKey, List), ResolveError>, ground: PTys<'_>, scratch: Alloc<'_>) {
         let kind = ReadKind::Resolve;
         let args = match ground.list(called.args) {
             Ok(it) => it,
             Err(_) => return self.stop(ReadsError::Malformed { kind, item: called.item }),
         };
-        let mut h = Hasher::new(ANSWER_DOMAIN);
-        match resolved {
-            None => {
-                h.part(&[0]);
-            }
-            Some((item, list)) => {
+        let answer = match resolved {
+            Ok((item, list)) => {
                 let mut name: AVec<'_, u8> = blaze_own::Vec::new_in(scratch);
                 if let Err(why) = encode_instance(item, list, ground, scratch, &mut name) {
                     return self.stop(ReadsError::Symbol { kind, item, why });
                 }
-                h.part(&[1]).part(&name);
+                Ok(resolve_answer(Read::Have(name.as_slice())))
             }
-        }
-        self.ask(kind, called.item, 0, args, Ok(h.finish()));
+            Err(ResolveError::Missing(_)) => Err(Stop::Unmade(called.item)),
+            Err(ResolveError::NoImpl { .. }) => Ok(resolve_answer(Read::Absent)),
+            Err(why) => Ok(resolve_answer(Read::Refused(Refused::of_resolve(&why)))),
+        };
+        self.ask(kind, called.item, 0, args, answer);
     }
 
     /// Static `item`'s C symbol as the front end answered it (`None`: no `extern` block
     /// declares it, so it has a record of its own).
     pub fn ask_foreign_static(&self, item: ItemKey, c_name: Option<&str>) {
-        self.ask(ReadKind::ForeignStatic, item, 0, &[], Ok(symbol_answer(c_name)));
+        self.ask(ReadKind::ForeignStatic, item, 0, &[], Ok(answer(ReadKind::ForeignStatic, &c_name)));
     }
 
     /// Callee `item`'s C symbol as its row answered it (`None`: it is no `extern` block's fn).
     pub fn ask_foreign_fn(&self, item: ItemKey, symbol: Option<&str>) {
-        self.ask(ReadKind::ForeignFn, item, 0, &[], Ok(symbol_answer(symbol)));
+        self.ask(ReadKind::ForeignFn, item, 0, &[], Ok(answer(ReadKind::ForeignFn, &symbol)));
     }
 
     /// Coroutine `ordinal` of `owner` at `args` laid out in full as `laid` digests it
@@ -374,23 +397,14 @@ impl ReadLog {
     /// Canonicalized generic callee `item`'s trivia-free body text & resolved signature digest
     /// (`front2::poly_canon::poly_body_text_digest`, [`ReadKind::PolyBodyText`]).
     pub fn ask_poly_body_text(&self, item: ItemKey, digest: Option<ContentId>) {
-        let mut h = Hasher::new(ANSWER_DOMAIN);
-        match digest {
-            None => {
-                h.part(&[0]);
-            }
-            Some(id) => {
-                h.part(&[1]).id(&id);
-            }
-        }
-        self.ask(ReadKind::PolyBodyText, item, 0, &[], Ok(h.finish()));
+        self.ask(ReadKind::PolyBodyText, item, 0, &[], Ok(answer(ReadKind::PolyBodyText, &digest)));
     }
 
     /// Every question `other` logged, logged here as asked (this log's plant applies), and
     /// its stop if it stopped: a coroutine's build is logged apart (run/lay_states.rs
     /// `build_laid`, once for its three functions), and each part's make takes its rows into
     /// its own read list.
-    pub fn absorb(&self, other: &ReadLog) {
+    pub fn absorb(&self, other: &ReadLog<'_>) {
         if let Some(error) = other.stopped.get() {
             self.stop(error);
         }
@@ -417,14 +431,15 @@ impl ReadLog {
     /// The build's read list: each question named for good (its arguments interned in
     /// `ground` and named by `encode_instance`), sorted by its bytes, each once. A question
     /// asked twice with two answers is refused, as is a log that stopped.
-    pub fn seal<'a>(&self, ground: &mut PortableTys<'_>, scratch: Alloc<'a>) -> Result<ReadList<'a>, ReadsError> {
+    /// `'s` is the list's allocator's, apart from the log's own `'a`.
+    pub fn seal<'s>(&self, ground: &mut PortableTys<'_>, scratch: Alloc<'s>) -> Result<ReadList<'s>, ReadsError> {
         if let Some(error) = self.stopped.get() {
             return Err(error);
         }
         let buf = self.buf.borrow();
-        let mut bytes: AVec<'a, u8> = blaze_own::Vec::new_in(scratch);
-        let mut rows: AVec<'a, (u32, u32, ContentId, ReadKind, ItemKey)> = blaze_own::Vec::with_capacity_in(buf.asked.len(), scratch);
-        let mut name: AVec<'a, u8> = blaze_own::Vec::new_in(scratch);
+        let mut bytes: AVec<'s, u8> = blaze_own::Vec::new_in(scratch);
+        let mut rows: AVec<'s, (u32, u32, ContentId, ReadKind, ItemKey)> = blaze_own::Vec::with_capacity_in(buf.asked.len(), scratch);
+        let mut name: AVec<'s, u8> = blaze_own::Vec::new_in(scratch);
         for a in buf.asked.iter() {
             let start = a.args_start as usize;
             let end = start + a.args_len as usize;
@@ -443,7 +458,7 @@ impl ReadLog {
             let by = &bytes[y.0 as usize..y.0 as usize + y.1 as usize];
             bx.cmp(by)
         });
-        let mut out: AVec<'a, (u32, u32, ContentId)> = blaze_own::Vec::with_capacity_in(rows.len(), scratch);
+        let mut out: AVec<'s, (u32, u32, ContentId)> = blaze_own::Vec::with_capacity_in(rows.len(), scratch);
         for &(q_start, q_len, answer, kind, item) in rows.iter() {
             let q = &bytes[q_start as usize..q_start as usize + q_len as usize];
             match out.last() {
@@ -547,17 +562,39 @@ impl core::hash::Hasher for Fed<'_> {
 }
 
 /// `list`'s children pushed so the first is popped first; its length.
-fn kids(stack: &mut Vec<PTy, Global>, types: PTys<'_>, list: List) -> Result<u32, Stop> {
+fn kids(stack: &mut Vec<PTy, Alloc<'_>>, types: PTys<'_>, list: List) -> Result<u32, Stop> {
     let all = types.list(list).map_err(|_| Stop::Malformed)?;
     stack.extend(all.iter().rev().copied());
     Ok(all.len() as u32)
 }
 
-/// Type `t` of `types` into `h` by its structure, pre-order: each node's tag, its scalars and
+/// Where [`term`] writes a type's nodes: a key's [`PartWriter`] (a read answer), or a raw
+/// [`Hasher`] for front2/program.rs's object-trait shape (domain "blaze-ladder front2 object
+/// trait 4"), whose bytes stay what they were until that writer moves to `blaze_ids::key`.
+pub(crate) trait TermOut {
+    /// One node's tag and scalars.
+    fn node(&mut self, value: impl Hash);
+}
+
+impl TermOut for Hasher {
+    fn node(&mut self, value: impl Hash) {
+        value.hash(&mut Fed(self));
+    }
+}
+
+impl TermOut for PartWriter<'_> {
+    fn node(&mut self, value: impl Hash) {
+        value.hash(&mut Parts(self));
+    }
+}
+
+/// Type `t` of `types` into `out` by its structure, pre-order: each node's tag, its scalars and
 /// its lists' lengths, then its children. No handle of the table is written, so one type in
-/// two tables (or two runs) digests the same; at most [`TERM_NODES`] nodes.
-pub(crate) fn term(h: &mut Hasher, t: PTy, types: PTys<'_>) -> Result<(), Stop> {
-    let mut stack: Vec<PTy, Global> = Vec::new_in(Global);
+/// two tables (or two runs) digests the same; at most [`TERM_NODES`] nodes. Each node's tag
+/// fixes its scalars and its children's count, so the nodes of a type are one self-delimiting
+/// value. `scratch` holds the walk's node stack.
+pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: Alloc<'_>) -> Result<(), Stop> {
+    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
     stack.push(t);
     let mut seen = 0usize;
     while let Some(t) = stack.pop() {
@@ -566,178 +603,352 @@ pub(crate) fn term(h: &mut Hasher, t: PTy, types: PTys<'_>) -> Result<(), Stop> 
             return Err(Stop::TooLarge);
         }
         let node = types.node(t).map_err(|_| Stop::Malformed)?;
-        let f = &mut Fed(h);
         match node {
-            PNode::Bool => 0u8.hash(f),
-            PNode::Char => 1u8.hash(f),
-            PNode::Int(it) => (2u8, it).hash(f),
-            PNode::Uint(it) => (3u8, it).hash(f),
-            PNode::Float(it) => (4u8, it).hash(f),
-            PNode::Str => 5u8.hash(f),
-            PNode::Never => 6u8.hash(f),
+            PNode::Bool => out.node(0u8),
+            PNode::Char => out.node(1u8),
+            PNode::Int(it) => out.node((2u8, it)),
+            PNode::Uint(it) => out.node((3u8, it)),
+            PNode::Float(it) => out.node((4u8, it)),
+            PNode::Str => out.node(5u8),
+            PNode::Never => out.node(6u8),
             PNode::Tuple(l) => {
                 let n = kids(&mut stack, types, l)?;
-                (7u8, n).hash(&mut Fed(h));
+                out.node((7u8, n));
             }
             PNode::Ref(m, p) => {
-                (8u8, m).hash(f);
+                out.node((8u8, m));
                 stack.push(p);
             }
             PNode::Ptr(m, p) => {
-                (9u8, m).hash(f);
+                out.node((9u8, m));
                 stack.push(p);
             }
             PNode::Array(elem, len) => {
-                10u8.hash(f);
+                out.node(10u8);
                 stack.push(len);
                 stack.push(elem);
             }
             PNode::Slice(p) => {
-                11u8.hash(f);
+                out.node(11u8);
                 stack.push(p);
             }
             PNode::Pat(base, ranges) => {
                 let n = kids(&mut stack, types, ranges)?;
                 stack.push(base);
-                (12u8, n).hash(&mut Fed(h));
+                out.node((12u8, n));
             }
             PNode::Adt(key, l) => {
                 let n = kids(&mut stack, types, l)?;
-                (13u8, key, n).hash(&mut Fed(h));
+                out.node((13u8, key, n));
             }
             PNode::FnDef(key, l) => {
                 let n = kids(&mut stack, types, l)?;
-                (14u8, key, n).hash(&mut Fed(h));
+                out.node((14u8, key, n));
             }
             PNode::FnPtr(l, header) => {
                 let n = kids(&mut stack, types, l)?;
-                (15u8, header, n).hash(&mut Fed(h));
+                out.node((15u8, header, n));
             }
             PNode::Closure { owner, ordinal, args } => {
                 let n = kids(&mut stack, types, args)?;
-                (16u8, owner, ordinal, n).hash(&mut Fed(h));
+                out.node((16u8, owner, ordinal, n));
             }
             PNode::Future(expr, output, interior) => {
-                (17u8, expr).hash(f);
+                out.node((17u8, expr));
                 stack.push(interior);
                 stack.push(output);
             }
             PNode::Coroutine { owner, ordinal, args } => {
                 let n = kids(&mut stack, types, args)?;
-                (18u8, owner, ordinal, n).hash(&mut Fed(h));
+                out.node((18u8, owner, ordinal, n));
             }
-            PNode::Param(i) => (19u8, i).hash(f),
+            PNode::Param(i) => out.node((19u8, i)),
             PNode::Alias { trait_, name, args } => {
                 let n = kids(&mut stack, types, args)?;
-                (20u8, trait_, name, n).hash(&mut Fed(h));
+                out.node((20u8, trait_, name, n));
             }
             PNode::Opaque(key, l) => {
                 let n = kids(&mut stack, types, l)?;
-                (21u8, key, n).hash(&mut Fed(h));
+                out.node((21u8, key, n));
             }
-            PNode::Infer => 22u8.hash(f),
-            PNode::Error => 23u8.hash(f),
+            PNode::Infer => out.node(22u8),
+            PNode::Error => out.node(23u8),
             PNode::ConstValue { ty, bits } => {
-                (24u8, bits).hash(f);
+                out.node((24u8, bits));
                 stack.push(ty);
             }
-            PNode::ConstParam(i) => (25u8, i).hash(f),
+            PNode::ConstParam(i) => out.node((25u8, i)),
             PNode::Dynamic(l) => {
                 let n = kids(&mut stack, types, l)?;
-                (26u8, n).hash(&mut Fed(h));
+                out.node((26u8, n));
             }
             PNode::ExTrait(key, l) => {
                 let n = kids(&mut stack, types, l)?;
-                (27u8, key, n).hash(&mut Fed(h));
+                out.node((27u8, key, n));
             }
             PNode::ExProj { trait_, name, args, term } => {
                 stack.push(term);
                 let n = kids(&mut stack, types, args)?;
-                (28u8, trait_, name, n).hash(&mut Fed(h));
+                out.node((28u8, trait_, name, n));
             }
-            PNode::ExAuto(key) => (29u8, key).hash(f),
+            PNode::ExAuto(key) => out.node((29u8, key)),
             // An extern type, by its item: a tag no earlier node had.
-            PNode::Foreign(key) => (30u8, key).hash(f),
+            PNode::Foreign(key) => out.node((30u8, key)),
             PNode::Record(s, l) => {
                 let n = kids(&mut stack, types, l)?;
-                (31u8, s.0, n).hash(&mut Fed(h));
+                out.node((31u8, s.0, n));
             }
             PNode::Union(l) => {
                 let n = kids(&mut stack, types, l)?;
-                (32u8, n).hash(&mut Fed(h));
+                out.node((32u8, n));
             }
         }
     }
     Ok(())
 }
 
-fn digest(fill: impl FnOnce(&mut Hasher) -> Result<(), Stop>) -> Result<ContentId, Stop> {
-    let mut h = Hasher::new(ANSWER_DOMAIN);
-    fill(&mut h)?;
-    Ok(h.finish())
+/// A `core::hash::Hasher` that writes each write of a derived `Hash` as one typed part
+/// (`usize` widened to `u64`, `isize` to `i64`): the bridge for the front end's scalars
+/// ([`ByHash`]) until blaze-typeck and blaze-build implement `KeyPart` for them.
+struct Parts<'a, 'w>(&'a mut PartWriter<'w>);
+
+impl core::hash::Hasher for Parts<'_, '_> {
+    /// Never asked by a derived `Hash`; the parts written are the value.
+    fn finish(&self) -> u64 {
+        0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.part(bytes);
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.0.part(&v);
+    }
+    fn write_u16(&mut self, v: u16) {
+        self.0.part(&v);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0.part(&v);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0.part(&v);
+    }
+    fn write_u128(&mut self, v: u128) {
+        self.0.part(&v);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.0.part(&(v as u64));
+    }
+    fn write_i8(&mut self, v: i8) {
+        self.0.part(&v);
+    }
+    fn write_i16(&mut self, v: i16) {
+        self.0.part(&v);
+    }
+    fn write_i32(&mut self, v: i32) {
+        self.0.part(&v);
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.0.part(&v);
+    }
+    fn write_i128(&mut self, v: i128) {
+        self.0.part(&v);
+    }
+    fn write_isize(&mut self, v: isize) {
+        self.0.part(&(v as i64));
+    }
 }
 
-fn adt_answer(adt: Option<Adt<'_>>) -> Result<ContentId, Stop> {
-    digest(|h| {
+/// A front-end scalar of a fixed type by its derived `Hash` ([`Parts`]): `CtorKind`,
+/// `AdtKind`, `IntTy`, `UintTy`, a relocation's `DataTarget`, a saved local's `Identity`. Each
+/// is integers and ids all the way down (no address, no length of the machine's width that is
+/// not widened), so its parts are the same on every machine. Private to this file.
+struct ByHash<T>(T);
+
+impl<T: Hash> KeyPart for ByHash<T> {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        self.0.hash(&mut Parts(w));
+    }
+}
+
+/// A front end's item key under its kind.
+struct Item(ItemKey);
+
+impl KeyPart for Item {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.kinded(kinds::TYPECK_ITEM, &self.0.0);
+    }
+}
+
+/// A front end's interned name under its kind.
+struct NameOf(Name);
+
+impl KeyPart for NameOf {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.kinded(kinds::TYPECK_NAME, &self.0.0);
+    }
+}
+
+impl KeyPart for ReadKind {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.part(&(*self as u8));
+    }
+}
+
+/// An enum's tag type: variant 0 signed, 1 unsigned.
+struct IntReprPart(IntRepr);
+
+impl KeyPart for IntReprPart {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        match self.0 {
+            IntRepr::Signed(t) => w.variant(0, &ByHash(t)),
+            IntRepr::Unsigned(t) => w.variant(1, &ByHash(t)),
+        };
+    }
+}
+
+/// Why the world refused a question today: each its own tag in a [`Read::Refused`], apart from
+/// every value and from [`Read::Absent`] (rule 21: a refusal digested as "none" verified
+/// against a row that read "none").
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// `ResolveError::NoImpl` inside a `BuildError` (a `Resolve` question's own `NoImpl` is an
+    /// answer, [`Read::Absent`]).
+    NoImpl,
+    Overlap,
+    NotGround,
+    Check,
+    /// `ResolveError::Missing` inside a `BuildError` where the recorder does not make it a need
+    /// (`normalize`, `opaque_hidden`, `drop_impl`): its own tag, never another refusal's.
+    Missing,
+    /// Any other `BuildError`.
+    Build,
+}
+
+impl Refusal for Refused {
+    const ALL: &'static [Refused] = &[Refused::NoImpl, Refused::Overlap, Refused::NotGround, Refused::Check, Refused::Missing, Refused::Build];
+
+    fn tag(self) -> RefusalTag {
+        RefusalTag::new(match self {
+            Refused::NoImpl => 1,
+            Refused::Overlap => 2,
+            Refused::NotGround => 3,
+            Refused::Check => 4,
+            Refused::Missing => 5,
+            Refused::Build => 6,
+        })
+    }
+}
+
+impl Refused {
+    fn of_resolve(why: &ResolveError) -> Refused {
+        match why {
+            ResolveError::Missing(_) => Refused::Missing,
+            ResolveError::NoImpl { .. } => Refused::NoImpl,
+            ResolveError::Overlap { .. } => Refused::Overlap,
+            ResolveError::NotGround { .. } => Refused::NotGround,
+            ResolveError::Check(_) => Refused::Check,
+        }
+    }
+
+    fn of_build(why: &BuildError) -> Refused {
+        match why {
+            BuildError::Select(why) => Refused::of_resolve(why),
+            _ => Refused::Build,
+        }
+    }
+}
+
+/// The answer `value` to a `kind` question.
+fn answer(kind: ReadKind, value: &(impl KeyPart + ?Sized)) -> ContentId {
+    KeyWriter::new(&ANSWER).field(KIND, &kind).field(VALUE, value).finish()
+}
+
+/// The answer to a `kind` question that `fill` writes as one value, stopped where it stops (a
+/// type past its table or over [`TERM_NODES`]).
+fn answer_with(kind: ReadKind, fill: impl FnOnce(&mut PartWriter<'_>) -> Result<(), Stop>) -> Result<ContentId, Stop> {
+    let mut key = KeyWriter::new(&ANSWER);
+    key.field(KIND, &kind).field_with(VALUE, fill)?;
+    Ok(key.finish())
+}
+
+/// An `Adt` answer: none, or the ADT's shape, each field's type by its structure ([`term`],
+/// its node stack in `scratch`).
+fn adt_answer(adt: Option<Adt<'_>>, scratch: Alloc<'_>) -> Result<ContentId, Stop> {
+    answer_with(ReadKind::Adt, |w| {
         let Some(adt) = adt else {
-            h.part(&[0]);
+            w.part(&None::<()>);
             return Ok(());
         };
-        (1u8, adt.kind, adt.generics, adt.variants.len()).hash(&mut Fed(h));
-        for v in adt.variants {
-            (v.key, v.name, v.ctor, v.fields.len).hash(&mut Fed(h));
-        }
-        adt.fields.len().hash(&mut Fed(h));
-        for field in adt.fields {
-            field.name.hash(&mut Fed(h));
-            term(h, field.ty, adt.types)?;
-        }
+        w.some_with(|w| {
+            w.part(&(ByHash(adt.kind), adt.generics));
+            w.seq_with(adt.variants, |w, v| {
+                w.part(&(Item(v.key), NameOf(v.name), ByHash(v.ctor), v.fields.len));
+                Ok::<(), Stop>(())
+            })?;
+            w.seq_with(adt.fields, |w, field| {
+                w.part(&NameOf(field.name));
+                term(w, field.ty, adt.types, scratch)
+            })?;
+            Ok::<(), Stop>(())
+        })?;
         Ok(())
     })
 }
 
 fn repr_answer(r: ReprAttrs) -> ContentId {
-    let mut h = Hasher::new(ANSWER_DOMAIN);
-    let int = match r.int {
-        None => (0u8, 0u8),
-        Some(IntRepr::Signed(t)) => (1, t as u8),
-        Some(IntRepr::Unsigned(t)) => (2, t as u8),
-    };
-    (r.c, int, r.transparent, r.packed, r.align, r.simd, r.hide_niche).hash(&mut Fed(&mut h));
-    h.finish()
+    answer(ReadKind::Repr, &(r.c, r.int.map(IntReprPart), r.transparent, r.packed, r.align, r.simd, r.hide_niche))
 }
 
-fn ty_answer(answer: &Result<PTy, BuildError>, ground: PTys<'_>) -> Result<ContentId, Stop> {
-    digest(|h| match *answer {
+/// A type answer of `kind` (`Normalize`, `OpaqueHidden`): the type by its structure, or the
+/// refusal by its kind; the type's node stack in `scratch`.
+fn ty_answer(kind: ReadKind, answer: &Result<PTy, BuildError>, ground: PTys<'_>, scratch: Alloc<'_>) -> Result<ContentId, Stop> {
+    answer_with(kind, |w| match answer {
         Ok(t) => {
-            h.part(&[1]);
-            term(h, t, ground)
+            w.have_with(|w| term(w, *t, ground, scratch))?;
+            Ok(())
         }
-        Err(_) => {
-            h.part(&[0]);
+        Err(why) => {
+            w.part(&Read::<(), Refused>::Refused(Refused::of_build(why)));
             Ok(())
         }
     })
 }
 
-fn data_answer(value: Option<&DataRecord<Global>>) -> ContentId {
-    let mut h = Hasher::new(ANSWER_DOMAIN);
-    match value {
-        None => {
-            h.part(&[0]);
-        }
-        Some(record) => {
-            (1u8, record.allocs.len()).hash(&mut Fed(&mut h));
-            for alloc in record.allocs.iter() {
-                h.part(&alloc.bytes);
-                (alloc.align, alloc.mutable, alloc.relocs.len()).hash(&mut Fed(&mut h));
-                for reloc in alloc.relocs.iter() {
-                    (reloc.offset, reloc.target).hash(&mut Fed(&mut h));
-                }
-            }
-        }
+/// A constant's value of `kind` (`Const`, `ConstBlock`, `Promoted`): every allocation's bytes,
+/// alignment, mutability and relocations.
+fn data_answer(kind: ReadKind, value: Option<&DataRecord<Global>>) -> ContentId {
+    let mut key = KeyWriter::new(&ANSWER);
+    key.field(KIND, &kind);
+    // No part of a value stops (only a type's walk does, and a value holds none): `Never`.
+    let filled = key.field_with(VALUE, |w| {
+        let Some(record) = value else {
+            w.part(&None::<()>);
+            return Ok::<(), Never>(());
+        };
+        w.some_with(|w| {
+            w.seq_with(record.allocs.as_slice(), |w, alloc| {
+                w.part(&(alloc.bytes.as_slice(), alloc.align, alloc.mutable));
+                w.seq_with(alloc.relocs.as_slice(), |w, reloc| {
+                    w.part(&(reloc.offset, ByHash(reloc.target)));
+                    Ok::<(), Never>(())
+                })?;
+                Ok::<(), Never>(())
+            })?;
+            Ok::<(), Never>(())
+        })?;
+        Ok::<(), Never>(())
+    });
+    finished(filled)
+}
+
+/// A key none of whose parts can stop.
+type Never = core::convert::Infallible;
+
+fn finished(filled: Result<&mut KeyWriter, Never>) -> ContentId {
+    match filled {
+        Ok(key) => key.finish(),
+        Err(never) => match never {},
     }
-    h.finish()
 }
 
 /// A coroutine's full lay as one answer ([`ReadKind::Laid`]): its state's shape, the region
@@ -745,16 +956,17 @@ fn data_answer(value: Option<&DataRecord<Global>>) -> ContentId {
 /// size and drop flag (sorted by identity: run/lay_states.rs `lay_one`). What a part's code
 /// was built into, so two lays equal here build equal parts.
 pub fn laid_answer(laid: &LaidState, names: &[StateName]) -> ContentId {
-    let mut h = Hasher::new(ANSWER_DOMAIN);
-    let f = &mut Fed(&mut h);
-    shape_parts(laid.shape).hash(f);
-    (laid.region.start, laid.region.end, laid.region.align).hash(f);
-    niche_parts(laid.niche).hash(f);
-    names.len().hash(f);
-    for n in names {
-        (n.identity, n.offset, n.size, n.flag, n.rest).hash(f);
-    }
-    h.finish()
+    let mut key = KeyWriter::new(&ANSWER);
+    key.field(KIND, &ReadKind::Laid);
+    let filled = key.field_with(VALUE, |w| {
+        w.part(&(shape_parts(laid.shape), (laid.region.start, laid.region.end, laid.region.align), niche_parts(laid.niche)));
+        w.seq_with(names, |w, n| {
+            w.part(&(ByHash(n.identity), n.offset, n.size, n.flag, n.rest));
+            Ok::<(), Never>(())
+        })?;
+        Ok::<(), Never>(())
+    });
+    finished(filled)
 }
 
 fn shape_parts(s: StateShape) -> (u32, u8, u32, u16) {
@@ -769,8 +981,7 @@ fn niche_parts(n: StateNiche) -> (u32, u16, u32) {
 /// A state not laid yet is no answer: a need ([`Stop::Unmade`]), never a digest.
 fn state_answer(answer: Result<Option<StateShape>, Missing>) -> Result<ContentId, Stop> {
     match answer {
-        Ok(None) => Ok(small(0u8)),
-        Ok(Some(s)) => Ok(small((1u8, shape_parts(s)))),
+        Ok(shape) => Ok(self::answer(ReadKind::CoroutineState, &shape.map(shape_parts))),
         Err(missing) => Err(Stop::Unmade(missing.item)),
     }
 }
@@ -778,44 +989,72 @@ fn state_answer(answer: Result<Option<StateShape>, Missing>) -> Result<ContentId
 /// `LayoutFacts::coroutine_niche`'s answer ([`ReadKind::CoroutineNiche`]), as [`state_answer`].
 fn niche_answer(answer: Result<Option<StateNiche>, Missing>) -> Result<ContentId, Stop> {
     match answer {
-        Ok(None) => Ok(small(0u8)),
-        Ok(Some(n)) => Ok(small((1u8, niche_parts(n)))),
+        Ok(niche) => Ok(self::answer(ReadKind::CoroutineNiche, &niche.map(niche_parts))),
         Err(missing) => Err(Stop::Unmade(missing.item)),
     }
 }
 
-fn small(value: impl Hash) -> ContentId {
-    let mut h = Hasher::new(ANSWER_DOMAIN);
-    value.hash(&mut Fed(&mut h));
-    h.finish()
+/// A `Resolve` answer ([`ReadLog::ask_resolve`]): the instance's name, "no impl holds", or the
+/// refusal by its kind.
+fn resolve_answer(read: Read<&[u8], Refused>) -> ContentId {
+    answer(ReadKind::Resolve, &read)
 }
 
-fn symbol_answer(symbol: Option<&str>) -> ContentId {
-    let mut h = Hasher::new(ANSWER_DOMAIN);
-    match symbol {
-        None => h.part(&[0]),
-        Some(s) => h.part(&[1]).part(s.as_bytes()),
+/// A `TrackCaller` answer (`Adts::track_caller`): the attribute's value, "the world does not
+/// say" ([`Read::Absent`]), or the refusal by its kind, never `None`'s digest (28ea1c9b2e); a
+/// `Missing` is a need of `item`, no digest.
+fn track_caller_answer(answer: &Result<Option<bool>, BuildError>, item: ItemKey) -> Result<ContentId, Stop> {
+    let read: Read<bool, Refused> = match answer {
+        Ok(Some(value)) => Read::Have(*value),
+        Ok(None) => Read::Absent,
+        Err(BuildError::Select(ResolveError::Missing(_))) => return Err(Stop::Unmade(item)),
+        Err(why) => Read::Refused(Refused::of_build(why)),
     };
-    h.finish()
+    Ok(self::answer(ReadKind::TrackCaller, &read))
+}
+
+/// A `DropImpl` answer (`Adts::drop_impl`): the impl, none, or the refusal by its kind.
+fn drop_answer(answer: &Result<Option<ItemKey>, BuildError>) -> ContentId {
+    let read: Read<Item, Refused> = match answer {
+        Ok(Some(item)) => Read::Have(Item(*item)),
+        Ok(None) => Read::Absent,
+        Err(why) => Read::Refused(Refused::of_build(why)),
+    };
+    self::answer(ReadKind::DropImpl, &read)
+}
+
+/// An `Abi` answer: none, or the ABI's own number.
+fn abi_answer(answer: Option<Abi>) -> ContentId {
+    let abi = answer.map(|abi| match abi {
+        Abi::Rust => 0u8,
+        Abi::C => 1,
+        Abi::RustCall => 2,
+    });
+    self::answer(ReadKind::Abi, &abi)
+}
+
+/// A `Static` answer: none, or the static's kind.
+fn static_answer(answer: Option<StaticItem>) -> ContentId {
+    self::answer(ReadKind::Static, &answer.map(|s| (s.thread_local, s.mutable, s.extern_weak)))
 }
 
 /// The world handed to the builder, recorded ([`ReadLog`]; the module doc says which methods
-/// are).
-pub struct Recorded<'w> {
+/// are). `'a` is the log's allocator's ([`ReadLog`]).
+pub struct Recorded<'w, 'a> {
     world: &'w dyn Adts,
-    log: &'w ReadLog,
+    log: &'w ReadLog<'a>,
 }
 
-impl<'w> Recorded<'w> {
-    pub fn new(world: &'w dyn Adts, log: &'w ReadLog) -> Recorded<'w> {
+impl<'w, 'a> Recorded<'w, 'a> {
+    pub fn new(world: &'w dyn Adts, log: &'w ReadLog<'a>) -> Recorded<'w, 'a> {
         Recorded { world, log }
     }
 }
 
-impl LayoutFacts for Recorded<'_> {
+impl LayoutFacts for Recorded<'_, '_> {
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         let answer = self.world.facts().adt(key);
-        self.log.ask(ReadKind::Adt, key, 0, &[], adt_answer(answer));
+        self.log.ask(ReadKind::Adt, key, 0, &[], adt_answer(answer, self.log.alloc));
         answer
     }
 
@@ -831,8 +1070,7 @@ impl LayoutFacts for Recorded<'_> {
     fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, Missing> {
         let answer = self.world.facts().discriminant(key, variant);
         let digest = match answer {
-            Ok(None) => Ok(small(0u8)),
-            Ok(Some(v)) => Ok(small((1u8, v))),
+            Ok(value) => Ok(self::answer(ReadKind::Discriminant, &value)),
             Err(missing) => Err(Stop::Unmade(missing.item)),
         };
         self.log.ask(ReadKind::Discriminant, key, u64::from(variant), &[], digest);
@@ -842,13 +1080,13 @@ impl LayoutFacts for Recorded<'_> {
     /// A `Missing` as [`Self::repr`]'s.
     fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
         let answer = self.world.facts().valid_range(key);
-        self.log.ask(ReadKind::ValidRange, key, 0, &[], answer.map(|r| small((r.start, r.end))).map_err(|m| Stop::Unmade(m.item)));
+        self.log.ask(ReadKind::ValidRange, key, 0, &[], answer.map(|r| self::answer(ReadKind::ValidRange, &(r.start, r.end))).map_err(|m| Stop::Unmade(m.item)));
         answer
     }
 
     fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
         let answer = self.world.facts().normalize(trait_, name, args, ground);
-        self.log.ask(ReadKind::Normalize, trait_, name.0, args, ty_answer(&answer, ground.view()));
+        self.log.ask(ReadKind::Normalize, trait_, name.0, args, ty_answer(ReadKind::Normalize, &answer, ground.view(), self.log.alloc));
         answer
     }
 
@@ -880,17 +1118,17 @@ impl LayoutFacts for Recorded<'_> {
     fn opaque_hidden(&self, opaque: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
         let answer = self.world.facts().opaque_hidden(opaque, args, ground);
         match self.world.opaque_of(opaque) {
-            Some((owner, index)) => self.log.ask(ReadKind::OpaqueHidden, owner, u64::from(index), args, ty_answer(&answer, ground.view())),
+            Some((owner, index)) => self.log.ask(ReadKind::OpaqueHidden, owner, u64::from(index), args, ty_answer(ReadKind::OpaqueHidden, &answer, ground.view(), self.log.alloc)),
             None => self.log.ask(ReadKind::OpaqueHidden, opaque, 0, args, Err(Stop::Unmade(opaque))),
         }
         answer
     }
 }
 
-impl Adts for Recorded<'_> {
+impl Adts for Recorded<'_, '_> {
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         let answer = self.world.adt(key);
-        self.log.ask(ReadKind::Adt, key, 0, &[], adt_answer(answer));
+        self.log.ask(ReadKind::Adt, key, 0, &[], adt_answer(answer, self.log.alloc));
         answer
     }
 
@@ -937,7 +1175,7 @@ impl Adts for Recorded<'_> {
 
     fn nounwind(&self, owner: ItemKey) -> Option<bool> {
         let answer = self.world.nounwind(owner);
-        self.log.ask(ReadKind::Nounwind, owner, 0, &[], Ok(small(answer)));
+        self.log.ask(ReadKind::Nounwind, owner, 0, &[], Ok(self::answer(ReadKind::Nounwind, &answer)));
         answer
     }
 
@@ -979,46 +1217,32 @@ impl Adts for Recorded<'_> {
 
     fn object_trait(&self, t: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> {
         let answer = self.world.object_trait(t);
-        let digest = match &answer {
-            None => small(0u8),
-            Some(it) => small((1u8, it.shape.0)),
-        };
+        let digest = self::answer(ReadKind::ObjectTrait, &answer.as_ref().map(|it| it.shape));
         self.log.ask(ReadKind::ObjectTrait, t, 0, &[], Ok(digest));
         answer
     }
 
     fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
         let answer = self.world.drop_impl(ty, ground);
-        let digest = match &answer {
-            Ok(None) => small(0u8),
-            Ok(Some(item)) => small((1u8, *item)),
-            Err(_) => small(2u8),
-        };
-        self.log.ask(ReadKind::DropImpl, ItemKey(0), 0, &[ty], Ok(digest));
+        self.log.ask(ReadKind::DropImpl, ItemKey(0), 0, &[ty], Ok(drop_answer(&answer)));
         answer
     }
 
     fn abi(&self, item: ItemKey) -> Option<Abi> {
         let answer = self.world.abi(item);
-        let byte: u8 = match answer {
-            None => 0,
-            Some(Abi::Rust) => 1,
-            Some(Abi::C) => 2,
-            Some(Abi::RustCall) => 3,
-        };
-        self.log.ask(ReadKind::Abi, item, 0, &[], Ok(small(byte)));
+        self.log.ask(ReadKind::Abi, item, 0, &[], Ok(abi_answer(answer)));
         answer
     }
 
     fn c_variadic(&self, item: ItemKey) -> Option<u32> {
         let answer = self.world.c_variadic(item);
-        self.log.ask(ReadKind::CVariadic, item, 0, &[], Ok(small(answer)));
+        self.log.ask(ReadKind::CVariadic, item, 0, &[], Ok(self::answer(ReadKind::CVariadic, &answer)));
         answer
     }
 
     fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
         let answer = self.world.legacy_const_generics(item);
-        self.log.ask(ReadKind::LegacyConstGenerics, item, 0, &[], Ok(small(answer)));
+        self.log.ask(ReadKind::LegacyConstGenerics, item, 0, &[], Ok(self::answer(ReadKind::LegacyConstGenerics, &Seq(answer))));
         answer
     }
 
@@ -1036,29 +1260,25 @@ impl Adts for Recorded<'_> {
 
     fn static_item(&self, item: ItemKey) -> Option<StaticItem> {
         let answer = self.world.static_item(item);
-        let digest = match answer {
-            None => small(0u8),
-            Some(s) => small((1u8, s.thread_local, s.mutable, s.extern_weak)),
-        };
-        self.log.ask(ReadKind::Static, item, 0, &[], Ok(digest));
+        self.log.ask(ReadKind::Static, item, 0, &[], Ok(static_answer(answer)));
         answer
     }
 
     fn const_value(&self, item: ItemKey, args: &[PTy]) -> Option<&DataRecord<Global>> {
         let answer = self.world.const_value(item, args);
-        self.log.ask(ReadKind::Const, item, 0, args, Ok(data_answer(answer)));
+        self.log.ask(ReadKind::Const, item, 0, args, Ok(data_answer(ReadKind::Const, answer)));
         answer
     }
 
     fn const_block_value(&self, owner: ItemKey, block: ExprId, args: &[PTy]) -> Option<&DataRecord<Global>> {
         let answer = self.world.const_block_value(owner, block, args);
-        self.log.ask(ReadKind::ConstBlock, owner, u64::from(block.0), args, Ok(data_answer(answer)));
+        self.log.ask(ReadKind::ConstBlock, owner, u64::from(block.0), args, Ok(data_answer(ReadKind::ConstBlock, answer)));
         answer
     }
 
     fn promoted_value(&self, owner: ItemKey, borrow: ExprId, args: &[PTy]) -> Option<&DataRecord<Global>> {
         let answer = self.world.promoted_value(owner, borrow, args);
-        self.log.ask(ReadKind::Promoted, owner, u64::from(borrow.0), args, Ok(data_answer(answer)));
+        self.log.ask(ReadKind::Promoted, owner, u64::from(borrow.0), args, Ok(data_answer(ReadKind::Promoted, answer)));
         answer
     }
 
@@ -1086,12 +1306,7 @@ impl Adts for Recorded<'_> {
         let answer = self.world.track_caller(instance, ground);
         match ground.view().list(instance.args) {
             Ok(args) => {
-                let logged = match &answer {
-                    Ok(v) => Ok(small(*v)),
-                    Err(BuildError::Select(blaze_typeck::ResolveError::Missing(_))) => Err(Stop::Unmade(instance.item)),
-                    Err(_) => Ok(small(None::<bool>)),
-                };
-                self.log.ask(ReadKind::TrackCaller, instance.item, 0, args, logged);
+                self.log.ask(ReadKind::TrackCaller, instance.item, 0, args, track_caller_answer(&answer, instance.item));
             }
             Err(_) => self.log.stop(ReadsError::Malformed { kind: ReadKind::TrackCaller, item: instance.item }),
         }
@@ -1137,8 +1352,9 @@ pub enum Verdict {
 /// end as the build asked them: a call's instance (`Resolve`) and the C symbols
 /// (`ForeignStatic`, `ForeignFn`).
 pub trait Beyond {
-    /// The instance a call of `item` at `args` runs; `None` where the front end refuses it.
-    fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Option<(ItemKey, List)>;
+    /// The instance a call of `item` at `args` runs, or the front end's refusal as it gave it
+    /// (logged by [`ReadLog::ask_resolve`], which digests each refusal by its class).
+    fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError>;
     /// Static `item`'s C symbol (`None`: it has a record of its own).
     fn foreign_static(&mut self, item: ItemKey) -> Result<Option<&str>, ReadsError>;
     /// Callee `item`'s C symbol (`None`: it is no `extern` block's fn).
@@ -1244,7 +1460,7 @@ pub fn verify_today(
     ground: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<Verified, ReadsError> {
-    let log = ReadLog::new(ReadPlant::None);
+    let log = ReadLog::new(ReadPlant::None, scratch);
     let recorded = Recorded::new(world, &log);
     let mut args: AVec<'_, PTy> = blaze_own::Vec::new_in(scratch);
     let mut out = Verified { verdict: Verdict::Holds, asked: 0, known: 0 };
@@ -1434,13 +1650,13 @@ pub fn verify_today(
 pub fn verify(
     entry: &EntryView<'_>,
     world: &dyn Adts,
-    resolve: &mut dyn FnMut(ItemKey, List, &mut PortableTys<'_>) -> Option<(ItemKey, List)>,
+    resolve: &mut dyn FnMut(ItemKey, List, &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError>,
     ground: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<Verdict, ReadsError> {
-    struct Calls<'r>(&'r mut dyn FnMut(ItemKey, List, &mut PortableTys<'_>) -> Option<(ItemKey, List)>);
+    struct Calls<'r>(&'r mut dyn FnMut(ItemKey, List, &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError>);
     impl Beyond for Calls<'_> {
-        fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Option<(ItemKey, List)> {
+        fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError> {
             (self.0)(item, args, ground)
         }
         fn foreign_static(&mut self, _: ItemKey) -> Result<Option<&str>, ReadsError> {
@@ -1456,4 +1672,220 @@ pub fn verify(
     }
     let mut known = Answers::new_in(scratch);
     verify_today(entry, world, &mut Calls(resolve), &mut known, false, ground, scratch).map(|v| v.verdict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rule 21 on the read answers: a refused resolve never digests as "no impl" (the answer
+    /// the build acts on), a refused `track_caller` never as `None` ("the world does not say"),
+    /// and a question the world cannot answer yet is a need, no digest at all.
+    #[test]
+    fn refused_answers_digest_apart_from_none_and_no_impl() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ground = PortableTys::new_in(alloc);
+        let called = Instance { item: ItemKey(5), args: List::EMPTY };
+        let answer_of = |resolved: Result<(ItemKey, List), ResolveError>| {
+            let log = ReadLog::new(ReadPlant::None, alloc);
+            log.ask_resolve(called, resolved, ground.view(), alloc);
+            log.only_answer(ReadKind::Resolve, called.item)
+        };
+        let no_impl = answer_of(Err(ResolveError::NoImpl { trait_: ItemKey(9), item: called.item })).expect("no impl is an answer");
+        let overlap = answer_of(Err(ResolveError::Overlap { trait_: ItemKey(9), first: ItemKey(10), second: ItemKey(11) })).expect("a refusal is logged");
+        let not_ground = answer_of(Err(ResolveError::NotGround { item: called.item })).expect("a refusal is logged");
+        assert_ne!(no_impl, overlap, "an overlap must not verify against a row that read 'no impl'");
+        assert_ne!(no_impl, not_ground, "an undecided resolve must not verify against a row that read 'no impl'");
+        assert_ne!(overlap, not_ground, "each refusal is its own");
+        assert_eq!(no_impl, resolve_answer(Read::Absent));
+        assert_eq!(overlap, resolve_answer(Read::Refused(Refused::Overlap)));
+        assert!(matches!(
+            answer_of(Err(ResolveError::Missing(blaze_typeck::Question::Adt(ItemKey(12))))),
+            Err(ReadsError::Unmade { kind: ReadKind::Resolve, .. })
+        ));
+
+        let refused = track_caller_answer(&Err(BuildError::Malformed { what: "test" }), ItemKey(5)).expect("a refusal is an answer");
+        for value in [None, Some(false), Some(true)] {
+            let read = track_caller_answer(&Ok(value), ItemKey(5)).expect("a value is an answer");
+            assert_ne!(refused, read, "a refused track_caller must not read as {value:?}");
+        }
+        assert_ne!(refused, resolve_answer(Read::Refused(Refused::Build)), "each kind's refusal is its own");
+        assert!(matches!(
+            track_caller_answer(&Err(BuildError::Select(ResolveError::Missing(blaze_typeck::Question::Adt(ItemKey(12))))), ItemKey(5)),
+            Err(Stop::Unmade(ItemKey(5)))
+        ));
+    }
+
+    /// The oracle: the first two answers, by label, with one digest.
+    fn twins(answers: &[(String, ContentId)]) -> Option<(String, String)> {
+        for (i, (a, x)) in answers.iter().enumerate() {
+            for (b, y) in &answers[i + 1..] {
+                if x == y {
+                    return Some((a.clone(), b.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn label(what: &str, value: impl fmt::Debug) -> String {
+        format!("{what} {value:?}")
+    }
+
+    /// Every refusal kind, a `BuildError` of each.
+    fn build_refusals() -> [(Refused, BuildError); 5] {
+        [
+            (Refused::NoImpl, BuildError::Select(ResolveError::NoImpl { trait_: ItemKey(9), item: ItemKey(5) })),
+            (Refused::Overlap, BuildError::Select(ResolveError::Overlap { trait_: ItemKey(9), first: ItemKey(10), second: ItemKey(11) })),
+            (Refused::NotGround, BuildError::Select(ResolveError::NotGround { item: ItemKey(5) })),
+            (Refused::Missing, BuildError::Select(ResolveError::Missing(blaze_typeck::Question::Adt(ItemKey(12))))),
+            (Refused::Build, BuildError::Malformed { what: "test" }),
+        ]
+    }
+
+    /// Rule 21, exhaustively over each kind's answer shapes: within one kind, distinct answers
+    /// (each value, none, each refusal kind) digest apart, and one value under two kinds digests
+    /// apart. The planted control maps a refusal to "none", the encoding 28ea1c9b2e fixed by
+    /// hand: the oracle must catch it, or the test proves nothing.
+    #[test]
+    fn distinct_answers_of_one_kind_digest_apart() {
+        assert!(blaze_ids::key::refusal_tags_distinct::<Refused>().is_ok(), "each refusal kind has its own tag");
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut ground = PortableTys::new_in(alloc);
+        let bool_ty = ground.intern(PNode::Bool).expect("a table takes bool");
+        let char_ty = ground.intern(PNode::Char).expect("a table takes char");
+        let mut by_kind: Vec<(ReadKind, Vec<(String, ContentId)>)> = Vec::new();
+
+        let mut resolve = std::vec![(label("resolve", "absent"), resolve_answer(Read::Absent))];
+        for name in [&b""[..], &b"a"[..], &b"ab"[..], &b"b"[..]] {
+            resolve.push((label("resolve have", name), resolve_answer(Read::Have(name))));
+        }
+        for (i, &why) in Refused::ALL.iter().enumerate() {
+            resolve.push((label("resolve refused", i), resolve_answer(Read::Refused(why))));
+        }
+        by_kind.push((ReadKind::Resolve, resolve));
+
+        let mut track = Vec::new();
+        for value in [None, Some(false), Some(true)] {
+            track.push((label("track_caller", value), track_caller_answer(&Ok(value), ItemKey(5)).expect("an answer")));
+        }
+        for (i, (why, error)) in build_refusals().into_iter().enumerate() {
+            // A `Missing` is a need of track_caller, no answer (the first test).
+            if why != Refused::Missing {
+                track.push((label("track_caller refused", i), track_caller_answer(&Err(error), ItemKey(5)).expect("an answer")));
+            }
+        }
+        by_kind.push((ReadKind::TrackCaller, track));
+
+        let mut drop = std::vec![(label("drop", "none"), drop_answer(&Ok(None)))];
+        for item in [0, 1] {
+            drop.push((label("drop impl", item), drop_answer(&Ok(Some(ItemKey(item))))));
+        }
+        for (i, (_, error)) in build_refusals().into_iter().enumerate() {
+            drop.push((label("drop refused", i), drop_answer(&Err(error))));
+        }
+        by_kind.push((ReadKind::DropImpl, drop));
+
+        let mut ty = std::vec![
+            (label("normalize", "bool"), ty_answer(ReadKind::Normalize, &Ok(bool_ty), ground.view(), alloc).expect("bool digests")),
+            (label("normalize", "char"), ty_answer(ReadKind::Normalize, &Ok(char_ty), ground.view(), alloc).expect("char digests")),
+        ];
+        for (i, (_, error)) in build_refusals().into_iter().enumerate() {
+            ty.push((label("normalize refused", i), ty_answer(ReadKind::Normalize, &Err(error), ground.view(), alloc).expect("a refusal digests")));
+        }
+        by_kind.push((ReadKind::Normalize, ty));
+
+        let mut symbol = std::vec![(label("symbol", "none"), answer(ReadKind::ForeignFn, &None::<&str>))];
+        for s in ["", "a", "ab", "b"] {
+            symbol.push((label("symbol", s), answer(ReadKind::ForeignFn, &Some(s))));
+        }
+        by_kind.push((ReadKind::ForeignFn, symbol));
+
+        let mut poly = std::vec![(label("poly", "none"), answer(ReadKind::PolyBodyText, &None::<ContentId>))];
+        for byte in [0u8, 1] {
+            poly.push((label("poly", byte), answer(ReadKind::PolyBodyText, &Some(ContentId([byte; 32])))));
+        }
+        by_kind.push((ReadKind::PolyBodyText, poly));
+
+        let abi = [None, Some(Abi::Rust), Some(Abi::C), Some(Abi::RustCall)].map(|a| (label("abi", a), abi_answer(a)));
+        by_kind.push((ReadKind::Abi, abi.to_vec()));
+
+        let mut statics = std::vec![(label("static", "none"), static_answer(None))];
+        for bits in 0u8..8 {
+            let s = StaticItem { thread_local: bits & 1 != 0, mutable: bits & 2 != 0, extern_weak: bits & 4 != 0 };
+            statics.push((label("static", bits), static_answer(Some(s))));
+        }
+        by_kind.push((ReadKind::Static, statics));
+
+        let mut repr = Vec::new();
+        let ints = [None, Some(IntRepr::Signed(blaze_typeck::IntTy::I8)), Some(IntRepr::Unsigned(blaze_typeck::UintTy::U8)), Some(IntRepr::Signed(blaze_typeck::IntTy::I16))];
+        for (i, int) in ints.into_iter().enumerate() {
+            for packed in [None, Some(0u8), Some(1)] {
+                let r = ReprAttrs { int, packed, ..ReprAttrs::default() };
+                repr.push((label("repr", (i, packed)), repr_answer(r)));
+            }
+        }
+        repr.push((label("repr", "c"), repr_answer(ReprAttrs { c: true, ..ReprAttrs::default() })));
+        repr.push((label("repr", "align 0"), repr_answer(ReprAttrs { align: Some(0), ..ReprAttrs::default() })));
+        by_kind.push((ReadKind::Repr, repr));
+
+        let empty = Adt { kind: blaze_typeck::AdtKind::Struct, generics: 0, variants: &[], fields: &[], types: PTys::EMPTY };
+        let adt = std::vec![
+            (label("adt", "none"), adt_answer(None, alloc).expect("none digests")),
+            (label("adt", "struct"), adt_answer(Some(empty), alloc).expect("an adt digests")),
+            (label("adt", "enum"), adt_answer(Some(Adt { kind: blaze_typeck::AdtKind::Enum, ..empty }), alloc).expect("an adt digests")),
+            (label("adt", "generic"), adt_answer(Some(Adt { generics: 1, ..empty }), alloc).expect("an adt digests")),
+        ];
+        by_kind.push((ReadKind::Adt, adt));
+
+        let record = |allocs: &[(&[u8], u8)]| {
+            let mut all = Vec::new_in(Global);
+            for &(bytes, align) in allocs {
+                let mut b = Vec::new_in(Global);
+                b.extend_from_slice(bytes);
+                all.push(blaze_build::data::DataAlloc { bytes: b, align, mutable: false, relocs: Vec::new_in(Global) });
+            }
+            DataRecord { allocs: all }
+        };
+        let (none, a): (&[u8], &[u8]) = (b"", b"a");
+        let shapes: [&[(&[u8], u8)]; 5] = [&[], &[(none, 0)], &[(a, 0)], &[(a, 1)], &[(none, 0), (a, 0)]];
+        let mut data = std::vec![(label("const", "none"), data_answer(ReadKind::Const, None))];
+        for (i, shape) in shapes.iter().enumerate() {
+            data.push((label("const", i), data_answer(ReadKind::Const, Some(&record(shape)))));
+        }
+        by_kind.push((ReadKind::Const, data));
+
+        for &(kind, ref answers) in &by_kind {
+            assert!(twins(answers).is_none(), "{kind:?}: {:?} digest alike", twins(answers));
+        }
+        // One value under two kinds: apart.
+        assert_ne!(answer(ReadKind::Nounwind, &None::<bool>), answer(ReadKind::CVariadic, &None::<u32>));
+        assert_ne!(answer(ReadKind::ForeignFn, &Some("a")), answer(ReadKind::ForeignStatic, &Some("a")));
+
+        // The plant: track_caller with every refusal read as `None` (before 28ea1c9b2e).
+        let planted = |answer: &Result<Option<bool>, BuildError>| match answer {
+            Err(BuildError::Select(ResolveError::Missing(_))) => track_caller_answer(answer, ItemKey(5)),
+            Err(_) => track_caller_answer(&Ok(None), ItemKey(5)),
+            Ok(_) => track_caller_answer(answer, ItemKey(5)),
+        };
+        let mut caught = std::vec![(label("planted", "none"), planted(&Ok(None)).expect("an answer"))];
+        caught.push((label("planted", "refused"), planted(&Err(BuildError::Malformed { what: "test" })).expect("an answer")));
+        assert!(twins(&caught).is_some(), "the oracle must catch a refusal read as none");
+        let rows: usize = by_kind.iter().map(|(_, a)| a.len()).sum();
+        std::println!("code reads: {rows} answers over {} kinds apart; the planted conflation caught", by_kind.len());
+    }
+
+    /// The bytes of the answers are what the spec says: a fixed answer's digest, pinned. A change
+    /// here is a change of every read list, so it bumps [`ANSWER`]'s version in the same commit.
+    #[test]
+    fn answer_bytes_are_pinned() {
+        let mut buf = [0u8; 64];
+        let mut tape = blaze_ids::key::Tape::new(&mut buf);
+        tape.field(KIND, &ReadKind::TrackCaller).field(VALUE, &Read::<bool, Refused>::Refused(Refused::Build));
+        let bytes = tape.bytes().ok().map(<[u8]>::to_vec);
+        // Field 1: kind 15 as a u8 part; field 2: refused, tag 6.
+        assert_eq!(bytes.as_deref(), Some(&[0x01, 0x00, 0x02, 15, 0x02, 0x00, 0x3A, 6][..]));
+        let want = bytes.map(|b| ContentId::of_domain(&ANSWER, &b));
+        assert_eq!(Some(track_caller_answer(&Err(BuildError::Malformed { what: "test" }), ItemKey(5)).expect("an answer")), want);
+    }
 }

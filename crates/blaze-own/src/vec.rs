@@ -568,6 +568,98 @@ impl<T, A: Allocator> Vec<T, A> {
         }
     }
 
+    /// Sorts by `cmp`, stably (equal values keep their order), with its working memory in
+    /// `scratch`: std's `slice::sort_by`, whose buffer is the global heap's. Named apart from it so
+    /// the slice method a `Vec` derefs to keeps its meaning for the callers on std.
+    ///
+    /// Cost: `O(n log n)` calls of `cmp` and `O(n)` swaps; up to 20 values, an insertion sort in
+    /// place with no scratch; above, `2 n` `usize`s from `scratch`, freed before it returns (a merge
+    /// sort of the positions, then one pass moving each value once along its cycle). A panic in
+    /// `cmp` leaves every value in the vector, in some order, none lost or doubled. A refused
+    /// scratch block panics with its [`AllocFailure`] (`fail`); [`Vec::try_sort_stable_by`]
+    /// returns it, the vector unchanged.
+    pub fn sort_stable_by<B: Allocator>(&mut self, cmp: impl FnMut(&T, &T) -> Ordering, scratch: B) {
+        if let Err(failure) = self.try_sort_stable_by(cmp, scratch) {
+            fail(failure)
+        }
+    }
+
+    /// [`Vec::sort_stable_by`], or the [`AllocFailure`] when `scratch` refuses its block (the vector
+    /// then as it was).
+    pub fn try_sort_stable_by<B: Allocator>(
+        &mut self,
+        mut cmp: impl FnMut(&T, &T) -> Ordering,
+        scratch: B,
+    ) -> Result<(), AllocFailure> {
+        let values = self.as_mut_slice();
+        let n = values.len();
+        if n <= 20 {
+            // Insertion by adjacent swaps: the slice is a permutation of itself after every step.
+            for end in 1..n {
+                let mut at = end;
+                while at > 0 && cmp(&values[at], &values[at - 1]) == Ordering::Less {
+                    values.swap(at, at - 1);
+                    at -= 1;
+                }
+            }
+            return Ok(());
+        }
+        let Some(cells) = n.checked_mul(2) else {
+            return Err(AllocFailure::CapacityOverflow { what: type_name::<usize>(), len: n, additional: n });
+        };
+        let mut positions: Vec<usize, B> = Vec::try_with_capacity_in(cells, scratch)?;
+        positions.extend((0..n).chain(0..n));
+        let (order, spare) = positions.as_mut_slice().split_at_mut(n);
+        // Bottom-up merge sort of the positions by their values; `cmp` sees only `values`, which
+        // nothing moves until the order is known.
+        let (mut from, mut into) = (order, spare);
+        let mut width = 1;
+        while width < n {
+            let mut start = 0;
+            while start < n {
+                let middle = (start + width).min(n);
+                let end = (start + 2 * width).min(n);
+                let (mut left, mut right, mut out) = (start, middle, start);
+                while left < middle && right < end {
+                    // Stable: the right run's value goes first only when strictly less.
+                    if cmp(&values[from[right]], &values[from[left]]) == Ordering::Less {
+                        into[out] = from[right];
+                        right += 1;
+                    } else {
+                        into[out] = from[left];
+                        left += 1;
+                    }
+                    out += 1;
+                }
+                into[out..out + (middle - left)].copy_from_slice(&from[left..middle]);
+                out += middle - left;
+                into[out..out + (end - right)].copy_from_slice(&from[right..end]);
+                start = end;
+            }
+            core::mem::swap(&mut from, &mut into);
+            width *= 2;
+        }
+        // `from[k]` is the position of the value that goes to `k`: follow each cycle once, a
+        // swap a step, marking each place done.
+        const DONE: usize = usize::MAX;
+        for first in 0..n {
+            if from[first] == DONE {
+                continue;
+            }
+            let mut at = first;
+            loop {
+                let source = from[at];
+                from[at] = DONE;
+                if source == first {
+                    break;
+                }
+                values.swap(at, source);
+                at = source;
+            }
+        }
+        Ok(())
+    }
+
     /// Keeps the values `keep` says yes to, in order.
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         self.retain_mut(|value| keep(value));

@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use blaze_launch::wire::run::{Declared, Down, Failure, Needed, Symbol as WireSymbol, Up};
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Thread, Tier as WireTier};
-use blaze_own::{AVec, Alloc, Vec as Own};
+use blaze_own::{AVec, Vec as Own};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -393,11 +393,11 @@ fn script(tape: &Tape) -> VecDeque<Call> {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let mut parent = Parent::growing(&[], CONFIG, MOST_SLOTS, Alloc::global()).map_err(harness)?;
+    let mut parent = Parent::growing(&[], CONFIG, MOST_SLOTS, blaze_own::testing::heap().alloc()).map_err(harness)?;
     parent.plant = plant;
     let mut sim = Sim {
         parent,
-        out: Own::new_in(Alloc::global()),
+        out: Own::new_in(blaze_own::testing::heap().alloc()),
         up: Vec::new(),
         down: Vec::new(),
         ids: 0,
@@ -474,8 +474,8 @@ fn a_new_callee_gets_one_slot_whichever_record_or_thread_names_it_first() {
 /// (X and A) declares nothing new. Expected: passes with no output.
 #[test]
 fn a_published_records_new_callee_gets_a_slot_once_whichever_asks_first() {
-    let mut parent = Parent::growing(&[], CONFIG, MOST_SLOTS, Alloc::global()).expect("a parent");
-    let mut out = Own::new_in(Alloc::global());
+    let mut parent = Parent::growing(&[], CONFIG, MOST_SLOTS, blaze_own::testing::heap().alloc()).expect("a parent");
+    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
     parent.start(&[], &[], Nanos(0), &mut out).expect("the start");
     out.clear();
 

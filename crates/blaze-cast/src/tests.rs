@@ -6,29 +6,45 @@
 //! The invariant: for every function `f: F -> T` here and every `x: F`, `f(x)` and `x as T`
 //! are the same bits; for every composition the lint writes for `x as T`, the same.
 
-use std::{vec, vec::Vec};
-
+use blaze_own::FixedVec;
 use blaze_sim::Config;
 
 use super::*;
+
+/// The most boundary values of one type: an integer has 6 + 4 a bit (518 for 128 bits), a
+/// float 21 + 6 for each of 130 powers of two (801).
+const MOST_BOUNDARIES: usize = 1024;
+
+/// The boundary values of one type, on the stack.
+type Values<T> = FixedVec<T, MOST_BOUNDARIES>;
+
+/// `value` added to `out`; more than [`MOST_BOUNDARIES`] is the test's own bug, said.
+fn put<T>(out: &mut Values<T>, value: T) {
+    if out.push(value).is_err() {
+        panic!("a type has more than {MOST_BOUNDARIES} boundary values: raise MOST_BOUNDARIES");
+    }
+}
 
 /// The values of a type where an `as` from it changes how it behaves: the ends of every
 /// integer range, the float powers of two where precision runs out, the halves where rounding
 /// ties, NaN, the infinities and both zeros.
 trait Boundaries: Sized + Copy {
-    fn boundaries() -> Vec<Self>;
+    fn boundaries() -> Values<Self>;
 }
 
 macro_rules! integer_boundaries {
     ($($t:ty),*) => {$(
         impl Boundaries for $t {
-            fn boundaries() -> Vec<Self> {
-                let mut out = vec![<$t>::MIN, <$t>::MAX, 0, 1, <$t>::MIN.wrapping_add(1), <$t>::MAX - 1];
+            fn boundaries() -> Values<Self> {
+                let mut out = Values::new();
+                for v in [<$t>::MIN, <$t>::MAX, 0, 1, <$t>::MIN.wrapping_add(1), <$t>::MAX - 1] {
+                    put(&mut out, v);
+                }
                 for bit in 0..<$t>::BITS {
                     let one: $t = 1;
                     let power = one.wrapping_shl(bit);
                     for v in [power, power.wrapping_sub(1), power.wrapping_add(1), power.wrapping_neg()] {
-                        out.push(v);
+                        put(&mut out, v);
                     }
                 }
                 out
@@ -41,17 +57,20 @@ integer_boundaries!(u8, i8, u16, i16, u32, i32, u64, i64, u128, i128, usize, isi
 macro_rules! float_boundaries {
     ($($t:ty),*) => {$(
         impl Boundaries for $t {
-            fn boundaries() -> Vec<Self> {
-                let mut out = vec![
+            fn boundaries() -> Values<Self> {
+                let mut out = Values::new();
+                for v in [
                     <$t>::NAN, -<$t>::NAN, <$t>::INFINITY, <$t>::NEG_INFINITY, 0.0, -0.0,
                     <$t>::MAX, <$t>::MIN, <$t>::MIN_POSITIVE, -<$t>::MIN_POSITIVE, <$t>::EPSILON,
                     0.5, -0.5, 0.999_999, -0.999_999, 1.0, -1.0, 1.5, -1.5,
                     <$t>::from_bits(1), -<$t>::from_bits(1),
-                ];
+                ] {
+                    put(&mut out, v);
+                }
                 let mut power: $t = 1.0;
                 for _ in 0..130 {
                     for v in [power, -power, power - 1.0, power + 1.0, power * 1.5, -power - 1.0] {
-                        out.push(v);
+                        put(&mut out, v);
                     }
                     power *= 2.0;
                 }

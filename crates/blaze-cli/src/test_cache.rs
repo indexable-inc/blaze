@@ -650,21 +650,8 @@ impl VerifiedCache {
         cert: [u8; 32],
         closed_crates_digest: [u8; 32],
     ) -> Result<(usize, usize), CacheError> {
-        let ptr_key = verified_ptr_key(id);
-        let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(CacheError::Store)? else {
-            return Ok((0, 0));
-        };
-        let Some(lend) = lent.get(&state_key).map_err(CacheError::Store)? else {
-            return Err(CacheError::Corrupt("verified cache pointer names a missing record"));
-        };
-        if lend.tag != TestIndex::TAG {
-            return Err(CacheError::Corrupt("verified cache record has unexpected store tag"));
-        }
-        match decode_verified_status(lend.bytes, cert, closed_crates_digest, &mut self.closed, &mut self.workspace) {
-            VerifiedDecode::Loaded(closed, ws) => Ok((closed, ws)),
-            VerifiedDecode::StaleCertificate => Ok((0, 0)),
-            VerifiedDecode::Corrupt => Err(CacheError::Corrupt("malformed BZTV verified cache payload")),
-        }
+        let read = read_verified(lent, id, cert, closed_crates_digest, &mut self.closed, &mut self.workspace)?;
+        Ok(read.map_or((0, 0), |r| r.loaded))
     }
 
     /// Persists and pins `closed` + `workspace` under `(id, cert, closed_crates_digest)` when
@@ -803,23 +790,47 @@ pub(crate) fn load_verified_by_id<D: Driver>(
     into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
 ) -> Result<(usize, usize), DriveError> {
-    let store_err = |e: LentError| DriveError::CacheStore { what: "reading binary stub verified cache", why: CacheError::Store(e) };
-    let corrupt = |what: &'static str| DriveError::CacheStore { what: "reading binary stub verified cache", why: CacheError::Corrupt(what) };
+    let cert = *certificate.bytes();
+    let read = read_verified(lent, id, cert, cert, into_closed, into_workspace)
+        .map_err(|why| DriveError::CacheStore { what: "reading binary stub verified cache", why })?;
+    Ok(read.map_or((0, 0), |r| r.loaded))
+}
+
+/// One verified-pairs record read from the store ([`read_verified`]).
+struct VerifiedRead {
+    /// The pointer's key and the record's.
+    ptr_key: CasKey,
+    state_key: CasKey,
+    /// `(closed_loaded, workspace_loaded)`.
+    loaded: (usize, usize),
+}
+
+/// The one reader of a verified-pairs (`BZTV`) record for the identity `id`: `Ok(None)` for a
+/// genuine miss (no pointer, or the record was written under another `closed_crates_digest`);
+/// a store refusal, a pointer naming a missing record, a record of another tag and a payload
+/// that does not decode are typed errors (rule 3), never read as a miss.
+fn read_verified<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    id: ContentId,
+    cert: [u8; 32],
+    closed_crates_digest: [u8; 32],
+    into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
+    into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
+) -> Result<Option<VerifiedRead>, CacheError> {
     let ptr_key = verified_ptr_key(id);
-    let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(store_err)? else {
-        return Ok((0, 0));
+    let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(CacheError::Store)? else {
+        return Ok(None);
     };
-    let Some(lend) = lent.get(&state_key).map_err(store_err)? else {
-        return Err(corrupt("verified cache pointer names a missing record"));
+    let Some(lend) = lent.get(&state_key).map_err(CacheError::Store)? else {
+        return Err(CacheError::Corrupt("verified cache pointer names a missing record"));
     };
     if lend.tag != TestIndex::TAG {
-        return Err(corrupt("verified cache record has unexpected store tag"));
+        return Err(CacheError::Corrupt("verified cache record has unexpected store tag"));
     }
-    let cert = *certificate.bytes();
-    match decode_verified_status(lend.bytes, cert, cert, into_closed, into_workspace) {
-        VerifiedDecode::Loaded(closed, ws) => Ok((closed, ws)),
-        VerifiedDecode::StaleCertificate => Ok((0, 0)),
-        VerifiedDecode::Corrupt => Err(corrupt("malformed BZTV verified cache payload")),
+    match decode_verified_status(lend.bytes, cert, closed_crates_digest, into_closed, into_workspace) {
+        VerifiedDecode::Loaded(closed, ws) => Ok(Some(VerifiedRead { ptr_key, state_key, loaded: (closed, ws) })),
+        VerifiedDecode::StaleCertificate => Ok(None),
+        VerifiedDecode::Corrupt => Err(CacheError::Corrupt("malformed BZTV verified cache payload")),
     }
 }
 
@@ -827,8 +838,29 @@ pub(crate) fn load_verified_by_id<D: Driver>(
 /// Returns `true` iff `key` is currently held in `lent` (either as a plain record or a pointer
 /// record), without copying or lending its bytes. Prevents pinning absent/pre-swept keys in a root
 /// index (`Driven::root_names_held`).
-fn cas_key_held<D: Driver>(lent: &Lent<D, StoreAlloc>, key: &CasKey) -> bool {
-    matches!(lent.tag_of(key), Ok(Some(_)) | Err(LentError::PointerTag { .. }))
+/// Any other refusal of the probe is returned, never read as "not held" (rule 3).
+fn cas_key_held<D: Driver>(lent: &Lent<D, StoreAlloc>, key: &CasKey) -> Result<bool, LentError> {
+    match lent.tag_of(key) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(LentError::PointerTag { .. }) => Ok(true),
+        Err(why) => Err(why),
+    }
+}
+
+/// Keeps in `pairs` (in order) the pairs whose both keys [`cas_key_held`] says are held; the
+/// first refused probe is returned with `pairs` partly kept.
+fn keep_held_pairs<D: Driver>(lent: &Lent<D, StoreAlloc>, pairs: &mut AVec<'_, ([u8; 32], [u8; 32])>) -> Result<(), LentError> {
+    let mut kept = 0;
+    for at in 0..pairs.len() {
+        let (ik, ck) = pairs[at];
+        if cas_key_held(lent, &CasKey(ContentId(ik)))? && cas_key_held(lent, &CasKey(ContentId(ck)))? {
+            pairs[kept] = (ik, ck);
+            kept += 1;
+        }
+    }
+    pairs.truncate(kept);
+    Ok(())
 }
 
 /// Persists verified `(instance_key, content_key)` pairs (`BZTV`) for an arbitrary standalone cache
@@ -850,7 +882,7 @@ pub(crate) fn save_verified_by_id<D: Driver>(
         if closed_list.len() >= MOST_VERIFIED_PERSISTED {
             break;
         }
-        if cas_key_held(lent, &CasKey(ContentId(pair.0))) && cas_key_held(lent, &CasKey(ContentId(pair.1))) {
+        if cas_key_held(lent, &CasKey(ContentId(pair.0))).map_err(store_err)? && cas_key_held(lent, &CasKey(ContentId(pair.1))).map_err(store_err)? {
             closed_list.push(pair);
         }
     }
@@ -859,13 +891,13 @@ pub(crate) fn save_verified_by_id<D: Driver>(
         if ws_list.len() >= MOST_VERIFIED_PERSISTED {
             break;
         }
-        if cas_key_held(lent, &CasKey(ContentId(pair.0))) && cas_key_held(lent, &CasKey(ContentId(pair.1))) {
+        if cas_key_held(lent, &CasKey(ContentId(pair.0))).map_err(store_err)? && cas_key_held(lent, &CasKey(ContentId(pair.1))).map_err(store_err)? {
             ws_list.push(pair);
         }
     }
     let mut extra_held: AVec<'_, CasKey> = Vec::new_in(alloc);
     for key in extra_code_keys {
-        if cas_key_held(lent, &key) {
+        if cas_key_held(lent, &key).map_err(store_err)? {
             extra_held.push(key);
         }
     }
@@ -1836,7 +1868,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         certificate: &crate::start_list::Certificate,
         tools_digest: [u8; 32],
         alloc: Alloc<'a>,
-    ) -> (TestCache<'a, 'm, D>, AVec<'a, Head<'m>>, AVec<'a, Postings<'m>>, AVec<'a, Ask>) {
+    ) -> Result<(TestCache<'a, 'm, D>, AVec<'a, Head<'m>>, AVec<'a, Postings<'m>>, AVec<'a, Ask>), DriveError> {
         Self::open_with(lent, suite_specs, ids, certificate, tools_digest, OpenOpts::default(), alloc)
     }
 
@@ -1851,7 +1883,8 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         tools_digest: [u8; 32],
         opts: OpenOpts<'a>,
         alloc: Alloc<'a>,
-    ) -> (TestCache<'a, 'm, D>, AVec<'a, Head<'m>>, AVec<'a, Postings<'m>>, AVec<'a, Ask>) {
+    ) -> Result<(TestCache<'a, 'm, D>, AVec<'a, Head<'m>>, AVec<'a, Postings<'m>>, AVec<'a, Ask>), DriveError> {
+        let store_err = |e: LentError| DriveError::CacheStore { what: "reading test suite cache", why: CacheError::Store(e) };
         let cert = *certificate.bytes();
         let mut suites = Vec::with_capacity_in(suite_specs.len(), alloc);
         let mut heads = Vec::with_capacity_in(suite_specs.len(), alloc);
@@ -1887,7 +1920,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             let mut head = Head::EMPTY;
             let mut postings = Postings::EMPTY;
 
-            if let Some(loaded) = load_suite_state(lent, opts.checkout, sid, alloc)
+            if let Some(loaded) = load_suite_state(lent, opts.checkout, sid, alloc).map_err(store_err)?
                 && let Ok(opened_head) = Head::open(loaded.head_bytes)
                 && let Ok(opened_postings) = Postings::open(loaded.postings_bytes)
             {
@@ -2009,7 +2042,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         moved.sort_unstable();
         moved.dedup();
         let toolchain = suite_specs.first().map(|s| s.builder.toolchain);
-        (
+        Ok((
             TestCache {
                 lent,
                 checkout: opts.checkout,
@@ -2028,7 +2061,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             heads,
             postings_list,
             moved,
-        )
+        ))
     }
 
     /// Number of `FnEntry`s whose `instance_key` was recomputed during [`Self::open_with`].
@@ -2060,30 +2093,19 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
     /// - Closed/toolchain entries load whenever `closed_crates_digest` stands (surviving workspace
     ///   edits so `std`/`core`/`alloc`/dep callees skip `verify_instance` in O(1)).
     /// - Workspace entries load only when the suite's full `suite_cert` also stands.
-    /// Returns `(closed_loaded, workspace_loaded)`.
+    /// Returns `(closed_loaded, workspace_loaded)`; `(0, 0)` only for a genuine miss
+    /// ([`read_verified`]). A suite outside the cache, a store refusal and a malformed record are
+    /// typed errors, never read as nothing verified.
     pub(crate) fn load_verified(
         &mut self,
         suite: SuiteId,
         into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
         into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
-    ) -> (usize, usize) {
-        let Ok(idx) = usize::try_from(suite.0) else { return (0, 0) };
-        let Some(slot) = self.suites.get_mut(idx) else { return (0, 0) };
-        let ptr_key = verified_ptr_key(slot.id);
-        let Ok(Some(state_key)) = self.lent.pointed(TestIndex::TAG, &ptr_key) else { return (0, 0) };
-        let Ok(Some(lend)) = self.lent.get(&state_key) else { return (0, 0) };
-        if lend.tag != TestIndex::TAG {
-            return (0, 0);
-        }
-        let Some(loaded) = decode_verified(
-            lend.bytes,
-            slot.suite_cert,
-            slot.closed_crates_digest,
-            into_closed,
-            into_workspace,
-        ) else {
-            return (0, 0);
-        };
+    ) -> Result<(usize, usize), DriveError> {
+        let slot = usize::try_from(suite.0).ok().and_then(|idx| self.suites.get_mut(idx)).ok_or(DriveError::NoSuite { suite })?;
+        let read = read_verified(self.lent, slot.id, slot.suite_cert, slot.closed_crates_digest, into_closed, into_workspace)
+            .map_err(|why| DriveError::CacheStore { what: "reading a suite's verified cache", why })?;
+        let Some(VerifiedRead { ptr_key, state_key, loaded }) = read else { return Ok((0, 0)) };
         slot.loaded_verified_keys = Some((ptr_key, state_key));
         slot.loaded_verified_code_keys.clear();
         slot.loaded_verified_code_keys.reserve((into_closed.len() + into_workspace.len()) * 2);
@@ -2091,7 +2113,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             slot.loaded_verified_code_keys.push(CasKey(ContentId(ik)));
             slot.loaded_verified_code_keys.push(CasKey(ContentId(ck)));
         }
-        loaded
+        Ok(loaded)
     }
 
     /// Records CAS keys reached or written via `HomeCodeStore` for `suite` (program-class keys
@@ -2261,7 +2283,8 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         match self.lent.get(&key) {
             Ok(Some(lend)) if lend.tag == TestRun::TAG => Ok(matches!(result::open(lend.bytes), Ok(Verdict::Pass(_)))),
             Ok(_) => Ok(false),
-            Err(_) => Ok(false),
+            // A store that fails to read is the store's error by name, never "no pass here".
+            Err(why) => Err(DriveError::CacheStore { what: "reading a test's pass record", why: CacheError::Store(why) }),
         }
     }
 
@@ -2279,14 +2302,8 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             if let Some((mut closed_pairs, mut ws_pairs)) = slot.verified_to_save.take()
                 && (!closed_pairs.is_empty() || !ws_pairs.is_empty())
             {
-                closed_pairs.retain(|&(ik, ck)| {
-                    cas_key_held(self.lent, &CasKey(ContentId(ik)))
-                        && cas_key_held(self.lent, &CasKey(ContentId(ck)))
-                });
-                ws_pairs.retain(|&(ik, ck)| {
-                    cas_key_held(self.lent, &CasKey(ContentId(ik)))
-                        && cas_key_held(self.lent, &CasKey(ContentId(ck)))
-                });
+                keep_held_pairs(self.lent, &mut closed_pairs).map_err(store_err)?;
+                keep_held_pairs(self.lent, &mut ws_pairs).map_err(store_err)?;
                 if !closed_pairs.is_empty() || !ws_pairs.is_empty() {
                     closed_pairs.sort_unstable();
                     closed_pairs.dedup();
@@ -2315,7 +2332,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             } else if verified_keys.is_some() {
                 code_pins.reserve(slot.loaded_verified_code_keys.len());
                 for key in slot.loaded_verified_code_keys.iter() {
-                    if cas_key_held(self.lent, key) {
+                    if cas_key_held(self.lent, key).map_err(store_err)? {
                         code_pins.push(*key);
                     }
                 }
@@ -2324,7 +2341,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             if has_extra_code {
                 code_pins.reserve(slot.extra_code_keys.len());
                 for key in slot.extra_code_keys.iter() {
-                    if cas_key_held(self.lent, key) {
+                    if cas_key_held(self.lent, key).map_err(store_err)? {
                         code_pins.push(*key);
                     }
                 }
@@ -2498,7 +2515,15 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         if !self.toolchain_code_keys.is_empty()
             && let Some(toolchain) = self.toolchain
         {
-            self.toolchain_code_keys.retain(|key| cas_key_held(self.lent, key));
+            let mut kept = 0;
+            for at in 0..self.toolchain_code_keys.len() {
+                let key = self.toolchain_code_keys[at];
+                if cas_key_held(self.lent, &key).map_err(store_err)? {
+                    self.toolchain_code_keys[kept] = key;
+                    kept += 1;
+                }
+            }
+            self.toolchain_code_keys.truncate(kept);
             self.toolchain_code_keys.sort_unstable();
             self.toolchain_code_keys.dedup();
             if self.toolchain_code_keys.len() > INDEX_KEYS_MOST {
@@ -2572,19 +2597,28 @@ impl<D: Driver> Answers for TestCache<'_, '_, D> {
         #[cfg(not(test))]
         let address = compute_address(test, &fn_pairs, &read_pairs);
 
+        // Only "no record under the slot's key" is no answer (the test runs). A store that fails
+        // to read, a record that does not read, or one that is not this slot's verdict stops the
+        // command by name: never read as absent, so a test is never silently run again over it.
         let pass = match self.lent.get(&result_slot_key(address, Slot::Pass)) {
+            Ok(None) => None,
             Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
                 Ok(Verdict::Pass(passed)) => Some(passed),
-                _ => None,
+                Ok(Verdict::Fail(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
+                Err(why) => return Err(RunError::ResultRecord { test, slot: Slot::Pass, why }),
             },
-            _ => None,
+            Ok(Some(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
+            Err(why) => return Err(RunError::ResultStore { test, slot: Slot::Pass, why }),
         };
         let failure = match self.lent.get(&result_slot_key(address, Slot::Failure)) {
+            Ok(None) => None,
             Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
                 Ok(Verdict::Fail(failed)) => Some(failed),
-                _ => None,
+                Ok(Verdict::Pass(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Failure }),
+                Err(why) => return Err(RunError::ResultRecord { test, slot: Slot::Failure, why }),
             },
-            _ => None,
+            Ok(Some(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Failure }),
+            Err(why) => return Err(RunError::ResultStore { test, slot: Slot::Failure, why }),
         };
         Ok((address, AtAddress { pass, failure }))
     }
@@ -3246,41 +3280,36 @@ pub(crate) fn decode_verified_status(
     VerifiedDecode::Loaded(loaded_closed, loaded_workspace)
 }
 
-fn decode_verified(
-    bytes: &[u8],
-    suite_cert: [u8; 32],
-    closed_crates_digest: [u8; 32],
-    into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
-    into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
-) -> Option<(usize, usize)> {
-    match decode_verified_status(bytes, suite_cert, closed_crates_digest, into_closed, into_workspace) {
-        VerifiedDecode::Loaded(closed, ws) => Some((closed, ws)),
-        VerifiedDecode::StaleCertificate | VerifiedDecode::Corrupt => None,
-    }
-}
-
+/// The suite's persisted state, or `Ok(None)` for a miss: no pointer, a pointer whose target was
+/// let go (`LentError::TargetGone`, compaction over the cap), an absent record, a record of
+/// another tag, or a payload that does not decode. Any other refusal of the store is returned
+/// (rule 3), never read as a miss.
 fn load_suite_state<'a, 'm, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
     checkout: CheckoutHash,
     suite: ContentId,
     alloc: Alloc<'a>,
-) -> Option<LoadedState<'a, 'm>> {
+) -> Result<Option<LoadedState<'a, 'm>>, LentError> {
     let ptr_key = suite_head_ptr_key(checkout, suite);
-    let state_key = lent.pointed(TestIndex::TAG, &ptr_key).ok()??;
-    let lend = lent.get(&state_key).ok()??;
+    let state_key = match lent.pointed(TestIndex::TAG, &ptr_key) {
+        Ok(Some(key)) => key,
+        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+        Err(why) => return Err(why),
+    };
+    let Some(lend) = lent.get(&state_key)? else { return Ok(None) };
     if lend.tag != TestIndex::TAG {
-        return None;
+        return Ok(None);
     }
-    let decoded = decode_suite_state(lend.bytes, alloc)?;
-    let head_lend = lent.get(&decoded.head_key).ok()??;
+    let Some(decoded) = decode_suite_state(lend.bytes, alloc) else { return Ok(None) };
+    let Some(head_lend) = lent.get(&decoded.head_key)? else { return Ok(None) };
     if head_lend.tag != TestIndex::TAG {
-        return None;
+        return Ok(None);
     }
-    let postings_lend = lent.get(&decoded.postings_key).ok()??;
+    let Some(postings_lend) = lent.get(&decoded.postings_key)? else { return Ok(None) };
     if postings_lend.tag != TestPostings::TAG {
-        return None;
+        return Ok(None);
     }
-    Some(LoadedState {
+    Ok(Some(LoadedState {
         ptr_key,
         state_key,
         cert: decoded.cert,
@@ -3296,7 +3325,7 @@ fn load_suite_state<'a, 'm, D: Driver>(
         result_keys: decoded.result_keys,
         reads: decoded.reads,
         item_to_fns: decoded.item_to_fns,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -3573,7 +3602,7 @@ mod tests {
         // 1. Exact match: both closed and workspace verified pairs load.
         let mut loaded_closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut loaded_ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
-        assert_eq!(decode_verified(bytes.as_slice(), suite_a, closed_a, &mut loaded_closed, &mut loaded_ws), Some((2, 1)));
+        assert_eq!(decode_verified_status(bytes.as_slice(), suite_a, closed_a, &mut loaded_closed, &mut loaded_ws), VerifiedDecode::Loaded(2, 1));
         assert!(loaded_closed.contains(&([1u8; 32], [2u8; 32])));
         assert!(loaded_closed.contains(&([3u8; 32], [4u8; 32])));
         assert!(loaded_ws.contains(&([5u8; 32], [6u8; 32])));
@@ -3583,8 +3612,8 @@ mod tests {
         let mut after_ws_closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut after_ws_ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         assert_eq!(
-            decode_verified(bytes.as_slice(), suite_edited, closed_a, &mut after_ws_closed, &mut after_ws_ws),
-            Some((2, 0)),
+            decode_verified_status(bytes.as_slice(), suite_edited, closed_a, &mut after_ws_closed, &mut after_ws_ws),
+            VerifiedDecode::Loaded(2, 0),
         );
         assert!(after_ws_closed.contains(&([1u8; 32], [2u8; 32])));
         assert!(after_ws_closed.contains(&([3u8; 32], [4u8; 32])));
@@ -3594,8 +3623,8 @@ mod tests {
         let mut stale_closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut stale_ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         assert_eq!(
-            decode_verified(bytes.as_slice(), suite_a, closed_moved, &mut stale_closed, &mut stale_ws),
-            None,
+            decode_verified_status(bytes.as_slice(), suite_a, closed_moved, &mut stale_closed, &mut stale_ws),
+            VerifiedDecode::StaleCertificate,
         );
         assert!(stale_closed.is_empty());
         assert!(stale_ws.is_empty());
@@ -3611,10 +3640,61 @@ mod tests {
         raw.extend_from_slice(&0u32.to_le_bytes());
         let mut closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
-        assert!(
-            decode_verified(raw.as_slice(), [0xaa; 32], [0xcc; 32], &mut closed, &mut ws).is_none(),
-            "v1 BZTV must be rejected so v2 rebuilds cleanly",
+        assert_eq!(
+            decode_verified_status(raw.as_slice(), [0xaa; 32], [0xcc; 32], &mut closed, &mut ws),
+            VerifiedDecode::Corrupt,
+            "v1 BZTV must be refused, never loaded as v2 pairs",
         );
+    }
+
+    /// RULE 3 at the one verified-pairs reader (`read_verified`, behind `TestCache::load_verified`,
+    /// `load_verified_by_id` and `VerifiedCache::load_split`): a pointer at a record that does
+    /// not decode is refused (`CacheError::Corrupt`), never read as nothing verified. CONTROLS:
+    /// no pointer is the one miss (`Ok(None)`), and the same pointer moved to a well-formed
+    /// record loads its pair. THE PLANT: the `VerifiedDecode::Corrupt` arm read as `Ok(None)`
+    /// (what `TestCache::load_verified` did before) fails the second assertion.
+    #[test]
+    fn a_verified_record_that_does_not_decode_is_refused_not_a_miss() {
+        use blaze_cas::plain::Settings as StoreSettings;
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = config(FileName::new("store").expect("a store name"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
+        let lent = bstd::test::expect_ok(open(Sim::new(41, Faults::default()), cfg, alloc));
+        let id = ContentId([0x5a; 32]);
+        let cert = [0xa1; 32];
+        let mut closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
+        let mut ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
+
+        // Matched by variant with the rest bound (as plain_place_tests.rs does): `matches!`'s `_` arm drops a
+        // must-handle `LentError` unread.
+        match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
+            Ok(None) => {}
+            other => panic!("no pointer is a miss: {:?}", other.map(|read| read.is_some())),
+        }
+
+        let junk: &[u8] = b"not a BZTV record";
+        let junk_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, junk));
+        let _put = bstd::test::expect_ok(lent.put(&junk_key, Namespace::LOCAL, TestIndex::TAG, junk));
+        let _pointed = bstd::test::expect_ok(lent.point(TestIndex::TAG, &verified_ptr_key(id), &junk_key));
+        match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
+            Err(CacheError::Corrupt(_)) => {}
+            other => panic!("a record that does not decode must be refused, not read as nothing verified: {:?}", other.map(|read| read.is_some())),
+        }
+
+        let mut good = Vec::new_in(alloc);
+        encode_verified(cert, cert, &[([1; 32], [2; 32])], &[], &mut good);
+        let good_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, good.as_slice()));
+        let _put = bstd::test::expect_ok(lent.put(&good_key, Namespace::LOCAL, TestIndex::TAG, good.as_slice()));
+        let _pointed = bstd::test::expect_ok(lent.point(TestIndex::TAG, &verified_ptr_key(id), &good_key));
+        match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
+            Ok(Some(VerifiedRead { loaded: (1, 0), .. })) => {}
+            Ok(Some(VerifiedRead { loaded, .. })) => panic!("a well-formed record loaded {loaded:?}, not its one closed pair"),
+            Ok(None) => panic!("a well-formed record under today's certificate read as a miss"),
+            Err(why) => panic!("a well-formed record refused: {why}"),
+        }
     }
 
     #[test]
@@ -4110,8 +4190,8 @@ mod tests {
         // Reopen and prove BOTH worktrees kept their own independent heads (`micros` preserved!)
         // while reading the exact same shared 16-byte `BZTR` v2 pass record.
         let lent2 = open_store(lent.into_store().into_driver(), 2);
-        let Some(loaded_a) = load_suite_state(&lent2, wt_a, suite, alloc) else { panic!("wt_a head missing") };
-        let Some(loaded_b) = load_suite_state(&lent2, wt_b, suite, alloc) else { panic!("wt_b head missing") };
+        let Ok(Some(loaded_a)) = load_suite_state(&lent2, wt_a, suite, alloc) else { panic!("wt_a head missing") };
+        let Ok(Some(loaded_b)) = load_suite_state(&lent2, wt_b, suite, alloc) else { panic!("wt_b head missing") };
         let Ok(ha) = Head::open(loaded_a.head_bytes) else { panic!("open ha") };
         let Ok(hb) = Head::open(loaded_b.head_bytes) else { panic!("open hb") };
         assert_eq!(ha.row(test_id).map(|r| r.kept.micros), Some(123));
@@ -4208,7 +4288,8 @@ mod tests {
             tools_digest,
             OpenOpts { checkout, changed_items: None, reads: &src_v1, plant: TestCachePlant::None },
             alloc,
-        );
+        )
+        .expect("open_with v1");
         let mk_fn = |symbol: FnName, code_key: [u8; 32], id: u128| EnteredFn {
             symbol,
             code_key,
@@ -4299,7 +4380,8 @@ mod tests {
             tools_digest,
             OpenOpts { checkout, changed_items: None, reads: &src_v2, plant: TestCachePlant::None },
             alloc,
-        );
+        )
+        .expect("open_with v2");
         assert_eq!(moved2.as_slice(), &[Ask::Read(r_file)], "only edited fixture file ask must move");
         let mut affected = Vec::new_in(alloc);
         postings2[0].tests_of(Ask::Read(r_file), &mut affected);
@@ -4325,7 +4407,8 @@ mod tests {
             tools_digest,
             OpenOpts { checkout, changed_items: None, reads: &src_env_v2, plant: TestCachePlant::None },
             alloc,
-        );
+        )
+        .expect("open_with env_v2");
         assert_eq!(moved_env.as_slice(), &[Ask::Read(r_env)]);
         assert_eq!(cache_env.look(SuiteId(0), test_reader).ok(), Some(false));
         assert_eq!(cache_env.look(SuiteId(0), test_pure).ok(), Some(true));
@@ -4339,7 +4422,8 @@ mod tests {
             tools_digest,
             OpenOpts { checkout, changed_items: None, reads: &src_v1, plant: TestCachePlant::None },
             alloc,
-        );
+        )
+        .expect("open_with undo");
         assert!(moved_undo.is_empty());
         assert_eq!(cache_undo.look(SuiteId(0), test_reader).ok(), Some(true));
 
@@ -4358,7 +4442,8 @@ mod tests {
             tools_digest,
             OpenOpts { checkout, changed_items: None, reads: &src_v2, plant: TestCachePlant::IgnoreReadDigest },
             alloc,
-        );
+        )
+        .expect("open_with planted");
         assert_eq!(
             cache_planted.look(SuiteId(0), test_reader).ok(),
             Some(true),
@@ -4541,7 +4626,8 @@ mod tests {
             td,
             OpenOpts { checkout, changed_items: None, reads: &EMPTY_READ_SOURCE, plant: TestCachePlant::None },
             alloc,
-        );
+        )
+        .expect("open_with csr1");
         let mut head_rows = Vec::with_capacity_in(N_FNS, alloc);
         let mut post_pairs = Vec::with_capacity_in(N_FNS, alloc);
         let mut asks_storage: AVec<'_, [Ask; 1]> = Vec::with_capacity_in(N_FNS, alloc);
@@ -4604,7 +4690,8 @@ mod tests {
             td,
             OpenOpts { checkout, changed_items: Some(&changed), reads: &EMPTY_READ_SOURCE, plant: TestCachePlant::None },
             alloc,
-        );
+        )
+        .expect("open_with csr2");
         let mut expected_sym = [0u8; 32];
         expected_sym[0] = 0xD0;
         expected_sym[1] = 17;
@@ -4620,7 +4707,8 @@ mod tests {
             td,
             OpenOpts { checkout, changed_items: Some(&changed), reads: &EMPTY_READ_SOURCE, plant: TestCachePlant::SkipChangedItemIndex },
             alloc,
-        );
+        )
+        .expect("open_with csr planted");
         assert_eq!(cache_planted.rehashed_fns(), 0);
         assert!(moved_planted.is_empty(), "planted bug control: skipping CSR misses edited function 17");
     }

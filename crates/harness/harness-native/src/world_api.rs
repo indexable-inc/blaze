@@ -10,18 +10,27 @@
 //! An edit asked with `save` is kept in the journal (`$HARNESS_HOME/world.json`: the edits in order, each as it was
 //! asked but with the whole value it left, so a later launch reaches the same world) and replayed after the scene loads.
 //! A later edit of the same thing replaces the earlier one. `saved` lists it; `forget` drops one or all.
-use std::io::Write as _;
+//!
+//! A [`Call`]'s shape is the one serde's derive gave it (`#[serde(tag = "op", rename_all = "snake_case")]`): a map, its
+//! `op` naming the variant in snake case first, then every field in declaration order, written always (`None` as null);
+//! read with keys it does not know skipped, a `#[serde(default)]` field missing (or null) read as its default, any other
+//! missing field refused naming its path. The journal is that list, written with a two-space indent (serde_json's
+//! `to_vec_pretty`); a value's own maps (what flecs wrote) with their keys sorted, as serde_json's map held them.
+//! Each edit of the journal is read on its own ([`blaze_data::decode_list_isolated`]): one this app cannot read (a newer
+//! app's `op`) is said by its place and kept as it is on every write, never dropped and never taking the rest with it.
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
-use std::time::Duration;
+use core::time::Duration;
 
-use harness_proto::frame::{self, T_CBOR};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use blaze_data::{Cursor, FromValue, ShapeError, ToValue};
+use harness_proto::frame::T_CBOR;
+
+use crate::frame_io;
+use crate::proto::{self, H, Map, Value};
 
 /// The schema of the socket's messages: a kernel on another one is refused, naming both.
 pub const SCHEMA: u32 = 1;
@@ -33,56 +42,131 @@ const IDLE: Duration = Duration::from_secs(30);
 const CONNS: usize = 16;
 
 /// One thing asked of the world.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Call {
     /// A live agent's work mood. Never saved or replayed; only explicit live calls can cue audio.
-    Emotion { device: String, session: u64, emotion: crate::app::emotion::Emotion, #[serde(default)] reason: String },
+    Emotion { device: String, session: u64, emotion: crate::app::emotion::Emotion, reason: String },
     /// The entities flecs query `expr` matches, with the values of its terms.
     Query { expr: String },
     /// Entity `path` whole: its tags, pairs and components with their values.
     Get { path: String },
     /// Write `value` (the members it names) into `component` of entity `path`.
-    Set {
-        path: String,
-        component: String,
-        value: Value,
-        #[serde(default)]
-        save: bool,
-    },
+    Set { path: String, component: String, value: Value, save: bool },
     /// A scene variable (a token): read it, or with `value` write it (an `export mut` only; the members it names).
-    Token {
-        name: String,
-        #[serde(default)]
-        value: Option<Value>,
-        #[serde(default)]
-        save: bool,
-    },
+    Token { name: String, value: Option<Value>, save: bool },
     /// Run flecs script `code`.
-    Script {
-        code: String,
-        #[serde(default)]
-        save: bool,
-    },
+    Script { code: String, save: bool },
     /// Every component's type, or `component`'s.
-    Schema {
-        #[serde(default)]
-        component: Option<String>,
-    },
+    Schema { component: Option<String> },
     /// The journal: the edits kept, in order.
     Saved,
     /// Drop edit `index` of the journal, or all of it. What it did stays until the app is launched again.
-    Forget {
-        #[serde(default)]
-        index: Option<usize>,
-    },
+    Forget { index: Option<usize> },
 }
 
-/// A request as it arrives.
-#[derive(Deserialize)]
-struct Envelope {
-    schema: u32,
-    call: Value,
+impl Call {
+    /// Every `op`, in declaration order.
+    const OPS: &'static [&'static str] = &["emotion", "query", "get", "set", "token", "script", "schema", "saved", "forget"];
+
+    fn op(&self) -> &'static str {
+        Self::OPS[match self {
+            Self::Emotion { .. } => 0,
+            Self::Query { .. } => 1,
+            Self::Get { .. } => 2,
+            Self::Set { .. } => 3,
+            Self::Token { .. } => 4,
+            Self::Script { .. } => 5,
+            Self::Schema { .. } => 6,
+            Self::Saved => 7,
+            Self::Forget { .. } => 8,
+        }]
+    }
+}
+
+/// `v` with every map's keys in sorted order (serde_json's map was sorted, so what it wrote was).
+fn sorted(v: &Value, a: H) -> Value {
+    use blaze_data::{Build, Order, Visit, Walk};
+    let mut build = Build::new_in(a, a);
+    for visit in Walk::new_in(v, Order::Sorted, a) {
+        match visit {
+            Visit::Leaf(leaf) => build.value(leaf.copy_in(a)),
+            Visit::StartList(list) => build.start_list(list.len()),
+            Visit::StartMap(map) => build.start_map(map.len()),
+            Visit::Item(_) => {}
+            // The source's keys are unique, so none replaces.
+            Visit::Key(_, key) => build.key_last_wins(proto::text(key, a)),
+            Visit::EndList(_) | Visit::EndMap(_) => build.end(),
+        }
+    }
+    match build.finish() {
+        Some(v) => v,
+        None => unreachable!("a walk closes everything it opens"),
+    }
+}
+
+impl ToValue<H> for Call {
+    fn to_value(&self, a: H) -> Value {
+        let mut m = Map::new_in(a);
+        let mut put = |k: &str, v: Value| drop(m.insert(proto::text(k, a), v));
+        put("op", Value::Text(proto::text(self.op(), a)));
+        match self {
+            Self::Emotion { device, session, emotion, reason } => {
+                put("device", device.to_value(a));
+                put("session", session.to_value(a));
+                put("emotion", emotion.to_value(a));
+                put("reason", reason.to_value(a));
+            }
+            Self::Query { expr } => put("expr", expr.to_value(a)),
+            Self::Get { path } => put("path", path.to_value(a)),
+            Self::Set { path, component, value, save } => {
+                put("path", path.to_value(a));
+                put("component", component.to_value(a));
+                put("value", sorted(value, a));
+                put("save", Value::Bool(*save));
+            }
+            Self::Token { name, value, save } => {
+                put("name", name.to_value(a));
+                put("value", value.as_ref().map_or(Value::Null, |v| sorted(v, a)));
+                put("save", Value::Bool(*save));
+            }
+            Self::Script { code, save } => {
+                put("code", code.to_value(a));
+                put("save", Value::Bool(*save));
+            }
+            Self::Schema { component } => put("component", component.to_value(a)),
+            Self::Saved => {}
+            Self::Forget { index } => put("index", index.to_value(a)),
+        }
+        Value::Map(m)
+    }
+}
+
+impl FromValue<H> for Call {
+    fn from_value(c: &Cursor<'_, '_, H>) -> Result<Call, ShapeError<H>> {
+        let op = c.field("op")?.one_of(Self::OPS)?;
+        // A `#[serde(default)]` field: missing or null is its default.
+        let save = |f: &blaze_data::Fields<'_, '_, '_, H>| f.take_opt::<bool>("save").map(Option::unwrap_or_default);
+        // The keys not taken (the tag, a newer kernel's field) are skipped, as serde's derive skipped them.
+        let (call, _skipped) = c.fields_allowing_extra(|f| {
+            Ok::<_, ShapeError<H>>(match op {
+                0 => Self::Emotion {
+                    device: f.take("device")?,
+                    session: f.take("session")?,
+                    emotion: f.take("emotion")?,
+                    reason: f.take_opt("reason")?.unwrap_or_default(),
+                },
+                1 => Self::Query { expr: f.take("expr")? },
+                2 => Self::Get { path: f.take("path")? },
+                3 => Self::Set { path: f.take("path")?, component: f.take("component")?, value: f.take("value")?, save: save(f)? },
+                4 => Self::Token { name: f.take("name")?, value: f.take_opt("value")?, save: save(f)? },
+                5 => Self::Script { code: f.take("code")?, save: save(f)? },
+                6 => Self::Schema { component: f.take_opt("component")? },
+                7 => Self::Saved,
+                _ => Self::Forget { index: f.take_opt("index")? },
+            })
+        })?;
+        Ok(call)
+    }
 }
 
 /// A call on its way to the main thread, and where its answer goes.
@@ -97,11 +181,11 @@ pub fn sock() -> PathBuf {
 }
 
 /// Serve the socket on threads of its own: each call comes out of the receiver, `wake` called so the main thread
-/// draws a frame and answers it.
+/// draws a frame and answers it. The threads' frames and messages are held in `a`.
 ///
 /// # Errors
 /// Another app already serves the socket, or it cannot be bound (named with its path).
-pub fn serve(wake: crate::app::Wake) -> Result<Receiver<Pending>, String> {
+pub fn serve(wake: crate::app::Wake, a: H) -> Result<Receiver<Pending>, String> {
     let path = sock();
     if UnixStream::connect(&path).is_ok() {
         return Err(format!("another harness app already serves {}", path.display()));
@@ -119,12 +203,12 @@ pub fn serve(wake: crate::app::Wake) -> Result<Receiver<Pending>, String> {
                 let Ok(mut s) = conn else { continue };
                 if live.fetch_add(1, Ordering::AcqRel) >= CONNS {
                     live.fetch_sub(1, Ordering::AcqRel);
-                    let _ = answer(&mut s, &Err(format!("the app already serves {CONNS} world connections: close one")));
+                    let _ = answer(&mut s, &Err(format!("the app already serves {CONNS} world connections: close one")), a);
                     continue;
                 }
                 let (tx, wake, live) = (tx.clone(), wake.clone(), live.clone());
                 let spawned = std::thread::Builder::new().name("world-conn".into()).spawn(move || {
-                    connection(s, &tx, &wake);
+                    connection(s, &tx, &wake, a);
                     live.fetch_sub(1, Ordering::AcqRel);
                 });
                 if let Err(e) = spawned {
@@ -137,34 +221,38 @@ pub fn serve(wake: crate::app::Wake) -> Result<Receiver<Pending>, String> {
 }
 
 /// Write one answer.
-fn answer(s: &mut UnixStream, r: &Result<Value, String>) -> std::io::Result<()> {
+fn answer(s: &mut UnixStream, r: &Result<Value, String>, a: H) -> std::io::Result<()> {
     let m = match r {
-        Ok(v) => json!({"ok": v}),
-        Err(e) => json!({"error": e}),
+        Ok(v) => blaze_data::value!(in a; {"ok": v}),
+        Err(e) => blaze_data::value!(in a; {"error": e}),
     };
-    s.write_all(&frame::frame(T_CBOR, &harness_proto::cbor::encode(&m)))
+    frame_io::write(s, T_CBOR, &proto::encode(&m, a), a)
 }
 
 /// One connection: each request answered in turn, until it closes, idles past [`IDLE`] or sends what is not a request.
-fn connection(mut s: UnixStream, tx: &Sender<Pending>, wake: &crate::app::Wake) {
+fn connection(mut s: UnixStream, tx: &Sender<Pending>, wake: &crate::app::Wake, a: H) {
     if s.set_read_timeout(Some(IDLE)).is_err() {
         return;
     }
-    while let Ok(Some((t, body))) = frame::read(&mut s) {
-        let r = if t == T_CBOR { ask(&body, tx, wake) } else { Err(format!("a frame of type {t} where a request belongs")) };
-        if answer(&mut s, &r).is_err() {
+    while let Ok(Some((t, body))) = frame_io::read(&mut s, a) {
+        let r = if t == T_CBOR { ask(&body, tx, wake, a) } else { Err(format!("a frame of type {t} where a request belongs")) };
+        if answer(&mut s, &r, a).is_err() {
             return;
         }
     }
 }
 
-/// One request's answer: read, checked, handed to the main thread and waited for.
-fn ask(body: &[u8], tx: &Sender<Pending>, wake: &crate::app::Wake) -> Result<Value, String> {
-    let env: Envelope = harness_proto::cbor::decode(body).map_err(|e| format!("a request is {{schema, call}} in CBOR: {e}"))?;
-    if env.schema != SCHEMA {
-        return Err(format!("this app speaks world schema {SCHEMA}, the request {}: restart the older of the two", env.schema));
+/// One request's answer: read, checked, handed to the main thread and waited for. A request is the map
+/// `{schema, call}`.
+fn ask(body: &[u8], tx: &Sender<Pending>, wake: &crate::app::Wake, a: H) -> Result<Value, String> {
+    let env: Value = proto::decode(body, a).map_err(|e| format!("a request is {{schema, call}} in CBOR: {e}"))?;
+    let schema = env.get("schema").and_then(Value::as_u64);
+    if schema != Some(u64::from(SCHEMA)) {
+        let said = schema.map_or_else(|| "none".to_owned(), |s| s.to_string());
+        return Err(format!("this app speaks world schema {SCHEMA}, the request {said}: restart the older of the two"));
     }
-    let call: Call = serde_json::from_value(env.call).map_err(|e| format!("not a world call: {e}"))?;
+    let call = env.get("call").ok_or_else(|| "not a world call: the request has no `call`".to_owned())?;
+    let call: Call = Cursor::root(call, a).get().map_err(|e| format!("not a world call: {e}"))?;
     let (answer, got) = sync_channel(1);
     tx.send(Pending { call, answer }).map_err(|_| "the app is quitting".to_owned())?;
     wake();
@@ -176,25 +264,70 @@ fn journal_path() -> PathBuf {
     crate::link::home().join("world.json")
 }
 
-/// The journal: the edits kept, in order. None there is an empty one.
-///
-/// # Errors
-/// A journal that cannot be read or is not a list of calls, named with its path: it is never silently taken for empty.
-pub fn journal() -> Result<Vec<Call>, String> {
-    let path = journal_path();
-    match std::fs::read(&path) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: not a list of world edits: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+/// One edit of the journal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kept {
+    /// An edit this app reads.
+    Edit(Call),
+    /// An edit it cannot (a newer app's): why, and its value, written back as it was.
+    Unread { why: String, raw: Value },
+}
+
+impl Kept {
+    /// Its value in the journal.
+    fn value(&self, a: H) -> Value {
+        match self {
+            Self::Edit(c) => c.to_value(a),
+            Self::Unread { raw, .. } => raw.copy_in(a),
+        }
     }
 }
 
+/// How the journal is read: blaze-json's shipped bounds, a duplicate key last-wins (serde_json's reading of one).
+const LIMITS: blaze_json::Limits = blaze_json::Limits { duplicates: blaze_json::Duplicates::LastWins, ..blaze_json::Limits::SHIPPED };
+
+/// The journal: the edits kept, in order, each read on its own. None there is an empty one.
+///
+/// # Errors
+/// A journal that cannot be read or is not a list, named with its path: it is never silently taken for empty.
+pub fn journal(a: H) -> Result<Vec<Kept>, String> {
+    let path = journal_path();
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let v = blaze_json::read_in(&bytes, LIMITS, a).map_err(|e| format!("{}: not JSON: {e}", path.display()))?;
+    let list = blaze_data::decode_list_isolated(&Cursor::root(&v, a), |c| c.get::<Call>())
+        .map_err(|e| format!("{}: not a list of world edits: {e}", path.display()))?;
+    Ok(list
+        .items
+        .into_iter()
+        .map(|item| match item {
+            blaze_data::ItemOutcome::Ok(call) => Kept::Edit(call),
+            blaze_data::ItemOutcome::Degraded { error, raw, .. } => Kept::Unread { why: error.to_string(), raw },
+        })
+        .collect())
+}
+
+/// The journal as the list `saved` answers and the file holds.
+#[must_use]
+pub fn journal_value(edits: &[Kept], a: H) -> Value {
+    let mut list = proto::List::with_capacity_in(edits.len(), a);
+    for e in edits {
+        list.push(e.value(a));
+    }
+    Value::List(list)
+}
+
 /// Write the journal whole: beside it, then renamed over it, so a crash leaves the old one or the new.
-fn write_journal(edits: &[Call]) -> Result<(), String> {
+fn write_journal(edits: &[Kept], a: H) -> Result<(), String> {
     let path = journal_path();
     let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_vec_pretty(edits).map_err(|e| format!("the journal: {e}"))?;
-    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| format!("{}: {e}", path.display()))
+    // The calls' keys as serde wrote a struct (declaration order), their values' as built here (sorted).
+    let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
+    let text = blaze_json::to_string_in(&journal_value(edits, a), options, a).map_err(|e| format!("the journal: {e}"))?;
+    std::fs::write(&tmp, text.as_str()).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Whether `a` and `b` edit the same thing (one component of one entity, one token), so the later replaces the earlier.
@@ -206,11 +339,11 @@ fn same_target(a: &Call, b: &Call) -> bool {
     }
 }
 
-/// `edits` with `edit` kept: in place of an earlier edit of the same thing, at the end.
+/// `edits` with `edit` kept: in place of an earlier edit of the same thing, at the end. An unread edit stays.
 #[must_use]
-pub fn kept(mut edits: Vec<Call>, edit: Call) -> Vec<Call> {
-    edits.retain(|e| !same_target(e, &edit));
-    edits.push(edit);
+pub fn kept(mut edits: Vec<Kept>, edit: Call) -> Vec<Kept> {
+    edits.retain(|e| !matches!(e, Kept::Edit(e) if same_target(e, &edit)));
+    edits.push(Kept::Edit(edit));
     edits
 }
 
@@ -218,68 +351,104 @@ pub fn kept(mut edits: Vec<Call>, edit: Call) -> Vec<Call> {
 ///
 /// # Errors
 /// The journal cannot be read or written (named).
-pub fn keep(edit: Call) -> Result<(), String> {
-    write_journal(&kept(journal()?, edit))
+pub fn keep(edit: Call, a: H) -> Result<(), String> {
+    write_journal(&kept(journal(a)?, edit), a)
 }
 
 /// Drop edit `index` of the journal, or all of it; how many are left.
 ///
 /// # Errors
 /// No such edit, or the journal cannot be read or written (named).
-pub fn forget(index: Option<usize>) -> Result<usize, String> {
-    let mut edits = journal()?;
+pub fn forget(index: Option<usize>, a: H) -> Result<usize, String> {
+    let mut edits = journal(a)?;
     match index {
         Some(i) if i < edits.len() => _ = edits.remove(i),
         Some(i) => return Err(format!("the journal has {} edits: none at {i}", edits.len())),
         None => edits.clear(),
     }
-    write_journal(&edits)?;
+    write_journal(&edits, a)?;
     Ok(edits.len())
 }
 
-/// `into` with `from` laid over it: an object's members one by one, anything else whole. How a value that names only
+/// `into` with `from` laid over it: a map's members one by one, anything else whole. How a value that names only
 /// some members becomes the whole value to write.
-pub fn merge(into: &mut Value, from: Value) {
-    match (into, from) {
-        (Value::Object(a), Value::Object(b)) => {
-            for (k, v) in b {
-                merge(a.entry(k).or_insert(Value::Null), v);
+pub fn merge(into: &mut Value, from: Value, a: H) {
+    // `from` is matched by reference: `Value` has a `Drop`, so its map cannot be moved out of
+    // it by a pattern (E0509); its members are copied in, and a non-map `from` moves whole.
+    if let (Value::Map(m), Value::Map(members)) = (&mut *into, &from) {
+        for (k, v) in members.iter() {
+            match m.get_mut(k) {
+                Some(slot) => merge(slot, v.copy_in(a), a),
+                None => drop(m.insert(proto::text(k, a), v.copy_in(a))),
             }
         }
-        (slot, v) => *slot = v,
+        return;
     }
+    *into = from;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn h() -> H {
+        blaze_own::testing::heap().shared()
+    }
+
+    fn json(text: &str) -> Value {
+        blaze_json::read_in(text.as_bytes(), LIMITS, h()).unwrap()
+    }
+
+    fn call(text: &str) -> Result<Call, String> {
+        Cursor::root(&json(text), h()).get::<Call>().map_err(|e| e.to_string())
+    }
+
     #[test]
     fn a_later_edit_of_the_same_thing_replaces_the_earlier() {
-        let set = |c: &str, v: i64| Call::Set { path: "hn.Theme.card".into(), component: c.into(), value: json!(v), save: true };
-        let token = |v: i64| Call::Token { name: "tone_accent".into(), value: Some(json!(v)), save: true };
+        let set = |c: &str, v: i64| Call::Set { path: "hn.Theme.card".into(), component: c.into(), value: blaze_data::value!(in h(); v), save: true };
+        let token = |v: i64| Call::Token { name: "tone_accent".into(), value: Some(blaze_data::value!(in h(); v)), save: true };
         let script = Call::Script { code: "a {}".into(), save: true };
-        let mut j = Vec::new();
+        let unread = Kept::Unread { why: "newer".into(), raw: json(r#"{"op": "later"}"#) };
+        let mut j = vec![unread.clone()];
         for e in [set("Fill", 1), token(1), script.clone(), set("Shape", 1), set("Fill", 2), token(2), script.clone()] {
             j = kept(j, e);
         }
-        assert_eq!(j, [script.clone(), set("Shape", 1), set("Fill", 2), token(2), script]);
+        let edit = Kept::Edit;
+        assert_eq!(j, [unread, edit(script.clone()), edit(set("Shape", 1)), edit(set("Fill", 2)), edit(token(2)), edit(script)]);
     }
 
     #[test]
     fn a_partial_value_lays_over_the_whole() {
-        let mut v = json!({"dark": {"r": 0.1, "g": 0.2}, "light": {"r": 1.0}});
-        merge(&mut v, json!({"dark": {"g": 0.9}}));
-        assert_eq!(v, json!({"dark": {"r": 0.1, "g": 0.9}, "light": {"r": 1.0}}));
+        let mut v = json(r#"{"dark": {"r": 0.1, "g": 0.2}, "light": {"r": 1.0}}"#);
+        merge(&mut v, json(r#"{"dark": {"g": 0.9}}"#), h());
+        assert_eq!(v, json(r#"{"dark": {"r": 0.1, "g": 0.9}, "light": {"r": 1.0}}"#));
     }
 
     #[test]
     fn a_call_reads_as_the_kernel_writes_it() {
-        let c: Call = serde_json::from_value(json!({"op": "set", "path": "a.b", "component": "Fill", "value": {"x": 1}})).unwrap();
-        assert_eq!(c, Call::Set { path: "a.b".into(), component: "Fill".into(), value: json!({"x": 1}), save: false });
-        let mood: Call = serde_json::from_value(json!({"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "blocked"})).unwrap();
+        let c = call(r#"{"op": "set", "path": "a.b", "component": "Fill", "value": {"x": 1}}"#).unwrap();
+        assert_eq!(c, Call::Set { path: "a.b".into(), component: "Fill".into(), value: json(r#"{"x": 1}"#), save: false });
+        let mood = call(r#"{"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "blocked"}"#).unwrap();
         assert_eq!(mood, Call::Emotion { device: "/tmp/harnessd.sock".into(), session: 41, emotion: crate::app::emotion::Emotion::Blocked, reason: String::new() });
-        assert!(serde_json::from_value::<Call>(json!({"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "invented"})).is_err());
-        assert!(serde_json::from_value::<Call>(json!({"op": "nope"})).is_err());
+        assert!(call(r#"{"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "invented"}"#).is_err());
+        assert!(call(r#"{"op": "nope"}"#).is_err());
+        assert!(call(r#"{"op": "get"}"#).is_err(), "a field without a default must be there");
+        assert_eq!(call(r#"{"op": "get", "path": "x", "newer": 1}"#).unwrap(), Call::Get { path: "x".into() }, "an unknown key is skipped");
+    }
+
+    /// The journal's bytes are the ones serde_json's `to_vec_pretty` of the derive wrote: the tag first, every field in
+    /// declaration order (a `None` as null), a value's maps sorted, a two-space indent; and they read back the same.
+    #[test]
+    fn the_journal_is_written_as_serde_wrote_it() {
+        let edits = [
+            Kept::Edit(Call::Set { path: "p".into(), component: "Fill".into(), value: json(r#"{"z": 1, "a": 2}"#), save: true }),
+            Kept::Edit(Call::Token { name: "t".into(), value: None, save: true }),
+        ];
+        let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
+        let text = blaze_json::to_string_in(&journal_value(&edits, h()), options, h()).unwrap();
+        let serde = "[\n  {\n    \"op\": \"set\",\n    \"path\": \"p\",\n    \"component\": \"Fill\",\n    \"value\": {\n      \"a\": 2,\n      \"z\": 1\n    },\n    \"save\": true\n  },\n  {\n    \"op\": \"token\",\n    \"name\": \"t\",\n    \"value\": null,\n    \"save\": true\n  }\n]";
+        assert_eq!(text.as_str(), serde);
+        let back = blaze_data::decode_list_isolated(&Cursor::root(&json(serde), h()), |c| c.get::<Call>()).unwrap();
+        assert!(back.is_all_ok());
     }
 }

@@ -38,8 +38,8 @@ struct Memory(StdMap<StdString, StdVec<u8>>);
 impl Shelf for Memory {
     type Error = &'static str;
     type Bytes = StdVec<u8>;
-    fn place(&self) -> &str {
-        "/shelf"
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
         Ok(self.0.get(name).map(|b| b.len() as u64))
@@ -638,7 +638,7 @@ fn a_dependencys_records_are_equal_in_two_workspaces() {
         let (i, j) = (at(&first), at(&second));
         assert_eq!(first.crates[i].input.key, second.crates[j].input.key, "`{name}`: another key");
         let (x, y) = (a.krate(i), b.krate(j));
-        let names = |n| blaze_scope::names_record::encode(n, g()).unwrap_or_else(|e| panic!("`{name}`'s names record: {e:?}"));
+        let names = |n| blaze_scope::names_record::encode(blaze_own::testing::arena(), n).unwrap_or_else(|e| panic!("`{name}`'s names record: {e:?}"));
         let items = |n| blaze_scope::items_record::encode(n, g()).unwrap_or_else(|e| panic!("`{name}`'s items record: {e:?}"));
         assert!(names(x).as_slice() == names(y).as_slice(), "`{name}`: the names records differ between the two workspaces");
         assert!(
@@ -654,7 +654,7 @@ fn a_dependencys_records_are_equal_in_two_workspaces() {
 
 /// Target-side `extern crate proc_macro;` on a non-`proc-macro` Rust library (e.g. `proc_macro2`
 /// with `feature = "proc-macro"`) resolves through `World::sysroot.proc_macro` and round-trips
-/// through `CrateList` v9; without `extern crate proc_macro;`, the same library fails with
+/// through `CrateList` (v9 on); without `extern crate proc_macro;`, the same library fails with
 /// unresolved `proc_macro` (proving `proc_macro` is NOT leaked into `Externs::prelude`).
 #[test]
 fn target_lib_extern_crate_proc_macro_resolves_and_negative_control_fails() {

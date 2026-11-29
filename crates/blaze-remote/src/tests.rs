@@ -6,37 +6,62 @@
 //! nothing of an organisation's namespace is under public; no client checks one object twice.
 //! Each planted bug ([`Plant`]) is caught by the oracle that states it. Every choice of a case
 //! (its records, every client's latencies and faults, whose turn it is) is drawn from one tape.
+//!
+//! Everything is in the test heap (`blaze_own::testing::heap`); each client counts its checks
+//! in a [`Ledger`] of its own. `std` is named by path only, each use with its reason: the
+//! store's segment writer and directory source answer in std's types, blaze-sim's `Broke`
+//! holds std's text, and the command tests read and write a temporary directory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use core::cell::Cell;
 
-use blaze_cas::plain::{ENTRY, FOOTER, HEADER, Namespace, SEGMENT_MOST};
+use blaze_cas::plain::{ENTRY, FOOTER, HEADER, LocalDir, Namespace, SEGMENT_MOST, Source};
 use blaze_ids::ContentId;
 use blaze_keyed::{
     kind::{ActionResult, Kind, Origin, Tag, ToolId},
-    store::{Located, Refused, Source, StoreError, Verifier, WireError},
+    store::{Located, Refused, StoreError, Verifier, WireError},
 };
-use blaze_sim::{Broke, Config, Tape};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Box, CollectIn, EnvView, Erased, OsStr, String, Vec, format_in, vec_in};
+use blaze_sim::{Broke, Broken, Config, Tape};
 
 use crate::{
     PLANT, Plant,
-    bucket::{Bucket, Failure, Machine, Reply, Step, Ticket, drive},
+    bucket::{Bucket, Failure, Machine, Misuse, Op, Replies, Step, drive::drive},
     bundle::{self, Bundle, BundleId},
-    exec::{self, Batch, Outcome, RecordRef, Sent, Status, Usage},
+    cmd::Connect,
+    exec::{self, Batch, ExecRefused, Outcome, RecordRef, Sent, Status, Usage},
     expire,
     fake::{self, Fake, Faults, Shared},
     find::Cache,
-    name::{self, Toolchain},
+    name::{self, ObjectName, Toolchain},
     privacy,
-    push::{self, BundleOut, Plan, Push},
     pull::{Proven, Remote},
+    push::{self, BundleOut, Plan, Push},
     segment::{self, SegmentId, SegmentLen, SegmentRef},
     settings::Settings,
     shard::{self, Entry, Root, Run, ShardRef},
-    trust::{self, ClientChecks, KeyEntry, KeyList, PublicKey, Roles, Signer, Statement, Tier, Trusted, Why},
-    wire::Bounded,
+    trust::{self, KeyEntry, KeyList, Ledger, PublicKey, Roles, Signer, Statement, Tier, Trusted, Why},
+    wire::{Bounded, hex},
 };
 
 const TOOLCHAIN: &str = "nightly-2026-11-13";
+
+/// The test heap's handle: every case's allocator.
+fn alloc() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+/// A finding or a failure of a case, in the case's allocator.
+type Text<'a> = String<Alloc<'a>>;
+
+/// A finding in blaze-sim's words: its `Broke` holds std's text (a gap: blaze-sim on
+/// blaze-own's `String`), so the message is copied there at this one edge.
+fn broke(it: Text<'_>) -> Broke {
+    Broke::Oracle(it.as_str().into())
+}
+
+/// A segment as the store's writer makes it: std's vector in our allocator (blaze-cas answers
+/// std's `Vec`).
+type Seg<'a> = std::vec::Vec<u8, Alloc<'a>>;
 
 fn org() -> Namespace {
     Namespace::named("acme")
@@ -54,24 +79,24 @@ impl World {
         World { anchor: Signer::from_seed(&[seed; 32]), builder: Signer::from_seed(&[seed.wrapping_add(1); 32]), toolchain: Toolchain::new(TOOLCHAIN).expect("a toolchain name") }
     }
 
-    fn key_list(&self, namespace: Namespace) -> Vec<u8> {
-        let keys = Bounded::new(vec![KeyEntry { key: self.builder.public(), roles: Roles(Roles::BUILD.0 | Roles::ROOT.0), revoked: false, from: 0, until: u64::MAX }]).expect("one key");
-        KeyList { namespace, serial: 1, issued: 0, keys }.encode(&self.anchor)
+    fn key_list<'a>(&self, namespace: Namespace, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
+        let keys = Bounded::new(vec_in![alloc; KeyEntry { key: self.builder.public(), roles: Roles(Roles::BUILD.0 | Roles::ROOT.0), revoked: false, from: 0, until: u64::MAX }]).expect("one key");
+        KeyList { namespace, serial: 1, issued: 0, keys }.encode(&self.anchor, alloc)
     }
 
-    fn trusted(&self) -> Trusted {
-        let mut trusted = Trusted::new(self.toolchain.clone());
-        trusted.anchor(Namespace::PUBLIC, vec![self.anchor.public()]);
-        trusted.anchor(org(), vec![self.anchor.public()]);
+    fn trusted<'a>(&self, alloc: Alloc<'a>) -> Trusted<'a> {
+        let mut trusted = Trusted::new(self.toolchain.clone(), alloc);
+        trusted.anchor(Namespace::PUBLIC, &[self.anchor.public()]);
+        trusted.anchor(org(), &[self.anchor.public()]);
         trusted
     }
 }
 
 /// Records by key: each one's kind (its tag) and payload.
-type Records = BTreeMap<[u8; 32], (Tag, Vec<u8>)>;
+type Records<'a> = BTreeMap<[u8; 32], (Tag, Vec<u8, Alloc<'a>>), Alloc<'a>>;
 
-fn records(tape: &Tape, n: usize) -> Records {
-    let mut out = Records::new();
+fn records<'a>(tape: &Tape, n: usize, alloc: Alloc<'a>) -> Records<'a> {
+    let mut out = BTreeMap::new_in(alloc);
     for _ in 0..n {
         let mut key = [0u8; 32];
         tape.fill(&mut key, "key");
@@ -82,96 +107,121 @@ fn records(tape: &Tape, n: usize) -> Records {
             low.copy_from_slice(&key[..8]);
             key[..8].copy_from_slice(&u64::from_le_bytes(low).wrapping_add(1).to_le_bytes());
         }
-        let mut payload = vec![0u8; 1 + tape.index(200, "payload len")];
+        let mut payload = vec_in![alloc; 0u8; 1 + tape.index(200, "payload len")];
         tape.fill(&mut payload, "payload");
         out.insert(key, (Tag(tape.index(64, "tag") as u16), payload));
     }
     out
 }
 
-/// A segment of `namespace` holding `recs`, by the store's own writer.
-fn segment_of(namespace: Namespace, recs: &[([u8; 32], (Tag, Vec<u8>))]) -> Vec<u8> {
-    let all: Vec<(RecordRef, Vec<u8>)> = recs.iter().map(|(key, (tag, payload))| (RecordRef { tag: *tag, key: ContentId(*key) }, payload.clone())).collect();
-    segment::make(namespace, &all).expect("the store's writer takes records of a test's size")
-}
-
-fn segments_of(namespace: Namespace, recs: &Records, per: usize) -> Vec<Vec<u8>> {
-    let all: Vec<([u8; 32], (Tag, Vec<u8>))> = recs.iter().map(|(k, v)| (*k, v.clone())).collect();
-    all.chunks(per).map(|chunk| segment_of(namespace, chunk)).collect()
-}
-
-fn plan<'a>(w: &'a World, namespace: Namespace, segs: &'a [Vec<u8>], bundles: Vec<BundleOut>, cas: bool) -> Plan<'a> {
-    Plan {
-        namespace,
-        root_name: "main".to_owned(),
-        tier: Tier::Top,
-        signer: &w.builder,
-        key_list: w.key_list(namespace),
-        trusted: w.trusted(),
-        segments: segs.iter().map(Vec::as_slice).collect(),
-        bundles,
-        rebuilt: Vec::new(),
-        sample_per_1024: 1024,
-        cas,
-        now_s: 1_000,
+/// A copy of `recs` in `alloc`.
+fn copied<'a>(recs: &Records<'_>, alloc: Alloc<'a>) -> Records<'a> {
+    let mut out = BTreeMap::new_in(alloc);
+    for (key, (tag, payload)) in recs.iter() {
+        out.insert(*key, (*tag, Vec::from_slice_in(payload, alloc)));
     }
-}
-
-/// One push by a fresh client; its checks are held to once each.
-fn push_with(w: &World, store: &Shared, namespace: Namespace, segs: &[Vec<u8>], tape: &Tape, faults: Faults, cas: bool) -> Result<push::Report, Failure> {
-    trust::reset_checks();
-    let mut machine = Push::new(plan(w, namespace, segs, Vec::new(), cas))?;
-    let mut bucket = Fake::new(store, tape, faults);
-    let out = drive(&mut machine, &mut bucket, &mut |()| Ok(()));
-    assert_eq!(trust::checks().twice, 0, "a pusher checked one object twice: {:?}", trust::checks());
     out
 }
 
-fn push_clean(w: &World, store: &Shared, namespace: Namespace, segs: &[Vec<u8>]) -> push::Report {
+/// One record of [`Records`], as its iterator hands it.
+type Pair<'r, 'a> = (&'r [u8; 32], &'r (Tag, Vec<u8, Alloc<'a>>));
+
+/// A segment of `namespace` holding `recs`, by the store's own writer.
+fn segment_of<'a>(namespace: Namespace, recs: &[Pair<'_, '_>], alloc: Alloc<'a>) -> Seg<'a> {
+    let all: Vec<(RecordRef, &[u8]), Alloc<'a>> = recs.iter().map(|(key, (tag, payload))| (RecordRef { tag: *tag, key: ContentId(**key) }, payload.as_slice())).collect_in(alloc);
+    segment::make(namespace, &all, alloc).expect("the store's writer takes records of a test's size")
+}
+
+fn segments_of<'a>(namespace: Namespace, recs: &Records<'_>, per: usize, alloc: Alloc<'a>) -> Vec<Seg<'a>, Alloc<'a>> {
+    let all: Vec<Pair<'_, '_>, Alloc<'a>> = recs.iter().collect_in(alloc);
+    all.chunks(per).map(|chunk| segment_of(namespace, chunk, alloc)).collect_in(alloc)
+}
+
+/// The segments as the plan takes them: a slice of each.
+fn slices<'s, 'a>(segs: &'s [Seg<'_>], alloc: Alloc<'a>) -> Vec<&'s [u8], Alloc<'a>> {
+    segs.iter().map(|it| it.as_slice()).collect_in(alloc)
+}
+
+/// The plan of a push by the world's builder; what it borrows is the caller's.
+fn plan<'p, 'a>(w: &'p World, namespace: Namespace, key_list: &'p [u8], segments: &'p [&'p [u8]], bundles: Vec<BundleOut<'a>, Alloc<'a>>, cas: bool, ledger: &'p Ledger<'a>, alloc: Alloc<'a>) -> Plan<'p, 'a> {
+    Plan {
+        namespace,
+        root_name: "main",
+        tier: Tier::Top,
+        signer: &w.builder,
+        key_list,
+        trusted: w.trusted(alloc),
+        segments,
+        bundles,
+        rebuilt: &[],
+        sample_per_1024: 1024,
+        cas,
+        now_s: 1_000,
+        ledger,
+        alloc,
+    }
+}
+
+/// One push by a fresh client (a ledger of its own); its checks are held to once each.
+fn push_with<'a>(w: &World, store: &Shared<'a>, namespace: Namespace, segs: &[Seg<'_>], tape: &Tape, faults: Faults, cas: bool) -> Result<push::Report, Failure<'a>> {
+    let alloc = store.borrow().alloc();
+    let ledger = Ledger::new(alloc);
+    let key_list = w.key_list(namespace, alloc);
+    let segments = slices(segs, alloc);
+    let mut machine = Push::new(plan(w, namespace, &key_list, &segments, Vec::new_in(alloc), cas, &ledger, alloc))?;
+    let mut bucket = Fake::new(store, tape, faults);
+    let out = drive(&mut machine, &mut bucket, &mut |()| Ok(()), alloc);
+    assert_eq!(ledger.checks().twice, 0, "a pusher checked one object twice: {:?}", ledger.checks());
+    out
+}
+
+fn push_clean(w: &World, store: &Shared<'_>, namespace: Namespace, segs: &[Seg<'_>]) -> push::Report {
     // No faults: the client draws nothing.
     push_with(w, store, namespace, segs, &Tape::seeded(1), Faults::default(), true).unwrap_or_else(|it| panic!("a clean push failed: {it}"))
 }
 
 /// What a fresh client pulls of `keys` in `namespace`: every record of every segment handed to
 /// it, read through the proof. A client that checks an object twice is an error.
-fn pull_all(w: &World, store: &Shared, namespace: Namespace, keys: &[[u8; 32]]) -> Result<Records, String> {
-    trust::reset_checks();
+fn pull_all<'a>(w: &World, store: &Shared<'a>, namespace: Namespace, keys: &[[u8; 32]]) -> Result<Records<'a>, Text<'a>> {
+    let alloc = store.borrow().alloc();
+    let ledger = Ledger::new(alloc);
     let mut bucket = Fake::new(store, &Tape::seeded(7), Faults::default());
-    let mut remote = Remote::new(&mut bucket, "main", w.trusted());
-    let mut got = Records::new();
-    let pulled = remote.pull(namespace, keys.to_vec(), &mut |proven: Proven| {
+    let mut remote = Remote::new(&mut bucket, "main", w.trusted(alloc), &ledger, alloc);
+    let mut got = BTreeMap::new_in(alloc);
+    let pulled = remote.pull(namespace, Vec::from_slice_in(keys, alloc), &mut |proven: Proven<'a>| {
         for rec in proven.records() {
-            got.insert(rec.key, (rec.tag, proven.payload(rec).to_vec()));
+            got.insert(rec.key, (rec.tag, Vec::from_slice_in(proven.payload(rec), alloc)));
         }
         Ok(())
     });
-    let checks = trust::checks();
+    let checks = ledger.checks();
     if checks.twice != 0 {
-        return Err(format!("a client checked one object twice: {checks:?}"));
+        return Err(format_in!(alloc, "a client checked one object twice: {checks:?}"));
     }
-    pulled.map_err(|it| format!("unreadable: {it}"))?;
+    pulled.map_err(|it| format_in!(alloc, "unreadable: {it}"))?;
     Ok(got)
 }
 
 /// The oracle, after any run: nothing private under public; the bucket readable; every record
 /// of `committed` pulled as pushed; every record pulled one that was pushed (`committed` or
 /// `maybe`, a push that may or may not have landed) to this namespace.
-fn oracle(w: &World, store: &Shared, namespace: Namespace, committed: &Records, maybe: &Records) -> Result<(), String> {
-    for (name, object) in &store.borrow().objects {
+fn oracle<'a>(w: &World, store: &Shared<'a>, namespace: Namespace, committed: &Records<'_>, maybe: &Records<'_>) -> Result<(), Text<'a>> {
+    let alloc = store.borrow().alloc();
+    for (name, object) in store.borrow().objects.iter() {
         if name.starts_with("public/") && name.contains("/segments/") && !name.ends_with(".statement") && object.bytes.get(8..16).is_none_or(|it| it != [0; 8]) {
-            return Err(format!("{name}: a segment of another namespace under public"));
+            return Err(format_in!(alloc, "{name}: a segment of another namespace under public"));
         }
     }
-    let keys: Vec<[u8; 32]> = committed.keys().chain(maybe.keys()).copied().collect();
+    let keys: Vec<[u8; 32], Alloc<'a>> = committed.keys().chain(maybe.keys()).copied().collect_in(alloc);
     let got = pull_all(w, store, namespace, &keys)?;
-    for (key, value) in committed {
+    for (key, value) in committed.iter() {
         if got.get(key) != Some(value) {
-            return Err(format!("key {}: pushed and not pulled as pushed", blaze_format::hex::encode(key)));
+            return Err(format_in!(alloc, "key {}: pushed and not pulled as pushed", hex(&ContentId(*key))));
         }
     }
-    for (key, value) in &got {
+    for (key, value) in got.iter() {
         if committed.get(key) != Some(value) && maybe.get(key) != Some(value) {
-            return Err(format!("key {}: pulled and never pushed to this namespace (bytes used unverified, or private)", blaze_format::hex::encode(key)));
+            return Err(format_in!(alloc, "key {}: pulled and never pushed to this namespace (bytes used unverified, or private)", hex(&ContentId(*key))));
         }
     }
     Ok(())
@@ -185,32 +235,41 @@ fn planted<T>(plant: Plant, f: impl FnOnce() -> T) -> T {
     out
 }
 
-fn union(a: &Records, b: &Records) -> Records {
-    a.iter().chain(b.iter()).map(|(k, v)| (*k, v.clone())).collect()
+fn union<'a>(a: &Records<'_>, b: &Records<'_>, alloc: Alloc<'a>) -> Records<'a> {
+    let mut out = copied(a, alloc);
+    for (key, (tag, payload)) in b.iter() {
+        out.insert(*key, (*tag, Vec::from_slice_in(payload, alloc)));
+    }
+    out
+}
+
+fn none<'a>(alloc: Alloc<'a>) -> Records<'a> {
+    BTreeMap::new_in(alloc)
 }
 
 // ---- crashes, faults, concurrency ----
 
 /// A push crashed after each number of requests that took effect, then pushed again.
-fn crash_at_every_step(tape: &Tape) -> Result<(), String> {
+fn crash_at_every_step<'a>(tape: &Tape, alloc: Alloc<'a>) -> Result<(), Text<'a>> {
     let w = World::new(1);
-    let base_recs = records(tape, 40);
-    let next_recs = records(tape, 60);
-    let base = fake::shared();
-    push_clean(&w, &base, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &base_recs, 16));
-    let next = segments_of(Namespace::PUBLIC, &next_recs, 16);
+    let base_recs = records(tape, 40, alloc);
+    let next_recs = records(tape, 60, alloc);
+    let base = fake::shared(alloc);
+    push_clean(&w, &base, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &base_recs, 16, alloc));
+    let next = segments_of(Namespace::PUBLIC, &next_recs, 16, alloc);
     let clean = fake::fork(&base);
     let before = clean.borrow().requests;
     push_clean(&w, &clean, Namespace::PUBLIC, &next);
     let steps = clean.borrow().requests - before;
+    let all = union(&base_recs, &next_recs, alloc);
     for k in 0..=steps {
         let store = fake::fork(&base);
         // Answers out of order, so a crash can fall between any two of one batch of puts.
         let crashed = push_with(&w, &store, Namespace::PUBLIC, &next, tape, Faults { crash_after: Some(k), latency_ms: 30, ..Faults::default() }, true);
-        let committed = if crashed.is_ok() { union(&base_recs, &next_recs) } else { base_recs.clone() };
-        oracle(&w, &store, Namespace::PUBLIC, &committed, &next_recs).map_err(|it| format!("crash after {k} of {steps}: {it}"))?;
-        push_with(&w, &store, Namespace::PUBLIC, &next, tape, Faults::default(), true).map_err(|it| format!("crash after {k}: the push after it failed: {it}"))?;
-        oracle(&w, &store, Namespace::PUBLIC, &union(&base_recs, &next_recs), &Records::new()).map_err(|it| format!("crash after {k}, pushed again: {it}"))?;
+        let committed = if crashed.is_ok() { &all } else { &base_recs };
+        oracle(&w, &store, Namespace::PUBLIC, committed, &next_recs).map_err(|it| format_in!(alloc, "crash after {k} of {steps}: {it}"))?;
+        push_with(&w, &store, Namespace::PUBLIC, &next, tape, Faults::default(), true).map_err(|it| format_in!(alloc, "crash after {k}: the push after it failed: {it}"))?;
+        oracle(&w, &store, Namespace::PUBLIC, &all, &none(alloc)).map_err(|it| format_in!(alloc, "crash after {k}, pushed again: {it}"))?;
     }
     Ok(())
 }
@@ -219,14 +278,14 @@ fn crash_at_every_step(tape: &Tape) -> Result<(), String> {
 /// next push completes it.
 #[test]
 fn a_crash_at_any_step_leaves_the_bucket_readable() {
-    blaze_sim::check(Config::cases(4), crash_at_every_step);
+    blaze_sim::check(Config::cases(4), |tape| crash_at_every_step(tape, alloc()).map_err(Broken::Oracle));
 }
 
 #[test]
 fn the_oracle_catches_a_root_put_before_its_shards() {
     // Every error of `crash_at_every_step` names the crash it follows.
     blaze_sim::control(Config::cases(4), Plant::None, Plant::RootBeforeShards, "crash after", |tape, plant| {
-        planted(plant, || crash_at_every_step(tape)).map_err(Broke::Oracle)
+        planted(plant, || crash_at_every_step(tape, alloc())).map_err(broke)
     });
 }
 
@@ -235,55 +294,63 @@ fn the_oracle_catches_a_root_put_before_its_shards() {
 #[test]
 fn slow_and_failing_requests_never_break_the_bucket() {
     let w = World::new(1);
+    let alloc = alloc();
     blaze_sim::check(Config::cases(48), |tape| {
-        let base_recs = records(tape, 30);
-        let next_recs = records(tape, 50);
+        let base_recs = records(tape, 30, alloc);
+        let next_recs = records(tape, 50, alloc);
         // Calm: with compare-and-swap.
         let cas = !tape.coin("without compare-and-swap");
-        let store = fake::shared();
-        push_clean(&w, &store, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &base_recs, 8));
-        let next = segments_of(Namespace::PUBLIC, &next_recs, 8);
+        let store = fake::shared(alloc);
+        push_clean(&w, &store, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &base_recs, 8, alloc));
+        let next = segments_of(Namespace::PUBLIC, &next_recs, 8, alloc);
         let faults = Faults { latency_ms: 20_000, fail_one_in: 9, ambiguous_one_in: 9, timeout_one_in: 13, crash_after: None };
         let out = push_with(&w, &store, Namespace::PUBLIC, &next, tape, faults, cas);
-        let committed = if out.is_ok() { union(&base_recs, &next_recs) } else { base_recs.clone() };
-        oracle(&w, &store, Namespace::PUBLIC, &committed, &next_recs).unwrap_or_else(|it| panic!("after a faulty push ({out:?}): {it}"));
+        let all = union(&base_recs, &next_recs, alloc);
+        let committed = if out.is_ok() { &all } else { &base_recs };
+        oracle(&w, &store, Namespace::PUBLIC, committed, &next_recs).unwrap_or_else(|it| panic!("after a faulty push ({out:?}): {it}"));
         push_with(&w, &store, Namespace::PUBLIC, &next, tape, Faults::default(), cas).unwrap_or_else(|it| panic!("the clean push after: {it}"));
-        oracle(&w, &store, Namespace::PUBLIC, &union(&base_recs, &next_recs), &Records::new()).unwrap_or_else(|it| panic!("pushed again: {it}"));
+        oracle(&w, &store, Namespace::PUBLIC, &all, &none(alloc)).unwrap_or_else(|it| panic!("pushed again: {it}"));
     });
 }
 
-/// A push machine stepped one round trip at a time, as `drive` steps it, with its own checks:
-/// two runners on one thread are two clients, each held to checking an object once.
-struct Runner<'a> {
-    machine: Push<'a>,
-    bucket: Fake,
-    replies: Vec<(Ticket, Reply)>,
-    done: Option<Result<push::Report, Failure>>,
-    checks: ClientChecks,
+/// A push machine stepped one round trip at a time, as `drive` steps it, counting its checks
+/// in a ledger of its own: two runners on one thread are two clients, each held to checking an
+/// object once.
+struct Runner<'p, 'a> {
+    alloc: Alloc<'a>,
+    ledger: &'p Ledger<'a>,
+    machine: Push<'p, 'a>,
+    bucket: Fake<'a>,
+    replies: Replies<'a>,
+    done: Option<Result<push::Report, Failure<'a>>>,
 }
 
-fn runner<'a>(w: &'a World, store: &Shared, segs: &'a [Vec<u8>], tape: &Tape, cas: bool) -> Runner<'a> {
-    // `Push::new` checks the plan's segments: those checks are this client's.
-    let outer = trust::swap_checks(ClientChecks::default());
-    let machine = Push::new(plan(w, Namespace::PUBLIC, segs, Vec::new(), cas)).expect("a plan");
-    let checks = trust::swap_checks(outer);
-    Runner { machine, bucket: Fake::new(store, tape, Faults { latency_ms: 40, ..Faults::default() }), replies: Vec::new(), done: None, checks }
+/// What one runner's plan borrows, held by the caller for the runner's life.
+struct Held<'a> {
+    key_list: Vec<u8, Alloc<'a>>,
+    segments: Vec<&'a [u8], Alloc<'a>>,
 }
 
-impl Runner<'_> {
-    /// One round trip, under this client's checks.
+fn held<'a>(w: &World, segs: &'a [Seg<'_>], alloc: Alloc<'a>) -> Held<'a> {
+    Held { key_list: w.key_list(Namespace::PUBLIC, alloc), segments: slices(segs, alloc) }
+}
+
+fn runner<'p, 'a>(w: &'p World, store: &Shared<'a>, held: &'p Held<'p>, ledger: &'p Ledger<'a>, tape: &Tape, cas: bool) -> Runner<'p, 'a> {
+    let alloc = store.borrow().alloc();
+    // `Push::new` checks the plan's segments: those checks are this client's, in its ledger.
+    let machine = Push::new(plan(w, Namespace::PUBLIC, &held.key_list, &held.segments, Vec::new_in(alloc), cas, ledger, alloc)).expect("a plan");
+    Runner { alloc, ledger, machine, bucket: Fake::new(store, tape, Faults { latency_ms: 40, ..Faults::default() }), replies: Vec::new_in(alloc), done: None }
+}
+
+impl Runner<'_, '_> {
+    /// One round trip.
     fn tick(&mut self) {
-        let outer = trust::swap_checks(std::mem::take(&mut self.checks));
-        self.round_trip();
-        self.checks = trust::swap_checks(outer);
-    }
-
-    fn round_trip(&mut self) {
         if self.done.is_some() {
             return;
         }
         let now = self.bucket.now_ms();
-        match self.machine.step(now, std::mem::take(&mut self.replies)) {
+        let replies = core::mem::replace(&mut self.replies, Vec::new_in(self.alloc));
+        match self.machine.step(now, replies) {
             Step::Done(out) => {
                 while self.bucket.in_flight() > 0 {
                     drop(self.bucket.wait());
@@ -293,7 +360,7 @@ impl Runner<'_> {
             Step::Ask(asked) => {
                 self.bucket.send(asked);
                 if self.bucket.in_flight() == 0 {
-                    self.done = Some(Err(Failure::Misused("waits with nothing asked".to_owned())));
+                    self.done = Some(Err(Failure::Misused(Misuse::WaitsWithNothingAsked)));
                 } else {
                     self.replies = self.bucket.wait();
                 }
@@ -303,14 +370,16 @@ impl Runner<'_> {
 }
 
 /// Two pushers at once on one bucket; the records each pushed that the bucket must hold.
-fn two_pushers(tape: &Tape, cas: bool) -> Result<(), String> {
+fn two_pushers<'a>(tape: &Tape, cas: bool, alloc: Alloc<'a>) -> Result<(), Text<'a>> {
     let w = World::new(1);
-    let base_recs = records(tape, 30);
-    let (a_recs, b_recs) = (records(tape, 40), records(tape, 40));
-    let store = fake::shared();
-    push_clean(&w, &store, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &base_recs, 8));
-    let (a_segs, b_segs) = (segments_of(Namespace::PUBLIC, &a_recs, 8), segments_of(Namespace::PUBLIC, &b_recs, 8));
-    let (mut a, mut b) = (runner(&w, &store, &a_segs, tape, cas), runner(&w, &store, &b_segs, tape, cas));
+    let base_recs = records(tape, 30, alloc);
+    let (a_recs, b_recs) = (records(tape, 40, alloc), records(tape, 40, alloc));
+    let store = fake::shared(alloc);
+    push_clean(&w, &store, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &base_recs, 8, alloc));
+    let (a_segs, b_segs) = (segments_of(Namespace::PUBLIC, &a_recs, 8, alloc), segments_of(Namespace::PUBLIC, &b_recs, 8, alloc));
+    let (a_held, b_held) = (held(&w, &a_segs, alloc), held(&w, &b_segs, alloc));
+    let (a_ledger, b_ledger) = (Ledger::new(alloc), Ledger::new(alloc));
+    let (mut a, mut b) = (runner(&w, &store, &a_held, &a_ledger, tape, cas), runner(&w, &store, &b_held, &b_ledger, tape, cas));
     for _ in 0..1_000_000 {
         // Whose turn is a choice only while both are running; calm runs the first to its end,
         // then the second.
@@ -327,26 +396,29 @@ fn two_pushers(tape: &Tape, cas: bool) -> Result<(), String> {
             }
         }
     }
-    let (Some(a_out), Some(b_out)) = (a.done.take(), b.done.take()) else { return Err("two pushers did not end".to_owned()) };
+    let (Some(a_out), Some(b_out)) = (a.done.take(), b.done.take()) else { return Err(String::from_str_in("two pushers did not end", alloc)) };
     for (who, it) in [("the first", &a), ("the second", &b)] {
-        let checks = it.checks.checks();
+        let checks = it.ledger.checks();
         if checks.twice != 0 {
-            return Err(format!("{who} pusher checked one object twice: {checks:?}"));
+            return Err(format_in!(alloc, "{who} pusher checked one object twice: {checks:?}"));
         }
         if checks.digests == 0 {
-            return Err(format!("{who} pusher's checks were not counted as its own: {checks:?}"));
+            return Err(format_in!(alloc, "{who} pusher's checks were not counted as its own: {checks:?}"));
         }
     }
-    let mut committed = base_recs.clone();
-    let mut maybe = Records::new();
+    let mut committed = copied(&base_recs, alloc);
+    let mut maybe = none(alloc);
     for (out, recs) in [(&a_out, &a_recs), (&b_out, &b_recs)] {
-        match out {
+        let into = match out {
             // Without compare-and-swap a root read back as ours can still be overwritten by a
             // slower pusher after: only readability and nothing-unpushed are promised then.
-            Ok(_) if cas => committed.extend(recs.iter().map(|(k, v)| (*k, v.clone()))),
-            Ok(_) => maybe.extend(recs.iter().map(|(k, v)| (*k, v.clone()))),
-            Err(Failure::LostRace { .. } | Failure::Contended { .. }) => maybe.extend(recs.iter().map(|(k, v)| (*k, v.clone()))),
-            Err(other) => return Err(format!("a pusher failed: {other}")),
+            Ok(_) if cas => &mut committed,
+            Ok(_) => &mut maybe,
+            Err(Failure::LostRace { .. } | Failure::Contended { .. }) => &mut maybe,
+            Err(other) => return Err(format_in!(alloc, "a pusher failed: {other}")),
+        };
+        for (key, (tag, payload)) in recs.iter() {
+            into.insert(*key, (*tag, Vec::from_slice_in(payload, alloc)));
         }
     }
     oracle(&w, &store, Namespace::PUBLIC, &committed, &maybe)
@@ -356,9 +428,10 @@ fn two_pushers(tape: &Tape, cas: bool) -> Result<(), String> {
 /// whose root lost says so (never success with its run unindexed).
 #[test]
 fn two_pushers_at_once_both_land_or_say_they_lost() {
-    blaze_sim::check(Config::cases(32), |tape| -> Result<(), String> {
-        two_pushers(tape, true).map_err(|it| format!("with compare-and-swap: {it}"))?;
-        two_pushers(tape, false).map_err(|it| format!("without: {it}"))
+    let alloc = alloc();
+    blaze_sim::check(Config::cases(32), |tape| -> Result<(), Broken<Text<'_>>> {
+        two_pushers(tape, true, alloc).map_err(|it| Broken::Oracle(format_in!(alloc, "with compare-and-swap: {it}")))?;
+        two_pushers(tape, false, alloc).map_err(|it| Broken::Oracle(format_in!(alloc, "without: {it}")))
     });
 }
 
@@ -367,28 +440,29 @@ fn the_oracle_catches_a_root_put_without_its_compare_and_swap() {
     // The unconditional root put shows as a lost write or an unreadable bucket, by the oracle,
     // or as a pusher failing: any error of `two_pushers` is the plant seen, as before the port.
     blaze_sim::control(Config::cases(32), Plant::None, Plant::IgnoreCas, "", |tape, plant| {
-        planted(plant, || two_pushers(tape, true)).map_err(Broke::Oracle)
+        planted(plant, || two_pushers(tape, true, alloc())).map_err(broke)
     });
 }
 
 // ---- forgeries ----
 
-fn pushed_world(seed: u64) -> (World, Shared, Records) {
+fn pushed_world<'a>(seed: u64, alloc: Alloc<'a>) -> (World, Shared<'a>, Records<'a>) {
     let w = World::new(1);
-    let recs = records(&Tape::seeded(seed), 50);
-    let store = fake::shared();
-    push_clean(&w, &store, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &recs, 12));
+    let recs = records(&Tape::seeded(seed), 50, alloc);
+    let store = fake::shared(alloc);
+    push_clean(&w, &store, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &recs, 12, alloc));
     (w, store, recs)
 }
 
 /// No unverified byte is used: a pull is refused, or answers exactly what was pushed.
-fn uses_only_verified(w: &World, store: &Shared, namespace: Namespace, pushed: &Records, asked: &[[u8; 32]]) -> Result<Option<String>, String> {
+fn uses_only_verified<'a>(w: &World, store: &Shared<'a>, namespace: Namespace, pushed: &Records<'_>, asked: &[[u8; 32]]) -> Result<Option<Text<'a>>, Text<'a>> {
+    let alloc = store.borrow().alloc();
     match pull_all(w, store, namespace, asked) {
         Err(why) => Ok(Some(why)),
         Ok(got) => {
-            for (key, value) in &got {
+            for (key, value) in got.iter() {
                 if pushed.get(key) != Some(value) {
-                    return Err(format!("key {}: a forged record was used", blaze_format::hex::encode(key)));
+                    return Err(format_in!(alloc, "key {}: a forged record was used", hex(&ContentId(*key))));
                 }
             }
             Ok(None)
@@ -396,18 +470,23 @@ fn uses_only_verified(w: &World, store: &Shared, namespace: Namespace, pushed: &
     }
 }
 
+fn keys_of<'a>(recs: &Records<'_>, alloc: Alloc<'a>) -> Vec<[u8; 32], Alloc<'a>> {
+    recs.keys().copied().collect_in(alloc)
+}
+
 /// The invariant: a byte flipped anywhere in any object a pull reads is refused.
 #[test]
 fn a_flipped_byte_in_any_object_is_refused() {
-    let (w, store, recs) = pushed_world(3);
-    let keys: Vec<[u8; 32]> = recs.keys().copied().collect();
-    let names: Vec<String> = store.borrow().objects.keys().cloned().collect();
+    let alloc = alloc();
+    let (w, store, recs) = pushed_world(3, alloc);
+    let keys = keys_of(&recs, alloc);
+    let names: Vec<Text<'_>, Alloc<'_>> = store.borrow().objects.keys().cloned().collect_in(alloc);
     let tape = Tape::seeded(11);
-    for name in names {
+    for name in names.iter() {
         let forged = fake::fork(&store);
         {
             let mut it = forged.borrow_mut();
-            let bytes = &mut it.objects.get_mut(&name).expect("listed").bytes;
+            let bytes = &mut it.objects.get_mut(name.as_str()).expect("listed").bytes;
             let at = tape.index(bytes.len(), "flipped byte");
             bytes[at] ^= 1 << tape.below(8, "flipped bit");
         }
@@ -421,12 +500,13 @@ fn a_flipped_byte_in_any_object_is_refused() {
 
 #[test]
 fn the_oracle_catches_a_segment_taken_without_its_digest() {
-    let (w, store, recs) = pushed_world(4);
-    let keys: Vec<[u8; 32]> = recs.keys().copied().collect();
+    let alloc = alloc();
+    let (w, store, recs) = pushed_world(4, alloc);
+    let keys = keys_of(&recs, alloc);
     let name = store.borrow().objects.keys().find(|it| it.contains("/segments/") && !it.ends_with(".statement")).cloned().expect("a segment");
     {
         let mut it = store.borrow_mut();
-        let bytes = &mut it.objects.get_mut(&name).expect("found").bytes;
+        let bytes = &mut it.objects.get_mut(name.as_str()).expect("found").bytes;
         // The first record's payload, just past the store's header.
         bytes[HEADER] ^= 0x80;
     }
@@ -436,9 +516,10 @@ fn the_oracle_catches_a_segment_taken_without_its_digest() {
 
 /// Another world's push, its objects copied into `store` (its key list left out), each
 /// signed object then claiming `claim` as its signer when given.
-fn forge_from(other: &World, store: &Shared, recs: &Records, claim: Option<&PublicKey>) {
-    let theirs = fake::shared();
-    push_clean(other, &theirs, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, recs, 12));
+fn forge_from(other: &World, store: &Shared<'_>, recs: &Records<'_>, claim: Option<&PublicKey>) {
+    let alloc = store.borrow().alloc();
+    let theirs = fake::shared(alloc);
+    push_clean(other, &theirs, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, recs, 12, alloc));
     let mut ours = store.borrow_mut();
     for (name, mut object) in theirs.borrow().objects.clone() {
         if name.contains("/keys/") {
@@ -456,16 +537,21 @@ fn forge_from(other: &World, store: &Shared, recs: &Records, claim: Option<&Publ
     }
 }
 
-fn changed(recs: &Records) -> Records {
-    recs.iter().map(|(k, (tag, v))| (*k, (*tag, v.iter().map(|b| b ^ 0x55).collect()))).collect()
+fn changed<'a>(recs: &Records<'_>, alloc: Alloc<'a>) -> Records<'a> {
+    let mut out = BTreeMap::new_in(alloc);
+    for (key, (tag, payload)) in recs.iter() {
+        out.insert(*key, (*tag, payload.iter().map(|b| b ^ 0x55).collect_in(alloc)));
+    }
+    out
 }
 
 /// The invariant: objects signed by a key no anchor listed are refused.
 #[test]
 fn an_unknown_signer_is_refused() {
-    let (w, store, recs) = pushed_world(5);
-    forge_from(&World::new(9), &store, &changed(&recs), None);
-    let keys: Vec<[u8; 32]> = recs.keys().copied().collect();
+    let alloc = alloc();
+    let (w, store, recs) = pushed_world(5, alloc);
+    forge_from(&World::new(9), &store, &changed(&recs, alloc), None);
+    let keys = keys_of(&recs, alloc);
     let why = uses_only_verified(&w, &store, Namespace::PUBLIC, &recs, &keys).expect("not used").expect("refused");
     assert!(why.contains("not trusted") || why.contains("signer"), "refused for another reason: {why}");
 }
@@ -474,9 +560,10 @@ fn an_unknown_signer_is_refused() {
 /// planted unchecked signature is caught.
 #[test]
 fn a_signature_not_by_its_named_signer_is_refused() {
-    let (w, store, recs) = pushed_world(6);
-    forge_from(&World::new(9), &store, &changed(&recs), Some(&w.builder.public()));
-    let keys: Vec<[u8; 32]> = recs.keys().copied().collect();
+    let alloc = alloc();
+    let (w, store, recs) = pushed_world(6, alloc);
+    forge_from(&World::new(9), &store, &changed(&recs, alloc), Some(&w.builder.public()));
+    let keys = keys_of(&recs, alloc);
     let why = uses_only_verified(&w, &store, Namespace::PUBLIC, &recs, &keys).expect("not used").expect("refused");
     assert!(why.contains("signature"), "refused for another reason: {why}");
     assert!(planted(Plant::SkipSignature, || uses_only_verified(&w, &store, Namespace::PUBLIC, &recs, &keys)).is_err(), "the planted unchecked signature went unseen");
@@ -486,19 +573,20 @@ fn a_signature_not_by_its_named_signer_is_refused() {
 /// signs for both; the planted unchecked namespace is caught.
 #[test]
 fn an_organisations_objects_moved_to_public_are_refused() {
-    let (w, store, public_recs) = pushed_world(7);
-    let private = records(&Tape::seeded(77), 30);
-    let theirs = fake::shared();
-    push_clean(&w, &theirs, org(), &segments_of(org(), &private, 10));
+    let alloc = alloc();
+    let (w, store, public_recs) = pushed_world(7, alloc);
+    let private = records(&Tape::seeded(77), 30, alloc);
+    let theirs = fake::shared(alloc);
+    push_clean(&w, &theirs, org(), &segments_of(org(), &private, 10, alloc));
     let prefix = name::space(org()).expect("an organisation's namespace");
     for (name, object) in theirs.borrow().objects.clone() {
         if name.contains("/keys/") {
             continue;
         }
-        let moved = format!("public{}", name.strip_prefix(&prefix).expect("under the organisation"));
+        let moved = format_in!(alloc, "public{}", name.strip_prefix(prefix.as_str()).expect("under the organisation"));
         store.borrow_mut().objects.insert(moved, object);
     }
-    let keys: Vec<[u8; 32]> = private.keys().copied().collect();
+    let keys = keys_of(&private, alloc);
     let why = uses_only_verified(&w, &store, Namespace::PUBLIC, &public_recs, &keys).expect("not used").expect("refused");
     assert!(why.contains("namespace"), "refused for another reason: {why}");
     assert!(planted(Plant::SkipNamespace, || uses_only_verified(&w, &store, Namespace::PUBLIC, &public_recs, &keys)).is_err(), "the planted unchecked namespace went unseen");
@@ -508,22 +596,30 @@ fn an_organisations_objects_moved_to_public_are_refused() {
 /// planted privacy hole is caught by the oracle's scan of the bucket.
 #[test]
 fn a_private_segment_is_never_pushed_to_public() {
+    let alloc = alloc();
     let w = World::new(1);
-    let private = records(&Tape::seeded(8), 20);
-    let segs = segments_of(org(), &private, 10);
-    let store = fake::shared();
-    let refused = Push::new(plan(&w, Namespace::PUBLIC, &segs, Vec::new(), true)).err().expect("refused");
+    let private = records(&Tape::seeded(8), 20, alloc);
+    let segs = segments_of(org(), &private, 10, alloc);
+    let store = fake::shared(alloc);
+    let ledger = Ledger::new(alloc);
+    let key_list = w.key_list(Namespace::PUBLIC, alloc);
+    let segments = slices(&segs, alloc);
+    let refused = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, Vec::new_in(alloc), true, &ledger, alloc)).err().expect("refused");
     assert!(matches!(refused, Failure::Refused(ref it) if matches!(it.why, Why::Private { .. })), "{refused}");
     assert_eq!(store.borrow().requests, 0);
     planted(Plant::SkipPrivacy, || push_with(&w, &store, Namespace::PUBLIC, &segs, &Tape::seeded(1), Faults::default(), true)).expect("pushed with the plant");
-    assert!(oracle(&w, &store, Namespace::PUBLIC, &Records::new(), &Records::new()).is_err(), "the planted privacy hole went unseen");
+    assert!(oracle(&w, &store, Namespace::PUBLIC, &none(alloc), &none(alloc)).is_err(), "the planted privacy hole went unseen");
 }
 
 #[test]
 fn the_fast_tier_never_goes_to_public() {
+    let alloc = alloc();
     let w = World::new(1);
-    let segs = segments_of(Namespace::PUBLIC, &records(&Tape::seeded(9), 4), 4);
-    let mut it = plan(&w, Namespace::PUBLIC, &segs, Vec::new(), true);
+    let segs = segments_of(Namespace::PUBLIC, &records(&Tape::seeded(9), 4, alloc), 4, alloc);
+    let ledger = Ledger::new(alloc);
+    let key_list = w.key_list(Namespace::PUBLIC, alloc);
+    let segments = slices(&segs, alloc);
+    let mut it = plan(&w, Namespace::PUBLIC, &key_list, &segments, Vec::new_in(alloc), true, &ledger, alloc);
     it.tier = Tier::Fast;
     let refused = Push::new(it).err().expect("refused");
     assert!(matches!(refused, Failure::Refused(ref it) if it.why == Why::Tier), "{refused}");
@@ -533,12 +629,16 @@ fn the_fast_tier_never_goes_to_public() {
 /// refused before its root moves, naming the key.
 #[test]
 fn a_different_value_under_a_pushed_key_is_refused() {
-    let (w, store, recs) = pushed_world(10);
-    let first: Records = recs.iter().take(5).map(|(k, v)| (*k, v.clone())).collect();
-    let segs = segments_of(Namespace::PUBLIC, &changed(&first), 5);
+    let alloc = alloc();
+    let (w, store, recs) = pushed_world(10, alloc);
+    let mut first = none(alloc);
+    for (key, (tag, payload)) in recs.iter().take(5) {
+        first.insert(*key, (*tag, Vec::from_slice_in(payload, alloc)));
+    }
+    let segs = segments_of(Namespace::PUBLIC, &changed(&first, alloc), 5, alloc);
     let out = push_with(&w, &store, Namespace::PUBLIC, &segs, &Tape::seeded(1), Faults::default(), true);
     assert!(matches!(out, Err(Failure::Refused(ref it)) if matches!(it.why, Why::NotDeterministic { .. }) && it.key.is_some()), "{out:?}");
-    oracle(&w, &store, Namespace::PUBLIC, &recs, &Records::new()).expect("the bucket as it was");
+    oracle(&w, &store, Namespace::PUBLIC, &recs, &none(alloc)).expect("the bucket as it was");
 }
 
 /// A segment of one record: header, a 16-byte payload, index, footer.
@@ -550,13 +650,16 @@ fn one_record_segment() -> SegmentRef {
 /// does not cannot be made, and a shard naming one (written by hand) is refused.
 #[test]
 fn an_index_entry_outside_its_segment_is_refused() {
+    let alloc = alloc();
+    let ledger = Ledger::new(alloc);
     let segment = one_record_segment();
     assert_eq!(Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64, 32), Err(Why::OutsideSegment));
     assert_eq!(Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64 - 1, 1), Err(Why::OutsideSegment));
     let inside = Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64, 16).expect("inside");
-    let (digest, bytes) = shard::encode(Namespace::PUBLIC, 1, &[inside]);
+    let (digest, bytes) = shard::encode(Namespace::PUBLIC, 1, &[inside], alloc);
     let shard_ref = ShardRef { first: inside.key, digest, count: 1 };
-    assert_eq!(shard::decode_whole("a shard", &bytes, &shard_ref, Namespace::PUBLIC, &mut Cache::default()).expect("inside"), vec![inside]);
+    let entries = shard::decode_whole("a shard", &bytes, &shard_ref, Namespace::PUBLIC, &mut Cache::new(alloc), alloc, &ledger).expect("inside");
+    assert_eq!(entries.as_slice(), &[inside]);
 }
 
 /// The invariant: every limited field is limited by its type, so nothing past a limit can be
@@ -565,6 +668,7 @@ fn an_index_entry_outside_its_segment_is_refused() {
 /// are the shared ones (blaze-keyed's store), held to the same bounds.
 #[test]
 fn nothing_past_a_limit_can_be_built() {
+    let alloc = alloc();
     assert_eq!(SegmentLen::MOST, SEGMENT_MOST);
     assert_eq!(SegmentLen::new(SEGMENT_MOST + 1), Err(WireError::SegmentLen { len: SEGMENT_MOST + 1 }));
     assert_eq!(SegmentLen::new(SEGMENT_MOST).map(SegmentLen::get), Ok(SEGMENT_MOST));
@@ -582,37 +686,50 @@ fn nothing_past_a_limit_can_be_built() {
     let mut row = one_record_segment().encode();
     row[32..40].copy_from_slice(&(SEGMENT_MOST + 1).to_le_bytes());
     assert!(SegmentRef::decode(&row).is_err());
-    assert_eq!(Bounded::<u8, 2>::new(vec![1, 2, 3]), Err(Why::TooMany { count: 3, most: 2 }));
-    assert_eq!(Bounded::<u8, 2>::new(vec![1, 2]).map(|it| it.len()), Ok(2));
-    assert!(Bounded::<SegmentRef, { bundle::SEGMENTS_MOST }>::new(vec![one_record_segment(); bundle::SEGMENTS_MOST + 1]).is_err());
-    assert!(Bounded::<KeyEntry, { trust::KEYS_MOST }>::new(vec![KeyEntry { key: PublicKey([0; 32]), roles: Roles(0), revoked: false, from: 0, until: 0 }; trust::KEYS_MOST + 1]).is_err());
+    assert_eq!(Bounded::<u8, 2, Alloc<'_>>::new(vec_in![alloc; 1, 2, 3]), Err(Why::TooMany { count: 3, most: 2 }));
+    assert_eq!(Bounded::<u8, 2, Alloc<'_>>::new(vec_in![alloc; 1, 2]).map(|it| it.len()), Ok(2));
+    assert!(Bounded::<SegmentRef, { bundle::SEGMENTS_MOST }, Alloc<'_>>::new(vec_in![alloc; one_record_segment(); bundle::SEGMENTS_MOST + 1]).is_err());
+    let no_key = KeyEntry { key: PublicKey([0; 32]), roles: Roles(0), revoked: false, from: 0, until: 0 };
+    assert!(Bounded::<KeyEntry, { trust::KEYS_MOST }, Alloc<'_>>::new(vec_in![alloc; no_key; trust::KEYS_MOST + 1]).is_err());
     let shard = |first: u8| ShardRef { first: [first; 32], digest: ContentId([1; 32]), count: 1 };
-    assert!(Run::new(1, Vec::new()).is_err());
-    assert!(Run::new(1, vec![shard(2), shard(1)]).is_err());
-    assert!(Run::new(1, vec![ShardRef { count: 0, ..shard(1) }]).is_err());
-    assert!(Run::new(1, (0..=shard::SHARDS_MOST).map(|i| ShardRef { first: { let mut it = [0; 32]; it[..8].copy_from_slice(&(i as u64).to_be_bytes()); it }, ..shard(0) }).collect()).is_err());
-    let run = Run::new(1, vec![shard(1)]).expect("a run");
-    assert!(Bounded::<Run, { shard::RUNS_MOST }>::new(vec![run; shard::RUNS_MOST + 1]).is_err());
-    let too_many_inputs = Bounded::<RecordRef, { exec::INPUTS_MOST }>::new(vec![rref(1, 0); exec::INPUTS_MOST + 1]);
+    assert!(Run::new(1, Vec::new_in(alloc)).is_err());
+    assert!(Run::new(1, vec_in![alloc; shard(2), shard(1)]).is_err());
+    assert!(Run::new(1, vec_in![alloc; ShardRef { count: 0, ..shard(1) }]).is_err());
+    let too_many = (0..=shard::SHARDS_MOST)
+        .map(|i| ShardRef {
+            first: {
+                let mut it = [0; 32];
+                it[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                it
+            },
+            ..shard(0)
+        })
+        .collect_in(alloc);
+    assert!(Run::new(1, too_many).is_err());
+    let run = Run::new(1, vec_in![alloc; shard(1)]).expect("a run");
+    assert!(Bounded::<Run<'_>, { shard::RUNS_MOST }, Alloc<'_>>::new(vec_in![alloc; run; shard::RUNS_MOST + 1]).is_err());
+    let too_many_inputs = Bounded::<RecordRef, { exec::INPUTS_MOST }, Alloc<'_>>::new(vec_in![alloc; rref(1, 0); exec::INPUTS_MOST + 1]);
     assert!(too_many_inputs.is_err());
     // A batch past its count. (Past its bytes takes 1.9 million inputs, 70 MB held: not run.)
-    let empty = Sent { made: rref(2, 0), inputs: Bounded::empty() };
-    assert_eq!(Batch::new(Namespace::PUBLIC, ContentId([0; 32]), vec![empty; exec::ACTIONS_MOST + 1]), Err("a batch of more actions than a batch holds"));
+    let empty = Sent { made: rref(2, 0), inputs: Bounded::empty(alloc) };
+    assert_eq!(Batch::new(Namespace::PUBLIC, ContentId([0; 32]), vec_in![alloc; empty; exec::ACTIONS_MOST + 1]), Err(ExecRefused::TooManyActions));
 }
 
 #[test]
 fn an_oversized_object_is_refused_before_it_is_read() {
-    let (w, store, recs) = pushed_world(12);
+    let alloc = alloc();
+    let (w, store, recs) = pushed_world(12, alloc);
     let root = name::root(Namespace::PUBLIC, &w.toolchain, "main").expect("a root name");
-    store.borrow_mut().objects.get_mut(&root).expect("pushed").bytes = vec![0; shard::ROOT_MOST as usize + 1];
-    let keys: Vec<[u8; 32]> = recs.keys().copied().collect();
+    store.borrow_mut().objects.get_mut(root.as_str()).expect("pushed").bytes = vec_in![alloc; 0; shard::ROOT_MOST as usize + 1];
+    let keys = keys_of(&recs, alloc);
     assert!(uses_only_verified(&w, &store, Namespace::PUBLIC, &recs, &keys).expect("not used").is_some());
 }
 
 #[test]
 fn a_name_that_could_escape_its_directory_is_refused() {
-    let long = "x".repeat(65);
-    for bad in ["..", ".", "../x", "a/b", "a\\b", "", ".hidden", "A", "a b", "a%2f", long.as_str()] {
+    let long = [b'x'; 65];
+    let long = core::str::from_utf8(&long).expect("ASCII");
+    for bad in ["..", ".", "../x", "a/b", "a\\b", "", ".hidden", "A", "a b", "a%2f", long] {
         assert!(name::part("a name", bad).is_err(), "{bad:?} taken");
         assert!(Toolchain::new(bad).is_err(), "toolchain {bad:?} taken");
         assert!(BundleId::new(TOOLCHAIN, bad, "std").is_err(), "target {bad:?} taken");
@@ -624,10 +741,12 @@ fn a_name_that_could_escape_its_directory_is_refused() {
 
 #[test]
 fn a_stale_key_list_is_refused() {
+    let alloc = alloc();
+    let ledger = Ledger::new(alloc);
     let w = World::new(1);
-    let mut trusted = w.trusted();
+    let mut trusted = w.trusted(alloc);
     trusted.saw(Namespace::PUBLIC, 2);
-    let refused = trusted.take_list("keys", Namespace::PUBLIC, &w.key_list(Namespace::PUBLIC)).expect_err("stale");
+    let refused = trusted.take_list("keys", Namespace::PUBLIC, &w.key_list(Namespace::PUBLIC, alloc), &ledger).expect_err("stale");
     assert!(matches!(refused.why, Why::StaleKeyList { serial: 1, seen: 2 }));
 }
 
@@ -637,75 +756,91 @@ fn a_stale_key_list_is_refused() {
 /// to what was pushed; the store's seam serves those bytes and statements unchanged.
 #[test]
 fn a_bundle_is_pulled_whole_and_checked_once() {
+    let alloc = alloc();
     let w = World::new(1);
-    let recs = records(&Tape::seeded(13), 60);
-    let segs = segments_of(Namespace::PUBLIC, &recs, 15);
+    let recs = records(&Tape::seeded(13), 60, alloc);
+    let segs = segments_of(Namespace::PUBLIC, &recs, 15, alloc);
     let id = BundleId::new(TOOLCHAIN, "aarch64-apple-darwin", "std").expect("a bundle id");
-    let digests: Vec<SegmentId> = segs.iter().map(|it| segment::read(it).expect("a segment").segment.digest()).collect();
-    let store = fake::shared();
-    trust::reset_checks();
-    let mut machine = Push::new(plan(&w, Namespace::PUBLIC, &segs, vec![BundleOut { id: id.clone(), segments: digests }], true)).expect("a plan");
-    drive(&mut machine, &mut Fake::new(&store, &Tape::seeded(1), Faults::default()), &mut |()| Ok(())).expect("pushed");
+    let store = fake::shared(alloc);
 
-    trust::reset_checks();
+    let pusher = Ledger::new(alloc);
+    let digests: Vec<SegmentId, Alloc<'_>> = segs.iter().map(|it| segment::read(it, alloc, &pusher).expect("a segment").segment.digest()).collect_in(alloc);
+    let key_list = w.key_list(Namespace::PUBLIC, alloc);
+    let segments = slices(&segs, alloc);
+    // A copy pushed: `id` itself names the bundle in both pulls below.
+    let bundles = vec_in![alloc; BundleOut { id: id.clone(), segments: digests }];
+    pusher.reset();
+    let mut machine = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, bundles, true, &pusher, alloc)).expect("a plan");
+    drive(&mut machine, &mut Fake::new(&store, &Tape::seeded(1), Faults::default()), &mut |()| Ok(()), alloc).expect("pushed");
+
+    let ledger = Ledger::new(alloc);
     let mut bucket = Fake::new(&store, &Tape::seeded(2), Faults::default());
-    let mut remote = Remote::new(&mut bucket, "main", w.trusted());
-    let mut got = Records::new();
+    let mut remote = Remote::new(&mut bucket, "main", w.trusted(alloc), &ledger, alloc);
+    let mut got = none(alloc);
     let bundle = remote
         .bundle(Namespace::PUBLIC, &id, &mut |proven| {
             for rec in proven.records() {
-                got.insert(rec.key, (rec.tag, proven.payload(rec).to_vec()));
+                got.insert(rec.key, (rec.tag, Vec::from_slice_in(proven.payload(rec), alloc)));
             }
             Ok(())
         })
         .expect("pulled");
     assert_eq!(bundle.segments.len(), segs.len());
     assert_eq!(got, recs);
-    assert_eq!(trust::checks().twice, 0, "{:?}", trust::checks());
+    assert_eq!(ledger.checks().twice, 0, "{:?}", ledger.checks());
     let requests = remote.report.counts.requests;
     // A manifest, the key list, then a segment and a statement each.
     assert_eq!(requests, 2 + 2 * segs.len() as u64, "{requests} requests");
 
-    trust::reset_checks();
+    let ledger = Ledger::new(alloc);
     let mut bucket = Fake::new(&store, &Tape::seeded(3), Faults::default());
-    let mut remote = Remote::new(&mut bucket, "main", w.trusted());
+    let mut remote = Remote::new(&mut bucket, "main", w.trusted(alloc), &ledger, alloc);
     let (_, wanted) = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("ahead");
     let trusted = remote.trusted().clone();
-    let verifier = trusted.verifier(Namespace::PUBLIC);
-    for (it, bytes) in wanted.iter().zip(&segs) {
+    let verifier = trusted.verifier(Namespace::PUBLIC, &ledger);
+    for (it, bytes) in wanted.iter().zip(segs.iter()) {
         let statement = remote.statement(it).expect("held");
         verifier.verify(&statement, it).expect("trusted");
-        let mut out = vec![0u8; it.size() as usize];
+        let mut out = vec_in![alloc; 0u8; it.size() as usize];
         remote.fetch_into(it, 0..it.size(), &mut out).expect("held");
-        assert_eq!(&out, bytes);
+        assert_eq!(out.as_slice(), bytes.as_slice());
     }
     // Held bytes are let go once read whole: the same segment again is a ranged GET.
     let before = bucket_requests(&remote);
     let first = wanted[0];
-    let mut head = vec![0u8; HEADER];
+    let mut head = vec_in![alloc; 0u8; HEADER];
     remote.fetch_into(&first, 0..HEADER as u64, &mut head).expect("a ranged read");
-    assert_eq!(&head[..], &segs[0][..HEADER]);
+    assert_eq!(head.as_slice(), &segs[0][..HEADER]);
     assert_eq!(bucket_requests(&remote), before + 1);
 }
 
-fn bucket_requests(remote: &Remote<'_>) -> u64 {
+fn bucket_requests(remote: &Remote<'_, '_>) -> u64 {
     remote.report.counts.requests
+}
+
+/// A temporary directory of this test process: std's (the test's own files, a driver's work).
+fn temp_dir(label: &str) -> std::path::PathBuf {
+    let mut name = blaze_own::FixedString::<64>::new();
+    core::fmt::Write::write_fmt(&mut name, format_args!("blaze-remote-{label}-{}", std::process::id())).expect("a short name");
+    std::env::temp_dir().join(name.as_str())
 }
 
 /// The seam: a segment as this crate hands it on, with its statement as a push signs it, is one
 /// the store's own directory source takes, under the id this crate's reference names.
 #[test]
 fn the_store_takes_the_segments_this_crate_hands_on() {
+    let alloc = alloc();
+    let ledger = Ledger::new(alloc);
     let w = World::new(1);
-    let dir = std::env::temp_dir().join(format!("blaze-remote-test-{}", std::process::id()));
-    let recs = records(&Tape::seeded(14), 20);
-    let mut trusted = w.trusted();
-    trusted.take_list("keys", Namespace::PUBLIC, &w.key_list(Namespace::PUBLIC)).expect("the world's list");
-    for bytes in segments_of(Namespace::PUBLIC, &recs, 7) {
-        let read = segment::read(&bytes).expect("ours");
+    let dir = temp_dir("test");
+    let recs = records(&Tape::seeded(14), 20, alloc);
+    let mut trusted = w.trusted(alloc);
+    trusted.take_list("keys", Namespace::PUBLIC, &w.key_list(Namespace::PUBLIC, alloc), &ledger).expect("the world's list");
+    for bytes in segments_of(Namespace::PUBLIC, &recs, 7, alloc).iter() {
+        let read = segment::read(bytes, alloc, &ledger).expect("ours");
         let statement = signed_statement(&w, Namespace::PUBLIC, &read.segment);
-        trusted.verifier(Namespace::PUBLIC).verify(&statement, &read.segment).expect("as a push signs it");
-        let id = blaze_cas::plain::LocalDir::new(&dir).put(&bytes, &statement).expect("the store's check");
+        trusted.verifier(Namespace::PUBLIC, &ledger).verify(&statement, &read.segment).expect("as a push signs it");
+        let id = LocalDir::new(&dir).put(bytes, &statement).expect("the store's check");
         assert_eq!(id, read.segment.digest());
         assert_eq!(read.segment.size(), bytes.len() as u64);
     }
@@ -735,29 +870,33 @@ fn signed_statement(w: &World, namespace: Namespace, segment: &SegmentRef) -> St
 /// namespace is caught.
 #[test]
 fn a_verifier_bound_to_one_namespace_refuses_another() {
+    let alloc = alloc();
+    let ledger = Ledger::new(alloc);
     let w = World::new(1);
-    let mut trusted = w.trusted();
-    trusted.take_list("keys", Namespace::PUBLIC, &w.key_list(Namespace::PUBLIC)).expect("the world's list");
-    trusted.take_list("keys", org(), &w.key_list(org())).expect("the world's list");
-    let bytes = segment_of(org(), &records(&Tape::seeded(17), 5).into_iter().collect::<Vec<_>>());
-    let segment = segment::read(&bytes).expect("ours").segment;
+    let mut trusted = w.trusted(alloc);
+    trusted.take_list("keys", Namespace::PUBLIC, &w.key_list(Namespace::PUBLIC, alloc), &ledger).expect("the world's list");
+    trusted.take_list("keys", org(), &w.key_list(org(), alloc), &ledger).expect("the world's list");
+    let recs = records(&Tape::seeded(17), 5, alloc);
+    let all: Vec<Pair<'_, '_>, Alloc<'_>> = recs.iter().collect_in(alloc);
+    let bytes = segment_of(org(), &all, alloc);
+    let segment = segment::read(&bytes, alloc, &ledger).expect("ours").segment;
     let statement = signed_statement(&w, org(), &segment);
-    trust::reset_checks();
-    assert_eq!(trusted.verifier(org()).verify(&statement, &segment), Ok(()));
-    trust::reset_checks();
-    assert_eq!(trusted.verifier(Namespace::PUBLIC).verify(&statement, &segment), Err(Refused::Namespace { found: org(), wanted: Namespace::PUBLIC }));
+    ledger.reset();
+    assert_eq!(trusted.verifier(org(), &ledger).verify(&statement, &segment), Ok(()));
+    ledger.reset();
+    assert_eq!(trusted.verifier(Namespace::PUBLIC, &ledger).verify(&statement, &segment), Err(Refused::Namespace { found: org(), wanted: Namespace::PUBLIC }));
     // With the namespace check planted away the same statement passes: that check alone refuses.
-    assert!(planted(Plant::SkipNamespace, || trusted.verifier(Namespace::PUBLIC).verify(&statement, &segment)).is_ok(), "refused by something other than its namespace");
+    assert!(planted(Plant::SkipNamespace, || trusted.verifier(Namespace::PUBLIC, &ledger).verify(&statement, &segment)).is_ok(), "refused by something other than its namespace");
     // And each field it binds: another segment, length, toolchain, or a flipped signature.
     let other = one_record_segment();
-    assert!(matches!(trusted.verifier(org()).verify(&statement, &other), Err(Refused::Segment { .. })));
+    assert!(matches!(trusted.verifier(org(), &ledger).verify(&statement, &other), Err(Refused::Segment { .. })));
     let mut forged = statement;
     forged.signature[0] ^= 1;
-    trust::reset_checks();
-    assert_eq!(trusted.verifier(org()).verify(&forged, &segment), Err(Refused::Signature { signer: w.builder.public().0 }));
+    ledger.reset();
+    assert_eq!(trusted.verifier(org(), &ledger).verify(&forged, &segment), Err(Refused::Signature { signer: w.builder.public().0 }));
     let mut stranger = statement;
     World::new(9).builder.sign_statement(&mut stranger);
-    assert!(matches!(trusted.verifier(org()).verify(&stranger, &segment), Err(Refused::Untrusted { .. })));
+    assert!(matches!(trusted.verifier(org(), &ledger).verify(&stranger, &segment), Err(Refused::Untrusted { .. })));
 }
 
 /// The invariant: a `Source::find` answer is only ever of the namespace asked. Records pushed to
@@ -765,18 +904,19 @@ fn a_verifier_bound_to_one_namespace_refuses_another() {
 /// public namespace is asked, though one builder signs both and the keys are the same.
 #[test]
 fn a_find_never_answers_from_a_namespace_not_asked() {
+    let alloc = alloc();
     let w = World::new(1);
-    let private = records(&Tape::seeded(18), 30);
-    let store = fake::shared();
-    push_clean(&w, &store, org(), &segments_of(org(), &private, 10));
-    let public = records(&Tape::seeded(19), 10);
-    push_clean(&w, &store, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &public, 10));
-    let keys: Vec<RecordRef> = private.iter().map(|(key, (tag, _))| RecordRef { tag: *tag, key: ContentId(*key) }).collect();
+    let private = records(&Tape::seeded(18), 30, alloc);
+    let store = fake::shared(alloc);
+    push_clean(&w, &store, org(), &segments_of(org(), &private, 10, alloc));
+    let public = records(&Tape::seeded(19), 10, alloc);
+    push_clean(&w, &store, Namespace::PUBLIC, &segments_of(Namespace::PUBLIC, &public, 10, alloc));
+    let keys: Vec<RecordRef, Alloc<'_>> = private.iter().map(|(key, (tag, _))| RecordRef { tag: *tag, key: ContentId(*key) }).collect_in(alloc);
 
-    trust::reset_checks();
+    let ledger = Ledger::new(alloc);
     let mut bucket = Fake::new(&store, &Tape::seeded(4), Faults::default());
-    let mut remote = Remote::new(&mut bucket, "main", w.trusted());
-    let mut found: Vec<Option<Located>> = vec![None; keys.len()];
+    let mut remote = Remote::new(&mut bucket, "main", w.trusted(alloc), &ledger, alloc);
+    let mut found: Vec<Option<Located>, Alloc<'_>> = vec_in![alloc; None; keys.len()];
     remote.find(Namespace::PUBLIC, &keys, &mut found).expect("the public index read");
     assert!(found.iter().all(Option::is_none), "a key of the organisation's namespace answered from public");
     remote.find(org(), &keys, &mut found).expect("the organisation's index read");
@@ -787,7 +927,7 @@ fn a_find_never_answers_from_a_namespace_not_asked() {
     for it in found.iter().flatten() {
         let statement = remote.statement(&it.segment).expect("its statement");
         assert_eq!(statement.namespace, org());
-        assert!(matches!(trusted.verifier(Namespace::PUBLIC).verify(&statement, &it.segment), Err(Refused::Namespace { .. })));
+        assert!(matches!(trusted.verifier(Namespace::PUBLIC, &ledger).verify(&statement, &it.segment), Err(Refused::Namespace { .. })));
     }
     // A slot list of the wrong length is refused, never answered in part.
     assert!(matches!(remote.find(org(), &keys, &mut found[1..]), Err(StoreError::Other { .. })));
@@ -795,39 +935,59 @@ fn a_find_never_answers_from_a_namespace_not_asked() {
 
 // ---- local only ----
 
-fn no_env(_: &str) -> Option<std::ffi::OsString> {
-    None
+/// No variable set.
+const NO_ENV: EnvView<'static> = EnvView { vars: &[] };
+
+/// One variable of an environment handed in.
+fn var<'e>(name: &'e str, value: &'e str) -> (&'e OsStr, &'e OsStr) {
+    (OsStr::from_text(name), OsStr::from_text(value))
+}
+
+/// A connection that counts each bucket made, every one a client of `store`.
+fn counting<'k, 'a>(made: &'k Cell<u32>, store: &'k Shared<'a>, tape: &'k Tape) -> impl FnMut(&Settings<'a>) -> Result<Box<dyn Bucket<'a> + 'k, Alloc<'a>>, Failure<'a>> + 'k {
+    move |_| {
+        made.set(made.get() + 1);
+        let alloc = store.borrow().alloc();
+        Ok(Box::new_in(Fake::new(store, tape, Faults::default()), alloc) as Box<dyn Bucket<'a> + 'k, Alloc<'a>>)
+    }
 }
 
 /// The invariant: with no cache configured, or the cache disabled, no command makes a bucket
 /// and nothing is asked of one.
 #[test]
 fn no_cache_or_a_disabled_one_contacts_nothing() {
-    let store = fake::shared();
-    let mut made = 0;
-    let dir = std::env::temp_dir().join(format!("blaze-remote-off-{}", std::process::id()));
+    let alloc = alloc();
+    let dir = temp_dir("off");
     std::fs::create_dir_all(&dir).expect("a directory");
+    let store = fake::shared(alloc);
+    let made = Cell::new(0);
+    let tape = Tape::seeded(1);
     for disabled in [false, true] {
         if disabled {
             std::fs::write(dir.join(crate::settings::FILE), br#"{"enabled": false, "bucket": {"endpoint": "https://bucket.invalid", "name": "b", "public_url": "https://public.invalid"}}"#).expect("written");
         }
-        let settings = Settings::read(&dir, &no_env).expect("read");
+        let settings = Settings::read(&dir, NO_ENV, alloc).expect("read");
         assert!(settings.contacts().is_none());
-        assert!(crate::cmd::status(&settings).contains("nothing leaves this machine"));
+        assert!(crate::cmd::status(&settings, alloc).contains("nothing leaves this machine"));
         // Both stop before the store opens: its allocator holds no byte, and an empty one
         // refuses any (a run that opened the store would fail here, loudly).
-        let no_store = blaze_own::fixed::Inline::<0>::new();
+        let arena = blaze_own::Inline::<0>::new();
+        let no_store = Erased::new(&arena);
         for words in [&["pull", TOOLCHAIN, "aarch64-apple-darwin", "std"][..], &["push", r#"{"toolchain": "nightly-2026-11-13"}"#]] {
-            let out = crate::cmd::run(&dir, &no_env, words, 0, &mut |_| {
-                made += 1;
-                Ok(Box::new(Fake::new(&store, &Tape::seeded(1), Faults::default())) as Box<dyn Bucket>)
-            }, &no_store);
-            assert!(out.is_err_and(|it| it.contains("nothing was contacted")), "{words:?}");
+            let mut connect = counting(&made, &store, &tape);
+            let connect: Connect<'_, '_, '_> = &mut connect;
+            let out = crate::cmd::run(&dir, NO_ENV, words, 0, connect, alloc, no_store.handle());
+            assert!(out.is_err_and(|it| format_in!(alloc, "{it}").contains("nothing was contacted")), "{words:?}");
         }
     }
-    assert_eq!(made, 0);
+    assert_eq!(made.get(), 0);
     assert_eq!(store.borrow().requests, 0);
     std::fs::remove_dir_all(&dir).expect("the test's directory");
+}
+
+/// The hex of the SHA-256 of `label`: a value derived from a constant, never a real secret.
+fn derived<'a>(label: &[u8], alloc: Alloc<'a>) -> Text<'a> {
+    blaze_hex::encode_in(&blaze_sha256::digest(label), alloc)
 }
 
 /// The invariant: on a machine that is not a trusted writer (the store's default settings), a
@@ -836,86 +996,82 @@ fn no_cache_or_a_disabled_one_contacts_nothing() {
 /// No real or example secret: each value is derived from a constant label.
 #[test]
 fn a_push_from_a_machine_that_is_not_a_trusted_writer_sends_nothing() {
-    let dir = std::env::temp_dir().join(format!("blaze-remote-untrusted-{}", std::process::id()));
+    let alloc = alloc();
+    let dir = temp_dir("untrusted");
     std::fs::create_dir_all(&dir).expect("a directory");
-    let derived = |label: &[u8]| blaze_format::hex::encode(&blaze_sha256::digest(label));
-    let (secret, seed) = (derived(b"blaze-remote push test: not a credential"), derived(b"blaze-remote push test: not a seed"));
+    let (secret, seed) = (derived(b"blaze-remote push test: not a credential", alloc), derived(b"blaze-remote push test: not a seed", alloc));
     let keys = dir.join("keys");
-    let env = |name: &str| -> Option<std::ffi::OsString> {
-        match name {
-            "BLAZE_CACHE_ENDPOINT" => Some("https://bucket.invalid".into()),
-            "BLAZE_CACHE_BUCKET" => Some("b".into()),
-            "BLAZE_CACHE_ACCESS_KEY_ID" => Some("test-id".into()),
-            "BLAZE_CACHE_SECRET_ACCESS_KEY" => Some(secret.clone().into()),
-            "BLAZE_CACHE_SIGNING_SEED" => Some(seed.clone().into()),
-            "BLAZE_CACHE_KEY_LIST" => Some(keys.clone().into_os_string()),
-            _ => None,
-        }
-    };
-    let store = fake::shared();
-    let mut made = 0;
+    let keys = keys.to_str().expect("a temporary directory named in UTF-8");
+    let vars = [
+        var("BLAZE_CACHE_ENDPOINT", "https://bucket.invalid"),
+        var("BLAZE_CACHE_BUCKET", "b"),
+        var("BLAZE_CACHE_ACCESS_KEY_ID", "test-id"),
+        var("BLAZE_CACHE_SECRET_ACCESS_KEY", &secret),
+        var("BLAZE_CACHE_SIGNING_SEED", &seed),
+        var("BLAZE_CACHE_KEY_LIST", keys),
+    ];
+    let env = EnvView { vars: &vars };
+    let store = fake::shared(alloc);
+    let made = Cell::new(0);
+    let tape = Tape::seeded(1);
     // The push opens the local store before it is refused (an empty arena aborted this test on
     // 2026-11-17: an allocation refused inside the open): an arena of the test's own, made here.
-    let no_store = blaze_own::fixed::Inline::<262144>::new();
-    let out = crate::cmd::run(&dir, &env, &["push", r#"{"toolchain": "nightly-2026-11-13"}"#], 0, &mut |_| {
-        made += 1;
-        Ok(Box::new(Fake::new(&store, &Tape::seeded(1), Faults::default())) as Box<dyn Bucket>)
-    }, &no_store);
-    let why = out.expect_err("refused");
+    let arena = blaze_own::Inline::<262144>::new();
+    let store_alloc = Erased::new(&arena);
+    let mut connect = counting(&made, &store, &tape);
+    let connect: Connect<'_, '_, '_> = &mut connect;
+    let out = crate::cmd::run(&dir, env, &["push", r#"{"toolchain": "nightly-2026-11-13"}"#], 0, connect, alloc, store_alloc.handle());
+    let why = format_in!(alloc, "{}", out.expect_err("refused"));
     assert!(why.contains("`trusted_writer` is off") && why.contains("nothing pushed"), "{why}");
-    assert!(!why.contains(&secret) && !why.contains(&seed), "a secret shown: {why}");
-    assert_eq!((made, store.borrow().requests), (0, 0));
+    assert!(!why.contains(secret.as_str()) && !why.contains(seed.as_str()), "a secret shown: {why}");
+    assert_eq!((made.get(), store.borrow().requests), (0, 0));
     std::fs::remove_dir_all(&dir).expect("the test's directory");
 }
 
 #[test]
 #[cfg(feature = "bucket")]
 fn settings_never_show_a_secret() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
     let mut seed = [0u8; 32];
     Tape::seeded(15).fill(&mut seed, "seed");
-    let (seed_hex, secret_hex) = (blaze_format::hex::encode(&seed), blaze_format::hex::encode(&seed[..16]));
-    let env = |name: &str| -> Option<std::ffi::OsString> {
-        match name {
-            "BLAZE_CACHE_ENDPOINT" => Some("https://bucket.invalid".into()),
-            "BLAZE_CACHE_BUCKET" => Some("b".into()),
-            "BLAZE_CACHE_ACCESS_KEY_ID" => Some("id".into()),
-            "BLAZE_CACHE_SECRET_ACCESS_KEY" => Some(secret_hex.clone().into()),
-            "BLAZE_CACHE_SIGNING_SEED" => Some(seed_hex.clone().into()),
-            _ => None,
-        }
-    };
-    let settings = Settings::read(std::path::Path::new("/nonexistent/blaze-remote"), &env).expect("read");
+    let (seed_hex, secret_hex) = (blaze_hex::encode_in(&seed, alloc), blaze_hex::encode_in(&seed[..16], alloc));
+    let vars = [
+        var("BLAZE_CACHE_ENDPOINT", "https://bucket.invalid"),
+        var("BLAZE_CACHE_BUCKET", "b"),
+        var("BLAZE_CACHE_ACCESS_KEY_ID", "id"),
+        var("BLAZE_CACHE_SECRET_ACCESS_KEY", &secret_hex),
+        var("BLAZE_CACHE_SIGNING_SEED", &seed_hex),
+    ];
+    let nowhere = std::path::Path::new("/nonexistent/blaze-remote");
+    let settings = Settings::read(nowhere, EnvView { vars: &vars }, alloc).expect("read");
     assert_eq!(settings.leaves(), crate::settings::Leaves::Pushes);
-    for shown in [format!("{settings:?}"), crate::cmd::status(&settings)] {
-        assert!(!shown.contains(&secret_hex) && !shown.contains(&seed_hex), "a secret shown: {shown}");
+    for shown in [format_in!(alloc, "{settings:?}"), crate::cmd::status(&settings, alloc)] {
+        assert!(!shown.contains(secret_hex.as_str()) && !shown.contains(seed_hex.as_str()), "a secret shown: {shown}");
     }
-    let signed = crate::http::request(
-        &crate::http::Access { endpoint: Some("https://bucket.invalid".into()), bucket: Some("b".into()), public_url: Some("https://public.invalid".into()), credentials: settings.credentials.clone() },
-        crate::bucket::Op::Put { name: "public/x".into(), bytes: vec![1], cond: crate::bucket::Cond::Absent },
-        0,
-    )
-    .expect("signed");
-    assert!(signed.0.headers.iter().any(|(k, _)| k == "authorization") && signed.0.headers.iter().all(|(_, v)| !v.contains(&secret_hex)));
-    let anonymous = crate::http::request(
-        &crate::http::Access { endpoint: None, bucket: None, public_url: Some("https://public.invalid".into()), credentials: None },
-        crate::bucket::Op::Get { name: "public/t/x/roots/main".into(), range: None, most: 10 },
-        0,
-    )
-    .expect("anonymous");
+    let text = |it: &str| Some(String::from_str_in(it, alloc));
+    let access = crate::http::Access { endpoint: text("https://bucket.invalid"), bucket: text("b"), public_url: text("https://public.invalid"), credentials: settings.credentials.clone() };
+    let put = Op::Put { name: ObjectName::cut("public/x"), bytes: vec_in![alloc; 1], cond: crate::bucket::Cond::Absent };
+    let signed = crate::http::request(&access, &put, 0, alloc, heap.shared()).expect("signed");
+    assert!(signed.0.headers.iter().any(|(k, _)| k == "authorization") && signed.0.headers.iter().all(|(_, v)| !v.contains(secret_hex.as_str())));
+    let public = crate::http::Access { endpoint: None, bucket: None, public_url: text("https://public.invalid"), credentials: None };
+    let get = Op::Get { name: ObjectName::cut("public/t/x/roots/main"), range: None, most: 10 };
+    let anonymous = crate::http::request(&public, &get, 0, alloc, heap.shared()).expect("anonymous");
     assert!(anonymous.0.headers.is_empty() && anonymous.0.url == "https://public.invalid/public/t/x/roots/main");
     for url in ["http://a", "https://a/b", "https://u:p@a"] {
-        let bad = |name: &str| (name == "BLAZE_CACHE_ENDPOINT").then(|| std::ffi::OsString::from(url));
-        assert!(Settings::read(std::path::Path::new("/nonexistent/blaze-remote"), &bad).is_err(), "{url} taken");
+        let bad = [var("BLAZE_CACHE_ENDPOINT", url)];
+        assert!(Settings::read(nowhere, EnvView { vars: &bad }, alloc).is_err(), "{url} taken");
     }
 }
 
 #[test]
 fn sigv4_dates_are_civil() {
-    assert_eq!(crate::s3::amz_date(0), "19700101T000000Z");
-    assert_eq!(crate::s3::amz_date(951_782_400), "20000229T000000Z");
-    assert_eq!(crate::s3::amz_date(1_794_571_199), "20261113T115959Z");
-    assert_eq!(crate::s3::encode("a b/c~", true), "a%20b/c~");
-    assert_eq!(crate::s3::upload_id(b"<InitiateMultipartUploadResult><UploadId>abc-1</UploadId></InitiateMultipartUploadResult>").as_deref(), Some("abc-1"));
+    let alloc = alloc();
+    assert_eq!(crate::s3::amz_date(0, alloc), "19700101T000000Z");
+    assert_eq!(crate::s3::amz_date(951_782_400, alloc), "20000229T000000Z");
+    assert_eq!(crate::s3::amz_date(1_794_571_199, alloc), "20261113T115959Z");
+    assert_eq!(crate::s3::encode("a b/c~", true, alloc), "a%20b/c~");
+    assert_eq!(crate::s3::upload_id(b"<InitiateMultipartUploadResult><UploadId>abc-1</UploadId></InitiateMultipartUploadResult>", alloc).as_deref(), Some("abc-1"));
 }
 
 /// HMAC-SHA256 (RFC 2104) on blaze-sha256: a chain independent of `ring`, which signs.
@@ -938,31 +1094,38 @@ fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
 /// the secret is derived from a constant label. And every signed input moves the signature.
 #[test]
 fn sigv4_signs_as_the_algorithm_defines() {
+    let alloc = alloc();
+    let hex_of = |bytes: &[u8]| blaze_hex::encode_in(bytes, alloc);
     let rfc4231_case_1 = hmac(&[0x0b; 20], b"Hi There");
-    assert_eq!(blaze_format::hex::encode(&rfc4231_case_1), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    assert_eq!(hex_of(&rfc4231_case_1), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
 
-    let secret = blaze_format::hex::encode(&blaze_sha256::digest(b"blaze-remote sigv4 test: not a credential"));
-    let credentials = crate::settings::Credentials { access_key_id: "test-id".to_owned(), secret: crate::settings::Secret::new(secret.clone()) };
-    let sign = |method: &str, name: &str, body: &[u8], unix_s: u64, credentials: &crate::settings::Credentials| {
-        crate::s3::sign(method, "https://bucket.invalid", "b", name, &[("uploadId", "u-1"), ("partNumber", "1")], &[("If-None-Match", "*".to_owned())], body, credentials, unix_s)
+    let secret = derived(b"blaze-remote sigv4 test: not a credential", alloc);
+    let credentials = crate::settings::Credentials { access_key_id: String::from_str_in("test-id", alloc), secret: crate::settings::Secret::new(secret.clone()) };
+    let sign = |method: &str, name: &str, body: &[u8], unix_s: u64, credentials: &crate::settings::Credentials<'_>| {
+        crate::s3::sign(method, "https://bucket.invalid", "b", name, &[("uploadId", "u-1"), ("partNumber", "1")], &[("If-None-Match", "*")], body, credentials, unix_s, alloc)
     };
     let body = b"hello";
     let signed = sign("PUT", "public/x y", body, 1_794_571_199, &credentials);
-    let sha = |bytes: &[u8]| blaze_format::hex::encode(&blaze_sha256::digest(bytes));
+    let sha = |bytes: &[u8]| hex_of(&blaze_sha256::digest(bytes));
     let payload = sha(body);
-    let canonical = format!(
+    let canonical = format_in!(
+        alloc,
         "PUT\n/b/public/x%20y\npartNumber=1&uploadId=u-1\nhost:bucket.invalid\nif-none-match:*\nx-amz-content-sha256:{payload}\nx-amz-date:20261113T115959Z\n\nhost;if-none-match;x-amz-content-sha256;x-amz-date\n{payload}"
     );
-    let to_sign = format!("AWS4-HMAC-SHA256\n20261113T115959Z\n20261113/auto/s3/aws4_request\n{}", sha(canonical.as_bytes()));
-    let key = hmac(&hmac(&hmac(&hmac(format!("AWS4{secret}").as_bytes(), b"20261113"), b"auto"), b"s3"), b"aws4_request");
-    let signature = blaze_format::hex::encode(&hmac(&key, to_sign.as_bytes()));
-    let header = |signed: &crate::s3::Signed, name: &str| signed.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).expect("the header");
+    let to_sign = format_in!(alloc, "AWS4-HMAC-SHA256\n20261113T115959Z\n20261113/auto/s3/aws4_request\n{}", sha(canonical.as_bytes()));
+    let key = hmac(&hmac(&hmac(&hmac(format_in!(alloc, "AWS4{secret}").as_bytes(), b"20261113"), b"auto"), b"s3"), b"aws4_request");
+    let signature = hex_of(&hmac(&key, to_sign.as_bytes()));
+    // A fn, not a closure: the header answers in the signed request's allocator `'a`, which a
+    // closure's `&Signed<'_>` would make a lifetime of each call.
+    fn header<'a>(signed: &crate::s3::Signed<'a>, name: &str) -> String<Alloc<'a>> {
+        signed.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).expect("the header")
+    }
     assert_eq!(
         header(&signed, "authorization"),
-        format!("AWS4-HMAC-SHA256 Credential=test-id/20261113/auto/s3/aws4_request, SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature={signature}")
+        format_in!(alloc, "AWS4-HMAC-SHA256 Credential=test-id/20261113/auto/s3/aws4_request, SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature={signature}")
     );
     assert_eq!(signed.url, "https://bucket.invalid/b/public/x%20y?partNumber=1&uploadId=u-1");
-    assert!(signed.headers.iter().all(|(_, v)| !v.contains(&secret)), "the secret in a header");
+    assert!(signed.headers.iter().all(|(_, v)| !v.contains(secret.as_str())), "the secret in a header");
 
     let other = crate::settings::Credentials { secret: crate::settings::Secret::new(sha(b"another label")), ..credentials.clone() };
     let moved = [
@@ -981,23 +1144,26 @@ fn sigv4_signs_as_the_algorithm_defines() {
 /// back byte for byte; the part size lowered by the machine's test-only parameter.
 #[test]
 fn a_large_segment_goes_up_in_parts() {
+    let alloc = alloc();
     let w = World::new(1);
-    let recs = records(&Tape::seeded(16), 40);
-    let segs = segments_of(Namespace::PUBLIC, &recs, 20);
-    let largest = segs.iter().map(Vec::len).max().expect("segments");
-    let store = fake::shared();
-    trust::reset_checks();
-    let mut machine = Push::new(plan(&w, Namespace::PUBLIC, &segs, Vec::new(), true)).expect("a plan").with_parts(1024, 700);
-    drive(&mut machine, &mut Fake::new(&store, &Tape::seeded(1), Faults { latency_ms: 30, ..Faults::default() }), &mut |()| Ok(())).expect("pushed");
+    let recs = records(&Tape::seeded(16), 40, alloc);
+    let segs = segments_of(Namespace::PUBLIC, &recs, 20, alloc);
+    let largest = segs.iter().map(|it| it.len()).max().expect("segments");
+    let store = fake::shared(alloc);
+    let ledger = Ledger::new(alloc);
+    let key_list = w.key_list(Namespace::PUBLIC, alloc);
+    let segments = slices(&segs, alloc);
+    let mut machine = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, Vec::new_in(alloc), true, &ledger, alloc)).expect("a plan").with_parts(1024, 700);
+    drive(&mut machine, &mut Fake::new(&store, &Tape::seeded(1), Faults { latency_ms: 30, ..Faults::default() }), &mut |()| Ok(()), alloc).expect("pushed");
     let (parts, multipart) = (store.borrow().parts, store.borrow().multipart);
     assert!(largest > 1024 && multipart as usize == segs.iter().filter(|it| it.len() > 1024).count(), "{multipart} multipart uploads for segments of up to {largest} bytes");
     assert_eq!(parts as usize, segs.iter().filter(|it| it.len() > 1024).map(|it| it.len().div_ceil(700)).sum::<usize>());
-    for bytes in &segs {
-        let digest = segment::read(bytes).expect("a segment").segment.digest();
+    for bytes in segs.iter() {
+        let digest = segment::read(bytes, alloc, &ledger).expect("a segment").segment.digest();
         let object = name::segment(Namespace::PUBLIC, &w.toolchain, &digest.0).expect("a name");
-        assert_eq!(&store.borrow().objects[&object].bytes, bytes, "{object}: not the bytes pushed");
+        assert_eq!(store.borrow().objects[object.as_str()].bytes.as_slice(), bytes.as_slice(), "{object}: not the bytes pushed");
     }
-    oracle(&w, &store, Namespace::PUBLIC, &recs, &Records::new()).expect("pulled as pushed");
+    oracle(&w, &store, Namespace::PUBLIC, &recs, &none(alloc)).expect("pulled as pushed");
 }
 
 // ---- privacy and expiry ----
@@ -1019,6 +1185,7 @@ fn only_wholly_public_inputs_make_a_public_record() {
 /// namespace.
 #[test]
 fn a_machine_that_is_not_a_trusted_writer_writes_only_local() {
+    let alloc = alloc();
     let registry = Origin::Registry { checksum: ContentId([4; 32]) };
     for origin in [registry, Origin::Toolchain, Origin::Private] {
         for reads in [&[][..], &[Namespace::PUBLIC][..], &[org()][..]] {
@@ -1030,27 +1197,30 @@ fn a_machine_that_is_not_a_trusted_writer_writes_only_local() {
             }
         }
     }
-    let off = blaze_cas::plain::Settings { org: Some("acme".to_owned()), ..Default::default() };
+    // The store's settings name the organisation in std's `String` (blaze-cas's type).
+    let off = blaze_cas::plain::Settings { org: Some(std::string::String::from("acme")), ..Default::default() };
     // The lists' allocator, made here (a few namespaces: an arena inside the test's frame).
-    let lists = blaze_own::fixed::Inline::<1024>::new();
-    assert_eq!(off.writes(&lists)[..], [Namespace::LOCAL]);
-    let said = crate::cmd::store_status(&blaze_cas::plain::Settings::default(), &lists);
+    let arena = blaze_own::Inline::<1024>::new();
+    let lists = Erased::new(&arena);
+    assert_eq!(off.writes(lists.handle())[..], [Namespace::LOCAL]);
+    let said = crate::cmd::store_status(&blaze_cas::plain::Settings::default(), alloc);
     assert!(said.contains("nothing of it leaves this machine") && said.contains("trusted_writer is off"), "{said}");
     let on = blaze_cas::plain::Settings { trusted_writer: true, ..Default::default() };
-    assert!(crate::cmd::store_status(&on, &lists).contains("trusted_writer is on"));
+    assert!(crate::cmd::store_status(&on, alloc).contains("trusted_writer is on"));
 }
 
 #[test]
 fn expiry_never_takes_the_current_toolchain() {
-    let tc = |n: u32| Toolchain::new(&format!("nightly-2026-10-{n:02}")).expect("a name");
-    let seen: Vec<expire::Seen> = (1..=20).map(|n| expire::Seen { toolchain: tc(n), last_push: u64::from(n) * 86_400 }).collect();
+    let alloc = alloc();
+    let tc = |n: u32| Toolchain::new(&format_in!(alloc, "nightly-2026-10-{n:02}")).expect("a name");
+    let seen: Vec<expire::Seen, Alloc<'_>> = (1..=20).map(|n| expire::Seen { toolchain: tc(n), last_push: u64::from(n) * 86_400 }).collect_in(alloc);
     let now = 60 * 86_400;
-    let gone = expire::toolchains(Namespace::PUBLIC, &tc(1), &seen, now, expire::POLICY).expect("named");
+    let gone = expire::toolchains(Namespace::PUBLIC, &tc(1), &seen, now, expire::POLICY, alloc).expect("named");
     assert!(!gone.iter().any(|it| it.contains("nightly-2026-10-01")), "the current toolchain expired");
     assert_eq!(gone.len(), 20 - 1 - expire::POLICY.keep);
-    let run = Run::new(10, vec![ShardRef { first: [0; 32], digest: ContentId([1; 32]), count: 1 }]).expect("a run");
-    let root = Root { namespace: Namespace::PUBLIC, generation: 100, keys_serial: 1, issued: 0, previous: ContentId([0; 32]), runs: Bounded::new(vec![run]).expect("one run") };
-    assert_eq!(expire::generations(&root, &[5, 10, 36, 50, 99], expire::POLICY), vec![5]);
+    let run = Run::new(10, vec_in![alloc; ShardRef { first: [0; 32], digest: ContentId([1; 32]), count: 1 }]).expect("a run");
+    let root = Root { namespace: Namespace::PUBLIC, generation: 100, keys_serial: 1, issued: 0, previous: ContentId([0; 32]), runs: Bounded::new(vec_in![alloc; run]).expect("one run") };
+    assert_eq!(expire::generations(&root, &[5, 10, 36, 50, 99], expire::POLICY, alloc), [5]);
 }
 
 // ---- remote execution ----
@@ -1063,41 +1233,44 @@ fn rref(tag: u16, n: u8) -> RecordRef {
 /// same bytes as the same action run locally; a read of anything else is refused.
 #[test]
 fn a_remote_action_is_byte_identical_to_a_local_one() {
-    let mut records = BTreeMap::new();
+    let alloc = alloc();
+    let mut records: exec::Records<'_> = BTreeMap::new_in(alloc);
     for n in 0..8u8 {
-        records.insert(rref(1, n), vec![n; 1 + usize::from(n)]);
+        records.insert(rref(1, n), vec_in![alloc; n; 1 + usize::from(n)]);
     }
-    let task = |inputs: &exec::Inputs<'_>| -> Result<Vec<u8>, blaze_keyed::exec::NotAnInput> {
-        let mut out = Vec::new();
+    let task: exec::Task<'_, '_> = &|inputs, alloc| {
+        let mut out = Vec::new_in(alloc);
         for n in 0..3u8 {
             out.extend_from_slice(inputs.read(rref(1, n))?);
         }
         Ok(out)
     };
-    let sent_of = |made: RecordRef, inputs: Vec<RecordRef>| Sent { made, inputs: Bounded::new(inputs).expect("within") };
+    let sent_of = |made: RecordRef, inputs: Vec<RecordRef, Alloc<'static>>| Sent { made, inputs: Bounded::new(inputs).expect("within") };
     let batch = Batch::new(
         Namespace::PUBLIC,
         Toolchain::new(TOOLCHAIN).expect("a name").digest(),
-        vec![sent_of(rref(2, 100), vec![rref(1, 0), rref(1, 1), rref(1, 2)]), sent_of(rref(2, 101), vec![rref(1, 0), rref(1, 1)])],
+        vec_in![alloc; sent_of(rref(2, 100), vec_in![alloc; rref(1, 0), rref(1, 1), rref(1, 2)]), sent_of(rref(2, 101), vec_in![alloc; rref(1, 0), rref(1, 1)])],
     )
     .expect("a batch");
-    let (local, local_outcomes) = exec::run(&batch, &records, &task).expect("sealed");
-    let sent = Batch::decode(&batch.encode()).expect("a batch");
+    let (local, local_outcomes) = exec::run(&batch, &records, task, alloc).expect("sealed");
+    let sent = Batch::decode(&batch.encode(alloc), alloc).expect("a batch");
     assert_eq!(sent, batch);
-    let worker: BTreeMap<RecordRef, Vec<u8>> = sent.actions().iter().flat_map(|it| it.inputs.iter()).map(|it| (*it, records[it].clone())).collect();
-    let (remote, remote_outcomes) = exec::run(&sent, &worker, &task).expect("sealed");
+    let mut worker: exec::Records<'_> = BTreeMap::new_in(alloc);
+    worker.extend(sent.actions().iter().flat_map(|it| it.inputs.iter()).map(|it| (*it, records[it].clone())));
+    let (remote, remote_outcomes) = exec::run(&sent, &worker, task, alloc).expect("sealed");
     assert_eq!(remote, local);
     assert_eq!(remote_outcomes, local_outcomes);
     assert!(matches!(&remote_outcomes[1].status, Status::NotAnInput(it) if it.asked == rref(1, 2)));
     // Each record made is filed under its own kind and key: the action's `made`.
-    let read = segment::read(&remote).expect("a segment");
-    assert_eq!(read.records.iter().map(segment::Rec::record).collect::<Vec<_>>(), vec![rref(2, 100)]);
+    let ledger = Ledger::new(alloc);
+    let read = segment::read(&remote, alloc, &ledger).expect("a segment");
+    assert_eq!(read.records.iter().map(segment::Rec::record).collect_in(alloc), [rref(2, 100)]);
     let tool = ToolId { tool: ContentId([7; 32]), target: ContentId([8; 32]), namespace: Namespace::PUBLIC };
     for (outcome, action) in remote_outcomes.iter().zip(sent.actions()) {
-        assert_eq!(&Outcome::decode(&outcome.encode(), action.made).expect("an outcome"), outcome);
+        assert_eq!(&Outcome::decode(&outcome.encode(alloc), action.made, alloc).expect("an outcome"), outcome);
         // The outcome itself is a record of the core's `ActionResult` kind.
-        let (record, bytes) = outcome.record(tool, action);
-        assert_eq!((record.tag, bytes), (ActionResult::TAG, outcome.encode()));
+        let (record, bytes) = outcome.record(tool, action, alloc);
+        assert_eq!((record.tag, bytes), (ActionResult::TAG, outcome.encode(alloc)));
     }
 }
 
@@ -1129,12 +1302,21 @@ fn tag(tape: &Tape) -> Tag {
     Tag(tape.int::<u16>("tag"))
 }
 
+/// `len` drawn in `sizes`, then that many bytes, in `alloc`.
+fn drawn_bytes<'a>(tape: &Tape, most: usize, label: &'static str, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
+    let mut out = vec_in![alloc; 0u8; tape.int_in(0usize..=most, label)];
+    tape.fill(&mut out, label);
+    out
+}
+
 /// The invariant: a statement signed as a push signs it decodes to itself by the one layout and
 /// is taken by its namespace's verifier; a byte flipped anywhere in it is refused, by the layout
 /// or by the verifier (every byte of it is bound).
 #[test]
 fn statements_round_trip() {
+    let alloc = alloc();
     blaze_sim::check(Config::cases(200), |tape| {
+        let ledger = Ledger::new(alloc);
         let w = World::new(tape.int::<u8>("world"));
         let ns = Namespace(tape.int::<u64>("namespace"));
         let segment = segment_ref(tape);
@@ -1144,7 +1326,7 @@ fn statements_round_trip() {
             len: segment.segment_len(),
             toolchain: w.toolchain.digest(),
             records: tape.int::<u32>("records"),
-            tier: if tape.bool("top tier") { Tier::Top } else { Tier::Fast },
+            tier: if tape.coin("fast tier") { Tier::Fast } else { Tier::Top },
             issued: tape.int::<u64>("issued"),
             signer: [0; 32],
             signature: [0; 64],
@@ -1152,23 +1334,23 @@ fn statements_round_trip() {
         w.builder.sign_statement(&mut it);
         let bytes = it.encode();
         assert_eq!(Statement::decode(&bytes), Ok(it));
-        let mut trusted = Trusted::new(w.toolchain.clone());
-        trusted.anchor(ns, vec![w.anchor.public()]);
-        trusted.take_list("keys", ns, &w.key_list(ns)).expect("the world's list");
-        assert_eq!(trusted.verifier(ns).verify(&it, &segment), Ok(()));
+        let mut trusted = Trusted::new(w.toolchain.clone(), alloc);
+        trusted.anchor(ns, &[w.anchor.public()]);
+        trusted.take_list("keys", ns, &w.key_list(ns, alloc), &ledger).expect("the world's list");
+        assert_eq!(trusted.verifier(ns, &ledger).verify(&it, &segment), Ok(()));
         // Signed over another length: refused as not the segment's, by the shared length type.
         let other = segment_len(tape);
         if other != segment.segment_len() {
             let mut wrong = Statement { len: other, ..it };
             w.builder.sign_statement(&mut wrong);
-            assert_eq!(trusted.verifier(ns).verify(&wrong, &segment), Err(Refused::Length { found: other, wanted: segment.segment_len() }));
+            assert_eq!(trusted.verifier(ns, &ledger).verify(&wrong, &segment), Err(Refused::Length { found: other, wanted: segment.segment_len() }));
         }
         let mut flipped = bytes;
         let at = tape.int_in(0usize..=Statement::LEN - 1, "flipped byte");
         flipped[at] ^= 1;
         let refused = match Statement::decode(&flipped) {
             Err(_) => true,
-            Ok(back) => trusted.verifier(ns).verify(&back, &segment).is_err(),
+            Ok(back) => trusted.verifier(ns, &ledger).verify(&back, &segment).is_err(),
         };
         assert!(refused, "byte {at} flipped and taken");
     });
@@ -1176,40 +1358,47 @@ fn statements_round_trip() {
 
 #[test]
 fn key_lists_round_trip() {
+    let alloc = alloc();
     blaze_sim::check(Config::cases(100), |tape| {
+        let ledger = Ledger::new(alloc);
         let anchor = Signer::from_seed(&[tape.int::<u8>("anchor seed"); 32]);
         let n = tape.int_in(0usize..=20, "keys");
         let keys = (0..n)
             .map(|_| KeyEntry {
                 key: PublicKey(id(tape).0),
                 roles: Roles(tape.int_in(0u32..=3, "roles")),
-                revoked: tape.bool("revoked"),
+                revoked: tape.coin("revoked"),
                 from: tape.int::<u64>("from"),
                 until: tape.int::<u64>("until"),
             })
-            .collect();
+            .collect_in(alloc);
         let keys = Bounded::new(keys).expect("drawn within");
         let ns = Namespace(tape.int::<u64>("namespace"));
         let it = KeyList { namespace: ns, serial: tape.int::<u64>("serial"), issued: tape.int::<u64>("issued"), keys };
-        let bytes = it.encode(&anchor);
-        assert_eq!(KeyList::decode("k", &bytes, ns, &[anchor.public()]).expect("decodes"), it);
-        assert!(KeyList::decode("k", &bytes, ns, &[]).is_err());
+        let bytes = it.encode(&anchor, alloc);
+        assert_eq!(KeyList::decode("k", &bytes, ns, &[anchor.public()], alloc, &ledger).expect("decodes"), it);
+        assert!(KeyList::decode("k", &bytes, ns, &[], alloc, &ledger).is_err());
     });
 }
 
 #[test]
 fn roots_round_trip() {
+    let alloc = alloc();
     blaze_sim::check(Config::cases(100), |tape| {
+        let ledger = Ledger::new(alloc);
         let signer = Signer::from_seed(&[tape.int::<u8>("signer seed"); 32]);
         let runs_n = tape.int_in(0usize..=4, "runs");
-        let mut runs = Vec::new();
+        let mut runs = Vec::new_in(alloc);
         for g in 0..runs_n {
             let n = 1 + tape.int_in(0usize..=5, "shards");
-            let firsts: BTreeSet<[u8; 32]> = (0..n).map(|_| id(tape).0).collect();
+            let mut firsts = BTreeSet::new_in(alloc);
+            for _ in 0..n {
+                firsts.insert(id(tape).0);
+            }
             let shards = firsts
                 .into_iter()
                 .map(|first| ShardRef { first, digest: id(tape), count: 1 + tape.int_in(0u32..=shard::SHARD_MOST as u32 - 1, "shard count") })
-                .collect();
+                .collect_in(alloc);
             runs.push(Run::new(g as u64, shards).expect("drawn sorted, each within"));
         }
         let runs = Bounded::new(runs).expect("drawn within");
@@ -1222,49 +1411,52 @@ fn roots_round_trip() {
             previous: id(tape),
             runs,
         };
-        let (back, by) = Root::decode("r", &it.encode(&signer), ns).expect("decodes");
+        let (back, by) = Root::decode("r", &it.encode(&signer, alloc), ns, alloc, &ledger).expect("decodes");
         assert_eq!((back, by), (it, signer.public()));
     });
 }
 
 #[test]
 fn bundles_round_trip() {
+    let alloc = alloc();
     blaze_sim::check(Config::cases(100), |tape| {
+        let ledger = Ledger::new(alloc);
         let signer = Signer::from_seed(&[tape.int::<u8>("signer seed"); 32]);
-        let id_ = BundleId::new(TOOLCHAIN, "x86_64-unknown-linux-gnu", if tape.bool("std") { "std" } else { "blaze-std.release" }).expect("an id");
+        let id_ = BundleId::new(TOOLCHAIN, "x86_64-unknown-linux-gnu", if tape.coin("blaze-std") { "blaze-std.release" } else { "std" }).expect("an id");
         let n = tape.int_in(0usize..=30, "segments");
         // Drawn through `SegmentRef::new`, so a reference past a limit is never drawn (round 1's
         // failure was one drawn as raw fields: a length of 4 GiB + 1 encoded, then refused).
-        let segments = Bounded::new((0..n).map(|_| segment_ref(tape)).collect()).expect("drawn within");
+        let segments = Bounded::new((0..n).map(|_| segment_ref(tape)).collect_in(alloc)).expect("drawn within");
         let ns = Namespace(tape.int::<u64>("namespace"));
-        let it = Bundle { namespace: ns, id: id_.clone(), issued: tape.int::<u64>("issued"), keys_serial: tape.int::<u64>("keys serial"), segments };
-        let bytes = it.encode(&signer);
-        let (back, by) = Bundle::decode("b", &bytes, ns, &id_).expect("decodes");
+        let it = Bundle { namespace: ns, id: id_, issued: tape.int::<u64>("issued"), keys_serial: tape.int::<u64>("keys serial"), segments };
+        let bytes = it.encode(&signer, alloc);
+        let (back, by) = Bundle::decode("b", &bytes, ns, &it.id, alloc, &ledger).expect("decodes");
         assert_eq!((back, by), (it, signer.public()));
         // A manifest is only ever the one its name asks for.
         let other = BundleId::new(TOOLCHAIN, "x86_64-unknown-linux-gnu", "other").expect("an id");
-        assert!(Bundle::decode("b", &bytes, ns, &other).is_err());
+        assert!(Bundle::decode("b", &bytes, ns, &other, alloc, &ledger).is_err());
     });
 }
 
 #[test]
 fn segments_round_trip() {
+    let alloc = alloc();
     blaze_sim::check(Config::cases(100), |tape| {
+        let ledger = Ledger::new(alloc);
         let n = tape.int_in(0usize..=20, "records");
-        let mut recs = Records::new();
+        let mut recs = none(alloc);
         for _ in 0..n {
-            recs.insert(id(tape).0, (tag(tape), tape.bytes(0..=100, "payload")));
+            recs.insert(id(tape).0, (tag(tape), drawn_bytes(tape, 100, "payload", alloc)));
         }
         let ns = Namespace(tape.int::<u64>("namespace"));
-        let all: Vec<([u8; 32], (Tag, Vec<u8>))> = recs.iter().map(|(k, v)| (*k, v.clone())).collect();
-        let bytes = segment_of(ns, &all);
-        trust::reset_checks();
-        let read = segment::read(&bytes).expect("reads");
+        let all: Vec<Pair<'_, '_>, Alloc<'_>> = recs.iter().collect_in(alloc);
+        let bytes = segment_of(ns, &all, alloc);
+        let read = segment::read(&bytes, alloc, &ledger).expect("reads");
         assert_eq!(read.namespace, ns);
         assert_eq!((read.segment.size(), read.segment.count() as usize), (bytes.len() as u64, recs.len()));
         assert_eq!(SegmentRef::decode(&read.segment.encode()), Ok(read.segment));
         assert_eq!(read.records.len(), recs.len());
-        for (rec, (key, (tag, payload))) in read.records.iter().zip(&recs) {
+        for (rec, (key, (tag, payload))) in read.records.iter().zip(recs.iter()) {
             assert_eq!((rec.key, rec.tag), (*key, *tag));
             assert_eq!(&bytes[rec.at as usize..rec.at as usize + rec.len as usize], payload.as_slice());
             assert_eq!(rec.value, segment::value_digest(*tag, payload));
@@ -1274,10 +1466,15 @@ fn segments_round_trip() {
 
 #[test]
 fn shards_round_trip() {
+    let alloc = alloc();
     blaze_sim::check(Config::cases(100), |tape| {
+        let ledger = Ledger::new(alloc);
         let n = 1 + tape.int_in(0usize..=600, "entries");
-        let keys: BTreeSet<[u8; 32]> = (0..n).map(|_| id(tape).0).collect();
-        let entries: Vec<Entry> = keys
+        let mut keys = BTreeSet::new_in(alloc);
+        for _ in 0..n {
+            keys.insert(id(tape).0);
+        }
+        let entries: Vec<Entry, Alloc<'_>> = keys
             .into_iter()
             .map(|key| {
                 let segment = segment_ref(tape);
@@ -1286,51 +1483,52 @@ fn shards_round_trip() {
                 let len = tape.int_in(0u64..=(segment.index_at() - at).min(u64::from(u32::MAX)), "entry len") as u32;
                 Entry::new(key, id(tape), segment, at, len).expect("drawn inside")
             })
-            .collect();
+            .collect_in(alloc);
         let ns = Namespace(tape.int::<u64>("namespace"));
-        let (digest, bytes) = shard::encode(ns, 3, &entries);
+        let (digest, bytes) = shard::encode(ns, 3, &entries, alloc);
         let shard_ref = ShardRef { first: entries[0].key, digest, count: entries.len() as u32 };
-        trust::reset_checks();
-        assert_eq!(shard::decode_whole("s", &bytes, &shard_ref, ns, &mut Cache::default()).expect("decodes"), entries);
-        assert_eq!(trust::checks().twice, 0);
+        assert_eq!(shard::decode_whole("s", &bytes, &shard_ref, ns, &mut Cache::new(alloc), alloc, &ledger).expect("decodes"), entries);
+        assert_eq!(ledger.checks().twice, 0);
     });
 }
 
 #[test]
 fn batches_and_outcomes_round_trip() {
+    let alloc = alloc();
     blaze_sim::check(Config::cases(100), |tape| {
         let n = tape.int_in(0usize..=10, "actions");
-        let actions: Vec<Sent> = (0..n)
+        let actions = (0..n)
             .map(|_| {
-                let inputs = (0..tape.int_in(0usize..=5, "inputs")).map(|_| RecordRef { tag: Tag(tape.int::<u16>("input tag")), key: id(tape) }).collect();
+                let inputs = (0..tape.int_in(0usize..=5, "inputs")).map(|_| RecordRef { tag: Tag(tape.int::<u16>("input tag")), key: id(tape) }).collect_in(alloc);
                 Sent { made: RecordRef { tag: Tag(tape.int::<u16>("made tag")), key: id(tape) }, inputs: Bounded::new(inputs).expect("drawn within") }
             })
-            .collect();
+            .collect_in(alloc);
         let batch = Batch::new(Namespace(tape.int::<u64>("namespace")), id(tape), actions).expect("drawn within");
-        assert_eq!(Batch::decode(&batch.encode()).expect("decodes"), batch);
+        assert_eq!(Batch::decode(&batch.encode(alloc), alloc).expect("decodes"), batch);
         let made = RecordRef { tag: Tag(1), key: id(tape) };
         let status = match tape.int_in(0u8..=2, "status") {
-            0 => Status::Made(Bounded::new((0..tape.int_in(0usize..=4, "segments")).map(|_| segment_ref(tape)).collect()).expect("drawn within")),
+            0 => Status::Made(Bounded::new((0..tape.int_in(0usize..=4, "segments")).map(|_| segment_ref(tape)).collect_in(alloc)).expect("drawn within")),
             1 => Status::NotAnInput(blaze_keyed::exec::NotAnInput { asked: RecordRef { tag: Tag(tape.int::<u16>("asked tag")), key: id(tape) }, action: made }),
             _ => Status::Failed,
         };
-        let logs = Bounded::new(tape.bytes(0..=64, "logs")).expect("drawn within");
+        let logs = Bounded::new(drawn_bytes(tape, 64, "logs", alloc)).expect("drawn within");
         let outcome = Outcome { action: made.key, status, logs, usage: Usage { cpu_ns: tape.int::<u64>("cpu ns"), peak_bytes: tape.int::<u64>("peak bytes") } };
-        assert_eq!(Outcome::decode(&outcome.encode(), made).expect("decodes"), outcome);
+        assert_eq!(Outcome::decode(&outcome.encode(alloc), made, alloc).expect("decodes"), outcome);
     });
 }
 
 #[test]
 fn find_cache_trim_evicts_lru_and_preserves_hot_blocks() {
-    use crate::find::{BLOCKS_CACHED, Cache};
-    let mut cache = Cache::default();
+    use crate::find::BLOCKS_CACHED;
+    let alloc = alloc();
+    let mut cache = Cache::new(alloc);
     let shard = ContentId([7u8; 32]);
     // Insert BLOCKS_CACHED + 4 blocks (0..BLOCKS_CACHED+4).
     for i in 0..(BLOCKS_CACHED + 4) {
-        cache.keep_block(shard, i, Vec::new());
+        cache.keep_block(shard, i, Vec::new_in(alloc));
     }
     // Re-touch block 0 so it becomes the most recently used and survives LRU eviction.
-    cache.keep_block(shard, 0, Vec::new());
+    cache.keep_block(shard, 0, Vec::new_in(alloc));
     cache.trim_blocks();
     assert!(cache.block(&shard, 0).is_some(), "re-touched hot block 0 must stay cached");
     assert!(cache.block(&shard, 1).is_none(), "oldest cold block 1 must be evicted");

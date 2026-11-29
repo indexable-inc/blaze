@@ -96,12 +96,12 @@ impl core::fmt::Display for Filed {
             Filed::Own => Ok(()),
             Filed::Text { shown, line, col, .. } => write!(f, "filed at {shown}:{line}:{col}"),
             Filed::Call { shown, line, col, macro_name, attribute, implicit, .. } => {
-                let written = match (attribute, implicit) {
-                    (true, true) => std::format!("the implicit `#[{macro_name}]`"),
-                    (true, false) => std::format!("`#[{macro_name}]`"),
-                    (false, _) => std::format!("`{macro_name}!`"),
-                };
-                write!(f, "filed at {shown}:{line}:{col}, in the expansion of {written}")
+                write!(f, "filed at {shown}:{line}:{col}, in the expansion of ")?;
+                match (attribute, implicit) {
+                    (true, true) => write!(f, "the implicit `#[{macro_name}]`"),
+                    (true, false) => write!(f, "`#[{macro_name}]`"),
+                    (false, _) => write!(f, "`{macro_name}!`"),
+                }
             }
             Filed::Unmapped(why) => write!(f, "in an expansion, not mapped to its source: {why:?}"),
         }

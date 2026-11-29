@@ -11,8 +11,8 @@
 //! (census classes 37 and 35). Each case holds back one question and wants it named; its
 //! control answers the question and wants the plain answer.
 
-use blaze_own::{Alloc, Vec};
-use std::alloc::Global;
+use blaze_own::Vec;
+use blaze_own::testing::TestHeap;
 
 use crate::ids::{ItemKey, List, Name};
 use crate::instance::ResolveError;
@@ -24,9 +24,9 @@ use crate::world::{Question, Shape};
 const TRAIT: ItemKey = ItemKey(0x7_0000);
 
 fn world(held: Option<Question>) -> ToyWorld {
-    let mut fields = Vec::new_in(Global);
+    let mut fields = Vec::new_in(TestHeap);
     fields.push((Name(1), FieldTy::I32));
-    let mut structs = Vec::new_in(Global);
+    let mut structs = Vec::new_in(TestHeap);
     structs.push(ToyStruct { fields });
     let mut w = match ToyWorld::new(&structs, &[FieldTy::Struct(0)], FieldTy::I32) {
         Ok(w) => w,
@@ -37,9 +37,9 @@ fn world(held: Option<Question>) -> ToyWorld {
 }
 
 fn select(w: &ToyWorld) -> Result<Option<ItemKey>, ResolveError> {
-    let mut ground = PortableTys::new_in(Alloc::global());
+    let mut ground = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let s0 = ground.intern(PNode::Adt(struct_key(0), List::EMPTY)).expect("the ground table has room");
-    crate::instance::select_impl(w, TRAIT, &[s0], &mut ground, Alloc::global()).map(|o| o.map(|(imp, _)| imp))
+    crate::instance::select_impl(w, TRAIT, &[s0], &mut ground, blaze_own::testing::heap().alloc()).map(|o| o.map(|(imp, _)| imp))
 }
 
 /// `S0: Trait` with the impls of `Trait` at `S0` held back: `Missing` naming that question.
@@ -60,9 +60,9 @@ fn a_selection_through_an_unmade_bucket_names_the_bucket() {
 #[test]
 fn a_drop_impl_through_an_unmade_bucket_names_the_bucket() {
     let bucket = Question::ImplsOf(TRAIT, Shape::Adt(struct_key(0)));
-    let got = crate::drop_impl::adt_drop_impl(&world(Some(bucket)), TRAIT, struct_key(0), Alloc::global());
+    let got = crate::drop_impl::adt_drop_impl(&world(Some(bucket)), TRAIT, struct_key(0), blaze_own::testing::heap().alloc());
     std::println!("instance holes: drop {got:?}");
     assert_eq!(got, Err(ResolveError::Missing(bucket)));
     // Control: the bucket answered, empty: no `Drop` impl.
-    assert_eq!(crate::drop_impl::adt_drop_impl(&world(None), TRAIT, struct_key(0), Alloc::global()), Ok(None));
+    assert_eq!(crate::drop_impl::adt_drop_impl(&world(None), TRAIT, struct_key(0), blaze_own::testing::heap().alloc()), Ok(None));
 }

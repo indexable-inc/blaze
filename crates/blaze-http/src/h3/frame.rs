@@ -3,6 +3,11 @@
 //! the error codes of each.
 
 #![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+
+use core::{alloc::Allocator, fmt};
+
+use blaze_own::{FixedVec, Vec};
 
 use super::varint;
 
@@ -106,25 +111,64 @@ pub(crate) struct Frame<'a> {
     pub(crate) len: usize,
 }
 
-/// Why a stream's bytes are not frames.
-#[derive(Debug, PartialEq, Eq)]
+/// Why a stream's bytes are not frames: the HTTP/3 code the connection closes with, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameError {
     pub(crate) code: u64,
-    pub(crate) why: String,
+    pub(crate) why: FrameWhy,
 }
+
+/// What about a frame broke HTTP/3 (RFC 9114, 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameWhy {
+    /// A frame's length is past [`MOST_FRAME`].
+    TooLong { ty: u64, len: u64 },
+    /// A SETTINGS frame ends inside an id.
+    SettingsCutInId,
+    /// A SETTINGS frame ends inside a value.
+    SettingsCutInValue,
+    /// A SETTINGS frame holds an id reserved as HTTP/2's (RFC 9114, 7.2.4.1).
+    SettingsHttp2 { id: u64 },
+    /// A SETTINGS frame holds an id twice (RFC 9114, 7.2.4).
+    SettingsRepeated { id: u64 },
+    /// A SETTINGS frame holds more than [`MOST_SETTINGS`] ids.
+    SettingsTooMany,
+}
+
+impl fmt::Display for FrameWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            FrameWhy::TooLong { ty, len } => write!(
+                f,
+                "a frame of type {ty:#x} is {len} bytes, past the {MOST_FRAME} this endpoint reads"
+            ),
+            FrameWhy::SettingsCutInId => f.write_str("a SETTINGS frame ends inside an id"),
+            FrameWhy::SettingsCutInValue => f.write_str("a SETTINGS frame ends inside a value"),
+            FrameWhy::SettingsHttp2 { id } => {
+                write!(f, "SETTINGS holds {id:#x}, reserved as HTTP/2's (RFC 9114, 7.2.4.1)")
+            }
+            FrameWhy::SettingsRepeated { id } => write!(f, "SETTINGS holds {id:#x} twice"),
+            FrameWhy::SettingsTooMany => {
+                write!(f, "SETTINGS holds more than the {MOST_SETTINGS} ids this endpoint reads")
+            }
+        }
+    }
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (HTTP/3 error {:#x})", self.why, self.code)
+    }
+}
+
+impl core::error::Error for FrameError {}
 
 /// The frame at the start of `bytes`: `Ok(None)` while it is not all there.
 pub(crate) fn next(bytes: &[u8]) -> Result<Option<Frame<'_>>, FrameError> {
     let Some((ty, a)) = varint::get(bytes) else { return Ok(None) };
     let Some((len, b)) = varint::get(&bytes[a..]) else { return Ok(None) };
     if len > MOST_FRAME {
-        return Err(FrameError {
-            code: code::H3_EXCESSIVE_LOAD,
-            // alloc: an error's message, made only when it fails.
-            why: format!(
-                "a frame of type {ty:#x} is {len} bytes, past the {MOST_FRAME} this endpoint reads"
-            ),
-        });
+        return Err(FrameError { code: code::H3_EXCESSIVE_LOAD, why: FrameWhy::TooLong { ty, len } });
     }
     let start = a + b;
     let end = start + len as usize;
@@ -133,21 +177,22 @@ pub(crate) fn next(bytes: &[u8]) -> Result<Option<Frame<'_>>, FrameError> {
 }
 
 /// Appends a frame of `ty` around `payload`.
-pub(crate) fn put(out: &mut Vec<u8>, ty: u64, payload: &[u8]) {
+pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, ty: u64, payload: &[u8]) {
     varint::put(out, ty);
     varint::put(out, payload.len() as u64);
     out.extend_from_slice(payload);
 }
 
-/// The SETTINGS frame of [`OURS`].
-pub(crate) fn put_settings(out: &mut Vec<u8>) {
-    // alloc: one SETTINGS payload a connection.
-    let mut payload = Vec::with_capacity(32);
+/// Appends the SETTINGS frame of [`OURS`], its payload written in place (its length is known
+/// before it is written, so nothing is staged).
+pub(crate) fn put_settings<A: Allocator>(out: &mut Vec<u8, A>) {
+    let len: usize = OURS.iter().map(|&(id, value)| varint::len(id) + varint::len(value)).sum();
+    varint::put(out, SETTINGS);
+    varint::put(out, len as u64);
     for (id, value) in OURS {
-        varint::put(&mut payload, id);
-        varint::put(&mut payload, value);
+        varint::put(out, id);
+        varint::put(out, value);
     }
-    put(out, SETTINGS, &payload);
 }
 
 /// A peer's SETTINGS, as far as the core reads them: unknown ids are ignored.
@@ -164,56 +209,76 @@ pub struct Settings {
 impl Settings {
     /// Whether a server with these settings takes WebTransport sessions: extended CONNECT,
     /// HTTP/3 datagrams, and draft-02's or draft-07's WebTransport setting.
-    pub fn serves_webtransport(&self) -> Result<(), &'static str> {
+    pub fn serves_webtransport(&self) -> Result<(), NotWebTransport> {
         if !self.enable_connect_protocol {
-            return Err("SETTINGS_ENABLE_CONNECT_PROTOCOL is not 1");
+            return Err(NotWebTransport::NoConnectProtocol);
         }
         if !self.h3_datagram {
-            return Err("SETTINGS_H3_DATAGRAM is not 1");
+            return Err(NotWebTransport::NoH3Datagram);
         }
         if !self.enable_webtransport && self.webtransport_max_sessions == 0 {
-            return Err(
-                "neither SETTINGS_ENABLE_WEBTRANSPORT nor SETTINGS_WEBTRANSPORT_MAX_SESSIONS is set",
-            );
+            return Err(NotWebTransport::NoWebTransport);
         }
         Ok(())
     }
 }
 
+/// The setting a server's SETTINGS lack for it to take WebTransport sessions
+/// ([`Settings::serves_webtransport`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotWebTransport {
+    /// SETTINGS_ENABLE_CONNECT_PROTOCOL is not 1: no extended CONNECT.
+    NoConnectProtocol,
+    /// SETTINGS_H3_DATAGRAM is not 1: no HTTP/3 datagrams.
+    NoH3Datagram,
+    /// Neither draft-02's SETTINGS_ENABLE_WEBTRANSPORT nor draft-07's
+    /// SETTINGS_WEBTRANSPORT_MAX_SESSIONS is set.
+    NoWebTransport,
+}
+
+impl fmt::Display for NotWebTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            NotWebTransport::NoConnectProtocol => "SETTINGS_ENABLE_CONNECT_PROTOCOL is not 1",
+            NotWebTransport::NoH3Datagram => "SETTINGS_H3_DATAGRAM is not 1",
+            NotWebTransport::NoWebTransport => {
+                "neither SETTINGS_ENABLE_WEBTRANSPORT nor SETTINGS_WEBTRANSPORT_MAX_SESSIONS is set"
+            }
+        })
+    }
+}
+
+impl core::error::Error for NotWebTransport {}
+
+/// The most ids one SETTINGS frame may hold: the table a repeat is found in is this big and no
+/// bigger (bounded-progress). A peer's SETTINGS hold the six above, GREASE and a few more; one
+/// past this is `H3_EXCESSIVE_LOAD`.
+pub(crate) const MOST_SETTINGS: usize = 64;
+
 /// The settings in a SETTINGS frame's payload.
 pub(crate) fn parse_settings(payload: &[u8]) -> Result<Settings, FrameError> {
-    let fail = |code, why: &str| FrameError {
-        code,
-        // alloc: an error's message, made only when it fails.
-        why: why.to_owned(),
-    };
+    let fail = |code, why| FrameError { code, why };
     let mut settings = Settings::default();
-    // alloc: the ids seen in one SETTINGS frame, to refuse a repeat.
-    let mut seen = Vec::new();
+    // The ids seen in this frame, to refuse a repeat.
+    let mut seen = FixedVec::<u64, MOST_SETTINGS>::new();
     let mut at = 0;
     while at < payload.len() {
         let Some((id, a)) = varint::get(&payload[at..]) else {
-            return Err(fail(code::H3_FRAME_ERROR, "a SETTINGS frame ends inside an id"));
+            return Err(fail(code::H3_FRAME_ERROR, FrameWhy::SettingsCutInId));
         };
         let Some((value, b)) = varint::get(&payload[at + a..]) else {
-            return Err(fail(code::H3_FRAME_ERROR, "a SETTINGS frame ends inside a value"));
+            return Err(fail(code::H3_FRAME_ERROR, FrameWhy::SettingsCutInValue));
         };
         at += a + b;
         if matches!(id, 0x00 | 0x02..=0x05) {
-            return Err(FrameError {
-                code: code::H3_SETTINGS_ERROR,
-                // alloc: an error's message, made only when it fails.
-                why: format!("SETTINGS holds {id:#x}, reserved as HTTP/2's (RFC 9114, 7.2.4.1)"),
-            });
+            return Err(fail(code::H3_SETTINGS_ERROR, FrameWhy::SettingsHttp2 { id }));
         }
         if seen.contains(&id) {
-            return Err(FrameError {
-                code: code::H3_SETTINGS_ERROR,
-                // alloc: an error's message, made only when it fails.
-                why: format!("SETTINGS holds {id:#x} twice"),
-            });
+            return Err(fail(code::H3_SETTINGS_ERROR, FrameWhy::SettingsRepeated { id }));
         }
-        seen.push(id);
+        if seen.push(id).is_err() {
+            return Err(fail(code::H3_EXCESSIVE_LOAD, FrameWhy::SettingsTooMany));
+        }
         match id {
             QPACK_MAX_TABLE_CAPACITY => settings.qpack_max_table_capacity = value,
             QPACK_BLOCKED_STREAMS => settings.qpack_blocked_streams = value,
@@ -239,24 +304,28 @@ pub(crate) fn next_capsule(bytes: &[u8]) -> Option<(u64, &[u8], usize)> {
     Some((ty, bytes.get(start..end)?, end))
 }
 
-/// The DATA frame of a CLOSE_WEBTRANSPORT_SESSION capsule with `code` and `reason` (at most
-/// 1024 bytes, cut at a character boundary).
-pub(crate) fn put_close(out: &mut Vec<u8>, code: u32, reason: &str) {
+/// Appends the DATA frame of a CLOSE_WEBTRANSPORT_SESSION capsule with `code` and `reason` (at
+/// most 1024 bytes, cut at a character boundary), the capsule written in place (its length is
+/// known before it is written, so nothing is staged).
+pub(crate) fn put_close<A: Allocator>(out: &mut Vec<u8, A>, code: u32, reason: &str) {
     let mut cut = reason.len().min(1024);
     while !reason.is_char_boundary(cut) {
         cut -= 1;
     }
-    // alloc: one capsule, as a session closes.
-    let mut capsule = Vec::with_capacity(16 + cut);
-    varint::put(&mut capsule, CLOSE_WEBTRANSPORT_SESSION);
-    varint::put(&mut capsule, 4 + cut as u64);
-    capsule.extend_from_slice(&code.to_be_bytes());
-    capsule.extend_from_slice(&reason.as_bytes()[..cut]);
-    put(out, DATA, &capsule);
+    let body = 4 + cut as u64;
+    let capsule = varint::len(CLOSE_WEBTRANSPORT_SESSION) + varint::len(body) + 4 + cut;
+    varint::put(out, DATA);
+    varint::put(out, capsule as u64);
+    varint::put(out, CLOSE_WEBTRANSPORT_SESSION);
+    varint::put(out, body);
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(&reason.as_bytes()[..cut]);
 }
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::{String, testing};
+
     use super::*;
 
     #[test]
@@ -276,7 +345,7 @@ mod tests {
 
     #[test]
     fn our_settings_parse_back_and_reserved_or_repeated_ids_are_refused() {
-        let mut out = Vec::new();
+        let mut out = Vec::new_in(testing::heap().alloc());
         put_settings(&mut out);
         let frame = next(&out).unwrap().unwrap();
         assert_eq!((frame.ty, frame.len), (SETTINGS, out.len()));
@@ -296,8 +365,25 @@ mod tests {
     }
 
     #[test]
+    fn settings_past_the_table_are_excessive_load() {
+        let mut payload = Vec::new_in(testing::heap().alloc());
+        for n in 0..MOST_SETTINGS as u64 {
+            varint::put(&mut payload, 0x100 + n);
+            varint::put(&mut payload, 0);
+        }
+        assert_eq!(parse_settings(&payload), Ok(Settings::default()), "a full table still reads");
+        varint::put(&mut payload, 0x100 + MOST_SETTINGS as u64);
+        varint::put(&mut payload, 0);
+        assert_eq!(
+            parse_settings(&payload),
+            Err(FrameError { code: code::H3_EXCESSIVE_LOAD, why: FrameWhy::SettingsTooMany })
+        );
+    }
+
+    #[test]
     fn a_close_capsule_reads_back() {
-        let mut out = Vec::new();
+        let alloc = testing::heap().alloc();
+        let mut out = Vec::new_in(alloc);
         put_close(&mut out, 1, "bad_token");
         let frame = next(&out).unwrap().unwrap();
         assert_eq!(frame.ty, DATA);
@@ -305,8 +391,12 @@ mod tests {
         assert_eq!((ty, len), (CLOSE_WEBTRANSPORT_SESSION, frame.payload.len()));
         assert_eq!(&payload[..4], &1u32.to_be_bytes());
         assert_eq!(&payload[4..], b"bad_token");
-        let mut long = Vec::new();
-        put_close(&mut long, 0, &"é".repeat(600));
+        let mut reason = String::with_capacity_in(1200, alloc);
+        for _ in 0..600 {
+            reason.push_str("é");
+        }
+        let mut long = Vec::new_in(alloc);
+        put_close(&mut long, 0, &reason);
         let frame = next(&long).unwrap().unwrap();
         let (_, payload, _) = next_capsule(frame.payload).unwrap();
         assert_eq!(
@@ -318,7 +408,7 @@ mod tests {
 
     #[test]
     fn an_oversized_frame_is_excessive_load() {
-        let mut out = Vec::new();
+        let mut out = Vec::new_in(testing::heap().alloc());
         varint::put(&mut out, DATA);
         varint::put(&mut out, MOST_FRAME + 1);
         assert_eq!(next(&out).unwrap_err().code, code::H3_EXCESSIVE_LOAD);

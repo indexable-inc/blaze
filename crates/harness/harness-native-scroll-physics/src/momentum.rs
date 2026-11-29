@@ -24,6 +24,12 @@
 //! (`-[_NSScrollingMomentumCalculator initWithInitialOrigin:velocity:...:tolerance:]`
 //! at 0x1870cb8fc; confirmed by reading `_tolerance` after init, cates_probe.m
 //! "INFO" line). Rounding, when enabled, rounds to whole points.
+//!
+//! The elementary functions are blaze-math's (bstd's `math`, fdlibm as musl writes it): `sqrt`, the
+//! roundings and `mul_add` are exact as AppKit's are; `exp`, `pow` and `hypot` are within musl's
+//! stated bound of Apple's libm and the same bits on every machine.
+
+use blaze_math::{ceil, exp, floor, hypot, mul_add, pow, round, sqrt};
 
 // ---------------------------------------------------------------------------
 // Constants. AppKit reads the first five through `_NSGetCGFloatAppConfig`
@@ -70,7 +76,7 @@ const RETARGET_DURATION: f64 = 2.0;
 /// `velocityVectorAfterDuration:` zero threshold, 0x3e80000000000000 = 2^-23.
 const VECTOR_EPSILON: f64 = 1.0 / 8388608.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
@@ -82,7 +88,7 @@ pub struct Size {
     pub height: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub origin: Point,
     pub size: Size,
@@ -109,7 +115,7 @@ impl Rect {
 }
 
 /// `_rubberBandingAxis` (q at ivar offset 256): 0 none, 1 horizontal, 2 vertical.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RubberBandAxis {
     None,
     Horizontal,
@@ -118,7 +124,7 @@ pub enum RubberBandAxis {
 
 /// Mirrors the ivars of `_NSScrollingMomentumCalculator` (offsets 16..152) and
 /// `_NSScrollingMomentumCatesCalculator` (offsets 160..256).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CatesMomentum {
     initial_origin: Point,
     initial_velocity: Point,
@@ -144,16 +150,16 @@ pub struct CatesMomentum {
 /// AppKit's inline point rounding (e.g. `calculateDestination` +332..+380):
 /// snap to the nearest integer when within 1/8, then round half toward zero.
 fn round_point_value(x: f64) -> f64 {
-    let nearest = x.round(); // frinta: ties away from zero
+    let nearest = round(x); // frinta: ties away from zero
     let x = if (x - nearest).abs() < 0.125 {
         nearest
     } else {
         x
     };
     if x > 0.0 {
-        (x + -0.5).ceil()
+        ceil(x + -0.5)
     } else {
-        (x + 0.5).floor()
+        floor(x + 0.5)
     }
 }
 
@@ -165,7 +171,7 @@ fn copysign_one(v: f64) -> f64 {
 /// `exp(-(t * stiffness) / period) * (pos + (t * -clamp(vel)) * amplitude)`,
 /// the inner sum an `fmadd`.
 fn elastic_delta(position: f64, velocity: f64, t: f64, stiffness: f64) -> f64 {
-    let decay = (-(t * stiffness) / RUBBERBAND_PERIOD).exp();
+    let decay = exp(-(t * stiffness) / RUBBERBAND_PERIOD);
     let capped = if velocity < SCROLL_VELOCITY_MAX {
         velocity
     } else {
@@ -176,7 +182,7 @@ fn elastic_delta(position: f64, velocity: f64, t: f64, stiffness: f64) -> f64 {
     } else {
         -capped
     };
-    decay * (t * negated).mul_add(RUBBERBAND_AMPLITUDE, position)
+    decay * mul_add(t * negated, RUBBERBAND_AMPLITUDE, position)
 }
 
 /// Foundation `NSIntersectionRect` at 0x18382de24.
@@ -438,7 +444,7 @@ impl CatesMomentum {
         let lin = self.linear_displacement_ignoring_rubberbanding;
         // fmaxnm(T - t, 0): a NaN remainder becomes 0, as f64::max does.
         let remaining = (self.duration_until_stop_ignoring_rubberbanding - t).max(0.0);
-        let fraction = (lin - k * remaining.powf(4.0)) / lin;
+        let fraction = (lin - k * pow(remaining, 4.0)) / lin;
         if !(rubber && self.rubber_banding_axis == RubberBandAxis::Horizontal) {
             let d = self.round_if(
                 fraction * (self.destination_ignoring_rubberbanding.x - self.initial_origin.x),
@@ -468,9 +474,9 @@ impl CatesMomentum {
             let later = since + VELOCITY_DT;
             let bx = elastic_delta(o.x, v.x, later, RUBBERBAND_STIFFNESS);
             let by = elastic_delta(o.y, v.y, later, RUBBERBAND_STIFFNESS);
-            return (bx - ax).abs().hypot((by - ay).abs()) / VELOCITY_DT;
+            return hypot((bx - ax).abs(), (by - ay).abs()) / VELOCITY_DT;
         }
-        (self.k() * 4.0) * (self.duration_until_stop_ignoring_rubberbanding - t).powf(3.0)
+        (self.k() * 4.0) * pow(self.duration_until_stop_ignoring_rubberbanding - t, 3.0)
     }
 
     /// Base-class `-velocityVectorAfterDuration:` at 0x1870cbf7c: the scalar
@@ -478,7 +484,7 @@ impl CatesMomentum {
     pub fn velocity_vector_after(&self, t: f64) -> (f64, f64) {
         let speed = self.velocity_after(t);
         let v = self.initial_velocity;
-        let len = v.x.mul_add(v.x, v.y * v.y).sqrt();
+        let len = sqrt(mul_add(v.x, v.x, v.y * v.y));
         if len.abs() > VECTOR_EPSILON && speed.abs() > VECTOR_EPSILON {
             (speed * v.x / len, speed * v.y / len)
         } else {
@@ -494,9 +500,9 @@ impl CatesMomentum {
         self.abs_displacement_ignoring_rubberbanding =
             Size::new((o.x - d.x).abs(), (o.y - d.y).abs());
         let abs = self.abs_displacement_ignoring_rubberbanding;
-        self.linear_displacement_ignoring_rubberbanding = abs.width.hypot(abs.height);
+        self.linear_displacement_ignoring_rubberbanding = hypot(abs.width, abs.height);
         self.duration_until_stop_ignoring_rubberbanding =
-            (self.linear_displacement_ignoring_rubberbanding / k).powf(0.25);
+            pow(self.linear_displacement_ignoring_rubberbanding / k, 0.25);
         if !(self.duration_until_rubberband >= 0.0) {
             self.duration_until_stop = self.duration_until_stop_ignoring_rubberbanding;
             return;
@@ -533,15 +539,9 @@ impl CatesMomentum {
         self.duration_until_rubberband = -1.0;
         let v = self.initial_velocity;
         let (sx, sy) = (copysign_one(v.x), copysign_one(v.y));
-        let dx = sx.mul_add(
-            k * (v.x.abs() / k4).powf(DISPLACEMENT_EXPONENT),
-            self.initial_origin.x,
-        );
+        let dx = mul_add(sx, k * pow(v.x.abs() / k4, DISPLACEMENT_EXPONENT), self.initial_origin.x);
         self.destination_ignoring_rubberbanding.x = self.round_if(dx);
-        let dy = sy.mul_add(
-            k * (v.y.abs() / k4).powf(DISPLACEMENT_EXPONENT),
-            self.initial_origin.y,
-        );
+        let dy = mul_add(sy, k * pow(v.y.abs() / k4, DISPLACEMENT_EXPONENT), self.initial_origin.y);
         self.destination_ignoring_rubberbanding.y = self.round_if(dy);
         self.calculate_cached_properties();
 
@@ -592,11 +592,11 @@ impl CatesMomentum {
                     let lin = self.linear_displacement_ignoring_rubberbanding;
                     let o = self.initial_origin;
                     let dest = self.destination_origin;
-                    let dist = (dest.x - o.x).abs().hypot((dest.y - o.y).abs());
+                    let dist = hypot((dest.x - o.x).abs(), (dest.y - o.y).abs());
                     let total = self.duration_until_stop_ignoring_rubberbanding;
-                    let t_rb = total - ((lin - dist) / k).powf(0.25);
+                    let t_rb = total - pow((lin - dist) / k, 0.25);
                     self.duration_until_rubberband = t_rb;
-                    let speed = k4 * (total - t_rb).powf(3.0);
+                    let speed = k4 * pow(total - t_rb, 3.0);
                     let abs = self.abs_displacement_ignoring_rubberbanding;
                     self.initial_rubberbanding_velocity = Point::new(
                         sx * (abs.width / lin * speed),
@@ -630,8 +630,8 @@ impl CatesMomentum {
         self.destination_ignoring_rubberbanding = self.destination_origin;
         let v = self.initial_velocity;
         let (sx, sy) = (copysign_one(v.x), copysign_one(v.y));
-        let mut dx0 = sx * (k * (v.x.abs() / k4).powf(DISPLACEMENT_EXPONENT));
-        let mut dy0 = sy * (k * (v.y.abs() / k4).powf(DISPLACEMENT_EXPONENT));
+        let mut dx0 = sx * (k * pow(v.x.abs() / k4, DISPLACEMENT_EXPONENT));
+        let mut dy0 = sy * (k * pow(v.y.abs() / k4, DISPLACEMENT_EXPONENT));
         let mut ddx = self.destination_origin.x - self.initial_origin.x;
         let mut ddy = self.destination_origin.y - self.initial_origin.y;
         if self.should_round {
@@ -640,9 +640,9 @@ impl CatesMomentum {
             ddx = round_point_value(ddx);
             ddy = round_point_value(ddy);
         }
-        let reach = dx0.mul_add(dx0, dy0 * dy0).sqrt();
-        let needed = ddx.mul_add(ddx, ddy * ddy).sqrt();
-        let total_cubed = self.duration_until_stop_ignoring_rubberbanding.powf(3.0);
+        let reach = sqrt(mul_add(dx0, dx0, dy0 * dy0));
+        let needed = sqrt(mul_add(ddx, ddx, ddy * ddy));
+        let total_cubed = pow(self.duration_until_stop_ignoring_rubberbanding, 3.0);
         if !(needed > 0.5) {
             // "Already at destination, just stop" (the cached pass below
             // recomputes both durations from the remaining displacement).
@@ -658,8 +658,8 @@ impl CatesMomentum {
             self.initial_velocity = Point::new(ddx / needed * speed, ddy / needed * speed);
         } else {
             // "we'd go too far on the current velocity, so adjust the deceleration rate"
-            let s0 = v.x.mul_add(v.x, v.y * v.y).sqrt();
-            let rate = (s0 / (needed.powf(0.75) * 4.0)).powf(4.0);
+            let s0 = sqrt(mul_add(v.x, v.x, v.y * v.y));
+            let rate = pow(s0 / (pow(needed, 0.75) * 4.0), 4.0);
             if rate.is_nan() {
                 // "INFINITE BRAKES"
                 self.duration_until_stop = 0.0;
@@ -668,7 +668,7 @@ impl CatesMomentum {
                 return;
             }
             self.deceleration_rate = rate;
-            let total = (needed / rate).powf(0.25);
+            let total = pow(needed / rate, 0.25);
             self.duration_until_stop = total;
             self.duration_until_stop_ignoring_rubberbanding = total;
             self.initial_velocity = Point::new(ddx / needed * s0, ddy / needed * s0);
@@ -700,6 +700,9 @@ impl CatesCalculator {
 }
 
 impl MomentumCalculator for CatesCalculator {
+    fn start(init: &MomentumInit) -> Self {
+        Self::new(init)
+    }
     fn position_after_duration(&self, t: f64) -> Vec2 {
         let (x, y) = self.0.position_after(t);
         Vec2::new(x, y)

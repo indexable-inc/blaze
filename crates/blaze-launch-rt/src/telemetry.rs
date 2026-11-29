@@ -64,6 +64,9 @@ pub enum TelemetryError {
     BadMask { cap: u32, mask: u64 },
     /// OS call failed while opening, sizing, or mapping the shared file.
     Os { call: &'static str, errno: i32 },
+    /// [`MappedRing::attach_file`] found no file at the path (`ENOENT`): the one refusal a
+    /// caller may answer by creating the ring.
+    Absent,
 }
 
 impl fmt::Display for TelemetryError {
@@ -90,6 +93,7 @@ impl fmt::Display for TelemetryError {
             TelemetryError::Os { call, errno } => {
                 write!(f, "telemetry ring `{call}` failed with errno {errno}")
             }
+            TelemetryError::Absent => f.write_str("no telemetry ring file is there"),
         }
     }
 }
@@ -423,11 +427,11 @@ impl MappedRing {
             )
         };
         if fd < 0 {
-            return Err(TelemetryError::Os { call: "open(create)", errno: last_errno() });
+            return Err(TelemetryError::Os { call: "open(create)", errno: crate::sys::errno() });
         }
         // SAFETY: valid open writable descriptor.
         if unsafe { libc::ftruncate(fd, bytes as libc::off_t) } != 0 {
-            let errno = last_errno();
+            let errno = crate::sys::errno();
             unsafe { libc::close(fd) };
             return Err(TelemetryError::Os { call: "ftruncate", errno });
         }
@@ -451,12 +455,15 @@ impl MappedRing {
         // SAFETY: `path` is a live NUL-terminated string.
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
         if fd < 0 {
-            return Err(TelemetryError::Os { call: "open(attach)", errno: last_errno() });
+            return Err(match crate::sys::errno() {
+                libc::ENOENT => TelemetryError::Absent,
+                errno => TelemetryError::Os { call: "open(attach)", errno },
+            });
         }
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         // SAFETY: `fd` is open and `st` is valid writable memory.
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
-            let errno = last_errno();
+            let errno = crate::sys::errno();
             unsafe { libc::close(fd) };
             return Err(TelemetryError::Os { call: "fstat", errno });
         }
@@ -482,11 +489,12 @@ impl MappedRing {
     }
 
     /// Leaks the mapping for the lifetime of the launcher process and installs it as the
-    /// active global telemetry sink.
-    pub fn install_forever(self) -> &'static Telemetry<'static> {
+    /// active global telemetry sink. Errs (and installs nothing) when the mapping does not
+    /// attach as a ring; the mapping stays leaked either way, as the process is about to stop.
+    pub fn install_forever(self) -> Result<&'static Telemetry<'static>, TelemetryError> {
         let leaked = std::boxed::Box::leak(std::boxed::Box::new(self));
-        let _ = install_global(leaked.base, leaked.bytes);
-        &leaked.ring
+        install_global(leaked.base, leaked.bytes)?;
+        Ok(&leaked.ring)
     }
 }
 
@@ -515,13 +523,9 @@ fn map_fd(fd: libc::c_int, bytes: usize) -> Result<NonNull<u8>, TelemetryError> 
         )
     };
     if ptr == libc::MAP_FAILED || ptr.is_null() {
-        return Err(TelemetryError::Os { call: "mmap", errno: last_errno() });
+        return Err(TelemetryError::Os { call: "mmap", errno: crate::sys::errno() });
     }
     Ok(unsafe { NonNull::new_unchecked(ptr.cast::<u8>()) })
-}
-
-fn last_errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 // --- Process-global active telemetry sink (single Acquire load when disabled) ---
@@ -604,7 +608,10 @@ pub fn current_cpu_and_node() -> (u16, u8) {
 }
 
 /// Emits `event` into the active global telemetry ring, stamping its hardware CPU core + NUMA
-/// node automatically when unset.
+/// node automatically when unset. `false`: no ring is installed, or the ring was full or
+/// contended (counted in its header's `dropped`). Hooks that cannot act on that use
+/// [`emit_lossy`].
+#[must_use = "a dropped event must be decided on; hooks that cannot act on it call `emit_lossy`"]
 #[inline]
 pub fn emit(mut event: Event) -> bool {
     let Some(ring) = active_ring() else {
@@ -616,6 +623,15 @@ pub fn emit(mut event: Event) -> bool {
         event.flags = node;
     }
     ring.try_push(event)
+}
+
+/// The one home for best-effort emits from hooks on the program's hot path (alloc, IO, sync,
+/// spans), which have no caller to hand an error to and must not change what the program does.
+#[inline]
+pub fn emit_lossy(event: Event) {
+    // Lossy by design: a full or contended ring already counted this drop in `Header::dropped`
+    // (shown in `Stats::dropped`), and with no ring installed telemetry is off for this run.
+    let _ = emit(event);
 }
 
 /// Increments the global ring's `shadow_overflows` counter, if installed.
@@ -671,24 +687,24 @@ pub fn now_ns() -> u64 {
 /// first call, safe to call inside `malloc`/`free` wrappers).
 #[inline]
 pub fn current_thread_id() -> u32 {
-    std::thread_local! {
-        static CACHED_TID: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    // The launcher's own thread-local (the language's, as `std::thread_local!` with a const
+    // initializer and no destructor is): one word in the thread's static TLS block.
+    #[thread_local]
+    static CACHED_TID: core::cell::Cell<u32> = core::cell::Cell::new(0);
+    let cell = &CACHED_TID;
+    let cached = cell.get();
+    if cached != 0 {
+        return cached;
     }
-    CACHED_TID.with(|cell| {
-        let cached = cell.get();
-        if cached != 0 {
-            return cached;
-        }
-        #[cfg(target_os = "macos")]
-        let raw = blaze_sys::posix::thread::pthread_self() as usize as u64;
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: `pthread_self` returns the calling thread's opaque handle.
-        let raw = unsafe { libc::pthread_self() } as u64;
-        let mixed = ((raw >> 32) ^ raw).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let id = ((mixed >> 32) as u32) | 1;
-        cell.set(id);
-        id
-    })
+    #[cfg(target_os = "macos")]
+    let raw = blaze_sys::posix::thread::pthread_self() as usize as u64;
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: `pthread_self` returns the calling thread's opaque handle.
+    let raw = unsafe { libc::pthread_self() } as u64;
+    let mixed = ((raw >> 32) ^ raw).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let id = ((mixed >> 32) as u32) | 1;
+    cell.set(id);
+    id
 }
 
 /// Default Go/YourKit-style allocation byte-sampling stride (64 KiB). Set to `0` for exact
@@ -708,13 +724,14 @@ pub fn alloc_sample_bytes() -> u64 {
     ALLOC_SAMPLE_BYTES.load(Ordering::Relaxed)
 }
 
-std::thread_local! {
-    /// Shared per-thread re-entrancy guard across both Rust `__rust_alloc*` slot hooks and
-    /// `ObservedBind` C `malloc`/`free` wrappers so Rust -> `System` -> `malloc` is counted
-    /// once (never double-counted) and internal hook code never recurses.
-    static IN_ALLOC_HOOK: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    static ALLOC_SAMPLE_BUDGET: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-}
+/// Shared per-thread re-entrancy guard across both Rust `__rust_alloc*` slot hooks and
+/// `ObservedBind` C `malloc`/`free` wrappers so Rust -> `System` -> `malloc` is counted
+/// once (never double-counted) and internal hook code never recurses. The language's
+/// thread-local (no destructor, so reachable to the thread's last instruction).
+#[thread_local]
+static IN_ALLOC_HOOK: core::cell::Cell<bool> = core::cell::Cell::new(false);
+#[thread_local]
+static ALLOC_SAMPLE_BUDGET: core::cell::Cell<u64> = core::cell::Cell::new(0);
 
 /// RAII re-entrancy guard for allocation hooks (returns `None` when already inside an alloc hook).
 pub struct AllocHookGuard {
@@ -724,7 +741,7 @@ pub struct AllocHookGuard {
 impl Drop for AllocHookGuard {
     #[inline]
     fn drop(&mut self) {
-        IN_ALLOC_HOOK.with(|flag| flag.set(false));
+        IN_ALLOC_HOOK.set(false);
     }
 }
 
@@ -732,14 +749,12 @@ impl Drop for AllocHookGuard {
 /// `__rust_alloc` calling `std::alloc::System` → libc `malloc`, preventing double-counting).
 #[inline]
 pub fn try_enter_alloc_hook() -> Option<AllocHookGuard> {
-    IN_ALLOC_HOOK.with(|flag| {
-        if flag.get() {
-            None
-        } else {
-            flag.set(true);
-            Some(AllocHookGuard { _private: () })
-        }
-    })
+    if IN_ALLOC_HOOK.get() {
+        None
+    } else {
+        IN_ALLOC_HOOK.set(true);
+        Some(AllocHookGuard { _private: () })
+    }
 }
 
 /// Byte-budget sampling decision shared by `__rust_alloc*` slot hooks and `ObservedBind`.
@@ -750,16 +765,15 @@ pub fn should_sample_alloc(bytes: usize) -> bool {
     if stride == 0 {
         return true;
     }
-    ALLOC_SAMPLE_BUDGET.with(|budget| {
-        let acc = budget.get().saturating_add(bytes as u64);
-        if acc >= stride {
-            budget.set(acc % stride);
-            true
-        } else {
-            budget.set(acc);
-            false
-        }
-    })
+    let budget = &ALLOC_SAMPLE_BUDGET;
+    let acc = budget.get().saturating_add(bytes as u64);
+    if acc >= stride {
+        budget.set(acc % stride);
+        true
+    } else {
+        budget.set(acc);
+        false
+    }
 }
 
 /// Captures up to 3 return-address frames by walking the AArch64 `x29` frame-pointer chain
@@ -943,6 +957,28 @@ mod tests {
         drop(reader);
         drop(writer);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The launcher creates a ring only where none is (`Absent`): a file that is there but is
+    /// not a ring is refused by what is wrong with it and left as it was. Fails if
+    /// `attach_file`'s `ENOENT => Absent` arm is removed (the missing file is then `Os`), or if
+    /// a corrupt file maps to `Absent` (the launcher would then truncate the evidence).
+    #[test]
+    fn attach_says_absent_only_for_a_missing_file_and_keeps_a_corrupt_one() {
+        let dir = std::env::temp_dir();
+        let missing = dir.join(format!("blaze-telem-absent-{}.ring", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let missing_c = std::ffi::CString::new(missing.to_str().expect("utf8 path")).expect("cstr");
+        assert_eq!(MappedRing::attach_file(&missing_c).err(), Some(TelemetryError::Absent));
+
+        let corrupt = dir.join(format!("blaze-telem-corrupt-{}.ring", std::process::id()));
+        let junk = [0xa5u8; 4096];
+        std::fs::write(&corrupt, junk).expect("write a corrupt ring");
+        let corrupt_c = std::ffi::CString::new(corrupt.to_str().expect("utf8 path")).expect("cstr");
+        let got = MappedRing::attach_file(&corrupt_c).err();
+        assert!(matches!(got, Some(TelemetryError::BadMagic { .. })), "{got:?}");
+        assert_eq!(std::fs::read(&corrupt).expect("the corrupt ring is still there"), junk);
+        let _ = std::fs::remove_file(&corrupt);
     }
 
     #[test]

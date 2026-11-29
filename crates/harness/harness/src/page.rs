@@ -8,7 +8,8 @@
 //! What could not be fetched comes back with `error` naming the URL and why; a page with no favicon the app can draw
 //! has an empty `icon` (the app's globe).
 use crate::github::run_bounded;
-use harness_proto::peek::PageMeta;
+use crate::proto::{self, H};
+use blaze_own::DefaultIn;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -26,10 +27,13 @@ const FETCH_WAIT: Duration = Duration::from_secs(12);
 /// The most text kept of a description.
 const DESCRIPTION_MAX: usize = 400;
 
+/// A page's card in [`H`].
+pub type PageMeta = harness_proto::peek::PageMeta<H>;
+
 /// The card in `html`, a page fetched from `url`: `og:` properties first, then `twitter:` ones, then `<title>` and the
-/// meta description; the image made absolute against `url`.
+/// meta description; the image made absolute against `url`. In `a`.
 #[must_use]
-pub fn meta(url: &str, html: &str) -> PageMeta {
+pub fn meta(url: &str, html: &str, a: H) -> PageMeta {
     let head = &html[..html.find("</head>").unwrap_or(html.len()).min(html.len())];
     let mut props: BTreeMap<String, String> = BTreeMap::new();
     let mut rest = head;
@@ -56,13 +60,13 @@ pub fn meta(url: &str, html: &str) -> PageMeta {
     let description = first(&["og:description", "twitter:description", "description"]).unwrap_or_default();
     let image = first(&["og:image", "og:image:url", "twitter:image"]).and_then(|i| absolute(url, &i)).unwrap_or_default();
     PageMeta {
-        url: url.to_owned(),
-        title: title.unwrap_or_default(),
-        description: cut(&description, DESCRIPTION_MAX),
-        site: first(&["og:site_name"]).unwrap_or_else(|| host(url).to_owned()),
-        image,
-        icon: String::new(),
-        error: String::new(),
+        url: proto::text(url, a),
+        title: proto::text(&title.unwrap_or_default(), a),
+        description: proto::text(&cut(&description, DESCRIPTION_MAX), a),
+        site: proto::text(&first(&["og:site_name"]).unwrap_or_else(|| host(url).to_owned()), a),
+        image: proto::text(&image, a),
+        icon: proto::Str::new_in(a),
+        error: proto::Str::new_in(a),
     }
 }
 
@@ -224,15 +228,16 @@ fn now() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-/// The card for `url`: kept, else fetched (and its image saved), never guessed.
-pub fn peek(url: &str) -> PageMeta {
+/// The card for `url`: kept, else fetched (and its image saved), never guessed. A fetched card is in `a` (a kept one in
+/// the allocator its fetch was handed).
+pub fn peek(url: &str, a: H) -> PageMeta {
     let t = now();
     if let Some((at, m)) = KEPT.lock().get(url)
         && (m.error.is_empty() || t - at < FAILED_TTL)
     {
         return m.clone();
     }
-    let m = fetch(url);
+    let m = fetch(url, a);
     KEPT.lock().insert(url.to_owned(), (now(), m.clone()));
     m
 }
@@ -245,8 +250,12 @@ fn curl(url: &str, max: &str) -> Command {
     c
 }
 
-fn fetch(url: &str) -> PageMeta {
-    let failed = |why: String| PageMeta { url: url.to_owned(), error: format!("{url}: {why}"), ..PageMeta::default() };
+fn fetch(url: &str, a: H) -> PageMeta {
+    let failed = |why: String| PageMeta {
+        url: proto::text(url, a),
+        error: proto::text(&format!("{url}: {why}"), a),
+        ..PageMeta::default_in(a)
+    };
     if !web(url) {
         return failed("not an http or https link".to_owned());
     }
@@ -259,20 +268,20 @@ fn fetch(url: &str) -> PageMeta {
         return failed(err.lines().next().unwrap_or("curl failed").trim().to_owned());
     }
     let html = String::from_utf8_lossy(&ran.stdout);
-    let mut m = meta(url, &html);
+    let mut m = meta(url, &html, a);
     if !m.image.is_empty() {
         // The image as a file the app reads (it draws pictures from paths); none when it could not be fetched.
-        m.image = save_image(&m.image).unwrap_or_default();
+        m.image = proto::text(&save_image(&m.image).unwrap_or_default(), a);
     }
     // The first of its icons that comes as a picture the app draws; none: the app's globe.
-    m.icon = icons(url, &html).iter().take(ICONS_TRIED).find_map(|i| save_icon(i)).unwrap_or_default();
+    m.icon = proto::text(&icons(url, &html).iter().take(ICONS_TRIED).find_map(|i| save_icon(i)).unwrap_or_default(), a);
     m
 }
 
 /// Icon `src` saved under `$HARNESS_HOME/peek/` as a PNG or JPEG, by a hash of its URL (pages of one site share it), its
 /// path; None when it could not be fetched or is no picture the app draws. A failure is kept [`FAILED_TTL`] seconds.
 fn save_icon(src: &str) -> Option<String> {
-    use std::hash::{Hash, Hasher};
+    use core::hash::{Hash, Hasher};
     static FAILED: Mutex<BTreeMap<String, f64>> = Mutex::new(BTreeMap::new());
     if FAILED.lock().get(src).is_some_and(|at| now() - at < FAILED_TTL) {
         return None;
@@ -331,7 +340,7 @@ fn sips_png(_: &[u8], _: &std::path::Path) -> Option<()> {
 
 /// `src` saved under `$HARNESS_HOME/peek/` by a hash of its URL, its path; None when it could not be fetched.
 fn save_image(src: &str) -> Option<String> {
-    use std::hash::{Hash, Hasher};
+    use core::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut h);
     let dir = crate::paths::home().join("peek");
@@ -364,12 +373,13 @@ mod tests {
             <meta content="blaze" property="og:site_name" />
             <meta property="og:image" content="/img/card.png">
             </head><body><meta property="og:title" content="not this"></body></html>"#;
-        let m = meta("https://ix.dev/blaze/learn/builds", html);
-        assert_eq!(m.title, "Builds & caches");
-        assert_eq!(m.description, "Plain description");
-        assert_eq!(m.site, "blaze");
-        assert_eq!(m.image, "https://ix.dev/img/card.png");
-        let bare = meta("https://a.b/c", "<head><TITLE> Only </TITLE></head>");
+        let a = blaze_own::testing::heap().shared();
+        let m = meta("https://ix.dev/blaze/learn/builds", html, a);
+        assert_eq!(m.title.as_str(), "Builds & caches");
+        assert_eq!(m.description.as_str(), "Plain description");
+        assert_eq!(m.site.as_str(), "blaze");
+        assert_eq!(m.image.as_str(), "https://ix.dev/img/card.png");
+        let bare = meta("https://a.b/c", "<head><TITLE> Only </TITLE></head>", a);
         assert_eq!((bare.title.as_str(), bare.site.as_str(), bare.image.as_str()), ("Only", "a.b", ""));
     }
 

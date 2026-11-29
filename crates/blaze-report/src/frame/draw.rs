@@ -820,10 +820,10 @@ fn encoded(out: &mut AString<'_>, byte: u8, keep: &[u8]) {
     if byte.is_ascii_alphanumeric() || keep.contains(&byte) {
         out.push(char::from(byte));
     } else {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let [high, low] = blaze_hex::byte_upper(byte);
         out.push('%');
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0xf)]));
+        out.push(char::from(high));
+        out.push(char::from(low));
     }
 }
 

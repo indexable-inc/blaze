@@ -17,3 +17,7 @@ blaze-own.workspace = true
 blaze-data.workspace = true
 blaze-json.workspace = true
 blaze-base64.workspace = true
+blaze-hex.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }

@@ -52,7 +52,7 @@ const NAME_SURROGATE: u32 = 0x2000_0000;
 // `FILE_ID_BOTH_DIR_INFO` as winioctl.h's `FILE_ID_BOTH_DIR_INFORMATION` lays it out, read
 // field by field from the listing's bytes.
 const _: () = {
-    use std::mem::offset_of;
+    use core::mem::offset_of;
     assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, NextEntryOffset) == 0);
     assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, LastWriteTime) == 24);
     assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, ChangeTime) == 32);
@@ -105,7 +105,7 @@ fn open(wide: &[u16], rights: u32, flags: u32) -> io::Result<OwnedHandle> {
             wide.as_ptr(),
             rights,
             SHARE_ALL,
-            std::ptr::null(),
+            core::ptr::null(),
             OPEN_EXISTING,
             flags,
             Handle::NULL,
@@ -284,7 +284,7 @@ fn entry(bytes: &[u8]) -> Option<(&[u8], Stamp)> {
 pub(crate) fn entries(dir: &Path, name: &crate::DirName) -> io::Result<crate::Listing> {
     thread_local! {
         // alloc: once per thread, the buffer every listing on it fills.
-        static BUFFER: std::cell::RefCell<Box<[u64]>> = std::cell::RefCell::new(vec![0u64; LISTING / 8].into_boxed_slice());
+        static BUFFER: core::cell::RefCell<Box<[u64]>> = core::cell::RefCell::new(vec![0u64; LISTING / 8].into_boxed_slice());
     }
     let root;
     let dir = match name.name().and_then(|name| drive(name.as_str())) {

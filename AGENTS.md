@@ -8,26 +8,29 @@ execution at the hardware's floor.
 
 - **Tradeoff order:** when goals conflict the earlier wins: incremental + lints > memory > cold
   compile > non-blocking GC > disk. The remote cache is supported but unranked.
+- **Writers are models:** models write nearly all code here, so weigh EVERY tradeoff by a model's
+  costs, never typing effort: hidden state, a mistake no type or check catches, text a later session
+  must reload. Choose the explicit, typed, locally checkable form, even at several times the length.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** one content-addressed record per
-  item, written once and read in place (the page cache is the only cache); stateless commands with
-  optional expiry helper; forward wake without an in-memory dependency graph; JIT on first call plus
-  persisted PGO (the `build` default); fetched `std` records off unless chosen; a home upgrade runs
-  no migration.
-- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS and Linux, bare-metal and
-  unikernel VMs; the commands `check`, `build`, `run`, `test`. EVERY internal crate is `#![no_std]`
-  and sans-IO on `bstd`/`blaze-own` with an explicit `Alloc`; CLI binaries use `bstd::cli`. **Not
-  now:** `blaze watch`/build-on-save, Windows, Buck/Bazel, remote runs.
-- **Autonomy:** Make uncontested improvements without asking. Stop only for a tradeoff the owner
-  would contest or a change of direction that cannot be undone. Choose the design that is best in
-  the long run, as if time were unlimited, even when it is unlike anything you have seen. When
-  comparing options, show each one's relative effort as a unitless bar (`[████████░░]`).
-- **Before work:** Before any Rust or Cargo work, read `.agents/skills/must_read_blaze/SKILL.md`.
-  Append to `agents/feature-requests.md` each missing feature and each mistake a stricter check
-  would have caught. Run tasks in subagents by default, so the coordinator stays free to take new
-  ones. If a sandbox blocks a command or tool, stop, ask the user for full permissions, and wait.
-- **Docs & skills:** [docs/contributing.md](docs/contributing.md), [docs/README.md](docs/README.md)
-  and `.agents/skills/`. Load the matching skill before work in its domain, and `authoring-prompts`
-  before editing a rule, skill or brief.
+  item, written once and read in place (page cache is the only cache); stateless commands + optional
+  expiry helper; forward wake without an in-memory dep graph; JIT on first call + persisted PGO
+  (`build` default); fetched `std` off unless chosen; no home migration.
+- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal and
+  unikernel VMs; commands `check`, `build`, `run`, `test`. End state (new code now, rest as
+  `tools/ratchets/` fall): EVERY crate `#![no_std]` sans-IO on `bstd` with named `Alloc`. **Not
+  now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
+- **Autonomy:** Make uncontested improvements without asking; stop only for a contested tradeoff or
+  irreversible direction change. Pick the best long-run design even if novel. Show relative effort
+  as a unitless bar (`[████████░░]`).
+- **Responses:** Lead with the answer; stay high-level and precise (skip unasked
+  paths/branches/IDs), build a clear mental model, and pair prose with true-to-scale color-coded
+  HTML time bars (writing vs. building vs. verifying, now vs. future) via `generative_ui`
+  (`<agent-embed src="file:///..."></agent-embed>`, no `path`/`height`, semantic `var(--*)` tokens).
+- **Before work:** Read `.agents/skills/must_read_blaze/SKILL.md` before Rust/Cargo work; log
+  missing primitives/strictness wins in `agents/feature-requests.md`; use subagents by default; stop
+  and ask for permissions if sandbox-blocked. Docs/skills:
+  [docs/contributing.md](docs/contributing.md), [docs/README.md](docs/README.md), `.agents/skills/`
+  (`authoring-prompts` before editing rules/skills/briefs).
 - ✨ **Core gap (build scripts & proc macros):** `blaze-native-macro` compiles proc-macro crates and
   pure-Rust `build.rs` directly to in-process native ARM64 JIT/SOTA code on a cache miss (`blaze-lir
   → ARM64`, zero Wasm/Wasmtime); a Tier-2 (command-spawning/C-linking) build script runs inside
@@ -48,7 +51,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
-- **11. bump-allocate**: Use `bstd`/`blaze-own`; pass `BrandedAlloc`/`DropWith` (no Alloc in sans_io); no std/.leak().
+- **11. bump-allocate**: Use `bstd`/`blaze-own`/`blaze-text`; `BrandedAlloc`/`DropWith`; no `std`/`core::fmt`/`.leak()`.
 - **50. one-memory-measure**: Footprint is the measure, the kernel's limit the ceiling; nothing admits work by memory.
 - **51. outputs-are-records**: What outlives a task is a record written once, read in place; no cache but the page cache.
 - **95. soa-for-parallel-vecs**: Replace equal-length parallel Vec/AVec bundles and Vec<bool>s with one Soa + BrandedIdx/bitflags.
@@ -84,7 +87,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Delete replaced APIs completely, never deprecate; port all callers in one batch so it builds.
-- **30. one-concept-one-home**: One home per concept; extract shared logic/primitives into a small leaf crate and port every copy.
+- **30. one-concept-one-home**: One home per concept (`tools/homes.txt`); small leaf crates; gate: homes, switches, orphans, dups.
 - **54. guard-the-cause**: For each problem find >=3 like cases, name the class, fix the class at its cause, sweep the tree.
 - **62. sota-first**: Build the ideal end design in one sweep (never piecemeal, <=10% over floor); stop at a 2nd fix.
 - **72. edit-rust-by-syntax**: Only the edit tools, astlog rules or `ast-grep`; never a heredoc, `sed` or a script.
@@ -97,7 +100,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds, checks and tests blaze and every demo; never cargo or rustc; fix what blaze lacks.
 - **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
-- **48. agents-are-a-cost**: Fan out disjoint write-only subagents in parallel; build and test the whole tree once at the end.
+- **48. agents-are-a-cost**: Sketch the blueprint, then immediately fan out disjoint write-only subagents in parallel in one dir (no worktrees, no stopping between plan & code); build/test once at end.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 
 ### Landing (skill `landing`)
@@ -130,8 +133,8 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   crashes, fails syncs and interleaves it, with an oracle and a planted bug (`dst-not-review`);
   reasoning is a lead, not a substitute.
 - **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside the sandbox
-  by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths) not
-  through a documented opt-out.
+  by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths): there
+  is no opt-out, and a native library or tool comes in only as a pinned native input.
 - **Trust.** Flag bytes trusted unverified: a fetched record mapped before its signed statement,
   digest and size limits are checked; a shared namespace written by anything but a trusted builder
   (CI, the remote workers); private code, read lists or names leaving their namespace; a path

@@ -46,9 +46,6 @@
     reason = "the one place a numeric `as` is written: each function is the cast it names"
 )]
 
-#[cfg(test)]
-extern crate std;
-
 /// Every target blaze supports has 32- or 64-bit pointers: what makes the lossless names here
 /// lossless.
 const _: () = assert!(

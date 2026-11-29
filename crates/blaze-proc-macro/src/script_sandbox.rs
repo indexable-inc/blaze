@@ -29,7 +29,7 @@ use blaze_build_script::key::{CMode, RunLimits};
 use blaze_build_script::git::{self, GitFiles};
 use blaze_build_script::probe::{self, Row, Table};
 use blaze_build_script::probe_ask::{self, Ask, Snippet, Verdict};
-use blaze_expand::seen::{MemberDirError, SeenRoot};
+use blaze_expand::seen::{MemberDirError, RepoDirError, SeenRoot};
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use crate::vfs::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
@@ -43,38 +43,170 @@ pub const READS_CAP: usize = 1 << 16;
 pub mod dep_mount;
 use dep_mount::DepViews;
 
-/// What a script sees as its package's root (decision D96), owned for [`Script`]: a
-/// dependency's package is the tree, served at `/package`; a member's workspace is the tree,
-/// served at `/workspace`, the member at its dir in it. Read only through [`ScriptRoot::seen`],
-/// so the mount points keep one home (`blaze_expand::seen`, rule 30) and a dependency is never
-/// mistaken for a workspace's root package (both had the folder `""`; rule 76).
+/// What a script sees as its package's root (decisions D96, D230), owned for [`Script`]: a
+/// registry dependency's package is the tree, served at `/package`; a git dependency's
+/// repository is the tree, served at `/repo`, the package at its dir in it; a member's
+/// workspace is the tree, served at `/workspace`, the member at its dir in it. Read only
+/// through [`ScriptRoot::seen`], so the mount points keep one home (`blaze_expand::seen`, rule
+/// 30) and a dependency is never mistaken for a workspace's root package (both had the folder
+/// `""`; rule 76).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptRoot {
-    /// `None`: a dependency; `Some(dir)`: a member at `dir`, checked by `SeenRoot::member`.
-    member: Option<Arc<str>>,
+    at: RootAt,
+}
+
+/// Where [`ScriptRoot`]'s tree is: each dir checked by `SeenRoot::git` or `SeenRoot::member`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RootAt {
+    Package,
+    Git(Arc<str>),
+    Member(Arc<str>),
 }
 
 impl blaze_own::Share for ScriptRoot {}
 
 impl ScriptRoot {
-    /// A dependency's (registry, git, toolchain) script: it sees `/package`.
+    /// A registry or toolchain dependency's script: it sees `/package`.
     pub const fn package() -> ScriptRoot {
-        ScriptRoot { member: None }
+        ScriptRoot { at: RootAt::Package }
+    }
+
+    /// A git dependency's script, its package at `dir` in its repository (`""`: at its root):
+    /// it sees `/repo/<dir>` with the repository at `/repo` (D230); a `dir` that is not a
+    /// plain path under it is refused by name.
+    pub fn git(dir: &str) -> Result<ScriptRoot, RepoDirError<'_>> {
+        SeenRoot::git(dir)?;
+        Ok(ScriptRoot { at: RootAt::Git(Arc::from(dir)) })
     }
 
     /// A workspace member's script at `dir` under the workspace (`""`: its root package); a
     /// `dir` that is not a plain path under it is refused by name.
     pub fn member(dir: &str) -> Result<ScriptRoot, MemberDirError<'_>> {
         SeenRoot::member(dir)?;
-        Ok(ScriptRoot { member: Some(Arc::from(dir)) })
+        Ok(ScriptRoot { at: RootAt::Member(Arc::from(dir)) })
     }
 
     pub fn seen(&self) -> SeenRoot<'_> {
-        match &self.member {
-            None => SeenRoot::Package,
-            Some(dir) => SeenRoot::Member { dir },
+        match &self.at {
+            RootAt::Package => SeenRoot::Package,
+            RootAt::Git(dir) => SeenRoot::Git { dir },
+            RootAt::Member(dir) => SeenRoot::Member { dir },
         }
     }
+}
+
+/// Why a fetched package's record gives its script no tree ([`fetched_tree`]).
+#[derive(Debug)]
+pub enum FetchedTreeError {
+    /// The package's dir in its repository is not a plain path (`SeenRoot::git`).
+    RepoDir { dir: String },
+    /// A row of the record would not decode.
+    Decode { path: String, why: blaze_fetch::PackRefused },
+    /// A submodule row (`0o160000`) of the record holds no 20-byte commit.
+    SubmoduleRow { path: String },
+    /// A populated submodule's record is not a git commit's, or not the commit its gitlink
+    /// names: the record handed for `path` is another tree's.
+    SubmoduleCommit { path: String, gitlink: [u8; 20] },
+    /// A populated submodule was handed for `path`, where no gitlink of the trees above it is.
+    SubmoduleUnlinked { path: String },
+}
+
+impl core::fmt::Display for FetchedTreeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::RepoDir { dir } => write!(f, "{}", RepoDirError { dir: dir.as_str() }),
+            Self::Decode { path, why } => write!(f, "`{path}` of the fetched record does not decode: {why:?}"),
+            Self::SubmoduleRow { path } => write!(f, "the submodule row `{path}` of the fetched record holds no 20-byte commit"),
+            Self::SubmoduleCommit { path, gitlink } => {
+                write!(f, "the record handed for submodule `{path}` is not the git commit its gitlink names ({})", blaze_hex::Hex(&gitlink[..]))
+            }
+            Self::SubmoduleUnlinked { path } => write!(f, "a submodule record was handed for `{path}`, which no gitlink of the repository names"),
+        }
+    }
+}
+
+impl core::error::Error for FetchedTreeError {}
+
+/// A submodule's record, opened by its commit ([`blaze_fetch::PackView::open_source`] of
+/// `SourceId::Git { commit }`, which checked it is that commit's), at its full path in the
+/// superproject's tree (a nested submodule's path runs through its parents').
+#[derive(Clone, Copy)]
+pub struct Populated<'v> {
+    pub path: &'v str,
+    pub view: blaze_fetch::PackView<'v>,
+}
+
+/// The tree a fetched package's build script is served and the root it sees it at: the ONE
+/// home of a fetched script's mount plan (D230; both callers, blaze-cli scripts.rs `tree_of`
+/// and wasm64_compile.rs, take it).
+///
+/// - `git` `Some(commit)`: `view` is that commit's record, the whole repository; it is served
+///   whole at `/repo` and the package at `dir` in it (`/repo/<dir>`), as Cargo's checkout of
+///   the repository gives a git dependency. Each gitlink of the tree is filled from the
+///   `populated` record handed for its path (whose commit must be the gitlink's), recursively
+///   through the populated records' own gitlinks; a gitlink with none handed stays an
+///   unpopulated submodule, whose reads are refused by name ([`TreeFault::Submodule`]).
+/// - `git` `None`: a registry crate's record (`dir` `""`): its package at `/package`.
+///
+/// A row is decoded in `alloc`, then copied into the tree.
+pub fn fetched_tree<A: core::alloc::Allocator + Copy>(
+    view: &blaze_fetch::PackView<'_>,
+    dir: &str,
+    git: Option<git::Oid>,
+    populated: &[Populated<'_>],
+    alloc: A,
+) -> Result<(Tree, ScriptRoot), FetchedTreeError> {
+    let Some(commit) = git else {
+        let (files, submodules) = record_rows(view, "", alloc)?;
+        let tree = mem_tree_with_submodules(files.iter().map(|(p, b)| (p.as_str(), b.as_slice())), submodules.iter().map(|(p, c)| (p.as_str(), *c)), dir, None);
+        return Ok((tree, ScriptRoot::package()));
+    };
+    let root = ScriptRoot::git(dir).map_err(|error| FetchedTreeError::RepoDir { dir: error.dir.to_owned() })?;
+    let (mut files, mut unfilled) = record_rows(view, "", alloc)?;
+    let mut used = vec![false; populated.len()];
+    // Each round fills the gitlinks a record handed for their path covers; a filled record's
+    // own gitlinks join `unfilled` for the next round. Bounded: each record is used once.
+    let mut submodules: Vec<(String, [u8; 20])> = Vec::new();
+    while let Some((path, gitlink)) = unfilled.pop() {
+        let Some(at) = populated.iter().position(|it| it.path == path) else {
+            submodules.push((path, gitlink));
+            continue;
+        };
+        let sub = &populated[at].view;
+        if used[at] || sub.kind() != blaze_fetch::pack::Kind::Git || sub.source()[..20] != gitlink || sub.source()[20..] != [0u8; 12] {
+            return Err(FetchedTreeError::SubmoduleCommit { path, gitlink });
+        }
+        used[at] = true;
+        let (sub_files, sub_links) = record_rows(sub, &path, alloc)?;
+        files.extend(sub_files);
+        unfilled.extend(sub_links);
+    }
+    if let Some(at) = used.iter().position(|used| !used) {
+        return Err(FetchedTreeError::SubmoduleUnlinked { path: populated[at].path.to_owned() });
+    }
+    let tree = mem_tree_with_submodules(files.iter().map(|(p, b)| (p.as_str(), b.as_slice())), submodules.iter().map(|(p, c)| (p.as_str(), *c)), "", Some(commit));
+    Ok((tree, root))
+}
+
+/// The files and the gitlinks of `view`, each path under `prefix` (`""`: as the record has it).
+#[expect(clippy::type_complexity, reason = "the two lists one record gives")]
+fn record_rows<A: core::alloc::Allocator + Copy>(
+    view: &blaze_fetch::PackView<'_>,
+    prefix: &str,
+    alloc: A,
+) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, [u8; 20])>), FetchedTreeError> {
+    let under = |path: &str| if prefix.is_empty() { path.to_owned() } else { format!("{prefix}/{path}") };
+    let (mut files, mut links) = (Vec::with_capacity(view.len()), Vec::new());
+    for entry in view.entries() {
+        if entry.mode == blaze_fetch::Mode::Submodule {
+            let commit = entry.submodule_commit().ok_or_else(|| FetchedTreeError::SubmoduleRow { path: under(entry.path) })?;
+            links.push((under(entry.path), commit));
+            continue;
+        }
+        let bytes = entry.read_in(alloc).map_err(|why| FetchedTreeError::Decode { path: under(entry.path), why })?;
+        files.push((under(entry.path), bytes.as_slice().to_vec()));
+    }
+    Ok((files, links))
 }
 
 /// How much of standard error is kept.
@@ -101,8 +233,8 @@ pub enum RootUnresolved {
     Io { path: PathBuf, error: std::io::Error },
 }
 
-impl std::fmt::Display for RootUnresolved {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RootUnresolved {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Relative(path) => write!(f, "the served tree's root `{}` is relative: a root is resolved from an absolute path only (script_sandbox.rs `RealRoot::resolve`)", path.display()),
             Self::Io { path, error } => write!(f, "cannot resolve the served tree's root `{}`: {error}", path.display()),
@@ -204,17 +336,19 @@ enum TreeFault {
     Io { path: PathBuf, op: &'static str, error: std::io::Error },
 }
 
-impl std::fmt::Display for TreeFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for TreeFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Outside(path) => write!(f, "`{}` is a link out of the served tree", path.display()),
             Self::Special(path) => write!(f, "`{}` in the served tree is neither a regular file nor a directory", path.display()),
             Self::Submodule { path, submodule, commit } => {
-                write!(f, "`{}` is inside unpopulated git submodule `{}` at commit ", path.display(), submodule.display())?;
-                for byte in commit {
-                    write!(f, "{byte:02x}")?;
-                }
-                Ok(())
+                write!(
+                    f,
+                    "`{}` is inside unpopulated git submodule `{}` at commit {}",
+                    path.display(),
+                    submodule.display(),
+                    blaze_hex::Hex(&commit[..])
+                )
             }
             Self::Io { path, op, error } => write!(f, "cannot {op} `{}` in the served tree: {error}", path.display()),
         }
@@ -521,7 +655,8 @@ impl Script {
 /// Why a script was stopped by the sandbox: each names what it did.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Refusal {
-    /// A path outside `/workspace` and `OUT_DIR`, a write outside `OUT_DIR`, a link out.
+    /// A path outside the served tree's mount (`/package`, `/repo` or `/workspace`) and
+    /// `OUT_DIR`, one that climbs above `/`, a write outside `OUT_DIR`, a link out.
     Path(String),
     /// `OUT_DIR` grew past its bytes or files.
     OutDir(String),
@@ -578,6 +713,9 @@ pub enum SpawnRefusal {
     NotFoundUnasked { program: String, args: Vec<String> },
     /// The host has no pinned base tool set to look a spawned program up in.
     NoToolSet(crate::spawn_route::NoToolSet),
+    /// The memory frame one spawn's answer is made in could not be had (`blaze_mem::Frame::new`):
+    /// the program and the frame's error.
+    NoFrame { program: String, why: String },
 }
 
 /// How a spawn request is not the shim's encoding.
@@ -593,8 +731,8 @@ pub enum Malformed {
     NoProgram,
 }
 
-impl std::fmt::Display for Malformed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Malformed::EndsAt(at) => write!(f, "it ends at byte {at}"),
             Malformed::NotUtf8(what) => write!(f, "{what} is not UTF-8"),
@@ -604,8 +742,8 @@ impl std::fmt::Display for Malformed {
     }
 }
 
-impl std::fmt::Display for SpawnRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for SpawnRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             SpawnRefusal::CannotAnswerYet { key, args, snippet, target } => {
                 let first = snippet.lines().next().unwrap_or("");
@@ -649,6 +787,7 @@ impl std::fmt::Display for SpawnRefusal {
                 args.join(" ")
             ),
             SpawnRefusal::NoToolSet(why) => write!(f, "{why}"),
+            SpawnRefusal::NoFrame { program, why } => write!(f, "spawned `{program}`: no memory frame for its answer: {why}"),
         }
     }
 }
@@ -977,7 +1116,7 @@ impl ScriptSandbox {
 
     /// Where `path` (from `/`, as wasi-libc passes it to the root's descriptor) is.
     fn place(&mut self, path: &[u8]) -> Result<Place, Stop> {
-        let Ok(text) = std::str::from_utf8(path) else {
+        let Ok(text) = core::str::from_utf8(path) else {
             return Err(self.refuse(Refusal::Path(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path)))));
         };
         let Some(parts) = parts(text) else {
@@ -1257,6 +1396,14 @@ impl ScriptSandbox {
         };
         let args_text: Vec<&str> = args.iter().map(String::as_str).collect();
         let owned = || args.to_vec();
+        // An answer's text (a version line, a rejection's stderr) is made in a frame of this
+        // spawn and copied into the reply before it ends.
+        let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
+            Ok(frame) => frame,
+            Err(e) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoFrame { program: program.clone(), why: format!("{e}") }))),
+        };
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
         let name = program.rsplit('/').next().unwrap_or(program);
         let found = self.look_up(program)?;
         let routed = crate::spawn_route::route_with_stdin(
@@ -1275,9 +1422,9 @@ impl ScriptSandbox {
                 let probes = self.script.probes.as_ref().map(blaze_own::Share::share).expect("the arm's guard: the checker is on");
                 self.checked_probe(&probes, &args_text, &spawned, args)?
             }
-            crate::spawn_route::Route::Rustc => match probe_ask::classify(&args_text, Alloc::global()) {
+            crate::spawn_route::Route::Rustc => match probe_ask::classify(&args_text, alloc) {
                 Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: owned(), at: refused.at, why: refused.why }))),
-                Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, Alloc::global()).as_bytes().to_vec(), Vec::new()),
+                Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
                 // `--print cfg` and the rest: the target's cfg rows are the toolchain record's,
                 // not handed to the script host yet; refused by name, never guessed.
                 Ok(Ask::Print { .. }) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() }))),
@@ -1306,7 +1453,7 @@ impl ScriptSandbox {
                     let answered = probe_ask::answer(&compile, &self.script.host, bytes, &Table { rows: &self.script.table });
                     match answered.verdict {
                         Verdict::Accepted(_) => (0, Vec::new(), Vec::new()),
-                        Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, Alloc::global()).as_bytes().to_vec()),
+                        Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, alloc).as_bytes().to_vec()),
                         Verdict::Unanswered(_) => {
                             let snippet = String::from_utf8_lossy(bytes).into_owned();
                             let (key, target) = (answered.key, answered.target.to_owned());
@@ -1315,7 +1462,7 @@ impl ScriptSandbox {
                     }
                 }
             },
-            crate::spawn_route::Route::CargoVersion => (0, probe::cargo_version(Alloc::global()).as_bytes().to_vec(), Vec::new()),
+            crate::spawn_route::Route::CargoVersion => (0, probe::cargo_version(alloc).as_bytes().to_vec(), Vec::new()),
             crate::spawn_route::Route::Git => {
                 let Some(owned_words) = git_words(name, &args_text) else {
                     // A shell's `-c "git ..."` with quoting, a format or a glob (`log -1
@@ -1330,8 +1477,6 @@ impl ScriptSandbox {
                     Some(cwd) => self.script.root.seen().in_tree(cwd).map(str::to_owned),
                 };
                 let script = Arc::clone(&self.script);
-                let scratch = blaze_own::Erased::new(words.allocator());
-                let alloc = scratch.handle();
                 let answered = folder.as_deref().ok_or(git::Refused::NoRepository).and_then(|folder| {
                     if folder.contains('\n') || words.iter().any(|word| word.is_empty() || word.contains(char::is_whitespace)) {
                         return Err(git::Refused::CannotAnswerYet);
@@ -2063,7 +2208,7 @@ impl System for ScriptSandbox {
         }
     }
 
-    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
+    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<&[u8]> {
         Ok(Err(Errno::INVAL))
     }
 
@@ -2119,6 +2264,8 @@ mod side_refusal_tests;
 mod escape_tests;
 #[cfg(all(test, unix))]
 mod served_tests;
+#[cfg(test)]
+mod repo_root_tests;
 
 #[cfg(test)]
 mod submodule_tests {

@@ -1,0 +1,410 @@
+//! Rules that live in a file of their own (`rules/<name>.rs`): the hook every new token rule
+//! uses, so that rules added at the same time by different people touch different files.
+//!
+//! A module rule is one [`Module`] value: its [`Rule`] and [`Template`] (each one line in
+//! lib.rs's enums), its names, version, the test code it skips, its kinds of finding with their
+//! messages, and `check`, a function of one unit's [`View`] (the tokens of the one lex, the
+//! unit's [`Scope`]) that reports through a [`Sink`]. [`MODULES`] lists them; everything else
+//! (`Rule::ALL`, `Rule::name`, `Rule::lint`, `Rule::version`, `Rule::exempt`,
+//! `Template::rule`, `Template::kind`, the message, the test filter, the cost count) reads the
+//! row. A module rule runs after the walk and the other post-passes of [`crate::engine`], over
+//! the same tokens: it adds a scan of a unit's tokens when it runs and nothing when it does not.
+//!
+//! # Adding one (the whole registration)
+//!
+//! 1. `src/rules/<name>.rs` holding `pub(crate) const RULE: Module = Module { .. };` and its
+//!    tests (`#[cfg(test)] mod tests`, using [`tests::found`]).
+//! 2. lib.rs: the next free id after the last row of `enum Rule` (`MyRule = 60,` after
+//!    `SuspendInSansIo = 59`), and in `enum Template` the same id plus [`TEMPLATE_BASE`]
+//!    (`MyRule = 1060,`). Lanes that add rules at once take ids in the order they commit.
+//! 3. Here: `mod <name>;` and `&<name>::RULE,` at the end of [`MODULES`] (rows in id order).
+//! 4. blaze-lint-defs `lints.rs`: the tool lint `blaze::<lint>` (so `#![deny(blaze::<lint>)]`
+//!    names a known lint), with its count in that crate's tests.
+//!
+//! A per-file mark a rule reads (`#![blaze::host_glue]`) is one row of [`FILE_MARKS`]: the
+//! file's own top is read by `RootMarks` (a crate root's file mark marks only the root file:
+//! `RootMarks::inherited` drops it, while the root's lint levels reach every file), carried in
+//! [`Scope::marks`] and so in every unit's key.
+
+use crate::engine::{Cand, K, Plan, Tok};
+use crate::{Arg, Rule, Scope, Span, Template, TestBits};
+
+pub(crate) mod capability_shadowed;
+pub(crate) mod core_assert_eq;
+pub(crate) mod discarded_error;
+pub(crate) mod freestanding_bound;
+pub(crate) mod host_target_fact;
+pub(crate) mod path_by_spelling;
+pub(crate) mod query_option;
+pub(crate) mod raw_key_bytes;
+pub(crate) mod thread_bound_cache;
+
+/// A module rule's template is its rule's id plus this: one template a module rule, its kinds
+/// told apart by the finding's first argument ([`Sink::report`]).
+pub const TEMPLATE_BASE: u16 = 1000;
+
+/// Every module rule, in id order (the ids after lib.rs's built-in rules, without a gap).
+pub(crate) const MODULES: &[&Module] = &[
+    &discarded_error::RULE,
+    &path_by_spelling::RULE,
+    &host_target_fact::RULE,
+    &capability_shadowed::RULE,
+    &core_assert_eq::RULE,
+    &query_option::RULE,
+    &thread_bound_cache::RULE,
+    &freestanding_bound::RULE,
+    &raw_key_bytes::RULE,
+];
+
+/// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call
+/// it) and the words of its message, printed after the finding's text.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Kind {
+    pub(crate) name: &'static str,
+    pub(crate) message: &'static str,
+}
+
+/// A rule that lives in a file of its own.
+pub(crate) struct Module {
+    pub(crate) rule: Rule,
+    /// `Template::<Same>`, numbered `TEMPLATE_BASE + rule id`.
+    pub(crate) template: Template,
+    /// What configuration names it (`lints-add = ["path-by-spelling"]`).
+    pub(crate) name: &'static str,
+    /// Its tool lint, without `blaze::` (`#![deny(blaze::path_by_spelling)]`).
+    pub(crate) lint: &'static str,
+    /// Raised whenever what it finds changes (joins `RuleSet::id`).
+    pub(crate) version: u16,
+    /// The test code a site in is not reported in.
+    pub(crate) exempt: TestBits,
+    /// Its kinds, by the index [`Sink::report`] is given.
+    pub(crate) kinds: &'static [Kind],
+    /// One unit's findings.
+    pub(crate) check: fn(&View<'_>, &mut Sink<'_, '_>),
+}
+
+/// The module rule of `rule`, if it is one.
+pub(crate) const fn module(rule: Rule) -> Option<&'static Module> {
+    let mut at = 0;
+    // Bounded: one turn per module rule.
+    while at < MODULES.len() {
+        if MODULES[at].rule as u16 == rule as u16 {
+            return Some(MODULES[at]);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The module rule whose template is `template`, if one is.
+pub(crate) const fn by_template(template: Template) -> Option<&'static Module> {
+    let mut at = 0;
+    // Bounded: one turn per module rule.
+    while at < MODULES.len() {
+        if MODULES[at].template as u16 == template as u16 {
+            return Some(MODULES[at]);
+        }
+        at += 1;
+    }
+    None
+}
+
+// Each row's template is its rule's id plus the base: what `Template::rule` reads back.
+const _: () = {
+    let mut at = 0;
+    // Bounded: one turn per module rule.
+    while at < MODULES.len() {
+        assert!(MODULES[at].template as u16 == TEMPLATE_BASE + MODULES[at].rule as u16, "a module rule's template is its id plus TEMPLATE_BASE");
+        assert!(!MODULES[at].kinds.is_empty(), "a module rule has a kind");
+        at += 1;
+    }
+};
+
+/// A per-file mark: `#![blaze::<name>]`, or `#![blaze::<name> = "<why>"]` when it takes a
+/// reason (a mark that takes one and is written without a reason that says something marks
+/// nothing). The escape hatch of a module rule, named and counted (`rg 'blaze::<name>'`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileMark {
+    pub(crate) name: &'static str,
+    pub(crate) reason: bool,
+}
+
+/// The file marks, a bit each in [`FileMarks`] by index.
+pub(crate) const FILE_MARKS: [FileMark; 3] = [
+    // A file whose string tables are spellings the language itself defines (keywords, the
+    // built-in attributes' names, `cfg` keys): `path-by-spelling` does not report in it.
+    FileMark { name: "spelling_table", reason: true },
+    // A file that selects the HOST's system calls (blaze's own IO): `host-target-fact` does
+    // not report its `cfg(target_*)`.
+    FileMark { name: "host_glue", reason: false },
+    // A file that makes root allocators by design (the scheduler's task frames):
+    // `freestanding-bound` does not report its root constructors.
+    FileMark { name: "bound_root", reason: true },
+];
+
+/// The bit of `#![blaze::spelling_table = ".."]`.
+pub(crate) const SPELLING_TABLE: FileMarks = FileMarks(1 << 0);
+/// The bit of `#![blaze::host_glue]`.
+pub(crate) const HOST_GLUE: FileMarks = FileMarks(1 << 1);
+/// The bit of `#![blaze::bound_root = ".."]`.
+pub(crate) const BOUND_ROOT: FileMarks = FileMarks(1 << 2);
+
+const _: () = assert!(FILE_MARKS.len() <= 16, "the file marks fit FileMarks");
+
+/// Which [`FILE_MARKS`] a file's own top carries, a bit each (never its crate root's: an
+/// escape hatch does not spread).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub struct FileMarks(pub u16);
+
+impl FileMarks {
+    pub const NONE: FileMarks = FileMarks(0);
+
+    #[inline]
+    pub const fn has(self, mark: FileMarks) -> bool {
+        self.0 & mark.0 == mark.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: FileMarks) -> FileMarks {
+        FileMarks(self.0 | other.0)
+    }
+
+    /// The mark named `name` (after `blaze::`), and whether it takes a reason.
+    pub(crate) fn named(name: &str) -> Option<(FileMarks, bool)> {
+        FILE_MARKS.iter().position(|mark| mark.name == name).map(|at| (FileMarks(1 << at), FILE_MARKS[at].reason))
+    }
+}
+
+/// What a module rule reads of one unit: the tokens of the one lex (whitespace and comments
+/// left out; a child item is one [`K::Hole`] token) and the unit's scope.
+pub(crate) struct View<'u> {
+    pub(crate) text: &'u str,
+    pub(crate) toks: &'u [Tok],
+    pub(crate) scope: Scope,
+}
+
+impl<'u> View<'u> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.toks.len()
+    }
+
+    #[inline]
+    pub(crate) fn tok(&self, i: usize) -> Option<Tok> {
+        self.toks.get(i).copied()
+    }
+
+    #[inline]
+    pub(crate) fn kind(&self, i: usize) -> Option<K> {
+        self.toks.get(i).map(|t| t.k)
+    }
+
+    /// The text of token `i` (empty past the end).
+    #[inline]
+    pub(crate) fn str_at(&self, i: usize) -> &'u str {
+        match self.toks.get(i) {
+            Some(t) => &self.text[t.start as usize..t.end as usize],
+            None => "",
+        }
+    }
+
+    /// The identifier at `i` (not a raw one, not a keyword told apart: `fn` is an identifier).
+    #[inline]
+    pub(crate) fn ident(&self, i: usize) -> Option<&'u str> {
+        match self.toks.get(i) {
+            Some(t) if t.k == K::Ident => Some(&self.text[t.start as usize..t.end as usize]),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_ident(&self, i: usize, word: &str) -> bool {
+        self.ident(i) == Some(word)
+    }
+
+    /// Token `i` is the one-character punctuation `b`.
+    #[inline]
+    pub(crate) fn punct(&self, i: usize, b: u8) -> bool {
+        matches!(self.toks.get(i), Some(t) if t.k == K::P(b))
+    }
+
+    /// Tokens `i` and `i + 1` touch (`==`, `::`, `=>` are two tokens each).
+    #[inline]
+    pub(crate) fn touching(&self, i: usize) -> bool {
+        match (self.toks.get(i), self.toks.get(i + 1)) {
+            (Some(a), Some(b)) => a.end == b.start,
+            _ => false,
+        }
+    }
+
+    /// The two-character operator `a b` at `i` (`==`: `b'=', b'='`), its tokens touching.
+    #[inline]
+    pub(crate) fn pair(&self, i: usize, a: u8, b: u8) -> bool {
+        self.punct(i, a) && self.punct(i + 1, b) && self.touching(i)
+    }
+
+    /// `::` at `i`.
+    #[inline]
+    pub(crate) fn colons(&self, i: usize) -> bool {
+        self.pair(i, b':', b':')
+    }
+
+    /// The bracket that closes the one at `open` (`(`, `[`, `{`), holes passed over.
+    pub(crate) fn closing(&self, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut j = open;
+        // Bounded: each turn moves `j` forward, to the last token at most.
+        while let Some(t) = self.toks.get(j) {
+            match t.k {
+                K::P(b'(' | b'[' | b'{') => depth += 1,
+                K::P(b')' | b']' | b'}') => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(j);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        None
+    }
+
+    /// The bracket that opens the one that closes at `close`.
+    pub(crate) fn opening(&self, close: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut j = close;
+        // Bounded: each turn moves `j` back, to the first token at most.
+        loop {
+            match self.toks.get(j)?.k {
+                K::P(b')' | b']' | b'}') => depth += 1,
+                K::P(b'(' | b'[' | b'{') => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(j);
+                    }
+                }
+                _ => {}
+            }
+            j = j.checked_sub(1)?;
+        }
+    }
+
+    /// The contents of the plain string literal at `i` (`"text"`), when it holds no escape;
+    /// none for any other token (a raw, byte or C string, a character, a suffixed literal).
+    pub(crate) fn plain_string(&self, i: usize) -> Option<&'u str> {
+        let t = self.toks.get(i)?;
+        if t.k != K::Lit {
+            return None;
+        }
+        let inner = self.str_at(i).strip_prefix('"')?.strip_suffix('"')?;
+        if inner.contains('\\') || inner.contains('"') {
+            return None;
+        }
+        Some(inner)
+    }
+
+    /// The range of tokens `from..=to`.
+    #[inline]
+    pub(crate) fn span(&self, from: usize, to: usize) -> Span {
+        match (self.toks.get(from), self.toks.get(to)) {
+            (Some(a), Some(b)) => Span::new(a.start, b.end),
+            _ => Span::new(0, 0),
+        }
+    }
+
+    /// The file marks the unit's file carries.
+    #[inline]
+    pub(crate) fn marked(&self, mark: FileMarks) -> bool {
+        self.scope.marks.has(mark)
+    }
+}
+
+/// Where a module rule's findings go: candidates of its one template, filtered by test code
+/// with the rest at the pass's end.
+pub(crate) struct Sink<'s, 'a> {
+    pub(crate) cands: &'s mut blaze_own::AVec<'a, Cand>,
+    pub(crate) template: Template,
+}
+
+impl Sink<'_, '_> {
+    /// A finding of kind `kind` (an index of the rule's [`Module::kinds`]) at `range`.
+    pub(crate) fn report(&mut self, range: Span, kind: u8) {
+        self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::None });
+    }
+
+    /// The same, with one mechanical fix: `edit` replaced by `text`.
+    pub(crate) fn report_fixed(&mut self, range: Span, kind: u8, edit: Span, text: &'static str) {
+        self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::Replace { range: edit, text } });
+    }
+}
+
+/// Runs every module rule of `rules` over one unit's tokens, counting one site for each.
+pub(crate) fn run(rules: &crate::RuleSet, view: &View<'_>, cands: &mut blaze_own::AVec<'_, Cand>, cost: &mut crate::Cost) {
+    for module in MODULES {
+        if !rules.runs(module.rule) {
+            continue;
+        }
+        cost.add(module.rule);
+        let mut sink = Sink { cands, template: module.template };
+        (module.check)(view, &mut sink);
+    }
+}
+
+/// The message of a module rule's finding: its text, then its kind's words.
+pub(crate) fn show<P: blaze_text::Put + ?Sized>(module: &Module, range: &str, args: &[Arg], out: &mut P) {
+    use blaze_text::Writes;
+    let kind = match args.first() {
+        Some(Arg::Int(at)) => module.kinds.get(*at as usize),
+        _ => None,
+    };
+    out.str("`").str(range).str("`: ").str(kind.map_or("?", |kind| kind.message));
+}
+
+/// The kind name of a module rule's finding, from its first argument.
+pub fn kind_of(template: Template, args: &[Arg]) -> Option<&'static str> {
+    let module = by_template(template)?;
+    match args.first() {
+        Some(Arg::Int(at)) => module.kinds.get(*at as usize).map(|kind| kind.name),
+        _ => None,
+    }
+}
+
+/// Helpers for a module rule's tests.
+#[cfg(test)]
+pub(crate) mod tests {
+    use alloc::vec::Vec as StdVec;
+
+    use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
+
+    /// A file's root scope, not test code.
+    pub(crate) const FILE: Scope = Scope::file(TestBits::NONE, false, false);
+
+    /// What `rule` alone finds in `text` linted as one unit in `scope`: each finding's kind
+    /// name and the text of its range.
+    pub(crate) fn found<'t>(rule: Rule, text: &'t str, scope: Scope) -> StdVec<(&'static str, &'t str)> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text, holes: &[], scope };
+        match lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out) {
+            Ok(_) => out
+                .list
+                .iter()
+                .map(|f| (super::kind_of(f.template, out.args_of(f)).unwrap_or("?"), f.range.of(text)))
+                .collect(),
+            Err(error) => panic!("lint refused {text:?}: {error:?}"),
+        }
+    }
+
+    /// The kind names `rule` finds in `text` (a file's root scope).
+    pub(crate) fn kinds(rule: Rule, text: &str) -> StdVec<&'static str> {
+        found(rule, text, FILE).into_iter().map(|(kind, _)| kind).collect()
+    }
+
+    /// `rule` finds nothing in each of `texts`: the accepted controls.
+    pub(crate) fn none(rule: Rule, texts: &[&str]) {
+        for text in texts {
+            assert_eq!(kinds(rule, text), StdVec::<&str>::new(), "{} fired on {text:?}", rule.name());
+        }
+    }
+}

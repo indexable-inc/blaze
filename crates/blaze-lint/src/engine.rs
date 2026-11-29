@@ -84,6 +84,9 @@ pub(crate) struct Tok {
 #[derive(Clone, Copy)]
 struct Frame {
     block: Block,
+    /// A trait's braces whose attributes say `#[blaze::query]`: the fns directly in it are
+    /// facts `query-option` reads ([`crate::Scope::query`]).
+    query: bool,
 }
 
 /// A function seen by the recursion rule.
@@ -323,6 +326,7 @@ pub(crate) fn run_with<'a>(
         fns: &mut scratch.fns,
         children: &mut scratch.children,
         header: None,
+        header_query: false,
         sig: None,
         in_use: false,
         defining: false,
@@ -353,6 +357,9 @@ pub(crate) fn run_with<'a>(
     if (pass.saw & SAW_LOOP) != 0 && rules.runs(Rule::LinearInLoop) {
         pass.linear_in_loop_pass();
     }
+    // The module rules (rules.rs), each over the same tokens.
+    let view = crate::rules::View { text: pass.text, toks: &pass.toks[..], scope: pass.scope };
+    crate::rules::run(rules, &view, pass.cands, &mut pass.cost);
     let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
     let from = count(out.list.len())?;
     pass.emit(out)?;
@@ -390,6 +397,7 @@ pub(crate) fn run_file_imports<'a>(
         fns: &mut scratch.fns,
         children: &mut scratch.children,
         header: None,
+        header_query: false,
         sig: None,
         in_use: false,
         defining: false,
@@ -434,6 +442,9 @@ pub(crate) struct Pass<'u, 's, 'a> {
     children: &'s mut AVec<'a, Scope>,
     /// From `impl`, `trait` or `mod` to the `{` or `;` after it: the block it opens.
     header: Option<Block>,
+    /// The `header` is a trait's whose attributes say `#[blaze::query]` (read only while
+    /// `query-option` runs): what its braces' [`Frame::query`] is.
+    header_query: bool,
     sig: Option<Sig>,
     /// From the word `use` to its `;`.
     in_use: bool,
@@ -905,8 +916,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             Some(_) => Block::Other,
             None => self.header.unwrap_or(Block::Other),
         };
+        let query = block == Block::Trait && self.header_query;
         self.header = None;
-        self.frames.push(Frame { block });
+        self.header_query = false;
+        self.frames.push(Frame { block, query });
     }
 
     /// A child item: its scope, from where it is in this item's text.
@@ -936,8 +949,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             own_heads: self.scope.own_heads,
             statics: self.scope.statics,
             lock_reason: self.scope.lock_reason || self.reasoned(t.start),
+            // Only a hole directly in a marked trait's braces: a fn's body's items are not facts.
+            query: self.frames.last().is_some_and(|f| f.query),
             trust_unsafe: self.scope.trust_unsafe,
             in_hermetic: self.scope.in_hermetic,
+            marks: self.scope.marks,
             context,
         };
         self.children.push(scope);
@@ -1021,6 +1037,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 W_IMPL | W_TRAIT | W_MOD if self.sig.is_none() => {
+                    // A `#[blaze::query]` trait's fns are `query-option`'s ([`Scope::query`]):
+                    // read only when it runs, as `lock_exception`'s reasons are.
+                    self.header_query = word_id == W_TRAIT && rules.runs(Rule::QueryOption) && {
+                        let view = crate::rules::View { text: self.text, toks: &self.toks[..], scope: self.scope };
+                        crate::rules::query_option::marks_query(&view, i)
+                    };
                     self.header = Some(match word_id {
                         W_IMPL => Block::Impl,
                         W_TRAIT => Block::Trait,
@@ -2350,14 +2372,61 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             )
     }
 
-    /// True when token `i` sits at the start of an entry inside a grouped `use` tree whose
-    /// enclosing `{` follows `<segment>::` (e.g. `use core::{alloc::Allocator, fmt};` or
-    /// `use core::{fmt::{self, Display}, alloc::{Allocator, Layout}};`), so `i` is a nested path
-    /// segment rather than a root crate. `use {alloc::vec::Vec};` and `use ::{alloc::vec::Vec};`
-    /// have no path segment before `{` and return `false`.
-    fn in_prefixed_use_group(&self, i: usize) -> bool {
-        if !matches!(self.back(i, 1), Some(p) if p.k == K::P(b'{') || p.k == K::P(b',')) {
-            return false;
+    /// The one resolver of a grouped `use` tree's head, for every lint that asks (`ambient`'s
+    /// `std`/`alloc` heads, `sans-io-core`'s IO modules): when token `i` starts an entry of a
+    /// braced group whose `{` follows `<segment>::`, the token of the whole tree's first segment,
+    /// at any depth. `net` in `use core::{fmt, net::IpAddr};` and `alloc` in
+    /// `use core::{fmt::{self, Display}, alloc::{Allocator, Layout}};` give `core`; `io` in
+    /// `use ::std::{self, io::{self, Read}};` gives `std`; `alloc` in
+    /// `use {core::{alloc::Allocator}, alloc::vec::Vec};` gives `core` for the first and `None`
+    /// for the second. `None` when `i` starts no group entry or is a root itself
+    /// (`use {alloc::vec::Vec};`, `use ::{alloc::vec::Vec};`, `f(a, net::x)`, `{ net::x }`).
+    fn use_group_root(&self, i: usize) -> Option<usize> {
+        let mut entry = i;
+        let mut root = None;
+        // Bounded: each turn moves `entry` to the first segment of an enclosing group's prefix,
+        // strictly before it, so toward token 0.
+        while let Some(head) = self.use_group_prefix(entry) {
+            root = Some(head);
+            entry = head;
+        }
+        root
+    }
+
+    /// Whether a segment of the prefix of a `use` group enclosing token `i` is `std` or `bstd`,
+    /// at any depth and at any place in the prefix: `fs` in `use std::{fs}` and `os` in
+    /// `use super::std::{os::unix::net::UnixStream}` or `use bstd::{os::Fd}` are; `net` in
+    /// `use core::{net::IpAddr}` and `os` in `use crate::foo::{os::Target}` are not.
+    fn use_group_through_std(&self, i: usize) -> bool {
+        let mut entry = i;
+        // Bounded: each turn moves `entry` to the first segment of an enclosing group's prefix,
+        // strictly before it, so toward token 0.
+        while let Some(head) = self.use_group_prefix(entry) {
+            let mut seg = head;
+            // Bounded: each turn steps one segment forward, and the prefix ends before `entry`.
+            while seg < entry {
+                let t = self.toks[seg];
+                if t.word == W_STD || self.str_of(t) == "bstd" {
+                    return true;
+                }
+                if !self.colons_at(seg + 1) {
+                    break;
+                }
+                seg += 3;
+            }
+            entry = head;
+        }
+        false
+    }
+
+    /// One level of [`Pass::use_group_root`]: when token `i` starts an entry of a braced group
+    /// (after its `{` or a `,`), the first segment of the path before the nearest enclosing
+    /// prefixed `{` (`core` for `net` in `core::{fmt, net::IpAddr}`; `a` in `a::b::{..}`).
+    /// Unprefixed braces in between (`use core::{{alloc::X}}`) are passed through.
+    fn use_group_prefix(&self, i: usize) -> Option<usize> {
+        let entry_start = |at: usize| matches!(self.back(at, 1), Some(p) if p.k == K::P(b'{') || p.k == K::P(b','));
+        if !entry_start(i) {
+            return None;
         }
         let mut depth = 0usize;
         let mut j = i;
@@ -2374,26 +2443,31 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         depth -= 1;
                     } else {
                         if self.prefixed_by_segment(j) {
-                            return true;
+                            let mut head = j - 3;
+                            // Bounded: each turn moves `head` back by one segment.
+                            while self.prefixed_by_segment(head) {
+                                head -= 3;
+                            }
+                            return Some(head);
                         }
-                        if !matches!(self.back(j, 1), Some(p) if p.k == K::P(b'{') || p.k == K::P(b',')) {
-                            return false;
+                        if !entry_start(j) {
+                            return None;
                         }
                     }
                 }
                 K::Ident | K::Raw | K::P(b':' | b',' | b'*') => {}
                 _ if depth > 0 => {}
-                _ => return false,
+                _ => return None,
             }
         }
-        false
+        None
     }
 
     /// ambient.rs: `std` or `alloc` as a path's first segment, followed by `::` or after the
     /// word `use` or `crate`.
     fn ambient_head(&mut self, i: usize, t: Tok, word_id: u8) {
         let field = self.method(i);
-        let segment_before = self.prefixed_by_segment(i) || self.in_prefixed_use_group(i);
+        let segment_before = self.prefixed_by_segment(i) || self.use_group_root(i).is_some();
         if field || segment_before {
             return;
         }
@@ -2505,13 +2579,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// In a sans-IO core, a word of [`SANS_IO_WORDS`]: a path through an IO module of std/bstd
-    /// (`std::fs`, `bstd::os`, or `fs::` as a path's head), an IO type or system-call crate,
-    /// `File::open` and its kin, a blocking call (`.recv()`, `.join()`, `.lock()` with no
-    /// argument, `.wait(`, `block_on(`), the wall clock (`Instant::now`, `SystemTime::now`), a
-    /// print macro. A bare head `io::` is not reported in a file that declares or imports `io`
-    /// as its own module ([`crate::OwnHeads`], in the scope): there the name cannot be std's.
-    /// Pure non-IO FFI representation paths (`os::raw::*`, `os::unix::ffi::*`, `os::wasi::ffi::*`,
-    /// `os::windows::ffi::*`) and grouped imports under a non-std/non-bstd module are exempt.
+    /// (`std::fs`, `bstd::os`, `fs::` as a path's head, or an entry of a `use` group whose tree is
+    /// rooted in `std` or `bstd`, by [`Pass::use_group_root`]: `use core::{fmt, net::IpAddr}` and
+    /// `use crate::foo::{os::Target}` are not reported, `fs` in `use std::{fs, io}` is), an IO
+    /// type or system-call crate, `File::open` and its kin, a blocking call (`.recv()`, `.join()`,
+    /// `.lock()` with no argument, `.wait(`, `block_on(`), the wall clock (`Instant::now`,
+    /// `SystemTime::now`), a print macro. A bare head `io::` is not reported in a file that
+    /// declares or imports `io` as its own module ([`crate::OwnHeads`], in the scope): there the
+    /// name cannot be std's. Pure non-IO FFI representation paths (`os::raw::*`,
+    /// `os::unix::ffi::*`, `os::wasi::ffi::*`, `os::windows::ffi::*`) are exempt.
     fn sans_io_word(&mut self, i: usize, t: Tok, word_id: u8, class: u16) {
         let next = self.tok(i + 1);
         let open_next = matches!(next, Some(n) if n.k == K::P(b'('));
@@ -2522,12 +2598,21 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let w = self.str_of(t);
             let after_std_or_bstd = self.colons_before(i)
                 && matches!(self.back(i, 3), Some(p) if p.word == W_STD || self.str_of(p) == "bstd");
-            // A bare head is std's only when the file does not make that name its own
-            // (`mod io;`, `use crate::io;`: the scope's `own_heads`, read by `OwnHeads::read`),
-            // and is not nested inside a non-std/non-bstd grouped `use` (`use crate::foo::{os::..}`).
-            let own = IO_MODULES.iter().position(|m| *m == w).is_some_and(|at| self.scope.own_heads.0 & (1 << at) != 0);
-            let head = !self.colons_before(i) && self.colons_at(i + 1) && !own && !self.in_non_std_use_group(i);
-            if !after_std_or_bstd && !head {
+            // An entry of a `use` group takes the whole tree's head (`use core::{fmt, net::IpAddr}`
+            // is `core::net`; `use std::{fs, net::TcpStream}` is `std::fs` and `std::net`;
+            // `use crate::foo::{os::Target}` is the crate's own; `use super::std::{os::..}` is std's).
+            let reported = match self.use_group_root(i) {
+                Some(_) => self.use_group_through_std(i),
+                None => {
+                    // A bare head is std's only when the file does not make that name its own
+                    // (`mod io;`, `use crate::io;`: the scope's `own_heads`, read by `OwnHeads::read`).
+                    let own =
+                        IO_MODULES.iter().position(|m| *m == w).is_some_and(|at| self.scope.own_heads.0 & (1 << at) != 0);
+                    let head = !self.colons_before(i) && self.colons_at(i + 1) && !own;
+                    after_std_or_bstd || head
+                }
+            };
+            if !reported {
                 return;
             }
             if w == "os" && self.is_pure_os_ffi_path(i) {
@@ -2593,43 +2678,6 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             _ => false,
         }
-    }
-
-    /// True when token `i` sits at the start of an entry inside a grouped `use` tree whose
-    /// enclosing `{` follows `<segment>::` where `<segment>` is neither `std` nor `bstd`
-    /// (e.g. `use crate::foo::{os::Target};`). `use std::{fs::File};`, `use super::std::{..};`,
-    /// and `use bstd::{os::Fd};` return `false` so std/bstd IO paths stay flagged.
-    fn in_non_std_use_group(&self, i: usize) -> bool {
-        if !self.in_use || !matches!(self.back(i, 1), Some(p) if p.k == K::P(b'{') || p.k == K::P(b',')) {
-            return false;
-        }
-        let mut depth = 0usize;
-        let mut j = i;
-        // Bounded: each turn steps `j` back by one token toward 0.
-        while j > 0 {
-            j -= 1;
-            let Some(&tok) = self.toks.get(j) else {
-                break;
-            };
-            match tok.k {
-                K::P(b'}') => depth += 1,
-                K::P(b'{') => {
-                    if depth > 0 {
-                        depth -= 1;
-                    } else if self.prefixed_by_segment(j) {
-                        let seg = self.back(j, 3);
-                        let is_io_root = matches!(seg, Some(p) if p.word == W_STD || self.str_of(p) == "bstd");
-                        return !is_io_root;
-                    } else if !matches!(self.back(j, 1), Some(p) if p.k == K::P(b'{') || p.k == K::P(b',')) {
-                        return false;
-                    }
-                }
-                K::Ident | K::Raw | K::P(b':' | b',' | b'*') => {}
-                _ if depth > 0 => {}
-                _ => return false,
-            }
-        }
-        false
     }
 
     // ---- locks (D179) -------------------------------------------------------------------
@@ -5015,7 +5063,7 @@ fn is_sandbox_exec_program(inner: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec as StdVec;
+    use alloc::vec::Vec as StdVec;
 
     use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
 

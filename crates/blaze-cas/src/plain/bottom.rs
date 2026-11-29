@@ -225,6 +225,8 @@ impl Plants for BottomPlant {}
 /// Why an [`OverBlock`] could not be opened or could not do what was asked. Each names the
 /// device, and the file where there is one.
 #[derive(Clone, PartialEq, Eq, Debug)]
+// An error of this type is propagated, matched by variant, or given to bstd::error::ignored (errors-must-be-handled.md).
+#[blaze::must_handle]
 pub enum BottomError {
     /// Another holder has the device's lock.
     Held { device: FileName },
@@ -258,6 +260,17 @@ impl fmt::Display for BottomError {
             BottomError::Inner { device, what, why } => write!(f, "{device}: {what}: {why}"),
             BottomError::Stalled { device, what } => write!(f, "{device}: {what}: no completion for {STALL:?}"),
         }
+    }
+}
+
+impl BottomError {
+    /// The refusal as the driver's completion error, its words kept: the one way a bottom's
+    /// refusal is answered to a caller that waits on a [`Done`] (`refuse`). It takes the error,
+    /// so the refusal is handed on, not dropped after its words were read.
+    #[blaze::consumes]
+    pub fn into_io(self) -> IoError {
+        // alloc: an error's message.
+        IoError(self.to_string())
     }
 }
 
@@ -616,8 +629,14 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         self.files.binary_search_by(|it| it.name.as_str().cmp(name.as_str()))
     }
 
+    /// Where `name` is in the table, when it is there: [`Self::find`] where only presence
+    /// matters (the binary search's `Err` is an insertion point, not an error).
+    fn at(&self, name: &FileName) -> Option<usize> {
+        self.files.binary_search_by(|it| it.name.as_str().cmp(name.as_str())).ok()
+    }
+
     fn placed(&self, name: &FileName) -> Option<&Placed> {
-        self.find(name).ok().map(|at| &self.files[at])
+        self.at(name).map(|at| &self.files[at])
     }
 
     fn add_dirs(&mut self, name: &FileName) {
@@ -879,12 +898,12 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             Effect::Rename { from, to, tag } => self.rename(from, to, true, tag),
             Effect::RenameUnsynced { from, to, tag } => self.rename(from, to, false, tag),
             Effect::Remove { file, tag } => {
-                match self.find(&file) {
-                    Ok(at) => {
+                match self.at(&file) {
+                    Some(at) => {
                         let old = self.files.remove(at);
                         self.drop_run(old.run, old.mapped);
                     }
-                    Err(_) => {
+                    None => {
                         // A folder with nothing under it goes; one with files stays, as a
                         // file system refuses to remove it (the store removes files).
                         let prefix = file.as_str();
@@ -979,7 +998,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                 Err(why) => self.refuse(tag, why),
             },
             Some((_, had)) if len <= had => {
-                if let Ok(at) = self.find(&file) {
+                if let Some(at) = self.at(&file) {
                     self.files[at].len = len;
                 }
                 self.answer(tag, Done::Truncated);
@@ -1033,7 +1052,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             return self.answer(tag, Done::Failed(IoError(format!("{from}: no such file to rename to {to} (OverBlock, D182)"))));
         };
         let mut moved = self.files.remove(at);
-        if let Ok(over) = self.find(&to) {
+        if let Some(over) = self.at(&to) {
             let old = self.files.remove(over);
             self.drop_run(old.run, old.mapped);
         }
@@ -1078,8 +1097,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn refuse(&mut self, tag: Tag, why: BottomError) {
-        // alloc: an error's message.
-        self.answer(tag, Done::Failed(IoError(why.to_string())));
+        self.answer(tag, Done::Failed(why.into_io()));
     }
 
     // ---- flips ----
@@ -1146,8 +1164,9 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                     self.out.push(Effect::WriteAt { file: self.device.share(), at, bytes, tag: own });
                     self.ops.push(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
                 }
-                // alloc: an error's message.
-                Err(why) => self.end_flip(Err(IoError(why.to_string()))),
+                // The refusal handed on whole (`BottomError::into_io` consumes it), not dropped
+                // after its words were read.
+                Err(why) => self.end_flip(Err(why.into_io())),
             },
             // Under the plant too: its one write held both slots, and one sync follows it.
             Stage::Slot => {
@@ -1219,7 +1238,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                         Change::Placed { run, len } => self.place(file, run, len),
                         Change::Grew { len } => {
                             let modified_ns = self.inner.wall_ns();
-                            if let Ok(at) = self.find(&file) {
+                            if let Some(at) = self.at(&file) {
                                 let p = &mut self.files[at];
                                 p.len = p.len.max(len);
                                 p.modified_ns = modified_ns;
@@ -1369,16 +1388,18 @@ impl Reader<'_> {
     }
 
     fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        Some(u64::from_le_bytes(*self.take(8)?.first_chunk::<8>()?))
     }
 
     fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        Some(u32::from_le_bytes(*self.take(4)?.first_chunk::<4>()?))
     }
 
     fn name(&mut self) -> Option<FileName> {
-        let len = u16::from_le_bytes(self.take(2)?.try_into().ok()?) as usize;
-        FileName::new(core::str::from_utf8(self.take(len)?).ok()?)
+        let len = u16::from_le_bytes(*self.take(2)?.first_chunk::<2>()?) as usize;
+        // A slot's digest passed, so a name that is not UTF-8 is a slot OverBlock did not
+        // write: `decode` reads it as no head (its `None`), as every other malformed field.
+        FileName::new(super::utf8(self.take(len)?)?)
     }
 }
 

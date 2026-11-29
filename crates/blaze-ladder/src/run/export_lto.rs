@@ -1,16 +1,19 @@
-//! Whole-program cross-function LIR inlining and LTO infrastructure for `blaze build --release`.
+//! Shared pieces of whole-program cross-function LIR inlining and LTO for `blaze build --release`;
+//! the driver is `all_crates` (`export_lto_all.rs`, [`optimize_export_all_par_cached`]), re-exported here.
 //!
-//! Holds the shared configuration ([`ExportLtoOpts`]), error/timing types, cache and progress
-//! seams ([`ExportLtoCache`], [`LtoProgressSink`]), `BLZLIR02` pre-LTO codec
-//! ([`encode_built_lir`], [`decode_built_lir`], [`built_lir_cache_key`]), hardware-exact IEEE-754
-//! libm lowering ([`prepare_built_lir_in_place`]), and loop-heat / non-seed helpers backing the
-//! all-crate bottom-up ThinLTO driver in [`all_crates`] (`export_lto_all.rs`).
+//! This file holds what the driver and `blaze-cli` share: the options ([`ExportLtoOpts`]), the
+//! typed error ([`ExportLtoError`]), the cache and progress/clock seams ([`ExportLtoCache`],
+//! [`LtoProgressSink`]) and timings ([`ExportLtoTimes`]), the `BLZLIR02` pre-LTO [`BuiltLir`]
+//! codec ([`encode_built_lir`], [`decode_built_lir`]) and its key ([`built_lir_cache_key`]), the
+//! IEEE-754 libm call lowering run before inlining ([`prepare_built_lir_in_place`]), static
+//! loop-heat scoring for hot-body ranking, and the non-seed keep/expand filters.
 
 use core::fmt;
 
 use blaze_code::record::{Subject, Symbol, Target as CodeTarget, TrapKind, TrapSource};
 use blaze_emit::Isa;
 use blaze_hash::{FixedState, Map};
+use blaze_hex::Hex;
 use blaze_lir::{
     Block, BlockKind, Field, Flags, Layout, Op, Ty, VerifyError,
     func::{Conv, FnAttrs, Inline, ParamKind, RefId, RefKind, SigId, SigRec},
@@ -24,6 +27,7 @@ use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
 use blaze_tier::{Arch, Machine};
 use blaze_typeck::ItemKey;
 
+// `Maker`, `RecordsProgram` and `Typing` are re-imported by `all_crates` through `super::`.
 use super::{BuiltCallee, BuiltForeignStatic, BuiltLir, Maker, RecordsProgram, Typing};
 pub use crate::code_records::export_machine;
 use crate::code_records::CodeRecordError;
@@ -66,15 +70,11 @@ const MAX_LOOP_HEADERS: usize = 256;
 /// Hash domain for deterministic export PGO profile digests (`blaze_export::Profile::digest`).
 const EXPORT_PGO_PROFILE_DOMAIN: &str = "blaze v2 export pgo profile 1";
 
-/// Configuration for whole-program export LTO (Rule 83: one options struct).
+/// Configuration for [`optimize_export_all_par_cached`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
 pub struct ExportLtoOpts<'b> {
     /// Target host machine features (typically from [`export_machine`]).
     pub machine: Machine,
-    /// Maximum BFS hop depth from workspace seed functions into reachable non-cold callees.
-    pub max_depth: u8,
-    /// Maximum total function bodies gathered into the LTO module.
-    pub max_bodies: usize,
     /// Maximum LIR instruction count for keeping a non-workspace callee in the LTO module.
     pub max_callee_insts: usize,
     /// Maximum LIR instruction count for keeping a `#[inline(always)]` non-workspace callee.
@@ -92,15 +92,13 @@ pub struct ExportLtoOpts<'b> {
 }
 
 impl ExportLtoOpts<'static> {
-    /// Release export defaults: bounded demand-driven BFS (`depth <= 24`, `<= 12288` bodies,
-    /// non-cold library callers `<= 8192` pre-SROA LIR insts) and aggressive cross-function
-    /// inlining (`lto_optimize_module_par` enforces `Inline::Never` and `policy.max_callee_insts`
-    /// when deciding whether a body may be inlined into its own callers).
+    /// Release export defaults: non-cold library callers kept up to `32_768` pre-SROA LIR insts
+    /// and aggressive cross-function inlining (`lto_optimize_module_par` enforces `Inline::Never`
+    /// and `policy.max_callee_insts` when deciding whether a body may be inlined into its own
+    /// callers).
     pub fn for_export(isa: Isa) -> Self {
         Self {
             machine: export_machine(isa),
-            max_depth: 24,
-            max_bodies: 12288,
             max_callee_insts: 512,
             max_always_inline_insts: 1024,
             max_caller_insts: 32_768,
@@ -144,22 +142,16 @@ pub enum ExportLtoError {
     Record { symbol: [u8; 32], error: CodeRecordError },
     /// A content-addressed LTO cache record failed lossless decode (Rule 3: no silent fallback).
     CorruptCache { what: &'static str, key: [u8; 32] },
+    /// A cached `BuiltLir` record under `key` did not decode, for the cause named.
+    CorruptBuiltLir { key: [u8; 32], error: BuiltLirDecodeError },
+    /// An LTO SCC record (`BLZOLT01`) read as a hit in the first pass was gone when its headers
+    /// were read again under `key`: no row is absorbed from a record that is not there.
+    CacheRecordGone { key: [u8; 32] },
     /// A post-LTO emitted `CodeRecord` or vtable datum failed decode during target verification.
     DecodeRecord { symbol: [u8; 32], what: &'static str },
     /// A post-LTO emitted body or vtable referenced a target neither in `Walk` nor in any LTO
     /// origin's declared tables (Rule 3: export never leaves a hole).
     MissingDeclared { from: [u8; 32], target: CodeTarget },
-}
-
-struct Hex<'a>(&'a [u8; 32]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0.iter() {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
 }
 
 impl fmt::Display for ExportLtoError {
@@ -210,6 +202,14 @@ impl fmt::Display for ExportLtoError {
             ExportLtoError::CorruptCache { what, key } => {
                 write!(f, "export LTO: corrupt cached {what} under key {} (export_lto.rs)", Hex(key))
             }
+            ExportLtoError::CorruptBuiltLir { key, error } => {
+                write!(f, "export LTO: corrupt cached BuiltLir under key {}: {error} (export_lto.rs)", Hex(key))
+            }
+            ExportLtoError::CacheRecordGone { key } => write!(
+                f,
+                "export LTO: the cached BLZOLT01 record under key {} was found, then gone on its second read (export_lto_all.rs)",
+                Hex(key)
+            ),
             ExportLtoError::DecodeRecord { symbol, what } => {
                 write!(f, "export LTO: decoding post-LTO {what} for {} failed (export_lto.rs)", Hex(symbol))
             }
@@ -302,12 +302,6 @@ pub trait ExportLtoCache {
         None
     }
 }
-
-/// No-op [`ExportLtoCache`] disabling incremental LTO caching and sub-phase timing.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct NoExportLtoCache;
-
-impl ExportLtoCache for NoExportLtoCache {}
 
 /// Magic + format version for cached pre-LTO [`BuiltLir`] payloads (v2 persists `declared`
 /// instance `(ItemKey, name_bytes)` rows so cache hits never drop walk declarations across
@@ -611,18 +605,50 @@ pub fn encode_built_lir(
     Some(out)
 }
 
+/// Why a cached `BuiltLir` record is not one: its cause kept, never `None` (rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuiltLirDecodeError {
+    /// The first 8 bytes are not [`BUILT_LIR_CACHE_MAGIC`].
+    BadMagic,
+    /// The kept LIR function refused to read (`blaze_lir::persist::read_to_func_in`).
+    Func(blaze_lir::persist::ReadError),
+    /// The framing after the function ended early, held an unknown tag, or left bytes over:
+    /// the reader stopped at byte `at` of `len`.
+    Framing { at: usize, len: usize },
+}
+
+impl fmt::Display for BuiltLirDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuiltLirDecodeError::BadMagic => write!(f, "not a cached BuiltLir record (its magic differs)"),
+            BuiltLirDecodeError::Func(error) => write!(f, "its function: {error}"),
+            BuiltLirDecodeError::Framing { at, len } => write!(f, "its framing stops at byte {at} of {len}"),
+        }
+    }
+}
+
 pub fn decode_built_lir(
     bytes: &[u8],
     alloc: SharedAlloc<'static>,
-) -> Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)> {
+) -> Result<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), BuiltLirDecodeError> {
     let mut r = ByteReader::new(bytes);
-    if r.take(8)? != BUILT_LIR_CACHE_MAGIC {
-        return None;
+    let framing = |r: &ByteReader<'_>| BuiltLirDecodeError::Framing { at: r.at, len: bytes.len() };
+    if r.take(8).ok_or(BuiltLirDecodeError::BadMagic)? != BUILT_LIR_CACHE_MAGIC {
+        return Err(BuiltLirDecodeError::BadMagic);
     }
-    let func_len = usize::try_from(r.u64()?).ok()?;
-    let func_bytes = r.take(func_len)?;
-    let func = blaze_lir::persist::read_to_func_in(func_bytes, alloc).ok()?;
+    let func_len = r.u64().and_then(|len| usize::try_from(len).ok()).ok_or_else(|| framing(&r))?;
+    let func_bytes = r.take(func_len).ok_or_else(|| framing(&r))?;
+    let func = blaze_lir::persist::read_to_func_in(func_bytes, alloc).map_err(BuiltLirDecodeError::Func)?;
+    decode_built_lir_rest(&mut r, func, alloc).ok_or_else(|| framing(&r))
+}
 
+/// [`decode_built_lir`] after the function: the framed tables, `None` where the framing breaks
+/// (the caller names the byte it stopped at).
+fn decode_built_lir_rest(
+    r: &mut ByteReader<'_>,
+    func: blaze_lir::Func<SharedAlloc<'static>>,
+    alloc: SharedAlloc<'static>,
+) -> Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)> {
     let funcs_len = r.len()?;
     let mut funcs: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::with_capacity_in(funcs_len, alloc);
     for _ in 0..funcs_len {
@@ -2029,7 +2055,6 @@ mod tests {
         assert_eq!(compute_loop_heat(fn_shallow.view(), alloc), LoopHeat { max_depth: 1, loop_blocks: 2 });
         assert_eq!(compute_loop_heat(fn_nested.view(), alloc), LoopHeat { max_depth: 2, loop_blocks: 4 });
     }
-
     #[test]
     fn emit_code_record_with_abi_narrows_leaf_clobbers_and_supports_hot_and_cold_tiers() {
         let alloc = blaze_own::testing::heap().alloc();
@@ -2091,7 +2116,7 @@ mod tests {
         assert_ne!(saved_cold_regs, 0, "leaf helper must have strictly narrower clobbers than C ABI (cold tier)");
         assert_ne!(saved_hot_regs, 0, "leaf helper must have strictly narrower clobbers than C ABI (hot tier)");
 
-        // 2. `ColdPreserveAll` succeeds on a cold leaf and exposes narrowed clobbers.
+        // 2. `ColdPreserveAll` emission succeeds on a cold zero-call leaf.
         let (preserve_bytes, _preserve_decl, preserve_clobbers) = emit_code_record_for_machine_with_abi(
             verified_cold,
             &names,
@@ -2156,7 +2181,7 @@ mod tests {
     }
 
     #[test]
-    fn built_lir_and_emitted_body_cache_codec_round_trip_and_corrupt_rejection() {
+    fn built_lir_cache_codec_round_trip_and_corrupt_rejection() {
         let shared = blaze_own::testing::heap().shared();
         let alloc = blaze_own::testing::heap().alloc();
         let func = build_single_loop_leaf(alloc).view().to_func_in(shared);
@@ -2213,10 +2238,19 @@ mod tests {
         assert_eq!(dec_declared[0].0, declared[0].0);
         assert_eq!(dec_declared[0].1.as_slice(), declared[0].1.as_slice());
 
-        // Rule 3: truncated or corrupted payloads must decode to `None`.
-        assert!(decode_built_lir(&encoded[..encoded.len() - 1], shared).is_none());
+        // Rule 3: truncated or corrupted payloads are refused with their cause named.
+        let short = encoded.len() - 1;
+        assert!(matches!(
+            decode_built_lir(&encoded[..short], shared),
+            Err(BuiltLirDecodeError::Framing { at, len }) if len == short && at <= short
+        ));
         let mut bad_magic = encoded.as_slice().to_vec();
         bad_magic[0] ^= 0xFF;
-        assert!(decode_built_lir(&bad_magic, shared).is_none());
+        assert!(matches!(decode_built_lir(&bad_magic, shared), Err(BuiltLirDecodeError::BadMagic)));
+        // The function's own refusal is kept: its record's first header byte flipped reads as
+        // `Func` (blaze-format's `open_as` refuses it), not as framing.
+        let mut bad_func = encoded.as_slice().to_vec();
+        bad_func[16] ^= 0xFF;
+        assert!(matches!(decode_built_lir(&bad_func, shared), Err(BuiltLirDecodeError::Func(_))));
     }
 }

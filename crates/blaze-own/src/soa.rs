@@ -559,7 +559,9 @@ pub struct Soa<C: Columns, A: Allocator> {
     _owns: PhantomData<C>,
 }
 
-#[cfg(all(target_pointer_width = "64", any(test, feature = "std")))]
+// Checked in this crate's test build (std's `Global` is the zero-sized allocator at hand), not
+// in what ships.
+#[cfg(all(test, target_pointer_width = "64"))]
 const _: () = {
     assert!(core::mem::size_of::<Soa<(u32, u64), std::alloc::Global>>() == 24);
     assert!(core::mem::size_of::<Option<Soa<(u32, u64), std::alloc::Global>>>() == 24);

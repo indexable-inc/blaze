@@ -35,7 +35,15 @@ use std::{
     fmt, io,
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
     path::PathBuf,
-    time::Duration,
+};
+
+use blaze_sys::{
+    Errno, Fd,
+    posix::{
+        proc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG},
+        signal::{self, SIGKILL},
+        types::pid_t,
+    },
 };
 
 use crate::{
@@ -208,7 +216,7 @@ impl fmt::Display for LinkError {
     }
 }
 
-impl std::error::Error for LinkError {}
+impl core::error::Error for LinkError {}
 
 /// Which bug a test plants in [`LinkedChild::kill_group`]: [`LinkPlant::None`] but in the
 /// test's control.
@@ -225,7 +233,7 @@ pub(crate) enum LinkPlant {
 /// unreaped, its group (or, without one, itself) is killed and reaped; where that reap fails
 /// it stays listed as abandoned ([`super::Waiter::Abandoned`]).
 pub struct LinkedChild {
-    pid: libc::pid_t,
+    pid: pid_t,
     program: PathBuf,
     own_group: bool,
     /// The clock of [`LinkedChild::wait_until`]'s deadline: zero at its start.
@@ -286,11 +294,12 @@ impl LinkedChild {
         match self.exited_by(deadline, clock)? {
             true => {
                 if self.own_group {
-                    // SAFETY: `self.pid` is unreaped, so its process group id (`self.pid`) cannot
-                    // be reused. Terminate any surviving helpers spawned inside the child's
-                    // process group before reaping the leader so helpers never outlive a finished
-                    // test or command.
-                    unsafe { libc::kill(-self.pid, libc::SIGKILL) };
+                    // `self.pid` is unreaped, so its process group id (`self.pid`) cannot be
+                    // reused. Terminate any surviving helpers spawned inside the child's process
+                    // group before reaping the leader so helpers never outlive a finished test
+                    // or command. A group with no member left is `ESRCH`, which is what was
+                    // asked; the result is not read, as before.
+                    _ = signal::kill(-self.pid, SIGKILL);
                 }
                 self.reap_now().map(Waited::Ended)
             }
@@ -314,17 +323,14 @@ impl LinkedChild {
             LinkPlant::None => -self.pid,
             LinkPlant::KillLeaderOnly => self.pid,
         };
-        // SAFETY: no pointers. The group's id is the leader's pid, which is unreaped (so no
-        // one else's) while this value lives (`reap_now` takes it); members it started keep
-        // the id the group's (POSIX: a group's id is not reused within the group's lifetime),
-        // and with no member left the kill finds none (ESRCH).
-        let sent = unsafe { libc::kill(target, libc::SIGKILL) };
-        if sent != 0 {
-            let os = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        // The group's id is the leader's pid, which is unreaped (so no one else's) while this
+        // value lives (`reap_now` takes it); members it started keep the id the group's (POSIX:
+        // a group's id is not reused within the group's lifetime), and with no member left the
+        // kill finds none (ESRCH).
+        match signal::kill(target, SIGKILL) {
             // No member left: what was asked holds.
-            if os != libc::ESRCH {
-                return Err(self.error(LinkOp::KillGroup, os));
-            }
+            Ok(()) | Err(Errno::Srch) => {}
+            Err(errno) => return Err(self.error(LinkOp::KillGroup, i32::from(errno.raw()))),
         }
         self.reap_now()
     }
@@ -354,26 +360,25 @@ impl LinkedChild {
             Ok(false) => {}
             Err(error) => return Err(self.error(LinkOp::Wait, os_of(&error))),
         }
-        let kq = self.watch.as_raw_fd();
+        use blaze_sys::posix::io::{Kevent, kevent};
+        let kq = Fd::new(self.watch.as_raw_fd());
         // wakes: the kernel, at the child's exit (`NOTE_EXIT` on the watch), or the deadline.
         let waited = crate::wait::until("a linked child's exit", clock, deadline.finite(), |left| {
-            let timeout = left.map(timespec);
-            let at = timeout.as_ref().map_or(std::ptr::null(), |it| it as *const libc::timespec);
-            // SAFETY: all zeros is a valid `kevent`; the call writes it.
-            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-            // SAFETY: the watch's kqueue; no changes; one event to write into a live local;
-            // `at` null or a live `timespec`.
-            let got = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, at) };
-            match got {
-                n if n > 0 => Ok(crate::wait::Once::Ready(())),
-                0 => Ok(crate::wait::Once::TimedOut),
-                _ => {
-                    let error = io::Error::last_os_error();
-                    match error.raw_os_error() {
-                        Some(libc::EINTR) => Ok(crate::wait::Once::Interrupted),
-                        _ => Err(error),
-                    }
-                }
+            let timeout = left.map(blaze_sys::Timespec::from_duration);
+            let mut event = [Kevent {
+                ident: 0,
+                filter: blaze_sys::posix::io::Filter(0),
+                flags: blaze_sys::posix::io::KeventFlags::NONE,
+                fflags: blaze_sys::posix::io::NoteFlags::NONE,
+                data: 0,
+                udata: 0,
+            }];
+            // The watch's kqueue; no changes; one event to write.
+            match kevent(kq, &[], &mut event, timeout) {
+                Ok(0) => Ok(crate::wait::Once::TimedOut),
+                Ok(_) => Ok(crate::wait::Once::Ready(())),
+                Err(Errno::Intr) => Ok(crate::wait::Once::Interrupted),
+                Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
             }
         });
         match waited {
@@ -386,7 +391,7 @@ impl LinkedChild {
     /// No wait for a child's exit by a deadline on this system.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn exited_by(&self, _deadline: Deadline, _clock: &impl Clock) -> Result<bool, LinkError> {
-        Err(self.error(LinkOp::Wait, libc::ENOSYS))
+        Err(self.error(LinkOp::Wait, i32::from(Errno::NoSys.raw())))
     }
 
     /// Reaps it, which has exited or was killed: how it ended. Takes the child: once reaped its
@@ -395,10 +400,10 @@ impl LinkedChild {
         let (status, _used) = super::reap(self.pid).map_err(|error| self.error(LinkOp::Reap, os_of(&error)))?;
         // Reaped: the drop below kills nothing.
         self.reaped = true;
-        if libc::WIFEXITED(status) {
-            Ok(Exit::Exited(libc::WEXITSTATUS(status)))
-        } else if libc::WIFSIGNALED(status) {
-            Ok(Exit::Signaled(libc::WTERMSIG(status)))
+        if WIFEXITED(status) {
+            Ok(Exit::Exited(WEXITSTATUS(status)))
+        } else if WIFSIGNALED(status) {
+            Ok(Exit::Signaled(WTERMSIG(status)))
         } else {
             // A reap without WUNTRACED reports only an exit or a signal's end.
             Err(self.error(LinkOp::Reap, 0))
@@ -414,9 +419,9 @@ impl Drop for LinkedChild {
             return;
         }
         let target = if self.own_group { -self.pid } else { self.pid };
-        // SAFETY: no pointers; the pid is unreaped (`reaped` is false), so it and its group
-        // are this process's child's.
-        unsafe { libc::kill(target, libc::SIGKILL) };
+        // The pid is unreaped (`reaped` is false), so it and its group are this process's
+        // child's. Drop cannot return the kill's error; the reap below says whether it ended.
+        _ = signal::kill(target, SIGKILL);
         if super::reap(self.pid).is_ok() {
             self.reaped = true;
         }
@@ -427,13 +432,11 @@ impl Drop for LinkedChild {
 
 /// `fd` copied to the lowest free descriptor at `lowest` or above, closed on exec.
 fn copy_past(fd: BorrowedFd<'_>, lowest: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: an open descriptor (borrowed for this call); the copy is a descriptor of its own.
-    let copied = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, lowest) };
-    if copied < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: as above, owned once from here.
-    Ok(unsafe { OwnedFd::from_raw_fd(copied) })
+    // An open descriptor (borrowed for this call); the copy is a descriptor of its own.
+    let copied = blaze_sys::posix::io::dup_at_least(Fd::new(fd.as_raw_fd()), lowest, true)
+        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    // SAFETY: `into_raw` hands over the call's new descriptor, owned once from here.
+    Ok(unsafe { OwnedFd::from_raw_fd(copied.into_raw()) })
 }
 
 /// A kqueue holding `EVFILT_PROC`/`NOTE_EXIT` of `pid`. A pid that has exited already (a
@@ -441,38 +444,26 @@ fn copy_past(fd: BorrowedFd<'_>, lowest: RawFd) -> io::Result<OwnedFd> {
 /// sees the exit by its first look (TO VERIFY BY A TEST: which of the two macOS does for a
 /// zombie; both are handled).
 #[cfg(target_os = "macos")]
-fn watch_exit(pid: libc::pid_t) -> io::Result<OwnedFd> {
-    // SAFETY: no arguments; returns a descriptor of its own or -1.
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call made it; owned once from here.
-    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+fn watch_exit(pid: pid_t) -> io::Result<OwnedFd> {
+    use blaze_sys::posix::io::{Filter, Kevent, KeventFlags, NoteFlags, kevent, kqueue};
+    let made = kqueue().map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    // SAFETY: `into_raw` hands over the new kqueue, owned once from here.
+    let kq = unsafe { OwnedFd::from_raw_fd(made.into_raw()) };
     crate::net::set_cloexec(kq.as_raw_fd())?;
-    // SAFETY: all zeros is a valid `kevent`; its fields are set below.
-    let mut change: libc::kevent = unsafe { std::mem::zeroed() };
-    change.ident = pid as libc::uintptr_t;
-    change.filter = libc::EVFILT_PROC;
-    change.flags = libc::EV_ADD | libc::EV_ONESHOT;
-    change.fflags = libc::NOTE_EXIT;
-    // SAFETY: the kqueue made above; one change read from a live local; no events asked.
-    let added = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
-    if added < 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error);
-        }
+    let change = Kevent {
+        ident: pid as usize,
+        filter: Filter::PROC,
+        flags: KeventFlags::ADD | KeventFlags::ONESHOT,
+        fflags: NoteFlags::EXIT,
+        data: 0,
+        udata: 0,
+    };
+    // The kqueue made above; one change; no events asked.
+    match kevent(Fd::new(kq.as_raw_fd()), &[change], &mut [], None) {
+        Ok(_) | Err(Errno::Srch) => {}
+        Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
     }
     Ok(kq)
-}
-
-#[cfg(target_os = "macos")]
-fn timespec(left: Duration) -> libc::timespec {
-    libc::timespec {
-        tv_sec: libc::time_t::try_from(left.as_secs()).unwrap_or(libc::time_t::MAX),
-        tv_nsec: libc::c_long::from(left.subsec_nanos() as i32),
-    }
 }
 
 fn os_of(error: &io::Error) -> i32 {

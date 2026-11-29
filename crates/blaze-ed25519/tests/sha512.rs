@@ -10,7 +10,9 @@ use blaze_ed25519::sha512::{self, IV, K, Sha512};
 use blaze_sim::Config;
 
 fn hex(text: &str) -> Vec<u8> {
-    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex")).collect()
+    let mut out = vec![0; text.len() / 2];
+    blaze_hex::decode_into(text.as_bytes(), &mut out).expect("hex");
+    out
 }
 
 const EMPTY: &str = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e";

@@ -34,7 +34,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled},
+    dce::{Item, NONE, dead, each, filled, for_each_use},
 };
 use crate::{
     Block, Flags, Func, Op, Ty, View,
@@ -667,23 +667,10 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     }
                 }
                 _ => {
-                    each(view, inst, |item| match item {
-                        Item::Value(v) => {
-                            let s = at_u32(&val_slot, to_idx(v));
-                            if s != NONE {
-                                set_at(&mut slot_escape, to_idx(s), SlotEscape::Escaped);
-                            }
-                        }
-                        Item::Edge(edge) => {
-                            if let Some((arg_start, arg_len)) = edge.args {
-                                for k in 0..arg_len {
-                                    let v = at_u32(view.extra, arg_start.saturating_add(k));
-                                    let s = at_u32(&val_slot, to_idx(v));
-                                    if s != NONE {
-                                        set_at(&mut slot_escape, to_idx(s), SlotEscape::Escaped);
-                                    }
-                                }
-                            }
+                    for_each_use(view, inst, |v| {
+                        let s = at_u32(&val_slot, to_idx(v));
+                        if s != NONE {
+                            set_at(&mut slot_escape, to_idx(s), SlotEscape::Escaped);
                         }
                     });
                 }
@@ -3915,21 +3902,9 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                 }
             }
             _ => {
-                each(&view, inst, |item| match item {
-                    Item::Value(v) => {
-                        if let Some(s) = resolve_slot_root_any(&view, v) {
-                            set_at(&mut slot_escaped, to_idx(s), true);
-                        }
-                    }
-                    Item::Edge(edge) => {
-                        if let Some((arg_start, arg_len)) = edge.args {
-                            for k in 0..arg_len {
-                                let v = at_u32(view.extra, arg_start.saturating_add(k));
-                                if let Some(s) = resolve_slot_root_any(&view, v) {
-                                    set_at(&mut slot_escaped, to_idx(s), true);
-                                }
-                            }
-                        }
+                for_each_use(&view, inst, |v| {
+                    if let Some(s) = resolve_slot_root_any(&view, v) {
+                        set_at(&mut slot_escaped, to_idx(s), true);
                     }
                 });
             }
@@ -4053,23 +4028,10 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
             }
             Op::SlotAddr | Op::SlotLive | Op::SlotDead => {}
             _ => {
-                each(&view, inst, |item| match item {
-                    Item::Value(v) => {
-                        let s = at_u32(&slot_addr_of, to_idx(v));
-                        if s != NONE {
-                            set_at(&mut ineligible, to_idx(s), true);
-                        }
-                    }
-                    Item::Edge(edge) => {
-                        if let Some((arg_start, arg_len)) = edge.args {
-                            for k in 0..arg_len {
-                                let v = at_u32(view.extra, arg_start.saturating_add(k));
-                                let s = at_u32(&slot_addr_of, to_idx(v));
-                                if s != NONE {
-                                    set_at(&mut ineligible, to_idx(s), true);
-                                }
-                            }
-                        }
+                for_each_use(&view, inst, |v| {
+                    let s = at_u32(&slot_addr_of, to_idx(v));
+                    if s != NONE {
+                        set_at(&mut ineligible, to_idx(s), true);
                     }
                 });
             }

@@ -22,7 +22,7 @@ use bstd::args::Args;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::entry::Status;
-use bstd::env::{Env, VarName};
+use bstd::env::Env;
 use bstd::fs::{Dir, Fs, ReadWrite};
 use bstd::host::Host;
 use bstd::out::Out;
@@ -32,7 +32,32 @@ use bstd::rng::Rng;
 use crate::CliError;
 use crate::clean::{SweepPlant, remove_other};
 use crate::store::plain_place::{Facts, PlaceError, STORE_DIR, STORE_ROOT, StoreAlloc, forms};
-use crate::store::{Home, StoreFailure, TRUSTED_BUILDER, boot_fact, nonce};
+use crate::store::{Home, StoreFailure, TRUSTED_BUILDER, nonce};
+
+/// Why gc.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A background gc not started, warned on stderr; the command's own work goes on.
+    BackgroundGcWarned,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::BackgroundGcWarned => "background-gc-warned: the background gc is not started and that is warned on stderr with its cause; the command's own answer does not depend on it, and a refused warning line has nowhere else to go",
+        }
+    }
+}
+
+/// `error`, warned on stderr (`said`: that line's write), handed to [`bstd::error::ignored`]
+/// with the write's own refusal: the background gc is skipped, by name.
+#[track_caller]
+fn warned<E>(error: E, said: Result<(), bstd::out::OutError>) {
+    bstd::error::ignored(error, Ignore::BackgroundGcWarned);
+    if let Err(unsaid) = said {
+        bstd::error::ignored(unsaid, Ignore::BackgroundGcWarned);
+    }
+}
 
 /// Environment variable configuring the store byte budget directly in bytes (`0` = unlimited).
 pub(crate) const ENV_MAX_BYTES: &str = "BLAZE_STORE_MAX_BYTES";
@@ -109,6 +134,9 @@ pub(crate) struct GcSummary {
     pub(crate) other_forms_bytes: u64,
     pub(crate) aux_files_removed: u32,
     pub(crate) aux_bytes_freed: u64,
+    /// Auxiliary entries kept unjudged because a list, stat, read or remove of them failed
+    /// (`AuxSummary::unread`), said on the error stream.
+    pub(crate) aux_unread: u32,
 }
 
 /// Parses `BLAZE_STORE_MAX_BYTES` and `BLAZE_STORE_MAX_GB` values cleanly at the CLI edge.
@@ -134,12 +162,10 @@ pub(crate) fn parse_budget_values(max_bytes: Option<&str>, max_gb: Option<&str>)
 
 /// Reads the store byte budget from `bstd::env::Env` at the CLI edge (rule 75).
 pub(crate) fn budget_from_env(env: Option<&Env>) -> Result<Option<u64>, CliError> {
-    let Some(env) = env else { return Ok(None) };
-    let read_var = |name: &'static str| -> Option<&str> {
-        let key = VarName::new(name).ok()?;
-        env.get(&key).ok().flatten()
-    };
-    parse_budget_values(read_var(ENV_MAX_BYTES), read_var(ENV_MAX_GB)).map_err(CliError::Gc)
+    if env.is_none() {
+        return Ok(None);
+    }
+    parse_budget_values(crate::env_var(env, ENV_MAX_BYTES)?, crate::env_var(env, ENV_MAX_GB)?).map_err(CliError::Gc)
 }
 
 /// Parses CLI arguments after `blaze gc`.
@@ -242,7 +268,8 @@ impl BgGc {
                     Ok(true) => {}
                     Ok(false) => return false,
                     Err(error) => {
-                        let _ = err.line(cx, format_args!("blaze: warning: failed to probe background gc lock: {error}"));
+                        let said = err.line(cx, format_args!("blaze: warning: failed to probe background gc lock: {error}"));
+                        warned(error, said);
                         return false;
                     }
                 }
@@ -256,7 +283,8 @@ impl BgGc {
                 };
                 let spec = bstd::procs::DetachedSpec { program: exe.as_str(), args: &BG_GC_ARGS, env, dir: home.as_str() };
                 if let Err(error) = spawner.start_detached(cx, &spec) {
-                    let _ = err.line(cx, format_args!("blaze: warning: failed to start detached background gc: {error}"));
+                    let said = err.line(cx, format_args!("blaze: warning: failed to start detached background gc: {error}"));
+                    warned(error, said);
                     return false;
                 }
                 true
@@ -302,7 +330,7 @@ pub(crate) fn run(
     if opts.max_store_bytes.is_none() {
         opts.max_store_bytes = budget_from_env(env)?;
     }
-    let home_str = env.and_then(|env| env.get(&VarName::new("HOME").ok()?).ok().flatten());
+    let home_str = crate::env_var(env, "HOME")?;
     let _summary = run_with(cx, fs, host, clock, rng, home_str, opts, out, err, heap)?;
     Ok(Status::OK)
 }
@@ -366,7 +394,7 @@ pub(crate) fn run_with(
     let store_path = Path::new(STORE_DIR)?;
     let store_exists = home.dir().stat(cx, &store_path).map_err(|error| CliError::Store(StoreFailure::Look { folder: STORE_DIR, error }))?.is_some();
 
-    let boot = host.boot().ok().map(|b| boot_fact(&b));
+    let boot = crate::store::boot_or_said(cx, host, err)?;
     let facts = Facts { boot, nonce: nonce(rng) };
 
     if opts.dry_run {
@@ -490,6 +518,7 @@ pub(crate) fn run_with(
     let aux = sweep_aux_for_budget(cx, home.dir(), now_ns, summary.cap_bytes, &probe, false, AuxSweepPlant::None);
     summary.aux_files_removed = aux.files;
     summary.aux_bytes_freed = aux.bytes;
+    summary.aux_unread = aux.unread;
 
     if !opts.background {
         let active_freed = summary.bytes_before.saturating_sub(summary.bytes_after);
@@ -528,7 +557,15 @@ pub(crate) fn run_with(
             )?;
         }
     }
-    let _ = err;
+    if summary.aux_unread > 0 {
+        err.line(
+            cx,
+            format_args!(
+                "blaze gc: {} run/temp/cache entr(ies) could not be listed, statted, read or removed, and were kept unjudged",
+                summary.aux_unread,
+            ),
+        )?;
+    }
     Ok(summary)
 }
 
@@ -617,6 +654,7 @@ fn run_dry(
     let aux = sweep_aux_for_budget(cx, home.dir(), now_ns, summary.cap_bytes, &probe, true, AuxSweepPlant::None);
     summary.aux_files_removed = aux.files;
     summary.aux_bytes_freed = aux.bytes;
+    summary.aux_unread = aux.unread;
     if aux.files > 0 {
         out.line(
             cx,
@@ -625,6 +663,12 @@ fn run_dry(
                 aux.files,
                 blaze_report::ui::fmt_bytes(aux.bytes),
             ),
+        )?;
+    }
+    if aux.unread > 0 {
+        out.line(
+            cx,
+            format_args!("blaze gc (dry-run): {} run/temp/cache entr(ies) could not be listed, statted or read, and would be kept unjudged", aux.unread),
         )?;
     }
 
@@ -822,6 +866,17 @@ pub(crate) enum AuxSweepPlant {
 pub(crate) struct AuxSummary {
     pub(crate) files: u32,
     pub(crate) bytes: u64,
+    /// Entries the sweep could not list, stat, read or remove: kept, never judged as old or
+    /// dead from a failed read, and counted so the run says so (`blaze gc`'s output) instead of
+    /// passing over them quietly (rule 3).
+    pub(crate) unread: u32,
+}
+
+impl AuxSummary {
+    /// One entry the sweep could not list, stat, read or remove (see `unread`).
+    fn unread_one(&mut self) {
+        self.unread = self.unread.saturating_add(1);
+    }
 }
 
 /// Pure parser for `pid=<u32>` inside a run's `.meta` file (`viewer/pump.rs` format).
@@ -852,7 +907,7 @@ pub(crate) fn parse_native_work_pid(name: &str) -> Option<u32> {
     let stem = name.strip_suffix(".lock").unwrap_or(name);
     if let Some(prefix) = stem.get(..64)
         && stem.as_bytes().get(64) == Some(&b'-')
-        && parse_hex_32(prefix).is_some()
+        && blaze_hex::decode_lower_array::<32>(prefix.as_bytes()).is_ok()
         && let Some(rest) = stem.get(65..)
         && let Some((pid_str, seq_str)) = rest.split_once('-')
         && seq_str.parse::<u64>().is_ok()
@@ -975,13 +1030,32 @@ impl AuxSweepCtx {
     }
 
     fn remove_file(&mut self, cx: &Cx, blaze_dir: &Dir<ReadWrite>, path: &Path, len: u64) {
-        use bstd::fs::Durable;
+        self.remove_by(len, || blaze_dir.remove(cx, path, bstd::fs::Durable::No).is_ok());
+    }
+
+    /// One removal of `len` bytes by `remove` (whether it removed), charged to the op budget:
+    /// counted as freed, or as unread when it failed. A dry run removes nothing and counts it.
+    fn remove_by(&mut self, len: u64, remove: impl FnOnce() -> bool) {
         if !take_op(&mut self.ops_budget) {
             return;
         }
-        if self.dry_run || blaze_dir.remove(cx, path, Durable::No).is_ok() {
+        if self.dry_run || remove() {
             self.summary.files = self.summary.files.saturating_add(1);
             self.summary.bytes = self.summary.bytes.saturating_add(len);
+        } else {
+            self.summary.unread_one();
+        }
+    }
+
+    /// `path`'s modified stamp; `None` when it is gone or its stat failed, the failure counted
+    /// (`AuxSummary::unread`): the caller keeps the entry, never judging it old from a failed read.
+    fn modified_ns(&mut self, cx: &Cx, blaze_dir: &Dir<ReadWrite>, path: &Path) -> Option<u64> {
+        match blaze_dir.stat(cx, path) {
+            Ok(stat) => stat.map(|stat| stat.stamp.modified_ns),
+            Err(_) => {
+                self.summary.unread_one();
+                None
+            }
         }
     }
 
@@ -989,6 +1063,7 @@ impl AuxSweepCtx {
         let gone = remove_tree_budgeted(cx, blaze_dir, path, self.dry_run, &mut self.ops_budget);
         self.summary.files = self.summary.files.saturating_add(gone.files);
         self.summary.bytes = self.summary.bytes.saturating_add(gone.bytes);
+        self.summary.unread = self.summary.unread.saturating_add(gone.unread);
         gone
     }
 }
@@ -1011,10 +1086,14 @@ fn remove_tree_budgeted(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, dry_run: b
     stack.push((bstd::mem::format_in!(frame, "{}", start.as_str()), false, 0));
     while let Some((dir_str, expanded, depth)) = stack.pop() {
         let Ok(dir_path) = Path::new(dir_str.as_str()) else {
+            summary.unread_one();
             continue;
         };
         if expanded {
             if !dry_run {
+                // Harmless: a folder still holding entries (the op budget ran out, or one was
+                // not removed, already counted in `unread`) stays for the next gc; its
+                // children were each counted, so nothing is passed over unsaid.
                 let _ = root.remove_dir(cx, &dir_path, Durable::No);
             }
             continue;
@@ -1023,14 +1102,21 @@ fn remove_tree_budgeted(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, dry_run: b
             continue;
         }
         stack.push((dir_str, true, depth));
-        let Ok(Some(entries)) = root.entries(cx, &dir_path) else {
-            continue;
+        let entries = match root.entries(cx, &dir_path) {
+            Ok(Some(entries)) => entries,
+            // Gone since it was listed: nothing of it to remove.
+            Ok(None) => continue,
+            Err(_) => {
+                summary.unread_one();
+                continue;
+            }
         };
         for i in 0..entries.len() {
             if *ops_budget == 0 {
                 break;
             }
             let Ok(child) = entries.path(i) else {
+                summary.unread_one();
                 continue;
             };
             match entries.kind(i) {
@@ -1047,6 +1133,8 @@ fn remove_tree_budgeted(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, dry_run: b
                     if dry_run || root.remove(cx, &child, Durable::No).is_ok() {
                         summary.files = summary.files.saturating_add(1);
                         summary.bytes = summary.bytes.saturating_add(len);
+                    } else {
+                        summary.unread_one();
                     }
                 }
                 EntryKind::Gone => {}
@@ -1256,121 +1344,291 @@ fn sweep_aux_inner(
     ctx.summary
 }
 
+/// The `v2/runs/` sweep over the real folder: the thin driver of [`sweep_runs_in`], its whole
+/// decision core (rule 14; the DST `gc::tests::runs_dst` drives the same core over a model home).
 fn sweep_runs(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe, ctx: &mut AuxSweepCtx) {
-    use bstd::fs::EntryKind;
+    let viewer_active = viewer_lock_is_held(cx, blaze_dir);
+    let folder = RunsOnDisk { cx, blaze_dir, meta_buf: core::cell::RefCell::new(bstd::mem::Bytes::new_in(cx.frame(), "gc run meta read")) };
+    sweep_runs_in(cx.frame(), &folder, probe, viewer_active, ctx, blaze_own::planted::NoPlant);
+}
+
+/// What one read of a `v2/runs/` entry answered, as the sweep's core takes it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Seen<T> {
+    Got(T),
+    /// Not there (removed since it was listed): nothing of it to judge.
+    Gone,
+    /// The read failed: the entry is kept and counted (`AuxSummary::unread`), never judged from
+    /// a default (rule 3).
+    Failed,
+}
+
+impl<T> Seen<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> Seen<U> {
+        match self {
+            Seen::Got(value) => Seen::Got(f(value)),
+            Seen::Gone => Seen::Gone,
+            Seen::Failed => Seen::Failed,
+        }
+    }
+}
+
+/// A `v2/runs/` file's stat as the sweep's core reads it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Stamp {
+    pub(crate) modified_ns: u64,
+    pub(crate) len: u64,
+}
+
+/// One file of the `v2/runs/` listing.
+pub(crate) struct RunsFile<'f> {
+    pub(crate) name: bstd::mem::String<&'f bstd::mem::Frame>,
+    pub(crate) len: u64,
+}
+
+/// What the `v2/runs/` sweep asks of its folder, by leaf name: the seam its core
+/// ([`sweep_runs_in`]) is written over, the real folder ([`RunsOnDisk`]) one side and the DST's
+/// model home the other.
+pub(crate) trait RunsFolder {
+    /// The folder's files; `Gone` when the folder is not there.
+    fn files<'f>(&self, frame: &'f bstd::mem::Frame) -> Seen<blaze_own::Vec<RunsFile<'f>, &'f bstd::mem::Frame>>;
+    fn stamp(&self, name: &str) -> Seen<Stamp>;
+    /// The `pid=` line of the `.meta` `name` (`None`: it has none).
+    fn read_pid(&self, name: &str) -> Seen<Option<u32>>;
+    /// Removes the file `name`; whether it was removed.
+    fn remove(&self, name: &str) -> bool;
+}
+
+/// `<HOME>/.blaze/v2/runs/` on the file system.
+struct RunsOnDisk<'a> {
+    cx: &'a Cx,
+    blaze_dir: &'a Dir<ReadWrite>,
+    meta_buf: core::cell::RefCell<bstd::mem::Bytes<'a>>,
+}
+
+impl RunsOnDisk<'_> {
+    fn path(&self, name: &str) -> Option<Path> {
+        let rel = bstd::mem::format_in!(self.cx.frame(), "{RUNS_DIR}/{name}");
+        Path::new(rel.as_str()).ok()
+    }
+}
+
+impl RunsFolder for RunsOnDisk<'_> {
+    fn files<'f>(&self, frame: &'f bstd::mem::Frame) -> Seen<blaze_own::Vec<RunsFile<'f>, &'f bstd::mem::Frame>> {
+        use bstd::fs::EntryKind;
+        let Ok(root) = Path::new(RUNS_DIR) else { return Seen::Failed };
+        let entries = match self.blaze_dir.entries(self.cx, &root) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => return Seen::Gone,
+            Err(_) => return Seen::Failed,
+        };
+        let mut files = blaze_own::Vec::new_in(frame);
+        for i in 0..entries.len() {
+            if entries.kind(i) == EntryKind::File {
+                files.push(RunsFile { name: bstd::mem::format_in!(frame, "{}", entries.name(i)), len: entries.len_of(i) });
+            }
+        }
+        Seen::Got(files)
+    }
+
+    fn stamp(&self, name: &str) -> Seen<Stamp> {
+        let Some(path) = self.path(name) else { return Seen::Failed };
+        match self.blaze_dir.stat(self.cx, &path) {
+            Ok(Some(stat)) => Seen::Got(Stamp { modified_ns: stat.stamp.modified_ns, len: stat.len }),
+            Ok(None) => Seen::Gone,
+            Err(_) => Seen::Failed,
+        }
+    }
+
+    fn read_pid(&self, name: &str) -> Seen<Option<u32>> {
+        let Some(path) = self.path(name) else { return Seen::Failed };
+        let mut buf = self.meta_buf.borrow_mut();
+        buf.clear();
+        match self.blaze_dir.read_all(self.cx, &path, &mut buf) {
+            Ok(_) => Seen::Got(parse_meta_pid(buf.as_slice())),
+            Err(_) => Seen::Failed,
+        }
+    }
+
+    fn remove(&self, name: &str) -> bool {
+        self.path(name).is_some_and(|path| self.blaze_dir.remove(self.cx, &path, bstd::fs::Durable::No).is_ok())
+    }
+}
+
+/// The bugs the `v2/runs/` DST plants in [`sweep_runs_in`] (blaze_own::planted, D165), each
+/// one line of the core restored to what it was before c9159d8762 or broken by hand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RunsPlant {
+    None,
+    /// [`runs_stamp`]: a failed stat is judged as modified at 0 (the old `map_or(0, ..)`), so the
+    /// entry looks ancient.
+    FailedStatIsEpoch,
+    /// [`runs_should_sweep`]: an owner that is not known alive (no `pid=`, an unknown probe) is
+    /// judged dead.
+    UnknownOwnerIsDead,
+    /// [`runs_unread`]: an entry kept for a failed read is not counted.
+    UnreadNotCounted,
+}
+
+impl blaze_own::planted::Plants for RunsPlant {}
+
+/// One entry kept for a failed read, counted.
+fn runs_unread(ctx: &mut AuxSweepCtx, plant: impl blaze_own::planted::Planted<RunsPlant>) {
+    if !plant.has(RunsPlant::UnreadNotCounted) {
+        ctx.summary.unread_one();
+    }
+}
+
+/// The modified stamp an entry is judged by; `None` when it is gone or its stat failed (counted).
+fn runs_stamp(ctx: &mut AuxSweepCtx, seen: Seen<u64>, plant: impl blaze_own::planted::Planted<RunsPlant>) -> Option<u64> {
+    match seen {
+        Seen::Got(modified_ns) => Some(modified_ns),
+        Seen::Gone => None,
+        Seen::Failed if plant.has(RunsPlant::FailedStatIsEpoch) => Some(0),
+        Seen::Failed => {
+            runs_unread(ctx, plant);
+            None
+        }
+    }
+}
+
+fn runs_should_sweep(pid_state: Option<PidState>, viewer_active: bool, mtime_ns: u64, ctx: &AuxSweepCtx, plant: impl blaze_own::planted::Planted<RunsPlant>) -> bool {
+    let pid_state = if plant.has(RunsPlant::UnknownOwnerIsDead) && pid_state != Some(PidState::Alive) { Some(PidState::Dead) } else { pid_state };
+    should_sweep_run(pid_state, viewer_active, mtime_ns, ctx.now_ns, ctx.plant)
+}
+
+/// The `v2/runs/` sweep's decision core over `folder` (rule 14): sweeps dead or orphaned
+/// `.telem`/`.meta` pairs and orphaned `.meta`s by [`should_sweep_run`], and keeps the newest
+/// [`BUILDS_KEEP_MOST`] `.build.json` summaries within [`AUX_EXPIRY_NS`] (a live run's never
+/// judged). An entry a list, stat or read of which fails is kept and counted
+/// (`AuxSummary::unread`), never judged old (a stamp of 0) or unowned from the failure; the
+/// reads of one entry stop at its first failure, so each failure is counted once.
+fn sweep_runs_in(
+    frame: &bstd::mem::Frame,
+    folder: &impl RunsFolder,
+    probe: &impl PidProbe,
+    viewer_active: bool,
+    ctx: &mut AuxSweepCtx,
+    plant: impl blaze_own::planted::Planted<RunsPlant>,
+) {
     if ctx.exhausted() {
         return;
     }
-    let Ok(runs_root) = Path::new(RUNS_DIR) else {
-        return;
+    let files = match folder.files(frame) {
+        Seen::Got(files) => files,
+        Seen::Gone => return,
+        Seen::Failed => {
+            runs_unread(ctx, plant);
+            return;
+        }
     };
-    let Ok(Some(entries)) = blaze_dir.entries(cx, &runs_root) else {
-        return;
-    };
-    let viewer_active = viewer_lock_is_held(cx, blaze_dir);
-    let frame = cx.frame();
-    let mut builds: blaze_own::Vec<(u64, Path, u64), &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
-    let mut alive_stems: blaze_own::Vec<bstd::mem::String<&bstd::mem::Frame>, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
-    let mut telem_stems: blaze_own::Vec<bstd::mem::String<&bstd::mem::Frame>, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
-    let limit = entries.len().min(AUX_SWEEP_MOST.min(ctx.limits.max_visits));
-    let mut meta_buf = bstd::mem::Bytes::new_in(frame, "gc run meta read");
+    let limit = files.len().min(AUX_SWEEP_MOST.min(ctx.limits.max_visits));
+    let files = &files[..limit];
+    let mut builds: blaze_own::Vec<(u64, &str, u64), &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    let mut alive_stems: blaze_own::Vec<&str, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    let mut telem_stems: blaze_own::Vec<&str, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
 
     // Pass 1: sweep dead/orphaned `.telem` + `.meta` pairs and record alive stems.
-    for i in 0..limit {
+    for file in files {
         if ctx.exhausted() {
             return;
         }
-        if entries.kind(i) != EntryKind::File {
-            continue;
-        }
-        let name = entries.name(i);
+        let name = file.name.as_str();
         if name == blaze_launch::telemetry::VIEWER_LOCK_LEAF || name.ends_with(".bstd-new") {
             continue;
         }
         let Some(stem) = name.strip_suffix(".telem") else {
             continue;
         };
-        telem_stems.push(bstd::mem::format_in!(frame, "{stem}"));
-        let Ok(telem_path) = entries.path(i) else {
+        telem_stems.push(stem);
+        // A ring whose stamp or `.meta` cannot be read is kept and counted: a failed read is
+        // never taken as an old stamp (0) or an unknown owner, which would sweep a live run's ring.
+        let Some(telem_mtime) = runs_stamp(ctx, folder.stamp(name).map(|stamp| stamp.modified_ns), plant) else {
             continue;
         };
-        let telem_len = entries.len_of(i);
-        let telem_mtime = blaze_dir.stat(cx, &telem_path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
-        let meta_rel_str = bstd::mem::format_in!(frame, "{RUNS_DIR}/{stem}.meta");
-        let meta_path = Path::new(meta_rel_str.as_str()).ok();
-        let (meta_stat, pid_state) = match meta_path.as_ref() {
-            Some(mp) => {
-                let st = blaze_dir.stat(cx, mp).ok().flatten();
-                let pid = if st.as_ref().is_some_and(|s| s.len <= META_READ_MOST) {
-                    meta_buf.clear();
-                    blaze_dir.read_all(cx, mp, &mut meta_buf).ok().and_then(|_| parse_meta_pid(meta_buf.as_slice()))
-                } else {
-                    None
-                };
-                (st, pid.map(|p| probe.probe(p)))
+        let meta_name = bstd::mem::format_in!(frame, "{stem}.meta");
+        let meta = match folder.stamp(meta_name.as_str()) {
+            Seen::Got(stamp) => Some(stamp),
+            Seen::Gone => None,
+            Seen::Failed => {
+                runs_unread(ctx, plant);
+                continue;
             }
-            None => (None, None),
         };
-        let mtime_ns = meta_stat.as_ref().map_or(telem_mtime, |s| telem_mtime.max(s.stamp.modified_ns));
-        if should_sweep_run(pid_state, viewer_active, mtime_ns, ctx.now_ns, ctx.plant) {
-            ctx.remove_file(cx, blaze_dir, &telem_path, telem_len);
-            if let (Some(mp), Some(st)) = (meta_path.as_ref(), meta_stat) {
-                ctx.remove_file(cx, blaze_dir, mp, st.len);
+        let (meta, pid) = match meta {
+            Some(stamp) if stamp.len <= META_READ_MOST => match folder.read_pid(meta_name.as_str()) {
+                Seen::Got(pid) => (Some(stamp), pid),
+                // Gone between its stat and its read: the ring alone is judged.
+                Seen::Gone => (None, None),
+                Seen::Failed => {
+                    runs_unread(ctx, plant);
+                    continue;
+                }
+            },
+            // Larger than a `.meta` is written: its owner is not known, by its size, not a failure.
+            meta => (meta, None),
+        };
+        let pid_state = pid.map(|p| probe.probe(p));
+        let mtime_ns = meta.map_or(telem_mtime, |stamp| telem_mtime.max(stamp.modified_ns));
+        if runs_should_sweep(pid_state, viewer_active, mtime_ns, ctx, plant) {
+            ctx.remove_by(file.len, || folder.remove(name));
+            if let Some(stamp) = meta {
+                ctx.remove_by(stamp.len, || folder.remove(meta_name.as_str()));
             }
         } else if pid_state == Some(PidState::Alive) {
-            alive_stems.push(bstd::mem::format_in!(frame, "{stem}"));
+            alive_stems.push(stem);
         }
     }
 
     // Pass 2: sweep orphaned `.meta` (no sibling `.telem`) and collect `.build.json` summaries.
-    for i in 0..limit {
+    for file in files {
         if ctx.exhausted() {
             return;
         }
-        if entries.kind(i) != EntryKind::File {
-            continue;
-        }
-        let name = entries.name(i);
+        let name = file.name.as_str();
         if let Some(stem) = name.strip_suffix(".meta") {
-            if telem_stems.iter().any(|s| s.as_str() == stem) {
+            if telem_stems.iter().any(|s| *s == stem) {
                 continue;
             }
-            let Ok(meta_path) = entries.path(i) else {
+            let Some(mtime_ns) = runs_stamp(ctx, folder.stamp(name).map(|stamp| stamp.modified_ns), plant) else {
                 continue;
             };
-            let meta_len = entries.len_of(i);
-            let mtime_ns = blaze_dir.stat(cx, &meta_path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
-            let pid_state = if meta_len <= META_READ_MOST {
-                meta_buf.clear();
-                blaze_dir.read_all(cx, &meta_path, &mut meta_buf).ok().and_then(|_| parse_meta_pid(meta_buf.as_slice())).map(|p| probe.probe(p))
+            let pid = if file.len <= META_READ_MOST {
+                match folder.read_pid(name) {
+                    Seen::Got(pid) => pid,
+                    Seen::Gone => continue,
+                    Seen::Failed => {
+                        runs_unread(ctx, plant);
+                        continue;
+                    }
+                }
             } else {
                 None
             };
-            if should_sweep_run(pid_state, viewer_active, mtime_ns, ctx.now_ns, ctx.plant) {
-                ctx.remove_file(cx, blaze_dir, &meta_path, meta_len);
+            let pid_state = pid.map(|p| probe.probe(p));
+            if runs_should_sweep(pid_state, viewer_active, mtime_ns, ctx, plant) {
+                ctx.remove_by(file.len, || folder.remove(name));
             }
         } else if let Some(stem) = name.strip_suffix(".build.json") {
-            if alive_stems.iter().any(|s| s.as_str() == stem) {
+            if alive_stems.iter().any(|s| *s == stem) {
                 continue;
             }
-            let Ok(path) = entries.path(i) else {
+            let Some(mtime_ns) = runs_stamp(ctx, folder.stamp(name).map(|stamp| stamp.modified_ns), plant) else {
                 continue;
             };
-            let len = entries.len_of(i);
-            let mtime_ns = blaze_dir.stat(cx, &path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
-            builds.push((mtime_ns, path, len));
+            builds.push((mtime_ns, name, file.len));
         }
     }
 
     // Keep at most the newest `BUILDS_KEEP_MOST` `.build.json` summaries within `AUX_EXPIRY_NS`.
     builds.sort_by(|a, b| b.0.cmp(&a.0));
-    for (idx, (mtime_ns, path, len)) in builds.iter().enumerate() {
+    for (idx, &(mtime_ns, name, len)) in builds.iter().enumerate() {
         if ctx.exhausted() {
             break;
         }
-        let expired = ctx.now_ns.saturating_sub(*mtime_ns) >= AUX_EXPIRY_NS;
+        let expired = ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS;
         if idx >= BUILDS_KEEP_MOST || expired {
-            ctx.remove_file(cx, blaze_dir, path, *len);
+            ctx.remove_by(len, || folder.remove(name));
         }
     }
 }
@@ -1397,7 +1655,9 @@ fn sweep_test_tmp(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe, ct
         let Ok(path) = entries.path(i) else {
             continue;
         };
-        let mtime_ns = blaze_dir.stat(cx, &path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
+        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+            continue;
+        };
         let pid_state = parse_pid_prefix(entries.name(i)).map(|p| probe.probe(p));
         if should_sweep_run(pid_state, false, mtime_ns, ctx.now_ns, ctx.plant) {
             let _ = ctx.remove_tree(cx, blaze_dir, &path);
@@ -1442,7 +1702,9 @@ fn sweep_scratch_tmp(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
         let stale = if dead {
             true
         } else {
-            let mtime_ns = blaze_dir.stat(cx, &path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
+            let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+                continue;
+            };
             ctx.now_ns.saturating_sub(mtime_ns) >= SCRATCH_STALE_NS
         };
         if !stale {
@@ -1521,7 +1783,9 @@ fn sweep_run_records(cx: &Cx, blaze_dir: &Dir<ReadWrite>, ctx: &mut AuxSweepCtx)
             continue;
         };
         let len = entries.len_of(i);
-        let mtime_ns = blaze_dir.stat(cx, &path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
+        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+            continue;
+        };
         if ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS {
             ctx.remove_file(cx, blaze_dir, &path, len);
         } else if cap_bytes > 0 {
@@ -1600,7 +1864,9 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                     let Ok(item_path) = items.path(i) else {
                         continue;
                     };
-                    let mtime_ns = blaze_dir.stat(cx, &item_path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
+                    let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &item_path) else {
+                        continue;
+                    };
                     let pid = items.name(i).parse::<u32>().ok().filter(|p| *p > 0);
                     let pid_state = pid.map(|p| probe.probe(p));
                     if should_sweep_run(pid_state, false, mtime_ns, ctx.now_ns, ctx.plant) {
@@ -1620,7 +1886,9 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                     let Ok(item_path) = items.path(i) else {
                         continue;
                     };
-                    let mtime_ns = blaze_dir.stat(cx, &item_path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
+                    let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &item_path) else {
+                        continue;
+                    };
                     if ctx.now_ns.saturating_sub(mtime_ns) < CACHE_EXPIRY_NS {
                         continue;
                     }
@@ -1654,7 +1922,10 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                     let mtime_ns = if dead_pid {
                         0
                     } else {
-                        blaze_dir.stat(cx, &item_path).ok().flatten().map_or(0, |s| s.stamp.modified_ns)
+                        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &item_path) else {
+                            continue;
+                        };
+                        mtime_ns
                     };
                     let remove_now = dead_pid || ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS;
                     match items.kind(i) {
@@ -1730,7 +2001,9 @@ fn sweep_expired_dirs_shared_cap(
             let Ok(path) = entries.path(i) else {
                 continue;
             };
-            let mtime_ns = blaze_dir.stat(cx, &path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
+            let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+                continue;
+            };
             let expired = ctx.now_ns.saturating_sub(mtime_ns) >= expiry_ns;
             match entries.kind(i) {
                 EntryKind::Dir => {
@@ -1757,28 +2030,6 @@ fn sweep_expired_dirs_shared_cap(
         }
     }
     evict_aux_lru(cx, blaze_dir, &mut kept, total_bytes, cap_bytes, ctx);
-}
-
-/// Pure parser for a 64-lowercase-hex digest filename (`[u8; 32]`).
-pub(crate) fn parse_hex_32(name: &str) -> Option<[u8; 32]> {
-    let bytes = name.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let nibble = |b: u8| -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        }
-    };
-    let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let hi = nibble(*pair.first()?)?;
-        let lo = nibble(*pair.get(1)?)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
 }
 
 /// Sweeps superseded loose 64-hex pack/manifest files under `v2/toolchain/` that are NOT
@@ -1813,17 +2064,27 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
     let Ok(manifest_path) = Path::new(manifest_rel.as_str()) else {
         return;
     };
-    let Some(st) = blaze_dir.stat(cx, &manifest_path).ok().flatten() else {
-        return;
+    // Every early return below sweeps no pack (the safe side); one that is a failed read or a
+    // refused manifest is counted (`AuxSummary::unread`) so the run says it was not judged.
+    let st = match blaze_dir.stat(cx, &manifest_path) {
+        Ok(Some(st)) => st,
+        Ok(None) => return,
+        Err(_) => {
+            ctx.summary.unread_one();
+            return;
+        }
     };
     if st.len > TOOLCHAIN_MANIFEST_MOST {
+        ctx.summary.unread_one();
         return;
     }
     let mut buf = bstd::mem::Bytes::new_in(frame, "gc toolchain manifest read");
     if blaze_dir.read_all(cx, &manifest_path, &mut buf).is_err() {
+        ctx.summary.unread_one();
         return;
     }
     let Ok(view) = blaze_toolchain::ToolchainView::open(buf.as_slice(), pinned) else {
+        ctx.summary.unread_one();
         return;
     };
     let mut keep: blaze_own::Vec<[u8; 32], &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
@@ -1856,7 +2117,8 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
         if entries.kind(i) != EntryKind::File {
             continue;
         }
-        let Some(digest) = parse_hex_32(entries.name(i)) else {
+        // A 64-lowercase-hex digest file name.
+        let Ok(digest) = blaze_hex::decode_lower_array::<32>(entries.name(i).as_bytes()) else {
             continue;
         };
         if keep.binary_search(&digest).is_ok() {
@@ -1865,7 +2127,9 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
         let Ok(path) = entries.path(i) else {
             continue;
         };
-        let mtime_ns = blaze_dir.stat(cx, &path).ok().flatten().map_or(0, |s| s.stamp.modified_ns);
+        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+            continue;
+        };
         if ctx.now_ns.saturating_sub(mtime_ns) < CACHE_EXPIRY_NS {
             continue;
         }

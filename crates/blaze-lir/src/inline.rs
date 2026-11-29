@@ -12,7 +12,7 @@
 //!   and remapping `DataRec` relocations and source positions.
 
 use alloc::vec::Vec;
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;

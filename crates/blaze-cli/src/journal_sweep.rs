@@ -73,6 +73,7 @@
 //! Nothing of the journal (IDs, UUIDs, places) enters a record key or a task row: the places
 //! are the pointer's own sweep state, read only here.
 
+use core::cell::Cell;
 use core::cmp::Ordering;
 use core::fmt;
 use core::time::Duration;
@@ -180,6 +181,8 @@ pub(crate) struct SweepCounts {
     /// What the follow's batched looks did and the follow's wall time (sweep.rs, "batched
     /// looks"); `None` before a follow.
     pub(crate) looks: Option<SweepLooks>,
+    /// The linked worktree's external git check: forced git rows, and its failed looks.
+    pub(crate) git: GitCheck,
 }
 
 /// The follow's batched looks for the `sweep:` line: the paths asked, the batches, folders
@@ -389,6 +392,14 @@ impl fmt::Display for SweepCounts {
         if let Some(looks) = &self.looks {
             write!(f, "; {looks}")?;
         }
+        if self.git.forced || self.git.errors > 0 {
+            write!(
+                f,
+                "; external git: the git script rows {}followed, {} look(s) at its metadata failed and answered \"changed\"",
+                if self.git.forced { "" } else { "not " },
+                self.git.errors
+            )?;
+        }
         match &self.status {
             Some(status) => write!(f, "\nsweep: {status}"),
             None => Ok(()),
@@ -476,13 +487,27 @@ pub(crate) struct Taken<'f> {
     helper_place: Option<[u8; HELPER_PLACE]>,
     /// What the helper said, for the `sweep:` line.
     pub(crate) helper: Option<HelperRow>,
-    /// True for a linked git worktree when `.git` is a file pointing to an external gitdir whose
-    /// `HEAD`/ref/index state changed since the stored timestamp (or could not be verified),
-    /// forcing `ScriptGit` / `.git` script rows to be followed even when checkout changes are empty.
-    force_git_asks: bool,
+    /// For a linked git worktree whose `.git` is a file pointing to an external gitdir: `forced`
+    /// when its `HEAD`/ref/index state changed since the stored timestamp (or could not be
+    /// verified, each failed look counted), so `ScriptGit` / `.git` script rows are followed
+    /// even when checkout changes are empty.
+    git: GitCheck,
     /// True when this request deliberately skipped journal replay for a direct batched sweep
     /// (`Taken::refused_without_replay`), so small checkouts do not force eager `Store::map_all`.
     direct_sweep: bool,
+}
+
+/// The linked worktree's external git metadata check ([`worktree_git_needs_check`]), for the
+/// `sweep:` line: whether it forced the git script rows to be followed, and its looks that
+/// failed (an I/O error answers "changed", the conservative answer, and is counted here).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct GitCheck {
+    pub(crate) forced: bool,
+    pub(crate) errors: u32,
+}
+
+impl GitCheck {
+    pub(crate) const NONE: GitCheck = GitCheck { forced: false, errors: 0 };
 }
 
 /// Bytes of a helper's place kept beside the checkout unit's (blaze-watch since.rs
@@ -814,7 +839,7 @@ impl<'t> Taken<'t> {
         let blazes_ignored = blazes_folder_ignores_all(cx, root, frame)?;
         let target_tagged = sweep::cargo_target_tagged(cx, root, frame)?;
         let taken_wall_ns = clock.wall().as_ns();
-        let force_git_asks = worktree_git_needs_check(cx, fs, root, stored.taken_wall_ns(), taken_wall_ns, frame)?;
+        let git = worktree_git_needs_check(cx, fs, root, stored.taken_wall_ns(), taken_wall_ns, frame)?;
         Ok(Taken {
             names: Texts::new_in(frame),
             units: Vec::new_in(frame),
@@ -828,7 +853,7 @@ impl<'t> Taken<'t> {
             taken_wall_ns,
             helper_place: None,
             helper: None,
-            force_git_asks,
+            git,
             direct_sweep: false,
         })
     }
@@ -1062,7 +1087,7 @@ impl<'t> Taken<'t> {
             let script_asks = script_row_uses_asks(row.kind, row.flags, path, self.target_tagged);
             if script_asks {
                 let is_git_row = row.kind == LeafKind::ScriptGit || path == sweep::GIT || path.starts_with(".git/");
-                *mark = reach.asks() || (is_git_row && self.force_git_asks);
+                *mark = reach.asks() || (is_git_row && self.git.forced);
             }
             if !*mark || row.kind == LeafKind::MacroFiles {
                 // A `MacroFiles` row is decided by its files' rows and not counted (sweep.rs).
@@ -1097,7 +1122,7 @@ impl<'t> Taken<'t> {
     /// The counts of a sweep that looked at `statted` rows of `leaves`.
     pub(crate) fn counts(&self, statted: u32, leaves: u32) -> SweepCounts {
         // clone: the request's one count of its journal, kept for its tests.
-        SweepCounts { journal: self.journal.clone(), events: self.events, statted, leaves, settled: 0, since: self.since, streams: self.streams, replays: self.replays, parts: None, status: None, helper: self.helper, looks: None }
+        SweepCounts { journal: self.journal.clone(), events: self.events, statted, leaves, settled: 0, since: self.since, streams: self.streams, replays: self.replays, parts: None, status: None, helper: self.helper, looks: None, git: self.git }
     }
 }
 
@@ -1448,37 +1473,69 @@ fn split_abs_parent(abs: &str) -> Option<(&str, &str, &str)> {
 
 /// Opens the parent directory of normalized absolute path `abs` via `bstd::fs::Fs`, returning
 /// `(parent_dir, leaf_name)` so `leaf_name` and paths beneath it can be checked through `bstd`.
-fn open_parent_of_abs<'a>(cx: &Cx, fs: &Fs, abs: &'a str) -> Option<(Dir<ReadWrite>, &'a str)> {
+fn open_parent_of_abs<'a>(cx: &Cx, fs: &Fs, abs: &'a str, errors: &Cell<u32>) -> Option<(Dir<ReadWrite>, &'a str)> {
     let (gp, p_leaf, leaf) = split_abs_parent(abs)?;
-    let p_path = Path::new(p_leaf).ok()?;
-    let dir = fs.home(cx, gp, &p_path).ok()?;
-    Some((dir, leaf))
+    let Ok(p_path) = Path::new(p_leaf) else {
+        unverified(errors);
+        return None;
+    };
+    match fs.home(cx, gp, &p_path) {
+        Ok(dir) => Some((dir, leaf)),
+        Err(_) => {
+            unverified(errors);
+            None
+        }
+    }
+}
+
+/// One look at the linked worktree's external git metadata that failed (an I/O error, a name not
+/// a path): it answers "changed", the conservative answer, and is counted for the `sweep:` line
+/// ([`GitCheck::errors`]). Always `true`, the answer it gives.
+fn unverified(errors: &Cell<u32>) -> bool {
+    errors.set(errors.get().saturating_add(1));
+    true
 }
 
 /// Whether `rel` inside `dir` (an external linked gitdir's parent) may have changed at or after
-/// `cutoff_ns`. Returns `true` conservatively on any unexpected I/O error or missing required path.
-fn dir_path_changed_since(cx: &Cx, dir: &Dir<ReadWrite>, rel: &str, cutoff_ns: u64, required: bool) -> bool {
+/// `cutoff_ns`. Returns `true` conservatively on a missing required path, and on an I/O error
+/// ([`unverified`], counted).
+fn dir_path_changed_since(cx: &Cx, dir: &Dir<ReadWrite>, rel: &str, cutoff_ns: u64, required: bool, errors: &Cell<u32>) -> bool {
     let Ok(path) = Path::new(rel) else {
-        return true;
+        return unverified(errors);
     };
     let meta = match dir.stat(cx, &path) {
         Ok(Some(meta)) => meta,
         Ok(None) if !required => return false,
-        Ok(None) | Err(_) => return true,
+        Ok(None) => return true,
+        Err(_) => return unverified(errors),
     };
     meta.stamp.modified_ns >= cutoff_ns || meta.stamp.changed_ns >= cutoff_ns
 }
 
 /// Reads a small git metadata file (`HEAD` or `commondir`) into `frame` through `bstd::fs`.
-/// Returns `None` if missing, a directory, unreadable, or larger than `GIT_FILE_MAX_BYTES`.
-fn read_small_dir_file<'f>(cx: &Cx, dir: &Dir<ReadWrite>, rel: &str, frame: &'f Frame) -> Option<Bytes<'f>> {
-    let path = Path::new(rel).ok()?;
-    let meta = dir.stat(cx, &path).ok()??;
+/// Returns `None` if missing, a directory, larger than `GIT_FILE_MAX_BYTES`, or unreadable (an
+/// I/O error, counted: [`unverified`]).
+fn read_small_dir_file<'f>(cx: &Cx, dir: &Dir<ReadWrite>, rel: &str, frame: &'f Frame, errors: &Cell<u32>) -> Option<Bytes<'f>> {
+    let Ok(path) = Path::new(rel) else {
+        unverified(errors);
+        return None;
+    };
+    let meta = match dir.stat(cx, &path) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return None,
+        Err(_) => {
+            unverified(errors);
+            return None;
+        }
+    };
     if meta.dir || usize::try_from(meta.len).ok()? > GIT_FILE_MAX_BYTES {
         return None;
     }
     let mut bytes = Bytes::new_in(frame, "linked worktree external git metadata");
-    dir.read_all(cx, &path, &mut bytes).ok()?;
+    if dir.read_all(cx, &path, &mut bytes).is_err() {
+        unverified(errors);
+        return None;
+    }
     if bytes.as_slice().len() > GIT_FILE_MAX_BYTES {
         return None;
     }
@@ -1489,7 +1546,7 @@ fn read_small_dir_file<'f>(cx: &Cx, dir: &Dir<ReadWrite>, rel: &str, frame: &'f 
 /// checkout, stage, tag, or pack-refs change since `stored_taken_ns` (with a 2-second racy-stamp
 /// margin). Returns `true` conservatively if no prior timestamp exists, the wall clock stepped
 /// backwards, or any required file could not be verified.
-fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Option<u64>, now_wall_ns: u64, frame: &Frame) -> bool {
+fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Option<u64>, now_wall_ns: u64, frame: &Frame, errors: &Cell<u32>) -> bool {
     let Some(prev_ns) = stored_taken_ns else {
         return true;
     };
@@ -1503,22 +1560,22 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
         return true;
     };
     let gitdir_str = norm_gitdir.as_str();
-    let Some((gitdir_parent, gitdir_leaf)) = open_parent_of_abs(cx, fs, gitdir_str) else {
+    let Some((gitdir_parent, gitdir_leaf)) = open_parent_of_abs(cx, fs, gitdir_str, errors) else {
         return true;
     };
     let head_rel = bstd::mem::format_in!(frame, "{gitdir_leaf}/HEAD");
     let index_rel = bstd::mem::format_in!(frame, "{gitdir_leaf}/index");
     let commondir_rel = bstd::mem::format_in!(frame, "{gitdir_leaf}/commondir");
-    if dir_path_changed_since(cx, &gitdir_parent, gitdir_leaf, cutoff_ns, true)
-        || dir_path_changed_since(cx, &gitdir_parent, head_rel.as_str(), cutoff_ns, true)
-        || dir_path_changed_since(cx, &gitdir_parent, index_rel.as_str(), cutoff_ns, false)
-        || dir_path_changed_since(cx, &gitdir_parent, commondir_rel.as_str(), cutoff_ns, false)
+    if dir_path_changed_since(cx, &gitdir_parent, gitdir_leaf, cutoff_ns, true, errors)
+        || dir_path_changed_since(cx, &gitdir_parent, head_rel.as_str(), cutoff_ns, true, errors)
+        || dir_path_changed_since(cx, &gitdir_parent, index_rel.as_str(), cutoff_ns, false, errors)
+        || dir_path_changed_since(cx, &gitdir_parent, commondir_rel.as_str(), cutoff_ns, false, errors)
     {
         return true;
     }
     let commondir_resolved = match Path::new(commondir_rel.as_str()).ok().and_then(|p| gitdir_parent.stat(cx, &p).ok()) {
         Some(Some(_)) => {
-            let Some(common_bytes) = read_small_dir_file(cx, &gitdir_parent, commondir_rel.as_str(), frame) else {
+            let Some(common_bytes) = read_small_dir_file(cx, &gitdir_parent, commondir_rel.as_str(), frame, errors) else {
                 return true;
             };
             let Ok(text) = core::str::from_utf8(common_bytes.as_slice()) else {
@@ -1534,11 +1591,11 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
             Some(resolved)
         }
         Some(None) => None,
-        None => return true,
+        None => return unverified(errors),
     };
     let common_str = commondir_resolved.as_ref().map_or(gitdir_str, blaze_own::String::as_str);
     let common_opened = if common_str != gitdir_str {
-        let Some(opened) = open_parent_of_abs(cx, fs, common_str) else {
+        let Some(opened) = open_parent_of_abs(cx, fs, common_str, errors) else {
             return true;
         };
         Some(opened)
@@ -1551,13 +1608,13 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
     };
     let packed_refs = bstd::mem::format_in!(frame, "{common_leaf}/packed-refs");
     let refs_tags = bstd::mem::format_in!(frame, "{common_leaf}/refs/tags");
-    if (common_str != gitdir_str && dir_path_changed_since(cx, common_parent, common_leaf, cutoff_ns, true))
-        || dir_path_changed_since(cx, common_parent, packed_refs.as_str(), cutoff_ns, false)
-        || dir_path_changed_since(cx, common_parent, refs_tags.as_str(), cutoff_ns, false)
+    if (common_str != gitdir_str && dir_path_changed_since(cx, common_parent, common_leaf, cutoff_ns, true, errors))
+        || dir_path_changed_since(cx, common_parent, packed_refs.as_str(), cutoff_ns, false, errors)
+        || dir_path_changed_since(cx, common_parent, refs_tags.as_str(), cutoff_ns, false, errors)
     {
         return true;
     }
-    let Some(head_bytes) = read_small_dir_file(cx, &gitdir_parent, head_rel.as_str(), frame) else {
+    let Some(head_bytes) = read_small_dir_file(cx, &gitdir_parent, head_rel.as_str(), frame, errors) else {
         return true;
     };
     match parse_head_ref(head_bytes.as_slice()) {
@@ -1565,18 +1622,18 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
         HeadRef::Malformed => true,
         HeadRef::Symbolic(refname) => {
             let ref_in_common = bstd::mem::format_in!(frame, "{common_leaf}/{refname}");
-            if dir_path_changed_since(cx, common_parent, ref_in_common.as_str(), cutoff_ns, false) {
+            if dir_path_changed_since(cx, common_parent, ref_in_common.as_str(), cutoff_ns, false, errors) {
                 return true;
             }
             if let Some((parent, _)) = refname.rsplit_once('/') {
                 let parent_dir = bstd::mem::format_in!(frame, "{common_leaf}/{parent}");
-                if dir_path_changed_since(cx, common_parent, parent_dir.as_str(), cutoff_ns, false) {
+                if dir_path_changed_since(cx, common_parent, parent_dir.as_str(), cutoff_ns, false, errors) {
                     return true;
                 }
             }
             if common_str != gitdir_str {
                 let ref_in_gitdir = bstd::mem::format_in!(frame, "{gitdir_leaf}/{refname}");
-                if dir_path_changed_since(cx, &gitdir_parent, ref_in_gitdir.as_str(), cutoff_ns, false) {
+                if dir_path_changed_since(cx, &gitdir_parent, ref_in_gitdir.as_str(), cutoff_ns, false, errors) {
                     return true;
                 }
             }
@@ -1587,7 +1644,14 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
 
 /// Whether a checkout's `.git` entry requires forcing `ScriptGit` / `.git` script checks because
 /// its git metadata lives outside the watched checkout directory and may have moved.
-fn worktree_git_needs_check(cx: &Cx, fs: &Fs, root: &Dir<ReadWrite>, stored_taken_ns: Option<u64>, now_wall_ns: u64, frame: &Frame) -> Result<bool, CliError> {
+fn worktree_git_needs_check(cx: &Cx, fs: &Fs, root: &Dir<ReadWrite>, stored_taken_ns: Option<u64>, now_wall_ns: u64, frame: &Frame) -> Result<GitCheck, CliError> {
+    let errors = Cell::new(0u32);
+    let forced = worktree_git_forced(cx, fs, root, stored_taken_ns, now_wall_ns, frame, &errors)?;
+    Ok(GitCheck { forced, errors: errors.get() })
+}
+
+/// [`worktree_git_needs_check`]'s answer, its failed looks counted in `errors`.
+fn worktree_git_forced(cx: &Cx, fs: &Fs, root: &Dir<ReadWrite>, stored_taken_ns: Option<u64>, now_wall_ns: u64, frame: &Frame, errors: &Cell<u32>) -> Result<bool, CliError> {
     let Some(meta) = root.stat(cx, &Path::new(sweep::GIT)?)? else {
         return Ok(false);
     };
@@ -1598,7 +1662,7 @@ fn worktree_git_needs_check(cx: &Cx, fs: &Fs, root: &Dir<ReadWrite>, stored_take
     match root.read_all(cx, &Path::new(sweep::GIT)?, &mut bytes) {
         Ok(_) => {}
         Err(error) if error.kind == FsKind::NotFound => return Ok(false),
-        Err(_) => return Ok(true),
+        Err(_) => return Ok(unverified(errors)),
     }
     let Some(target) = parse_gitdir(bytes.as_slice()) else {
         return Ok(true);
@@ -1614,12 +1678,12 @@ fn worktree_git_needs_check(cx: &Cx, fs: &Fs, root: &Dir<ReadWrite>, stored_take
         }
         let commondir_rel = bstd::mem::format_in!(frame, "{}/commondir", rel_gitdir.as_str());
         let Ok(commondir_path) = Path::new(commondir_rel.as_str()) else {
-            return Ok(true);
+            return Ok(unverified(errors));
         };
         let mut common_bytes = Bytes::new_in(frame, "linked worktree `commondir`");
         return match root.read_all(cx, &commondir_path, &mut common_bytes) {
             Err(error) if matches!(error.kind, FsKind::NotFound | FsKind::IsADirectory) => Ok(false),
-            Err(_) => Ok(true),
+            Err(_) => Ok(unverified(errors)),
             Ok(_) => {
                 let Ok(text) = core::str::from_utf8(common_bytes.as_slice()) else {
                     return Ok(true);
@@ -1635,7 +1699,7 @@ fn worktree_git_needs_check(cx: &Cx, fs: &Fs, root: &Dir<ReadWrite>, stored_take
     if cx.is_simulated() {
         return Ok(true);
     }
-    Ok(external_gitdir_changed(cx, fs, target, stored_taken_ns, now_wall_ns, frame))
+    Ok(external_gitdir_changed(cx, fs, target, stored_taken_ns, now_wall_ns, frame, errors))
 }
 
 /// `a` against `x` followed by `y`, by bytes, with nothing joined.

@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -826,7 +826,7 @@ pub fn split_shell_tokens(input: &str) -> Vec<String> {
             }
             c if c.is_ascii_whitespace() => {
                 if started {
-                    out.push(std::mem::take(&mut cur));
+                    out.push(core::mem::take(&mut cur));
                     started = false;
                 }
             }

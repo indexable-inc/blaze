@@ -427,7 +427,7 @@ fn status_replay_observes_index_mode_links_and_root_entries() {
         let sandbox = answer_now(&tree, &format!("git:{asked}")).unwrap();
         assert_eq!(sandbox, expected, "{asked}");
         let mut sweep = reads::CheckoutSweep::new(tree.clone(), blaze_own::testing::heap().alloc(), cx.frame());
-        assert_eq!(sweep.answer(asked).unwrap(), sandbox.unwrap_or(reads::NONE));
+        assert_eq!(bstd::test::expect_ok(sweep.answer(asked)), sandbox.unwrap_or(reads::NONE));
     };
     install(false);
     let clean = Some(porcelain(b""));

@@ -14,7 +14,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use alloc::{borrow::ToOwned, format, string::String};
+use alloc::{borrow::ToOwned, string::String};
 use core::fmt;
 
 use blaze_fetch::Digest;
@@ -61,7 +61,7 @@ pub enum Refused {
     /// An effect failed.
     Failed { step: &'static str, why: String },
     /// An event came that the step does not take: a driver's bug.
-    Unexpected { step: &'static str, event: String },
+    Unexpected { step: &'static str, event: Event },
 }
 
 impl fmt::Display for Refused {
@@ -82,7 +82,7 @@ impl fmt::Display for Refused {
             }
             Refused::Failed { step, why } => write!(f, "`blaze audit fetch` failed to {step}: {why}"),
             Refused::Unexpected { step, event } => {
-                write!(f, "`blaze audit fetch` was told `{event}` while it was to {step}: a bug of its driver")
+                write!(f, "`blaze audit fetch` was told `{event:?}` while it was to {step}: a bug of its driver")
             }
         }
     }
@@ -156,7 +156,7 @@ impl Fetch {
                 Ok(Effect::Record(pin))
             }
             (Step::Recording(pin), Event::Recorded) => Ok(Effect::Done(pin)),
-            (_, event) => Err(Refused::Unexpected { step: name, event: format!("{event:?}") }),
+            (_, event) => Err(Refused::Unexpected { step: name, event }),
         }
     }
 }

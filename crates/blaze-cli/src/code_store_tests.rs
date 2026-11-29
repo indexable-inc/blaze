@@ -28,6 +28,31 @@ use super::HomeCodeStore;
 use blaze_keyed::kind::ReservedTag;
 use crate::store::plain_place::{Facts, StoreAlloc, after_answer, config, open, test_cx as root_cx};
 
+/// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum TestIgnore {
+    /// A store's error put in the words of a DST schedule's failure ([`told`]).
+    OracleWords,
+    /// The commit a planted failed sync refuses: the refusal is what the schedule asks for.
+    PlantedSync,
+}
+
+impl bstd::error::Why for TestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            TestIgnore::OracleWords => "oracle-words: a DST schedule fails with words by design (each seed's are printed, never matched); the store's error is in them",
+            TestIgnore::PlantedSync => "planted-sync: the store was told to fail its syncs, and the commit's refusal is the outcome the schedule checks for; a commit that passes fails the schedule",
+        }
+    }
+}
+
+/// The DST oracle's words `what: e`, `e` ended once said ([`TestIgnore::OracleWords`]).
+fn told<E: core::fmt::Display>(alloc: blaze_own::Alloc<'static>, what: &str, e: E) -> blaze_own::AString<'static> {
+    let words = bstd::mem::format_in!(alloc, "{what}: {e}");
+    bstd::error::ignored(e, TestIgnore::OracleWords);
+    words
+}
+
 /// Process `n` of one boot over `sim`: the command's store as `open_for_command` opens it.
 fn process(sim: Sim, n: u64) -> Lent<Sim, StoreAlloc> {
     let alloc = blaze_own::testing::heap().alloc();
@@ -323,7 +348,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             settings.durable = durable;
             let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(boot), nonce }, alloc);
             cfg.liveness = Liveness::Reached;
-            open(SharedSim(std::rc::Rc::clone(sim)), cfg, alloc).map_err(|e| bstd::mem::format_in!(alloc, "open failed: {e}"))
+            open(SharedSim(std::rc::Rc::clone(sim)), cfg, alloc).map_err(|e| told(alloc, "open failed", e))
         };
         let big_entry = |id: u32| -> blaze_own::AVec<'static, u8> {
             let mut out = blaze_own::Vec::with_capacity_in(4096, alloc);
@@ -341,9 +366,9 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         {
             next_nonce += 1;
             let s = open_reached(&sim, next_nonce, boot_id, durable)?;
-            s.put(&base_key, Namespace::LOCAL, ReservedTag::Drive.tag(), b"baseline-durable").map_err(|e| bstd::mem::format_in!(alloc, "seed base: {e}"))?;
-            s.root_for("ans.base", &[base_key], ROOT_LIFE_NS).map_err(|e| bstd::mem::format_in!(alloc, "root base: {e}"))?;
-            after_answer(&root_cx(), &s, 0).map_err(|e| bstd::mem::format_in!(alloc, "commit base: {e}"))?;
+            s.put(&base_key, Namespace::LOCAL, ReservedTag::Drive.tag(), b"baseline-durable").map_err(|e| told(alloc, "seed base", e))?;
+            s.root_for("ans.base", &[base_key], ROOT_LIFE_NS).map_err(|e| told(alloc, "root base", e))?;
+            after_answer(&root_cx(), &s, 0).map_err(|e| told(alloc, "commit base", e))?;
         }
         {
             next_nonce += 1;
@@ -355,21 +380,21 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
                 codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "seed point {id}: {e}"))?;
             }
             drop(codes);
-            after_answer(&root_cx(), &s, 0).map_err(|e| bstd::mem::format_in!(alloc, "commit unrooted seed: {e}"))?;
+            after_answer(&root_cx(), &s, 0).map_err(|e| told(alloc, "commit unrooted seed", e))?;
         }
 
         // Process `build` opens, runs a check-phase commit (`finish_store_for_check`), and rearms its lease.
         next_nonce += 1;
         let lent_build = open_reached(&sim, next_nonce, boot_id, durable)?;
         let check_key = CasKey(ContentId::of("dst check rec", &seed.to_le_bytes()));
-        lent_build.put(&check_key, Namespace::LOCAL, ReservedTag::Drive.tag(), b"checked-ok").map_err(|e| bstd::mem::format_in!(alloc, "put check: {e}"))?;
-        lent_build.root_for("ans.check", &[check_key], ROOT_LIFE_NS).map_err(|e| bstd::mem::format_in!(alloc, "root check: {e}"))?;
-        after_answer(&root_cx(), &lent_build, 0).map_err(|e| bstd::mem::format_in!(alloc, "check-phase after_answer: {e}"))?;
+        lent_build.put(&check_key, Namespace::LOCAL, ReservedTag::Drive.tag(), b"checked-ok").map_err(|e| told(alloc, "put check", e))?;
+        lent_build.root_for("ans.check", &[check_key], ROOT_LIFE_NS).map_err(|e| told(alloc, "root check", e))?;
+        after_answer(&root_cx(), &lent_build, 0).map_err(|e| told(alloc, "check-phase after_answer", e))?;
         if plant != ProtocolPlant::SkipRearmLease {
             lent_build.rearm_lease();
         }
         // `export_program` builds/puts `RunIds` AFTER `finish_store_for_check` rearmed the lease.
-        lent_build.put(&ids_table, Namespace::LOCAL, ReservedTag::Drive.tag(), b"run-ids-bytes").map_err(|e| bstd::mem::format_in!(alloc, "put ids: {e}"))?;
+        lent_build.put(&ids_table, Namespace::LOCAL, ReservedTag::Drive.tag(), b"run-ids-bytes").map_err(|e| told(alloc, "put ids", e))?;
 
         let mut codes = HomeCodeStore::new(&lent_build);
         if plant == ProtocolPlant::SkipLentEntries {
@@ -409,7 +434,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             if force_gc || (!force_commit && !force_second_commit && choice < 3) {
                 next_nonce += 1;
                 let lent_gc = open_reached(&sim, next_nonce, boot_id, durable)?;
-                let _ = lent_gc.compact_foreground(32).map_err(|e| bstd::mem::format_in!(alloc, "concurrent gc step {step}: {e}"))?;
+                let _ = lent_gc.compact_foreground(32).map_err(|e| told(alloc, bstd::mem::format_in!(alloc, "concurrent gc step {step}").as_str(), e))?;
                 gc_runs += 1;
             } else if force_commit || force_second_commit || choice < 6 {
                 let id = next_new_id;
@@ -419,7 +444,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
                 codes.put(class, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put new {id}: {e}"))?;
                 codes.point(class, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point new {id}: {e}"))?;
                 stepped.push((id, true));
-                lent_build.commit().map_err(|e| bstd::mem::format_in!(alloc, "mid-walk commit step {step}: {e}"))?;
+                lent_build.commit().map_err(|e| told(alloc, bstd::mem::format_in!(alloc, "mid-walk commit step {step}").as_str(), e))?;
                 mid_commits += 1;
                 if lent_build.leases_len() == 0 {
                     return Err(bstd::mem::format_in!(alloc, "seed {seed} step {step}: mid-walk commit acquired 0 leases (unprotected against concurrent GC)"));
@@ -439,7 +464,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         {
             next_nonce += 1;
             let lent_gc = open_reached(&sim, next_nonce, boot_id, durable)?;
-            let _ = lent_gc.compact_foreground(32).map_err(|e| bstd::mem::format_in!(alloc, "post-loop gc: {e}"))?;
+            let _ = lent_gc.compact_foreground(32).map_err(|e| told(alloc, "post-loop gc", e))?;
         }
         {
             let id = next_new_id;
@@ -448,7 +473,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put tail {id}: {e}"))?;
             codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point tail {id}: {e}"))?;
             stepped.push((id, true));
-            lent_build.commit().map_err(|e| bstd::mem::format_in!(alloc, "tail mid-walk commit: {e}"))?;
+            lent_build.commit().map_err(|e| told(alloc, "tail mid-walk commit", e))?;
         }
 
         // Oracle Check A (in-build post-walk assembly): every stepped content key MUST be readable via `entry_of`.
@@ -473,9 +498,9 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             name: ListName::of(&shape),
             tables: [ids_table, ids_table],
         };
-        let (_prog_root, _) = keep_program(&lent_build, &today, None, &walked).map_err(|e| bstd::mem::format_in!(alloc, "keep_program: {e}"))?;
-        let _ = keep_toolchain(&lent_build, blaze_toolchain::PINNED, &tool_made, &[]).map_err(|e| bstd::mem::format_in!(alloc, "keep_toolchain: {e}"))?;
-        after_answer(&root_cx(), &lent_build, 0).map_err(|e| bstd::mem::format_in!(alloc, "closing after_answer: {e}"))?;
+        let (_prog_root, _) = keep_program(&lent_build, &today, None, &walked).map_err(|e| told(alloc, "keep_program", e))?;
+        let _ = keep_toolchain(&lent_build, blaze_toolchain::PINNED, &tool_made, &[]).map_err(|e| told(alloc, "keep_toolchain", e))?;
+        after_answer(&root_cx(), &lent_build, 0).map_err(|e| told(alloc, "closing after_answer", e))?;
         drop(lent_build);
 
         // Inject a failed sync on durable seeds + power cut (new boot), or process death on non-durable seeds.
@@ -484,9 +509,10 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
             next_nonce += 1;
             let failing = open_reached(&sim, next_nonce, boot_id, true)?;
             let doomed = CasKey(ContentId::of("dst doomed sync", &seed.to_le_bytes()));
-            failing.put(&doomed, Namespace::LOCAL, ReservedTag::Code.tag(), b"sync-will-fail").map_err(|e| bstd::mem::format_in!(alloc, "put doomed: {e}"))?;
-            if failing.commit().is_ok() {
-                return Err(bstd::mem::format_in!(alloc, "seed {seed}: expected durable commit under fail_syncs to fail"));
+            failing.put(&doomed, Namespace::LOCAL, ReservedTag::Code.tag(), b"sync-will-fail").map_err(|e| told(alloc, "put doomed", e))?;
+            match failing.commit() {
+                Ok(_) => return Err(bstd::mem::format_in!(alloc, "seed {seed}: expected durable commit under fail_syncs to fail")),
+                Err(refused) => bstd::error::ignored(refused, TestIgnore::PlantedSync),
             }
             drop(failing);
             sim.borrow_mut().crash();
@@ -494,7 +520,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         } else {
             next_nonce += 1;
             let sealer = open_reached(&sim, next_nonce, boot_id, false)?;
-            let _ = sealer.seal_foreground().map_err(|e| bstd::mem::format_in!(alloc, "seal: {e}"))?;
+            let _ = sealer.seal_foreground().map_err(|e| told(alloc, "seal", e))?;
             drop(sealer);
             sim.borrow_mut().processes_died();
         }
@@ -504,7 +530,7 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         next_nonce += 1;
         {
             let post_gc = open_reached(&sim, next_nonce, boot_id, durable)?;
-            let _ = post_gc.compact_foreground(32).map_err(|e| bstd::mem::format_in!(alloc, "post-recovery gc: {e}"))?;
+            let _ = post_gc.compact_foreground(32).map_err(|e| told(alloc, "post-recovery gc", e))?;
         }
 
         // Oracle Check B (freshly opened store after GC + crash/sync-fault recovery):
@@ -515,10 +541,10 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         if verify.leases_len() != 0 {
             return Err(bstd::mem::format_in!(alloc, "seed {seed}: leaked {} lease(s) after closing commit", verify.leases_len()));
         }
-        if verify.get(&base_key).map_err(|e| bstd::mem::format_in!(alloc, "verify base: {e}"))?.map(|l| l.bytes) != Some(&b"baseline-durable"[..]) {
+        if verify.get(&base_key).map_err(|e| told(alloc, "verify base", e))?.map(|l| l.bytes) != Some(&b"baseline-durable"[..]) {
             return Err(bstd::mem::format_in!(alloc, "seed {seed}: durable baseline missing after crash/sync-fault"));
         }
-        if verify.get(&ids_table).map_err(|e| bstd::mem::format_in!(alloc, "verify ids: {e}"))?.map(|l| l.bytes) != Some(&b"run-ids-bytes"[..]) {
+        if verify.get(&ids_table).map_err(|e| told(alloc, "verify ids", e))?.map(|l| l.bytes) != Some(&b"run-ids-bytes"[..]) {
             return Err(bstd::mem::format_in!(alloc, "seed {seed}: RunIds table missing after post-commit GC"));
         }
         let verify_codes = HomeCodeStore::new(&verify);

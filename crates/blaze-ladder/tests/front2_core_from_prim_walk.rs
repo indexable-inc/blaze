@@ -254,7 +254,7 @@ fn core_from_prim_the_walks_way() {
         let mut front = Front2::new(&names, frame, &sources, a).unwrap_or_else(|e| panic!("front2: {e}"));
         let mut store = Store::new(front.index.lang("sized"), front.frame, a);
         store.pointers = Pointers::find(&front.index, front.resolver);
-        let (mut buckets, mut consts) = (None, Consts::default());
+        let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
         store.ensure(&names, &mut front.keys, Want::Impl(imp)).unwrap_or_else(|e| panic!("the impl's head: {e:?}"));
         let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").expect("`from_prim` filed as a member of `impl ErrorKind`");
         let eq = front.index.lang("eq").expect("core's `eq` lang item (`PartialEq`)");
@@ -305,7 +305,7 @@ fn core_from_prim_the_walks_way() {
         let mut front = Front2::new(&names, frame, &sources, a).unwrap_or_else(|e| panic!("front2: {e}"));
         let mut store = Store::new(front.index.lang("sized"), front.frame, a);
         store.pointers = Pointers::find(&front.index, front.resolver);
-        let (mut buckets, mut consts) = (None, Consts::default());
+        let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
         let caller_clean = {
             let mut r = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
             walks_way(&mut r, prepared, LowerTarget::Free(caller), "2 decode_repr (the caller, first)", false)
@@ -425,13 +425,13 @@ fn core_from_prim_in_the_walks_program() {
         let mut front = Front2::new(&names, frame, &sources, a).unwrap_or_else(|e| panic!("front2: {e}"));
         let mut store = Store::new(front.index.lang("sized"), front.frame, a);
         store.pointers = Pointers::find(&front.index, front.resolver);
-        let mut buckets = Some(Buckets::for_source(&names, &front.index));
+        let mut buckets = Some(Buckets::for_source_in(&names, &front.index, blaze_own::testing::heap().alloc()));
         if planted {
             if let Some(b) = buckets.as_mut() {
                 b.plant_whole_program_sight();
             }
         }
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         store.ensure(&names, &mut front.keys, Want::Impl(imp)).unwrap_or_else(|e| panic!("the impl's head: {e:?}"));
         let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").expect("`from_prim` filed as a member of `impl ErrorKind`");
         let eq = front.index.lang("eq").expect("core's `eq` lang item (`PartialEq`)");

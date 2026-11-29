@@ -360,6 +360,7 @@ pub unsafe fn start_on_stack<T>(
 #[cfg(test)]
 mod tests {
     use core::mem::MaybeUninit;
+    use std::vec::Vec;
 
     use super::{ChildEntry, MIN_STACK, StartFailed, start_on_stack};
     use crate::Path;

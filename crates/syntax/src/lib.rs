@@ -51,11 +51,10 @@ pub mod builtin_attrs;
 pub mod fuzz;
 pub mod hacks;
 pub mod image;
-pub mod syntax_editor;
 pub mod utils;
 pub mod view;
 
-use std::{cell::RefCell, marker::PhantomData};
+use core::{cell::RefCell, marker::PhantomData};
 
 use blaze_mem::scratch::Scratch;
 
@@ -99,8 +98,8 @@ pub struct Parse<T> {
 
 /// What the derived `PartialEq` compares, without bounding the marker `T`: the tree's content
 /// (never its address), the errors, the outline's edition and the extensions.
-impl<T> std::hash::Hash for Parse<T> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+impl<T> core::hash::Hash for Parse<T> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.tree.hash(state);
         self.errors.hash(state);
         self.outline.hash(state);
@@ -528,41 +527,6 @@ impl ast::MacroStmts {
             parsing::parse_text_at(&text.into(), entry, edition, Extensions::NONE);
         assert_eq!(tree.root().kind(), SyntaxKind::MACRO_STMTS);
         Parse::new(tree, errors)
-    }
-}
-
-#[cfg(not(no_async_drops))]
-impl<T> Drop for Parse<T> {
-    fn drop(&mut self) {
-        // A count that is not the tree's last frees nothing: it is dropped here, not sent.
-        let Some(tree) = self.tree.take().and_then(Tree::into_unique) else {
-            return;
-        };
-        static PARSE_DROP_THREAD: std::sync::OnceLock<blaze_core::chan::Sender<FlatTree>> =
-            std::sync::OnceLock::new();
-        PARSE_DROP_THREAD
-            .get_or_init(|| {
-                let (sender, receiver) = blaze_core::chan::unbounded::<FlatTree>();
-                std::thread::Builder::new()
-                    .name("ParseNodeDropper".to_owned())
-                    .spawn(move || {
-                        loop {
-                            // block on a receive
-                            _ = receiver.recv();
-                            // then drain the entire channel
-                            while receiver.try_recv().is_ok() {}
-                            // and sleep for a bit
-                            #[allow(clippy::disallowed_methods, reason = "a thread of its own that batches drops: no job waits on it")]
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                        }
-                        // why do this over just a `receiver.iter().for_each(drop)`? To reduce contention on the channel lock.
-                        // otherwise this thread will constantly wake up and sleep again.
-                    })
-                    .unwrap();
-                sender
-            })
-            .send(tree)
-            .unwrap();
     }
 }
 

@@ -8,16 +8,20 @@
 //! through `check_segment` and the store's entry decoder, and writes one only through
 //! `seal_segment` (rule 30). What is this crate's own is the digest of a record's value the
 //! index carries ([`value_digest`]).
+//!
+//! [`make`] alone names `std`, under `sign` or a test: blaze-cas's `seal_segment` writes into a
+//! `std` vector (in the allocator named here), and no shipped read path makes a segment.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
-
-use std::alloc::Global;
 
 use blaze_cas::plain::{self, ENTRY, FOOTER, HEADER, Namespace, Segment};
 use blaze_ids::ContentId;
 pub use blaze_keyed::store::{SegmentId, SegmentLen, SegmentRef};
 use blaze_keyed::{exec::RecordRef, kind::Tag, store::StoreError};
+use blaze_own::{Alloc, Vec};
+
+use crate::trust::{Check, Ledger};
 
 /// One record of a segment: its key, where its payload is, its kind's tag and the digest of
 /// (tag, payload) the index carries ([`value_digest`]).
@@ -39,10 +43,10 @@ impl Rec {
 
 /// A whole segment, checked by the store's `check_segment`, and its records.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Read {
+pub struct Read<'a> {
     pub namespace: Namespace,
     pub segment: SegmentRef,
-    pub records: Vec<Rec>,
+    pub records: Vec<Rec, Alloc<'a>>,
 }
 
 /// The digest of a record's value as the index carries it: the tag (u16, little-endian), then
@@ -54,8 +58,9 @@ pub fn value_digest(tag: Tag, payload: &[u8]) -> ContentId {
 }
 
 /// Checks a whole segment with the store's own check and reads its records with the store's own
-/// entry decoder. Why not, as the store says it.
-pub fn read(bytes: &[u8]) -> Result<Read, StoreError> {
+/// entry decoder, its records in `alloc`; the digest check counted in `ledger`. Why not, as the
+/// store says it.
+pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Read<'a>, StoreError> {
     let len = bytes.len() as u64;
     let described = if crate::planted(crate::Plant::SkipSegmentDigest) {
         // The plant: the header and footer only, as a ranged read sees them, its digest unchecked.
@@ -66,11 +71,11 @@ pub fn read(bytes: &[u8]) -> Result<Read, StoreError> {
     } else {
         plain::check_segment(bytes)?
     };
-    crate::trust::note(crate::trust::Check::Digest, described.digest.0);
+    ledger.note(Check::Digest, described.digest.0);
     let id = SegmentId(described.digest);
     let segment = SegmentRef::new(id, len, described.index_at, described.count).map_err(|why| StoreError::Wire { what: "a segment's reference", why })?;
     let run = Segment::of(&described, len).run(bytes);
-    let mut records = Vec::with_capacity_in(described.count as usize, Global);
+    let mut records = Vec::with_capacity_in(described.count as usize, alloc);
     for (i, chunk) in run.chunks(ENTRY).enumerate() {
         let at = described.index_at + (i * ENTRY) as u64;
         let entry = plain::Entry::decode(chunk).map_err(|what| StoreError::Layout { segment: id, what, at })?;
@@ -85,11 +90,15 @@ pub fn read(bytes: &[u8]) -> Result<Read, StoreError> {
 }
 
 /// A segment of `namespace` holding `records` (each record's kind and key, its payload), written
-/// by the store's own writer: what a test or a remote worker hands a push.
-pub fn make(namespace: Namespace, records: &[(RecordRef, Vec<u8>)]) -> Result<Vec<u8>, StoreError> {
-    let mut refs = Vec::with_capacity_in(records.len(), Global);
-    refs.extend(records.iter().map(|(record, payload)| (*record, payload.as_slice())));
-    let mut out = Vec::new_in(Global);
+/// by the store's own writer, in `alloc`: what a test or a remote worker hands a push.
+///
+/// A `std` vector because blaze-cas's `seal_segment` writes one (it is not yet on blaze-own's);
+/// so only under `sign` or a test, where `std` is linked.
+#[cfg(any(feature = "sign", test))]
+pub fn make<'a, P: AsRef<[u8]>>(namespace: Namespace, records: &[(RecordRef, P)], alloc: Alloc<'a>) -> Result<std::vec::Vec<u8, Alloc<'a>>, StoreError> {
+    let mut refs = Vec::with_capacity_in(records.len(), alloc);
+    refs.extend(records.iter().map(|(record, payload)| (*record, payload.as_ref())));
+    let mut out = std::vec::Vec::new_in(alloc);
     plain::seal_segment(namespace, &refs, &mut out)?;
     Ok(out)
 }

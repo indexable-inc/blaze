@@ -17,6 +17,21 @@ use super::{EXPIRY_DAYS, FormKind, Note, OTHER_FORMS_LOOKED, expired, list, note
 use crate::clean::{SweepPlant, sweep_other_forms};
 use crate::store::{Facts, Home};
 
+/// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum TestIgnore {
+    /// A sweep's error put in the words of the oracle's verdict ([`sweep_once`]).
+    OracleWords,
+}
+
+impl bstd::error::Why for TestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            TestIgnore::OracleWords => "oracle-words: the sweep's oracle gives its verdict in words by design (a planted control's are shown, never matched by variant); the sweep's error is in them",
+        }
+    }
+}
+
 const HOME: &str = "/h";
 const DAY_NS: u64 = 86_400 * 1_000_000_000;
 
@@ -229,10 +244,18 @@ fn sweep_once(seed: u64, days: u64, plant: SweepPlant) -> Result<u32, std::strin
     let now_ns = legacy_used(&io) + days * DAY_NS;
     let forms: [&[(&str, &[u8])]; 3] = [&LEGACY, &NEWER, &OLDER];
     let was = before(&io, &own_files, &forms, now_ns);
-    let removed = sweep_other_forms(&cx, &home.dir, now_ns, &io.need_err().expect("err"), plant).map_err(|error| format!("the sweep failed: {error}"))?;
+    let removed = sweep_other_forms(&cx, &home.dir, now_ns, &io.need_err().expect("err"), plant).map_err(|error| {
+        let words = format!("the sweep failed: {error}");
+        bstd::error::ignored(error, TestIgnore::OracleWords);
+        words
+    })?;
     oracle(&io, &was)?;
     // A second sweep at the same time removes nothing more and still passes.
-    let again = sweep_other_forms(&cx, &home.dir, now_ns, &io.need_err().expect("err"), SweepPlant::None).map_err(|error| format!("the second sweep failed: {error}"))?;
+    let again = sweep_other_forms(&cx, &home.dir, now_ns, &io.need_err().expect("err"), SweepPlant::None).map_err(|error| {
+        let words = format!("the second sweep failed: {error}");
+        bstd::error::ignored(error, TestIgnore::OracleWords);
+        words
+    })?;
     if again != 0 {
         return Err(format!("a second sweep removed {again} more"));
     }

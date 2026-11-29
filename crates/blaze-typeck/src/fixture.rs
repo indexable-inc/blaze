@@ -84,6 +84,9 @@ pub struct Fx {
     pub t: PortableTys<'static>,
     next: u128,
     names: Vec<(ItemKey, String)>,
+    /// Questions this world answers `Missing` ([`Fx::withhold`]): a planted gap, for a test
+    /// that a `Need` is passed up and never read as "absent".
+    withheld: Vec<crate::world::Question>,
     /// Return-position `impl Trait` occurrences: each one's bounds, `Self` the occurrence's
     /// `Opaque(k, generics in scope)`, as the front end answers `Predicates(k)`.
     opaques: Vec<(ItemKey, Vec<PClause>)>,
@@ -137,6 +140,9 @@ pub struct Fx {
     /// `#[rustc_legacy_const_generics(..)]` of a fn ([`Fx::legacy_const_generics`]): its
     /// argument positions; a fn not named here has none.
     legacy: Vec<(ItemKey, Vec<u32>)>,
+    /// The members (a struct's field, an inherent impl's fn) the checked body may not name
+    /// ([`Fx::hide_member`]), what `member_visible` answers `false` for; every other is visible.
+    hidden_members: Vec<(ItemKey, Name)>,
 }
 
 /// The shape an impl's self type is bucketed by; `None` for a blanket impl.
@@ -179,9 +185,10 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
 impl Fx {
     pub fn new() -> Fx {
         Fx {
-            t: PortableTys::new_in(Alloc::global()),
+            t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
             next: 0x5157_0000,
             names: Vec::new(),
+            withheld: Vec::new(),
             opaques: Vec::new(),
             closures: Vec::new(),
             closure_capture: None,
@@ -209,7 +216,35 @@ impl Fx {
             assoc_generics: Vec::new(),
             attrs: Vec::new(),
             legacy: Vec::new(),
+            hidden_members: Vec::new(),
         }
+    }
+
+    /// The capacity and length of each trailing `Vec` field, in declaration order:
+    /// `const_params`, `assoc_generics`, `attrs`, `legacy`, `hidden_members`. A write past a
+    /// callee's result slot into a stack copy of `Fx` shows here as a change no call made
+    /// (suite/dyn_objects.rs `dynamic_error_leaves_the_world_unwritten`).
+    #[cfg(test)]
+    pub(crate) fn trailing_raw(&self) -> [(usize, usize); 5] {
+        [
+            (self.const_params.capacity(), self.const_params.len()),
+            (self.assoc_generics.capacity(), self.assoc_generics.len()),
+            (self.attrs.capacity(), self.attrs.len()),
+            (self.legacy.capacity(), self.legacy.len()),
+            (self.hidden_members.capacity(), self.hidden_members.len()),
+        ]
+    }
+
+    /// Makes the member `name` of `container` (a struct's field, an inherent impl's fn)
+    /// private to a module the checked body is not in: `member_visible` answers `false`.
+    pub fn hide_member(&mut self, container: ItemKey, name: &str) {
+        self.hidden_members.push((container, Name::of(name)));
+    }
+
+    /// Answers `q` with `Missing` (only `Question::Attrs` and `Question::Predicates` read
+    /// this list): the world has not computed it yet, so the checker must ask and come back.
+    pub fn withhold(&mut self, q: crate::world::Question) {
+        self.withheld.push(q);
     }
 
     /// Gives fn `f` `#[rustc_legacy_const_generics(at..)]`: its own const parameters may be
@@ -689,7 +724,7 @@ impl Fx {
         // `contains_illegal_self_type_reference` passes it, as front2's dyn_ty.rs does. The walk
         // stops at such an alias and tests every other node.
         let mut self_outside_receiver = false;
-        let mut kids: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(Alloc::global());
+        let mut kids: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
         while let Some(t) = rest.pop() {
             let n = view.node(t).expect("the fixture's types");
             if n == PNode::Param(0) {
@@ -977,6 +1012,9 @@ impl World for Fx {
     }
 
     fn predicates(&self, _: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
+        if self.withheld.contains(&crate::world::Question::Predicates(item)) {
+            return Err(Missing);
+        }
         let clauses: &[PClause] = if let Some(f) = self.fn_row(item) {
             &f.clauses
         } else if let Some(i) = self.impl_row(item) {
@@ -1064,6 +1102,11 @@ impl World for Fx {
         Ok(None)
     }
 
+    /// Visible unless [`Fx::hide_member`] hid it.
+    fn member_visible(&self, _: Seal, container: ItemKey, name: Name) -> Fetch<bool> {
+        Ok(!self.hidden_members.contains(&(container, name)))
+    }
+
     fn opaque_hidden(&self, _: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
         Ok(self.hidden.iter().find(|r| r.0 == item).map(|r| Hidden { ty: r.1, types: self.t.view() }))
     }
@@ -1089,6 +1132,9 @@ impl World for Fx {
         self.closure(seal, owner, ordinal).map(|row| row.map(|call| (call, env)))
     }
     fn attrs(&self, _: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
+        if self.withheld.contains(&crate::world::Question::Attrs(item)) {
+            return Err(Missing);
+        }
         if let Some(&(_, a)) = self.attrs.iter().find(|(k, _)| *k == item) {
             return Ok(a);
         }
@@ -1182,6 +1228,8 @@ pub struct Bb {
     pat_editions: Vec<(PatId, Edition)>,
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`), sorted by `ExprId`.
     loop_marks: Vec<(ExprId, crate::body::LoopCost)>,
+    /// `BodyView::record_expr_schemas`, ascending (each pushed as [`Bb::record_lit`] makes it).
+    record_expr_schemas: Vec<(ExprId, crate::ids::RecordSchema)>,
     pub t: PortableTys<'static>,
 }
 
@@ -1216,8 +1264,29 @@ impl Bb {
             pat_marks: Vec::new(),
             pat_editions: Vec::new(),
             loop_marks: Vec::new(),
-            t: PortableTys::new_in(Alloc::global()),
+            record_expr_schemas: Vec::new(),
+            t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
         }
+    }
+
+    /// The anonymous record literal `{ a: x, .. }` (no base). With `file_schema` its canonical
+    /// schema (the names sorted) is registered in the body's table and filed for the literal,
+    /// as blaze-lower typeck.rs does; without, the literal has none (a lowering's bug).
+    pub fn record_lit(&mut self, fields: &[(&str, ExprId)], file_schema: bool) -> ExprId {
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        let e = self.e(Expr::Record { fields: flist, base: crate::body::StructBase::None });
+        if file_schema {
+            let mut names: Vec<Name> = fields.iter().map(|&(n, _)| Name::of(n)).collect();
+            names.sort_unstable();
+            let schema = crate::ids::RecordSchema::of_sorted_names(&names);
+            self.t.register_record_schema(schema, &names).expect("register a record schema");
+            self.record_expr_schemas.push((e, schema));
+        }
+        e
     }
 
     /// Marks loop expression `e` with `cost` (`BodyView::loop_marks`, kept sorted by `ExprId`).
@@ -1575,6 +1644,15 @@ impl Bb {
         self.e(Expr::Break { value: None, target })
     }
 
+    /// `offset_of!(ty, fields[0].fields[1]..)`.
+    pub fn offset_of(&mut self, ty: PTy, fields: &[&str]) -> ExprId {
+        let start = self.segments.len() as u32;
+        for s in fields {
+            self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
+        }
+        self.e(Expr::OffsetOf { ty, fields: List { start, len: fields.len() as u32 } })
+    }
+
     /// `const { stmts; tail }`.
     pub fn e_const_block(&mut self, stmts: &[StmtId], tail: Option<ExprId>) -> ExprId {
         let start = self.stmt_lists.len() as u32;
@@ -1619,7 +1697,7 @@ impl Bb {
             unsafe_blocks: &self.unsafe_blocks,
             expr_editions: &self.expr_editions,
             pat_editions: &self.pat_editions,
-            record_expr_schemas: &[],
+            record_expr_schemas: &self.record_expr_schemas,
             closure_param_regions: &[],
             loop_marks: &self.loop_marks,
         }

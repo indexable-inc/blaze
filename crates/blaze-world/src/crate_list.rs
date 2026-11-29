@@ -19,7 +19,10 @@
 //! `links` closure reads) and each proc-macro crate's module subject. Every one is a function of
 //! the graph section and the lock the `UnitGraph` record is keyed by (its source holds the lock's
 //! bytes, the layout's reads and the cfgs), and the list is a section of that record, so its out
-//! moves with any of them (rule 21).
+//! moves with any of them (rule 21). A fact of checkout files the graph's key does not cover
+//! (a build-script module's build dependencies' files) is NEVER one of them: a subject that held
+//! one put two lists under one graph key (blaze-cli script_modules.rs `subject` 5); such content
+//! keys the task that reads it (the module lookup's source) instead.
 //!
 //! THE TREES. A row's paths are `/<tree>/..`; tree 0 is the checkout and tree `k` (1 and up)
 //! is the world's `k`th pack ([`crate::Texts::packs`]). The tree table names each pack by
@@ -59,7 +62,9 @@ const MAGIC: &[u8; 4] = b"BZCL";
 /// integration test's `CARGO_BIN_EXE_<name>`); a version-7 list is refused by name and made
 /// again. 9: the header's sysroot array holds `proc_macro` (`[core, alloc, std, proc_macro,
 /// bstd]`, 20 bytes, `HEADER_LEN = 64`); a version-8 list is refused by name and made again.
-pub const VERSION: u16 = 9;
+/// 10: the [`ENV_GIT`] flag (a git dependency sees `/repo/<dir>`, D230), its dir in the
+/// member's dir slot; a version-9 list is refused by name and made again.
+pub const VERSION: u16 = 10;
 /// magic 4, version 2, pad 2, `n` 4, `d` 4, heap 4, sysroot 20, `t` 4, `c` 4, `m` 4, `u` 4,
 /// `q` 4, `p` 4.
 pub const HEADER_LEN: usize = 64;
@@ -111,7 +116,7 @@ pub const ROW: usize = 216;
 /// side.
 pub const FLAGS_AT: usize = 65;
 /// Where a row's environment facts start.
-const ENV_AT: usize = 100;
+pub const ENV_AT: usize = 100;
 /// Where a row's package metadata starts.
 const META_AT: usize = 144;
 /// Where a row's package binaries are (after the 8 metadata strings).
@@ -126,11 +131,14 @@ const ENV_BUILD_SCRIPT: u8 = 4;
 /// An integration test or a bench.
 const ENV_TEST_OR_BENCH: u8 = 8;
 /// It sees its workspace member's dir (at 132; D96 `SeenRoot::Member`), else `/package`.
-const ENV_MEMBER: u8 = 16;
+pub const ENV_MEMBER: u8 = 16;
 /// Its package's metadata is known (at [`META_AT`]); without it, the `CARGO_PKG_*` metadata
 /// names are unknown.
 const ENV_META: u8 = 32;
-const ENV_FLAGS: u8 = ENV_PACKAGE | ENV_BIN | ENV_BUILD_SCRIPT | ENV_TEST_OR_BENCH | ENV_MEMBER | ENV_META;
+/// It sees its repository at `/repo` with its package at the dir (at 132; D230
+/// `SeenRoot::Git`); never with [`ENV_MEMBER`] (version 10).
+pub const ENV_GIT: u8 = 64;
+const ENV_FLAGS: u8 = ENV_PACKAGE | ENV_BIN | ENV_BUILD_SCRIPT | ENV_TEST_OR_BENCH | ENV_MEMBER | ENV_META | ENV_GIT;
 /// name 8, row 4.
 pub const DEP: usize = 12;
 /// No row (a sysroot crate the world has not).
@@ -418,6 +426,10 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
         rows.extend_from_slice(&text(env.bin.unwrap_or(""), &mut heap)?);
         let dir = match env.seen {
             SeenRoot::Package => "",
+            SeenRoot::Git { dir } => {
+                env_flags |= ENV_GIT;
+                dir
+            }
             SeenRoot::Member { dir } => {
                 env_flags |= ENV_MEMBER;
                 dir
@@ -713,6 +725,15 @@ impl<'b> CrateList<'b> {
             if row[ENV_AT + 40] & ENV_MEMBER != 0 && SeenRoot::member(list.text(row, ENV_AT + 32)).is_err() {
                 return Err(form("a row's member dir is not a plain path under the workspace", HEADER_LEN + r * ROW + ENV_AT + 32));
             }
+            // A git package's dir likewise; a row is a member's or a git package's, never both.
+            if row[ENV_AT + 40] & ENV_GIT != 0 {
+                if row[ENV_AT + 40] & ENV_MEMBER != 0 {
+                    return Err(form("a row's environment is both a member's and a git package's", HEADER_LEN + r * ROW + ENV_AT + 40));
+                }
+                if SeenRoot::git(list.text(row, ENV_AT + 32)).is_err() {
+                    return Err(form("a row's git package dir is not a plain path under its repository", HEADER_LEN + r * ROW + ENV_AT + 32));
+                }
+            }
             if row[FLAGS_AT] & !FLAGS != 0 {
                 return Err(form("a row's flags name no fact", HEADER_LEN + r * ROW + FLAGS_AT));
             }
@@ -943,8 +964,14 @@ impl<'b> CrateList<'b> {
             crate_name: self.text(row, ENV_AT),
             package: (flags & ENV_PACKAGE != 0).then(|| (self.text(row, ENV_AT + 8), self.text(row, ENV_AT + 16))),
             bin: (flags & ENV_BIN != 0).then(|| self.text(row, ENV_AT + 24)),
-            // A member's dir was checked a plain path at `open`.
-            seen: if flags & ENV_MEMBER != 0 { SeenRoot::Member { dir: self.text(row, ENV_AT + 32) } } else { SeenRoot::Package },
+            // A member's or git package's dir was checked a plain path at `open`, and not both.
+            seen: if flags & ENV_MEMBER != 0 {
+                SeenRoot::Member { dir: self.text(row, ENV_AT + 32) }
+            } else if flags & ENV_GIT != 0 {
+                SeenRoot::Git { dir: self.text(row, ENV_AT + 32) }
+            } else {
+                SeenRoot::Package
+            },
             read_folder: self.shown_from(r),
             build_script: flags & ENV_BUILD_SCRIPT != 0,
             script: None,
@@ -1002,69 +1029,207 @@ impl<'b> CrateGraph<'b> for CrateList<'b> {
 /// shown_from, side, proc_macro, toolchain, member, refused, the environment's facts, sysroot, each dependency's name and
 /// key, each tree's origin and files, and each corrected file.
 pub fn differences(world: &World<'_>, list: &CrateList<'_>) -> usize {
-    differences_inner(world, list, true)
+    let mut count = 0;
+    each_difference(world, list, Packs::Compared, &mut |_| count += 1);
+    count
 }
 
 /// As [`differences`], skipping the pack/origin table comparison for worlds constructed lazily
 /// via [`crate::world_from_list`] whose packs are opened on demand rather than eagerly mapped.
 pub fn differences_without_packs(world: &World<'_>, list: &CrateList<'_>) -> usize {
-    differences_inner(world, list, false)
+    let mut count = 0;
+    each_difference(world, list, Packs::Skipped, &mut |_| count += 1);
+    count
 }
 
-fn differences_inner(world: &World<'_>, list: &CrateList<'_>, check_packs: bool) -> usize {
-    let mut differ = 0;
-    if list.len() != world.crates.len() {
-        differ += 1;
+/// Whether [`each_difference`] compares the tree table: a world made lazily from a list
+/// ([`crate::world_from_list`]) opens its packs on demand, so it holds none to compare.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Packs {
+    Compared,
+    Skipped,
+}
+
+/// One value of a fact, as the list or the world answers it ([`Difference`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shown<'a> {
+    Text(&'a str),
+    Flag(bool),
+    /// A row or crate index.
+    At(usize),
+    /// A count of entries.
+    Count(usize),
+    /// A crate key, a pack name or a digest.
+    Id([u8; 32]),
+    /// The side holds no value (no row, no entry, no tree).
+    None,
+}
+
+impl core::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Shown::Text(text) => write!(f, "`{text}`"),
+            Shown::Flag(flag) => write!(f, "{flag}"),
+            Shown::At(at) => write!(f, "{at}"),
+            Shown::Count(count) => write!(f, "{count} entries"),
+            Shown::Id(id) => {
+                for byte in &id[..8] {
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+            Shown::None => f.write_str("none"),
+        }
     }
-    let key_row = |at: usize| list.find(world.crates[at].input.key);
+}
+
+/// Which fact [`each_difference`] found the list answering otherwise than the world: one name
+/// per comparison it makes, so a refusal carries the fact as one byte, not its words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fact {
+    CrateCount,
+    RowOfKey,
+    Row,
+    TestCfg,
+    Package,
+    Name,
+    Root,
+    ShownFrom,
+    SideMacro,
+    ProcMacro,
+    Toolchain,
+    Member,
+    Refused,
+    EnvFacts,
+    DepKey,
+    DepName,
+    Dep,
+    Sysroot,
+    TreeCount,
+    TreeFiles,
+    Corrected,
+}
+
+impl core::fmt::Display for Fact {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Fact::CrateCount => "the crate count",
+            Fact::RowOfKey => "the row of its key",
+            Fact::Row => "its row",
+            Fact::TestCfg => "its `test` cfg",
+            Fact::Package => "its package",
+            Fact::Name => "its name",
+            Fact::Root => "its root",
+            Fact::ShownFrom => "its shown_from",
+            Fact::SideMacro => "its side (macro)",
+            Fact::ProcMacro => "its proc_macro flag",
+            Fact::Toolchain => "its toolchain flag",
+            Fact::Member => "its member flag",
+            Fact::Refused => "its refused flag",
+            Fact::EnvFacts => "its environment's facts (crate name shown)",
+            Fact::DepKey => "a dependency's key",
+            Fact::DepName => "a dependency's name",
+            Fact::Dep => "a dependency",
+            Fact::Sysroot => "a sysroot crate (core, alloc, std, proc_macro, bstd by position)",
+            Fact::TreeCount => "the tree count",
+            Fact::TreeFiles => "a tree's files",
+            Fact::Corrected => "a corrected file",
+        })
+    }
+}
+
+/// One fact the list answers otherwise than the world: the world's crate it is of (`None` for a
+/// fact of the whole list: its length, the sysroot, a tree, a corrected file), the fact, and
+/// both values (rule 19: a refusal names the first offender, not a count).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Difference<'a> {
+    pub at: Option<usize>,
+    pub fact: Fact,
+    pub list: Shown<'a>,
+    pub world: Shown<'a>,
+}
+
+/// Each fact `list` answers otherwise than `world`, in the world's order, handed to `each` (the
+/// one walk [`differences`] counts): see [`differences`] for the facts.
+pub fn each_difference<'a>(world: &'a World<'_>, list: &CrateList<'a>, packs: Packs, each: &mut dyn FnMut(Difference<'a>)) {
+    let mut differ = |at: Option<usize>, fact: Fact, list: Shown<'a>, world: Shown<'a>| each(Difference { at, fact, list, world });
+    if list.len() != world.crates.len() {
+        differ(None, Fact::CrateCount, Shown::Count(list.len()), Shown::Count(world.crates.len()));
+    }
     for (at, c) in world.crates.iter().enumerate() {
-        let Some(r) = key_row(at) else {
-            differ += 1;
+        let Some(r) = list.find(c.input.key) else {
+            differ(Some(at), Fact::RowOfKey, Shown::None, Shown::Id(c.input.key.0.0));
             continue;
         };
+        let here = Some(at);
         // Row `r` is the world's crate `r` (version 6).
-        differ += usize::from(r != at)
-            + usize::from(list.test(r) != cfg_test(world, at))
-            + usize::from(list.package(r) != c.package)
-            + usize::from(list.name(r) != c.input.name)
-            + usize::from(list.root(r) != c.input.root)
-            + usize::from(list.shown_from(r) != c.input.shown_from)
-            + usize::from(list.side(r) != c.side)
-            + usize::from(list.proc_macro(r) != c.proc_macro)
-            + usize::from(list.toolchain(r) != world.toolchain(at))
-            + usize::from(list.member(r) != c.member)
-            + usize::from(list.refused(r) != world.refused(at))
-            + usize::from(!world.texts.crate_env(at).is_some_and(|env| same_facts(&env.facts(), &list.env_facts(r))));
+        if r != at {
+            differ(here, Fact::Row, Shown::At(r), Shown::At(at));
+        }
+        let pairs: [(Fact, Shown<'a>, Shown<'a>); 10] = [
+            (Fact::TestCfg, Shown::Flag(list.test(r)), Shown::Flag(cfg_test(world, at))),
+            (Fact::Package, Shown::Text(list.package(r)), Shown::Text(c.package)),
+            (Fact::Name, Shown::Text(list.name(r)), Shown::Text(c.input.name)),
+            (Fact::Root, Shown::Text(list.root(r)), Shown::Text(c.input.root)),
+            (Fact::ShownFrom, Shown::Text(list.shown_from(r)), Shown::Text(c.input.shown_from)),
+            (Fact::SideMacro, Shown::Flag(list.side(r) == Side::Macro), Shown::Flag(c.side == Side::Macro)),
+            (Fact::ProcMacro, Shown::Flag(list.proc_macro(r)), Shown::Flag(c.proc_macro)),
+            (Fact::Toolchain, Shown::Flag(list.toolchain(r)), Shown::Flag(world.toolchain(at))),
+            (Fact::Member, Shown::Flag(list.member(r)), Shown::Flag(c.member)),
+            (Fact::Refused, Shown::Flag(list.refused(r)), Shown::Flag(world.refused(at))),
+        ];
+        for (fact, listed, made) in pairs {
+            if listed != made {
+                differ(here, fact, listed, made);
+            }
+        }
+        // The facts are many: the crate name shown (the world's `None` when it made no
+        // environment for the crate); `same_facts` holds the whole comparison.
+        if !world.texts.crate_env(at).is_some_and(|env| same_facts(&env.facts(), &list.env_facts(r))) {
+            differ(here, Fact::EnvFacts, Shown::Text(list.env_facts(r).crate_name), world.texts.crate_env(at).map_or(Shown::None, |_| Shown::Text(c.input.name)));
+        }
         let mut deps = list.deps_named(r);
         for (name, dep) in c.input.deps.iter() {
             match deps.next() {
                 Some((n, row)) if n == *name && list.key(row) == world.crates[*dep].input.key => {}
-                _ => differ += 1,
+                Some((n, row)) if n == *name => differ(here, Fact::DepKey, Shown::Id(list.key(row).0.0), Shown::Id(world.crates[*dep].input.key.0.0)),
+                Some((n, _)) => differ(here, Fact::DepName, Shown::Text(n), Shown::Text(*name)),
+                None => differ(here, Fact::Dep, Shown::None, Shown::Text(*name)),
             }
         }
-        differ += deps.count();
+        for (n, _) in deps {
+            differ(here, Fact::Dep, Shown::Text(n), Shown::None);
+        }
     }
     let rows = list.sysroot();
     for (i, id) in CrateGraph::sysroot(world).iter().enumerate() {
         let want = id.map(|at| world.crates[at].input.key);
-        if want != rows[i].map(|r| list.key(r)) {
-            differ += 1;
+        let listed = rows[i].map(|r| list.key(r));
+        if want != listed {
+            let shown = |key: Option<CrateItemKey>| key.map_or(Shown::None, |key| Shown::Id(key.0.0));
+            differ(None, Fact::Sysroot, shown(listed), shown(want));
         }
     }
-    if check_packs {
+    if packs == Packs::Compared {
         let (packs, origins) = (world.texts.packs(), world.texts.origins());
-        differ += packs.len().abs_diff(list.trees());
+        if packs.len() != list.trees() {
+            differ(None, Fact::TreeCount, Shown::Count(list.trees()), Shown::Count(packs.len()));
+        }
         for (k, (pack, origin)) in packs.iter().zip(origins.iter()).enumerate() {
-            if list.tree(k + 1) != Some(TreeRow { origin: *origin, kind: pack.kind(), files: pack.tree().0 }) {
-                differ += 1;
+            let listed = list.tree(k + 1);
+            if listed != Some(TreeRow { origin: *origin, kind: pack.kind(), files: pack.tree().0 }) {
+                differ(None, Fact::TreeFiles, listed.map_or(Shown::None, |row| Shown::Id(row.files)), Shown::Id(pack.tree().0));
             }
         }
     }
     let mut corrected = list.corrected();
     for (tree, path, text) in world.texts.corrected().iter() {
-        if corrected.next() != Some((*tree, *path, *text)) {
-            differ += 1;
+        let listed = corrected.next();
+        if listed != Some((*tree, *path, *text)) {
+            differ(None, Fact::Corrected, listed.map_or(Shown::None, |(_, path, _)| Shown::Text(path)), Shown::Text(*path));
         }
     }
-    differ + corrected.count()
+    for (_, path, _) in corrected {
+        differ(None, Fact::Corrected, Shown::Text(path), Shown::None);
+    }
 }

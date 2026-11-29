@@ -152,7 +152,7 @@ fn torn(early: bool, fresh: &Read) -> (u32, u32) {
             let root = test_root();
             let first = process(Sim::new(53, Faults::default()), 1, &root);
             first.cut(Some(Cut::After(at)));
-            let reached = command(&first, early).is_ok();
+            let reached = super::lent::reached_or_cut(command(&first, early)).expect("the command refused by more than the cut");
             let mut sim = first.into_store().into_driver();
             // The process is gone either way, and its flip lock with it.
             if power {
@@ -165,6 +165,7 @@ fn torn(early: bool, fresh: &Read) -> (u32, u32) {
                 Ok(home) => broken(&home, reached),
                 Err(error) => {
                     eprintln!("phase commit: a reopen after a cut at {at} (power {power}) refused a read: {error}");
+                    bstd::error::ignored(error, super::TestIgnore::CountedBroken);
                     Some("a reopen refused a read")
                 }
             };
@@ -174,6 +175,7 @@ fn torn(early: bool, fresh: &Read) -> (u32, u32) {
                 Ok(_) => Some("the next request read other than a fresh build"),
                 Err(error) => {
                     eprintln!("phase commit: the next request after a cut at {at} (power {power}) was refused: {error}");
+                    bstd::error::ignored(error, super::TestIgnore::CountedBroken);
                     Some("the next request was refused")
                 }
             });
@@ -1058,7 +1060,7 @@ fn barrier_ordered_commits_cut_full_syncs_and_survive_power_cuts_at_every_step()
         driven.set_commit_durability(CommitDurability::Barrier);
         let lent = Lent::new(driven, &root);
         lent.cut(Some(Cut::After(cut_at)));
-        let _reached = command(&lent, false).is_ok();
+        let _reached = super::lent::reached_or_cut(command(&lent, false)).expect("the command refused by more than the cut");
         let tally = lent.put_tally();
         assert_eq!(tally.disk.syncs, 0, "Barrier mode must issue zero Effect::Sync");
         let mut sim = lent.into_store().into_driver();

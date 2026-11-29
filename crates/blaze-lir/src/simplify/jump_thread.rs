@@ -35,7 +35,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Edit, Edge, Item, NONE, coalesce_cfg, dead, each, filled, reachable, rebuild},
+    dce::{Edit, Edge, Item, NONE, coalesce_cfg, dead, each, filled, for_each_use, reachable, rebuild},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -270,22 +270,10 @@ impl<A: Allocator + Copy> CrossUses<A> {
         let mut pairs: Vec<(u32, u32), A> = Vec::new_in(alloc);
         for &b in cfg.inner.rpo.iter() {
             for inst in view.block(Block(b)) {
-                each(view, inst, |item| match item {
-                    Item::Value(v) => {
-                        if at(&cfg.owner, to_idx(v), NONE) != b {
-                            pairs.push((v, b));
-                        }
+                for_each_use(view, inst, |v| {
+                    if at(&cfg.owner, to_idx(v), NONE) != b {
+                        pairs.push((v, b));
                     }
-                    Item::Edge(Edge { args: Some((args_start, args_len)), .. }) => {
-                        if let Some(slice) = view.extra.get(args_start..args_start + args_len) {
-                            for &v in slice {
-                                if at(&cfg.owner, to_idx(v), NONE) != b {
-                                    pairs.push((v, b));
-                                }
-                            }
-                        }
-                    }
-                    Item::Edge(Edge { args: None, .. }) => {}
                 });
             }
         }

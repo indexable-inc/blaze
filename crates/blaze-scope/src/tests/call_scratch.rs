@@ -54,14 +54,14 @@ impl Par for ScratchPar {
         }
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
         if self.mode == Scratch::Kept {
             return Scratch::Kept;
         }
         let mut frame = self.frame.try_borrow_mut().unwrap_or_else(|_| panic!("a call's scratch was asked again inside a call (resolve.rs `expand_decls` is not re-entered)"));
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         self.calls.set(self.calls.get() + 1);
         Scratch::Reset
@@ -99,7 +99,7 @@ fn run<'o>(mode: Scratch, text: &str, out: Alloc<'o>) -> Ran<'o> {
     let peak = home.peak();
     let abandoned = home.abandoned().bytes;
     let krate = names.krate(0);
-    let record = crate::names_record::encode(krate, g).unwrap_or_else(|e| panic!("the names record: {e:?}"));
+    let record = crate::names_record::encode(blaze_own::Arena::of(bump), krate).unwrap_or_else(|e| panic!("the names record: {e:?}"));
     let record = AVec::from_slice_in(&record[..], out);
     let mut made: AVec<'_, (ItemKey, &str, Option<&[u8]>)> = AVec::with_capacity_in(krate.expansions.len(), g);
     made.extend(krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text, m.origins.ok()))));

@@ -76,8 +76,8 @@ pub struct ScriptError {
     pub why: ScriptWhy,
 }
 
-impl std::fmt::Display for ScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let package = &self.package;
         match &self.why {
             ScriptWhy::Limit(limit, why) => write!(f, "the build script of {package} ran past its {limit:?} limit: {why}"),
@@ -100,7 +100,7 @@ impl std::fmt::Display for ScriptError {
     }
 }
 
-impl std::error::Error for ScriptError {}
+impl core::error::Error for ScriptError {}
 
 /// Why the runtime could not be made.
 #[derive(Debug)]
@@ -111,8 +111,8 @@ pub enum RuntimeError {
     Link(String),
 }
 
-impl std::fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RuntimeError::Engine(error) => write!(f, "the build-script runtime could not initialize: {error}"),
             RuntimeError::Link(error) => write!(f, "the build-script runtime could not be prepared: {error}"),
@@ -120,7 +120,7 @@ impl std::fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl core::error::Error for RuntimeError {}
 
 /// Native build-script runtime backed by confined host execution (`bstd::procs::hermetic`).
 pub struct ScriptRuntime {
@@ -266,7 +266,8 @@ impl ScriptRuntime {
     }
 
     /// The record's base key of `script` run by `loaded` with `env`.
-    pub fn base(&self, loaded: &LoadedScript, script: &Script, env: &Env<'_>) -> ContentId {
+    /// `alloc` holds the key's scratch encoding for the call.
+    pub fn base(&self, loaded: &LoadedScript, script: &Script, env: &Env<'_>, alloc: Alloc<'_>) -> ContentId {
         let inputs = KeyInputs {
             module: loaded.sha256,
             env,
@@ -278,7 +279,9 @@ impl ScriptRuntime {
             limits: script.limits,
             runner: RunnerKey::Wasm,
         };
-        let mut scratch = blaze_own::Vec::new_in(Alloc::global());
+        let mut scratch = blaze_own::Vec::new_in(alloc);
+        // Brief S1: the `links` dependencies' files the sandbox serves are not text of this
+        // script; their content is in the key (`DepViews::key`: the base itself with none).
         script.deps.key(key::base(&inputs, &mut scratch))
     }
 
@@ -333,7 +336,7 @@ impl ScriptRuntime {
     /// [`crate::native_bridge::run_native_build_script`], parsing its `cargo:` directives and
     /// `OUT_DIR` files into [`ScriptRun`].
     pub fn run<'a>(&self, loaded: &LoadedScript, script: Arc<Script>, env: &Env<'_>, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
-        let base = self.base(loaded, &script, env);
+        let base = self.base(loaded, &script, env, alloc);
         self.fresh(loaded, script, base, alloc)
     }
 

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_hash::{FixedState, Map, MapOpts, Set};
 use blaze_ids::rng::SplitMix64;
@@ -527,7 +527,7 @@ fn the_executor_adds_what_work_finds_and_fails_on_a_panic() {
     let mut machine = Machine::new(Config { io: 2, work: 2, keep_going: true }).unwrap();
     let mut trace = Vec::new();
     let mut records = Vec::new();
-    let drove = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let drove = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         drive(
             &mut machine,
             vec![spec(0, NodeKind::Manifest, &[], Pool::Io, 1)],
@@ -560,7 +560,8 @@ fn the_executor_adds_what_work_finds_and_fails_on_a_panic() {
     assert_eq!(machine.state(NodeId(3)), Some(&NodeState::Skipped { because: 2 }));
     // The trace replays to what the build said.
     let trace = Trace { config: machine.config(), inputs: trace };
-    let replayed: Vec<Record> = Trace::read(&trace.write())
+    let alloc = blaze_own::testing::heap().alloc();
+    let replayed: Vec<Record> = Trace::read(&trace.write(alloc), alloc)
         .unwrap()
         .replay()
         .unwrap()
@@ -588,9 +589,88 @@ fn traces_replay_as_they_were() {
     names.sort();
     assert!(!names.is_empty());
     for path in names {
-        let trace = Trace::read(&std::fs::read_to_string(&path).unwrap())
-            .unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let alloc = blaze_own::testing::heap().alloc();
+        let trace = Trace::read(&text, alloc).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
         let outputs = trace.replay().unwrap_or_else(|why| panic!("{}: {why}", path.display()));
         expect_file![path.with_extension("out")].assert_eq(&render(&outputs));
     }
+}
+
+/// A trace is written as these lines, the shape serde's derives gave (so the traces of
+/// `traces/` they wrote read unchanged): every input, every outcome, a key and none.
+#[test]
+fn a_trace_is_these_lines() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let spec = |id, key| Spec {
+        id: NodeId(id),
+        kind: NodeKind::Codegen,
+        name: "a\"\u{e9}\n".to_owned(),
+        deps: vec![NodeId(1), NodeId(2)],
+        pool: Pool::Work,
+        cost: 3,
+        key,
+    };
+    let trace = Trace {
+        config: Config { io: 2, work: 8, keep_going: true },
+        inputs: vec![
+            Input::Add { at_ns: 0, nodes: vec![spec(3, None), spec(4, Some(crate::Key([7; 32])))] },
+            Input::Close { at_ns: 1 },
+            Input::Done { at_ns: 2, id: NodeId(3), outcome: Outcome::Built, added: vec![] },
+            Input::Done { at_ns: 3, id: NodeId(4), outcome: Outcome::Cached { remote: true }, added: vec![] },
+            Input::Done { at_ns: 4, id: NodeId(5), outcome: Outcome::Failed { why: "x".to_owned() }, added: vec![] },
+            Input::Done { at_ns: 5, id: NodeId(6), outcome: Outcome::FailedOpen { why: "".to_owned() }, added: vec![] },
+        ],
+    };
+    let sevens = ["7"; 32].join(",");
+    let node = |id: u32, key: &str| {
+        format!(r#"{{"id":{id},"kind":"Codegen","name":"a\"é\n","deps":[1,2],"pool":"Work","cost":3,"key":{key}}}"#)
+    };
+    let want = [
+        r#"{"io":2,"work":8,"keep_going":true}"#.to_owned(),
+        format!(r#"{{"Add":{{"at_ns":0,"nodes":[{},{}]}}}}"#, node(3, "null"), node(4, &format!("[{sevens}]"))),
+        r#"{"Close":{"at_ns":1}}"#.to_owned(),
+        r#"{"Done":{"at_ns":2,"id":3,"outcome":"Built","added":[]}}"#.to_owned(),
+        r#"{"Done":{"at_ns":3,"id":4,"outcome":{"Cached":{"remote":true}},"added":[]}}"#.to_owned(),
+        r#"{"Done":{"at_ns":4,"id":5,"outcome":{"Failed":{"why":"x"}},"added":[]}}"#.to_owned(),
+        r#"{"Done":{"at_ns":5,"id":6,"outcome":{"FailedOpen":{"why":""}},"added":[]}}"#.to_owned(),
+    ];
+    let written = trace.write(alloc);
+    assert_eq!(written.as_str(), want.map(|it| it + "\n").concat());
+    assert_eq!(Trace::read(&written, alloc).unwrap(), trace);
+}
+
+/// A trace is read strictly: a field, a variant or a key of the wrong length is refused with
+/// its line and path, and a spec with its key left out has none, as before keys were written.
+#[test]
+fn a_trace_is_read_strictly() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let config = r#"{"io":1,"work":1,"keep_going":false}"#;
+    let spec = r#"{"id":1,"kind":"Std","name":"std","deps":[],"pool":"Io","cost":1}"#;
+    let read = |inputs: &str| Trace::read(&format!("{config}\n\n{inputs}\n"), alloc).map_err(|it| it.to_string());
+    let good = read(&format!(r#"{{"Add":{{"at_ns":0,"nodes":[{spec}]}}}}"#)).unwrap();
+    let Input::Add { nodes, .. } = &good.inputs[0] else { unreachable!("an add") };
+    assert_eq!(nodes[0].key, None);
+    let cases = [
+        (r#"{"Clsoe":{"at_ns":0}}"#, r#"line 3: Clsoe: unknown variant "Clsoe" (did you mean "Close"?)"#),
+        (r#"{"Close":{"at_ns":0,"ok":true}}"#, r#"line 3: Close: unknown field "ok""#),
+        (r#"{"Close":{"at_ns":0},"Add":{}}"#, "line 3: the value: not a variant: a map of 2 keys"),
+        (
+            r#"{"Done":{"at_ns":0,"id":1,"outcome":"Cahced","added":[]}}"#,
+            r#"line 3: Done.outcome: unknown variant "Cahced""#,
+        ),
+        (
+            r#"{"Done":{"at_ns":0,"id":1,"outcome":{"Cached":{"remote":1}},"added":[]}}"#,
+            "line 3: Done.outcome.Cached.remote: expected",
+        ),
+        (
+            r#"{"Add":{"at_ns":0,"nodes":[{"id":1,"kind":"Std","name":"std","deps":[],"pool":"Io","cost":1,"key":[1,2]}]}}"#,
+            "line 3: Add.nodes[0].key: not a Key: 2 bytes, not 32",
+        ),
+    ];
+    for (input, want) in cases {
+        let why = read(input).unwrap_err();
+        assert!(why.starts_with(want), "{why}, not {want}");
+    }
+    assert_eq!(Trace::read("\n \n", alloc).unwrap_err().to_string(), "a trace with no config line");
 }

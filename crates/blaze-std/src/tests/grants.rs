@@ -5,7 +5,7 @@
 
 use std::{cell::Cell, string::String as StdString};
 
-use blaze_own::{SharedAlloc, String, Vec};
+use blaze_own::{String, Vec};
 use blaze_sim::{Config, Tape};
 
 use super::{check, path, root};
@@ -25,7 +25,7 @@ use crate::{
 
 /// The allocator the tests' specs are in.
 fn a() -> LaunchAlloc {
-    SharedAlloc::global()
+    blaze_own::testing::heap().shared()
 }
 
 fn text(raw: &str) -> String<LaunchAlloc> {

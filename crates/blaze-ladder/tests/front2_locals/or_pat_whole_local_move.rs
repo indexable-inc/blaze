@@ -9,11 +9,11 @@
 //! - loop re-initialization combining partial move and whole-local or-pattern move,
 //! - twin: a guarded arm with a by-value drop binding inside an or-pattern is cleanly refused.
 //!
-//! Built and run natively via front2 `run_with` with drop-counter probes asserting exact drop
+//! Built and run natively via front2 `run::run` with drop-counter probes asserting exact drop
 //! count == 1 (zero double-drops, zero leaks) on every path.
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::NewFront;
 
 const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
 
@@ -85,7 +85,7 @@ fn run(rest: &str) -> Result<u8, blaze_own::String<blaze_own::SharedAlloc<'stati
     text.push_str(HEAD);
     text.push_str(rest);
     let files = [SourceFile { path: "src/main.rs", text: text.as_str() }, SourceFile { path: "src/prelude.rs", text: PRELUDE }];
-    run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), alloc).map_err(|e| {
+    blaze_ladder::run::run(&files, "src/main.rs", None, NEW, alloc).map_err(|e| {
         use core::fmt::Write as _;
         let mut out = blaze_own::String::new_in(alloc);
         let _ = write!(&mut out, "{e}");

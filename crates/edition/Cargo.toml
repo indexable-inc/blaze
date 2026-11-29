@@ -10,5 +10,9 @@ repository.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+# The tests' printed text, inline (`FixedString`), in place of std's `format!`.
+blaze-own.workspace = true
+
 [lints]
 workspace = true

@@ -15,12 +15,16 @@
 //! name, never guessed. The output is a function of the bytes alone: tables in file order,
 //! relocations sorted by (section, offset).
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
 
 pub mod ar;
 pub mod descriptor;

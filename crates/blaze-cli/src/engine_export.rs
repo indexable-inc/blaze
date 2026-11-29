@@ -63,6 +63,57 @@ use crate::phases::Phases;
 use crate::run_ids::NotRunnable;
 use crate::{CliError, program, run_names, run_package};
 
+/// Why engine_export.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A worker's message could not be sent because the dispatcher closed the done channel: it
+    /// ended first (the export already returned its result or its error), so no one waits for it.
+    DispatcherEnded,
+    /// A worker's send was stopped by the command's cancellation: the dispatcher's own
+    /// `cx.check()` ends its wait on the same stop, so it does not wait for this message.
+    CommandStopped,
+    /// A worker's failure found while ending a run that already returned an error: the first
+    /// error is the one the export stops with.
+    AfterFailure,
+    /// The local LTO cache already keeps a store fault: the first is the one the export returns.
+    AfterFirstFault,
+    /// Keeping the program's root failed, and the export stops with that error; the toolchain
+    /// root's own failure in the same checkpoint is the second one.
+    AfterRootFailure,
+    /// A worker's result could not be handed in time; the worker sends
+    /// `ExportFromWorker::HandStopped` instead, which fails the export naming the row.
+    HandStoppedTold,
+    /// The LTO LIR batch's own error stands for a worker fault the builder keeps
+    /// ([`CliExportLirBuilder::worker_fault`]): the export returns the fault, which names the cause.
+    LtoWorkerFaultReturned,
+    /// A parallel LTO LIR worker's `RunError` is not `Send`: the coordinator replays the row and
+    /// returns its own error for it.
+    ReplayedOnCoordinator,
+    /// A proc-macro runner answer that was not taken: the caller fails the export with the stop
+    /// (or, for a closed channel, the invariant panics).
+    ProcsAnswerNotTaken,
+    /// The error borrows the export's frame or crate list (`NativeError<'r>`), which the
+    /// command's error outlives: its words are the refusal returned.
+    KeptAsWords,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::DispatcherEnded => "dispatcher-ended: the done channel was closed by the dispatcher, which ended first; no one waits for the message",
+            Ignore::CommandStopped => "command-stopped: the command was cancelled; the dispatcher's own cx.check ends its wait on the same stop",
+            Ignore::AfterFailure => "after-failure: a worker's failure found while ending an export that already stopped with an error; the first error is returned",
+            Ignore::AfterFirstFault => "after-first-fault: the local LTO cache already keeps a store fault, which the export returns; a later one adds nothing",
+            Ignore::AfterRootFailure => "after-root-failure: keeping the program root failed and the export stops with it; the toolchain root's failure in the same checkpoint is the second",
+            Ignore::HandStoppedTold => "hand-stopped-told: a worker's result was not taken in time; the worker sends HandStopped instead, which fails the export naming the row",
+            Ignore::LtoWorkerFaultReturned => "lto-worker-fault-returned: the LTO LIR batch error stands for a worker fault the builder keeps; the export returns that fault, which names the cause",
+            Ignore::ReplayedOnCoordinator => "replayed-on-coordinator: a parallel LTO LIR worker's RunError is not Send; the coordinator replays the row and returns its own error",
+            Ignore::ProcsAnswerNotTaken => "procs-answer-not-taken: the proc-macro runner answer was not taken; the stop it returns fails the export",
+            Ignore::KeptAsWords => "kept-as-words: the export's refusal holds the error's words, which are returned: the error borrows the export's frame or crate list (`NativeError<'r>`) and the command's error outlives both",
+        }
+    }
+}
+
 /// Virtual reservation for the export bump frame (native C image layout and long-lived
 /// `ProgramIn` slices: symbol names, materialized positionless records, and datum word/outside
 /// tables). On 64-bit platforms `Frame::with_reserve` reserves virtual address space only (zero
@@ -283,15 +334,8 @@ fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
                 }
                 continue;
             }
-            let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.bytes.as_slice()).map_err(|why| {
-                box_err(
-                    ExportCliError::KeepRoots {
-                        class: "dep/toolchain typed body",
-                        shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                    },
-                    heap,
-                )
-            })?;
+            let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.bytes.as_slice())
+                .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why }, heap))?;
             match put.class {
                 blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(cas_key),
                 blaze_ladder::code_records::CodeClass::Toolchain if wrote => dep_typed_toolchain.push(cas_key),
@@ -404,25 +448,12 @@ fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
         }
         prev = Some(put.key.0.0);
         if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
-            lent.commit().map_err(|why| {
-                box_err(
-                    ExportCliError::KeepRoots {
-                        class: "dep/toolchain BZIR01 body",
-                        shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                    },
-                    heap,
-                )
-            })?;
+            lent.commit()
+                .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZIR01 body", why }, heap))?;
         }
-        let exists = lent.tag_of(&put.key).map_err(|why| {
-            box_err(
-                ExportCliError::KeepRoots {
-                    class: "dep/toolchain BZIR01 body",
-                    shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                },
-                heap,
-            )
-        })?;
+        let exists = lent
+            .tag_of(&put.key)
+            .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZIR01 body", why }, heap))?;
         let wrote = if exists.is_some() {
             false
         } else {
@@ -432,15 +463,7 @@ fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
                 blaze_keyed::kind::ReservedTag::Drive.tag(),
                 put.bytes.as_slice(),
             )
-            .map_err(|why| {
-                box_err(
-                    ExportCliError::KeepRoots {
-                        class: "dep/toolchain BZIR01 body",
-                        shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                    },
-                    heap,
-                )
-            })?;
+            .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZIR01 body", why }, heap))?;
             true
         };
         match put.class {
@@ -460,22 +483,14 @@ fn persist_worker_typed_batch<'a, D: blaze_core::Driver>(
     batch: Option<crate::engine_body_record::WorkerTypedBatch>,
     dep_typed_program: &mut AVec<'a, blaze_cas::Key>,
     dep_typed_toolchain: &mut AVec<'a, blaze_cas::Key>,
-    frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
     let Some(batch) = batch else { return Ok(()) };
     dep_typed_program.extend_from_slice(batch.hit_program.as_slice());
     for put in batch.puts {
         let cas_key = blaze_cas::Key(put.key.0);
-        let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.bytes.as_slice()).map_err(|why| {
-            box_err(
-                ExportCliError::KeepRoots {
-                    class: "dep/toolchain typed body",
-                    shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                },
-                heap,
-            )
-        })?;
+        let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.bytes.as_slice())
+            .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why }, heap))?;
         match put.class {
             blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(cas_key),
             blaze_ladder::code_records::CodeClass::Toolchain if wrote => dep_typed_toolchain.push(cas_key),
@@ -504,24 +519,12 @@ fn checkpoint_export_roots<D: blaze_core::Driver>(
     dep_typed_program: &[blaze_cas::Key],
     dep_typed_toolchain: &[blaze_cas::Key],
     extra_program_roots: &[blaze_cas::Key],
-    frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
     if let Some(why) = typed.persist_error() {
-        return Err(box_err(
-            ExportCliError::KeepRoots {
-                class: "dep/toolchain typed body",
-                shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-            },
-            heap,
-        ));
+        return Err(box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why: why.clone() }, heap));
     }
-    codes.ensure_persisted().map_err(|why| {
-        box_err(
-            ExportCliError::KeepRoots { class: "program code entries", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-            heap,
-        )
-    })?;
+    codes.ensure_persisted().map_err(|why| box_err(ExportCliError::KeepCode(why), heap))?;
     let mut walked = codes.reached();
     let mut toolchain_made = codes.toolchain_made();
     walked.extend_from_slice(typed.kept_program());
@@ -529,26 +532,19 @@ fn checkpoint_export_roots<D: blaze_core::Driver>(
     walked.extend_from_slice(extra_program_roots);
     toolchain_made.extend_from_slice(typed.kept_toolchain());
     toolchain_made.extend_from_slice(dep_typed_toolchain);
-    let kept_roots = keep_export_roots(lent, today, toolchain, &walked, &toolchain_made);
-    kept_roots.program.map_err(|why| {
-        box_err(
-            ExportCliError::KeepRoots { class: "program code", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-            heap,
-        )
-    })?;
-    kept_roots.toolchain.map_err(|why| {
-        box_err(
-            ExportCliError::KeepRoots { class: "toolchain code", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-            heap,
-        )
-    })?;
+    let ExportRootsKept { program: program_kept, toolchain: toolchain_kept } = keep_export_roots(lent, today, toolchain, &walked, &toolchain_made);
+    match (program_kept, toolchain_kept) {
+        (Ok(_), Ok(_)) => {}
+        (Err(why), toolchain_kept) => {
+            if let Err(later) = toolchain_kept {
+                bstd::error::ignored(later, Ignore::AfterRootFailure);
+            }
+            return Err(box_err(ExportCliError::KeepRoots { class: "program code", why }, heap));
+        }
+        (Ok(_), Err(why)) => return Err(box_err(ExportCliError::KeepRoots { class: "toolchain code", why }, heap)),
+    }
     if lent.needs_commit() {
-        lent.commit().map_err(|why| {
-            box_err(
-                ExportCliError::KeepRoots { class: "store commit", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
+        lent.commit().map_err(|why| box_err(ExportCliError::KeepStore { class: "store commit", why }, heap))?;
     }
     Ok(())
 }
@@ -563,7 +559,7 @@ pub enum ExportCliError {
     /// Native C image layout or export resolution failed.
     Native { shown: AString<'static> },
     /// Building the code builder configuration failed.
-    Builder { shown: AString<'static> },
+    Builder(crate::run_parent::ParentError),
     /// Computing the program's entry roots failed.
     Roots { shown: AString<'static> },
     /// A reached workspace body did not check clean (the call/reachability gate, D151).
@@ -579,12 +575,32 @@ pub enum ExportCliError {
     },
     /// Stepping an instance/static/TLS row in the reachability walk failed.
     Walk { symbol: [u8; 32], shown: AString<'static> },
+    /// Parallel code worker `worker` could not make its names records (run_names.rs `names_in`),
+    /// so the jobs queued to it would never finish: the export stops with its error.
+    WorkerNames { worker: usize, why: run_names::NamesInError },
+    /// Parallel code worker `worker`'s epoch frame could not be reserved: as `WorkerNames`.
+    WorkerFrame { worker: usize, why: bstd::mem::MemError },
+    /// Parallel code worker `worker`'s result for walk row `row` was not taken by the dispatcher
+    /// within `EXPORT_HAND_WAIT` (`stopped`): the row has no result, so the export stops.
+    WorkerHand { worker: usize, row: usize, stopped: bstd::Stopped },
+    /// A parallel LTO LIR worker failed (its names records, its frame, its task, or a proc-macro
+    /// runner answer it was owed): the rows given to it have no LIR, so the export stops.
+    LtoWorker(LirWorkerFault),
+    /// The proc-macro runner answer for code worker `worker` was not taken within
+    /// `EXPORT_HAND_WAIT` (`stopped`): the worker's wait ends and its names records fail.
+    ProcsAnswer { worker: usize, stopped: bstd::Stopped },
     /// Whole-program cross-function LIR inlining and LTO emission failed.
     Lto { shown: AString<'static> },
+    /// The local LTO cache's store refused (the first fault of the run, [`LtoCacheFault`]).
+    LtoCache(LtoCacheFault),
     /// Making a special record (TLS getter or ender) failed.
     Special { what: &'static str, shown: AString<'static> },
     /// Reading a code or datum entry from the store failed.
     Store { symbol: [u8; 32], shown: AString<'static> },
+    /// The store refused the read of the post-LTO record of `symbol` (`LtoCached` row).
+    StoreRead { symbol: [u8; 32], why: blaze_cas::plain::LentError },
+    /// Loading or saving the export's verified-body cache failed (`at`: `load` or `save`).
+    VerifiedCache { at: &'static str, why: crate::test_cache::CacheError },
     /// A code or datum entry was missing from the store right after stepping.
     MissingEntry { symbol: [u8; 32] },
     /// Decoding a code entry, code record, or datum record failed.
@@ -599,10 +615,17 @@ pub enum ExportCliError {
     JitManifest { shown: AString<'static> },
     /// Preparing or patching the JIT-on-call launcher executable failed.
     JitLauncher { shown: AString<'static> },
-    /// Reading or persisting the cross-run `BPG1` PGO profile failed.
-    Pgo { shown: AString<'static> },
+    /// The launcher beside the running blaze could not be named (own_process.rs `launcher_beside`).
+    LauncherBeside(crate::own_process::OwnError),
+    /// Reading the cross-run `BPG1` PGO profile failed: the store's refusal or the record's.
+    Pgo(crate::pgo_store::PgoStoreError),
     /// Persisting the closing program or toolchain store root failed (Rule 3: never silently drop roots).
-    KeepRoots { class: &'static str, shown: AString<'static> },
+    KeepRoots { class: &'static str, why: crate::store::roots::RootError },
+    /// The store refused a write or a commit that keeps the export's records (`class` names
+    /// which: dep/toolchain typed bodies, the walk's LTO LIR cache, the closing commit).
+    KeepStore { class: &'static str, why: blaze_cas::plain::LentError },
+    /// The code store could not show its program code entries persisted.
+    KeepCode(blaze_ladder::code_records::StoreError),
     /// Invalid output path supplied via `-o` / `--output`.
     BadOutputPath { path: AString<'static>, why: OutputPathIssue },
     /// Opening the output folder failed.
@@ -616,6 +639,57 @@ pub enum ExportCliError {
     /// Marking the published file executable (`0o755`) failed.
     #[cfg(unix)]
     Chmod { path: AString<'static>, errno: blaze_sys::Errno },
+}
+
+/// Why the local LTO cache ([`HomeLtoCache`]) stopped: its first store fault, kept and returned
+/// after the LTO pass, each naming the key and the store's own error.
+#[derive(Debug)]
+pub(crate) enum LtoCacheFault {
+    /// The record under `key` is not a code record.
+    Tag { key: [u8; 32], tag: blaze_keyed::kind::Tag },
+    /// The store refused the read of `key`.
+    Read { key: [u8; 32], why: blaze_cas::plain::LentError },
+    /// The store refused to commit the cache's arena.
+    Commit { why: blaze_cas::plain::LentError },
+    /// The store refused the write of `key`.
+    Write { key: [u8; 32], why: blaze_cas::plain::LentError },
+}
+
+impl fmt::Display for LtoCacheFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LtoCacheFault::Tag { key, tag } => write!(f, "local LTO cache key {} has unexpected tag {tag:?}", Hex(key)),
+            LtoCacheFault::Read { key, why } => write!(f, "reading local LTO cache key {}: {why}", Hex(key)),
+            LtoCacheFault::Commit { why } => write!(f, "committing local LTO cache arena: {why}"),
+            LtoCacheFault::Write { key, why } => write!(f, "writing local LTO cache key {}: {why}", Hex(key)),
+        }
+    }
+}
+
+/// Why a parallel LTO LIR worker of [`CliExportLirBuilder::build_lir_batch`] built nothing more:
+/// the first such fault of a batch, kept by the builder and returned by the export (the
+/// `ExportLtoError` of the batch only says a row is missing).
+#[derive(Debug)]
+pub(crate) enum LirWorkerFault {
+    /// Worker `worker` could not make its names records.
+    Names { worker: usize, why: run_names::NamesInError },
+    /// Worker `worker` could not reserve its epoch frame (`what`: which one).
+    Frame { worker: usize, what: &'static str, why: bstd::mem::MemError },
+    /// The worker task ended without its rows: it panicked or did not end in time.
+    Task(bstd::task::TaskError),
+    /// The proc-macro runner answer for worker `worker` was not taken within `EXPORT_HAND_WAIT`.
+    ProcsAnswer { worker: usize, stopped: bstd::Stopped },
+}
+
+impl fmt::Display for LirWorkerFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LirWorkerFault::Names { worker, why } => write!(f, "LTO LIR worker {worker} made no names records, so it built nothing: {why}"),
+            LirWorkerFault::Frame { worker, what, why } => write!(f, "LTO LIR worker {worker} could not reserve its {what}: {why}"),
+            LirWorkerFault::Task(why) => write!(f, "an LTO LIR worker ended without its rows: {why}"),
+            LirWorkerFault::ProcsAnswer { worker, stopped } => write!(f, "the proc-macro runner answer for LTO LIR worker {worker} was not taken: {stopped}"),
+        }
+    }
 }
 
 struct Hex<'a>(&'a [u8; 32]);
@@ -635,7 +709,7 @@ impl fmt::Display for ExportCliError {
             ExportCliError::UnsupportedHost => write!(f, "blaze build: only arm64 macOS and arm64 Linux hosts are supported (engine_export.rs)"),
             ExportCliError::Frame => write!(f, "blaze build: could not reserve the build scratch frame (engine_export.rs)"),
             ExportCliError::Native { shown } => write!(f, "blaze build: native image: {} (engine_native.rs)", shown.as_str()),
-            ExportCliError::Builder { shown } => write!(f, "blaze build: code builder: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),
             ExportCliError::Roots { shown } => write!(f, "blaze build: program roots: {} (engine_export.rs)", shown.as_str()),
             ExportCliError::NotChecked { krate, function, symbol, row, reached, compiled, cached, why } => write!(
                 f,
@@ -645,9 +719,17 @@ impl fmt::Display for ExportCliError {
                 Hex(symbol)
             ),
             ExportCliError::Walk { symbol, shown } => write!(f, "blaze build: compiling symbol {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::WorkerNames { worker, why } => write!(f, "blaze build: code worker {worker} made no names records, so it compiles nothing: {why} (engine_export.rs `run_export_worker_epoch`)"),
+            ExportCliError::WorkerFrame { worker, why } => write!(f, "blaze build: code worker {worker} could not reserve its frame, so it compiles nothing: {why} (engine_export.rs `run_export_code_worker`)"),
+            ExportCliError::WorkerHand { worker, row, stopped } => write!(f, "blaze build: code worker {worker}'s result for walk row {row} was not taken by the dispatcher: {stopped} (engine_export.rs `run_export_worker_epoch`)"),
+            ExportCliError::LtoWorker(fault) => write!(f, "blaze build: {fault} (engine_export.rs `CliExportLirBuilder::build_lir_batch`)"),
+            ExportCliError::ProcsAnswer { worker, stopped } => write!(f, "blaze build: the proc-macro runner answer for code worker {worker} was not taken: {stopped} (engine_export.rs `walk_remaining_parallel`)"),
             ExportCliError::Lto { shown } => write!(f, "blaze build: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::LtoCache(fault) => write!(f, "blaze build: {fault} (engine_export.rs `HomeLtoCache`)"),
             ExportCliError::Special { what, shown } => write!(f, "blaze build: building {what}: {} (engine_export.rs)", shown.as_str()),
             ExportCliError::Store { symbol, shown } => write!(f, "blaze build: reading code entry {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::StoreRead { symbol, why } => write!(f, "blaze build: reading the post-LTO record of {}: {why} (engine_export.rs)", Hex(symbol)),
+            ExportCliError::VerifiedCache { at, why } => write!(f, "blaze build: {at} of the verified-body cache failed: {why} (engine_export.rs)"),
             ExportCliError::MissingEntry { symbol } => write!(f, "blaze build: code entry {} missing from store after step (engine_export.rs)", Hex(symbol)),
             ExportCliError::Decode { symbol, what, shown } => write!(f, "blaze build: decoding {what} {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
             ExportCliError::Position { symbol, shown } => write!(f, "blaze build: resolving source position in {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
@@ -655,8 +737,11 @@ impl fmt::Display for ExportCliError {
             ExportCliError::Export(error) => write!(f, "blaze build: {error}"),
             ExportCliError::JitManifest { shown } => write!(f, "blaze jit-exec: manifest: {} (jit_exec.rs)", shown.as_str()),
             ExportCliError::JitLauncher { shown } => write!(f, "blaze build: jit launcher: {} (engine_export.rs)", shown.as_str()),
-            ExportCliError::Pgo { shown } => write!(f, "blaze build: {} (pgo_store.rs)", shown.as_str()),
-            ExportCliError::KeepRoots { class, shown } => write!(f, "blaze build: keeping {class} root failed: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::LauncherBeside(why) => write!(f, "blaze build: jit launcher: {why} (engine_export.rs)"),
+            ExportCliError::Pgo(why) => write!(f, "blaze build: {why} (pgo_store.rs)"),
+            ExportCliError::KeepRoots { class, why } => write!(f, "blaze build: keeping {class} root failed: {why} (engine_export.rs)"),
+            ExportCliError::KeepStore { class, why } => write!(f, "blaze build: keeping {class} in the store failed: {why} (engine_export.rs)"),
+            ExportCliError::KeepCode(why) => write!(f, "blaze build: keeping program code entries failed: {why} (engine_export.rs `checkpoint_export_roots`)"),
             ExportCliError::BadOutputPath { path, why } => write!(f, "blaze build: invalid output path `{}`: {why} (engine_export.rs)", path.as_str()),
             ExportCliError::OutputHome(error) => write!(f, "blaze build: output directory: {error} (engine_export.rs)"),
             ExportCliError::OutputPath(error) => write!(f, "blaze build: output path: {error} (engine_export.rs)"),
@@ -895,7 +980,7 @@ pub(crate) fn command(
     let stats = flags.stats;
     let output_flag = flags.output;
     let view = flags.view.unwrap_or(blaze_report::frame::plain::View::Person);
-    let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, false);
+    let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, false)?;
     let line = crate::run_line::LineOpts { live: line.live && !flags.quiet, ..line };
     let profile_tag = match target {
         BuildTarget::Native if flags.release => "release",
@@ -1567,36 +1652,12 @@ fn load_one_walk_edge_cache<'a, D: blaze_core::Driver>(
     let rec_key = match lent.pointed(tag, &ptr_key) {
         Ok(Some(key)) => key,
         Ok(None) | Err(blaze_cas::plain::LentError::TargetGone { .. }) => return Ok(None),
-        Err(why) => {
-            return Err(box_err(
-                ExportCliError::KeepRoots {
-                    class: "walk edge cache pointer",
-                    shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                },
-                heap,
-            ));
-        }
+        Err(why) => return Err(box_err(ExportCliError::KeepStore { class: "walk edge cache pointer", why }, heap)),
     };
     let held = lent
         .get(&rec_key)
-        .map_err(|why| {
-            box_err(
-                ExportCliError::KeepRoots {
-                    class: "walk edge cache record",
-                    shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                },
-                heap,
-            )
-        })?
-        .ok_or_else(|| {
-            box_err(
-                ExportCliError::KeepRoots {
-                    class: "walk edge cache record",
-                    shown: owned_str("BLZCEG01 pointer names a missing record", heap.alloc()),
-                },
-                heap,
-            )
-        })?;
+        .map_err(|why| box_err(ExportCliError::KeepStore { class: "walk edge cache record", why }, heap))?
+        .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: rec_key.0.0 }, heap))?;
     if held.tag != tag {
         return Err(box_err(
             ExportCliError::Decode {
@@ -1638,8 +1699,9 @@ fn save_one_walk_edge_cache<D: blaze_core::Driver>(
     }
     let encoded = cache.encode(heap.alloc()).map_err(|why| {
         box_err(
-            ExportCliError::KeepRoots {
-                class: "walk edge cache encode",
+            ExportCliError::Decode {
+                symbol: ptr_key.0.0,
+                what: "BLZCEG01 walk edge cache encode",
                 shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
             },
             heap,
@@ -1650,35 +1712,13 @@ fn save_one_walk_edge_cache<D: blaze_core::Driver>(
     let already_current = matches!(lent.pointed(tag, &ptr_key), Ok(Some(cur)) if cur == rec_key);
     if !already_current {
         if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
-            lent.commit().map_err(|why| {
-                box_err(
-                    ExportCliError::KeepRoots {
-                        class: "walk edge cache commit",
-                        shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                    },
-                    heap,
-                )
-            })?;
+            lent.commit()
+                .map_err(|why| box_err(ExportCliError::KeepStore { class: "walk edge cache commit", why }, heap))?;
         }
         lent.put(&rec_key, blaze_cas::plain::Namespace::LOCAL, tag, encoded.as_slice())
-            .map_err(|why| {
-                box_err(
-                    ExportCliError::KeepRoots {
-                        class: "walk edge cache put",
-                        shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                    },
-                    heap,
-                )
-            })?;
-        lent.point(tag, &ptr_key, &rec_key).map_err(|why| {
-            box_err(
-                ExportCliError::KeepRoots {
-                    class: "walk edge cache point",
-                    shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                },
-                heap,
-            )
-        })?;
+            .map_err(|why| box_err(ExportCliError::KeepStore { class: "walk edge cache put", why }, heap))?;
+        lent.point(tag, &ptr_key, &rec_key)
+            .map_err(|why| box_err(ExportCliError::KeepStore { class: "walk edge cache point", why }, heap))?;
     }
     dep_typed_program.push(ptr_key);
     dep_typed_program.push(rec_key);
@@ -1770,9 +1810,9 @@ impl<'a> WalkEdgeRecorder<'a> {
         }
         .map_err(|why| {
             box_err(
-                ExportCliError::KeepRoots {
-                    class: "walk edge cache record",
-                    shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
+                ExportCliError::Walk {
+                    symbol: symbol.0,
+                    shown: owned_fmt(format_args!("walk edge cache record: {why}"), frame, heap.alloc()),
                 },
                 heap,
             )
@@ -1802,9 +1842,9 @@ impl<'a> WalkEdgeRecorder<'a> {
             }
             .map_err(|why| {
                 box_err(
-                    ExportCliError::KeepRoots {
-                        class: "walk edge cache closed record",
-                        shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
+                    ExportCliError::Walk {
+                        symbol: symbol.0,
+                        shown: owned_fmt(format_args!("walk edge cache closed record: {why}"), frame, heap.alloc()),
                     },
                     heap,
                 )
@@ -2697,7 +2737,7 @@ fn collect_lto_worker_parts<T>(
     Ok(out)
 }
 
-/// `Cx::scope`-backed parallel executor for `optimize_export_workspace_par`: dynamically steals
+/// `Cx::scope`-backed parallel executor for `optimize_export_all_par_cached`: dynamically steals
 /// work across `workers` with one reusable bump [`Frame`] per worker and returns results in exact
 /// ascending index order (Rule 25).
 struct CliLtoRunner<'c> {
@@ -3277,7 +3317,7 @@ struct HomeLtoCache<'m, 'w, 'o, 'i, 'p, 'f, 's, 'r, 'g, D: blaze_core::Driver> {
     progress: Option<&'g CliLtoProgress<'g>>,
     touched_program: core::cell::RefCell<blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>>,
     touched_toolchain: core::cell::RefCell<blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>>,
-    io_error: core::cell::RefCell<Option<AString<'static>>>,
+    io_error: core::cell::RefCell<Option<LtoCacheFault>>,
 }
 
 impl<'m, 'w, 'o, 'i, 'p, 'f, 's, 'r, 'g, D: blaze_core::Driver>
@@ -3317,8 +3357,23 @@ impl<'m, 'w, 'o, 'i, 'p, 'f, 's, 'r, 'g, D: blaze_core::Driver>
         }
     }
 
-    fn take_error(&self) -> Option<AString<'static>> {
+    fn take_error(&self) -> Option<LtoCacheFault> {
         self.io_error.borrow_mut().take()
+    }
+
+    /// Keeps `fault` as the cache's fault unless one is already kept: the first fault is the one
+    /// the export returns ([`HomeLtoCache::take_error`]); a later one is given to `ignored`.
+    /// Every caller tests `io_error` first, so a second fault means two faults raced in one call.
+    fn keep_fault(&self, fault: LtoCacheFault) {
+        let mut slot = self.io_error.borrow_mut();
+        match slot.replace(fault) {
+            None => {}
+            Some(first) => {
+                if let Some(later) = slot.replace(first) {
+                    bstd::error::ignored(later, Ignore::AfterFirstFault);
+                }
+            }
+        }
     }
 
     fn into_touched_keys(
@@ -3380,11 +3435,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         match self.lent.get(&cas_key) {
             Ok(Some(rec)) => {
                 if !blaze_keyed::kind::ReservedTag::Code.is(rec.tag) {
-                    *self.io_error.borrow_mut() = Some(owned_fmt(
-                        format_args!("local LTO cache key {} has unexpected tag {:?}", Hex(&key), rec.tag),
-                        self.frame,
-                        self.heap.alloc(),
-                    ));
+                    self.keep_fault(LtoCacheFault::Tag { key, tag: rec.tag });
                     return None;
                 }
                 self.touched_program.borrow_mut().push(cas_key);
@@ -3394,11 +3445,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             }
             Ok(None) => None,
             Err(why) => {
-                *self.io_error.borrow_mut() = Some(owned_fmt(
-                    format_args!("reading local LTO cache key {}: {why}", Hex(&key)),
-                    self.frame,
-                    self.heap.alloc(),
-                ));
+                self.keep_fault(LtoCacheFault::Read { key, why });
                 None
             }
         }
@@ -3416,11 +3463,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         match self.lent.get(&cas_key) {
             Ok(Some(rec)) => {
                 if !blaze_keyed::kind::ReservedTag::Code.is(rec.tag) {
-                    *self.io_error.borrow_mut() = Some(owned_fmt(
-                        format_args!("local LTO cache key {} has unexpected tag {:?}", Hex(&key), rec.tag),
-                        self.frame,
-                        self.heap.alloc(),
-                    ));
+                    self.keep_fault(LtoCacheFault::Tag { key, tag: rec.tag });
                     return Some(false);
                 }
                 on_hit(rec.bytes);
@@ -3428,11 +3471,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             }
             Ok(None) => Some(false),
             Err(why) => {
-                *self.io_error.borrow_mut() = Some(owned_fmt(
-                    format_args!("reading local LTO cache key {}: {why}", Hex(&key)),
-                    self.frame,
-                    self.heap.alloc(),
-                ));
+                self.keep_fault(LtoCacheFault::Read { key, why });
                 Some(false)
             }
         }
@@ -3450,11 +3489,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         if self.lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES
             && let Err(why) = self.lent.commit()
         {
-            *self.io_error.borrow_mut() = Some(owned_fmt(
-                format_args!("committing local LTO cache arena: {why}"),
-                self.frame,
-                self.heap.alloc(),
-            ));
+            self.keep_fault(LtoCacheFault::Commit { why });
             return;
         }
         match self.lent.put(
@@ -3467,11 +3502,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
                 self.record_touched(is_toolchain, cas_key);
             }
             Err(why) => {
-                *self.io_error.borrow_mut() = Some(owned_fmt(
-                    format_args!("writing local LTO cache key {}: {why}", Hex(&key)),
-                    self.frame,
-                    self.heap.alloc(),
-                ));
+                self.keep_fault(LtoCacheFault::Write { key, why });
             }
         }
     }
@@ -3648,6 +3679,37 @@ struct CliExportLirBuilder<'c, 'f, 'p, 'n, 'w, 'i, 'b> {
     maker: &'c mut Maker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     unified_stats: crate::run_parent::UnifiedFastPathStats,
     heap: &'static blaze_own::Heap,
+    /// The first parallel worker fault of a batch, which `ExportLtoError` cannot hold: taken by
+    /// the export after the LTO pass and returned as `ExportCliError::LtoWorker`.
+    worker_fault: Option<LirWorkerFault>,
+}
+
+/// Hands a proc-macro runner `answer` to the worker waiting on `ch`, by `by`'s deadline: `Err`
+/// with the stop when the wait ended first (the worker's own wait then ends, so it builds nothing
+/// more and the caller fails the export). A stop by the command's cancellation is no fault: every
+/// wait of the command ends on it.
+fn hand_procs_answer(
+    ch: &bstd::sync::chan::OwnedChan<ExportProcsAnswer, SharedAlloc<'static>>,
+    by: &Cx,
+    answer: ExportProcsAnswer,
+) -> Result<(), bstd::Stopped> {
+    match ch.send(by, answer) {
+        Ok(()) => Ok(()),
+        Err(bstd::sync::chan::SendError::Stopped { value, stopped: stopped @ bstd::Stopped::Cancelled { .. } }) => {
+            bstd::error::ignored(value, Ignore::CommandStopped);
+            bstd::error::ignored(stopped, Ignore::CommandStopped);
+            Ok(())
+        }
+        Err(bstd::sync::chan::SendError::Stopped { value, stopped }) => {
+            bstd::error::ignored(value, Ignore::ProcsAnswerNotTaken);
+            Err(stopped)
+        }
+        Err(bstd::sync::chan::SendError::Closed(closed)) => {
+            bstd::error::ignored(closed, Ignore::ProcsAnswerNotTaken);
+            unreachable!("INVARIANT: a proc-macro answer channel is closed only by its server after it stops serving (engine_export.rs)")
+        }
+        Err(bstd::sync::chan::SendError::Full { .. }) => unreachable!("INVARIANT: `send` waits for room; only `try_send` is refused as full (bstd chan.rs)"),
+    }
 }
 
 impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
@@ -3772,6 +3834,20 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
         enum WorkerLirErr {
             Verify { symbol: [u8; 32], error: blaze_lir::VerifyError },
             BuildFailedRow { row: usize, why: String<SharedAlloc<'static>> },
+            /// The worker built nothing more (its names records, a frame, its task, or a proc
+            /// answer it was owed): the export returns this cause.
+            Fault(LirWorkerFault),
+        }
+
+        /// `first` kept, `next` given to `ignored` when a first error is already kept.
+        fn keep_first(first: Option<WorkerLirErr>, next: WorkerLirErr) -> Option<WorkerLirErr> {
+            match first {
+                None => Some(next),
+                Some(first) => {
+                    bstd::error::ignored(next, Ignore::AfterFailure);
+                    Some(first)
+                }
+            }
         }
 
         type WorkerLirItem = Result<
@@ -3830,8 +3906,12 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                     let mut worker_unified_stats = crate::run_parent::UnifiedFastPathStats::default();
                     let mut unified_frame: Option<Frame> = None;
                     let mut unified_scratch: Option<Frame> = None;
-                    let Ok(mut worker_frame) = Frame::with_reserve(LTO_WORKER_FRAME_RESERVE, bstd::mem::Tag::Other) else {
-                        return Ok(local);
+                    let mut worker_frame = match Frame::with_reserve(LTO_WORKER_FRAME_RESERVE, bstd::mem::Tag::Other) {
+                        Ok(frame) => frame,
+                        Err(why) => {
+                            local.push(Err(WorkerLirErr::Fault(LirWorkerFault::Frame { worker: worker_id, what: "epoch frame", why })));
+                            return Ok(local);
+                        }
                     };
                     let mut reset_at = budget.frame_headroom;
                     let mut carry: Option<(usize, usize)> = None;
@@ -3858,7 +3938,10 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                             &worker_frame,
                         ) {
                             Ok(n) => n,
-                            Err(_) => break 'epoch,
+                            Err(why) => {
+                                local.push(Err(WorkerLirErr::Fault(LirWorkerFault::Names { worker: worker_id, why })));
+                                break 'epoch;
+                            }
                         };
                         let reader = sync_typed.reader_persisting(wcx, crates.snapshot(), heap.alloc(), shared);
                         let mut maker: Maker<'_, crate::run_ids::Runnable, SharedTyping<_>> = Maker::of_start(
@@ -3873,7 +3956,10 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                         let mut makes = 0usize;
                         let mut scratch_frame = match Frame::with_reserve(LTO_WORKER_SCRATCH_RESERVE, bstd::mem::Tag::Other) {
                             Ok(f) => f,
-                            Err(_) => break 'epoch,
+                            Err(why) => {
+                                local.push(Err(WorkerLirErr::Fault(LirWorkerFault::Frame { worker: worker_id, what: "scratch frame", why })));
+                                break 'epoch;
+                            }
                         };
 
                         loop {
@@ -3952,22 +4038,24 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                                             copied.extend_from_slice(dn);
                                             declared.push((dt, copied));
                                         }
-                                        if let Some(_) = blaze_ladder::run::make_one::export_lto::prepare_built_lir_in_place(
+                                        // A rewritten body is verified by `prepare_built_lir_in_place`
+                                        // itself (`Ok(true)`); an unchanged one is verified here.
+                                        // Both steps fail with the same `VerifyError`. The
+                                        // `Verified` proof borrows `built.func` and `BuiltLir`
+                                        // holds a plain `Func`, so the proof cannot travel with
+                                        // `built` yet (it did not before either).
+                                        let verified: Result<(), blaze_lir::VerifyError> = match blaze_ladder::run::make_one::export_lto::prepare_built_lir_in_place(
                                             &mut built,
                                             machine,
                                             sc_alloc,
-                                        )
-                                        .err()
-                                        {
-                                            // Fall through to verify error below.
-                                        }
-                                        if let Err(err) = blaze_lir::verify(built.func.view()) {
-                                            local.push(Err(WorkerLirErr::Verify {
-                                                symbol: job.symbol.0,
-                                                error: err,
-                                            }));
-                                        } else {
-                                            local.push(Ok((job.pos, built, declared)));
+                                        ) {
+                                            Ok(true) => Ok(()),
+                                            Ok(false) => blaze_lir::verify(built.func.view()).map(|_proof| ()),
+                                            Err(error) => Err(error),
+                                        };
+                                        match verified {
+                                            Ok(()) => local.push(Ok((job.pos, built, declared))),
+                                            Err(error) => local.push(Err(WorkerLirErr::Verify { symbol: job.symbol.0, error })),
                                         }
                                     }
                                     Err(why) => {
@@ -3976,12 +4064,18 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                                             // `worker_frame` or recorded a `names.records.log()`
                                             // error (`RecordsVoid`); re-run this job once in a
                                             // clean fresh epoch before reporting failure.
+                                            bstd::error::ignored(why, Ignore::ReplayedOnCoordinator);
                                             carry = Some((j_idx, j_end));
                                             continue 'epoch;
                                         }
+                                        // The `RunError` is not `Send`: the coordinator replays this
+                                        // row to return it (below), keeping `why_str` for diagnostics
+                                        // if the coordinator replay unexpectedly succeeds.
+                                        let why_str = export_err_string(format_args!("{why}"), shared);
+                                        bstd::error::ignored(why, Ignore::ReplayedOnCoordinator);
                                         local.push(Err(WorkerLirErr::BuildFailedRow {
                                             row: job.row,
-                                            why: export_err_string(format_args!("{why}"), shared),
+                                            why: why_str,
                                         }));
                                         if j_idx + 1 < j_end {
                                             carry = Some((j_idx + 1, j_end));
@@ -4010,14 +4104,18 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
             ));
         }
 
-        // Serve any proc-macro runner requests while workers run.
+        // Serve any proc-macro runner requests while workers run. An answer not taken in time is
+        // a fault of the batch (the worker's own wait then ends and it builds nothing more).
+        let mut first_err: Option<WorkerLirErr> = None;
         while done_workers.load(core::sync::atomic::Ordering::Acquire) < active_workers {
             while let Ok(worker_id) = procs_asked.try_recv() {
                 let answer: ExportProcsAnswer =
                     self.procs.procs().map_err(|why| export_err_string(format_args!("{why}"), shared));
                 if let Some(ch) = procs_answers.get(worker_id) {
                     let by = self.cx.until(bstd::Deadline::after(self.clock.now().since_start(), crate::parallel_walk::HAND_WAIT));
-                    let _ = ch.send(&by, answer);
+                    if let Err(stopped) = hand_procs_answer(ch, &by, answer) {
+                        first_err = keep_first(first_err, WorkerLirErr::Fault(LirWorkerFault::ProcsAnswer { worker: worker_id, stopped }));
+                    }
                 }
             }
             std::thread::yield_now();
@@ -4028,7 +4126,9 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                 self.procs.procs().map_err(|why| export_err_string(format_args!("{why}"), shared));
             if let Some(ch) = procs_answers.get(worker_id) {
                 let by = self.cx.until(bstd::Deadline::after(self.clock.now().since_start(), crate::parallel_walk::HAND_WAIT));
-                let _ = ch.send(&by, answer);
+                if let Err(stopped) = hand_procs_answer(ch, &by, answer) {
+                    first_err = keep_first(first_err, WorkerLirErr::Fault(LirWorkerFault::ProcsAnswer { worker: worker_id, stopped }));
+                }
             }
         }
 
@@ -4042,26 +4142,26 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
         for _ in 0..rows.len() {
             slots.push(None);
         }
-        let mut first_err: Option<WorkerLirErr> = None;
         for handle in handles {
-            if let Ok(part) = handle.join(self.cx) {
-                for item in part {
-                    match item {
-                        Ok((pos, built, declared)) => {
-                            if let Some(slot) = slots.get_mut(pos) {
-                                *slot = Some((built, declared));
+            match handle.join(self.cx) {
+                Ok(part) => {
+                    for item in part {
+                        match item {
+                            Ok((pos, built, declared)) => {
+                                if let Some(slot) = slots.get_mut(pos) {
+                                    *slot = Some((built, declared));
+                                }
                             }
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
+                            Err(e) => first_err = keep_first(first_err, e),
                         }
                     }
                 }
+                Err(why) => first_err = keep_first(first_err, WorkerLirErr::Fault(LirWorkerFault::Task(why))),
             }
         }
-        let _ = scope.join(self.cx);
+        if let Err(why) = scope.join(self.cx) {
+            first_err = keep_first(first_err, WorkerLirErr::Fault(LirWorkerFault::Task(why)));
+        }
         self.unified_stats.merge(crate::run_parent::UnifiedFastPathStats {
             unified_hits: unified_hits_atomic.load(core::sync::atomic::Ordering::Relaxed),
             legacy_fallback: legacy_fallback_atomic.load(core::sync::atomic::Ordering::Relaxed),
@@ -4069,6 +4169,15 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
         if let Some(err) = first_err {
             return match err {
                 WorkerLirErr::Verify { symbol, error } => Err(ExportLtoError::Verify { symbol, error }),
+                WorkerLirErr::Fault(fault) => {
+                    // `ExportLtoError` cannot hold a CLI worker's cause: the builder keeps it and
+                    // the export returns it in place of this error (`ExportCliError::LtoWorker`).
+                    let worker_lost = rows.first().map_or([0u8; 32], |&row| self.walk.symbol(row).0);
+                    if let Some(earlier) = self.worker_fault.replace(fault) {
+                        bstd::error::ignored(earlier, Ignore::AfterFailure);
+                    }
+                    Err(ExportLtoError::BadRef { symbol: worker_lost, what: "a parallel LTO LIR worker failed; engine_export.rs returns its cause", ref_id: 0 })
+                }
                 WorkerLirErr::BuildFailedRow { row: bad_row, why } => {
                     // Replay the single failing row on the coordinator maker to return the exact
                     // structured `RunError` without sending non-`Send` errors across threads.
@@ -4401,7 +4510,9 @@ impl<'c, 'f, 'p, 'b> crate::parallel_walk::WorkerMakerFactory for ExportWorkerFa
                     self.clock.now().since_start(),
                     crate::parallel_walk::HAND_WAIT,
                 ));
-                let _ = ch.send(&by, answer);
+                if let Err(stopped) = hand_procs_answer(ch, &by, answer) {
+                    bstd::error::ignored(stopped, Ignore::ProcsAnswerNotTaken);
+                }
             }
         }
     }
@@ -4927,15 +5038,7 @@ fn persist_walk_built_lir_keyed<'a, D: blaze_core::Driver>(
 ) -> Result<(), CliError> {
     let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
     if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
-        lent.commit().map_err(|why| {
-            box_err(
-                ExportCliError::KeepRoots {
-                    class: "walk LTO LIR cache",
-                    shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-                },
-                heap,
-            )
-        })?;
+        lent.commit().map_err(|why| box_err(ExportCliError::KeepStore { class: "walk LTO LIR cache commit", why }, heap))?;
     }
     lent.put(
         &cas_key,
@@ -4943,15 +5046,7 @@ fn persist_walk_built_lir_keyed<'a, D: blaze_core::Driver>(
         blaze_keyed::kind::ReservedTag::Code.tag(),
         lir_bytes,
     )
-    .map_err(|why| {
-        box_err(
-            ExportCliError::KeepRoots {
-                class: "walk LTO LIR cache",
-                shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
-            },
-            heap,
-        )
-    })?;
+    .map_err(|why| box_err(ExportCliError::KeepStore { class: "walk LTO LIR cache", why }, heap))?;
     if is_toolchain {
         dep_typed_toolchain.push(cas_key);
     } else {
@@ -5229,10 +5324,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                 Err(why) => {
                     self.store_failed = true;
                     Err(box_err(
-                        ExportCliError::KeepRoots {
-                            class: "periodic export walk store commit",
-                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                        },
+                        ExportCliError::KeepStore { class: "periodic export walk store commit", why },
                         self.heap,
                     ))
                 }
@@ -5250,10 +5342,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
                 Err(why) => {
                     self.store_failed = true;
                     Err(box_err(
-                        ExportCliError::KeepRoots {
-                            class: "export walk closing store commit",
-                            shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                        },
+                        ExportCliError::KeepStore { class: "export walk closing store commit", why },
                         self.heap,
                     ))
                 }
@@ -6159,11 +6248,14 @@ fn build_jit_program<'f>(
     let owner = run_names::Owner::At(at);
     let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
         .map_err(CliError::RunNames)?;
-    let program_found = found.program().ok_or(CliError::Start(StartError::NoProgram))?;
-    let list = found.list().ok_or(CliError::Start(StartError::NoProgram))?;
+    let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
+    let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
     let closure = program_found.closure_in(alloc);
-    let native = crate::engine_start::native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame)
-        .map_err(|error| CliError::Start(StartError::Native { shown: bstd::mem::format_in!(frame, "{error}").as_str().into() }))?;
+    let native = crate::engine_start::native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame).map_err(|error| {
+        let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+        bstd::error::ignored(error, Ignore::KeptAsWords);
+        CliError::Start(StartError::Native { shown })
+    })?;
 
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
     let asked = crate::run_ids::Asked::default();
@@ -6195,29 +6287,16 @@ fn build_jit_program<'f>(
             true
         }
         Ok(None) => false,
-        Err(why) => {
-            return Err(box_err(
-                ExportCliError::Pgo { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            ));
-        }
+        Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
     };
     // Root JIT boot tables (`ids_table`, `native.key`, `pgo`) under `JIT_BUILD_SHAPE`, and renew
     // `RUN_SHAPE` + `toolchain` in O(1) without overwriting or unrooting `blaze run` / `jit-exec`'s
     // JIT code/start-list root or `--release`'s AOT code root.
-    crate::store::roots::keep_program(lent, &jit_today, None, extra_keys.as_slice()).map_err(|why| {
-        box_err(
-            ExportCliError::KeepRoots { class: "jit program", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-            heap,
-        )
-    })?;
+    crate::store::roots::keep_program(lent, &jit_today, None, extra_keys.as_slice())
+        .map_err(|why| box_err(ExportCliError::KeepRoots { class: "jit program", why }, heap))?;
     crate::store::roots::renew_program(lent, &run_list_name);
-    crate::store::roots::keep_toolchain(lent, standing.toolchain, &[], &[]).map_err(|why| {
-        box_err(
-            ExportCliError::KeepRoots { class: "toolchain", shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-            heap,
-        )
-    })?;
+    crate::store::roots::keep_toolchain(lent, standing.toolchain, &[], &[])
+        .map_err(|why| box_err(ExportCliError::KeepRoots { class: "toolchain", why }, heap))?;
 
     let emit_began = phases.now();
     report_build_activity(watch, "building", picked.bin, None, 1, "jit launcher", 0);
@@ -6237,12 +6316,8 @@ fn build_jit_program<'f>(
             heap,
         )
     })?;
-    let launcher_path = crate::own_process::launcher_beside(&blaze_exe, frame).map_err(|why| {
-        box_err(
-            ExportCliError::JitLauncher { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-            heap,
-        )
-    })?;
+    let launcher_path =
+        crate::own_process::launcher_beside(&blaze_exe, frame).map_err(|why| box_err(ExportCliError::LauncherBeside(why), heap))?;
     let checkout_abs = standing.place.served.root_text().ok_or_else(|| {
         box_err(
             ExportCliError::JitLauncher { shown: owned_str("checkout absolute path is unavailable for JIT executable", heap.alloc()) },
@@ -6727,12 +6802,7 @@ fn run_export_walk_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
     // chunks are freed before linking.
     verified
         .save_split(lent, export_verified_id, *today.certificate.bytes(), closed_crates_digest, heap.alloc())
-        .map_err(|why| {
-            box_err(
-                ExportCliError::KeepRoots { class: "verified cache", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
+        .map_err(|why| box_err(ExportCliError::VerifiedCache { at: "save", why }, heap))?;
     edge_recorder.save_into(
         lent,
         build_shape,
@@ -6752,7 +6822,6 @@ fn run_export_walk_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
         dep_typed_program.as_slice(),
         dep_typed_toolchain.as_slice(),
         &[],
-        frame,
         heap,
     )?;
     Ok(walk_ns)
@@ -6912,10 +6981,11 @@ fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
             maker: &mut *maker,
             unified_stats: crate::run_parent::UnifiedFastPathStats::default(),
             heap,
+            worker_fault: None,
         };
         let row_sources_slice = row_call_sources.as_slice();
         let arch = lto_opts.machine.arch;
-        let out = optimize_export_all_par_with_calls(
+        let optimized = optimize_export_all_par_with_calls(
             &*walk,
             eligible_rows.as_slice(),
             |row| ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Workspace),
@@ -6945,21 +7015,30 @@ fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
             heap.alloc(),
             &lto_runner,
             &lto_cache,
-        )
-        .map_err(|why| {
-            box_err(
-                ExportCliError::Lto { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
+        );
         unified.merge_stats(lir_builder.unified_stats);
-        out
+        // A worker fault the batch's `ExportLtoError` could not hold is the cause the export
+        // returns (the batch error only stands for it).
+        match (optimized, lir_builder.worker_fault.take()) {
+            (Ok(out), None) => out,
+            (Err(why), None) => {
+                return Err(box_err(
+                    ExportCliError::Lto { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
+                    heap,
+                ));
+            }
+            (Err(why), Some(fault)) => {
+                bstd::error::ignored(why, Ignore::LtoWorkerFaultReturned);
+                return Err(box_err(ExportCliError::LtoWorker(fault), heap));
+            }
+            (Ok(_), Some(fault)) => return Err(box_err(ExportCliError::LtoWorker(fault), heap)),
+        }
     };
     drop(row_call_sources);
     drop(eligible_rows);
     drop(persisted_pgo);
     if let Some(cache_err) = lto_cache.take_error() {
-        return Err(box_err(ExportCliError::Lto { shown: cache_err }, heap));
+        return Err(box_err(ExportCliError::LtoCache(cache_err), heap));
     }
     let (lto_touched_keys, lto_touched_toolchain) = lto_cache.into_touched_keys();
     drop(lto_progress);
@@ -7193,7 +7272,7 @@ fn detect_and_emit_tls_specials<D: blaze_core::Driver>(
                 RowOutcome::LtoCached(cas_key) => {
                     let rec = lent
                         .get(cas_key)
-                        .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
+                        .map_err(|why| box_err(ExportCliError::StoreRead { symbol: symbol.0, why }, heap))?
                         .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
                     let hdr = decode_lto_scc_header(rec.bytes)
                         .ok_or_else(|| box_err(ExportCliError::Decode { symbol: symbol.0, what: "BLZOLT01 header", shown: owned_str("corrupt BLZOLT01 record", heap.alloc()) }, heap))?;
@@ -7760,7 +7839,7 @@ fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
             RowOutcome::LtoCached(cas_key) => {
                 let rec = lent
                     .get(cas_key)
-                    .map_err(|why| box_err(ExportCliError::Store { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?
+                    .map_err(|why| box_err(ExportCliError::StoreRead { symbol: symbol.0, why }, heap))?
                     .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))?;
                 AssemblePayload::LtoCached { raw_lto_bytes: rec.bytes }
             }
@@ -7958,8 +8037,9 @@ fn link_export_program(
                 if let Some(slots) = maybe_slots {
                     let encoded = slots.encode(heap.alloc()).map_err(|why| {
                         box_err(
-                            ExportCliError::KeepRoots {
-                                class: "BLZSLT01 slot table encode",
+                            ExportCliError::Decode {
+                                symbol: [0; 32],
+                                what: "BLZSLT01 slot table encode",
                                 shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()),
                             },
                             heap,
@@ -8056,10 +8136,7 @@ fn load_export_pgo<D: blaze_core::Driver>(
             Ok(Some(copied))
         }
         Ok(None) => Ok(None),
-        Err(why) => Err(box_err(
-            ExportCliError::Pgo { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-            heap,
-        )),
+        Err(why) => Err(box_err(ExportCliError::Pgo(why), heap)),
     }
 }
 
@@ -8128,20 +8205,19 @@ fn export_program<'f>(
     let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame).map_err(CliError::RunNames)?;
     let owner = run_names::Owner::At(at);
     let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame).map_err(CliError::RunNames)?;
-    let program_found = found.program().ok_or(CliError::Start(StartError::NoProgram))?;
+    let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
     let closure = program_found.closure_in(bump.alloc());
 
     // Native C image layout & C exports (returns `None` when the program links no C objects or
     // non-system libraries).
     let native_export = crate::engine_native::export_native_for(cx, &mut standing, &closure, watch, &export_frame, export_bump).map_err(|error| {
-        box_err(
-            ExportCliError::Native { shown: owned_fmt(format_args!("{error}"), frame, heap.alloc()) },
-            heap,
-        )
+        let shown = owned_fmt(format_args!("{error}"), frame, heap.alloc());
+        bstd::error::ignored(error, Ignore::KeptAsWords);
+        box_err(ExportCliError::Native { shown }, heap)
     })?;
 
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
-    let list = found.list().ok_or(CliError::Start(StartError::NoProgram))?;
+    let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
     let asked = crate::run_ids::Asked::default();
     let began_ids = phases.now();
     let ids = body_ids(cx, &mut standing, list, &asked, bump)?;
@@ -8167,19 +8243,10 @@ fn export_program<'f>(
         blaze_manifest::layout::panic::ProfilePanic::Unwind => Panic::Unwind,
         blaze_manifest::layout::panic::ProfilePanic::Abort => Panic::Abort,
     };
-    let isa = crate::run_parent::isa().map_err(|why| {
-        box_err(
-            ExportCliError::Builder { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-            heap,
-        )
-    })?;
+    let isa = crate::run_parent::isa().map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
-    let builder = crate::run_parent::builder_for(picked.edition, overflow, panic_ladder, producer, isa).map_err(|why| {
-        box_err(
-            ExportCliError::Builder { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-            heap,
-        )
-    })?;
+    let builder = crate::run_parent::builder_for(picked.edition, overflow, panic_ladder, producer, isa)
+        .map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
 
     let lent = standing.lent;
     let typed = crate::engine_body_record::TypedFrom { cx, lent, records: standing.records(), alloc: heap.alloc() };
@@ -8192,7 +8259,7 @@ fn export_program<'f>(
 
     let scope_records = crate::front_load::ScopeRecords::new(found.snapshot(), blaze_world::crate_list::CrateGraph::len(list), heap);
     let crates = run_names::crates_of_by_need(cx, &found, owner, &mut *standing.store, &mut facts.bodies, &mut read, &scope_records, env, &pack_dirs, frame, heap).map_err(CliError::RunNames)?;
-    let names = run_names::names_in(cx, root, crates, procs, &seen, frame).map_err(CliError::RunNames)?;
+    let names = run_names::names_in(cx, root, crates, procs, &seen, frame).map_err(|why| CliError::RunNames(why.into()))?;
 
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Roots));
     let export_items: &[blaze_id::ItemKey] = native_export.items.as_slice();
@@ -8245,12 +8312,7 @@ fn export_program<'f>(
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());
     verified
         .load_split(lent, export_verified_id, *today.certificate.bytes(), closed_crates_digest)
-        .map_err(|why| {
-            box_err(
-                ExportCliError::KeepRoots { class: "verified cache", shown: owned_fmt(format_args!("{why:?}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
+        .map_err(|why| box_err(ExportCliError::VerifiedCache { at: "load", why }, heap))?;
     let mut counts = ExportWalkCounts::default();
     let root_count = walk.len();
 
@@ -8454,7 +8516,6 @@ fn export_program<'f>(
             dep_typed_program.as_slice(),
             dep_typed_toolchain.as_slice(),
             lto_phase.lto_touched_keys.as_slice(),
-            frame,
             heap,
         )?;
     }
@@ -8508,6 +8569,7 @@ fn export_program<'f>(
         natives: native_export.image.as_ref(),
         exports: native_export.exports.as_slice(),
         inits: rust_inits.as_slice(),
+        bootstrap_init: None,
         symbol_names: assembled.symbol_names.as_slice(),
         producer: Some(concat!("blaze ", env!("CARGO_PKG_VERSION"))),
     };
@@ -8543,7 +8605,6 @@ fn export_program<'f>(
             dep_typed_program.as_slice(),
             dep_typed_toolchain.as_slice(),
             lto_phase.lto_touched_keys.as_slice(),
-            frame,
             heap,
         )?;
     }
@@ -8850,8 +8911,9 @@ fn try_macho_delta_link<R: ExportRunner>(
             }
             let encoded_slots = updated_slots.encode(alloc).map_err(|why| {
                 box_err(
-                    ExportCliError::KeepRoots {
-                        class: "BLZSLT01 slot table encode",
+                    ExportCliError::Decode {
+                        symbol: [0; 32],
+                        what: "BLZSLT01 slot table encode",
                         shown: owned_fmt(format_args!("{why}"), err_frame, heap.alloc()),
                     },
                     heap,
@@ -9523,15 +9585,16 @@ mod tests {
     }
 
     #[test]
-    fn keep_roots_error_formats_class_and_cause() {
-        let heap = blaze_own::testing::heap();
-        let err = ExportCliError::KeepRoots {
-            class: "program code",
-            shown: owned_str("disk full", heap.alloc()),
-        };
+    fn keep_store_error_formats_class_and_cause() {
+        let err = ExportCliError::KeepStore { class: "store commit", why: blaze_cas::plain::LentError::Arena { bytes: 4096 } };
         let msg = std::format!("{err}");
-        assert!(msg.contains("keeping program code root failed"), "{msg}");
-        assert!(msg.contains("disk full"), "{msg}");
+        assert!(msg.contains("keeping store commit in the store failed"), "{msg}");
+        assert!(msg.contains("4096"), "{msg}");
+        // The store's own error is carried whole, not as words: it is matched out by variant.
+        let ExportCliError::KeepStore { why: blaze_cas::plain::LentError::Arena { bytes }, .. } = err else {
+            panic!("KeepStore must carry the store's LentError: {msg}");
+        };
+        assert_eq!(bytes, 4096);
     }
 
     #[test]
@@ -10714,6 +10777,7 @@ mod tests {
             natives: None,
             exports: &[],
             inits: &[],
+            bootstrap_init: None,
             symbol_names: &[],
             producer: Some(concat!("blaze ", env!("CARGO_PKG_VERSION"))),
         };

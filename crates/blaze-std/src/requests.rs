@@ -35,10 +35,13 @@
 //! connection nor an answer's error can be dropped unseen. A followed redirect finishes as the
 //! next hop's `Exchange`, already sent. [`Http::request`] is the two together, hop by hop.
 
-use alloc::{borrow::ToOwned, string::{String, ToString}, sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::{fmt, time::Duration};
 
 use blaze_h1::{ContentRange, Follow, HeaderFault, Range, Redirects};
+use blaze_mem::Frame;
+use blaze_own::SharedAlloc;
+use blaze_text::{Writes as _, text_in};
 
 /// Explicit sans-IO HTTP/1.1 exchange state machine over [`blaze_machine::Machine`] and
 /// [`blaze_h1`].
@@ -121,56 +124,64 @@ impl Method {
 
 /// A request header, checked as it is made: a name that is a token, a value with no control
 /// byte, and not one of the headers the writer sets itself (`Host`, `Range`,
-/// `Content-Length`, `Transfer-Encoding`, `Connection`).
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: refcounts
-pub struct Header {
-    name: Arc<str>,
-    value: Arc<str>,
+/// `Content-Length`, `Transfer-Encoding`, `Connection`). It borrows its text from the caller,
+/// as the [`Request`] it goes in borrows its URL and body: nothing is allocated.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] // Debug: `Request`'s derive holds it
+pub struct Header<'a> {
+    name: &'a str,
+    value: &'a str,
 }
 
-/// What [`Header::new`] refused: the header's name and why.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
-pub struct HeaderError {
-    pub name: String,
-    pub why: String,
+/// What [`Header::new`] refused: the header's name and blaze-h1's reason.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] // Debug: `core::error::Error`'s bound
+pub struct HeaderError<'a> {
+    pub name: &'a str,
+    pub fault: HeaderFault,
 }
 
-impl fmt::Display for HeaderError {
+impl blaze_text::Show for HeaderError<'_> {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        let why = match self.fault {
+            HeaderFault::NotToken => "is no header name",
+            HeaderFault::Owned => "is the client's to say: it frames the body, keeps the connection or is a field of the request",
+            HeaderFault::ControlByte => "has a line break, a NUL or another control byte in its value",
+        };
+        out.str("header ").debug(self.name).str(": ").str(why);
+    }
+}
+
+/// The bridge `core::error::Error` needs: the text is `Show`'s.
+impl fmt::Display for HeaderError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "header {:?}: {}", self.name, self.why)
+        fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 
-impl core::error::Error for HeaderError {}
+impl core::error::Error for HeaderError<'_> {}
 
-impl Header {
+impl<'a> Header<'a> {
+    #[blaze::nopanic]
+    #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub fn new(name: &str, value: &str) -> Result<Header, HeaderError> {
-        if let Err(fault) = blaze_h1::check_header(name, value) {
-            let why = match fault {
-                HeaderFault::NotToken => "is no header name",
-                HeaderFault::Owned => "is the client's to say: it frames the body, keeps the connection or is a field of the request",
-                HeaderFault::ControlByte => "has a line break, a NUL or another control byte in its value",
-            };
-            // alloc: an error's message.
-            return Err(HeaderError { name: name.to_owned(), why: why.to_owned() });
+    pub fn new(name: &'a str, value: &'a str) -> Result<Header<'a>, HeaderError<'a>> {
+        match blaze_h1::check_header(name, value) {
+            Ok(()) => Ok(Header { name, value }),
+            Err(fault) => Err(HeaderError { name, fault }),
         }
-        // alloc: once per header, its name and value.
-        Ok(Header { name: Arc::from(name), value: Arc::from(value) })
     }
 
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub fn name(&self) -> &str {
-        &self.name
+    pub fn name(&self) -> &'a str {
+        self.name
     }
 
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub fn value(&self) -> &str {
-        &self.value
+    pub fn value(&self) -> &'a str {
+        self.value
     }
 }
 
@@ -179,7 +190,7 @@ impl Header {
 pub struct Request<'a> {
     pub method: Method,
     pub url: &'a Url,
-    pub headers: &'a [Header],
+    pub headers: &'a [Header<'a>],
     pub body: &'a [u8],
     /// Only these bytes: [`Http::over`] sends a `Range` and takes only a `206` of exactly them.
     /// A handler or the host are handed it and judge it themselves.
@@ -359,8 +370,12 @@ enum Provider {
         wire: Wire,
     },
     Host(Io),
-    Handler(Arc<Handler>),
+    Handler(Handled),
 }
+
+/// A handler as [`Http::handler`] keeps it: shared by the capability's clones and its exchanges,
+/// in the allocator its maker handed in.
+type Handled = blaze_own::Arc<Handler, SharedAlloc<'static>>;
 
 /// Making requests: from [`Http::over`], [`crate::Io::http`] or [`Http::handler`].
 #[derive(Clone)]
@@ -381,14 +396,17 @@ impl Http {
         Http { provider, allowed: Allowed::Any, plant }
     }
 
-    /// Requests answered by `handler`: a fake for a test, a cache, a proxy.
+    /// Requests answered by `handler`: a fake for a test, a cache, a proxy. The handler is kept
+    /// in `alloc` (a `Heap`'s `shared()`), shared by every clone of the capability.
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn handler(
         handler: impl Fn(&Cx, &Request<'_>, &mut Bytes<'_>) -> Result<u16, Stopped> + Send + Sync + 'static,
+        alloc: SharedAlloc<'static>,
     ) -> Http {
-        // alloc: once per capability, its handler.
-        Http { provider: Provider::Handler(Arc::new(handler)), allowed: Allowed::Any, plant: Plant::None }
+        // alloc: once per capability, its handler, in the maker's allocator.
+        let kept: Handled = blaze_own::Arc::new_in(handler, alloc);
+        Http { provider: Provider::Handler(kept), allowed: Allowed::Any, plant: Plant::None }
     }
 
     /// Requests the host makes for the program.
@@ -424,7 +442,7 @@ impl Http {
         let url = request.url.clone();
         let line = match &self.provider {
             // clone: the handler, a refcount.
-            Provider::Handler(handler) => return Ok(Exchange::made(*request, url, State::Handler(Arc::clone(handler)))),
+            Provider::Handler(handler) => return Ok(Exchange::made(*request, url, State::Handler(blaze_own::Arc::clone(handler)))),
             // clone: the world, a refcount.
             Provider::Host(io) => return Ok(Exchange::made(*request, url, State::Host(io.clone()))),
             // clone: authority held for the hops, refcounts.
@@ -492,16 +510,21 @@ fn send(cx: &Cx, line: &Line, request: &Request<'_>, url: &Url) -> Result<Conn, 
     }
     let wire = line.wire;
     {
-        // The core's input: blaze-h1 writes a request's head into a `Vec`.
-        let host = match origin.scheme().default_port() == Some(origin.at().port()) {
-            // alloc: once per request, its `Host`.
-            true => origin.at().host().to_owned(),
-            // alloc: once per request, its `Host`.
-            false => origin.at().to_string(),
+        // The core's input: blaze-h1 writes a request's head into a `Vec`, here the task's frame's.
+        let frame = cx.frame();
+        let at = origin.at();
+        let with_port;
+        let host: &str = match origin.scheme().default_port() == Some(at.port()) {
+            true => at.host(),
+            false => {
+                // alloc: once per request on a port not the scheme's, its `Host`, in the frame.
+                with_port = text_in(frame, |out| out.str(at.host()).byte(b':').int(at.port()));
+                with_port.as_str()
+            }
         };
-        // alloc: once per request, its headers as the core takes them: the user agent, then
-        // the request's.
-        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(1 + request.headers.len());
+        // alloc: once per request, in the task's frame, its headers as the core takes them:
+        // the user agent, then the request's.
+        let mut headers: blaze_own::Vec<(&str, &str), &Frame> = blaze_own::Vec::with_capacity_in(1 + request.headers.len(), frame);
         headers.push(("user-agent", wire.user_agent));
         headers.extend(request.headers.iter().map(|it| (it.name(), it.value())));
         let body = request.body.len() as u64;
@@ -509,14 +532,14 @@ fn send(cx: &Cx, line: &Line, request: &Request<'_>, url: &Url) -> Result<Conn, 
         let head = blaze_h1::Request {
             method: request.method.as_str(),
             target: url.target(),
-            host: &host,
+            host,
             range: request.range,
             headers: &headers,
             body_len: (body > 0 || carries).then_some(body),
             close: true,
         };
-        // alloc: once per request, its head and body as sent.
-        let mut sent = Vec::new();
+        // alloc: once per request, in the task's frame, its head and body as sent.
+        let mut sent = blaze_own::Vec::new_in(frame);
         blaze_h1::write_request(&head, &mut sent).map_err(HttpKind::Protocol)?;
         sent.extend_from_slice(request.body);
         let wait = step(cx, line);
@@ -562,7 +585,7 @@ pub struct Exchange<'a> {
 
 /// Where a request's answer comes from.
 enum State {
-    Handler(Arc<Handler>),
+    Handler(Handled),
     Host(Io),
     /// Sent on this connection, which the answer is read from, within the line's bounds; the
     /// redirects followed so far.
@@ -607,7 +630,7 @@ impl<'a> Exchange<'a> {
                         return Ok(Finished::Answered(response));
                     }
                     into.truncate(start);
-                    match hop(&url, &mut follow, request.method, answer.status, answer.location.as_deref()) {
+                    match hop(cx.frame(), &url, &mut follow, request.method, answer.status, answer.location.as_deref()) {
                         Ok(next) => next,
                         Err(kind) => return Err(HttpError { op: HttpOp::Finish, url, kind }),
                     }
@@ -636,25 +659,27 @@ impl fmt::Debug for Exchange<'_> {
 
 /// Where a `status` redirect to `location` of a `method` request sent to `url` goes, if
 /// `follow`'s policy takes it there (blaze-h1's [`Follow`] judges; nothing is parsed here).
-fn hop(url: &Url, follow: &mut Follow, method: Method, status: u16, location: Option<&[u8]>) -> Result<Url, HttpKind> {
+/// The two texts it makes are scratch in `frame`, the task's.
+fn hop(frame: &Frame, url: &Url, follow: &mut Follow, method: Method, status: u16, location: Option<&[u8]>) -> Result<Url, HttpKind> {
     if !matches!(method, Method::Get | Method::Head) && !matches!(status, 307 | 308) {
         return Err(HttpKind::MethodRedirect { status });
     }
     let Some(origin) = url.origin() else { return Err(HttpKind::NoOrigin) };
-    // alloc: once per hop, its origin's `host:port` as the core compares it.
-    let authority = origin.at().to_string();
-    let from = blaze_h1::Origin { scheme: origin.scheme().as_str(), authority: &authority };
+    // alloc: once per hop, in the task's frame, its origin's `host:port` as the core compares it.
+    let at = origin.at();
+    let authority = text_in(frame, |out| out.str(at.host()).byte(b':').int(at.port()));
+    let from = blaze_h1::Origin { scheme: origin.scheme().as_str(), authority: authority.as_str() };
     let next = match follow.next(from, status, location) {
         Ok(Some(next)) => next,
         Ok(None) => return Err(HttpKind::Redirect(blaze_h1::Why::NoLocation)),
         Err(why) => return Err(HttpKind::Redirect(why)),
     };
-    // alloc: once per hop, its URL's text.
-    let mut text = String::new();
+    // alloc: once per hop, in the task's frame, its URL's text.
+    let mut text = blaze_own::String::new_in(frame);
     for part in [next.origin.scheme, "://", next.origin.authority, next.target] {
         text.push_str(part);
     }
-    Url::parse(&text).map_err(HttpKind::Location)
+    Url::parse(text.as_str()).map_err(HttpKind::Location)
 }
 
 /// The planted bug of the driver's simulation (rule 53): the `Content-Range` check skipped,
@@ -813,7 +838,8 @@ fn map_exchange_error(
     }
 }
 
-/// One answer read: its status, the range it holds when one was asked, and its `Location`.
+/// One answer read: its status, the range it holds when one was asked, and its `Location`, in
+/// the task's frame.
 struct Answer<'a> {
     status: u16,
     range: Option<ContentRange>,

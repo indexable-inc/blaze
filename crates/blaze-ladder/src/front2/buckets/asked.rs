@@ -358,7 +358,8 @@ impl BucketIndex {
             plain.push(*row);
         }
         let mut aliases = self.alias_shapes.take();
-        let counts = super::file_rows_with_aliases(names, krate, &plain, aliases.as_mut(), &mut |f| self.take(names, krate, f));
+        let alloc = self.indexed.alloc;
+        let counts = super::file_rows_with_aliases(names, krate, &plain, aliases.as_mut(), alloc, &mut |f| self.take(names, krate, f));
         self.alias_shapes = aliases;
         self.count(counts);
     }
@@ -379,8 +380,8 @@ impl BucketIndex {
 
     /// What the answered trait question read, sorted: each (crate, bucket) with its digest
     /// (module docs). Empty before the question is asked, and where no bucket index is read.
-    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> blaze_own::Vec<BucketRead, Global> {
-        let mut out: blaze_own::Vec<BucketRead, Global> = blaze_own::Vec::new_in(Global);
+    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> blaze_own::Vec<BucketRead, blaze_own::Alloc<'static>> {
+        let mut out: blaze_own::Vec<BucketRead, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(self.indexed.alloc);
         self.with_trait_reads(trait_, shape, |own, shared| {
             let extra = shared.map_or(0, |(u, t)| u.len() + t.len());
             out.reserve(own.len() + extra);
@@ -434,8 +435,8 @@ impl BucketIndex {
     }
 
     /// The crates asked by bucket, by index, sorted (what [`Self::crates_asked`] counts).
-    pub fn crates_asked_sorted(&self) -> blaze_own::Vec<usize, Global> {
-        let mut out = blaze_own::Vec::new_in(Global);
+    pub fn crates_asked_sorted(&self) -> blaze_own::Vec<usize, blaze_own::Alloc<'static>> {
+        let mut out = blaze_own::Vec::new_in(self.indexed.alloc);
         out.extend(self.indexed.unfiled.keys().copied());
         out.sort_unstable();
         out

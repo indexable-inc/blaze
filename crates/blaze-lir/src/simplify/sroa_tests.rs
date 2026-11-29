@@ -8,7 +8,7 @@
 //! The rule checked is the Reference's (Behavior considered undefined; Place expressions): a
 //! place holds the value last written to it, wherever that value now lives.
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
@@ -38,7 +38,7 @@ enum Open {
 
 struct Gen<'t> {
     t: &'t Tape,
-    b: Builder<Global, Full>,
+    b: Builder<TestHeap, Full>,
     /// The slots the pass must replace.
     slots: Vec<SlotId>,
     /// The slot whose cells are reached through a `ptr_add` by a value: it must stay.
@@ -203,13 +203,13 @@ impl Gen<'_> {
 }
 
 /// `(i64, i64) -> i64`, as every function here is.
-fn signature(b: &mut Builder<Global, Full>) {
+fn signature(b: &mut Builder<TestHeap, Full>) {
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
 }
 
-fn random_body(t: &Tape) -> Result<Func<Global>, BuildError> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn random_body(t: &Tape) -> Result<Func<TestHeap>, BuildError> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     signature(&mut b);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
@@ -258,7 +258,7 @@ fn random_body(t: &Tape) -> Result<Func<Global>, BuildError> {
 fn case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let func = random_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = func.view();
-    let out = scalar_replace_planted(view, plant, Global)
+    let out = scalar_replace_planted(view, plant, TestHeap)
         .map_err(|e| Broke::Oracle(format!("the pass refused a verified function: {e}\n{}", print(view))))?;
     verify(out.view())
         .map_err(|e| Broke::Oracle(format!("the output does not verify: {e}\n{}", print(out.view()))))?;
@@ -270,12 +270,12 @@ fn case(t: &Tape, plant: Plant) -> Result<(), Broke> {
         )));
     }
     let args = [Val::Int(u128::from(t.below(100, "x"))), Val::Int(u128::from(t.below(100, "y")))];
-    let before = match run_in(view, &args, FUEL, Global) {
+    let before = match run_in(view, &args, FUEL, TestHeap) {
         Ok(Outcome::Undefined { .. } | Outcome::OutOfFuel) => return Ok(()),
         Ok(outcome) => outcome,
         Err(e) => return Err(Broke::Harness(format!("the evaluator refused the input: {e}\n{}", print(view)))),
     };
-    let after = run_in(out.view(), &args, FUEL, Global)
+    let after = run_in(out.view(), &args, FUEL, TestHeap)
         .map_err(|e| Broke::Oracle(format!("the evaluator refused the output: {e}\n{}", print(out.view()))))?;
     if before != after {
         return Err(Broke::Oracle(format!(
@@ -303,7 +303,7 @@ fn control_a_stale_store_kept() {
 }
 
 /// How many instructions of `func` are `op`.
-fn count(func: &Func<Global>, op: Op) -> usize {
+fn count(func: &Func<TestHeap>, op: Op) -> usize {
     let view = func.view();
     (0..view.len()).filter(|&at| view.op(at) == op).count()
 }
@@ -313,7 +313,7 @@ fn count(func: &Func<Global>, op: Op) -> usize {
 /// simplify::sroa_tests::a_slot_only_loaded_and_stored_becomes_values ... ok".
 #[test]
 fn a_slot_only_loaded_and_stored_becomes_values() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     signature(&mut b);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
@@ -329,13 +329,13 @@ fn a_slot_only_loaded_and_stored_becomes_values() {
     let difference = b.binary(Op::Sub, Flags::NONE, p, q);
     b.ret(&[difference]);
     let func = b.finish_checked().expect("the function builds");
-    let out = scalar_replace(func.view(), Global).expect("the pass takes a verified function");
+    let out = scalar_replace(func.view(), TestHeap).expect("the pass takes a verified function");
     verify(out.view()).expect("the output verifies");
     assert_eq!(out.slots.len(), 0, "the slot is gone:\n{}", print(out.view()));
     for op in [Op::SlotAddr, Op::Load, Op::Store] {
         assert_eq!(count(&out, op), 0, "no `{}` is left:\n{}", op.name(), print(out.view()));
     }
-    let outcome = run_in(out.view(), &[Val::Int(7), Val::Int(3)], FUEL, Global).expect("the output runs");
+    let outcome = run_in(out.view(), &[Val::Int(7), Val::Int(3)], FUEL, TestHeap).expect("the output runs");
     assert!(matches!(outcome, Outcome::Returned(ref values) if values[..] == [Val::Int(4)]), "{outcome:?}");
 }
 
@@ -344,7 +344,7 @@ fn a_slot_only_loaded_and_stored_becomes_values() {
 /// simplify::sroa_tests::a_cell_written_on_two_arms_meets_in_a_parameter ... ok".
 #[test]
 fn a_cell_written_on_two_arms_meets_in_a_parameter() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     signature(&mut b);
     let [entry, then, otherwise, join] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
     b.begin(entry);
@@ -365,12 +365,12 @@ fn a_cell_written_on_two_arms_meets_in_a_parameter() {
     let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
     b.ret(&[value]);
     let func = b.finish_checked().expect("the function builds");
-    let out = scalar_replace(func.view(), Global).expect("the pass takes a verified function");
+    let out = scalar_replace(func.view(), TestHeap).expect("the pass takes a verified function");
     verify(out.view()).expect("the output verifies");
     assert_eq!(out.view().params(join).len(), 1, "the meeting block's parameter:\n{}", print(out.view()));
     for (args, want) in [([2, 5], 2), ([9, 4], 4)] {
         let args = args.map(Val::Int);
-        let outcome = run_in(out.view(), &args, FUEL, Global).expect("the output runs");
+        let outcome = run_in(out.view(), &args, FUEL, TestHeap).expect("the output runs");
         assert!(matches!(outcome, Outcome::Returned(ref values) if values[..] == [Val::Int(want)]), "{outcome:?}");
     }
 }
@@ -380,7 +380,7 @@ fn a_cell_written_on_two_arms_meets_in_a_parameter() {
 /// simplify::sroa_tests::a_slot_offset_by_a_value_or_read_across_types_stays ... ok".
 #[test]
 fn a_slot_offset_by_a_value_or_read_across_types_stays() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     signature(&mut b);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
@@ -402,20 +402,20 @@ fn a_slot_offset_by_a_value_or_read_across_types_stays() {
     let sum = b.binary(Op::Add, Flags::NONE, first, wide);
     b.ret(&[sum]);
     let func = b.finish_checked().expect("the function builds");
-    let out = scalar_replace(func.view(), Global).expect("the pass takes a verified function");
+    let out = scalar_replace(func.view(), TestHeap).expect("the pass takes a verified function");
     verify(out.view()).expect("the output verifies");
     assert_eq!(out.slots.len(), 2, "both slots stay:\n{}", print(out.view()));
     assert_eq!(count(&out, Op::Load), 2, "both loads stay:\n{}", print(out.view()));
     let args = [Val::Int(5), Val::Int(1)];
-    let before = run_in(func.view(), &args, FUEL, Global).expect("the input runs");
-    let after = run_in(out.view(), &args, FUEL, Global).expect("the output runs");
+    let before = run_in(func.view(), &args, FUEL, TestHeap).expect("the input runs");
+    let after = run_in(out.view(), &args, FUEL, TestHeap).expect("the output runs");
     assert_eq!(before, after, "the same run");
 }
 
 /// A function with no slots takes the early-return fast path and keeps its exact semantics.
 #[test]
 fn a_function_with_no_slots_takes_the_fast_path() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     signature(&mut b);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
@@ -423,12 +423,12 @@ fn a_function_with_no_slots_takes_the_fast_path() {
     let sum = b.binary(Op::Add, Flags::NONE, x, y);
     b.ret(&[sum]);
     let func = b.finish_checked().expect("the function builds");
-    let out = scalar_replace(func.view(), Global).expect("the pass takes a verified function");
+    let out = scalar_replace(func.view(), TestHeap).expect("the pass takes a verified function");
     verify(out.view()).expect("the output verifies");
     assert_eq!(out.slots.len(), 0);
     let args = [Val::Int(19), Val::Int(23)];
     assert_eq!(
-        run_in(out.view(), &args, FUEL, Global).expect("the output runs"),
-        Outcome::<Global>::Returned(vec![Val::Int(42)])
+        run_in(out.view(), &args, FUEL, TestHeap).expect("the output runs"),
+        Outcome::<TestHeap>::Returned(vals![Val::Int(42)])
     );
 }

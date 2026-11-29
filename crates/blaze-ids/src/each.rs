@@ -5,10 +5,10 @@
 //! domain's context key, the key [`ContentId::of`] derives under: an input of at most a chunk
 //! is one SIMD lane, a longer one is hashed one shot where it comes. So each ID is the bytes
 //! [`ContentId::of`] gives that input, whatever the lengths and their order (the tests below
-//! hold it on drawn inputs). [`ContentId::of_many`] gives the same IDs into a `Vec` it
-//! allocates, through a thread's kept buffers; these take the slots from the caller and keep
-//! nothing, so a caller with a fixed count (two or three sibling digests) or its own slots pays
-//! no allocation and no thread-local.
+//! hold it on drawn inputs). [`ContentId::of_many_in`] gives the same IDs into a vector of an
+//! allocator, working in a [`ManyScratch`](crate::ManyScratch); these take the slots from the
+//! caller and keep nothing, so a caller with a fixed count (two or three sibling digests) or its
+//! own slots pays no allocation and needs no scratch.
 //!
 //! The meter (D169) is told once a call, the bytes and digests of all its inputs: the totals
 //! one [`ContentId::of`] an input would add.

@@ -80,7 +80,6 @@ pub type NativeExpandFn = unsafe extern "C" fn(
     *const u8,
     usize,
 ) -> u32;
-
 /// What one expansion may spend.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -121,8 +120,8 @@ pub enum RuntimeError {
     Wasm(crate::module::ModuleError),
 }
 
-impl std::fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RuntimeError::Engine(why) => write!(f, "the proc-macro runtime could not initialize: {why}"),
             RuntimeError::Linker(why) => write!(f, "the proc-macro host's calls could not be prepared: {why}"),
@@ -138,7 +137,7 @@ impl std::fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl core::error::Error for RuntimeError {}
 
 /// How long a worker waits for another worker of its runtime to load a module (Rule 18).
 pub const LOAD_DEADLINE: Duration = Duration::from_secs(300);
@@ -187,8 +186,8 @@ pub struct CompiledFinding {
     pub why: Refused,
 }
 
-impl std::fmt::Display for CompiledFinding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CompiledFinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let record = self.record.display();
         let module = &self.module;
         match &self.why {
@@ -291,7 +290,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Bytes(Vec<u8>);
 
-impl std::hash::Hasher for Bytes {
+impl core::hash::Hasher for Bytes {
     fn finish(&self) -> u64 {
         let digest = blaze_sha256::digest(&self.0);
         let mut word = [0; 8];
@@ -402,7 +401,7 @@ impl Runtime {
 
     /// Findings recorded so far, taken.
     pub fn take_findings(&self) -> Vec<CompiledFinding> {
-        std::mem::take(&mut *lock(&self.findings))
+        core::mem::take(&mut *lock(&self.findings))
     }
 
     /// Loads `module`'s native shared library once per runtime key via `libc::dlopen` +
@@ -883,8 +882,8 @@ impl CallError {
     }
 }
 
-impl std::fmt::Display for CallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CallError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             // The sandbox's own refusal (rule 9): its words name the path as the macro named it.
             CallError::Limit { limit: ProcLimit::Paths, why } => write!(f, "was refused a path by its sandbox: {why}"),
@@ -906,13 +905,13 @@ pub struct ExpandError {
     pub error: CallError,
 }
 
-impl std::fmt::Display for ExpandError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ExpandError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "the proc macro `{}` of {} {}", self.name, self.krate, self.error)
     }
 }
 
-impl std::error::Error for ExpandError {}
+impl core::error::Error for ExpandError {}
 
 /// What one call gave, with its accounting.
 pub struct Ran<'a> {
@@ -1027,9 +1026,8 @@ impl Runtime {
 
         let outcome = resolve_outcome(&mut call_ctx, export.index, call_result).map_err(named)?;
         mark.lap(Part::Outcome);
-
         // Record any tracked environment variables and paths from the bridge server.
-        for tracked in std::mem::take(&mut call_ctx.server.tracked) {
+        for tracked in core::mem::take(&mut call_ctx.server.tracked) {
             match tracked {
                 Tracked::Env(name) => {
                     if let Err(refused) = call_ctx.sandbox.var(&name) {
@@ -1087,7 +1085,8 @@ fn resolve_outcome(
             ServerError::Limit(limit) => CallError::Limit { limit, why: server_error.to_string() },
             ServerError::Position { .. }
             | ServerError::FileUnknown { .. }
-            | ServerError::FileOfSite
+            | ServerError::FileOfDefSite
+            | ServerError::FileOfMadeCall
             | ServerError::FileOfMadeToken => CallError::Refused(server_error.to_string()),
             _ => CallError::Failed(format!("its request was not the bridge's: {server_error}")),
         });

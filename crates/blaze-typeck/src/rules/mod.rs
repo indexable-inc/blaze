@@ -61,6 +61,7 @@ pub(crate) mod reify;
 pub(crate) mod rpitit_use;
 pub(crate) mod self_path;
 pub mod soa_bounds;
+pub(crate) mod tail_call;
 pub(crate) mod target_feature;
 pub mod union_try;
 pub mod unsafe_contracts;
@@ -86,7 +87,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::Break { value, target } => self.expr_break(f, e, value, target),
             Expr::Continue { target: _ } => Ok(Flow::Done(self.common.never)),
             Expr::Return { value } => self.expr_return(f, e, value),
-            Expr::Become { value } => self.expr_return(f, e, Some(value)),
+            Expr::Become { value } => self.expr_become(f, e, value),
             Expr::Call { callee, args } => self.expr_call(f, e, callee, args),
             Expr::MethodCall { receiver, name, generic_args, args, scope } => {
                 self.expr_method_call(f, e, receiver, name, generic_args, args, scope)

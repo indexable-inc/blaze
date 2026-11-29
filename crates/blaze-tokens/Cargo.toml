@@ -29,15 +29,19 @@ blaze-ids.workspace = true
 blaze-id.workspace = true
 # `DefSite`, `Transparency`, `Edition`: a mark's words, defined once there.
 blaze-surface.workspace = true
-# `Vec`, `Alloc`: the builder's columns and the record's bytes, in the allocator its caller names.
+# `FrameVec`, `Arena`, `AVec`: the builder's columns in its caller's arena, and the record's bytes
+# in the arena's `Alloc` handle.
 blaze-own.workspace = true
-# `HashMap`, `FixedState`: the builder's table from a lexeme's hash to its number. By path: the
+# `FrameMap`, `FixedState`: the builder's table from a lexeme's hash to its number. By path: the
 # workspace entry turns on serde and the shared tables.
 blaze-hash.workspace = true
 
 [dev-dependencies]
-# `testing::heap()`: the tests' root allocator capability.
+# `testing::arena()` and `testing::CountingBump`: the tests' arena, and one that counts frees.
 blaze-own = { workspace = true, features = ["std", "testing"] }
+# `bstd::test::{List, Text}`: the tests' lists and text in the test arena, in place of Rust std's
+# `Vec` and `String`.
+blaze-std = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

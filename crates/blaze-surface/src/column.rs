@@ -9,8 +9,8 @@ use blaze_own::{AVec, Alloc};
 use crate::error::BuildError;
 
 /// A finished record's bytes, as blaze-format's [`Writer::finish`] hands them back: its
-/// `std` vector until blaze-format moves onto blaze-own, the one place this crate names `std`'s
-/// collections outside a `record!` expansion.
+/// `std` vector until the builders write through `Writer<Own<Alloc>>` (blaze-format has the
+/// blaze-own form; the holders outside move with it), the one place this crate names `std`.
 pub type RecordBytes<'a> = std::vec::Vec<u8, Alloc<'a>>;
 
 /// No row: a parent at the top, an item index not given.

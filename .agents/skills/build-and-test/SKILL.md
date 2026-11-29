@@ -18,8 +18,8 @@ reflection, structural records/unions), and when `blaze` hits a bug or missing p
 crates or on a demo, fix it in `blaze` immediately (`own-the-language`). Scope `blaze test` by crate
 directory (`blaze test crates/<crate> -- <filter>`), never `-p <pkg>`. Every claim about what blaze
 compiles or runs is measured with a release `blaze`. Where the tree's own tooling still runs cargo
-(the smoke's command line, the CI workflows, the gate), that command is a gap to close, never a
-route to copy. Never sccache.
+(the smoke and its release build, `just lint`'s build of `scripts`, the site's wasm renderer), that
+command is a gap to close, never a route to copy. Never sccache.
 
 See [docs/contributing.md](../../../docs/contributing.md).
 
@@ -214,15 +214,17 @@ cause.
 
 From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel):
 
-- All lanes write in one directory (how-to `H12`), with no worktree per lane, in new files or
-  one area's files, with the edit tools or `ast-grep` only; a lane writes and commits and runs
-  nothing else, and the main agent builds once and admits; never `git stash`.
+- All lanes write in one directory (how-to `agents/howto/H12.json`), with no worktree per lane, in
+  new files or one area's files, with the edit tools or `ast-grep` only; a lane writes and commits
+  and runs nothing else, and the main agent builds once and admits; never `git stash`.
+- A lane's brief names the home (its `tools/homes.txt` row) of every shared helper the lane will
+  need, and the `tools/switches.txt` row its piece opens or closes (`one-concept-one-home`).
 - Builds, tests, smokes and benchmarks run on the Mac (rule 34); Linux-only work runs in CI.
 - Every command has a timeout (`every-command-has-a-timeout`): `timeout --kill-after=10s <s> <cmd>`
   in a shell, the Bash tool's `timeout`, `timeout=` in Python. On expiry take a stack sample
   (`sample <pid>`) before the kill and quote it.
 - The main agent checks each piece as it is reported, with blaze (rule 2): `blaze check` in the
-  checkout's root, then `blaze test -p <crate>`, with the piece applied alone onto the last
+  checkout's root, then `blaze test crates/<crate>`, with the piece applied alone onto the last
   green head; the head moves only if that passes. Errors go back to the lane at once.
 - Rounds on the green head: the Mac checks the whole tree once and runs everything
   (`blaze test`), keep-going, every failure handed back with the tree, command and

@@ -22,21 +22,30 @@
 //!   asked directly. A name is itself and its subdomains (a leading `.` or `*.` says the same);
 //!   `*` is every origin.
 //!
+//! The variables come in through the caller's `get` ([`Proxies::from_vars`]), which lends each
+//! value as a [`Var`]: the core never reads the environment (crate::proxy_env, the driver, does).
+//!
 //! A proxy is `[scheme://][user[:password]@]host[:port]`: `http` when no scheme is said, the
 //! port curl's 1080 when none is, the user and password percent-decoded.
 //!
 //! # What is refused
 //!
-//! Each naming the variable and never its value, which may hold a password ([`ProxyError`]): a
-//! variable that is not Unicode, a value that is not an address, a scheme curl does not know,
-//! an `https://` proxy (TLS to the proxy itself, which this client does not speak), a password
-//! for SOCKS4 (which has none), a SOCKS5 user or password past 255 bytes, and a `NO_PROXY`
-//! range that does not parse. None is dropped for going direct: a proxy named is a proxy used.
+//! Each naming the variable and never its value, which may hold a password ([`ProxyError`],
+//! its reason a [`ProxyWhy`]): a variable that is not Unicode, a value that is not an address,
+//! a scheme curl does not know, an `https://` proxy (TLS to the proxy itself, which this client
+//! does not speak), a password for SOCKS4 (which has none), a SOCKS5 user or password past 255
+//! bytes, and a `NO_PROXY` range that does not parse. None is dropped for going direct: a proxy
+//! named is a proxy used.
 
 #![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
 
-use std::{alloc::Global, ffi::OsString, fmt, io::Write as _, net::IpAddr};
+use core::fmt;
+// Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::`
+// as a bare (std's) head.
+use core::net::IpAddr;
 
+use blaze_own::{SharedAlloc, String, Vec, format_in};
 use blaze_url::{HostPort, HostPortWhy};
 
 /// A proxy's port when its address names none: curl's.
@@ -77,42 +86,42 @@ impl ProxyKind {
 
 /// A proxy's user and password, percent-decoded. Never in a message or a `Debug`.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Credentials {
-    pub user: String,
+pub struct Credentials<'a> {
+    pub user: String<SharedAlloc<'a>>,
     /// `None` when the address said none (`user@host`).
-    pub password: Option<String>,
+    pub password: Option<String<SharedAlloc<'a>>>,
 }
 
-impl Credentials {
-    /// `Proxy-Authorization`'s value: `Basic` with `user:password` (RFC 7617).
-    pub fn basic(&self) -> String {
+impl Credentials<'_> {
+    /// `Proxy-Authorization`'s value, in `alloc`: `Basic` with `user:password` (RFC 7617).
+    pub fn basic<'b>(&self, alloc: SharedAlloc<'b>) -> String<SharedAlloc<'b>> {
         let password = self.password.as_deref().unwrap_or_default();
-        // alloc: one per connection through a proxy with a user, its header's value.
-        let pair = format!("{}:{password}", self.user);
-        // alloc: one per connection through a proxy with a user, its header's value.
-        format!("Basic {}", blaze_base64::STANDARD.encode_in(pair.as_bytes(), std::alloc::Global))
+        let pair = format_in!(alloc, "{}:{password}", self.user);
+        let mut value = String::from_str_in("Basic ", alloc);
+        blaze_base64::STANDARD.encode_append(pair.as_bytes(), &mut value);
+        value
     }
 }
 
 /// A proxy: how it is spoken to, where it is, and who asks.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Proxy {
+pub struct Proxy<'a> {
     pub kind: ProxyKind,
     /// As the socket takes it: an IPv6 address without its brackets.
-    pub host: String,
+    pub host: String<SharedAlloc<'a>>,
     pub port: u16,
-    pub auth: Option<Credentials>,
+    pub auth: Option<Credentials<'a>>,
 }
 
-impl Proxy {
-    /// `host:port`, an IPv6 host in brackets: how a message names it.
-    pub fn at(&self) -> String {
-        authority(&self.host, self.port)
+impl Proxy<'_> {
+    /// `host:port`, an IPv6 host in brackets, in `alloc`: how a message names it.
+    pub fn at<'b>(&self, alloc: SharedAlloc<'b>) -> String<SharedAlloc<'b>> {
+        authority(&self.host, self.port, alloc)
     }
 }
 
 /// The credentials left out: a `Config`'s `Debug` must not print a password.
-impl fmt::Debug for Proxy {
+impl fmt::Debug for Proxy<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Proxy")
             .field("kind", &self.kind)
@@ -123,47 +132,61 @@ impl fmt::Debug for Proxy {
     }
 }
 
-/// The proxies a client's connections go through, by the origin's scheme, and the origins
-/// that go direct.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Proxies {
-    /// For `http://` origins.
-    pub http: Option<Proxy>,
-    /// For `https://` origins.
-    pub https: Option<Proxy>,
-    pub no_proxy: NoProxy,
+/// A variable's value as the environment holds it: its text, or that it is not Unicode. Lent
+/// by the driver for one call of the callback [`Proxies::from_vars`] hands it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Var<'v> {
+    Text(&'v str),
+    NotUnicode,
 }
 
-impl Proxies {
-    /// No proxy: every connection direct.
-    pub fn none() -> Proxies {
-        Proxies::default()
+/// The proxies a client's connections go through, by the origin's scheme, and the origins
+/// that go direct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proxies<'a> {
+    /// For `http://` origins.
+    pub http: Option<Proxy<'a>>,
+    /// For `https://` origins.
+    pub https: Option<Proxy<'a>>,
+    pub no_proxy: NoProxy<'a>,
+}
+
+impl<'a> Proxies<'a> {
+    /// No proxy: every connection direct. Nothing is allocated in `alloc` until a `no_proxy`
+    /// list is read into it.
+    pub fn none(alloc: SharedAlloc<'a>) -> Proxies<'a> {
+        Proxies { http: None, https: None, no_proxy: NoProxy::new(alloc) }
     }
 
     /// The proxy a connection to `host` (an IPv6 address without its brackets), over `https`
     /// or plain `http`, goes through; `None` for one that goes direct.
-    pub fn of(&self, https: bool, host: &str) -> Option<&Proxy> {
+    pub fn of(&self, https: bool, host: &str) -> Option<&Proxy<'a>> {
         let proxy = if https { self.https.as_ref() } else { self.http.as_ref() }?;
         (!self.no_proxy.matches(host)).then_some(proxy)
     }
 
     /// The proxies the variables `get` reads name, as curl and cargo read them (the module's
-    /// documentation). `windows`: variable names are case-insensitive, so `http_proxy` is
-    /// CGI's `HTTP_PROXY` too.
+    /// documentation), held in `alloc`. `get(name, put)` calls `put` once with the variable's
+    /// value, `None` when it is not set. `windows`: variable names are case-insensitive, so
+    /// `http_proxy` is CGI's `HTTP_PROXY` too.
     pub fn from_vars(
-        get: impl Fn(&str) -> Option<OsString>,
+        get: impl Fn(&str, &mut dyn FnMut(Option<Var<'_>>)),
         windows: bool,
-    ) -> Result<Proxies, ProxyError> {
-        let read = |var: &'static str| -> Result<Option<String>, ProxyError> {
-            let Some(raw) = get(var) else { return Ok(None) };
-            let Ok(text) = raw.into_string() else {
-                // alloc: an error's message, made only when it fails.
-                return Err(ProxyError { var, why: "it is not Unicode".to_owned() });
-            };
-            // alloc: one per proxy variable set, read once as a client is made.
-            Ok(Some(text.trim().to_owned()))
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Proxies<'a>, ProxyError> {
+        let read = |var: &'static str| -> Result<Option<String<SharedAlloc<'a>>>, ProxyError> {
+            let mut got: Result<Option<String<SharedAlloc<'a>>>, ProxyError> = Ok(None);
+            get(var, &mut |value: Option<Var<'_>>| {
+                got = match value {
+                    None => Ok(None),
+                    Some(Var::NotUnicode) => Err(ProxyError { var, why: ProxyWhy::NotUnicode }),
+                    // One per proxy variable set, read once as a client is made.
+                    Some(Var::Text(text)) => Ok(Some(String::from_str_in(text.trim(), alloc))),
+                };
+            });
+            got
         };
-        let first = |vars: &[&'static str]| -> Result<Option<(&'static str, String)>, ProxyError> {
+        let first = |vars: &[&'static str]| -> Result<Option<(&'static str, String<SharedAlloc<'a>>)>, ProxyError> {
             for &var in vars {
                 if let Some(value) = read(var)?.filter(|it| !it.is_empty()) {
                     return Ok(Some((var, value)));
@@ -172,60 +195,76 @@ impl Proxies {
             Ok(None)
         };
         let no_proxy = match first(&["no_proxy", "NO_PROXY"])? {
-            Some((var, value)) => NoProxy::parse(var, &value)?,
-            None => NoProxy::default(),
+            Some((var, value)) => NoProxy::parse(var, &value, alloc)?,
+            None => NoProxy::new(alloc),
         };
         // Its presence, empty or not, is what counts: empty turns the inherited ones off.
         if let Some(cargo) = read("CARGO_HTTP_PROXY")? {
             if cargo.is_empty() {
                 return Ok(Proxies { http: None, https: None, no_proxy });
             }
-            let proxy = parse_proxy("CARGO_HTTP_PROXY", &cargo)?;
-            // alloc: the one proxy, for each scheme, once as a client is made.
+            let proxy = parse_proxy("CARGO_HTTP_PROXY", &cargo, alloc)?;
+            // The one proxy, for each scheme, once as a client is made.
             return Ok(Proxies { http: Some(proxy.clone()), https: Some(proxy), no_proxy });
         }
-        let cgi = get("REQUEST_METHOD").is_some();
+        let mut cgi = false;
+        get("REQUEST_METHOD", &mut |value: Option<Var<'_>>| cgi = value.is_some());
         let http_vars: &[&'static str] = match (cgi, windows) {
             (false, _) => &["http_proxy", "HTTP_PROXY"],
             (true, false) => &["http_proxy"],
             (true, true) => &[],
         };
         let all = first(&["all_proxy", "ALL_PROXY"])?;
-        // alloc: `all_proxy`'s value for each scheme, once as a client is made.
-        let http = first(http_vars)?.or_else(|| all.clone());
-        let https = first(&["https_proxy", "HTTPS_PROXY"])?.or(all);
-        let parse = |said: Option<(&'static str, String)>| {
-            said.map(|(var, value)| parse_proxy(var, &value)).transpose()
+        // `all_proxy`'s value for each scheme, once as a client is made.
+        let http = match first(http_vars)? {
+            Some(own) => Some(own),
+            None => all.clone(),
+        };
+        let https = match first(&["https_proxy", "HTTPS_PROXY"])? {
+            Some(own) => Some(own),
+            None => all,
+        };
+        let parse = |said: Option<(&'static str, String<SharedAlloc<'a>>)>| match said {
+            Some((var, value)) => parse_proxy(var, &value, alloc).map(Some),
+            None => Ok(None),
         };
         Ok(Proxies { http: parse(http)?, https: parse(https)?, no_proxy })
     }
 }
 
 /// The origins asked directly (`no_proxy`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NoProxy {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoProxy<'a> {
     /// `*`: every origin.
     all: bool,
-    entries: Vec<Bypass>,
+    entries: Vec<Bypass<'a>, SharedAlloc<'a>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Bypass {
+enum Bypass<'a> {
     /// A name and its subdomains, in lower case, with no leading or trailing dot.
-    Name(String),
+    Name(String<SharedAlloc<'a>>),
     /// The addresses whose first `bits` are `net`'s: an address alone is all of its bits.
     Range { net: IpAddr, bits: u8 },
 }
 
-impl NoProxy {
-    /// `value`, as `var` said it.
-    fn parse(var: &'static str, value: &str) -> Result<NoProxy, ProxyError> {
-        let mut no = NoProxy::default();
+impl<'a> NoProxy<'a> {
+    /// None: every origin through its proxy. Allocates nothing.
+    fn new(alloc: SharedAlloc<'a>) -> NoProxy<'a> {
+        NoProxy { all: false, entries: Vec::new_in(alloc) }
+    }
+
+    /// `value`, as `var` said it, its names in `alloc`.
+    fn parse(var: &'static str, value: &str, alloc: SharedAlloc<'a>) -> Result<NoProxy<'a>, ProxyError> {
+        let mut no = NoProxy::new(alloc);
+        // The entry's place in the list, counting from 1, for a message that never quotes it.
+        let mut nth = 0;
         for entry in value.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
             let entry = entry.trim();
             if entry.is_empty() {
                 continue;
             }
+            nth += 1;
             if entry == "*" {
                 no.all = true;
                 continue;
@@ -234,15 +273,11 @@ impl NoProxy {
             let bypass = if let Some((net, bits)) = bare.split_once('/') {
                 let net = net.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(net);
                 let (Ok(net), Ok(bits)) = (net.parse::<IpAddr>(), bits.parse::<u8>()) else {
-                    // alloc: an error's message, made only when it fails.
-                    let why = format!("`{entry}` is no address range (address/bits)");
-                    return Err(ProxyError { var, why });
+                    return Err(ProxyError { var, why: ProxyWhy::NotRange { nth } });
                 };
                 let most = if net.is_ipv4() { 32 } else { 128 };
                 if bits > most {
-                    // alloc: an error's message, made only when it fails.
-                    let why = format!("`{entry}` has more than the {most} bits of its address");
-                    return Err(ProxyError { var, why });
+                    return Err(ProxyError { var, why: ProxyWhy::RangeBits { nth, most } });
                 }
                 Bypass::Range { net, bits }
             } else if let Ok(address) = bare.parse::<IpAddr>() {
@@ -253,8 +288,10 @@ impl NoProxy {
                 if name.is_empty() {
                     continue;
                 }
-                // alloc: one per `no_proxy` name, read once as a client is made.
-                Bypass::Name(name.to_ascii_lowercase())
+                // One per `no_proxy` name, read once as a client is made.
+                let mut lower = String::from_str_in(name, alloc);
+                lower.make_ascii_lowercase();
+                Bypass::Name(lower)
             };
             no.entries.push(bypass);
         }
@@ -298,10 +335,61 @@ fn within(address: IpAddr, net: IpAddr, bits: u8) -> bool {
 }
 
 /// A proxy variable that can't be used: `var` names it, and `why` never holds its value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProxyError {
     pub var: &'static str,
-    pub why: String,
+    pub why: ProxyWhy,
+}
+
+/// Why a proxy variable can't be used; none quotes its value, which may hold a password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyWhy {
+    /// Its value is not Unicode.
+    NotUnicode,
+    /// The `no_proxy` entry `nth` (counting from 1) has a `/` and is no address range.
+    NotRange { nth: usize },
+    /// The `no_proxy` entry `nth` names more bits than the `most` of its address.
+    RangeBits { nth: usize, most: u8 },
+    /// An `https://` proxy: TLS to the proxy itself.
+    HttpsProxy,
+    /// A scheme that is none of http, socks4, socks4a, socks5 and socks5h.
+    Scheme,
+    /// No host after the scheme and the user part.
+    NoHost,
+    /// The host and port are no [`HostPort`]: why.
+    HostPort(HostPortWhy),
+    /// The user or password is not UTF-8 once percent-decoded.
+    NotUtf8,
+    /// A password for SOCKS4, which has none.
+    Socks4Password,
+    /// A user with a NUL in it, which SOCKS4 can't send.
+    Socks4Nul,
+    /// A user or password past the 255 bytes SOCKS5 can send.
+    Socks5TooLong,
+}
+
+impl fmt::Display for ProxyWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProxyWhy::NotUnicode => f.write_str("it is not Unicode"),
+            ProxyWhy::NotRange { nth } => write!(f, "its entry {nth} is no address range (address/bits)"),
+            ProxyWhy::RangeBits { nth, most } => {
+                write!(f, "its entry {nth} has more than the {most} bits of its address")
+            }
+            ProxyWhy::HttpsProxy => f.write_str(
+                "an https:// proxy (TLS to the proxy itself) is not one this client speaks: name it http://",
+            ),
+            ProxyWhy::Scheme => f.write_str("its scheme is no proxy scheme (http, socks4, socks4a, socks5 or socks5h)"),
+            ProxyWhy::NoHost => f.write_str("it names no host"),
+            ProxyWhy::HostPort(why) => write!(f, "its host and port {}", why.says()),
+            ProxyWhy::NotUtf8 => f.write_str("its user or password is not UTF-8 once percent-decoded"),
+            ProxyWhy::Socks4Password => f.write_str(
+                "SOCKS4 has no password, only a user: name it socks5:// or socks5h:// for a user and password",
+            ),
+            ProxyWhy::Socks4Nul => f.write_str("its user has a NUL in it, which SOCKS4 can't send"),
+            ProxyWhy::Socks5TooLong => f.write_str("its user or password is past the 255 bytes SOCKS5 can send"),
+        }
+    }
 }
 
 impl fmt::Display for ProxyError {
@@ -310,11 +398,12 @@ impl fmt::Display for ProxyError {
     }
 }
 
-impl std::error::Error for ProxyError {}
+impl core::error::Error for ProxyError {}
 
-/// `value`, the proxy `var` names (the module's documentation).
-fn parse_proxy(var: &'static str, value: &str) -> Result<Proxy, ProxyError> {
-    let refuse = |why: String| ProxyError { var, why };
+/// `value`, the proxy `var` names (the module's documentation), its host and credentials in
+/// `alloc`.
+fn parse_proxy<'a>(var: &'static str, value: &str, alloc: SharedAlloc<'a>) -> Result<Proxy<'a>, ProxyError> {
+    let refuse = |why: ProxyWhy| ProxyError { var, why };
     let (scheme, rest) = match value.split_once("://") {
         Some((scheme, rest)) => (scheme, rest),
         None => ("http", value),
@@ -330,16 +419,9 @@ fn parse_proxy(var: &'static str, value: &str) -> Result<Proxy, ProxyError> {
     } else if scheme.eq_ignore_ascii_case("socks4") {
         ProxyKind::Socks4 { remote_dns: false }
     } else if scheme.eq_ignore_ascii_case("https") {
-        return Err(refuse(
-            // alloc: an error's message, made only when it fails.
-            "an https:// proxy (TLS to the proxy itself) is not one this client speaks: name it http://"
-                .to_owned(),
-        ));
+        return Err(refuse(ProxyWhy::HttpsProxy));
     } else {
-        // alloc: an error's message, made only when it fails.
-        return Err(refuse(format!(
-            "`{scheme}://` is no proxy scheme (http, socks4, socks4a, socks5 or socks5h)"
-        )));
+        return Err(refuse(ProxyWhy::Scheme));
     };
     // `[user[:password]@]host[:port]`, a path, query or fragment after it dropped as curl
     // drops them. The messages never quote the value: it may hold a password.
@@ -349,49 +431,38 @@ fn parse_proxy(var: &'static str, value: &str) -> Result<Proxy, ProxyError> {
         None => (None, rest),
     };
     if at.is_empty() {
-        // alloc: an error's message, made only when it fails.
-        return Err(refuse("it names no host".to_owned()));
+        return Err(refuse(ProxyWhy::NoHost));
     }
     // A port said (`:80`) is kept as said; none is curl's.
     let checked = match HostPort::parse(at) {
         Err(e) if e.why == HostPortWhy::NoPort => HostPort::new(at, DEFAULT_PORT),
         parsed => parsed,
     };
-    // alloc: an error's message, made only when it fails.
-    let checked = checked.map_err(|e| refuse(format!("its host and port {}", e.why.says())))?;
-    // alloc: one per proxy variable set, the host the driver resolves (an IPv6 one bare).
-    let host = checked.host().strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(checked.host()).to_owned();
+    let checked = checked.map_err(|e| refuse(ProxyWhy::HostPort(e.why)))?;
+    // One per proxy variable set, the host the driver resolves (an IPv6 one bare).
+    let bare = checked.host().strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(checked.host());
+    let host = String::from_str_in(bare, alloc);
     let port = checked.port();
-    let decode = |part: &str| {
-        // alloc: an error's message, made only when it fails.
-        percent_decoded(part).ok_or_else(|| refuse("its user or password is not UTF-8 once percent-decoded".to_owned()))
-    };
+    let decode = |part: &str| percent_decoded(part, alloc).ok_or(refuse(ProxyWhy::NotUtf8));
     let (user, password) = match userinfo.map(|it| it.split_once(':').map_or((it, None), |(user, password)| (user, Some(password)))) {
-        Some((user, password)) => (decode(user)?, password.map(decode).transpose()?),
-        None => (String::new(), None),
+        Some((user, None)) => (decode(user)?, None),
+        Some((user, Some(password))) => (decode(user)?, Some(decode(password)?)),
+        None => (String::new_in(alloc), None),
     };
     let auth = (!user.is_empty() || password.is_some()).then_some(Credentials { user, password });
     if let Some(auth) = &auth {
         match kind {
             ProxyKind::Socks4 { .. } if auth.password.is_some() => {
-                return Err(refuse(
-                    // alloc: an error's message, made only when it fails.
-                    "SOCKS4 has no password, only a user: name it socks5:// or socks5h:// for a user and password"
-                        .to_owned(),
-                ));
+                return Err(refuse(ProxyWhy::Socks4Password));
             }
             ProxyKind::Socks4 { .. } if auth.user.as_bytes().contains(&0) => {
-                // alloc: an error's message, made only when it fails.
-                return Err(refuse("its user has a NUL in it, which SOCKS4 can't send".to_owned()));
+                return Err(refuse(ProxyWhy::Socks4Nul));
             }
             ProxyKind::Socks5 { .. }
                 if auth.user.len() > 255
                     || auth.password.as_ref().is_some_and(|it| it.len() > 255) =>
             {
-                return Err(refuse(
-                    // alloc: an error's message, made only when it fails.
-                    "its user or password is past the 255 bytes SOCKS5 can send".to_owned(),
-                ));
+                return Err(refuse(ProxyWhy::Socks5TooLong));
             }
             ProxyKind::Http | ProxyKind::Socks5 { .. } | ProxyKind::Socks4 { .. } => {}
         }
@@ -400,17 +471,17 @@ fn parse_proxy(var: &'static str, value: &str) -> Result<Proxy, ProxyError> {
 }
 
 /// `part` with each `%XX` (two hex digits) made the byte it names, a `%` not so followed kept
-/// as it is (as the WHATWG URL standard decodes); none once it is not UTF-8.
-fn percent_decoded(part: &str) -> Option<String> {
+/// as it is (as the WHATWG URL standard decodes), in `alloc`; none once it is not UTF-8.
+fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Option<String<SharedAlloc<'a>>> {
     let bytes = part.as_bytes();
-    // alloc: one per proxy credential, read once as a client is made.
-    let mut out = Vec::with_capacity(bytes.len());
+    // One per proxy credential, read once as a client is made.
+    let mut out = Vec::with_capacity_in(bytes.len(), alloc);
     let mut at = 0;
     while at < bytes.len() {
-        let hex = |i: usize| bytes.get(i).and_then(|&b| (b as char).to_digit(16));
+        let hex = |i: usize| bytes.get(i).and_then(|&b| blaze_hex::nibble(b));
         match (bytes[at], hex(at + 1), hex(at + 2)) {
             (b'%', Some(high), Some(low)) => {
-                out.push((high * 16 + low) as u8);
+                out.push((high << 4) | low);
                 at += 3;
             }
             (byte, ..) => {
@@ -422,16 +493,120 @@ fn percent_decoded(part: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// `host:port`, an IPv6 host in brackets.
-pub(crate) fn authority(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        // alloc: one per message or request naming an address.
-        format!("[{host}]:{port}")
-    } else {
-        // alloc: one per message or request naming an address.
-        format!("{host}:{port}")
+/// `host:port`, an IPv6 host in brackets, in `alloc`.
+pub(crate) fn authority<'b>(host: &str, port: u16, alloc: SharedAlloc<'b>) -> String<SharedAlloc<'b>> {
+    if host.contains(':') { format_in!(alloc, "[{host}]:{port}") } else { format_in!(alloc, "{host}:{port}") }
+}
+
+/// Why a tunnel through a proxy did not open. None names the proxy or the origin: the client's
+/// error names both ([`crate::client::IoWhy::Tunnel`] and its [`crate::Kind::Io`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunnelWhy {
+    /// The origin's name resolves to no address a `kind` proxy can be given (an IPv4 one, for
+    /// SOCKS4).
+    NoAddress { kind: ProxyKind },
+    /// The proxy sent bytes before it was asked anything.
+    EarlyBytes,
+    /// The proxy answered `CONNECT` with what is no HTTP head: blaze-h1's why.
+    ConnectAnswer(blaze_h1::Error),
+    /// The proxy answered `CONNECT` with `status`, not 2xx.
+    ConnectRefused { status: u16 },
+    /// A reply whose version is `version`, not SOCKS `expected`'s.
+    NotSocks { expected: u8, version: u8 },
+    /// The SOCKS5 proxy takes none of the ways in offered (`with_user`: a user and password
+    /// were offered too).
+    Socks5NoWayIn { with_user: bool },
+    /// The SOCKS5 proxy picked `method`, a way in that was not offered.
+    Socks5Unasked { method: u8 },
+    /// The SOCKS5 proxy asks for a user and password, and none was given.
+    Socks5WantsUser,
+    /// The SOCKS5 proxy refused the user and password (`status`).
+    Socks5UserRefused { status: u8 },
+    /// The user or password is past the 255 bytes SOCKS5 can send.
+    Socks5UserTooLong,
+    /// The origin's name is past the 255 bytes SOCKS5 can send.
+    Socks5NameTooLong,
+    /// The SOCKS5 proxy refused to connect to the origin (`reply`, RFC 1928 section 6).
+    Socks5Refused { reply: u8 },
+    /// The SOCKS5 proxy replied with an address of no kind there is (`kind`).
+    Socks5AddressKind { kind: u8 },
+    /// The origin is an IPv6 address, which a SOCKS4 proxy can't be given.
+    Socks4Ipv6,
+    /// The SOCKS4 proxy refused to connect to the origin (`reply`).
+    Socks4Refused { reply: u8 },
+    /// The proxy closed the connection before the tunnel was open.
+    Closed,
+}
+
+impl fmt::Display for TunnelWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            TunnelWhy::NoAddress { kind } => {
+                let socks4 = matches!(kind, ProxyKind::Socks4 { .. });
+                write!(
+                    f,
+                    "the origin's name resolves to no {}address, which a {}:// proxy is given in place of the name (socks{}:// gives it the name)",
+                    if socks4 { "IPv4 " } else { "" },
+                    kind.scheme(),
+                    if socks4 { "4a" } else { "5h" },
+                )
+            }
+            TunnelWhy::EarlyBytes => f.write_str("it sent bytes before it was asked anything"),
+            TunnelWhy::ConnectAnswer(why) => write!(f, "it answered CONNECT with {why}"),
+            TunnelWhy::ConnectRefused { status } => {
+                let hint = match status {
+                    407 => " (it wants credentials: name them in the proxy's address, http://user:password@host:port)",
+                    _ => "",
+                };
+                write!(f, "it refused to tunnel to the origin: {status}{hint}")
+            }
+            TunnelWhy::NotSocks { expected, version } => {
+                write!(f, "it is not a SOCKS{expected} proxy: its reply's version is {version:#04x}")
+            }
+            TunnelWhy::Socks5NoWayIn { with_user } => write!(
+                f,
+                "it takes none of the SOCKS5 ways in asked ({})",
+                if with_user {
+                    "none, and a user and password"
+                } else {
+                    "none: it may want a user and password, socks5h://user:password@host:port"
+                },
+            ),
+            TunnelWhy::Socks5Unasked { method } => {
+                write!(f, "it picked a SOCKS5 way in that was not asked: {method:#04x}")
+            }
+            TunnelWhy::Socks5WantsUser => f.write_str("it asks for a SOCKS5 user and password"),
+            TunnelWhy::Socks5UserRefused { status } => {
+                write!(f, "it refused the SOCKS5 user and password ({status:#04x})")
+            }
+            TunnelWhy::Socks5UserTooLong => {
+                f.write_str("the user or password for it is past the 255 bytes SOCKS5 can send")
+            }
+            TunnelWhy::Socks5NameTooLong => {
+                f.write_str("the origin's name is past the 255 bytes SOCKS5 can send")
+            }
+            TunnelWhy::Socks5Refused { reply } => {
+                write!(f, "it refused to connect to the origin over SOCKS5: {}", socks5_says(reply))
+            }
+            TunnelWhy::Socks5AddressKind { kind } => {
+                write!(f, "it replied over SOCKS5 with an address of no kind there is: {kind:#04x}")
+            }
+            TunnelWhy::Socks4Ipv6 => f.write_str("it is a SOCKS4 proxy, which can't be given an IPv6 address"),
+            TunnelWhy::Socks4Refused { reply } => {
+                let says = match reply {
+                    0x5b => "rejected or failed",
+                    0x5c => "it can't reach the client's identd",
+                    0x5d => "the client's identd does not confirm its user",
+                    _ => "an answer SOCKS4 has no meaning for",
+                };
+                write!(f, "it refused to connect to the origin over SOCKS4: {says} ({reply:#04x})")
+            }
+            TunnelWhy::Closed => f.write_str("it closed the connection before the tunnel to the origin was open"),
+        }
     }
 }
+
+impl core::error::Error for TunnelWhy {}
 
 /// Where a tunnel's handshake is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,38 +631,41 @@ enum State {
 /// A tunnel being opened through a proxy to an origin: bytes for the proxy come out
 /// ([`Handshake::outgoing`]), its answers go in ([`Handshake::received`]), and once it is open
 /// the connection is the origin's, its TLS (for `https`) spoken inside it.
-pub struct Handshake {
-    proxy: Proxy,
+pub struct Handshake<'a> {
+    proxy: Proxy<'a>,
     /// The origin, as the socket takes it, and its port.
-    host: String,
+    host: String<SharedAlloc<'a>>,
     port: u16,
     /// The origin's address, when it is one or was resolved: it is named by it, not its name.
     address: Option<IpAddr>,
     state: State,
     /// What came from the proxy and is not read yet.
-    input: Vec<u8>,
+    input: Vec<u8, SharedAlloc<'a>>,
     /// What is to go to the proxy.
-    output: Vec<u8>,
+    output: Vec<u8, SharedAlloc<'a>>,
+    /// Where its buffers and the origin's first bytes are kept (the client's).
+    alloc: SharedAlloc<'a>,
 }
 
-impl Handshake {
-    /// A tunnel through `proxy` to `host` (an IPv6 address without its brackets) at `port`.
-    /// What to send first is ready at once, unless the origin's name must be resolved first
-    /// ([`Handshake::resolving`], then [`Handshake::resolved`]).
-    pub fn new(proxy: &Proxy, host: &str, port: u16) -> Result<Handshake, String> {
+impl<'a> Handshake<'a> {
+    /// A tunnel through `proxy` to `host` (an IPv6 address without its brackets) at `port`,
+    /// its state in `alloc`. What to send first is ready at once, unless the origin's name
+    /// must be resolved first ([`Handshake::resolving`], then [`Handshake::resolved`]).
+    pub fn new(proxy: &Proxy<'a>, host: &str, port: u16, alloc: SharedAlloc<'a>) -> Result<Handshake<'a>, TunnelWhy> {
         let address = host.parse::<IpAddr>().ok();
         let mut it = Handshake {
-            // alloc: one per connection through a proxy, the proxy it goes through.
+            // One per connection through a proxy, the proxy it goes through.
             proxy: proxy.clone(),
-            // alloc: one per connection through a proxy, the origin it leads to.
-            host: host.to_owned(),
+            // One per connection through a proxy, the origin it leads to.
+            host: String::from_str_in(host, alloc),
             port,
             address,
             state: State::Resolving,
-            // alloc: empty until the proxy answers; a few bytes, once per connection.
-            input: Vec::new(),
-            // alloc: one per connection through a proxy, its handshake's bytes.
-            output: Vec::new(),
+            // Empty until the proxy answers; a few bytes, once per connection.
+            input: Vec::new_in(alloc),
+            // One per connection through a proxy, its handshake's bytes.
+            output: Vec::new_in(alloc),
+            alloc,
         };
         if !(proxy.kind.local_dns() && address.is_none()) {
             it.open()?;
@@ -496,7 +674,7 @@ impl Handshake {
     }
 
     /// The proxy it goes through.
-    pub fn proxy(&self) -> &Proxy {
+    pub fn proxy(&self) -> &Proxy<'a> {
         &self.proxy
     }
 
@@ -508,77 +686,46 @@ impl Handshake {
 
     /// The origin's name resolved to `addresses`: it is named to the proxy by the first (the
     /// first IPv4 one, for SOCKS4).
-    pub fn resolved(&mut self, addresses: &[IpAddr]) -> Result<(), String> {
+    pub fn resolved(&mut self, addresses: &[IpAddr]) -> Result<(), TunnelWhy> {
         let socks4 = matches!(self.proxy.kind, ProxyKind::Socks4 { .. });
         let picked =
             if socks4 { addresses.iter().find(|it| it.is_ipv4()) } else { addresses.first() };
         let Some(address) = picked.copied() else {
-            // alloc: an error's message, made only when it fails.
-            return Err(format!(
-                "{} resolves to no {}address, which a {}:// proxy is given in place of the name (socks{}:// gives it the name)",
-                self.host,
-                if socks4 { "IPv4 " } else { "" },
-                self.proxy.kind.scheme(),
-                if socks4 { "4a" } else { "5h" },
-            ));
+            return Err(TunnelWhy::NoAddress { kind: self.proxy.kind });
         };
         self.address = Some(address);
         self.open()
     }
 
     /// Adds what is to go to the proxy to `out`.
-    pub fn outgoing(&mut self, out: &mut Vec<u8>) {
+    pub fn outgoing(&mut self, out: &mut Vec<u8, SharedAlloc<'a>>) {
         out.append(&mut self.output);
     }
 
     /// Takes `bytes` from the proxy: `Some` with what came after the handshake (the origin's
     /// first bytes, usually none) once the tunnel is open, `None` while it waits for more.
-    pub fn received(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    pub fn received(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8, SharedAlloc<'a>>>, TunnelWhy> {
         self.input.extend_from_slice(bytes);
         // Each turn reads one message whole and moves on, or returns for more: bounded by the
         // messages a handshake has.
         loop {
             match self.state {
-                State::Resolving => {
-                    // alloc: an error's message, made only when it fails.
-                    return Err(format!(
-                        "the proxy {} sent bytes before it was asked anything",
-                        self.proxy.at()
-                    ));
+                State::Resolving => return Err(TunnelWhy::EarlyBytes),
+                State::Done => {
+                    let rest = core::mem::replace(&mut self.input, Vec::new_in(self.alloc));
+                    return Ok(Some(rest));
                 }
-                State::Done => return Ok(Some(std::mem::take(&mut self.input))),
                 State::Connect => {
                     // The head is read from the start each time more comes, at most
                     // `ANSWER.most_head` bytes: a parser kept between calls would save little.
-                    let mut head = blaze_h1::Response::new_in(crate::client::ANSWER, false, Global);
-                    let fed = match head.feed_head(&self.input) {
-                        Ok(fed) => fed,
-                        Err(why) => {
-                            // alloc: an error's message, made only when it fails.
-                            return Err(format!(
-                                "the proxy {} answered CONNECT with {why}",
-                                self.proxy.at()
-                            ));
-                        }
-                    };
+                    let mut head = blaze_h1::Response::new_in(crate::client::ANSWER, false, self.alloc);
+                    let fed = head.feed_head(&self.input).map_err(TunnelWhy::ConnectAnswer)?;
                     if !head.has_head() {
                         return Ok(None);
                     }
                     let status = head.status();
                     if !(200..300).contains(&status) {
-                        let hint = match status {
-                            407 => {
-                                " (it wants credentials: name them in the proxy's address, http://user:password@host:port)"
-                            }
-                            _ => "",
-                        };
-                        // alloc: an error's message, made only when it fails.
-                        return Err(format!(
-                            "the proxy {} refused to tunnel to {}: {}{hint}",
-                            self.proxy.at(),
-                            authority(&self.host, self.port),
-                            status,
-                        ));
+                        return Err(TunnelWhy::ConnectRefused { status });
                     }
                     self.input.drain(..fed.consumed);
                     self.state = State::Done;
@@ -586,42 +733,21 @@ impl Handshake {
                 State::Socks5Method => {
                     let &[version, method, ..] = &self.input[..] else { return Ok(None) };
                     if version != 5 {
-                        return Err(self.not_socks(5, version));
+                        return Err(TunnelWhy::NotSocks { expected: 5, version });
                     }
                     self.input.drain(..2);
                     match method {
                         0 => self.socks5_connect()?,
                         2 if self.proxy.auth.is_some() => self.socks5_auth()?,
-                        0xff => {
-                            // alloc: an error's message, made only when it fails.
-                            return Err(format!(
-                                "the SOCKS5 proxy {} takes none of the ways in asked ({})",
-                                self.proxy.at(),
-                                if self.proxy.auth.is_some() {
-                                    "none, and a user and password"
-                                } else {
-                                    "none: it may want a user and password, socks5h://user:password@host:port"
-                                },
-                            ));
-                        }
-                        other => {
-                            // alloc: an error's message, made only when it fails.
-                            return Err(format!(
-                                "the SOCKS5 proxy {} picked a way in that was not asked: {other:#04x}",
-                                self.proxy.at()
-                            ));
-                        }
+                        0xff => return Err(TunnelWhy::Socks5NoWayIn { with_user: self.proxy.auth.is_some() }),
+                        other => return Err(TunnelWhy::Socks5Unasked { method: other }),
                     }
                 }
                 State::Socks5Auth => {
                     let &[_, status, ..] = &self.input[..] else { return Ok(None) };
                     self.input.drain(..2);
                     if status != 0 {
-                        // alloc: an error's message, made only when it fails.
-                        return Err(format!(
-                            "the SOCKS5 proxy {} refused its user and password ({status:#04x})",
-                            self.proxy.at()
-                        ));
+                        return Err(TunnelWhy::Socks5UserRefused { status });
                     }
                     self.socks5_connect()?;
                 }
@@ -630,16 +756,10 @@ impl Handshake {
                         return Ok(None);
                     };
                     if version != 5 {
-                        return Err(self.not_socks(5, version));
+                        return Err(TunnelWhy::NotSocks { expected: 5, version });
                     }
                     if reply != 0 {
-                        // alloc: an error's message, made only when it fails.
-                        return Err(format!(
-                            "the SOCKS5 proxy {} refused to connect to {}: {}",
-                            self.proxy.at(),
-                            authority(&self.host, self.port),
-                            socks5_says(reply)
-                        ));
+                        return Err(TunnelWhy::Socks5Refused { reply });
                     }
                     // Its version, reply, a reserved byte and the address's kind, then the
                     // address it bound and that address's port.
@@ -647,13 +767,7 @@ impl Handshake {
                         1 => 4 + 4 + 2,
                         4 => 4 + 16 + 2,
                         3 => 4 + 1 + usize::from(first) + 2,
-                        other => {
-                            // alloc: an error's message, made only when it fails.
-                            return Err(format!(
-                                "the SOCKS5 proxy {} replied with an address of no kind there is: {other:#04x}",
-                                self.proxy.at()
-                            ));
-                        }
+                        other => return Err(TunnelWhy::Socks5AddressKind { kind: other }),
                     };
                     if self.input.len() < len {
                         return Ok(None);
@@ -667,21 +781,10 @@ impl Handshake {
                     }
                     let (version, reply) = (self.input[0], self.input[1]);
                     if version != 0 {
-                        return Err(self.not_socks(4, version));
+                        return Err(TunnelWhy::NotSocks { expected: 4, version });
                     }
                     if reply != 0x5a {
-                        let says = match reply {
-                            0x5b => "rejected or failed",
-                            0x5c => "it can't reach the client's identd",
-                            0x5d => "the client's identd does not confirm its user",
-                            _ => "an answer SOCKS4 has no meaning for",
-                        };
-                        // alloc: an error's message, made only when it fails.
-                        return Err(format!(
-                            "the SOCKS4 proxy {} refused to connect to {}: {says} ({reply:#04x})",
-                            self.proxy.at(),
-                            authority(&self.host, self.port),
-                        ));
+                        return Err(TunnelWhy::Socks4Refused { reply });
                     }
                     self.input.drain(..8);
                     self.state = State::Done;
@@ -691,24 +794,24 @@ impl Handshake {
     }
 
     /// Why the proxy closing the connection now fails it.
-    pub fn closed(&self) -> String {
-        // alloc: an error's message, made only when it fails.
-        format!(
-            "the proxy {} closed the connection before the tunnel to {} was open",
-            self.proxy.at(),
-            authority(&self.host, self.port)
-        )
+    pub fn closed(&self) -> TunnelWhy {
+        TunnelWhy::Closed
     }
 
     /// The first message, now that the origin can be named.
-    fn open(&mut self) -> Result<(), String> {
+    fn open(&mut self) -> Result<(), TunnelWhy> {
         match self.proxy.kind {
             ProxyKind::Http => {
-                let to = authority(&self.host, self.port);
-                // Writes into a vector, which cannot fail.
-                _ = write!(self.output, "CONNECT {to} HTTP/1.1\r\nhost: {to}\r\n");
+                let to = authority(&self.host, self.port, self.alloc);
+                self.output.extend_from_slice(b"CONNECT ");
+                self.output.extend_from_slice(to.as_bytes());
+                self.output.extend_from_slice(b" HTTP/1.1\r\nhost: ");
+                self.output.extend_from_slice(to.as_bytes());
+                self.output.extend_from_slice(b"\r\n");
                 if let Some(auth) = &self.proxy.auth {
-                    _ = write!(self.output, "proxy-authorization: {}\r\n", auth.basic());
+                    self.output.extend_from_slice(b"proxy-authorization: ");
+                    self.output.extend_from_slice(auth.basic(self.alloc).as_bytes());
+                    self.output.extend_from_slice(b"\r\n");
                 }
                 self.output.extend_from_slice(b"\r\n");
                 self.state = State::Connect;
@@ -727,14 +830,7 @@ impl Handshake {
                 // SOCKS4a names the origin by `0.0.0.x` (x not 0) and its name after the user.
                 let (ip, name) = match self.address {
                     Some(IpAddr::V4(ip)) => (ip.octets(), None),
-                    Some(IpAddr::V6(_)) => {
-                        // alloc: an error's message, made only when it fails.
-                        return Err(format!(
-                            "the SOCKS4 proxy {} can't be given {}, an IPv6 address",
-                            self.proxy.at(),
-                            self.host
-                        ));
-                    }
+                    Some(IpAddr::V6(_)) => return Err(TunnelWhy::Socks4Ipv6),
                     None => ([0, 0, 0, 1], Some(self.host.as_bytes())),
                 };
                 self.output.extend_from_slice(&[4, 1]);
@@ -755,24 +851,16 @@ impl Handshake {
     }
 
     /// RFC 1929's user and password, the way in the SOCKS5 proxy picked.
-    fn socks5_auth(&mut self) -> Result<(), String> {
+    fn socks5_auth(&mut self) -> Result<(), TunnelWhy> {
         let Some(auth) = &self.proxy.auth else {
-            // alloc: an error's message, made only when it fails.
-            return Err(format!(
-                "the SOCKS5 proxy {} asks for a user and password",
-                self.proxy.at()
-            ));
+            return Err(TunnelWhy::Socks5WantsUser);
         };
         let user = auth.user.as_bytes();
         let password = auth.password.as_deref().unwrap_or_default().as_bytes();
         let (Ok(user_len), Ok(password_len)) =
             (u8::try_from(user.len()), u8::try_from(password.len()))
         else {
-            // alloc: an error's message, made only when it fails.
-            return Err(format!(
-                "the user or password for the proxy {} is past the 255 bytes SOCKS5 can send",
-                self.proxy.at()
-            ));
+            return Err(TunnelWhy::Socks5UserTooLong);
         };
         self.output.extend_from_slice(&[1, user_len]);
         self.output.extend_from_slice(user);
@@ -783,7 +871,7 @@ impl Handshake {
     }
 
     /// SOCKS5's connect: the origin by its address, else by its name.
-    fn socks5_connect(&mut self) -> Result<(), String> {
+    fn socks5_connect(&mut self) -> Result<(), TunnelWhy> {
         self.output.extend_from_slice(&[5, 1, 0]);
         match self.address {
             Some(IpAddr::V4(ip)) => {
@@ -797,11 +885,7 @@ impl Handshake {
             None => {
                 let name = self.host.as_bytes();
                 let Ok(len) = u8::try_from(name.len()) else {
-                    // alloc: an error's message, made only when it fails.
-                    return Err(format!(
-                        "{} is a name past the 255 bytes SOCKS5 can send",
-                        self.host
-                    ));
+                    return Err(TunnelWhy::Socks5NameTooLong);
                 };
                 self.output.extend_from_slice(&[3, len]);
                 self.output.extend_from_slice(name);
@@ -810,15 +894,6 @@ impl Handshake {
         self.output.extend_from_slice(&self.port.to_be_bytes());
         self.state = State::Socks5Reply;
         Ok(())
-    }
-
-    /// A reply whose version is not SOCKS `expected`'s.
-    fn not_socks(&self, expected: u8, version: u8) -> String {
-        // alloc: an error's message, made only when it fails.
-        format!(
-            "the proxy {} is not a SOCKS{expected} proxy: its reply's version is {version:#04x}",
-            self.proxy.at()
-        )
     }
 }
 

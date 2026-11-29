@@ -1,10 +1,10 @@
 //! Live, agent-reported work mood. The app owns this ephemeral state; it never enters a replay journal.
 use super::*;
-use serde::{Deserialize, Serialize};
 
-#[derive(Layout, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// On the wire (a world call's `emotion`) as its snake-case name ([`Emotion::name`]), as serde's
+/// `rename_all = "snake_case"` wrote it; another name is refused, naming the known ones.
+#[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-#[serde(rename_all = "snake_case")]
 pub enum Emotion {
     #[default]
     Focused,
@@ -16,7 +16,24 @@ pub enum Emotion {
     Relieved,
 }
 
+impl<A: core::alloc::Allocator + Clone> blaze_data::ToValue<A> for Emotion {
+    fn to_value(&self, alloc: A) -> blaze_data::Value<A> {
+        blaze_data::Value::Text(blaze_own::String::from_str_in(self.name(), alloc))
+    }
+}
+
+impl<A: core::alloc::Allocator + Clone> blaze_data::FromValue<A> for Emotion {
+    fn from_value(c: &blaze_data::Cursor<'_, '_, A>) -> Result<Self, blaze_data::ShapeError<A>> {
+        let names = Self::ALL.map(Self::name);
+        c.one_of(&names).map(|i| Self::ALL[i])
+    }
+}
+
 impl Emotion {
+    /// Every mood, in declaration order.
+    pub const ALL: [Self; 7] =
+        [Self::Focused, Self::Curious, Self::Confident, Self::Uncertain, Self::Frustrated, Self::Blocked, Self::Relieved];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Focused => "focused", Self::Curious => "curious", Self::Confident => "confident",
@@ -43,8 +60,9 @@ pub struct AgentEmotion {
 #[derive(Debug)]
 pub struct Update { pub session: u64, pub emotion: Emotion, pub changed: bool, pub cue: bool }
 impl Update {
-    pub fn json(&self) -> serde_json::Value {
-        serde_json::json!({"session": self.session, "emotion": self.emotion.name(), "emoji": self.emotion.emoji(), "changed": self.changed})
+    /// The world call's answer, in `a`.
+    pub fn value(&self, a: crate::proto::H) -> crate::proto::Value {
+        blaze_data::value!(in a; {"session": self.session, "emotion": self.emotion.name(), "emoji": self.emotion.emoji(), "changed": self.changed})
     }
 }
 
@@ -55,7 +73,7 @@ pub fn apply(w: WorldRef<'_>, device: &str, session: u64, emotion: Emotion, reas
     }
     let mut found = None;
     w.new_query::<&model::Object>().each_entity(|e, object| {
-        if object.id == session && std::iter::successors(e.parent(), |p| p.parent()).take(64)
+        if object.id == session && core::iter::successors(e.parent(), |p| p.parent()).take(64)
             .any(|p| p.try_cloned::<&model::Device>().is_some_and(|d| d.sock.as_str() == device)) {
             found = Some(e);
         }

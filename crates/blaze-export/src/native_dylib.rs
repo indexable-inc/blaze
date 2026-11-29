@@ -185,7 +185,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
     if image.platform != Platform::MacosArm64 {
         return Err(DylibError::NotMac);
     }
-    if identifier.len() != 64 || !identifier.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if blaze_hex::decode_lower_array::<32>(identifier.as_bytes()).is_err() {
         return Err(DylibError::Identifier { len: identifier.len() });
     }
     if !image.tls.is_empty() {
@@ -445,15 +445,6 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
     Ok(())
 }
 
-fn uleb_len(mut value: u64) -> u64 {
-    let mut n = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        n += 1;
-    }
-    n
-}
-
 /// One edge of the export trie: `label` (a piece of a name) leads to node `child`.
 #[derive(Clone, Copy)]
 struct Edge<'n> {
@@ -578,7 +569,7 @@ pub(crate) fn encode_export_trie<'n, 'b>(
             });
         }
     }
-    let info_len = |node: &Node<'_, '_>| node.terminal.map_or(0, |(flags, at)| uleb_len(flags) + uleb_len(at));
+    let info_len = |node: &Node<'_, '_>| node.terminal.map_or(0, |(flags, at)| blaze_leb128::len_u64(flags) as u64 + blaze_leb128::len_u64(at) as u64);
     let mut offset: AVec<'b, u64> = Vec::with_capacity_in(nodes.len(), alloc);
     offset.resize(nodes.len(), 0);
     let mut passes = 0u32;
@@ -603,7 +594,7 @@ pub(crate) fn encode_export_trie<'n, 'b>(
                 changed = true;
             }
             let info = info_len(node);
-            at += uleb_len(info) + info + 1;
+            at += blaze_leb128::len_u64(info) as u64 + info + 1;
             for e in node.edges.iter() {
                 let child_idx = usize::try_from(e.child).map_err(|_| TrieError::TooLarge {
                     what: "export trie child index",
@@ -611,7 +602,7 @@ pub(crate) fn encode_export_trie<'n, 'b>(
                 })?;
                 let child_off = offset.get(child_idx).copied().unwrap_or(0);
                 let label_len = u64::try_from(e.label.len()).unwrap_or(u64::MAX);
-                at += label_len + 1 + uleb_len(child_off);
+                at += label_len + 1 + blaze_leb128::len_u64(child_off) as u64;
             }
         }
         if !changed {
@@ -629,10 +620,10 @@ pub(crate) fn encode_export_trie<'n, 'b>(
         let Some(node) = nodes.get(n_idx) else {
             return Err(TrieError::Shape { what: "export trie node out of bounds", at: 0 });
         };
-        bytes::uleb(&mut trie, info_len(node));
+        blaze_leb128::write_u64_in(&mut trie, info_len(node));
         if let Some((flags, at)) = node.terminal {
-            bytes::uleb(&mut trie, flags);
-            bytes::uleb(&mut trie, at);
+            blaze_leb128::write_u64_in(&mut trie, flags);
+            blaze_leb128::write_u64_in(&mut trie, at);
         }
         let child_count = u8::try_from(node.edges.len()).map_err(|_| TrieError::TooLarge {
             what: "an export trie node's one-byte child count",
@@ -647,7 +638,7 @@ pub(crate) fn encode_export_trie<'n, 'b>(
                 len: u64::from(e.child),
             })?;
             let child_off = offset.get(child_idx).copied().unwrap_or(0);
-            bytes::uleb(&mut trie, child_off);
+            blaze_leb128::write_u64_in(&mut trie, child_off);
         }
     }
     let written = u64::try_from(trie.len()).unwrap_or(u64::MAX);

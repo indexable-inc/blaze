@@ -2,7 +2,7 @@
 //! `compiler/rustc_span/src/source_map.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0) lays
 //! them out, and the lookups rustfmt makes from a position or span to a file, line or text.
 
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -20,8 +20,8 @@ pub struct SourceFile {
     lines: Vec<u32>,
 }
 
-impl std::fmt::Debug for SourceFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for SourceFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "SourceFile({})", self.name)
     }
 }
@@ -63,7 +63,7 @@ impl SourceFile {
         Some(self.lines.partition_point(|&start| start <= rel) - 1)
     }
 
-    pub fn line_bounds(&self, line_index: usize) -> std::ops::Range<BytePos> {
+    pub fn line_bounds(&self, line_index: usize) -> core::ops::Range<BytePos> {
         let start = self.lines[line_index];
         let end = self
             .lines
@@ -139,7 +139,7 @@ pub enum SpanSnippetError {
 #[derive(Default)]
 pub struct SourceMap {
     files: RefCell<Vec<Arc<SourceFile>>>,
-    used_address_space: std::cell::Cell<u32>,
+    used_address_space: core::cell::Cell<u32>,
 }
 
 pub(crate) fn share_arc<T: ?Sized>(x: &Arc<T>) -> Arc<T> { Arc::clone(x) }
@@ -149,7 +149,7 @@ impl SourceMap {
         SourceMap::default()
     }
 
-    pub fn files(&self) -> std::cell::Ref<'_, Vec<Arc<SourceFile>>> {
+    pub fn files(&self) -> core::cell::Ref<'_, Vec<Arc<SourceFile>>> {
         self.files.borrow()
     }
 

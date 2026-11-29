@@ -264,7 +264,7 @@ Two rules, in `vendor/rustc_next_trait_solver/src/solve/reflect.rs`:
 
    A failure names the member: the solver's error reporting proves the members again in a probe and
    reports the first that fails as `SolverDiagnosticKind::ReflectedMemberUnmet` with the error
-   for it inside, which blaze-diagnostics prints as "field `b` of `S` has type `NotHash`, which
+   for it inside, printed as "field `b` of `S` has type `NotHash`, which
    does not implement `Hash`", the inner error as a note. Not yet: the primary span at the
    field's declaration (the span is the obligation's).
 

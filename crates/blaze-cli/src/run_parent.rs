@@ -57,6 +57,7 @@ use core::fmt;
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_emit::{Isa, Os};
 use blaze_hash::{BuildKeyHasher, ByHash, Set, SetOpts};
+use blaze_hex::Hex;
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ladder::body_ids::{self, BodyIds, DeclaredList, Form, How, Make, RowKind, Scratch, Unkeyed, Walk, WalkError};
 use blaze_ladder::code_records::{Builder, CodeKey, CodeRecordError, CodeStore, EntryError, NotEmitting, Settings, StoreError, TierName, content_key};
@@ -118,25 +119,23 @@ pub(crate) const HOW_NO_RECORD: &str = "unkeyed: no BodyCheck record, made and n
 pub(crate) const HOW_STALE: &str = "unkeyed: its BodyCheck record read a fact that moved, made and not put";
 pub(crate) const HOW_SPECIAL: &str = "special: the C entry shim or a thread-local routine";
 
-/// 32 bytes as 64 lowercase hex digits, the form the launcher reads.
-pub(crate) fn hex(bytes: &[u8; 32]) -> [u8; 64] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (index, byte) in bytes.iter().enumerate() {
-        out[index * 2] = DIGITS[usize::from(byte >> 4)];
-        out[index * 2 + 1] = DIGITS[usize::from(byte & 0xf)];
-    }
-    out
+/// Why run_parent.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The names records could not be opened while only naming an item in a report (a fault, a
+    /// refusal): the report then shows the item's key, and the same failure stops the run where
+    /// the maker opens them (`maker`'s `self.names()?`).
+    NamingForReport,
 }
 
-/// A symbol's 64 digits in an error.
-struct Hex<'h>(&'h [u8; 32]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::NamingForReport => "naming-for-report: the names records failed while only naming an item in a report, which shows its key instead; the maker's own open stops the run with the same failure",
+        }
     }
 }
+
 
 /// Why `blaze run` could not start the program in a process of its own, or stopped serving it.
 /// Each names the thing.
@@ -154,6 +153,8 @@ pub enum ParentError {
     /// The body ids were not made (run_ids.rs `RunIdsError`, its words: it borrows the crate
     /// list, so its text is kept).
     BodyIds { shown: Box<str> },
+    /// The run's verified cache could not be read (test_cache.rs `VerifiedCache::load_split`).
+    VerifiedCache(crate::test_cache::CacheError),
     /// The names records the maker and the roots read were not opened (the command's words).
     Names { shown: Box<str> },
     /// The fn `function` may not run (`why`, run_ids.rs `NotRunnable`: a workspace body's
@@ -356,6 +357,7 @@ impl ParentError {
             ParentError::Build(_)
             | ParentError::Roots(_)
             | ParentError::BodyIds { .. }
+            | ParentError::VerifiedCache(_)
             | ParentError::Names { .. }
             | ParentError::Decode { .. }
             | ParentError::Position { .. }
@@ -400,6 +402,7 @@ impl fmt::Display for ParentError {
             ParentError::Special { symbol, why } => write!(f, "{rule}: the run's special record {}: {why:?}", Hex(symbol)),
             ParentError::Roots(why) => write!(f, "{rule}: {why}"),
             ParentError::BodyIds { shown } => write!(f, "{rule}: the body ids: {shown}"),
+            ParentError::VerifiedCache(why) => write!(f, "{rule}: verified cache could not be read: {why}"),
             ParentError::Names { shown } => write!(f, "{rule}: the names records: {shown}"),
             ParentError::NotChecked { function, symbol, why } => {
                 write!(f, "{rule}: the program called fn {:#x} (symbol {}), which may not run: ", function.0, Hex(symbol))?;
@@ -1697,7 +1700,13 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
     /// files: [`Front::named`] asks the maker's program first).
     fn records_shown(&mut self, item: ItemKey) -> Option<blaze_ladder::front2::item_shown::ItemShown> {
         use blaze_ladder::front2::source::NamesSource;
-        let records = self.names().ok()?.records;
+        let records = match self.names() {
+            Ok(names) => names.records,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::NamingForReport);
+                return None;
+            }
+        };
         let lib = records.key_beginning(item.0.to_be_bytes())?;
         Some(blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib))
     }
@@ -1752,7 +1761,8 @@ pub(crate) struct RecordsDir<'r> {
 
 /// A record's file name: its id's 64 hex digits.
 fn file_name(id: &[u8; 32], out: &mut [u8; 64]) -> Result<Path, ParentError> {
-    *out = hex(id);
+    // 64 lowercase hex digits, the form the launcher reads.
+    *out = blaze_hex::encode_array(id);
     // The digits are ASCII: always UTF-8.
     let name = core::str::from_utf8(out).map_err(|_| ParentError::RecordName { record: *id })?;
     Path::new(name).map_err(ParentError::Path)
@@ -1877,11 +1887,7 @@ impl fmt::Display for StartTally {
             Built::Head => f.write_str("yes (the start's head: no list under today's certificate)")?,
             Built::Need { symbol } => {
                 // The symbol's first 12 hex digits.
-                f.write_str("yes (first need: ")?;
-                for byte in &symbol[..6] {
-                    write!(f, "{byte:02x}")?;
-                }
-                f.write_str(")")?;
+                write!(f, "yes (first need: {})", Hex(&symbol[..6]))?;
             }
         }
         match self.held {
@@ -1903,6 +1909,42 @@ pub(crate) struct RunTally {
     /// The record walk's own counts (body_ids.rs `Counts`): its names' longest, most items and
     /// arena bytes among them; `None` when the run never started the walk.
     pub walk: Option<body_ids::Counts>,
+    /// The run viewer's files in `v2/runs/`; `None` with telemetry off (own_process.rs).
+    pub telemetry: Option<TelemetryFiles>,
+}
+
+/// The run viewer's files of one run (`<stem>.build.json` written twice, the `.telem` ring and
+/// `.meta` removed at its end): lossy by design, since the program runs without them, so each
+/// write or removal that failed is counted here for the profile's `run` line, never dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct TelemetryFiles {
+    /// The `v2/runs/` folder could not be opened: nothing written or removed.
+    pub folder_unopened: bool,
+    pub written: u32,
+    pub unwritten: u32,
+    pub removed: u32,
+    /// Removals that failed (a file not there is not one).
+    pub unremoved: u32,
+    /// The home's `.blaze` folder could not be opened to look at the viewer's lock: the ring and
+    /// its meta are kept for `blaze gc` to sweep (gc.rs), not removed under a viewer.
+    pub viewer_unknown: bool,
+}
+
+impl TelemetryFiles {
+    pub(crate) const NONE: TelemetryFiles = TelemetryFiles { folder_unopened: false, written: 0, unwritten: 0, removed: 0, unremoved: 0, viewer_unknown: false };
+}
+
+impl fmt::Display for TelemetryFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.folder_unopened {
+            return f.write_str("telemetry files: none written, the folder v2/runs/ not opened");
+        }
+        write!(f, "telemetry files: {} written, {} not written, {} removed, {} not removed", self.written, self.unwritten, self.removed, self.unremoved)?;
+        if self.viewer_unknown {
+            f.write_str("; the viewer's lock not looked at (the .blaze folder not opened): the ring kept for blaze gc")?;
+        }
+        Ok(())
+    }
 }
 
 /// The body ids and the maker: made on the first row stepped.
@@ -2885,8 +2927,8 @@ fn ahead_of_step<'a>(row: usize, stepped: Stepped, scratch: &Scratch<'_>, alloc:
 
 /// Row `row` served once: gated and stepped now if it is waiting (under [`Codes::Serial`]; under
 /// `Pooled` the ready pass stepped it before, so a waiting row here is [`ParentError::NotReady`]),
-/// else taken from what its step ahead answered (`twice`: the refusal when it is neither, a row
-/// served already).
+/// else taken from what its step ahead answered (`twice`: makes the refusal when it is neither, a
+/// row served already; made only then, so no error is built on the ways that do not return it).
 #[expect(clippy::too_many_arguments, reason = "the resolver's parts, borrowed apart")]
 fn serve<'a, F: Front>(
     cx: &Cx,
@@ -2897,7 +2939,7 @@ fn serve<'a, F: Front>(
     codes: Codes,
     ahead: &mut AVec<'a, Ahead<'a>>,
     row: usize,
-    twice: ParentError,
+    twice: impl FnOnce() -> ParentError,
 ) -> Result<Served<'a>, ParentError> {
     if started.walk.how(row) == How::Waiting {
         if codes == Codes::Pooled {
@@ -2911,7 +2953,7 @@ fn serve<'a, F: Front>(
             Took::Begun => return Err(ParentError::NotReady { symbol: started.walk.symbol(row).0 }),
         });
     }
-    let Some(i) = ahead.iter().position(|one| one.row() == WalkRow(row)) else { return Err(twice) };
+    let Some(i) = ahead.iter().position(|one| one.row() == WalkRow(row)) else { return Err(twice()) };
     Ok(match ahead.swap_remove(i) {
         Ahead::Found { key, .. } => Served::Found(key),
         Ahead::Made { made, entry, .. } => Served::MadeAhead(made, entry),
@@ -3157,7 +3199,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         }
         // A row stepped ahead is served once, from what its step answered; any other row that is
         // not waiting was served already.
-        let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, row, ParentError::ResolvedTwice { symbol: symbol.0 })?;
+        let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, row, || ParentError::ResolvedTwice { symbol: symbol.0 })?;
         let entry = entry_of(&served, &**store, &started.scratch, symbol.0)?;
         let record = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
         prepare_publication(&mut *front, started.start.head().personality, Some(started.walk.tabled(row)), symbol.0, record, values)?;
@@ -3191,7 +3233,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             let at = statics[next];
             next += 1;
             let static_ = started.walk.symbol(at).0;
-            let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, at, ParentError::StaticServed { symbol: static_ })?;
+            let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, at, || ParentError::StaticServed { symbol: static_ })?;
             let entry = entry_of(&served, &**store, &started.scratch, static_)?;
             let datum = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: static_, why })?;
             let sunder = stored(&served);
@@ -4109,8 +4151,10 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let mut front = FromSource { view, at: Err(PositionGap::Unanswered), reads: 0 };
     let mut needs = Needs::new(alloc);
     let mut out = std::vec::Vec::new();
-    let error = needs.answer(Needed::Symbol(FUNCTION), &mut front, &mut out).expect_err("no resolver");
-    assert!(matches!(error, ParentError::Position { symbol, row, why: PositionGap::Unanswered } if symbol == FUNCTION.0 && row == line));
+    // Matched by variant, so the error is ended here (any other variant panics, shown).
+    let error = bstd::test::expect_err(needs.answer(Needed::Symbol(FUNCTION), &mut front, &mut out));
+    let ParentError::Position { symbol, row, why: PositionGap::Unanswered } = error else { panic!("no resolver: not the position refusal: {error:?}") };
+    assert!(symbol == FUNCTION.0 && row == line);
     assert!(out.is_empty() && needs.first().is_empty());
     std::println!("positions: (11, 7) then (14, 7); today's list replays (11, 7) with no lookup; another certificate's resolves (14, 7); missing source refused");
 }

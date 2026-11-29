@@ -35,7 +35,7 @@ use core::fmt;
 
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{AVec, Alloc, Arena, Bump};
 use blaze_surface::{BuildError, ExternTarget, Namespace, Rename, ScopeBuilder};
 
 use crate::prepares::Prepares;
@@ -414,7 +414,7 @@ pub fn body_scope_scratch<'a, S: SourceTexts<'a>>(
     impls.extend(solved.tables.impls.iter().map(|i| BodyImpl { key: i.key, module: i.module, header: i.header }));
     impls.sort_unstable();
 
-    let reads = crate::task::Scratch::run(hook, alloc, |work: Alloc<'_>| reads_digest(c, body.cut, &solved.reads, work)).map_err(|error| BodyScopeRefusal::Record { body: at, error })?;
+    let reads = crate::task::Scratch::run(hook, Arena::of(bump), |work: Arena<'_>| reads_digest(c, body.cut, &solved.reads, work.alloc())).map_err(|error| BodyScopeRefusal::Record { body: at, error })?;
     let outermost = core::mem::replace(&mut solved.outermost, AVec::new_in(alloc));
     let mut scope = BodyScope { key, reads, impl_rows: ContentId([0; 32]), blocks, impls, locals, outermost, solved };
     // Filed through the body's own blocks (BodyWorld reads `scope`), then digested.

@@ -115,7 +115,7 @@ impl fmt::Display for ShapeError {
     }
 }
 
-impl std::error::Error for ShapeError {}
+impl core::error::Error for ShapeError {}
 
 impl Shape {
     /// The shape, checked.
@@ -221,7 +221,7 @@ impl fmt::Display for SimBlockError {
     }
 }
 
-impl std::error::Error for SimBlockError {}
+impl core::error::Error for SimBlockError {}
 
 /// One write the device holds, in flight or completed into its cache.
 struct Held<A: Allocator> {

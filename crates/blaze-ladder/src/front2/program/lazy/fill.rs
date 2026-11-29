@@ -534,7 +534,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         };
         let (lib, text, in_container, has_body) = (head.lib, head.text, head.container.is_some(), head.has_body);
         let values_at = crate::front2::links::values_key(self.front.names, &self.store, lib);
-        let symbols = symbols_of(self.front.names, lib, values_at, text, &path).map_err(&refuse)?;
+        let symbols = symbols_of(self.front.names, lib, values_at, text, &path, self.alloc).map_err(&refuse)?;
         if symbols.extern_weak {
             return Err(refuse(Front2Refusal::Attrs {
                 function: path.as_str().into(),
@@ -1032,7 +1032,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     fn body_consts(&mut self, checked: &Checked<'static>, owner: ItemKey) -> Result<(), LazyRefusal> {
         let at_args = checked.const_args.column::<0>();
         let pat_at_args = checked.pat_const_args.column::<0>();
-        let mut to_locate: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut to_locate: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         for (e, d) in checked.expr_defs.column::<0>().iter().zip(checked.expr_defs.column::<1>().iter()) {
             if let tc::Def::Const(k) = *d
                 && at_args.binary_search(e).is_err()
@@ -1055,7 +1055,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         to_locate.sort_unstable();
         to_locate.dedup();
         let shared = self.shared();
-        let mut to_eval: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut to_eval: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         for k in to_locate {
             if let Some(ref shared) = shared
                 && let Some(record) = shared.get_pure_const(k)
@@ -1115,7 +1115,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// into the sorted `statics`. A refused static stops the run, naming it (as `make_from`'s
     /// run does: never an empty answer to the getter).
     fn body_statics(&mut self, checked: &Checked<'static>, owner: ItemKey, function: &str) -> Result<(), LazyRefusal> {
-        let mut to_locate: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut to_locate: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         for d in checked.expr_defs.column::<1>() {
             if let tc::Def::Static(k, _) = *d
                 && self.statics.kind(k).is_none()
@@ -1170,49 +1170,89 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     }
 
 
-    /// Make static `item`'s value and kind available for its run record (code_records.rs
-    /// `statics`): the one this program made when a body named it, or evaluated now, alone
-    /// (statics.rs `one_static`; the statics its value points at are the walk's own rows, each
-    /// asked by its record, never here). A refusal names the static.
+    fn static_refusal(&self, item: ItemKey, why: &str) -> LazyRefusal {
+        let static_ = self.static_shown(item);
+        let function = (&*static_).into();
+        LazyRefusal::Row { function, refusal: Box::new(Front2Refusal::Static { static_, why: why.into() }) }
+    }
+
+    /// Make static `item`'s value (or C symbol, when an `extern` block declares it) and kind
+    /// available for its run record (code_records.rs `statics`) and cached-record verification
+    /// (make_one.rs `verify_today`): foreign statics record their C symbol and kind via the shared
+    /// `statics::foreign_static_of` without evaluating a constant body; Rust statics evaluate via
+    /// `statics::one_static`. A refusal names the static.
     pub fn make_static_value(&mut self, item: ItemKey) -> Result<blaze_build::StaticItem, LazyRefusal> {
         if let Some(kind) = self.statics.kind(item) {
-            Ok(kind)
-        } else {
-            let shared = self.shared();
-            if let Some(ref shared) = shared
-                && let Some((record, kind)) = shared.get_pure_static(item)
-            {
-                self.locate_record_statics(&record);
-                if let Err(at) = self.statics.values.binary_search_by_key(&item, |(x, _)| *x) {
-                    self.statics.values.insert(at, (item, record));
-                }
-                if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
-                    self.statics.kinds.insert(at, (item, kind));
-                }
-                return Ok(kind);
-            }
-            // Locate the static first so body-local statics (e.g. `static X: OnceLock<..>`
-            // inside a cached function whose enclosing body was not lowered in this run) are
-            // registered in `self.front.keys` before `one_static` evaluates them.
-            self.locate(item)?;
-            let made = {
-                let mut r = self.records(true);
-                crate::front2::statics::one_static(&mut r, item)
-            };
-            let (record, kind) = made.map_err(|why| {
-                let static_ = self.static_shown(item);
-                LazyRefusal::Row { function: static_.clone(), refusal: Box::new(Front2Refusal::Static { static_, why }) }
-            })?;
-            if let Some(ref shared) = shared {
-                shared.put_pure_static(item, &record, kind);
-            }
+            return Ok(kind);
+        }
+        let shared = self.shared();
+        if let Some(ref shared) = shared
+            && let Some((record, kind)) = shared.get_pure_static(item)
+        {
+            self.locate_record_statics(&record);
             if let Err(at) = self.statics.values.binary_search_by_key(&item, |(x, _)| *x) {
                 self.statics.values.insert(at, (item, record));
             }
             if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
                 self.statics.kinds.insert(at, (item, kind));
             }
-            Ok(kind)
+            return Ok(kind);
+        }
+        // Locate the static first so body-local statics (both Rust `static X: OnceLock<..>`
+        // and in-body foreign `extern "C" { static mut environ; }` inside a cached function
+        // whose enclosing body was not lowered in this run) are registered in `self.front.keys`
+        // and `self.store.locals` before `foreign_static_of` / `one_static` inspects them.
+        self.locate(item)?;
+        if let Some(kind) = self.ensure_foreign_static_located(item)? {
+            return Ok(kind);
+        }
+        let made = {
+            let mut r = self.records(true);
+            crate::front2::statics::one_static(&mut r, item)
+        };
+        let (record, kind) = made.map_err(|why| self.static_refusal(item, &why))?;
+        if let Some(ref shared) = shared {
+            shared.put_pure_static(item, &record, kind);
+        }
+        if let Err(at) = self.statics.values.binary_search_by_key(&item, |(x, _)| *x) {
+            self.statics.values.insert(at, (item, record));
+        }
+        if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
+            self.statics.kinds.insert(at, (item, kind));
+        }
+        Ok(kind)
+    }
+
+    /// Ensures static `item`'s foreign C symbol and kind are filed in `self.statics` when an
+    /// `extern` block declares it, without evaluating a Rust static's initializer (used by
+    /// `make_one.rs::static_over` for `DataTarget::Static` relocations on fresh workers).
+    pub fn ensure_foreign_static(&mut self, item: ItemKey) -> Result<(), LazyRefusal> {
+        if self.statics.kind(item).is_some() {
+            return Ok(());
+        }
+        self.locate(item)?;
+        self.ensure_foreign_static_located(item)?;
+        Ok(())
+    }
+
+    fn ensure_foreign_static_located(&mut self, item: ItemKey) -> Result<Option<blaze_build::StaticItem>, LazyRefusal> {
+        let mut out = blaze_own::String::new_in(self.alloc);
+        let found = {
+            let mut r = self.records(true);
+            crate::front2::statics::foreign_static_of(&mut r, item, &mut out)
+        };
+        match found {
+            Ok(Some(kind)) => {
+                if let Err(at) = self.statics.foreign.binary_search_by_key(&item, |(x, _)| *x) {
+                    self.statics.foreign.insert(at, (item, out.as_str().into()));
+                }
+                if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
+                    self.statics.kinds.insert(at, (item, kind));
+                }
+                Ok(Some(kind))
+            }
+            Ok(None) => Ok(None),
+            Err(()) => Err(self.static_refusal(item, out.as_str())),
         }
     }
 
@@ -1252,7 +1292,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// ([`Self::object_asked`], the seam's `object_table`), so no make depends on which bodies
     /// were checked before it (D194: a `dyn` only an instance's ground arguments hold).
     fn body_objects(&mut self, checked: &Checked<'static>, function: &str) -> Result<(), LazyRefusal> {
-        let mut asked: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut asked: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         {
             let store_view = self.store.tys.view();
             let total = store_view.len();
@@ -1288,7 +1328,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if self.objects.contains_key(&t) {
             return Ok(false);
         }
-        let mut asked: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut asked: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         asked.push(t);
         let function = format!("the trait object table of {} (asked by an instance's build)", self.shown(t));
         self.objects_made(asked, &function)?;
@@ -1317,12 +1357,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// Each of `asked` not made yet, made into the program's tables; `function` names the asker
     /// in a refusal.
-    fn objects_made(&mut self, mut asked: Vec<ItemKey, Global>, function: &str) -> Result<(), LazyRefusal> {
+    fn objects_made(&mut self, mut asked: Vec<ItemKey, Alloc<'n>>, function: &str) -> Result<(), LazyRefusal> {
         asked.retain(|k| !self.objects.contains_key(k));
         if asked.is_empty() {
             return Ok(());
         }
-        let mut objects = core::mem::replace(&mut self.objects, HashMap::new_in(Global));
+        let mut objects = core::mem::replace(&mut self.objects, HashMap::new_in(self.alloc));
         let made = {
             let mut r = self.records(true);
             object_tables(&mut r, asked, &mut objects, None)
@@ -1506,7 +1546,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     fn keep_body(&mut self, i: usize, made: Body<'n>, function: &str) -> Result<(), LazyRefusal> {
         #[cfg(test)]
         let made = if self.lowerings.refork.is_some() { self.refork(&made, function)? } else { made };
-        let lits = literals(&made, function).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
+        let lits = literals(&made, function, self.store.tys.alloc()).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
         let live = Live { row: i as u32, made, lits };
         let slot = if self.counts.live as usize == self.live.len() {
             self.live.push(Some(live));

@@ -6,14 +6,16 @@
 //!
 //! Where formulas are found in the words is markdown.rs (`$…$`, `\(…\)` inline, `$$…$$`, `\[…\]` displayed); a chat's
 //! displayed formula on lines of its own, or in a ```math fence, is a row of its own (harness-native's chat.rs).
+//!
+//! A sans-IO core over RaTeX: [`Formulas`] is the memory of what was typeset, owned by whoever sets words (the painter,
+//! the chat) and handed in; nothing is kept per thread.
+use blaze_hash::{Fnv1a64, HashMap};
+use blaze_own::{Alloc, Rc, String, Vec};
+use blaze_text::{Put, Show, Shown, Writes};
 use ratex_font::katex_ttf_glyph_char;
 use ratex_layout::{LayoutOptions, layout, to_display_list};
 use ratex_parser::parse;
 use ratex_types::{Color, DisplayItem, MathStyle, PathCommand};
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 /// One of the KaTeX fonts a formula's glyphs are drawn from (their files are in `fonts/katex`).
 pub use ratex_font::FontId as Katex;
@@ -37,93 +39,136 @@ pub enum PathSeg {
 /// One mark of a formula, in ems from the formula's top-left corner, y down. `ink` is a colour the formula chose for
 /// itself (`\color{red}`); none means the ink of the text it stands in.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Item {
+pub enum Item<'a> {
     /// The glyph of `ch` in `font`, its baseline origin at `at`, `em` times the formula's size (scripts are smaller).
     Glyph { font: Katex, ch: char, at: [f32; 2], em: f32, ink: Option<[f32; 4]> },
     /// A filled rectangle `[x, y, w, h]`: a fraction bar, a rule, a box's ground.
     Rule { rect: [f32; 4], ink: Option<[f32; 4]> },
-    /// An outline at `at` (a radical, a tall delimiter, a stretchy arrow), filled or stroked; `key` names its shape.
-    Path { at: [f32; 2], segs: Vec<PathSeg>, fill: bool, ink: Option<[f32; 4]>, key: u64 },
+    /// An outline at `at` (a radical, a tall delimiter, a stretchy arrow), filled or stroked; `key` names its shape (an
+    /// FNV-1a of its steps' bits: [`shape_key`]).
+    Path { at: [f32; 2], segs: Vec<PathSeg, Alloc<'a>>, fill: bool, ink: Option<[f32; 4]>, key: u64 },
 }
 
 /// A formula laid out: how wide it is, and how far it reaches above and below its baseline, in ems.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Typeset {
+#[derive(Clone, Debug, PartialEq)]
+pub struct Typeset<'a> {
     pub width: f32,
     pub height: f32,
     pub depth: f32,
-    pub items: Vec<Item>,
+    pub items: Vec<Item<'a>, Alloc<'a>>,
 }
 
-/// The formulas typeset so far: for text style and for display style, each source's result and when it was last asked for.
-#[derive(Default)]
-struct Memo {
-    now: u64,
-    styles: [HashMap<String, (Result<Arc<Typeset>, String>, u64)>; 2],
+/// Why a formula did not typeset.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MathError<'a> {
+    /// Its source is empty (or only spaces).
+    Empty,
+    /// The typesetter could not read it: its own words for why.
+    Unreadable(String<Alloc<'a>>),
+    /// The typesetter panicked on it (where panics do not unwind, the app stops instead).
+    Panicked,
+    /// It came out as more marks than [`MAX_ITEMS`].
+    TooMany { items: usize },
+    /// It came out with no width, or a size that is not a number.
+    NothingToDraw,
 }
 
-thread_local! {
-    // Per thread, as the painter is (it lives on the thread that draws); borrowed only inside `typeset`, never across a
-    // wait.
-    static MEMO: RefCell<Memo> = RefCell::new(Memo::default());
-}
-
-/// `tex` typeset: in display style (big operators with limits above and below, fractions at full size) or in text style
-/// (what stands in a line of words). The error is the typesetter's own words for what it could not read. Remembered by
-/// source and style, so a reply that streams in is not typeset again for every token.
-///
-/// # Errors
-/// The source did not parse, or was empty, or came out too large to draw.
-pub fn typeset(tex: &str, display: bool) -> Result<Arc<Typeset>, String> {
-    let tex = tex.trim();
-    let style = usize::from(display);
-    let kept = MEMO.with(|m| {
-        let m = &mut *m.borrow_mut();
-        m.now += 1;
-        let now = m.now;
-        m.styles[style].get_mut(tex).map(|(done, used)| {
-            *used = now;
-            done.clone()
-        })
-    });
-    if let Some(done) = kept {
-        return done;
+impl Show for MathError<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            MathError::Empty => out.str("nothing to typeset"),
+            MathError::Unreadable(why) => out.str(why),
+            MathError::Panicked => out.str("the typesetter panicked on it"),
+            MathError::TooMany { items } => {
+                out.int(*items).str(" marks, more than the ").int(MAX_ITEMS).str(" a formula may draw")
+            }
+            MathError::NothingToDraw => out.str("nothing to draw"),
+        };
     }
-    let done = build(tex, display).map(Arc::new);
-    MEMO.with(|m| {
-        let m = &mut *m.borrow_mut();
-        if m.styles.iter().map(HashMap::len).sum::<usize>() >= MEMO_CAP {
-            let oldest = m
-                .styles
-                .iter()
-                .enumerate()
-                .flat_map(|(s, set)| set.iter().map(move |(k, (_, used))| (*used, s, k)))
-                .min()
-                .map(|(_, s, k)| (s, k.clone()));
-            if let Some((s, k)) = oldest {
-                m.styles[s].remove(&k);
+}
+
+impl core::fmt::Display for MathError<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+/// One formula's outcome as the memory holds it: shared with every set of words it stands in.
+pub type Formula<'a> = Result<Rc<Typeset<'a>, Alloc<'a>>, MathError<'a>>;
+
+/// The formulas typeset so far, in its owner's allocator: for text style and for display style, each source's result
+/// and when it was last asked for (a count of asks, not a time). Its owner is whoever sets words: one per thread that
+/// does, handed in to [`crate::markdown::inline`].
+pub struct Formulas<'a> {
+    alloc: Alloc<'a>,
+    now: u64,
+    styles: [HashMap<String<Alloc<'a>>, (Formula<'a>, u64), Alloc<'a>>; 2],
+}
+
+impl<'a> Formulas<'a> {
+    /// No formulas yet; every one typeset will live in `alloc`.
+    #[must_use]
+    pub fn new(alloc: Alloc<'a>) -> Self {
+        Self { alloc, now: 0, styles: [HashMap::new_in(alloc), HashMap::new_in(alloc)] }
+    }
+
+    /// `tex` typeset: in display style (big operators with limits above and below, fractions at full size) or in text
+    /// style (what stands in a line of words). Remembered by source and style, so a reply that streams in is not
+    /// typeset again for every token; past [`MEMO_CAP`] formulas the one asked for longest ago goes.
+    ///
+    /// # Errors
+    /// The source did not parse, or was empty, or came out too large to draw ([`MathError`]).
+    pub fn typeset(&mut self, tex: &str, display: bool) -> Formula<'a> {
+        let tex = tex.trim();
+        let style = usize::from(display);
+        self.now += 1;
+        let now = self.now;
+        if let Some((done, used)) = self.styles[style].get_mut(tex) {
+            *used = now;
+            return done.clone();
+        }
+        let alloc = self.alloc;
+        let done = build(tex, display, alloc).map(|set| Rc::new_in(set, alloc));
+        if self.styles.iter().map(|s| s.len()).sum::<usize>() >= MEMO_CAP {
+            // The oldest: its style, and the source, copied out so the map is free to change.
+            let mut oldest: Option<(u64, usize, &str)> = None;
+            for (s, set) in self.styles.iter().enumerate() {
+                for (k, (_, used)) in set.iter() {
+                    if oldest.is_none_or(|(u, _, _)| *used < u) {
+                        oldest = Some((*used, s, k.as_str()));
+                    }
+                }
+            }
+            if let Some((_, s, k)) = oldest {
+                let k = String::from_str_in(k, alloc);
+                self.styles[s].remove(k.as_str());
             }
         }
-        let now = m.now;
-        m.styles[style].insert(tex.to_owned(), (done.clone(), now));
-    });
-    done
+        self.styles[style].insert(String::from_str_in(tex, alloc), (done.clone(), now));
+        done
+    }
 }
 
-/// [`typeset`] without the memory. A typesetter that panics on a source it was never tried on is an error here naming the
-/// source, not a crash of the app (where panics do not unwind, it is the same as any other).
-fn build(tex: &str, display: bool) -> Result<Typeset, String> {
+/// [`Formulas::typeset`] without the memory, built in `alloc`. A typesetter that panics on a source it was never tried
+/// on is an error here, not a crash of the app (where panics do not unwind, it is the same as any other).
+fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, MathError<'a>> {
     if tex.is_empty() {
-        return Err("nothing to typeset".to_owned());
+        return Err(MathError::Empty);
     }
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // RaTeX is third-party: its tree, its list and its error's words are its own (std) types, read here and dropped.
+    let run = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         let nodes = parse(tex).map_err(|e| e.message)?;
         let options = LayoutOptions { style: if display { MathStyle::Display } else { MathStyle::Text }, ..LayoutOptions::default() };
-        Ok::<_, String>(to_display_list(&layout(&nodes, &options)))
+        Ok(to_display_list(&layout(&nodes, &options)))
     }));
-    let list = run.map_err(|_| format!("the typesetter panicked on {tex:?}"))??;
+    let list = run
+        .map_err(|_| MathError::Panicked)?
+        .map_err(|why: std::string::String| MathError::Unreadable(String::from_str_in(&why, alloc)))?;
+    if list.items.len() > MAX_ITEMS {
+        return Err(MathError::TooMany { items: list.items.len() });
+    }
     let ink = |c: Color| (c != Color::BLACK).then_some([c.r, c.g, c.b, c.a]);
-    let mut items = Vec::with_capacity(list.items.len());
+    let mut items = Vec::with_capacity_in(list.items.len(), alloc);
     for item in &list.items {
         items.push(match item {
             DisplayItem::GlyphPath { x, y, scale, font, char_code, color } => {
@@ -141,21 +186,34 @@ fn build(tex: &str, display: bool) -> Result<Typeset, String> {
                 Item::Rule { rect: [*x as f32, *y as f32, *width as f32, *height as f32], ink: ink(*color) }
             }
             DisplayItem::Path { x, y, commands, fill, color } => {
-                let segs: Vec<PathSeg> = commands.iter().map(seg).collect();
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                format!("{segs:?}").hash(&mut h);
-                Item::Path { at: [*x as f32, *y as f32], segs, fill: *fill, ink: ink(*color), key: h.finish() }
+                let mut segs = Vec::with_capacity_in(commands.len(), alloc);
+                segs.extend(commands.iter().map(seg));
+                let key = shape_key(&segs);
+                Item::Path { at: [*x as f32, *y as f32], segs, fill: *fill, ink: ink(*color), key }
             }
         });
     }
     let set = Typeset { width: list.width as f32, height: list.height as f32, depth: list.depth as f32, items };
-    if set.items.len() > MAX_ITEMS {
-        return Err(format!("{} marks, more than the {MAX_ITEMS} a formula may draw", set.items.len()));
-    }
     if !(set.width.is_finite() && set.height.is_finite() && set.depth.is_finite()) || set.width <= 0.0 {
-        return Err("nothing to draw".to_owned());
+        return Err(MathError::NothingToDraw);
     }
     Ok(set)
+}
+
+/// An outline's name: FNV-1a over each step's kind and its points' bits, so two outlines of the same steps share one
+/// (the painter caches a drawn outline by it).
+#[must_use]
+pub fn shape_key(segs: &[PathSeg]) -> u64 {
+    let pts = |h: Fnv1a64, ps: &[[f32; 2]]| ps.iter().fold(h, |h, p| h.u32_le(p[0].to_bits()).u32_le(p[1].to_bits()));
+    segs.iter()
+        .fold(Fnv1a64::new(), |h, s| match *s {
+            PathSeg::Move(p) => pts(h.byte(0), &[p]),
+            PathSeg::Line(p) => pts(h.byte(1), &[p]),
+            PathSeg::Quad(c, p) => pts(h.byte(2), &[c, p]),
+            PathSeg::Cubic(c1, c2, p) => pts(h.byte(3), &[c1, c2, p]),
+            PathSeg::Close => h.byte(4),
+        })
+        .get()
 }
 
 fn seg(c: &PathCommand) -> PathSeg {
@@ -202,25 +260,22 @@ pub fn font_file(font: Katex) -> Option<&'static [u8]> {
 mod tests {
     use super::*;
 
-    fn glyphs(set: &Typeset) -> Vec<(char, [f32; 2], f32)> {
-        set.items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Glyph { ch, at, em, .. } => Some((*ch, *at, *em)),
-                _ => None,
-            })
-            .collect()
+    fn formulas() -> Formulas<'static> {
+        Formulas::new(blaze_own::testing::heap().alloc())
     }
 
     /// A fraction is its numerator over its denominator with a rule between: glyphs and a rule, reaching above and
     /// below the baseline.
     #[test]
     fn a_fraction_typesets_to_glyphs_over_a_rule() {
-        let set = typeset("\\frac{a}{b}", true).unwrap();
-        let g = glyphs(&set);
-        let rules: Vec<[f32; 4]> = set.items.iter().filter_map(|i| if let Item::Rule { rect, .. } = i { Some(*rect) } else { None }).collect();
-        assert_eq!(rules.len(), 1, "one bar: {:?}", set.items);
-        let at = |c: char| g.iter().find(|x| x.0 == c).unwrap().1;
+        let set = formulas().typeset("\\frac{a}{b}", true).unwrap();
+        let rules = || set.items.iter().filter_map(|i| if let Item::Rule { rect, .. } = i { Some(*rect) } else { None });
+        assert_eq!(rules().count(), 1, "one bar: {:?}", set.items);
+        let bar = rules().next().unwrap();
+        let at = |c: char| {
+            set.items.iter().find_map(|i| if let Item::Glyph { ch, at, .. } = i { (*ch == c).then_some(*at) } else { None }).unwrap()
+        };
+        let rules = [bar];
         assert!(at('a')[1] < rules[0][1] && rules[0][1] < at('b')[1], "a above the bar above b (y runs down): {:?}", set.items);
         assert!(set.width > 0.0 && set.height > 0.0 && set.depth > 0.0);
     }
@@ -229,34 +284,47 @@ mod tests {
     /// draw outlines (a radical is glyphs from KaTeX's Size fonts and a rule, at any height).
     #[test]
     fn display_style_stacks_limits_and_a_root_draws_an_outline() {
+        let mut f = formulas();
         let src = "\\sum_{i=1}^{n} i";
-        let (d, t) = (typeset(src, true).unwrap(), typeset(src, false).unwrap());
+        let (d, t) = (f.typeset(src, true).unwrap(), f.typeset(src, false).unwrap());
         assert!(d.height + d.depth > t.height + t.depth, "stacked limits make it taller: {d:?} against {t:?}");
         for src in ["\\xrightarrow{abc}", "\\left(\\begin{matrix}a\\\\b\\\\c\\\\d\\\\e\\end{matrix}\\right)"] {
-            let set = typeset(src, true).unwrap();
+            let set = f.typeset(src, true).unwrap();
             assert!(set.items.iter().any(|i| matches!(i, Item::Path { .. })), "{src}: {set:?}");
         }
     }
 
     #[test]
     fn a_bad_source_is_an_error_not_a_panic() {
-        assert!(typeset("\\frac{1}{", true).is_err());
-        assert!(typeset("   ", false).is_err());
+        let mut f = formulas();
+        assert!(matches!(f.typeset("\\frac{1}{", true), Err(MathError::Unreadable(_))));
+        assert_eq!(f.typeset("   ", false).err(), Some(MathError::Empty));
     }
 
     /// The same source is the same formula, remembered (a streaming reply asks for it every frame); the one used longest
     /// ago is forgotten first when the memory is full.
     #[test]
     fn a_formula_is_remembered_and_the_oldest_is_forgotten_first() {
-        let (a, b) = (typeset(" x^2 ", false).unwrap(), typeset("x^2", false).unwrap());
-        assert!(Arc::ptr_eq(&a, &b), "trimmed, then remembered");
-        assert_ne!(*typeset("x^2", true).unwrap(), *a, "display style is another formula");
-        let old = typeset("b", false).unwrap();
+        use blaze_text::Writes;
+        let mut f = formulas();
+        let (a, b) = (f.typeset(" x^2 ", false).unwrap(), f.typeset("x^2", false).unwrap());
+        assert!(Rc::ptr_eq(&a, &b), "trimmed, then remembered");
+        assert_ne!(*f.typeset("x^2", true).unwrap(), *a, "display style is another formula");
+        let old = f.typeset("b", false).unwrap();
         for i in 0..MEMO_CAP {
-            typeset(&format!("x_{{{i}}}"), false).unwrap();
-            assert!(Arc::ptr_eq(&a, &typeset("x^2", false).unwrap()), "the formula in use is kept as {i} more come");
+            let src = blaze_text::text_in(blaze_own::testing::heap().alloc(), |o| o.str("x_{").int(i).str("}"));
+            f.typeset(&src, false).unwrap();
+            assert!(Rc::ptr_eq(&a, &f.typeset("x^2", false).unwrap()), "the formula in use is kept as {i} more come");
         }
-        assert!(!Arc::ptr_eq(&old, &typeset("b", false).unwrap()), "the one not used since went");
+        assert!(!Rc::ptr_eq(&old, &f.typeset("b", false).unwrap()), "the one not used since went");
+    }
+
+    #[test]
+    fn an_outline_is_named_by_its_steps() {
+        let a = [PathSeg::Move([0.0, 0.0]), PathSeg::Line([1.0, 0.0]), PathSeg::Close];
+        let b = [PathSeg::Move([0.0, 0.0]), PathSeg::Line([0.0, 1.0]), PathSeg::Close];
+        assert_eq!(shape_key(&a), shape_key(&a.clone()));
+        assert_ne!(shape_key(&a), shape_key(&b));
     }
 
     #[test]

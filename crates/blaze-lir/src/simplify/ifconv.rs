@@ -21,7 +21,7 @@ use super::{
     SimplifyError,
     dce::{
         Item, NONE, ValFixup, coalesce_cfg, constant_of, copy_remapped_with_fixups, dead, each,
-        filled, incoming, reachable,
+        filled, for_each_use, incoming, reachable,
     },
 };
 use crate::{
@@ -786,21 +786,9 @@ fn find_if_pattern<A: Allocator + Copy>(
             }
             for inst in view.block(Block(b32)) {
                 let mut escaped = false;
-                each(view, inst, |item| match item {
-                    Item::Value(v) => {
-                        if at_u32(&inst_block, to_idx(v)) == arm {
-                            escaped = true;
-                        }
-                    }
-                    Item::Edge(edge) => {
-                        if let Some((arg_start, arg_len)) = edge.args {
-                            for k in 0..arg_len {
-                                let v = at_u32(view.extra, arg_start + k);
-                                if at_u32(&inst_block, to_idx(v)) == arm {
-                                    escaped = true;
-                                }
-                            }
-                        }
+                for_each_use(view, inst, |v| {
+                    if at_u32(&inst_block, to_idx(v)) == arm {
+                        escaped = true;
                     }
                 });
                 if escaped {
@@ -1903,21 +1891,9 @@ fn balance_select_chains_once<A: Allocator + Copy>(
 
     let mut use_count = filled(len, 0u32, &alloc);
     for inst in 0..len {
-        each(view, inst, |item| match item {
-            Item::Value(v) => {
-                if let Some(slot) = use_count.get_mut(to_idx(v)) {
-                    *slot = slot.saturating_add(1);
-                }
-            }
-            Item::Edge(edge) => {
-                if let Some((arg_start, arg_len)) = edge.args {
-                    for k in 0..arg_len {
-                        let v = at_u32(view.extra, arg_start + k);
-                        if let Some(slot) = use_count.get_mut(to_idx(v)) {
-                            *slot = slot.saturating_add(1);
-                        }
-                    }
-                }
+        for_each_use(view, inst, |v| {
+            if let Some(slot) = use_count.get_mut(to_idx(v)) {
+                *slot = slot.saturating_add(1);
             }
         });
     }

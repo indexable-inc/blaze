@@ -29,9 +29,8 @@ fn heap() -> Alloc<'static> {
 
 // ---- instructions ----
 
-const RET: u32 = 0xD65F_03C0;
+use blaze_code::a64::{NOP, RET};
 const BL0: u32 = 0x9400_0000;
-const NOP: u32 = 0xD503_201F;
 /// `adrp xN, 0`.
 fn adrp_x(n: u32) -> u32 {
     0x9000_0000 | n

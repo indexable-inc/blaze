@@ -22,8 +22,15 @@
 //!      `umulhi`/`smulhi`, `umin`/`umax`/`smin`/`smax`, saturating arithmetic, overflow pairs,
 //!      LSE atomics (`swp`/`ldadd`/`ldset`/`ldeor`/`ldclr`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`) & fences,
 //!      and 16-byte `ldp`/`stp` inline `memcpy`/`memset`.
-//! 4. **Seamless Fallback (`Sota::with_fallback`)**: delegates exotic ops outside `Sota`'s subset
-//!    (e.g. `asm!`, `f128`) already SOTA-optimized to the configured fallback tier.
+//! 4. **No fallback (rule 3, rule 78)**: every mid-end pass either changes the function, leaves
+//!    it unchanged (its own stats say so), or fails; a failure, and an output that does not
+//!    verify, stop the emit with [`crate::EmitError::Pass`] / [`crate::EmitError::PassBrokeVerify`]
+//!    naming the pass. Which selector makes the machine code ([`Selector`]) is chosen once, before
+//!    selection, from what the function contains ([`a64_covers`], a total predicate: [`Covers`]);
+//!    a function neither selector covers goes to the Reference record form as a stated route
+//!    ([`ReferenceRoute::NotCovered`], reported in [`RecordTier`]), decided before any selector
+//!    runs. The chosen selector's refusal is [`crate::EmitError::Selector`] (a bug of its subset
+//!    check), never a second selector or the Reference tier.
 
 pub mod abi;
 pub mod bolt;
@@ -45,6 +52,8 @@ mod x86_64;
 
 pub use module::{CompiledModuleFn, ModuleFn, SotaModuleOpts, SotaModuleOut, compile_module_a64};
 
+#[cfg(test)]
+mod fallback_tests;
 #[cfg(test)]
 mod tests;
 
@@ -74,12 +83,83 @@ use blaze_lir::{
     unroll::{rotate_loops, unroll_scalar_loops},
     unswitch::unswitch_loops,
     vectorize::{auto_vectorize_loops_with_width, vectorize_iv_div_loops},
-    verify_in,
+    Func, VerifiedFunc, VerifyError, View,
+    legalize::LegalizeError,
+    simplify::{SimplifyError, dead_strip_assumes},
 };
 use blaze_own::Alloc;
 use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, RelocKind, Tier, TierError, TierName};
 
-use crate::{BULK_INLINE_MOST, Called, Isa, RecordEmitError, Reference, RoutinePlaces, record::emit_record_sourced};
+use crate::{BULK_INLINE_MOST, Called, EmitError, Isa, RecordEmitError, RoutinePlaces, record::emit_record_sourced};
+
+/// How AArch64 encodes `base ± off` for a frame offset `off` (any `u32`): the one home of that
+/// split, taken by misel's pre-RA `SP + off` addresses, its prologue/epilogue `SP` adjustments,
+/// far saves and incoming-argument loads, and mra's far spill slots. A frame of any size is
+/// addressed; nothing refuses a function for its frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FrameOffForm {
+    /// `add dst, base, #lo` (`off < 4096`).
+    Low(u16),
+    /// `add dst, base, #hi, lsl #12` (`off` a multiple of 4096 below 16 MiB).
+    High(u16),
+    /// `add mid, base, #hi, lsl #12; add dst, mid, #lo` (below 16 MiB).
+    HighLow(u16, u16),
+    /// `mov wMid, #off; add dst, base, wMid, uxtw` (16 MiB and up). The extended-register form
+    /// is the one register-operand `add`/`sub` whose `Rd` and `Rn` read register 31 as `SP`; the
+    /// shifted-register form reads it as `XZR`, so `add xD, sp, xM` cannot be written with it.
+    Reg(u32),
+}
+
+impl FrameOffForm {
+    fn of(off: u32) -> Self {
+        match (u16::try_from(off >> 12), u16::try_from(off & 0xfff)) {
+            (Ok(0), Ok(lo)) => Self::Low(lo),
+            (Ok(hi), Ok(0)) if hi <= 0xfff => Self::High(hi),
+            (Ok(hi), Ok(lo)) if hi <= 0xfff => Self::HighLow(hi, lo),
+            // A page count past `imm12` (16 MiB and up): the offset goes in a register.
+            _ => Self::Reg(off),
+        }
+    }
+
+    /// Whether the form writes a register besides `dst` (`HighLow`'s page sum, `Reg`'s offset).
+    const fn needs_mid(self) -> bool {
+        matches!(self, Self::HighLow(..) | Self::Reg(_))
+    }
+}
+
+/// The one or two instructions putting `base ± off` in `dst` ([`FrameOffForm`]), as an array
+/// and the count of it to emit. `base` and `dst` may be `SP`. `mid` is read only by the forms
+/// that [`FrameOffForm::needs_mid`]: for `HighLow` any register an immediate `add` writes (`SP`,
+/// `dst` itself, or a fresh vreg in SSA); for `Reg` a general register other than `base`.
+fn frame_off_ops(dst: mfunc::MReg, base: mfunc::MReg, off: u32, mid: mfunc::MReg, is_sub: bool) -> ([mfunc::MOp; 2], usize) {
+    use mfunc::{MExt, MOp};
+    let imm = |dst, rn, imm12, shift12| {
+        if is_sub {
+            MOp::SubImm { dst, rn, imm12, shift12, wide: true, sets_flags: false }
+        } else {
+            MOp::AddImm { dst, rn, imm12, shift12, wide: true, sets_flags: false }
+        }
+    };
+    match FrameOffForm::of(off) {
+        FrameOffForm::Low(lo) => {
+            let op = imm(dst, base, lo, false);
+            ([op, op], 1)
+        }
+        FrameOffForm::High(hi) => {
+            let op = imm(dst, base, hi, true);
+            ([op, op], 1)
+        }
+        FrameOffForm::HighLow(hi, lo) => ([imm(mid, base, hi, true), imm(dst, mid, lo, false)], 2),
+        FrameOffForm::Reg(off) => {
+            let ext = if is_sub {
+                MOp::SubExt { dst, rn: base, rm: mid, ext: MExt::Uxtw, wide: true, sets_flags: false }
+            } else {
+                MOp::AddExt { dst, rn: base, rm: mid, ext: MExt::Uxtw, wide: true, sets_flags: false }
+            };
+            ([MOp::MovImm { dst: mid, imm: u64::from(off), wide: false }, ext], 2)
+        }
+    }
+}
 
 /// Explicit compilation effort profile for AArch64 `Sota` / `misel` emission (Rule 3: never a
 /// silent fallback; callers and PGO select the tier explicitly).
@@ -114,11 +194,9 @@ pub enum CallMode {
     DirectBl,
 }
 
-/// The Non-LLVM SOTA AArch64 Optimizing Tier (`TierName::Sota`).
-pub struct Sota<F = Reference> {
-    /// Optional fallback tier (e.g. `Fast` or `Reference`) invoked on the already-SOTA-optimized
-    /// LIR when a function uses ops outside `Sota`'s direct fused subset.
-    pub fallback: Option<F>,
+/// The Non-LLVM SOTA AArch64 Optimizing Tier (`TierName::Sota`). A function outside its
+/// selector's subset is refused by name ([`TierError`]); no other tier is tried.
+pub struct Sota {
     /// Maximum fixed-point rounds for the `aegraph` + strength-reduction + LICM + DCE loop.
     pub max_rounds: u32,
     /// Direct call lowering mode (`GotSlot` for JIT, `DirectBl` for AOT release export).
@@ -129,12 +207,11 @@ pub struct Sota<F = Reference> {
     pub auto_vectorize: bool,
 }
 
-impl Sota<Reference> {
+impl Sota {
     /// Fast cold-tier standalone configuration (`EmitProfile::Fast`): skips mid-end optimization
     /// and uses fast linear-scan codegen while keeping exact runtime semantics and ABI.
     pub const fn fast() -> Self {
         Self {
-            fallback: None,
             max_rounds: 0,
             call_mode: CallMode::GotSlot,
             superopt: None,
@@ -146,7 +223,6 @@ impl Sota<Reference> {
     /// machine code with Memory LICM/DSE + 128-bit SIMD auto-vectorization.
     pub const fn standalone() -> Self {
         Self {
-            fallback: None,
             max_rounds: 4,
             call_mode: CallMode::GotSlot,
             superopt: None,
@@ -158,7 +234,6 @@ impl Sota<Reference> {
     /// auto-vectorization + Memory LICM/DSE while keeping `GotSlot` live-patchable calls.
     pub const fn for_jit_hot() -> Self {
         Self {
-            fallback: None,
             max_rounds: 3,
             call_mode: CallMode::GotSlot,
             superopt: Some(SuperoptOpts::apple_silicon()),
@@ -170,56 +245,6 @@ impl Sota<Reference> {
     /// 128-bit SIMD auto-vectorization + direct `Branch26`/`Pc32` calls + Tail-Call Optimization.
     pub const fn for_export() -> Self {
         Self {
-            fallback: None,
-            max_rounds: 3,
-            call_mode: CallMode::DirectBl,
-            superopt: Some(SuperoptOpts::apple_silicon()),
-            auto_vectorize: true,
-        }
-    }
-}
-
-impl<F: Tier> Sota<F> {
-    /// Full-coverage fast cold-tier configuration (`EmitProfile::Fast`) with explicit fallback
-    /// for exotic ops outside the direct emitter subset.
-    pub const fn fast_with_fallback(fallback: F) -> Self {
-        Self {
-            fallback: Some(fallback),
-            max_rounds: 0,
-            call_mode: CallMode::GotSlot,
-            superopt: None,
-            auto_vectorize: false,
-        }
-    }
-
-    /// Full-coverage SOTA tier: runs `sota_optimize_fixpoint` + Memory LICM/DSE + SIMD vectorization
-    /// on every function, emits fused AArch64/x86-64 directly whenever possible, and delegates exotic
-    /// ops (already optimized!) to `fallback`.
-    pub const fn with_fallback(fallback: F) -> Self {
-        Self {
-            fallback: Some(fallback),
-            max_rounds: 3,
-            call_mode: CallMode::GotSlot,
-            superopt: None,
-            auto_vectorize: true,
-        }
-    }
-
-    /// Full-coverage hot PGO JIT SOTA tier with fallback for exotic ops.
-    pub const fn for_jit_hot_with_fallback(fallback: F) -> Self {
-        Self {
-            fallback: Some(fallback),
-            max_rounds: 3,
-            call_mode: CallMode::GotSlot,
-            superopt: Some(SuperoptOpts::apple_silicon()),
-            auto_vectorize: true,
-        }
-    }
-
-    /// Full-coverage release export SOTA tier with fallback for exotic ops.
-    pub const fn for_export_with_fallback(fallback: F) -> Self {
-        Self {
-            fallback: Some(fallback),
             max_rounds: 3,
             call_mode: CallMode::DirectBl,
             superopt: Some(SuperoptOpts::apple_silicon()),
@@ -258,85 +283,269 @@ fn has_slot_addr(view: blaze_lir::View<'_>) -> bool {
     (0..view.len()).any(|i| view.op(i) == Op::SlotAddr)
 }
 
-/// Runs `scalar_replace -> propagate -> thread_jumps -> propagate -> dead -> coalesce_cfg`
-/// (best-effort per sub-pass, verified before returning) so local stack slots (`Option<usize>`,
-/// `Option<&T>`, `Range<usize>`) promote into SSA block parameters, phi-discriminant
-/// `Switch`/`Br` chains thread away, and single-predecessor jump chains coalesce into canonical
-/// loop shapes before downstream loop/vector/GEMM passes inspect the CFG.
-fn run_sroa_thread_cleanup<'a>(
-    input: blaze_lir::View<'_>,
-    alloc: Alloc<'a>,
-) -> Option<blaze_lir::Func<Alloc<'a>>> {
-    let mut cur: Option<blaze_lir::Func<Alloc<'a>>> = scalar_replace(input, alloc).ok();
-    let v = cur.as_ref().map_or(input, |f| f.view());
-    if let Ok(f) = propagate(v, alloc) {
-        cur = Some(f);
+/// One mid-end pass of the optimizing pipeline, by its blaze-lir function: what
+/// [`EmitError::Pass`], [`EmitError::PassBrokeVerify`] and their [`TierError`] twins name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MidendPass {
+    ScalarizeSmallMemops,
+    ScalarReplace,
+    Propagate,
+    ThreadJumps,
+    Dead,
+    CoalesceCfg,
+    ReorderBlocksRpo,
+    SotaOptimizeFixpoint,
+    EliminateRedundantChecks,
+    HoistLoopBoundsChecks,
+    OptimizeGemmLoops,
+    UnswitchLoops,
+    IfConvert,
+    OptimizeMemory,
+    FuseAdjacentLoops,
+    InterchangeAndTileLoops,
+    LowerSimdIdioms,
+    InterleaveAmacLoops,
+    AutoVectorizeLoops,
+    VectorizeMemchrLoops,
+    SlpVectorize,
+    VectorizeIvDivLoops,
+    UnrollScalarLoops,
+    RotateLoops,
+    InsertSoftwarePrefetch,
+    SwingModuloSchedule,
+    TailDuplicateDispatch,
+    OptimizeMachEGraph,
+    SuperoptA64,
+    ScheduleDag,
+    PartitionColdBlocks,
+    DeadStripAssumes,
+    /// The whole-module inliner in front of the per-function passes ([`compile_module_a64`]).
+    LtoOptimizeModule,
+}
+
+impl MidendPass {
+    /// The pass's blaze-lir function name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MidendPass::ScalarizeSmallMemops => "scalarize_small_memops",
+            MidendPass::ScalarReplace => "scalar_replace",
+            MidendPass::Propagate => "propagate",
+            MidendPass::ThreadJumps => "thread_jumps",
+            MidendPass::Dead => "dead",
+            MidendPass::CoalesceCfg => "coalesce_cfg",
+            MidendPass::ReorderBlocksRpo => "reorder_blocks_rpo",
+            MidendPass::SotaOptimizeFixpoint => "sota_optimize_fixpoint",
+            MidendPass::EliminateRedundantChecks => "eliminate_redundant_checks",
+            MidendPass::HoistLoopBoundsChecks => "hoist_loop_bounds_checks",
+            MidendPass::OptimizeGemmLoops => "optimize_gemm_loops",
+            MidendPass::UnswitchLoops => "unswitch_loops",
+            MidendPass::IfConvert => "if_convert",
+            MidendPass::OptimizeMemory => "optimize_memory",
+            MidendPass::FuseAdjacentLoops => "fuse_adjacent_loops",
+            MidendPass::InterchangeAndTileLoops => "interchange_and_tile_loops",
+            MidendPass::LowerSimdIdioms => "lower_simd_idioms",
+            MidendPass::InterleaveAmacLoops => "interleave_amac_loops",
+            MidendPass::AutoVectorizeLoops => "auto_vectorize_loops_with_width",
+            MidendPass::VectorizeMemchrLoops => "vectorize_memchr_loops",
+            MidendPass::SlpVectorize => "slp_vectorize",
+            MidendPass::VectorizeIvDivLoops => "vectorize_iv_div_loops",
+            MidendPass::UnrollScalarLoops => "unroll_scalar_loops",
+            MidendPass::RotateLoops => "rotate_loops",
+            MidendPass::InsertSoftwarePrefetch => "insert_software_prefetch",
+            MidendPass::SwingModuloSchedule => "swing_modulo_schedule",
+            MidendPass::TailDuplicateDispatch => "tail_duplicate_dispatch",
+            MidendPass::OptimizeMachEGraph => "optimize_mach_egraph",
+            MidendPass::SuperoptA64 => "superopt_a64",
+            MidendPass::ScheduleDag => "schedule_dag",
+            MidendPass::PartitionColdBlocks => "partition_cold_blocks",
+            MidendPass::DeadStripAssumes => "dead_strip_assumes",
+            MidendPass::LtoOptimizeModule => "lto_optimize_module",
+        }
     }
-    let v = cur.as_ref().map_or(input, |f| f.view());
-    if let Ok(f) = thread_jumps(v, alloc) {
-        cur = Some(f);
+}
+
+/// Which instruction selector made (or was to make) a function's machine code: what
+/// [`EmitError::Selector`] names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Selector {
+    /// The pure-SSA `MFunc` AArch64 selector (`misel`).
+    Misel,
+    /// The ISLE-style fused AArch64 emitter (`isel`).
+    Isel,
+}
+
+impl Selector {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Selector::Misel => "misel",
+            Selector::Isel => "isel",
+        }
     }
-    let v = cur.as_ref().map_or(input, |f| f.view());
-    if let Ok(f) = propagate(v, alloc) {
-        cur = Some(f);
+}
+
+/// A failure a test plants in the optimizing pipeline, handed in explicitly as blaze-lir's
+/// `propagate_planted` takes its `Plant` (simplify/prop.rs): [`Plant::None`] on every path
+/// outside this crate's tests. Not a flag: nothing reads it but [`Staged`] and the selector run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Plant {
+    None,
+    /// `pass` answers [`PLANTED`] in place of its own answer.
+    PassFails(MidendPass),
+    /// `pass`'s output is given a signature row past the table before it is verified.
+    PassBreaksVerify(MidendPass),
+    /// The chosen selector answers a refusal in place of running.
+    SelectorFails(Selector),
+}
+
+/// The refusal a [`Plant::PassFails`] answers.
+pub(crate) const PLANTED: SimplifyError = SimplifyError::Refused { inst: 0, what: "a failure a test planted" };
+
+/// Why the mid-end made no function: a pass failed, or its output is not LIR. Neither is ever
+/// skipped or replaced by the function before the pass.
+///
+/// What is NOT here, on purpose: "this pass does not apply". Every pass the pipeline runs
+/// answers that with `Ok` and its own stats at zero (or `Ok(None)` for `scalarize_small_memops`
+/// and `reorder_blocks_rpo`), which [`run_sota_loop_and_late_passes`] reads to leave the
+/// function unchanged. No [`SimplifyError`] kind these passes return means "not applicable":
+/// read 2026-11-27, every `SimplifyError::Refused` they raise is either a bug of the pass (an
+/// unmapped operand, an edge to a removed block, edges a walk did not see, a reduction op the
+/// planner accepted and the rewrite has no form for, a latched type AMAC planned and cannot
+/// make) or a capacity limit of LIR (more values than LIR numbers, an output past its columns),
+/// and `Build`/`Verify` are bugs by their own docs. So there is no not-applicable class to match
+/// out of `Err`: every `Err` propagates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MidendError {
+    Pass { pass: MidendPass, error: SimplifyError },
+    BrokeVerify { pass: MidendPass, why: VerifyError },
+}
+
+impl MidendError {
+    pub(crate) fn into_emit(self) -> EmitError {
+        match self {
+            MidendError::Pass { pass, error } => EmitError::Pass { pass, error },
+            MidendError::BrokeVerify { pass, why } => EmitError::PassBrokeVerify { pass, why },
+        }
     }
-    let v = cur.as_ref().map_or(input, |f| f.view());
-    if let Ok(f) = dead(v, alloc) {
-        cur = Some(f);
+
+    pub(crate) fn into_record(self) -> RecordEmitError {
+        RecordEmitError::Emit(self.into_emit())
     }
-    let v = cur.as_ref().map_or(input, |f| f.view());
-    if let Ok(f) = coalesce_cfg(v, alloc) {
-        cur = Some(f);
+
+    pub(crate) fn into_tier(self) -> TierError {
+        match self {
+            MidendError::Pass { pass, error } => TierError::Pass { tier: TierName::Sota, pass: pass.as_str(), error },
+            MidendError::BrokeVerify { pass, why } => {
+                TierError::PassBrokeVerify { tier: TierName::Sota, pass: pass.as_str(), why }
+            }
+        }
     }
-    let v = cur.as_ref().map_or(input, |f| f.view());
-    if let Ok(Some(rpo)) = reorder_blocks_rpo(v, alloc) {
-        cur = Some(rpo.func);
+}
+
+/// The function a pass chain stands at: the verified input until a pass's output is taken, then
+/// that output, verified once when taken ([`Staged::take`]); the next pass and the selector read
+/// the proof, and nothing verifies it again (rule 74).
+pub(crate) struct Staged<'i, 'a> {
+    input: Verified<'i>,
+    cur: Option<VerifiedFunc<Alloc<'a>>>,
+    plant: Plant,
+}
+
+impl<'i, 'a> Staged<'i, 'a> {
+    pub(crate) fn new(input: Verified<'i>, plant: Plant) -> Self {
+        Self { input, cur: None, plant }
     }
-    cur.filter(|f| verify_in(f.view(), alloc).is_ok())
+
+    /// The function as it stands, with its proof.
+    pub(crate) fn verified(&self) -> Verified<'_> {
+        match &self.cur {
+            Some(f) => f.verified(),
+            None => self.input,
+        }
+    }
+
+    pub(crate) fn view(&self) -> View<'_> {
+        self.verified().view()
+    }
+
+    /// Pass `pass`'s answer: its output, or its failure named by the pass.
+    fn ran<T>(&self, pass: MidendPass, answer: Result<T, SimplifyError>) -> Result<T, MidendError> {
+        if self.plant == Plant::PassFails(pass) {
+            return Err(MidendError::Pass { pass, error: PLANTED });
+        }
+        answer.map_err(|error| MidendError::Pass { pass, error })
+    }
+
+    /// Takes `func`, `pass`'s output, as the function the chain stands at. One that does not
+    /// verify is a miscompile of `pass`: an error, never replaced by the function before it.
+    fn take(&mut self, pass: MidendPass, mut func: Func<Alloc<'a>>) -> Result<(), MidendError> {
+        if self.plant == Plant::PassBreaksVerify(pass) {
+            func.head.sig = u32::MAX;
+        }
+        let verified = VerifiedFunc::new(func).map_err(|why| MidendError::BrokeVerify { pass, why })?;
+        self.cur = Some(verified);
+        Ok(())
+    }
+}
+
+/// Runs `scalar_replace -> propagate -> thread_jumps -> propagate -> dead -> coalesce_cfg ->
+/// reorder_blocks_rpo` on `st` (each output verified as taken) so local stack slots
+/// (`Option<usize>`, `Option<&T>`, `Range<usize>`) promote into SSA block parameters,
+/// phi-discriminant `Switch`/`Br` chains thread away, and single-predecessor jump chains coalesce
+/// into canonical loop shapes before downstream loop/vector/GEMM passes inspect the CFG.
+fn run_sroa_thread_cleanup<'a>(st: &mut Staged<'_, 'a>, alloc: Alloc<'a>) -> Result<(), MidendError> {
+    let f = st.ran(MidendPass::ScalarReplace, scalar_replace(st.view(), alloc))?;
+    st.take(MidendPass::ScalarReplace, f)?;
+    let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
+    st.take(MidendPass::Propagate, f)?;
+    let f = st.ran(MidendPass::ThreadJumps, thread_jumps(st.view(), alloc))?;
+    st.take(MidendPass::ThreadJumps, f)?;
+    let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
+    st.take(MidendPass::Propagate, f)?;
+    let f = st.ran(MidendPass::Dead, dead(st.view(), alloc))?;
+    st.take(MidendPass::Dead, f)?;
+    let f = st.ran(MidendPass::CoalesceCfg, coalesce_cfg(st.view(), alloc))?;
+    st.take(MidendPass::CoalesceCfg, f)?;
+    // `None`: the blocks are already in reverse post-order.
+    if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
+        st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
+    }
+    Ok(())
 }
 
 /// Lightweight post-fixpoint CFG cleanup used when `scalarize_small_memops` made no edits and
-/// `input` contains no `Op::SlotAddr`: skips redundant `scalar_replace` and pre-threading
+/// `st` contains no `Op::SlotAddr`: skips redundant `scalar_replace` and pre-threading
 /// `propagate`, running `thread_jumps` and only invoking follow-up `propagate` + `dead` when
 /// jump threading actually modified the IR.
 fn run_post_fixpoint_thread_cleanup<'a>(
-    input: blaze_lir::View<'_>,
+    st: &mut Staged<'_, 'a>,
     alloc: Alloc<'a>,
-) -> Option<blaze_lir::Func<Alloc<'a>>> {
-    let mut cur: Option<blaze_lir::Func<Alloc<'a>>> = None;
+) -> Result<(), MidendError> {
     let mut threaded = false;
-    if let Ok(f) = thread_jumps(input, alloc)
-        && (f.ops.as_slice() != input.ops || f.block_starts.as_slice() != input.block_starts)
-    {
+    let f = st.ran(MidendPass::ThreadJumps, thread_jumps(st.view(), alloc))?;
+    if f.ops.as_slice() != st.view().ops || f.block_starts.as_slice() != st.view().block_starts {
         threaded = true;
-        cur = Some(f);
+        st.take(MidendPass::ThreadJumps, f)?;
     }
     if threaded {
-        let v = cur.as_ref().map_or(input, |f| f.view());
-        if let Ok(f) = propagate(v, alloc) {
-            cur = Some(f);
-        }
-        let v = cur.as_ref().map_or(input, |f| f.view());
-        if let Ok(f) = dead(v, alloc) {
-            cur = Some(f);
-        }
+        let f = st.ran(MidendPass::Propagate, propagate(st.view(), alloc))?;
+        st.take(MidendPass::Propagate, f)?;
+        let f = st.ran(MidendPass::Dead, dead(st.view(), alloc))?;
+        st.take(MidendPass::Dead, f)?;
     }
-    let v = cur.as_ref().map_or(input, |f| f.view());
-    if let Ok(f) = coalesce_cfg(v, alloc)
-        && (f.ops.as_slice() != v.ops || f.block_starts.as_slice() != v.block_starts)
-    {
-        cur = Some(f);
+    let f = st.ran(MidendPass::CoalesceCfg, coalesce_cfg(st.view(), alloc))?;
+    if f.ops.as_slice() != st.view().ops || f.block_starts.as_slice() != st.view().block_starts {
+        st.take(MidendPass::CoalesceCfg, f)?;
     }
-    let v = cur.as_ref().map_or(input, |f| f.view());
-    if let Ok(Some(rpo)) = reorder_blocks_rpo(v, alloc) {
-        cur = Some(rpo.func);
+    if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
+        st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
     }
-    cur.filter(|f| verify_in(f.view(), alloc).is_ok())
+    Ok(())
 }
 
 /// Fast `O(V + E)` iterative 3-color DFS check for any CFG cycle reachable from entry block `0`.
 /// Used when `AegraphStats::loops.natural_loops` is unavailable (e.g. `aegraph` was skipped or
 /// `run_sota_loop_and_late_passes` was called directly in tests).
+#[cfg(test)]
 fn has_cfg_cycle(view: blaze_lir::View<'_>, alloc: Alloc<'_>) -> bool {
     let blocks = view.blocks();
     if blocks == 0 {
@@ -399,16 +608,16 @@ fn has_cfg_cycle(view: blaze_lir::View<'_>, alloc: Alloc<'_>) -> bool {
 /// scheduling, and hot/cold partitioning stack used by unit tests.
 #[cfg(test)]
 fn run_sota_loop_and_late_passes<'a>(
-    input: blaze_lir::View<'_>,
+    st: &mut Staged<'_, 'a>,
     machine: Machine,
     reg_budget: RegBudget,
     auto_vectorize: bool,
     superopt: Option<SuperoptOpts>,
     alloc: Alloc<'a>,
-) -> blaze_lir::Func<Alloc<'a>> {
-    let has_loops = has_cfg_cycle(input, alloc);
+) -> Result<(), MidendError> {
+    let has_loops = has_cfg_cycle(st.view(), alloc);
     run_sota_loop_and_late_passes_with_loops(
-        input,
+        st,
         machine,
         reg_budget,
         auto_vectorize,
@@ -419,18 +628,18 @@ fn run_sota_loop_and_late_passes<'a>(
 }
 
 /// Inner Stage 1a–1g pipeline with explicit `has_loops` (threaded from
-/// `AegraphStats::loops.natural_loops > 0` or [`has_cfg_cycle`]). When `!has_loops`, short-circuits
+/// `AegraphStats::loops.natural_loops > 0` or `has_cfg_cycle`). When `!has_loops`, short-circuits
 /// all 15 loop-only passes, the redundant post-loop BCE pass, and both 1024-enode e-graph /
 /// superopt passes while keeping all straight-line passes intact.
 fn run_sota_loop_and_late_passes_with_loops<'a>(
-    input: blaze_lir::View<'_>,
+    st: &mut Staged<'_, 'a>,
     machine: Machine,
     reg_budget: RegBudget,
     auto_vectorize: bool,
     superopt: Option<SuperoptOpts>,
     has_loops: bool,
     alloc: Alloc<'a>,
-) -> blaze_lir::Func<Alloc<'a>> {
+) -> Result<(), MidendError> {
     let default_super_arch = match machine.arch {
         Arch::Arm64 => blaze_lir::superopt::AArch64MicroArch::AppleSilicon,
         Arch::X86_64 => blaze_lir::superopt::AArch64MicroArch::X86_64Zen5,
@@ -441,134 +650,102 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
     // threading + DCE + CFG coalescing so swap temporaries and `Option`/iterator `Switch`/`Br`
     // discriminants exposed by `sota_optimize_fixpoint_core` collapse into canonical SSA loops
     // before BCE hoisting, GEMM, SIMD idioms, vectorization, and AMAC inspect the CFG.
-    let scalarized_mem = scalarize_small_memops(input, alloc).ok().flatten();
-    let sroa_in = scalarized_mem.as_ref().map_or(input, |f| f.view());
-    let pre_loop_clean = if scalarized_mem.is_some() || has_slot_addr(sroa_in) {
-        run_sroa_thread_cleanup(sroa_in, alloc)
+    // `None`: no small constant bulk operation.
+    let mut scalarized = false;
+    if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
+        scalarized = true;
+        st.take(MidendPass::ScalarizeSmallMemops, f)?;
+    }
+    if scalarized || has_slot_addr(st.view()) {
+        run_sroa_thread_cleanup(st, alloc)?;
     } else {
-        run_post_fixpoint_thread_cleanup(sroa_in, alloc)
-    };
-    let loop_in = match &pre_loop_clean {
-        Some(f) => f.view(),
-        None => sroa_in,
-    };
+        run_post_fixpoint_thread_cleanup(st, alloc)?;
+    }
 
     // Stage 1b-0: Dominating BCE + Safe-Rust Loop-Versioning Bounds-Check Hoisting + Triple-Nested
     // GEMM recognition (Auto-SME2 FMOPA / 4x16 NEON register blocking) run BEFORE `unswitch_loops`
     // so safe Rust slice loops hoist their panic checks and expose clean 1D/3D fast-path loops!
-    let bce0_out = eliminate_redundant_checks(loop_in, alloc).ok();
-    let post_bce0 = match &bce0_out {
-        Some(o) => o.func.view(),
-        None => loop_in,
-    };
-    let hoist_out = if has_loops && auto_vectorize {
-        hoist_loop_bounds_checks(post_bce0, BceHoistOpts::default_sota(), alloc)
-            .ok()
-            .filter(|o| o.stats.checks_hoisted > 0)
-    } else {
-        None
-    };
-    let post_hoist = match &hoist_out {
-        Some(o) => o.func.view(),
-        None => post_bce0,
-    };
+    // Each pass below whose output is taken only when its stats are non-zero leaves the function
+    // unchanged otherwise: that is the pass not applying, never an `Err`.
+    let o = st.ran(MidendPass::EliminateRedundantChecks, eliminate_redundant_checks(st.view(), alloc))?;
+    st.take(MidendPass::EliminateRedundantChecks, o.func)?;
+    let mut did_hoist = false;
+    if has_loops && auto_vectorize {
+        let o = st.ran(
+            MidendPass::HoistLoopBoundsChecks,
+            hoist_loop_bounds_checks(st.view(), BceHoistOpts::default_sota(), alloc),
+        )?;
+        if o.stats.checks_hoisted > 0 {
+            did_hoist = true;
+            st.take(MidendPass::HoistLoopBoundsChecks, o.func)?;
+        }
+    }
     let mut did_gemm = false;
-    let gemm_func = if has_loops && auto_vectorize && machine.arch == Arch::Arm64 {
+    if has_loops && auto_vectorize && machine.arch == Arch::Arm64 {
         let gemm_opts = if (machine.features & Machine::SME2) != 0 {
             GemmOpts::sme2()
         } else {
             GemmOpts::neon()
         };
-        optimize_gemm_loops(post_hoist, gemm_opts, alloc)
-            .ok()
-            .filter(|o| o.stats.sme2_lowered > 0 || o.stats.neon_blocked > 0)
-            .map(|o| {
-                did_gemm = true;
-                o.func
-            })
-    } else {
-        None
-    };
-    let post_gemm_in = match &gemm_func {
-        Some(f) => f.view(),
-        None => post_hoist,
-    };
+        let o = st.ran(MidendPass::OptimizeGemmLoops, optimize_gemm_loops(st.view(), gemm_opts, alloc))?;
+        if o.stats.sme2_lowered > 0 || o.stats.neon_blocked > 0 {
+            did_gemm = true;
+            st.take(MidendPass::OptimizeGemmLoops, o.func)?;
+        }
+    }
 
     // Stage 1b: Post-hoist/post-GEMM Dominating Bounds-Check Elimination (skipped when neither
-    // hoisting nor GEMM modified `post_bce0`) + Loop Unswitching + If-Conversion.
-    let bce_out = if has_loops && (hoist_out.is_some() || did_gemm) {
-        eliminate_redundant_checks(post_gemm_in, alloc).ok()
+    // hoisting nor GEMM modified the IR) + Loop Unswitching + If-Conversion.
+    let mut gemm_ir_changed = false;
+    let bce_changed = if has_loops && (did_hoist || did_gemm) {
+        let o = st.ran(MidendPass::EliminateRedundantChecks, eliminate_redundant_checks(st.view(), alloc))?;
+        let changed = o.stats.checks_eliminated > 0;
+        st.take(MidendPass::EliminateRedundantChecks, o.func)?;
+        changed
     } else {
-        None
+        false
     };
-    let post_bce = match &bce_out {
-        Some(o) => o.func.view(),
-        None => post_gemm_in,
-    };
-    let unsw_out = if has_loops {
-        unswitch_loops(post_bce, 2, alloc).ok()
+    let unsw_changed = if has_loops {
+        let o = st.ran(MidendPass::UnswitchLoops, unswitch_loops(st.view(), 2, alloc))?;
+        let changed = o.stats.loops_unswitched > 0;
+        st.take(MidendPass::UnswitchLoops, o.func)?;
+        changed
     } else {
-        None
+        false
     };
-    let post_unsw = match &unsw_out {
-        Some(o) => o.func.view(),
-        None => post_bce,
-    };
-    let ifc_out = if_convert(post_unsw, 32, alloc).ok();
-    let post_ifc = match &ifc_out {
-        Some(o) => o.func.view(),
-        None => post_unsw,
-    };
-    let post_clean_func = if bce_out.as_ref().is_some_and(|o| o.stats.checks_eliminated > 0)
-        || unsw_out.as_ref().is_some_and(|o| o.stats.loops_unswitched > 0)
-        || ifc_out.as_ref().is_some_and(|o| o.stats.branches_converted > 0)
-    {
-        sota_optimize_fixpoint_core(post_ifc, reg_budget, 2, alloc).ok().map(|(func, _, _)| func)
-    } else {
-        None
-    };
-    let post_clean = match &post_clean_func {
-        Some(f) => f.view(),
-        None => post_ifc,
-    };
+    let o = st.ran(MidendPass::IfConvert, if_convert(st.view(), 32, alloc))?;
+    let ifc_changed = o.stats.branches_converted > 0;
+    st.take(MidendPass::IfConvert, o.func)?;
+    if bce_changed || unsw_changed || ifc_changed {
+        gemm_ir_changed = true;
+        let (func, _, _) = st.ran(
+            MidendPass::SotaOptimizeFixpoint,
+            sota_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
+        )?;
+        st.take(MidendPass::SotaOptimizeFixpoint, func)?;
+    }
 
     // Stage 1c: Alias-aware Memory LICM + Dead Store Elimination + post-memopt SROA/jump-thread
     // cleanup + Loop Fusion & 2D Interchange.
-    let mem_out = optimize_memory(post_clean, alloc).ok();
-    let mem_changed = mem_out
-        .as_ref()
-        .is_some_and(|o| o.stats.loads_hoisted > 0 || o.stats.dead_stores_eliminated > 0);
-    let mem_clean = if mem_changed {
-        mem_out.as_ref().and_then(|o| run_sroa_thread_cleanup(o.func.view(), alloc))
-    } else {
-        None
-    };
-    let post_mem = match (&mem_clean, &mem_out) {
-        (Some(f), _) => f.view(),
-        (None, Some(o)) => o.func.view(),
-        (None, None) => post_clean,
-    };
-    let fuse_func = if has_loops && auto_vectorize {
-        fuse_adjacent_loops(post_mem, alloc).ok().filter(|o| o.stats.loops_fused > 0).map(|o| o.func)
-    } else {
-        None
-    };
-    let post_fuse = match &fuse_func {
-        Some(f) => f.view(),
-        None => post_mem,
-    };
-    let inter_func = if has_loops && auto_vectorize {
-        interchange_and_tile_loops(post_fuse, 0, alloc)
-            .ok()
-            .filter(|o| o.stats.loops_interchanged > 0)
-            .map(|o| o.func)
-    } else {
-        None
-    };
-    let post_nest = match &inter_func {
-        Some(f) => f.view(),
-        None => post_fuse,
-    };
+    let o = st.ran(MidendPass::OptimizeMemory, optimize_memory(st.view(), alloc))?;
+    let mem_changed = o.stats.loads_hoisted > 0 || o.stats.dead_stores_eliminated > 0;
+    st.take(MidendPass::OptimizeMemory, o.func)?;
+    if mem_changed {
+        gemm_ir_changed = true;
+        run_sroa_thread_cleanup(st, alloc)?;
+    }
+    if has_loops && auto_vectorize {
+        let o = st.ran(MidendPass::FuseAdjacentLoops, fuse_adjacent_loops(st.view(), alloc))?;
+        if o.stats.loops_fused > 0 {
+            gemm_ir_changed = true;
+            st.take(MidendPass::FuseAdjacentLoops, o.func)?;
+        }
+        let o = st.ran(MidendPass::InterchangeAndTileLoops, interchange_and_tile_loops(st.view(), 0, alloc))?;
+        if o.stats.loops_interchanged > 0 {
+            gemm_ir_changed = true;
+            st.take(MidendPass::InterchangeAndTileLoops, o.func)?;
+        }
+    }
 
     // Stage 1d: Crazy-SOTA GEMM (Auto-SME2 FMOPA / 4x16 NEON register blocking), SIMD Idioms
     // (NEON TBL 16B/64B byte-LUTs, SDOT/UDOT, branchless sorting networks), AMAC 4-way
@@ -582,12 +759,14 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
     } else {
         16
     };
-    let mut loop_cur: Option<blaze_lir::Func<Alloc<'a>>> = None;
     let mut did_simd_idiom = false;
     let mut did_amac = false;
     let mut did_vectorize = false;
     let mut did_unroll = false;
     let mut did_modulo = false;
+    // Each repeating pass below runs again while it still changes the function, at most 8 times
+    // (rule 18); a round that changes nothing is the pass no longer applying.
+    const PASS_ROUNDS: usize = 8;
     if auto_vectorize {
         if has_loops {
             if machine.arch == Arch::Arm64 {
@@ -595,21 +774,16 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
                 // `if_convert`, `optimize_memory`, `fuse_adjacent_loops`, or
                 // `interchange_and_tile_loops`) actually modified the IR after Stage 1b-0's
                 // initial `optimize_gemm_loops` scan.
-                let gemm_ir_changed = post_nest.ops != post_hoist.ops
-                    || post_nest.block_starts != post_hoist.block_starts
-                    || post_nest.data != post_hoist.data;
                 if !did_gemm && gemm_ir_changed {
                     let gemm_opts = if (machine.features & Machine::SME2) != 0 {
                         GemmOpts::sme2()
                     } else {
                         GemmOpts::neon()
                     };
-                    let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                    if let Ok(o) = optimize_gemm_loops(v, gemm_opts, alloc)
-                        && (o.stats.sme2_lowered > 0 || o.stats.neon_blocked > 0)
-                    {
+                    let o = st.ran(MidendPass::OptimizeGemmLoops, optimize_gemm_loops(st.view(), gemm_opts, alloc))?;
+                    if o.stats.sme2_lowered > 0 || o.stats.neon_blocked > 0 {
                         did_gemm = true;
-                        loop_cur = Some(o.func);
+                        st.take(MidendPass::OptimizeGemmLoops, o.func)?;
                     }
                 }
 
@@ -619,102 +793,84 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
                     enable_sort_net: true,
                     enable_crc32: (machine.features & Machine::CRC32) != 0,
                 };
-                let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                if let Ok(o) = lower_simd_idioms(v, idiom_opts, alloc)
-                    && (o.stats.tbl_loops > 0
-                        || o.stats.dotprod_loops > 0
-                        || o.stats.crc32_loops > 0
-                        || o.stats.sort_swaps_canonicalized > 0)
+                let o = st.ran(MidendPass::LowerSimdIdioms, lower_simd_idioms(st.view(), idiom_opts, alloc))?;
+                if o.stats.tbl_loops > 0
+                    || o.stats.dotprod_loops > 0
+                    || o.stats.crc32_loops > 0
+                    || o.stats.sort_swaps_canonicalized > 0
                 {
                     did_simd_idiom = o.stats.tbl_loops > 0 || o.stats.dotprod_loops > 0 || o.stats.crc32_loops > 0;
-                    loop_cur = Some(o.func);
+                    st.take(MidendPass::LowerSimdIdioms, o.func)?;
                 }
 
-                let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                if let Ok(o) = interleave_amac_loops(v, AmacOpts::apple_silicon(), alloc)
-                    && o.stats.nests_interleaved > 0
-                {
+                let o = st.ran(MidendPass::InterleaveAmacLoops, interleave_amac_loops(st.view(), AmacOpts::apple_silicon(), alloc))?;
+                if o.stats.nests_interleaved > 0 {
                     did_amac = true;
-                    loop_cur = Some(o.func);
+                    st.take(MidendPass::InterleaveAmacLoops, o.func)?;
                 }
             }
             if !did_gemm {
-                for _ in 0..8 {
-                    let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                    match auto_vectorize_loops_with_width(v, vec_bytes, alloc) {
-                        Ok(o) if o.stats.loops_vectorized > 0 => {
-                            did_vectorize = true;
-                            loop_cur = Some(o.func);
-                        }
-                        _ => break,
+                for _ in 0..PASS_ROUNDS {
+                    let o = st.ran(MidendPass::AutoVectorizeLoops, auto_vectorize_loops_with_width(st.view(), vec_bytes, alloc))?;
+                    if o.stats.loops_vectorized == 0 {
+                        break;
                     }
+                    did_vectorize = true;
+                    st.take(MidendPass::AutoVectorizeLoops, o.func)?;
                 }
             }
             if did_vectorize || did_gemm || did_simd_idiom {
-                let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                if let Ok((func, _, _)) = sota_optimize_fixpoint_core(v, reg_budget, 2, alloc) {
-                    loop_cur = Some(func);
-                }
+                let (func, _, _) = st.ran(
+                    MidendPass::SotaOptimizeFixpoint,
+                    sota_optimize_fixpoint_core(st.view(), reg_budget, 2, alloc),
+                )?;
+                st.take(MidendPass::SotaOptimizeFixpoint, func)?;
             }
-            for _ in 0..8 {
-                let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                match vectorize_memchr_loops(v, alloc) {
-                    Ok(o) if o.stats.loops_vectorized > 0 => {
-                        loop_cur = Some(o.func);
-                    }
-                    _ => break,
+            for _ in 0..PASS_ROUNDS {
+                let o = st.ran(MidendPass::VectorizeMemchrLoops, vectorize_memchr_loops(st.view(), alloc))?;
+                if o.stats.loops_vectorized == 0 {
+                    break;
                 }
+                st.take(MidendPass::VectorizeMemchrLoops, o.func)?;
             }
         }
         // Straight-line SLP vectorization applies to both loop-free and loop-bearing functions.
-        {
-            let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-            if let Ok(o) = slp_vectorize(v, alloc)
-                && o.stats.trees_vectorized > 0
-            {
-                loop_cur = Some(o.func);
-            }
+        let o = st.ran(MidendPass::SlpVectorize, slp_vectorize(st.view(), alloc))?;
+        if o.stats.trees_vectorized > 0 {
+            st.take(MidendPass::SlpVectorize, o.func)?;
         }
         if has_loops {
             if machine.arch == Arch::Arm64 {
-                for _ in 0..8 {
-                    let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                    match vectorize_iv_div_loops(v, alloc) {
-                        Ok(o) if o.stats.loops_vectorized > 0 => {
-                            did_vectorize = true;
-                            loop_cur = Some(o.func);
-                        }
-                        _ => break,
+                for _ in 0..PASS_ROUNDS {
+                    let o = st.ran(MidendPass::VectorizeIvDivLoops, vectorize_iv_div_loops(st.view(), alloc))?;
+                    if o.stats.loops_vectorized == 0 {
+                        break;
                     }
+                    did_vectorize = true;
+                    st.take(MidendPass::VectorizeIvDivLoops, o.func)?;
                 }
             }
             if !did_amac && !did_gemm {
-                for _ in 0..8 {
-                    let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                    match unroll_scalar_loops(v, alloc) {
-                        Ok(o) if o.stats.loops_unrolled > 0 => {
-                            did_unroll = true;
-                            loop_cur = Some(o.func);
-                        }
-                        _ => break,
+                for _ in 0..PASS_ROUNDS {
+                    let o = st.ran(MidendPass::UnrollScalarLoops, unroll_scalar_loops(st.view(), alloc))?;
+                    if o.stats.loops_unrolled == 0 {
+                        break;
                     }
+                    did_unroll = true;
+                    st.take(MidendPass::UnrollScalarLoops, o.func)?;
                 }
             }
-            for _ in 0..8 {
-                let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                match rotate_loops(v, alloc) {
-                    Ok(o) if o.stats.loops_rotated > 0 => {
-                        loop_cur = Some(o.func);
-                    }
-                    _ => break,
+            for _ in 0..PASS_ROUNDS {
+                let o = st.ran(MidendPass::RotateLoops, rotate_loops(st.view(), alloc))?;
+                if o.stats.loops_rotated == 0 {
+                    break;
                 }
+                st.take(MidendPass::RotateLoops, o.func)?;
             }
             if machine.arch == Arch::Arm64 && !did_amac {
-                let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                if let Ok(o) = insert_software_prefetch(v, 8, alloc)
-                    && o.stats.prefetches_inserted > 0
-                {
-                    loop_cur = Some(o.func);
+                let o = st.ran(MidendPass::InsertSoftwarePrefetch, insert_software_prefetch(st.view(), 8, alloc))?;
+                if o.stats.prefetches_inserted > 0 {
+                    st.take(MidendPass::InsertSoftwarePrefetch, o.func)?;
                 }
             }
             if machine.arch == Arch::Arm64
@@ -724,168 +880,146 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
                 && !did_vectorize
                 && !did_unroll
             {
-                let v = loop_cur.as_ref().map_or(post_nest, |f| f.view());
-                if let Ok(o) = swing_modulo_schedule(v, ModuloSchedOpts::apple_m5(), alloc)
-                    && o.stats.loops_pipelined > 0
-                {
+                let o = st.ran(MidendPass::SwingModuloSchedule, swing_modulo_schedule(st.view(), ModuloSchedOpts::apple_m5(), alloc))?;
+                if o.stats.loops_pipelined > 0 {
                     did_modulo = true;
-                    loop_cur = Some(o.func);
+                    st.take(MidendPass::SwingModuloSchedule, o.func)?;
                 }
             }
         }
     }
-    let post_loop = loop_cur.as_ref().map_or(post_nest, |f| f.view());
 
     // Stage 1d-ii: Interpreter / State-Machine `Switch` Tail Duplication (both 1-block direct and
     // 2-block bounded `dispatch -> decode(Switch)` loops).
-    let taildup_func = if has_loops && auto_vectorize {
-        tail_duplicate_dispatch(post_loop, alloc).ok().filter(|o| o.stats.arms_duplicated > 0).map(|o| o.func)
-    } else {
-        None
-    };
-    let did_taildup = taildup_func.is_some();
-    let post_td = match &taildup_func {
-        Some(f) => f.view(),
-        None => post_loop,
-    };
+    let mut did_taildup = false;
+    if has_loops && auto_vectorize {
+        let o = st.ran(MidendPass::TailDuplicateDispatch, tail_duplicate_dispatch(st.view(), alloc))?;
+        if o.stats.arms_duplicated > 0 {
+            did_taildup = true;
+            st.take(MidendPass::TailDuplicateDispatch, o.func)?;
+        }
+    }
 
     // Stage 1e: Joint Apple-M5 Machine-Op E-Graph + Bounded Multi-Round Superoptimization.
     // Gated to loop blocks (`loop_depth > 0`) on loop-bearing functions; loop-free functions with
     // no PGO-hot blocks skip both 1024-enode e-graph passes completely.
-    let (mach_func, super_func) = if has_loops && (machine.arch == Arch::Arm64 || superopt.is_some()) {
-        let loop_info = blaze_lir::cfg::CfgAnalysis::build(&post_td, alloc).loops(alloc);
+    if has_loops && (machine.arch == Arch::Arm64 || superopt.is_some()) {
+        let loop_info = blaze_lir::cfg::CfgAnalysis::build(&st.view(), alloc).loops(alloc);
         let any_loop_block = loop_info.depth.iter().any(|&d| d > 0);
         if any_loop_block {
-            let mach_func = if machine.arch == Arch::Arm64 {
+            let mut mach_changed = false;
+            if machine.arch == Arch::Arm64 {
                 let mut mopts = MachEGraphOpts::apple_m5();
                 mopts.enable_synth = false; // Fast deterministic saturation in hot path; synth available via explicit cache.
                 mopts.hot_only = true;
-                optimize_mach_egraph_hot(post_td, mopts, None, |b| loop_info.depth(b) > 0, alloc)
-                    .ok()
-                    .filter(|o| o.stats.cost_after < o.stats.cost_before)
-                    .map(|o| o.func)
-            } else {
-                None
-            };
-            let super_func = if let Some(mut sopts) = superopt {
+                let o = st.ran(
+                    MidendPass::OptimizeMachEGraph,
+                    optimize_mach_egraph_hot(st.view(), mopts, None, |b| loop_info.depth(b) > 0, alloc),
+                )?;
+                if o.stats.cost_after < o.stats.cost_before {
+                    mach_changed = true;
+                    st.take(MidendPass::OptimizeMachEGraph, o.func)?;
+                }
+            }
+            if let Some(mut sopts) = superopt {
                 if machine.arch == Arch::X86_64 {
                     sopts.microarch = default_super_arch;
                 }
                 sopts.hot_only = true;
-                match &mach_func {
-                    Some(mf) => {
-                        let mv = mf.view();
-                        let post_mach_loops =
-                            blaze_lir::cfg::CfgAnalysis::build(&mv, alloc).loops(alloc);
-                        superopt_a64(mv, sopts, |b| post_mach_loops.depth(b) > 0, alloc)
-                            .ok()
-                            .filter(|o| o.stats.cost_after < o.stats.cost_before)
-                            .map(|o| o.func)
-                    }
-                    None => superopt_a64(post_td, sopts, |b| loop_info.depth(b) > 0, alloc)
-                        .ok()
-                        .filter(|o| o.stats.cost_after < o.stats.cost_before)
-                        .map(|o| o.func),
+                let o = if mach_changed {
+                    let post_mach_loops = blaze_lir::cfg::CfgAnalysis::build(&st.view(), alloc).loops(alloc);
+                    st.ran(
+                        MidendPass::SuperoptA64,
+                        superopt_a64(st.view(), sopts, |b| post_mach_loops.depth(b) > 0, alloc),
+                    )?
+                } else {
+                    st.ran(
+                        MidendPass::SuperoptA64,
+                        superopt_a64(st.view(), sopts, |b| loop_info.depth(b) > 0, alloc),
+                    )?
+                };
+                if o.stats.cost_after < o.stats.cost_before {
+                    st.take(MidendPass::SuperoptA64, o.func)?;
                 }
-            } else {
-                None
-            };
-            (mach_func, super_func)
-        } else {
-            (None, None)
+            }
         }
-    } else {
-        (None, None)
-    };
-    let post_super = match (&super_func, &mach_func) {
-        (Some(f), _) => f.view(),
-        (None, Some(f)) => f.view(),
-        (None, None) => post_td,
-    };
+    }
 
     // Stage 1f: Pre-RA intra-block critical-path latency-aware DAG list scheduler.
     // Provides register-pressure-bounded SSA ILP overlap before RA (while `mach_a64::mach_sched_m5`
     // performs post-RA Apple-M5 microarchitectural scheduling on AArch64). Runs even when a cold
     // inner loop was unrolled; skipped only after GEMM, AMAC, SIMD idioms, modulo pipelining, or
     // dispatch tail-dup.
-    let sched_func = if !did_taildup
-        && !did_gemm
-        && !did_amac
-        && !did_simd_idiom
-        && !did_modulo
-    {
-        schedule_dag(post_super, alloc).ok().filter(|o| o.stats.insts_reordered > 0).map(|o| o.func)
-    } else {
-        None
-    };
-    let post_sched = match &sched_func {
-        Some(f) => f.view(),
-        None => post_super,
-    };
+    if !did_taildup && !did_gemm && !did_amac && !did_simd_idiom && !did_modulo {
+        let o = st.ran(MidendPass::ScheduleDag, schedule_dag(st.view(), alloc))?;
+        if o.stats.insts_reordered > 0 {
+            st.take(MidendPass::ScheduleDag, o.func)?;
+        }
+    }
 
     // Stage 1g: Hot/Cold block partitioning (sinks trap/panic/cleanup blocks to tail for L1i density).
-    if let Ok(o) = partition_cold_blocks(post_sched, |_| false, alloc)
-        && o.stats.blocks_sunk > 0
-    {
-        return o.func;
+    let o = st.ran(MidendPass::PartitionColdBlocks, partition_cold_blocks(st.view(), |_| false, alloc))?;
+    if o.stats.blocks_sunk > 0 {
+        st.take(MidendPass::PartitionColdBlocks, o.func)?;
     }
-    post_sched.to_func_in(alloc)
+    Ok(())
 }
 
 /// Canonical SOTA mid-end optimization stack shared by single-function `Sota::emit`,
 /// `emit_sota_record_measured`, and whole-program `compile_module_a64`.
-pub(crate) fn optimize_sota_midend<'a>(
-    input: blaze_lir::View<'_>,
+pub(crate) fn optimize_sota_midend<'i, 'a>(
+    input: Verified<'i>,
     machine: Machine,
     max_rounds: u32,
     auto_vectorize: bool,
     superopt: Option<SuperoptOpts>,
+    plant: Plant,
     alloc: Alloc<'a>,
-) -> Result<blaze_lir::Func<Alloc<'a>>, TierError> {
+) -> Result<Staged<'i, 'a>, MidendError> {
     let reg_budget = match machine.arch {
         Arch::Arm64 => RegBudget::AARCH64,
         Arch::X86_64 => RegBudget { hardware_fma: (machine.features & Machine::FMA) != 0, ..RegBudget::X86_64 },
     };
+    let mut st = Staged::new(input, plant);
 
     // Stage 0: Small-constant `Memcpy`/`Memmove` scalarization + SROA + copy/const propagation +
     // phi-discriminant jump threading + DCE + CFG coalescing promotes swap temporaries and
     // non-escaping local stack slots into SSA registers and collapses `Option`/iterator
     // discriminants before Aegraph + LICM + Strength Reduction.
-    let scalarized_mem = scalarize_small_memops(input, alloc).ok().flatten();
-    let stage0_in = scalarized_mem.as_ref().map_or(input, |f| f.view());
-    let pre_clean = run_sroa_thread_cleanup(stage0_in, alloc);
-    let mid_in = match &pre_clean {
-        Some(f) => f.view(),
-        None => stage0_in,
-    };
+    if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
+        st.take(MidendPass::ScalarizeSmallMemops, f)?;
+    }
+    run_sroa_thread_cleanup(&mut st, alloc)?;
+
+    if is_mega_fn(st.view()) {
+        return Ok(st);
+    }
 
     // Stage 1: Fixed-point Aegraph + Reassociation + Strength Reduction + LICM + DCE.
-    let (optimized_func, aegraph_stats, _) =
-        sota_optimize_fixpoint_core(mid_in, reg_budget, max_rounds, alloc).map_err(|_| {
-            TierError::Refused {
-                tier: TierName::Sota,
-                inst: None,
-                what: "SOTA mid-end optimization refused function",
-            }
-        })?;
+    let (optimized_func, aegraph_stats, _) = st.ran(
+        MidendPass::SotaOptimizeFixpoint,
+        sota_optimize_fixpoint_core(st.view(), reg_budget, max_rounds, alloc),
+    )?;
+    st.take(MidendPass::SotaOptimizeFixpoint, optimized_func)?;
 
-    if is_mega_fn(optimized_func.view()) {
-        return Ok(optimized_func);
+    if is_mega_fn(st.view()) {
+        return Ok(st);
     }
 
     let has_loops = aegraph_stats.loops.natural_loops > 0;
-    Ok(run_sota_loop_and_late_passes_with_loops(
-        optimized_func.view(),
+    run_sota_loop_and_late_passes_with_loops(
+        &mut st,
         machine,
         reg_budget,
         auto_vectorize,
         superopt,
         has_loops,
         alloc,
-    ))
+    )?;
+    Ok(st)
 }
 
-impl<F: Tier> Tier for Sota<F> {
+impl Tier for Sota {
     const NAME: TierName = TierName::Sota;
 
     fn emit<'a>(
@@ -896,28 +1030,26 @@ impl<F: Tier> Tier for Sota<F> {
         alloc: Alloc<'a>,
     ) -> Result<Emitted<'a>, TierError> {
         let fast_mode = self.max_rounds == 0 && !self.auto_vectorize && self.superopt.is_none();
-        let opt_owned;
-        let opt_verified = if fast_mode {
-            func
+        let staged = if fast_mode {
+            Staged::new(func, Plant::None)
         } else {
-            opt_owned = optimize_sota_midend(
-                func.view(),
+            optimize_sota_midend(
+                func,
                 machine,
                 self.max_rounds,
                 self.auto_vectorize,
                 self.superopt,
+                Plant::None,
                 alloc,
-            )?;
-            verify_in(opt_owned.view(), alloc).map_err(|_| TierError::Refused {
-                tier: Self::NAME,
-                inst: None,
-                what: "SOTA optimized LIR failed verify",
-            })?
+            )
+            .map_err(MidendError::into_tier)?
         };
+        let opt_verified = staged.verified();
 
         // Stage 2 + 3: Register allocation + AArch64 or x86-64 emission using all enabled
         // target-CPU hardware intrinsics (`LSE`/`CSSC` on AArch64; `BMI2`/`FMA`/`AVX2` on x86-64).
-        let emit_res = match machine.arch {
+        // The selector is the target's one; its refusal is the tier's answer, no other tier runs.
+        match machine.arch {
             Arch::Arm64 => {
                 let is_macos = machine.os == blaze_tier::Os::MacOs;
                 if fast_mode {
@@ -941,16 +1073,6 @@ impl<F: Tier> Tier for Sota<F> {
             Arch::X86_64 => {
                 x86_64::emit_sota_x64(opt_verified.view(), names, self.call_mode, machine.features, alloc)
             }
-        };
-        match emit_res {
-            Ok(emitted) => Ok(emitted),
-            Err(err) => {
-                if let Some(ref fb) = self.fallback {
-                    fb.emit(opt_verified, names, machine, alloc)
-                } else {
-                    Err(err)
-                }
-            }
         }
     }
 }
@@ -962,11 +1084,11 @@ fn emitted_to_code_record<'a>(
     emitted: Emitted<'a>,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
-) -> Option<(CodeRecord<'a>, u32)> {
-    blaze_code::unwind::Frame::of_word(emitted.frame).ok()?;
+) -> Result<(CodeRecord<'a>, u32), RecordFault> {
+    blaze_code::unwind::Frame::of_word(emitted.frame).map_err(|_| RecordFault::Frame)?;
 
     let mut rec = CodeRecord::new_in(alloc);
-    let insts = u32::try_from(emitted.code.len()).ok()?;
+    let insts = u32::try_from(emitted.code.len()).map_err(|_| RecordFault::Length { what: "code" })?;
     rec.code = emitted.code;
     rec.relro = emitted.relro;
     rec.frame = emitted.frame;
@@ -989,16 +1111,18 @@ fn emitted_to_code_record<'a>(
 
     let mut target_remap: blaze_own::Vec<u32, Alloc<'a>> =
         blaze_own::Vec::with_capacity_in(emitted.targets.len(), alloc);
-    for t in emitted.targets.iter() {
+    for (at, t) in emitted.targets.iter().enumerate() {
+        let target = u32::try_from(at).map_err(|_| RecordFault::Length { what: "targets" })?;
         if t.space.is_outside() {
-            let &(_, start, len) = emitted.names.iter().find(|(sym, _, _)| *sym == t.symbol)?;
-            let start_idx = usize::try_from(start).ok()?;
-            let end_idx = usize::try_from(start.checked_add(len)?).ok()?;
-            let s = core::str::from_utf8(emitted.text.get(start_idx..end_idx)?).ok()?;
+            let no_name = RecordFault::OutsideName { target };
+            let &(_, start, len) = emitted.names.iter().find(|(sym, _, _)| *sym == t.symbol).ok_or(no_name)?;
+            let start_idx = usize::try_from(start).map_err(|_| no_name)?;
+            let end_idx = usize::try_from(start.checked_add(len).ok_or(no_name)?).map_err(|_| no_name)?;
+            let s = core::str::from_utf8(emitted.text.get(start_idx..end_idx).ok_or(no_name)?).map_err(|_| no_name)?;
             let idx = if t.space == Space::WeakOutside { rec.weak_outside(s) } else { rec.outside(s) };
             target_remap.push(idx);
         } else {
-            let idx = u32::try_from(rec.targets.len()).ok()?;
+            let idx = u32::try_from(rec.targets.len()).map_err(|_| RecordFault::Length { what: "targets" })?;
             rec.targets.push(*t);
             target_remap.push(idx);
         }
@@ -1008,7 +1132,8 @@ fn emitted_to_code_record<'a>(
         let target = if w.target == OWN_CODE || w.target == OWN_RELRO {
             w.target
         } else {
-            *target_remap.get(usize::try_from(w.target).ok()?)?
+            let past = RecordFault::WordTarget { at: w.at, target: w.target };
+            *target_remap.get(usize::try_from(w.target).map_err(|_| past)?).ok_or(past)?
         };
         rec.words.push(Word { at: w.at, target, addend: w.addend });
     }
@@ -1016,7 +1141,8 @@ fn emitted_to_code_record<'a>(
     let mut i = 0;
     while let Some(&r) = emitted.relocs.get(i) {
         let next = emitted.relocs.get(i + 1).copied();
-        let r_at = usize::try_from(r.at).ok()?;
+        let unpaired = RecordFault::Reloc { at: r.at };
+        let r_at = usize::try_from(r.at).map_err(|_| unpaired)?;
         if !r.in_relro
             && r.kind == RelocKind::GotPage21
             && r.addend == 0
@@ -1028,10 +1154,12 @@ fn emitted_to_code_record<'a>(
             && n.addend == 0
             && r_at + 8 <= rec.code.len()
         {
-            let target = *target_remap.get(usize::try_from(r.target).ok()?)?;
+            let target = *target_remap
+                .get(usize::try_from(r.target).map_err(|_| unpaired)?)
+                .ok_or(unpaired)?;
             let ldr_at = r_at + 4;
-            let ldr_bytes = rec.code.get(ldr_at..ldr_at + 4)?;
-            let ldr_word = u32::from_le_bytes(ldr_bytes.try_into().ok()?);
+            let ldr_bytes = rec.code.get(ldr_at..ldr_at + 4).ok_or(unpaired)?;
+            let ldr_word = u32::from_le_bytes(ldr_bytes.try_into().map_err(|_| unpaired)?);
             let ldr_rt = ldr_word & 0x1f;
             let is_call = ldr_rt == 16 && blaze_tier::record::calls(&rec.code, r.at + 4);
             let kind = if is_call { SiteKind::Call } else { SiteKind::Load };
@@ -1054,10 +1182,39 @@ fn emitted_to_code_record<'a>(
             rec.sites.push(Site { at: r.at, kind: SiteKind::Relro, target: NO_TARGET, addend: addend_u32 });
             i += 2;
         } else {
-            return None;
+            return Err(unpaired);
         }
     }
-    Some((rec, insts))
+    Ok((rec, insts))
+}
+
+/// Why a selector's machine code did not convert into a code record ([`emitted_to_code_record`]):
+/// a bug of the selector's output, named by the part of it the record has no form for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordFault {
+    /// The frame word does not decode (`blaze_code::unwind::Frame::of_word`).
+    Frame,
+    /// The `what` column is longer than a record's `u32` counts.
+    Length { what: &'static str },
+    /// Outside target `target` has no name row in the emitted text, or its row is not UTF-8.
+    OutsideName { target: u32 },
+    /// The relocated word at `at` names target `target`, past the emitted targets.
+    WordTarget { at: u32, target: u32 },
+    /// The relocation at code offset `at` is not one of the two instruction pairs a record site
+    /// takes (`GotPage21 + GotPageOff12`, `Page21 + PageOff12` of own relro).
+    Reloc { at: u32 },
+}
+
+impl core::fmt::Display for RecordFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            RecordFault::Frame => f.write_str("its frame word does not decode"),
+            RecordFault::Length { what } => write!(f, "its {what} column is past a record's u32 count"),
+            RecordFault::OutsideName { target } => write!(f, "outside target {target} has no name in the emitted text"),
+            RecordFault::WordTarget { at, target } => write!(f, "the word at {at} names target {target}, past the targets"),
+            RecordFault::Reloc { at } => write!(f, "the relocation at {at:#x} is not a pair a record site takes"),
+        }
+    }
 }
 
 /// Preferred caller-saved scratch allocation order for interprocedural register-avoidance
@@ -1227,8 +1384,25 @@ fn is_safe_for_cold_preserve_all(view: blaze_lir::View<'_>) -> bool {
     !has_call || (view.head.attrs & FnAttrs::NOUNWIND) != 0
 }
 
+/// The clobber set of a direct call whose callee has no IPRA summary in the caller's table
+/// ([`SotaRecordAbiOpts::callee_clobbers`], misel's `MIseOpts::call_clobbers`): the C ABI's.
+///
+/// Not a guess that such a callee speaks the C ABI. A summary exists only for a callee already
+/// emitted (bottom-up, lower SCCs first: blaze-ladder `run/export_lto_all.rs`, `module.rs`), so a
+/// callee in the caller's own SCC (recursion) has none whatever its convention, `InternalFast`
+/// included; refusing those would refuse every recursive `InternalFast` function. The C set is
+/// instead an upper bound on what a callee of ANY convention blaze assigns ([`abi::CallConvKind`])
+/// may clobber: `abi.rs` `compute_preserved_regs` gives `CAbi`, `InternalFast` and `PinnedScc`
+/// the C ABI's preserved set (`x19..x28`, `v8..v15`) less their return registers (all within
+/// `x0..x7` / `v0..v7`, which the C set clobbers) and `ColdPreserveAll` a larger one, and the
+/// selectors' prologues (misel.rs `insert_prologue_epilogue`) save each used `x19..x28` /
+/// `v8..v15` whatever the convention. A new convention that preserves less breaks
+/// `fallback_tests::every_planned_convention_clobbers_within_the_unsummarised_bound`.
+pub(crate) const UNSUMMARISED_CALLEE_CLOBBERS: CallClobbers = CallClobbers::C_ABI_ARM64;
+
 /// Looks up a direct `Op::Call` / `Op::Invoke` / `Op::TailCall` instruction's IPRA callee
-/// [`CallClobbers`] by its invariant `Outside::Func(place)` index in `callee_clobbers`.
+/// [`CallClobbers`] by its invariant `Outside::Func(place)` index in `callee_clobbers`. `None`:
+/// the callee has no summary ([`UNSUMMARISED_CALLEE_CLOBBERS`] is its bound).
 fn lookup_direct_callee_clobbers(
     view: blaze_lir::View<'_>,
     inst: usize,
@@ -1285,50 +1459,187 @@ fn collect_misel_fast_calls<'a>(
     out
 }
 
-/// Checks whether `view` fits `misel`'s strict subset under `opts` and `fast_calls`.
-fn misel_subset_ok(
-    view: blaze_lir::View<'_>,
-    names: &dyn Names,
-    opts: SotaRecordAbiOpts<'_>,
-    fast_calls: &[u32],
-) -> bool {
-    let effective_preserve_all_cold =
-        opts.preserve_all_cold && !opts.internal_fast && is_safe_for_cold_preserve_all(view);
-    misel::check_misel_subset(
-        &view,
-        names,
-        misel::MIseOpts {
-            machine: opts.machine,
-            call_mode: CallMode::GotSlot,
-            scratch_gpr_order: opts.scratch_order.map(|o| o.gpr),
-            preserve_all_cold: effective_preserve_all_cold,
-            call_clobbers: &[],
-            internal_fast: opts.internal_fast,
-            internal_fast_calls: fast_calls,
-            fast_mode: false,
-        },
-    )
-    .is_ok()
+/// Why the record path hands a function to the Reference record form instead of the SOTA
+/// pipeline: a stated fact of the function, decided before any selector runs ([`choose_a64_route`]
+/// from the function as handed in, [`a64_covers`] from the function the selector would be
+/// given), never after a selector failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReferenceRoute {
+    /// The function is `#[naked]`: the Reference record form emits its body as written.
+    Naked,
+    /// Instruction `inst` is inline `asm` (`asm`/`asm_br`), which neither `misel` nor `isel`
+    /// selects: the Reference record form assembles it, unoptimized. Never chosen when the
+    /// function's ABI is `InternalFast` or it calls an `InternalFast` callee (only `misel` speaks
+    /// that convention): there `misel`'s refusal is the error.
+    Asm { inst: u32 },
+    /// Neither selector's subset covers the function ([`Covers::No`]): the Reference record form
+    /// makes it, with the reason. Never chosen under `InternalFast` (as for [`ReferenceRoute::Asm`]).
+    NotCovered(NotCovered),
 }
 
-/// Converts a `misel` [`TierError`] into a typed [`RecordEmitError`] when `InternalFast` ABI is
-/// active so we never silently fall back to C-ABI emission (Rule 3).
-fn map_internal_fast_tier_err(err: TierError) -> RecordEmitError {
-    match err {
-        TierError::NoName { of, .. } => RecordEmitError::NoSymbol { of },
-        TierError::TooLarge { what, .. } => RecordEmitError::Emit(crate::EmitError::TooLarge { what }),
-        TierError::Refused { what, .. } => RecordEmitError::Emit(crate::EmitError::Record { why: what }),
-        TierError::Machine { .. } => {
-            RecordEmitError::Emit(crate::EmitError::Record { why: "InternalFast requires AArch64 misel" })
-        }
-        TierError::Table { .. } => {
-            RecordEmitError::Emit(crate::EmitError::Record { why: "misel table error under InternalFast" })
-        }
-        TierError::Record { .. } => {
-            RecordEmitError::Emit(crate::EmitError::Record { why: "misel record error under InternalFast" })
+impl ReferenceRoute {
+    /// The reason as a short stable name, for a count per reason (`--stats`, the profile):
+    /// `naked`, `asm`, or the refusal's own name (`isel`'s `what`, e.g. `fcopysign`).
+    pub const fn reason(self) -> &'static str {
+        match self {
+            ReferenceRoute::Naked => "naked",
+            ReferenceRoute::Asm { .. } => "asm",
+            ReferenceRoute::NotCovered(not) => not.what,
         }
     }
 }
+
+/// Why neither SOTA selector covers a function: `isel`'s subset refusal (the wider subset), at
+/// instruction `inst` of the function checked (`op` there) when the refusal names one, and
+/// `misel`'s, which came first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NotCovered {
+    pub inst: Option<u32>,
+    pub op: Option<Op>,
+    pub what: &'static str,
+    pub misel_refused: TierError,
+}
+
+/// The SOTA tier's coverage of one function: the one predicate the record path's tier choice
+/// asks before any selector runs ([`a64_covers`]). Total: every function gets one of the two.
+/// After `Yes`, the chosen selector's refusal is a bug of its subset check
+/// ([`EmitError::Selector`]), never a reason to try anything else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Covers {
+    /// This selector covers it, for the stated reason.
+    Yes(SelectorChoice),
+    /// Neither covers it, for this reason: the Reference record form makes it.
+    No(NotCovered),
+}
+
+/// Which tier made a function's AArch64 record, and the stated fact that chose it: what a build
+/// counts per function (`--stats`, the profile) from [`SotaRecordMade::tier`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordTier {
+    /// The SOTA pipeline, through this selector.
+    Sota(SelectorChoice),
+    /// The Reference record form, for this reason.
+    Reference(ReferenceRoute),
+}
+
+/// One function's AArch64 record from [`emit_sota_record_routed`]: the record, its instruction
+/// count, the soft-float routines it calls, its clobbers, and which tier made it and why.
+pub struct SotaRecordMade<'a> {
+    pub record: CodeRecord<'a>,
+    pub insts: u32,
+    pub called: Called,
+    pub clobbers: CallClobbers,
+    pub tier: RecordTier,
+}
+
+/// The route from the function as handed in, before the mid-end: `Some` for the Reference
+/// record form ([`ReferenceRoute`]), `None` for the SOTA pipeline.
+pub fn choose_a64_route(view: View<'_>, must_use_misel: bool) -> Option<ReferenceRoute> {
+    if (view.head.attrs & FnAttrs::NAKED) != 0 {
+        return Some(ReferenceRoute::Naked);
+    }
+    if must_use_misel {
+        return None;
+    }
+    (0..view.len())
+        .find(|&i| matches!(view.op(i), Op::Asm | Op::AsmBr))
+        .and_then(|i| u32::try_from(i).ok())
+        .map(|inst| ReferenceRoute::Asm { inst })
+}
+
+/// Which SOTA selector makes a function's AArch64 code, and the stated fact that chose it:
+/// decided once, after the mid-end and before any selector runs, by [`a64_covers`]; never
+/// switched after (rule 78). The chosen selector's refusal is [`EmitError::Selector`] naming
+/// it: no second selector and no Reference tier runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SelectorChoice {
+    /// `misel`'s subset check (`misel::check_misel_subset`, the check its entry runs first)
+    /// accepted the function.
+    Misel,
+    /// `misel`'s subset check refused it, `misel_refused` naming what, the function's ABI does
+    /// not need `misel`, and `isel`'s subset check (`isel::check_subset`) accepted it: `isel`
+    /// selects it.
+    Isel { misel_refused: TierError },
+}
+
+impl SelectorChoice {
+    pub const fn selector(self) -> Selector {
+        match self {
+            SelectorChoice::Misel => Selector::Misel,
+            SelectorChoice::Isel { .. } => Selector::Isel,
+        }
+    }
+}
+
+/// The SOTA tier's coverage of `view` (the function the mid-end made, exactly what a selector
+/// would be given), from the selectors' subset checks under the exact options each will run
+/// with: `misel` when its check (`misel::check_misel_subset`) covers the function, else `isel`
+/// when its check (`isel::check_subset`, on `opts.machine`'s features and system) does, else
+/// [`Covers::No`] with `isel`'s refusal and the op it names (both checks index `view`). Asked
+/// once per function, before either selector runs; the record path hands a `No` to the
+/// Reference record form as a stated route ([`ReferenceRoute::NotCovered`]), never after a
+/// selector failed.
+///
+/// `Err`, not `No`, when no tier can make the function: `must_use_misel` (`InternalFast` is the
+/// function's ABI or a callee's; only `misel` speaks it) and `misel` refuses; a name the caller
+/// lacks; and an `isel` check failure other than a subset refusal.
+pub(crate) fn a64_covers(
+    view: View<'_>,
+    names: &dyn Names,
+    opts: misel::MIseOpts<'_>,
+    must_use_misel: bool,
+) -> Result<Covers, RecordEmitError> {
+    let misel_refused = match misel::check_misel_subset(&view, names, opts) {
+        Ok(()) => return Ok(Covers::Yes(SelectorChoice::Misel)),
+        // A name the caller lacks is the caller's, whichever selector would run.
+        Err(TierError::NoName { of, .. }) => return Err(RecordEmitError::NoSymbol { of }),
+        Err(refused) if must_use_misel => return Err(selector_refused(Selector::Misel, Some(view), refused)),
+        Err(misel_refused) => misel_refused,
+    };
+    let machine = opts.machine;
+    let os = match machine.os {
+        blaze_tier::Os::MacOs => crate::Os::MacOs,
+        blaze_tier::Os::Linux => crate::Os::Linux,
+    };
+    let has_lse = machine.features & Machine::LSE != 0;
+    let has_crc32 = machine.features & Machine::CRC32 != 0;
+    match isel::check_subset(&view, has_lse, has_crc32, os) {
+        Ok(()) => Ok(Covers::Yes(SelectorChoice::Isel { misel_refused })),
+        Err(TierError::Refused { inst, what, .. }) => {
+            let op = inst.and_then(|inst| usize::try_from(inst).ok().filter(|&i| i < view.len()).map(|i| view.op(i)));
+            Ok(Covers::No(NotCovered { inst, op, what, misel_refused }))
+        }
+        Err(isel_failed) => Err(selector_refused(Selector::Isel, Some(view), isel_failed)),
+    }
+}
+
+/// `selector`'s refusal `error` as the record path's. `checked` is the view the refusal's
+/// instruction number indexes, when that is known (the subset check runs on the view it is
+/// given); a selector that reorders blocks before refusing gives no such view, and the op is
+/// then not named rather than named wrong.
+fn selector_refused(selector: Selector, checked: Option<View<'_>>, error: TierError) -> RecordEmitError {
+    match error {
+        TierError::NoName { of, .. } => RecordEmitError::NoSymbol { of },
+        TierError::Refused { inst, .. } => {
+            let op = checked
+                .zip(inst)
+                .and_then(|(view, inst)| usize::try_from(inst).ok().filter(|&i| i < view.len()).map(|i| view.op(i)));
+            RecordEmitError::Emit(EmitError::Selector { selector, inst, op, error })
+        }
+        TierError::Machine { .. }
+        | TierError::Table { .. }
+        | TierError::TooLarge { .. }
+        | TierError::Record { .. }
+        | TierError::Pass { .. }
+        | TierError::PassBrokeVerify { .. } => {
+            RecordEmitError::Emit(EmitError::Selector { selector, inst: None, op: None, error })
+        }
+    }
+}
+
+/// The refusal a [`Plant::SelectorFails`] answers in place of the selector.
+const PLANTED_SELECTOR: TierError =
+    TierError::Refused { tier: TierName::Sota, inst: None, what: "a failure a test planted" };
 
 /// Explicit-`Machine` + Zero-ABI / IPRA / 2-tier hot-cold AArch64 record emitter:
 /// - Under [`EmitProfile::Fast`] (`!opts.is_hot`, or mega-functions past the mid-end bound):
@@ -1337,9 +1648,8 @@ fn map_internal_fast_tier_err(err: TierError) -> RecordEmitError {
 ///   superopt, DAG scheduling, cold splitting) and emits directly through `misel` / `isel` in
 ///   fast mode (`O(V + E)` RPO layout, zero `mopt`/`msched`, single-pass bitmask `mra`).
 /// Returns `true` iff `view` contains any scalar (`f16`/`f128`) or non-128-bit vector type
-/// that neither AArch64 `misel` nor `isel` lowers natively, so legalizing it BEFORE SOTA mid-end
-/// lets SROA + GVN + `misel` optimize the scalarized form instead of falling back to stack-spilling
-/// `Reference` codegen.
+/// that neither AArch64 `misel` nor `isel` lowers natively, so it is legalized BEFORE the SOTA
+/// mid-end (decided once, from this fact) and SROA + GVN + `misel` optimize the scalarized form.
 ///
 /// Preserves native 128-bit NEON vector types (`<16 x i8>`, `<8 x i16>`, `<4 x i32>`, `<2 x i64>`,
 /// `<4 x f32>`, `<2 x f64>`) and their 128-bit lane masks (`<2|4|8|16 x i1>`) untouched so native
@@ -1369,130 +1679,52 @@ fn needs_pre_sota_legalize(view: &blaze_lir::View<'_>) -> bool {
         || view.sig_params.iter().any(|p| is_non_native(p.ty))
 }
 
-/// Runs the AArch64 SOTA mid-end + `misel` / `isel` emission pipeline over `func`, returning
-/// `Ok(Some((record, insts, clobbers)))` on success or `Ok(None)` when neither `misel` nor `isel`
-/// supports `func` (and `InternalFast` is not required).
+/// What [`try_emit_sota_a64_core`] made: the record by the selector [`a64_covers`] chose, or,
+/// when neither selector covers the function, that answer (no selector ran).
+enum CoreOut<'a> {
+    Made { record: CodeRecord<'a>, insts: u32, clobbers: CallClobbers, choice: SelectorChoice },
+    NotCovered(NotCovered),
+}
+
+/// Runs the AArch64 SOTA mid-end, asks [`a64_covers`] once, and runs the one selector it picks
+/// over `func`. A pass's failure, an output that does not verify and the chosen selector's
+/// refusal are each the error, naming the pass or the selector; a function neither covers is
+/// [`CoreOut::NotCovered`], decided before either selector runs.
 fn try_emit_sota_a64_core<'a>(
     func: Verified<'_>,
     names: &dyn Names,
     opts: SotaRecordAbiOpts<'_>,
     traps: &[TrapSource],
+    plant: Plant,
     alloc: Alloc<'a>,
-) -> Result<Option<(CodeRecord<'a>, u32, CallClobbers)>, RecordEmitError> {
+) -> Result<CoreOut<'a>, RecordEmitError> {
     let machine = opts.machine;
 
     let effective_profile = if is_mega_fn(func.view()) { EmitProfile::Fast } else { opts.emit_profile() };
     let fast_mode = effective_profile == EmitProfile::Fast;
 
-    let run_midend = !fast_mode;
-    let max_rounds = 3;
-    let superopt = Some(SuperoptOpts::apple_silicon());
-
-    let scalarized_mem =
-        run_midend.then(|| scalarize_small_memops(func.view(), alloc).ok().flatten()).flatten();
-    let stage0_in = scalarized_mem.as_ref().map_or(func.view(), |f| f.view());
-    let pre_clean = run_midend.then(|| run_sroa_thread_cleanup(stage0_in, alloc)).flatten();
-    let mid_in = match &pre_clean {
-        Some(f) => f.view(),
-        None => stage0_in,
-    };
-    let run_fixpoint = run_midend && !is_mega_fn(mid_in);
-    let sota_opt = run_fixpoint
-        .then(|| sota_optimize_fixpoint_core(mid_in, RegBudget::AARCH64, max_rounds, alloc).ok())
-        .flatten();
-    let chosen_opt = sota_opt.as_ref().and_then(|(func, _, _)| verify_in(func.view(), alloc).ok());
-    let used_sota_opt = chosen_opt.is_some();
-    let has_fast_abi_req = opts.internal_fast
-        || !collect_misel_fast_calls(func.view(), opts.internal_fast_callees, alloc).is_empty();
-
-    let Some(opt_v) = chosen_opt.or_else(|| {
-        (has_fast_abi_req || fast_mode || (run_midend && !run_fixpoint)).then_some(func)
-    }) else {
-        return Ok(None);
-    };
-
-    // Re-check mega-fn threshold before late loop/vector/superopt passes in case Stage 0 or
-    // inlining/threading pushed the function over `SOTA_MIDEND_MAX_BLOCKS`/`SOTA_MIDEND_MAX_INSTS`.
-    let run_late = run_fixpoint && !is_mega_fn(opt_v.view());
-    let has_loops = if run_late {
-        if used_sota_opt && let Some((_, stats, _)) = &sota_opt {
-            stats.loops.natural_loops > 0
-        } else {
-            has_cfg_cycle(opt_v.view(), alloc)
-        }
+    // Mid-end: off in `EmitProfile::Fast`, else the one canonical stack (`optimize_sota_midend`)
+    // with vectorization on. Vectorized code `misel` cannot select under `InternalFast` is that
+    // selector's refusal below, never a second mid-end run without vectorization.
+    let mut st = if fast_mode {
+        Staged::new(func, plant)
     } else {
-        false
-    };
-    let late_func = run_late.then(|| {
-        run_sota_loop_and_late_passes_with_loops(
-            opt_v.view(),
-            machine,
-            RegBudget::AARCH64,
-            true,
-            superopt,
-            has_loops,
-            alloc,
-        )
-    });
-    let full_v = match late_func.as_ref().map(|f| verify_in(f.view(), alloc)) {
-        Some(Ok(v)) => v,
-        _ => opt_v,
-    };
-    let is_macos = machine.os == blaze_tier::Os::MacOs;
-    let initial_fast_calls = collect_misel_fast_calls(full_v.view(), opts.internal_fast_callees, alloc);
-    let need_misel_retry = run_late && (opts.internal_fast || !initial_fast_calls.is_empty());
-    let late_no_vec: Option<blaze_lir::Func<Alloc<'a>>>;
-    let emit_v: Verified<'_> = if need_misel_retry
-        && !misel_subset_ok(full_v.view(), names, opts, initial_fast_calls.as_slice())
-    {
-        // Late auto-vectorization / GEMM / SIMD passes introduced an op outside `misel`'s
-        // subset while `InternalFast` ABI is active: re-run late scalar passes with
-        // `auto_vectorize = false` so BCE, unswitch, if-conv, and superopt still apply,
-        // falling back to `opt_v` or original `func` if needed — never to C-ABI `isel`.
-        late_no_vec = Some(run_sota_loop_and_late_passes_with_loops(
-            opt_v.view(),
-            machine,
-            RegBudget::AARCH64,
-            false,
-            superopt,
-            has_loops,
-            alloc,
-        ));
-        if let Some(nv) = late_no_vec.as_ref().and_then(|f| verify_in(f.view(), alloc).ok())
-            && {
-                let nv_fast = collect_misel_fast_calls(nv.view(), opts.internal_fast_callees, alloc);
-                misel_subset_ok(nv.view(), names, opts, nv_fast.as_slice())
-            }
-        {
-            nv
-        } else {
-            let opt_fast = collect_misel_fast_calls(opt_v.view(), opts.internal_fast_callees, alloc);
-            if misel_subset_ok(opt_v.view(), names, opts, opt_fast.as_slice()) {
-                opt_v
-            } else {
-                func
-            }
-        }
-    } else {
-        full_v
+        optimize_sota_midend(func, machine, 3, true, Some(SuperoptOpts::apple_silicon()), plant, alloc)
+            .map_err(MidendError::into_record)?
     };
 
     // After all mid-end LIR analyses have consumed `Op::Assume` facts, strip `Op::Assume` and
     // run DCE before machine lowering so pure proof trees (e.g. `core::simd::Mask::from_simd`
     // and `assert_unchecked` checks) do not compile into dead machine instructions.
-    let no_assume_owned: Option<blaze_lir::Func<Alloc<'a>>> = if (0..emit_v.view().len())
-        .any(|i| emit_v.view().op(i) == Op::Assume)
-        && let Ok(cleaned) = blaze_lir::simplify::dead_strip_assumes(emit_v.view(), alloc)
-    {
-        Some(cleaned)
-    } else {
-        None
-    };
-    let emit_v: Verified<'_> = no_assume_owned
-        .as_ref()
-        .and_then(|f| verify_in(f.view(), alloc).ok())
-        .unwrap_or(emit_v);
+    if (0..st.view().len()).any(|i| st.view().op(i) == Op::Assume) {
+        let f = st
+            .ran(MidendPass::DeadStripAssumes, dead_strip_assumes(st.view(), alloc))
+            .map_err(MidendError::into_record)?;
+        st.take(MidendPass::DeadStripAssumes, f).map_err(MidendError::into_record)?;
+    }
 
+    let is_macos = machine.os == blaze_tier::Os::MacOs;
+    let emit_v = st.verified();
     let full_view = emit_v.view();
     let effective_preserve_all_cold =
         opts.preserve_all_cold && !opts.internal_fast && is_safe_for_cold_preserve_all(full_view);
@@ -1516,70 +1748,67 @@ fn try_emit_sota_a64_core<'a>(
     let misel_fast_calls = collect_misel_fast_calls(full_view, opts.internal_fast_callees, alloc);
     let must_use_misel = opts.internal_fast || !misel_fast_calls.is_empty();
     let backend_fast_mode = fast_mode || is_mega_fn(full_view);
-    let misel_result = misel::emit_mfunc_ssa_a64(
-        emit_v,
-        names,
-        misel::MIseOpts {
-            machine,
-            call_mode: CallMode::GotSlot,
-            scratch_gpr_order: opts.scratch_order.map(|o| o.gpr),
-            preserve_all_cold: effective_preserve_all_cold,
-            call_clobbers: misel_call_clobs.as_slice(),
-            internal_fast: opts.internal_fast,
-            internal_fast_calls: misel_fast_calls.as_slice(),
-            fast_mode: backend_fast_mode,
-        },
-        alloc,
-    )
-    .map(|(emitted, clobbers, _stats)| (emitted, clobbers));
-    let emit_result = match misel_result {
-        Ok(pair) => Ok(pair),
-        Err(err) if must_use_misel => return Err(map_internal_fast_tier_err(err)),
-        Err(_) => isel::emit_sota_a64_with_abi_profile(
+    let misel_opts = misel::MIseOpts {
+        machine,
+        call_mode: CallMode::GotSlot,
+        scratch_gpr_order: opts.scratch_order.map(|o| o.gpr),
+        preserve_all_cold: effective_preserve_all_cold,
+        call_clobbers: misel_call_clobs.as_slice(),
+        internal_fast: opts.internal_fast,
+        internal_fast_calls: misel_fast_calls.as_slice(),
+        fast_mode: backend_fast_mode,
+    };
+    // The one selector, chosen before any runs (rule 78); none covering the function is the
+    // record path's stated route to the Reference record form, not a failure caught.
+    let choice = match a64_covers(full_view, names, misel_opts, must_use_misel)? {
+        Covers::Yes(choice) => choice,
+        Covers::No(not) => return Ok(CoreOut::NotCovered(not)),
+    };
+    let selector = choice.selector();
+    if plant == Plant::SelectorFails(selector) {
+        return Err(selector_refused(selector, None, PLANTED_SELECTOR));
+    }
+    let (emitted, mut clobbers) = match choice {
+        SelectorChoice::Misel => misel::emit_mfunc_ssa_a64(emit_v, names, misel_opts, alloc)
+            .map(|(emitted, clobbers, _stats)| (emitted, clobbers))
+            .map_err(|error| selector_refused(Selector::Misel, Some(full_view), error))?,
+        // `isel`'s subset refusals were met by `a64_covers`, op named. A refusal past
+        // its subset check comes after it reorders blocks into RPO, so its instruction number
+        // does not index `full_view`: no op is named for it.
+        SelectorChoice::Isel { misel_refused: _ } => isel::emit_sota_a64_with_abi_profile(
             full_view,
             names,
             CallMode::GotSlot,
             machine.features,
             is_macos,
-            |inst| lookup_clobbers(inst).unwrap_or(CallClobbers::C_ABI_ARM64),
+            |inst| lookup_clobbers(inst).unwrap_or(UNSUMMARISED_CALLEE_CLOBBERS),
             ra_order.as_ref(),
             effective_preserve_all_cold,
             backend_fast_mode,
             alloc,
-        ),
+        )
+        .map_err(|error| selector_refused(Selector::Isel, None, error))?,
     };
-    if let Ok((emitted, mut clobbers)) = emit_result {
-        if let Some((rec, insts)) = emitted_to_code_record(emitted, traps, alloc) {
-            // Soundly union callee clobbers for tail-called `Op::Call`/`Op::CallIndirect` sites
-            // (which `regalloc` excludes from `call_positions` since they do not clobber locals).
-            // `effective_preserve_all_cold` disables TCO and saves/restores modified scratch regs.
-            if !effective_preserve_all_cold {
-                for inst in 0..full_view.len() {
-                    match full_view.op(inst) {
-                        Op::Call | Op::Invoke | Op::TailCall => {
-                            let callee_clob = lookup_clobbers(inst).unwrap_or(CallClobbers::C_ABI_ARM64);
-                            clobbers.clobbered = clobbers.clobbered.union(callee_clob.clobbered);
-                        }
-                        Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect => {
-                            clobbers.clobbered = clobbers.clobbered.union(CallClobbers::C_ABI_ARM64.clobbered);
-                        }
-                        _ => {}
-                    }
+    let (rec, insts) = emitted_to_code_record(emitted, traps, alloc)
+        .map_err(|why| RecordEmitError::Emit(EmitError::SelectorRecord { selector, why }))?;
+    // Soundly union callee clobbers for tail-called `Op::Call`/`Op::CallIndirect` sites
+    // (which `regalloc` excludes from `call_positions` since they do not clobber locals).
+    // `effective_preserve_all_cold` disables TCO and saves/restores modified scratch regs.
+    if !effective_preserve_all_cold {
+        for inst in 0..full_view.len() {
+            match full_view.op(inst) {
+                Op::Call | Op::Invoke | Op::TailCall => {
+                    let callee_clob = lookup_clobbers(inst).unwrap_or(UNSUMMARISED_CALLEE_CLOBBERS);
+                    clobbers.clobbered = clobbers.clobbered.union(callee_clob.clobbered);
                 }
+                Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect => {
+                    clobbers.clobbered = clobbers.clobbered.union(CallClobbers::C_ABI_ARM64.clobbered);
+                }
+                _ => {}
             }
-            return Ok(Some((rec, insts, clobbers)));
         }
-        if must_use_misel {
-            return Err(RecordEmitError::Emit(crate::EmitError::Record {
-                why: "misel InternalFast emitted record conversion failed",
-            }));
-        }
-    } else if must_use_misel {
-        return Err(RecordEmitError::Emit(crate::EmitError::Record {
-            why: "misel InternalFast emission refused",
-        }));
     }
-    Ok(None)
+    Ok(CoreOut::Made { record: rec, insts, clobbers, choice })
 }
 
 /// - Under [`EmitProfile::Sota`] (`opts.is_hot` below the mega-function bound): runs the full
@@ -1595,6 +1824,33 @@ pub fn emit_sota_record_for_machine_with_abi<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
+    let made = emit_sota_record_routed(func, names, routines, opts, traps, alloc)?;
+    Ok((made.record, made.insts, made.called, made.clobbers))
+}
+
+/// [`emit_sota_record_for_machine_with_abi`] with which tier made the record and why
+/// ([`SotaRecordMade::tier`]): the form a build that counts its tiers per reason calls.
+pub fn emit_sota_record_routed<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: SotaRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<SotaRecordMade<'a>, RecordEmitError> {
+    emit_sota_record_planted(func, names, routines, opts, traps, Plant::None, alloc)
+}
+
+/// [`emit_sota_record_routed`] with a test's `plant` ([`Plant`]).
+pub(crate) fn emit_sota_record_planted<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: SotaRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    plant: Plant,
+    alloc: Alloc<'a>,
+) -> Result<SotaRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
     let isa = Isa {
         lse: (machine.features & Machine::LSE) != 0,
@@ -1603,73 +1859,60 @@ pub fn emit_sota_record_for_machine_with_abi<'a>(
             blaze_tier::Os::Linux => crate::Os::Linux,
         },
     };
-    if (func.view().head.attrs & FnAttrs::NAKED) != 0 {
-        let (rec, insts, called) =
-            emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)?;
-        return Ok((rec, insts, called, CallClobbers::C_ABI_ARM64));
-    }
     let has_fast_abi_req = opts.internal_fast
         || !collect_misel_fast_calls(func.view(), opts.internal_fast_callees, alloc).is_empty();
+
+    // 0. The route, from the function as handed in (rule 78): a `#[naked]` function, or one
+    //    holding inline `asm` that need not speak `InternalFast`, is the Reference record
+    //    form's from the start; everything else is the SOTA pipeline's, start to end.
+    // The Reference record form for `route`, from the function as handed in (it legalizes on its
+    // own copy: record.rs `emit_record_sourced`).
+    let reference = |route: ReferenceRoute| -> Result<SotaRecordMade<'a>, RecordEmitError> {
+        let (record, insts, called) = emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)?;
+        Ok(SotaRecordMade { record, insts, called, clobbers: CallClobbers::C_ABI_ARM64, tier: RecordTier::Reference(route) })
+    };
+    if let Some(route) = choose_a64_route(func.view(), has_fast_abi_req) {
+        return reference(route);
+    }
 
     // 1. If `func` contains non-native vector widths (e.g. `<64 x i8>`, `<32 x i8>`, `<8 x i8>`
     //    from `core::str::pattern::simd_contains` / `core::simd`) or `f16`/`f128`, first prune
     //    dead const-generic arms (e.g. `match N { 2 => ..., 4 => ..., 8 => ..., 16 => ... }` in
     //    `blaze_blake3::lanes::rotate_bytes`) via `propagate -> dead` so dead non-native arms do
     //    not force scalarization of live 128-bit NEON code. If non-native types remain, legalize
-    //    BEFORE SOTA mid-end so SROA + GVN + `misel` optimize the scalarized IR cleanly instead
-    //    of rejecting the whole function down to stack-spilling `Reference` codegen.
-    let pruned_owned: Option<blaze_lir::Func<Alloc<'a>>> = if !has_fast_abi_req
-        && opts.emit_profile() == EmitProfile::Sota
-        && needs_pre_sota_legalize(&func.view())
-        && let Ok(p) = propagate(func.view(), alloc)
-        && let Ok(d) = dead(p.view(), alloc)
-    {
-        Some(d)
+    //    BEFORE SOTA mid-end so SROA + GVN + `misel` optimize the scalarized IR. Both decided
+    //    here, once, from what the function holds: no legalize-and-retry after a selector refuses
+    //    a vector op (that refusal is the error, naming the selector and the op).
+    let mut pruned = Staged::new(func, plant);
+    if !has_fast_abi_req && opts.emit_profile() == EmitProfile::Sota && needs_pre_sota_legalize(&func.view()) {
+        let p = pruned.ran(MidendPass::Propagate, propagate(pruned.view(), alloc)).map_err(MidendError::into_record)?;
+        pruned.take(MidendPass::Propagate, p).map_err(MidendError::into_record)?;
+        let d = pruned.ran(MidendPass::Dead, dead(pruned.view(), alloc)).map_err(MidendError::into_record)?;
+        pruned.take(MidendPass::Dead, d).map_err(MidendError::into_record)?;
+    }
+    let (legal_owned, called) = if !has_fast_abi_req && needs_pre_sota_legalize(&pruned.view()) {
+        crate::routines::legalized(pruned.view(), routines, alloc).map_err(RecordEmitError::Legalize)?
     } else {
-        None
+        (None, Called::NONE)
     };
-    let work_v = pruned_owned
-        .as_ref()
-        .and_then(|f| verify_in(f.view(), alloc).ok())
-        .unwrap_or(func);
-    let mut already_legalized = false;
-    if !has_fast_abi_req && needs_pre_sota_legalize(&work_v.view()) {
-        already_legalized = true;
-        let (legal_owned, legal_called) =
-            crate::routines::legalized(work_v.view(), routines, alloc).map_err(RecordEmitError::Legalize)?;
-        if let Some(owned) = legal_owned
-            && let Ok(legal_v) = verify_in(owned.view(), alloc)
-            && let Some((rec, insts, clobbers)) =
-                try_emit_sota_a64_core(legal_v, names, opts, traps, alloc)?
-        {
-            return Ok((rec, insts, legal_called, clobbers));
+    // `None` from `legalized`: no type of the function's instructions needs it (the non-native
+    // type is only in a signature), and the function goes on as it is.
+    let legal = match legal_owned {
+        Some(owned) => Some(
+            VerifiedFunc::new(owned).map_err(|why| RecordEmitError::Legalize(LegalizeError::Verify(why)))?,
+        ),
+        None => None,
+    };
+    let work_v = legal.as_ref().map_or(pruned.verified(), VerifiedFunc::verified);
+    match try_emit_sota_a64_core(work_v, names, opts, traps, plant, alloc)? {
+        CoreOut::Made { record, insts, clobbers, choice } => {
+            Ok(SotaRecordMade { record, insts, called, clobbers, tier: RecordTier::Sota(choice) })
         }
-    } else if let Some((rec, insts, clobbers)) =
-        try_emit_sota_a64_core(work_v, names, opts, traps, alloc)?
-    {
-        return Ok((rec, insts, Called::NONE, clobbers));
+        // Neither selector covers it (`a64_covers`, asked once before either ran): the stated
+        // route. The legalized copy and its `called` are the SOTA pipeline's and are not used;
+        // the Reference record form reports its own.
+        CoreOut::NotCovered(not) => reference(ReferenceRoute::NotCovered(not)),
     }
-
-    // 2. If a 128-bit vector function used an op outside `misel`/`isel`'s native NEON subset,
-    //    legalize it to scalar LIR on demand and retry SOTA + `misel` before falling back to
-    //    stack-spilling `Reference`.
-    if !already_legalized
-        && !has_fast_abi_req
-        && matches!(blaze_lir::legalize::needed(&func.view()), Ok(true))
-    {
-        let (legal_owned, legal_called) =
-            crate::routines::legalized(func.view(), routines, alloc).map_err(RecordEmitError::Legalize)?;
-        if let Some(owned) = legal_owned
-            && let Ok(legal_v) = verify_in(owned.view(), alloc)
-            && let Some((rec, insts, clobbers)) =
-                try_emit_sota_a64_core(legal_v, names, opts, traps, alloc)?
-        {
-            return Ok((rec, insts, legal_called, clobbers));
-        }
-    }
-
-    let (rec, insts, called) = emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)?;
-    Ok((rec, insts, called, CallClobbers::C_ABI_ARM64))
 }
 
 /// Explicit-`Machine` + explicit-[`EmitProfile`] AArch64 code record emitter.
@@ -1722,6 +1965,20 @@ pub fn emit_sota_record_measured<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+    let made = emit_sota_record_measured_routed(func, names, routines, isa, traps, alloc)?;
+    Ok((made.record, made.insts, made.called))
+}
+
+/// [`emit_sota_record_measured`] with which tier made the record and why
+/// ([`SotaRecordMade::tier`]): what `blaze run` / `build` / `test` count per reason.
+pub fn emit_sota_record_measured_routed<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    isa: Isa,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<SotaRecordMade<'a>, RecordEmitError> {
     let features = (if isa.lse { Machine::LSE } else { 0 })
         | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
     let os = match isa.os {
@@ -1729,5 +1986,5 @@ pub fn emit_sota_record_measured<'a>(
         crate::Os::Linux => blaze_tier::Os::Linux,
     };
     let machine = Machine { arch: Arch::Arm64, os, features };
-    emit_sota_record_with_profile(func, names, routines, machine, EmitProfile::Fast, traps, alloc)
+    emit_sota_record_routed(func, names, routines, SotaRecordAbiOpts::for_machine_fast(machine), traps, alloc)
 }

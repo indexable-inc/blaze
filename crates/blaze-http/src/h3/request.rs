@@ -52,10 +52,25 @@
 //!   from the second request on: at most the authority's length per request above the floor,
 //!   under 10% of a request for a 64-hex path and a short host, and nothing next to the bytes
 //!   of any object read.
+//!
+//! # Memory
+//!
+//! What a request names and what its answer and its server's asker are handed are strings in
+//! a `SharedAlloc<'a>` the caller names (they cross to the asker's thread); nothing here
+//! allocates on its own: [`Range::header`] is inline and [`Request::object`] a `Display`.
 
 #![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
 
-use std::{net::SocketAddr, time::Duration};
+use core::{
+    fmt::{self, Write as _},
+    time::Duration,
+};
+// Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::`
+// as a bare (std's) head.
+use core::net::SocketAddr;
+
+use blaze_own::{FixedString, SharedAlloc, String};
 
 use super::{ConnId, Error};
 
@@ -81,10 +96,19 @@ pub struct Range {
     pub len: u64,
 }
 
+/// The most bytes a `range` field's value takes: `bytes=`, two `u64`s and a `-`.
+pub const RANGE_FIELD: usize = 6 + 20 + 1 + 20;
+
 impl Range {
-    /// The `range` field's value.
-    pub fn header(self) -> String {
-        format!("bytes={}-{}", self.at, self.at + self.len - 1)
+    /// The `range` field's value, inline: `bytes=at-last`.
+    pub fn header(self) -> FixedString<RANGE_FIELD> {
+        let mut out = FixedString::new();
+        match write!(out, "bytes={}-{}", self.at, self.at + self.len - 1) {
+            Ok(()) => out,
+            Err(fmt::Error) => {
+                unreachable!("`bytes=` and two u64s are at most {RANGE_FIELD} bytes, its capacity")
+            }
+        }
     }
 
     /// The range a `range` field names, if it is one closed byte range (`bytes=a-b`, `a <= b`).
@@ -106,11 +130,11 @@ pub enum Length {
 
 /// A request.
 #[derive(Clone, Debug)]
-pub struct Request {
+pub struct Request<'a> {
     pub method: crate::Method,
-    pub authority: String,
+    pub authority: String<SharedAlloc<'a>>,
     /// `:path`, with the query.
-    pub path: String,
+    pub path: String<SharedAlloc<'a>>,
     pub range: Option<Range>,
     /// The body's bound; a HEAD's body is empty whatever this says.
     pub length: Length,
@@ -119,32 +143,50 @@ pub struct Request {
     pub deadline: Duration,
 }
 
-impl Request {
-    /// What errors about the request name: the object, as a URL.
-    pub fn object(&self) -> String {
-        format!("https://{}{}", self.authority, self.path)
+impl<'a> Request<'a> {
+    /// What errors about the request name: the object, as a URL (`https://authority/path`),
+    /// written where it is formatted.
+    pub fn object(&self) -> ObjectUrl<'_> {
+        ObjectUrl { authority: &self.authority, path: &self.path }
+    }
+}
+
+/// A request's object as a URL, `https://` then its authority and path: [`Request::object`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectUrl<'r> {
+    pub authority: &'r str,
+    pub path: &'r str,
+}
+
+impl fmt::Display for ObjectUrl<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "https://{}{}", self.authority, self.path)
     }
 }
 
 /// A request that may go as 0-RTT early data: a GET or a HEAD, the only methods made here,
 /// since early data can be replayed (RFC 8470, RFC 9114 4.1.1 on idempotent requests).
 #[derive(Clone, Debug)]
-pub struct Early(Request);
+pub struct Early<'a>(Request<'a>);
 
-impl Early {
+impl<'a> Early<'a> {
     /// A GET of `path` at `authority`, of `range` if given, its body bounded by `length`.
     pub fn get(
-        authority: String,
-        path: String,
+        authority: String<SharedAlloc<'a>>,
+        path: String<SharedAlloc<'a>>,
         range: Option<Range>,
         length: Length,
         deadline: Duration,
-    ) -> Early {
+    ) -> Early<'a> {
         Early(Request { method: crate::Method::Get, authority, path, range, length, deadline })
     }
 
     /// A HEAD of `path` at `authority`.
-    pub fn head(authority: String, path: String, deadline: Duration) -> Early {
+    pub fn head(
+        authority: String<SharedAlloc<'a>>,
+        path: String<SharedAlloc<'a>>,
+        deadline: Duration,
+    ) -> Early<'a> {
         Early(Request {
             method: crate::Method::Head,
             authority,
@@ -155,61 +197,91 @@ impl Early {
         })
     }
 
-    pub fn request(&self) -> &Request {
+    pub fn request(&self) -> &Request<'a> {
         &self.0
     }
 
     /// The same request with its deadline moved (a driver that counts from its own epoch).
-    pub fn with_deadline(mut self, deadline: Duration) -> Early {
+    pub fn with_deadline(mut self, deadline: Duration) -> Early<'a> {
         self.0.deadline = deadline;
         self
     }
 
-    pub(crate) fn into_request(self) -> Request {
+    pub(crate) fn into_request(self) -> Request<'a> {
         self.0
     }
 }
 
 /// The head of an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResponseHead {
+pub struct ResponseHead<'a> {
     pub status: u16,
     pub content_length: Option<u64>,
-    pub content_range: Option<String>,
-    pub etag: Option<String>,
+    pub content_range: Option<String<SharedAlloc<'a>>>,
+    pub etag: Option<String<SharedAlloc<'a>>>,
 }
 
 /// How a request ended: exactly one per request.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RequestEnd {
+pub enum RequestEnd<'a> {
     /// The whole answer came, its body within its bounds. A status that is not 2xx ends here
     /// right after its head; its body is not read.
     Done,
     /// The answer broke HTTP/3 or its bounds: names the object and the bound.
-    Failed(Error),
+    Failed(Error<'a>),
     /// The asker cancelled it ([`super::Endpoint::cancel`]).
     Cancelled,
     /// Its deadline passed.
     TimedOut,
     /// The server reset the answer with this HTTP/3 code; it may have acted on the request.
     Reset { code: u64 },
-    /// The server did not start it, and says so (a GOAWAY that excludes its stream,
-    /// `H3_REQUEST_REJECTED`), or it was never sent: asking again is safe.
-    NotStarted { why: String },
+    /// The server did not start it, and says so, or it was never sent: asking again is safe.
+    NotStarted { why: NotStarted<'a> },
     /// Its connection ended after it was sent: the server may or may not have started it.
-    Lost(Error),
+    Lost(Error<'a>),
+}
+
+/// Why a request was not started ([`RequestEnd::NotStarted`]): each a case where asking again
+/// is safe. It says nothing of the object; the asker names that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotStarted<'a> {
+    /// The server's GOAWAY names `last` as the first stream it did not start, and the
+    /// request's stream is at or past it (or was not opened when the GOAWAY came, or the
+    /// request was asked after it).
+    GoAway { last: u64 },
+    /// The server refused it with `H3_REQUEST_REJECTED` (RFC 9114, 4.1.1).
+    Rejected,
+    /// Its connection was closing as it was asked.
+    Closing,
+    /// Its connection ended, with this error, before it was sent.
+    Unsent(Error<'a>),
+}
+
+impl fmt::Display for NotStarted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotStarted::GoAway { last } => {
+                write!(f, "the server's GOAWAY (stream {last}) says it did not start it")
+            }
+            NotStarted::Rejected => f.write_str("the server refused it with H3_REQUEST_REJECTED"),
+            NotStarted::Closing => f.write_str("its connection was closing as it was asked"),
+            NotStarted::Unsent(error) => {
+                write!(f, "its connection ended before it was sent: {error}")
+            }
+        }
+    }
 }
 
 /// A request a server's asker is handed ([`super::Event::Request`]); answer it with
 /// [`super::Endpoint::respond`].
 #[derive(Clone, Debug)]
-pub struct Served {
+pub struct Served<'a> {
     pub peer: SocketAddr,
-    pub method: String,
-    pub authority: String,
-    pub path: String,
+    pub method: String<SharedAlloc<'a>>,
+    pub authority: String<SharedAlloc<'a>>,
+    pub path: String<SharedAlloc<'a>>,
     /// The `range` field, as sent ([`Range::parse`] reads the one form a client here sends).
-    pub range: Option<String>,
+    pub range: Option<String<SharedAlloc<'a>>>,
     /// Whether it came before this server's handshake completed: in 0-RTT early data.
     pub early: bool,
 }

@@ -36,6 +36,9 @@
 //! `from_bits_retain` keeps it.
 
 #![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;

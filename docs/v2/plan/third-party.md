@@ -34,17 +34,18 @@ Sizes are guesses: lines of Rust, not counting generated tables.
 
 | Package | Users | What for | Replacement |
 |---|---|---|---|
-| serde | fmt, graph, ids, manifest, protocol, report, resolve, screen, source | (de)serialization traits | delete: records are blaze-format and CBOR (D180); the derives go with them |
-| serde_json, sonic-rs | astlog, fmt, graph, ids, manifest, protocol, resolve, screen, script, scripts; sonic-rs in report | JSON in and out | write: one JSON reader and writer, about 800; sonic-rs goes with the legacy report |
+| serde | none (2026-11-27) | (de)serialization traits | done: records are blaze-format and CBOR (D180); the derives went with them (blaze-ids' adapter, blaze-protocol's codec, blaze-report's Report family, blaze-screen) |
+| serde_json | script | JSON in and out | write: one JSON reader and writer, about 800 |
+| sonic-rs | none (2026-11-27) | JSON in and out | done: blaze-report writes its JSON with blaze-json (ec6b8a2a32); the workspace entry and `vendor/sonic-rs` are left to remove |
 | tracing | proc-macro, trace | spans and events | ours: blaze-trace for its users, then spans are bstd's (D178) |
 | crossbeam-deque, corosensei | graph | work stealing, stack switching | delete: blaze-graph's fiber scheduler is not the engine's (D157) |
 | parking_lot | inproc-rt | locks | ours: `blaze_core::lock` |
 | libc | cas, check, core, graph, inproc, inproc-rt, ladder, launch-rt, launcher, mem, proc-macro, stdx, sys | syscalls | ours: blaze-sys, the one home of kernel calls (D170) |
 | foldhash | hash | hashing | write: blaze-hash's own hasher |
 | blake3 | ids; dev in blake3 | content hashes | ours: blaze-blake3 |
-| rustc-stable-hash | source | SipHasher128 | delete: the cargo layer is parked (D172) |
-| url | manifest, resolve, source | URLs | delete: the cargo layer is parked (D172) |
-| imbl | resolve | persistent maps | delete: the cargo layer is parked (D172) |
+| rustc-stable-hash | none (2026-11-27) | SipHasher128 | done: deleted with blaze-source when the cargo layer was parked (D172, 2544cddab3; [parked.md](parked.md)) |
+| url | none (2026-11-27) | URLs | done: deleted with the cargo layer, blaze-resolve and blaze-source (D172, 2544cddab3) |
+| imbl | none (2026-11-27) | persistent maps | done: deleted with blaze-resolve (D172, 2544cddab3) |
 | stacker | stdx | stack growth | delete: stdx goes (D172); deep recursion is a frame with a stated bound |
 | bytes | http | buffers | ours: blaze-bytes |
 | quinn-proto, rustls, ring, *rcgen* | quinn-proto, rustls in http; rustls in bgit; ring in remote, ed25519; rcgen in http | TLS, QUIC, signatures | hard: see below |
@@ -55,10 +56,8 @@ Sizes are guesses: lines of Rust, not counting generated tables.
 | tar | tar | `.crate` files | write: a ustar reader in blaze-tar, about 300 |
 | annotate-snippets, diff | fmt | diagnostic rendering, text diffs | write: into blaze-report, about 400; one Myers diff, about 300 |
 | *dissimilar* | dev in test-utils | text diffs | write: the same Myers diff |
-| la-arena | memo | typed arenas | ours: blaze-ids typed ids over a vector |
 | *postcard* | dev in ids | test encoding | ours: blaze-cbor |
 | pathdiff | new | path helpers | write: under 100 |
-| proc-macro2, quote, syn | memo-macros | proc macros | ours: blaze-serde-derive's token reader; better still, replace the macros with compile-time reflection (rule 56) |
 | ra-ap-rustc_hashes, ra-ap-rustc_index | rustc_abi | rustc's types | write: copy them into crates/, as rustc_abi was |
 | *rustc_apfloat* | dev in syntax | soft floats | write: blaze's const evaluator needs its own soft floats anyway; put them in a crate |
 | tree-sitter, tree-sitter-python, tree-sitter-rust, tree-sitter-toml-ng | ast-merge-langs, astlog-core | astlog's other languages | hard: see below |

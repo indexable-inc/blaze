@@ -34,7 +34,7 @@ use blaze_typeck::{
 };
 
 use crate::scope::Pending;
-use crate::{At, BodyFacts, Construct, Lower, LowerError, MOST_DEPTH};
+use crate::{At, BecomeShape, BodyFacts, Construct, Lower, LowerError, MOST_DEPTH};
 
 /// A lowered expression before it is used: a place and its type, or an operand and its type.
 #[derive(Clone, Copy, Debug)]
@@ -1879,29 +1879,39 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         Ok(if self.is_copy(ty, At::Expr(x))? { Operand::Copy(tmp) } else { Operand::Move(tmp) })
     }
 
-    /// `become value` (RFC 3407 explicit tail call): for direct fn, concrete method, and
-    /// non-`"rust-call"` fn-pointer calls with no return adjustments, materializes callee/args
-    /// into fresh temps, drops all local scopes `0..arg_mark`, and terminates with
-    /// `StmtKind::TailCall`; otherwise falls back cleanly to `self.return_(e, Some(value))`.
+    /// `become value` (RFC 3407 explicit tail call): for a direct fn item call (not a
+    /// constructor), a method call resolved to its callee, and a fn-pointer call not of
+    /// `"rust-call"`, outside a coroutine, with no adjustment on the operand or the call and
+    /// within 16 parentheses, materializes callee/args into fresh temps, drops all local scopes
+    /// `0..arg_mark`, and terminates with `StmtKind::TailCall`. Every other shape is refused by
+    /// name ([`Construct::Become`], at `e`), never lowered as `return value`: that would drop
+    /// the locals after the call. Whether the ABI lets the callee reuse the frame is
+    /// blaze-body-build's `tail_call`'s refusal.
     fn become_(&mut self, e: ExprId, value: ExprId) -> Result<(), LowerError> {
+        /// Most parentheses `become` looks through for its call.
+        const MOST_BECOME_PARENS: u32 = 16;
+        if self.in_coroutine {
+            return self.refuse(Construct::Become(BecomeShape::Coroutine), e);
+        }
         let mut call_e = value;
-        for _ in 0..16 {
-            if let Expr::Paren(inner) = self.expr(call_e)? {
-                call_e = inner;
-            } else {
-                break;
+        let mut parens = 0u32;
+        while let Expr::Paren(inner) = self.expr(call_e)? {
+            if parens == MOST_BECOME_PARENS {
+                return self.refuse(Construct::Become(BecomeShape::Parens), e);
             }
+            parens += 1;
+            call_e = inner;
         }
         let (vs, ve) = self.adjust_rows(value);
         let (cs, ce) = self.adjust_rows(call_e);
         if vs != ve || cs != ce {
-            return self.return_(e, Some(value));
+            return self.refuse(Construct::Become(BecomeShape::Adjusted), e);
         }
         let span = self.span(e);
         match self.expr(call_e)? {
             Expr::Call { callee, args } => {
                 if matches!(self.expr_def(callee), Some(Def::Ctor { .. })) {
-                    return self.return_(e, Some(value));
+                    return self.refuse(Construct::Become(BecomeShape::Ctor), e);
                 }
                 let ids = self.exprs_in(args, call_e)?;
                 let cty = self.adjusted_ty(callee)?;
@@ -1928,12 +1938,14 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                         }
                         self.finish_tail_call(Callee::Value(callee_op), &ops, arg_mark, act, span)
                     }
-                    _ => self.return_(e, Some(value)),
+                    PNode::FnPtr(..) => self.refuse(Construct::Become(BecomeShape::RustCallPointer), e),
+                    _ => self.refuse(Construct::Become(BecomeShape::CalleeNotFn), e),
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
+                // The checker resolves every method call it accepts (`method_into`'s refusal).
                 let Some((k, l)) = self.callee_of(call_e) else {
-                    return self.return_(e, Some(value));
+                    return self.refuse(Construct::Malformed, call_e);
                 };
                 let c = self.item_callee(k, l, call_e)?;
                 let act = self.activate.len();
@@ -1946,7 +1958,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 }
                 self.finish_tail_call(c, &ops, arg_mark, act, span)
             }
-            _ => self.return_(e, Some(value)),
+            _ => self.refuse(Construct::Become(BecomeShape::NotACall), e),
         }
     }
 

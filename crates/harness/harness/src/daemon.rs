@@ -1,17 +1,18 @@
-//! harnessd: owns every agent PTY, mirrors each into a libghostty terminal (harness-vt) (so a re-attaching client or
+//! harnessd: owns every agent PTY, mirrors each into a blaze-vt terminal (harness-vt) (so a re-attaching client or
 //! the web view can redraw the current screen), records the parent/child tree, and serves the
-//! socket API plus the web UI. Survives client exit like a tmux server.
+//! socket API plus the web UI. Survives client exit like a tmux server. A driver (tokio, portable-pty, std fs and
+//! threads); the terminal and query filter it runs are cores (harness-vt, [`crate::queries`]).
 use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use harness_proto::event::Body;
-use harness_proto::frame::{T_CBOR, T_DATA, aio};
-use harness_proto::msg::{Down, Reply, Request as Req, SessionInfo, Up};
+use crate::frame_io;
+use crate::proto::{self, Body, Down, H, List, Reply, Request as Req, SessionInfo, Up};
+use harness_proto::frame::{T_CBOR, T_DATA};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,6 +30,60 @@ pub fn changed() {
 
 /// A session is busy while its program wrote output in the last this many milliseconds.
 const BUSY_MS: u64 = 1500;
+
+/// Rows of history a PTY session's terminal keeps.
+const SCROLLBACK_ROWS: usize = 10_000;
+
+/// A fresh terminal in `heap` with the builtin theme (a [`Look`] puts the user's on before the first query).
+fn new_term(cols: u16, rows: u16, scrollback: usize, heap: &'static blaze_own::Heap) -> Result<harness_vt::Term> {
+    let theme = harness_ghostty_config::builtin();
+    let opts = harness_vt::TermOpts { cols, rows, scrollback, theme: &theme, dark: true };
+    harness_vt::Term::new(opts, heap.shared()).map_err(|e| anyhow!("{}", blaze_text::Shown(&e)))
+}
+
+/// The user's Ghostty theme and the system appearance, which a session's terminal answers colour queries (OSC
+/// 4/10/11/12, `CSI ? 996 n`) from. One per PTY reader thread, made on it: its `Live` holds a thread-bound `Alloc`.
+/// It re-reads the config files when one changes ([`harness_ghostty_config::Cadence::CONFIG`]) and asks the
+/// appearance at most every [`harness_ghostty_config::Cadence::APPEARANCE`].
+struct Look {
+    live: harness_ghostty_config::Live<'static>,
+    appearance: harness_ghostty_config::Appearance,
+    /// What the terminal was last given.
+    given: Option<(bool, harness_ghostty_config::Theme)>,
+}
+
+impl Look {
+    fn new(heap: &'static blaze_own::Heap) -> Result<Look> {
+        let live = harness_ghostty_config::Live::new(heap.alloc()).map_err(|e| anyhow!("{}", blaze_text::Shown(&e)))?;
+        Ok(Look { live, appearance: harness_ghostty_config::Appearance::from_env(), given: None })
+    }
+
+    /// Gives `term` the current theme and appearance when either changed since the last call. A config or appearance
+    /// that cannot be read is said on stderr, naming why, and the terminal keeps what it was last given.
+    fn apply(&mut self, term: &mut harness_vt::Term, now_ns: u64) {
+        if let Err(e) = self.live.poll(now_ns) {
+            eprintln!("harnessd: re-reading the Ghostty config: {}", blaze_text::Shown(&e));
+        }
+        let dark = match self.appearance.dark(now_ns) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("harnessd: {}", blaze_text::Shown(&e));
+                return;
+            }
+        };
+        let now = (dark, self.live.config().theme(dark));
+        if self.given != Some(now) {
+            term.set_theme(&now.1);
+            term.set_dark(dark);
+            self.given = Some(now);
+        }
+    }
+}
+
+/// Nanoseconds since the Unix epoch: the `now` the cores take.
+fn now_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
 
 #[derive(Clone, Debug)]
 pub enum Ev {
@@ -53,6 +108,8 @@ pub struct Session {
     /// The agent process (for `signal`); a chat's changes when it is resumed, and is None while its agent is not running.
     pid: Mutex<Option<u32>>,
     pub term: Mutex<harness_vt::Term>,
+    /// The process heap the daemon was handed at its entry: what the terminal's reads are made in.
+    heap: &'static blaze_own::Heap,
     /// The PTY's input, or a chat child's stdin.
     writer: Mutex<Box<dyn Write + Send>>,
     /// None for a chat session (no PTY).
@@ -122,16 +179,17 @@ impl Session {
     fn chat(
         id: u64, kind: &str, name: Option<String>, label: Option<String>, parent: Option<u64>, cwd: String, argv: Vec<String>,
         created_ms: u64, chat: Arc<chat::Chat>, ended: Option<(&'static str, u64)>, exit: Option<i32>,
-    ) -> Self {
+        heap: &'static blaze_own::Heap,
+    ) -> Result<Self> {
         let (tx, _) = broadcast::channel(16384);
-        Self {
+        Ok(Self {
             id, kind: kind.into(), name, label: Mutex::new(label), parent, cwd, argv, created_ms, pid: Mutex::new(None),
-            term: Mutex::new(harness_vt::Term::new(80, 24, 0)),
+            term: Mutex::new(new_term(80, 24, 0, heap)?), heap,
             writer: Mutex::new(Box::new(NoAgent)), master: Mutex::new(None), killer: Mutex::new(Box::new(NoAgent)),
             tx, exit: Mutex::new(exit), ended: Mutex::new(ended), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(chat.busy.load(Ordering::Relaxed)), chat: Some(chat),
             resuming: Mutex::new(()),
-        }
+        })
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -158,51 +216,61 @@ impl Session {
 
     /// Escape codes that redraw the current screen on a fresh terminal, plus a receiver for
     /// everything after it. Taken under the emulator lock so nothing is lost or doubled.
-    pub fn snapshot_and_subscribe(&self) -> (Vec<u8>, broadcast::Receiver<Ev>) {
-        let mut term = self.term.lock();
+    pub fn snapshot_and_subscribe(&self) -> Result<(Vec<u8>, broadcast::Receiver<Ev>)> {
+        let term = self.term.lock();
         let rx = self.tx.subscribe();
-        (term.vt_snapshot(), rx)
+        // The snapshot goes out on the socket as std bytes: the driver's edge (harness-proto's frames are std).
+        let snap = term
+            .vt_snapshot_in(self.heap.alloc())
+            .map_err(|e| anyhow!("session {}: the attach snapshot: {}", self.id, blaze_text::Shown(&e)))?;
+        Ok((snap.as_slice().to_vec(), rx))
     }
 
     pub fn screen_text(&self) -> String {
         if let Some(c) = &self.chat {
             return c.screen();
         }
-        self.term.lock().text()
+        let term = self.term.lock();
+        match term.text_in(self.heap.alloc()) {
+            Ok(t) => t.as_str().to_owned(),
+            // The screen is a reply's field: the reason in its place, so the asker sees why.
+            Err(e) => format!("harnessd: the screen could not be read: {}", blaze_text::Shown(&e)),
+        }
     }
 
     pub fn size(&self) -> (u16, u16) {
         self.term.lock().size()
     }
 
-    pub fn info(&self) -> SessionInfo {
+    /// Its `list` row, in `a`.
+    pub fn info(&self, a: H) -> SessionInfo {
         let (cols, rows) = self.size();
         let title = match &self.chat {
-            Some(c) => c.title(),
-            None => self.term.lock().title(),
+            Some(c) => proto::text(&c.title(), a),
+            None => proto::text(&String::from_utf8_lossy(self.term.lock().title_bytes()), a),
         };
         let ended = *self.ended.lock();
         SessionInfo {
             id: self.id,
-            object: format!("s{}", self.id),
-            kind: self.kind.clone(),
-            name: self.name.clone(),
-            label: self.label.lock().clone(),
+            object: proto::text(&format!("s{}", self.id), a),
+            kind: proto::text(&self.kind, a),
+            name: proto::opt_text(self.name.as_deref(), a),
+            label: proto::opt_text(self.label.lock().as_deref(), a),
             parent: self.parent,
             title,
-            cwd: Some(self.cwd.clone()),
-            argv: self.argv.clone(),
+            cwd: Some(proto::text(&self.cwd, a)),
+            argv: proto::texts(&self.argv, a),
             created_ms: Some(self.created_ms),
             ended_ms: ended.map(|(_, ms)| ms),
             exit: self.exit.lock().map(i64::from),
-            status: Some(ended.map_or("running", |(s, _)| s).to_owned()),
+            status: Some(proto::text(ended.map_or("running", |(s, _)| s), a)),
             attached: self.attached.load(Ordering::Relaxed) as u64,
             cols: Some(cols),
             rows: Some(rows),
             busy: self.busy.load(Ordering::Relaxed),
-            mode: if self.chat.is_some() { "chat" } else { "tui" }.to_owned(),
-            model: self.chat.as_ref().map(|c| c.model()),
-            effort: self.chat.as_ref().map(|c| c.effort()).filter(|e| !e.is_empty()),
+            mode: proto::text(if self.chat.is_some() { "chat" } else { "tui" }, a),
+            model: self.chat.as_ref().map(|c| proto::text(&c.model(), a)),
+            effort: self.chat.as_ref().map(|c| c.effort()).filter(|e| !e.is_empty()).map(|e| proto::text(&e, a)),
             context: self.chat.as_ref().and_then(|c| c.context_summary()),
             past: false,
         }
@@ -285,6 +353,8 @@ impl Session {
 }
 
 pub struct Daemon {
+    /// The process heap, handed down from the program's entry ([`run`]).
+    heap: &'static blaze_own::Heap,
     pub sessions: Mutex<BTreeMap<u64, Arc<Session>>>,
     next: AtomicU64,
     pub last: Mutex<Option<u64>>,
@@ -301,19 +371,19 @@ impl Daemon {
         if let Some(s) = self.sessions.lock().get(&id).cloned() {
             return Ok(s);
         }
-        let row = db::session(id).ok_or_else(|| anyhow!("no session {id}"))?;
+        let row = db::session(id, self.heap.shared()).ok_or_else(|| anyhow!("no session {id}"))?;
         if row.mode != "chat" {
             anyhow::bail!("no session {id}: it ended before this daemon started, and only a chat can be opened again");
         }
-        let s = Arc::new(Self::restore_chat(id, &row)?);
+        let s = Arc::new(Self::restore_chat(id, &row, self.heap)?);
         Ok(self.sessions.lock().entry(id).or_insert(s).clone())
     }
 
     /// A past chat (`row` its index row) as a session: its conversation folded back from its log.
-    fn restore_chat(id: u64, row: &SessionInfo) -> Result<Session> {
+    fn restore_chat(id: u64, row: &SessionInfo, heap: &'static blaze_own::Heap) -> Result<Session> {
         let oid = format!("s{id}");
         let dir = db::object_dir(&oid);
-        let c = chat::Chat::open(&oid, &dir, Box::new(chat::NoAdapter))
+        let c = chat::Chat::open(&oid, &dir, Box::new(chat::NoAdapter), heap.shared())
             .with_context(|| format!("restoring chat {oid} from {}", dir.join("chat").display()))?;
         let status: &'static str = match row.status.as_deref() {
             Some("killed") => "killed",
@@ -321,14 +391,21 @@ impl Daemon {
             _ => "lost",
         };
         let ended = row.ended_ms.or(row.created_ms).unwrap_or(0);
-        Ok(Session::chat(
-            id, &row.kind, row.name.clone(), row.label.clone(), row.parent, row.cwd.clone().unwrap_or_else(|| "/".to_owned()),
-            row.argv.clone(), row.created_ms.unwrap_or(0), Arc::new(c), Some((status, ended)), row.exit.map(|c| c as i32),
-        ))
+        Session::chat(
+            id, &row.kind, row.name.as_deref().map(str::to_owned), row.label.as_deref().map(str::to_owned), row.parent,
+            row.cwd.as_deref().unwrap_or("/").to_owned(), proto::owned_all(&row.argv), row.created_ms.unwrap_or(0),
+            Arc::new(c), Some((status, ended)), row.exit.map(|c| c as i32), heap,
+        )
     }
 
-    pub fn list(&self) -> Vec<SessionInfo> {
-        self.sessions.lock().values().map(|s| s.info()).collect()
+    /// The live sessions' rows, in `a`.
+    pub fn list(&self, a: H) -> List<SessionInfo> {
+        let sessions = self.sessions.lock();
+        let mut out = List::with_capacity_in(sessions.len(), a);
+        for s in sessions.values() {
+            out.push(s.info(a));
+        }
+        out
     }
 
     pub fn spawn(
@@ -382,7 +459,7 @@ impl Daemon {
             meta["claude_session"] = json!(uuid);
         }
         let launch = profiles::launch(
-            kind, &profiles::Ctx { session: id, cwd: &cwd, sock: &sock, user_args: &args, prompt: if chat { None } else { prompt }, chat },
+            kind, &profiles::Ctx { session: id, cwd: &cwd, sock: &sock, user_args: &args, prompt: if chat { None } else { prompt }, chat, a: self.heap.shared() },
         )?;
         if chat {
             return self.spawn_chat(id, kind, launch, parent, cwd, prompt, name, env, meta, created_ms, codex_choice);
@@ -423,7 +500,8 @@ impl Daemon {
         });
         let session = Arc::new(Session {
             id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(pid),
-            term: Mutex::new(harness_vt::Term::new(if cols == 0 { 80 } else { cols }, if rows == 0 { 24 } else { rows }, 10_000)),
+            term: Mutex::new(new_term(if cols == 0 { 80 } else { cols }, if rows == 0 { 24 } else { rows }, SCROLLBACK_ROWS, self.heap)?),
+            heap: self.heap,
             writer: Mutex::new(writer), master: Mutex::new(Some(pair.master)), killer: Mutex::new(killer),
             tx, exit: Mutex::new(None), ended: Mutex::new(None), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(false), chat: None, resuming: Mutex::new(()),
@@ -432,7 +510,17 @@ impl Daemon {
         changed();
 
         let s = session.clone();
+        let heap = self.heap;
         std::thread::Builder::new().name(format!("pty-read-{id}")).spawn(move || {
+            // Made here: the `Look` and the chunk allocator are this thread's (an `Alloc` is not `Send`).
+            let alloc = heap.alloc();
+            let mut look = match Look::new(heap) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("session {id}: the Ghostty config: {e:#}; the PTY is not read");
+                    return;
+                }
+            };
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 let n = match reader.read(&mut buf) {
@@ -447,12 +535,19 @@ impl Daemon {
                 let osc = buf[..n].windows(2).any(|w| w == b"\x1b]");
                 let (f, retitled) = {
                     let mut term = s.term.lock();
-                    let before = osc.then(|| term.title());
-                    let f = queries::filter(&buf[..n], &mut term);
+                    let before = osc.then(|| term.title_bytes().to_vec());
+                    look.apply(&mut term, now_ns());
+                    let f = match queries::filter(&buf[..n], &mut term, alloc) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            eprintln!("session {id}: the PTY's output could not be held: {e:?}; the PTY is not read further");
+                            break;
+                        }
+                    };
                     if !f.out.is_empty() {
-                        let _ = s.tx.send(Ev::Data(Bytes::from(f.out.clone())));
+                        let _ = s.tx.send(Ev::Data(Bytes::copy_from_slice(&f.out)));
                     }
-                    let retitled = before.is_some_and(|b| b != term.title());
+                    let retitled = before.is_some_and(|b| b.as_slice() != term.title_bytes());
                     (f, retitled)
                 };
                 s.wrote();
@@ -491,8 +586,8 @@ impl Daemon {
         codex_choice: Option<(Option<String>, Option<String>)>,
     ) -> Result<u64> {
         let adapter: Box<dyn chat::Adapter> = match kind {
-            "claude" => Box::new(chat::claude::Claude::new(&launch)),
-            "codex" => Box::new(chat::codex::Codex::new(&cwd).with_choice(codex_choice.clone().unwrap_or_default())),
+            "claude" => Box::new(chat::claude::Claude::new(&launch, self.heap.shared())),
+            "codex" => Box::new(chat::codex::Codex::new(&cwd, self.heap.shared()).with_choice(codex_choice.clone().unwrap_or_default())),
             other => anyhow::bail!("{other} has no chat adapter (chat/mod.rs); spawn it with mode \"tui\""),
         };
         let oid = format!("s{id}");
@@ -501,10 +596,12 @@ impl Daemon {
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "chat",
         });
-        let c = Arc::new(chat::Chat::open(&oid, &db::object_dir(&oid), Box::new(chat::NoAdapter))?);
-        let session = Arc::new(Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, c, None, None));
+        let a = self.heap.shared();
+        let c = Arc::new(chat::Chat::open(&oid, &db::object_dir(&oid), Box::new(chat::NoAdapter), a)?);
+        let session = Arc::new(Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, c, None, None, self.heap)?);
         if let (Some((model, effort)), Some(c)) = (codex_choice, &session.chat) {
-            c.record(Body::Choice { model, effort }, &session.tx);
+            let choice = Body::Choice { model: proto::opt_text(model.as_deref(), a), effort: proto::opt_text(effort.as_deref(), a) };
+            c.record(choice, &session.tx);
         }
         self.sessions.lock().insert(id, session.clone());
         self.start_agent(&session, &launch, adapter, env)?;
@@ -597,7 +694,7 @@ impl Daemon {
                 if let Err(e) = self.resume(s) {
                     if let Some(c) = &s.chat {
                         let why = format!("Can't resume this chat: {e:#}. The message was not sent.");
-                        c.record(Body::Error { text: why }, &s.tx);
+                        c.record(Body::Error { text: proto::text(&why, self.heap.shared()) }, &s.tx);
                     }
                     return Err(e.context(format!("resuming chat s{}", s.id)));
                 }
@@ -615,9 +712,9 @@ impl Daemon {
         let Relaunch { launch, session, chosen, meta } = relaunch(s, false)?;
         // Claude's adapter says the effort its launch passed, so it is made after the launch.
         let adapter: Box<dyn chat::Adapter> = if s.kind == "claude" {
-            Box::new(chat::claude::Claude::new(&launch))
+            Box::new(chat::claude::Claude::new(&launch, self.heap.shared()))
         } else {
-            Box::new(chat::codex::Codex::resume(&s.cwd, &session).with_choice(chosen))
+            Box::new(chat::codex::Codex::resume(&s.cwd, &session, self.heap.shared()).with_choice(chosen))
         };
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
@@ -631,7 +728,8 @@ impl Daemon {
         Ok(())
     }
 
-    fn handle(self: &Arc<Self>, req: Req) -> Result<Reply> {
+    /// `req`'s answer, in `a`.
+    fn handle(self: &Arc<Self>, req: Req, a: H) -> Result<Reply> {
         #[cfg(test)]
         if tests::PANIC_NEXT.swap(false, Ordering::SeqCst) {
             // The planted panic of `tests::a_panicking_request_fails_only_itself`, holding the lock every request takes.
@@ -640,14 +738,18 @@ impl Daemon {
         }
         Ok(match req {
             Req::List { all, chats } => {
-                let mut v = self.list();
+                let mut v = self.list(a);
                 if all || chats {
                     let live: std::collections::HashSet<u64> = v.iter().map(|s| s.id).collect();
-                    v.extend(db::sessions().into_iter().filter(|s| !live.contains(&s.id) && (all || s.mode == "chat")));
+                    for s in db::sessions(a) {
+                        if !live.contains(&s.id) && (all || s.mode == "chat") {
+                            v.push(s);
+                        }
+                    }
                     v.sort_by_key(|s| s.id);
                 }
                 let started = STARTED_MS.get().copied().unwrap_or(0);
-                for s in &mut v {
+                for s in v.iter_mut() {
                     s.past = s.ended_ms.is_some_and(|e| e < started);
                 }
                 Reply::Sessions { sessions: v, models: (*chat::models::snapshot()).clone() }
@@ -655,32 +757,40 @@ impl Daemon {
             Req::ReplTask { task } => {
                 db::repl_task(&task)?;
                 // A cell a chat session's tool call ran: that call's card (chat/mod.rs `tool_detail`).
-                if let (Some(call), Some(sid)) = (task["call"].as_str(), task["session"].as_u64())
+                if let (Some(call), Some(sid)) =
+                    (task.get("call").and_then(|v| v.as_str()), task.get("session").and_then(|v| v.as_u64()))
                     && let Ok(s) = self.get(sid)
                     && let Some(c) = &s.chat
                 {
-                    c.record(chat::tool_detail(call, &task), &s.tx);
+                    c.record(chat::tool_detail(call, &task, a), &s.tx);
                 }
                 changed();
                 Reply::Ok
             }
             // The app's chips and hover cards (github.rs, page.rs): gh's token and curl stay in their own processes.
-            Req::GithubStatus { refs, fresh } => Reply::Github { items: crate::github::status(&refs, fresh)? },
-            Req::GithubChecks { pr } => Reply::GithubChecks { checks: crate::github::checks(&pr) },
-            Req::PagePeek { url } => Reply::Page { page: crate::page::peek(&url) },
-            Req::Info => Reply::Daemon { pid: std::process::id(), sock: paths::sock().display().to_string() },
+            Req::GithubStatus { refs, fresh } => Reply::Github { items: crate::github::status(&refs, fresh, a)? },
+            Req::GithubChecks { pr } => Reply::GithubChecks { checks: crate::github::checks(&pr, a) },
+            Req::PagePeek { url } => Reply::Page { page: crate::page::peek(&url, a) },
+            Req::Info => Reply::Daemon { pid: std::process::id(), sock: proto::text(&paths::sock().display().to_string(), a) },
             Req::Last => {
                 let last = *self.last.lock();
                 let alive = last.and_then(|id| self.get(id).ok()).filter(|s| s.exit.lock().is_none()).map(|s| s.id);
                 Reply::Last { id: alive }
             }
-            Req::SpawnObject { opts } => Reply::Record(crate::object::spawn(self, &opts)?),
-            Req::Object { id } => Reply::Record(crate::object::info(self, &id)?),
-            Req::Rpc { id, method, args } => crate::object::rpc(self, &id, &method, &args, |r| self.handle(r))?,
-            Req::Spawn { kind, mut args, parent, cwd, prompt, name, cols, rows, mode, model, effort } => {
+            Req::SpawnObject { opts } => Reply::Record(crate::object::spawn(self, &opts, a)?),
+            Req::Object { id } => Reply::Record(crate::object::info(self, &id, a)?),
+            Req::Rpc { id, method, args } => crate::object::rpc(self, &id, &method, &args, |r| self.handle(r, a), a)?,
+            Req::Spawn { kind, args, parent, cwd, prompt, name, cols, rows, mode, model, effort } => {
+                // The spawn's launch is std (profiles.rs, the PTY, the index): its text leaves the protocol here.
+                let kind = proto::owned(&kind);
+                let mut args = proto::owned_all(&args);
                 let tui = mode.as_deref() == Some("tui");
+                let (model, effort) = (model.as_ref().map(proto::owned), effort.as_ref().map(proto::owned));
                 let choice = launch_choice(&kind, &mut args, model, effort, tui)?;
-                let id = self.spawn_full(&kind, &args, parent, cwd, prompt.as_deref(), name, &BTreeMap::new(), cols.unwrap_or(120), rows.unwrap_or(40), choice)?;
+                let id = self.spawn_full(
+                    &kind, &args, parent, cwd.as_ref().map(proto::owned), prompt.as_deref(), name.as_ref().map(proto::owned),
+                    &BTreeMap::new(), cols.unwrap_or(120), rows.unwrap_or(40), choice,
+                )?;
                 Reply::Spawned { id }
             }
             Req::Send { id, text, raw, submit, images } => {
@@ -691,7 +801,7 @@ impl Daemon {
                 if raw {
                     s.write(text.as_bytes())?;
                 } else if s.chat.is_some() {
-                    self.chat_send(&s, &text, &images)?;
+                    self.chat_send(&s, &text, &proto::owned_all(&images))?;
                 } else {
                     crate::inject::send(&s, &text, submit.unwrap_or(true))?;
                 }
@@ -709,11 +819,11 @@ impl Daemon {
             // has its own) and no lock, so every other request goes on.
             Req::Aside { id, text } => {
                 let s = self.get(id)?;
-                Reply::Aside { text: aside(&s, &text)? }
+                Reply::Aside { text: proto::text(&aside(&s, &text)?, a) }
             }
             Req::Screen { id } => {
                 let s = self.get(id)?;
-                Reply::Screen { text: s.screen_text(), info: s.info() }
+                Reply::Screen { text: proto::text(&s.screen_text(), a), info: s.info(a) }
             }
             Req::Resize { id, cols, rows } => {
                 self.get(id)?.resize(cols, rows)?;
@@ -740,8 +850,8 @@ impl Daemon {
                 let _ = std::fs::remove_file(paths::sock());
                 std::process::exit(0);
             }
-            Req::Runs(r) => Reply::Record(runs::handle(r)?),
-            Req::Browser => crate::browser::request()?,
+            Req::Runs(r) => Reply::Record(runs::handle(r, a)?),
+            Req::Browser => crate::browser::request(a)?,
             Req::UiEvent { cell, handler, value } => {
                 FEEDS.lock().deliver(crate::ui_feed::UiEv { cell, handler, value }).map_err(anyhow::Error::msg)?;
                 Reply::Ok
@@ -854,16 +964,17 @@ fn relaunch(s: &Session, fork: bool) -> Result<Relaunch> {
         other => anyhow::bail!("{other} has no chat adapter to resume with"),
     }
     let launch = profiles::launch(
-        &s.kind, &profiles::Ctx { session: s.id, cwd: &s.cwd, sock: &paths::sock(), user_args: &args, prompt: None, chat: true },
+        &s.kind, &profiles::Ctx { session: s.id, cwd: &s.cwd, sock: &paths::sock(), user_args: &args, prompt: None, chat: true, a: s.heap.shared() },
     )?;
     Ok(Relaunch { launch, session, chosen, meta })
 }
 
 /// An aside's fork driven through its turn: the adapter's opening lines and `text` as its one message written, then each
 /// line it writes read into `turn` (the adapter's replies written back), until the turn ends (its answer) or its stdout
-/// does (None: it exited, or the aside's watch stopped it).
+/// does (None: it exited, or the aside's watch stopped it). The events are read into `a`.
 fn ask_fork(
     adapter: &mut dyn chat::Adapter, turn: &mut chat::aside::Turn, stdin: &mut impl Write, stdout: impl Read, text: &str,
+    a: H,
 ) -> std::io::Result<Option<chat::aside::Answer>> {
     use std::io::BufRead;
     send_lines(stdin, &adapter.start())?;
@@ -879,9 +990,9 @@ fn ask_fork(
         if l.is_empty() {
             continue;
         }
-        for b in adapter.events(l) {
-            if let Some(a) = turn.see(b) {
-                return Ok(Some(a));
+        for b in adapter.events(l, a) {
+            if let Some(answer) = turn.see(b) {
+                return Ok(Some(answer));
             }
         }
         send_lines(stdin, &adapter.replies())?;
@@ -915,9 +1026,9 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     anyhow::ensure!(!text.is_empty(), "an aside to chat {oid} asks nothing");
     let r = relaunch(s, true).with_context(|| format!("forking chat {oid} for an aside"))?;
     let mut adapter: Box<dyn chat::Adapter> = if s.kind == "claude" {
-        Box::new(chat::claude::Claude::new(&r.launch))
+        Box::new(chat::claude::Claude::new(&r.launch, s.heap.shared()))
     } else {
-        Box::new(chat::codex::Codex::fork(&s.cwd, &r.session).with_choice(r.chosen))
+        Box::new(chat::codex::Codex::fork(&s.cwd, &r.session, s.heap.shared()).with_choice(r.chosen))
     };
     let dir = db::object_dir(&oid);
     std::fs::create_dir_all(&dir).with_context(|| format!("{oid}: making {}", dir.display()))?;
@@ -936,14 +1047,14 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     let watch = {
         let late = late.clone();
         std::thread::Builder::new().name(format!("aside-wait-{}", s.id)).spawn(move || {
-            if over.recv_timeout(std::time::Duration::from_secs(ASIDE_SECS)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if over.recv_timeout(core::time::Duration::from_secs(ASIDE_SECS)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 late.store(true, Ordering::Relaxed);
                 let _ = chat::PidKiller(pid).kill();
             }
         })?
     };
     let mut turn = chat::aside::Turn::default();
-    let said = ask_fork(adapter.as_mut(), &mut turn, &mut stdin, stdout, text);
+    let said = ask_fork(adapter.as_mut(), &mut turn, &mut stdin, stdout, text, s.heap.shared());
     // Done with it either way: stopped (one that already exited refuses the signal, which is fine), reaped, the watch ended.
     let _ = chat::PidKiller(pid).kill();
     let _ = child.wait();
@@ -965,7 +1076,8 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     }
 }
 
-pub async fn run() -> Result<()> {
+/// The daemon, every buffer the cores fill made in `heap` (the process heap `main` was handed).
+pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     // Every agent's MCP server is the kernel: without it no spawn can work, so say where it was looked for now.
     let kernel = paths::root().context("harnessd refuses to start")?;
     eprintln!("harnessd kernel {}", kernel.display());
@@ -975,9 +1087,9 @@ pub async fn run() -> Result<()> {
         anyhow::bail!("harnessd already running at {}", sock.display());
     }
     // Old chat logs move to this schema before anyone can attach to one (chat/mod.rs `migrate_logs`).
-    chat::migrate_logs();
+    chat::migrate_logs(heap.shared());
     // The models each agent kind last listed (chat/models.rs): what a chat with none of its own picks from.
-    chat::models::restore();
+    chat::models::restore(heap.shared());
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     // The object index: session ids continue after the last one ever used; sessions the last daemon
@@ -985,20 +1097,20 @@ pub async fn run() -> Result<()> {
     STARTED_MS.get_or_init(now_ms);
     db::mark_lost_sessions();
     let next = db::max_session_id() + 1;
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         runs::backfill();
         archive::compact_pending();
-        chat::backfill_titles();
+        chat::backfill_titles(heap.shared());
     });
     std::thread::spawn(messages::poll);
-    let d = Arc::new(Daemon { sessions: Mutex::new(BTreeMap::new()), next: AtomicU64::new(next), last: Mutex::new(None) });
+    let d = Arc::new(Daemon { heap, sessions: Mutex::new(BTreeMap::new()), next: AtomicU64::new(next), last: Mutex::new(None) });
     // What no event marks: a session going quiet (busy after BUSY_MS without output), and a live run's pipeline stages
     // starting and ending (their tee helpers write the stage files, not this process): looked at in memory here, and
     // `watch` clients told only when something did change (stages: while a run is live).
     {
         let d = d.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+            let mut tick = tokio::time::interval(core::time::Duration::from_millis(250));
             let mut n = 0u64;
             loop {
                 tick.tick().await;
@@ -1029,6 +1141,7 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
     use std::os::fd::AsFd;
     // A second handle on the socket, to report a panic on once the task (and its handle) is gone.
     let report = stream.as_fd().try_clone_to_owned();
+    let a = d.heap.shared();
     match tokio::spawn(conn(d, stream)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => eprintln!("connection error: {e:#}"),
@@ -1036,7 +1149,7 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
             let error = format!("harnessd panicked serving this connection: {}; it keeps serving others", panic_text(&*e.into_panic()));
             eprintln!("{error}");
             if let Ok(fd) = report {
-                let _ = tokio::task::spawn_blocking(move || report_panic(fd, &error)).await;
+                let _ = tokio::task::spawn_blocking(move || report_panic(fd, &error, a)).await;
             }
         }
         Err(e) => eprintln!("connection task cancelled: {e}"),
@@ -1044,20 +1157,23 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
 }
 
 /// An error frame to a client whose connection task panicked, on a blocking copy of its socket (bounded by a write
-/// timeout, so a client that reads nothing cannot hold the thread).
-fn report_panic(fd: std::os::fd::OwnedFd, error: &str) {
+/// timeout, so a client that reads nothing cannot hold the thread). The frame is made in `a` and sent as one write.
+fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
     let mut s = std::os::unix::net::UnixStream::from(fd);
+    let message = proto::encode(&Down::Error { error: proto::text(error, a) }, a);
+    let frame = harness_proto::frame::frame(T_CBOR, &message, a);
     let sent = s
         .set_nonblocking(false)
-        .and_then(|()| s.set_write_timeout(Some(std::time::Duration::from_secs(1))))
-        .and_then(|()| harness_proto::frame::write(&mut s, T_CBOR, &harness_proto::cbor::encode(&Down::Error { error: error.to_owned() })));
+        .and_then(|()| s.set_write_timeout(Some(core::time::Duration::from_secs(1))))
+        .and_then(|()| s.write_all(&frame))
+        .and_then(|()| s.flush());
     if let Err(e) = sent {
         eprintln!("reporting a connection's panic to its client: {e}");
     }
 }
 
 /// What a panic said.
-fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+fn panic_text(p: &(dyn core::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_owned())
 }
 
@@ -1075,35 +1191,37 @@ async fn blocking<T: Send + 'static>(what: &str, f: impl FnOnce() -> Result<T> +
     }
 }
 
-/// A request, named for an error: its first 120 characters.
-fn request_name(req: &Req) -> String {
-    format!("{req:?}").chars().take(120).collect()
+/// A request, named for an error: its first 120 characters (as JSON: the protocol types have no `Debug`).
+fn request_name(req: &Req, a: H) -> String {
+    proto::describe(req, a).chars().take(120).collect()
 }
 
-/// One message to a client.
-async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Down) -> std::io::Result<()> {
-    aio::write(w, T_CBOR, &harness_proto::cbor::encode(m)).await
+/// One message to a client, its bytes made in `a`.
+async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> std::io::Result<()> {
+    frame_io::write(w, T_CBOR, &proto::encode(m, a), a).await
 }
 
-/// The client's next message: None when it closed the connection.
+/// The client's next message, read into `a`: None when it closed the connection.
 ///
 /// # Errors
 /// The socket's, or a frame that is not a T_CBOR [`Up`] (named).
-async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<Option<Up>> {
-    let Some((t, payload)) = aio::read(r).await? else { return Ok(None) };
+async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Option<Up>> {
+    let Some((t, payload)) = frame_io::read(r, a).await? else { return Ok(None) };
     if t != T_CBOR {
         anyhow::bail!("a frame of type {t} where a message (type {T_CBOR}) belongs");
     }
-    Ok(Some(harness_proto::cbor::decode(&payload).map_err(|e| anyhow!("a message that is not harness schema {}'s: {e}", harness_proto::SCHEMA))?))
+    Ok(Some(proto::decode::<Up>(&payload, a)?))
 }
 
 /// A connection: the client's hello (its schema must be this daemon's, else an error naming both and the connection
-/// closes), then one answer per request, until an `attach` or `watch` turns it into a stream.
+/// closes), then one answer per request, until an `attach` or `watch` turns it into a stream. Every message it reads
+/// and writes is in the daemon's heap.
 async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
+    let a = d.heap.shared();
     let (mut r, mut w) = stream.into_split();
-    match recv(&mut r).await {
+    match recv(&mut r, a).await {
         Ok(Some(Up::Hello { schema })) if schema == harness_proto::SCHEMA => {
-            send(&mut w, &Down::Hello { schema, pid: std::process::id() }).await?;
+            send(&mut w, &Down::Hello { schema, pid: std::process::id() }, a).await?;
         }
         Ok(None) => return Ok(()),
         other => {
@@ -1111,24 +1229,29 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 Ok(Some(Up::Hello { schema })) => {
                     format!("this client speaks harness schema {schema}, this daemon {}: update the older side", harness_proto::SCHEMA)
                 }
-                Ok(Some(m)) => format!("the connection must start with a hello naming the schema (harness schema {}), not {m:?}", harness_proto::SCHEMA),
+                Ok(Some(m)) => format!(
+                    "the connection must start with a hello naming the schema (harness schema {}), not {}",
+                    harness_proto::SCHEMA,
+                    proto::describe(&m, a)
+                ),
                 Err(e) => format!("{e:#}"),
                 Ok(None) => unreachable!(),
             };
-            send(&mut w, &Down::Error { error: error.clone() }).await?;
+            send(&mut w, &Down::Error { error: proto::text(&error, a) }, a).await?;
             anyhow::bail!("refused a client: {error}");
         }
     }
     loop {
-        let req = match recv(&mut r).await {
+        let req = match recv(&mut r, a).await {
             Ok(Some(Up::Req(req))) => req,
             Ok(None) => return Ok(()),
             Ok(Some(m)) => {
-                send(&mut w, &Down::Error { error: format!("{m:?} belongs on an attach or watch stream, not as a request") }).await?;
+                let error = format!("{} belongs on an attach or watch stream, not as a request", proto::describe(&m, a));
+                send(&mut w, &Down::Error { error: proto::text(&error, a) }, a).await?;
                 continue;
             }
             Err(e) => {
-                send(&mut w, &Down::Error { error: format!("bad request: {e:#}") }).await?;
+                send(&mut w, &Down::Error { error: proto::text(&format!("bad request: {e:#}"), a) }, a).await?;
                 return Err(e);
             }
         };
@@ -1140,7 +1263,7 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
             let s = match got {
                 Ok(s) => s,
                 Err(e) => {
-                    send(&mut w, &Down::Error { error: format!("{e:#}") }).await?;
+                    send(&mut w, &Down::Error { error: proto::text(&format!("{e:#}"), a) }, a).await?;
                     continue;
                 }
             };
@@ -1148,34 +1271,34 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 s.resize(c, rw)?;
             }
             *d.last.lock() = Some(id);
-            send(&mut w, &Down::Reply(Reply::Attached { info: s.info() })).await?;
+            send(&mut w, &Down::Reply(Reply::Attached { info: s.info(a) }), a).await?;
             if let Some(c) = s.chat.clone() {
-                return attach_chat(s, c, events, r, w).await;
+                return attach_chat(s, c, events, r, w, a).await;
             }
-            return attach(s, r, w).await;
+            return attach(s, r, w, a).await;
         }
         if let Req::Watch = req {
-            send(&mut w, &Down::Reply(Reply::Watching)).await?;
-            return watch(r, w).await;
+            send(&mut w, &Down::Reply(Reply::Watching), a).await?;
+            return watch(r, w, a).await;
         }
         if let Req::UiListen { repl } = req {
-            send(&mut w, &Down::Reply(Reply::Listening)).await?;
-            return ui_listen(repl, r, w).await;
+            send(&mut w, &Down::Reply(Reply::Listening), a).await?;
+            return ui_listen(repl, r, w, a).await;
         }
         let d2 = d.clone();
-        let what = request_name(&req);
-        let resp = blocking(&what, move || d2.handle(req)).await;
+        let what = request_name(&req, a);
+        let resp = blocking(&what, move || d2.handle(req, a)).await;
         let m = match resp {
             Ok(reply) => Down::Reply(reply),
-            Err(e) => Down::Error { error: format!("{e:#}") },
+            Err(e) => Down::Error { error: proto::text(&format!("{e:#}"), a) },
         };
-        send(&mut w, &m).await?;
+        send(&mut w, &m, a).await?;
     }
 }
 
 /// A `watch` connection: an event per change of the tree's generation, at most one each 50 ms (a burst of changes is
 /// one event, sent after the burst's first), until the client sends anything or goes.
-async fn watch(mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<()> {
+async fn watch(mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H) -> Result<()> {
     let mut rx = CHANGES.subscribe();
     rx.mark_unchanged();
     loop {
@@ -1185,27 +1308,29 @@ async fn watch(mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::
                     return Ok(());
                 }
                 let generation = *rx.borrow_and_update();
-                send(&mut w, &Down::Changed { generation }).await?;
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                send(&mut w, &Down::Changed { generation }, a).await?;
+                tokio::time::sleep(core::time::Duration::from_millis(50)).await;
             }
-            _ = aio::read(&mut r) => return Ok(()),
+            _ = frame_io::read(&mut r, a) => return Ok(()),
         }
     }
 }
 
 /// A `ui_listen` connection: kernel `repl`'s UI feed, a [`Down::Ui`] per event the app sends for one of its cells, until
 /// the kernel sends anything or goes, or a newer listener for `repl` replaces it (its queue's sender is dropped).
-async fn ui_listen(repl: String, mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<()> {
+async fn ui_listen(
+    repl: proto::Str, mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H,
+) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(crate::ui_feed::FEED_CAP);
     let id = FEEDS.lock().listen(&repl, FeedSink(tx));
     let out = async {
         loop {
             tokio::select! {
                 ev = rx.recv() => match ev {
-                    Some(crate::ui_feed::UiEv { cell, handler, value }) => send(&mut w, &Down::Ui { cell, handler, value }).await?,
+                    Some(crate::ui_feed::UiEv { cell, handler, value }) => send(&mut w, &Down::Ui { cell, handler, value }, a).await?,
                     None => return Ok::<(), anyhow::Error>(()),
                 },
-                _ = aio::read(&mut r) => return Ok(()),
+                _ = frame_io::read(&mut r, a) => return Ok(()),
             }
         }
     }
@@ -1214,30 +1339,32 @@ async fn ui_listen(repl: String, mut r: tokio::net::unix::OwnedReadHalf, mut w: 
     out
 }
 
-async fn attach(s: Arc<Session>, mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<()> {
+async fn attach(
+    s: Arc<Session>, mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H,
+) -> Result<()> {
     s.attached.fetch_add(1, Ordering::Relaxed);
-    let (snap, mut rx) = s.snapshot_and_subscribe();
+    let (snap, mut rx) = s.snapshot_and_subscribe()?;
     let exited = *s.exit.lock();
     let mut out = {
         let s = s.clone();
         tokio::spawn(async move {
-            aio::write(&mut w, T_DATA, &snap).await?;
+            frame_io::write(&mut w, T_DATA, &snap, a).await?;
             if let Some(code) = exited {
-                send(&mut w, &Down::Exit { code }).await?;
+                send(&mut w, &Down::Exit { code }, a).await?;
                 return Ok::<_, anyhow::Error>(());
             }
             loop {
                 match rx.recv().await {
-                    Ok(Ev::Data(b)) => aio::write(&mut w, T_DATA, &b).await?,
+                    Ok(Ev::Data(b)) => frame_io::write(&mut w, T_DATA, &b, a).await?,
                     Ok(Ev::Event(_)) => {}
                     Ok(Ev::Exit(code)) => {
-                        send(&mut w, &Down::Exit { code }).await?;
+                        send(&mut w, &Down::Exit { code }, a).await?;
                         return Ok(());
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let (snap, new_rx) = s.snapshot_and_subscribe();
+                        let (snap, new_rx) = s.snapshot_and_subscribe()?;
                         rx = new_rx;
-                        aio::write(&mut w, T_DATA, &snap).await?;
+                        frame_io::write(&mut w, T_DATA, &snap, a).await?;
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
@@ -1245,17 +1372,17 @@ async fn attach(s: Arc<Session>, mut r: tokio::net::unix::OwnedReadHalf, mut w: 
         })
     };
     let input = async {
-        while let Some((t, payload)) = aio::read(&mut r).await? {
+        while let Some((t, payload)) = frame_io::read(&mut r, a).await? {
             match t {
                 T_DATA => {
                     let s = s.clone();
                     blocking("keys to an attached session", move || s.write(&payload)).await?;
                 }
-                T_CBOR => match harness_proto::cbor::decode::<Up>(&payload) {
+                T_CBOR => match proto::decode::<Up>(&payload, a) {
                     Ok(Up::Resize { cols, rows }) => s.resize(cols, rows)?,
                     Ok(Up::Detach) => break,
-                    Ok(m) => anyhow::bail!("{m:?} on an attach stream (it takes keys, resize and detach)"),
-                    Err(e) => anyhow::bail!("a message on an attach stream that is not harness schema {}'s: {e}", harness_proto::SCHEMA),
+                    Ok(m) => anyhow::bail!("{} on an attach stream (it takes keys, resize and detach)", proto::describe(&m, a)),
+                    Err(e) => anyhow::bail!("on an attach stream: {e:#}"),
                 },
                 t => anyhow::bail!("a frame of type {t} on an attach stream (it takes keys and messages)"),
             }
@@ -1278,26 +1405,26 @@ async fn attach(s: Arc<Session>, mut r: tokio::net::unix::OwnedReadHalf, mut w: 
 /// is dropped, and attaches again for a fresh history.
 async fn attach_chat(
     s: Arc<Session>, c: Arc<chat::Chat>, events: bool, mut r: tokio::net::unix::OwnedReadHalf,
-    mut w: tokio::net::unix::OwnedWriteHalf,
+    mut w: tokio::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
     s.attached.fetch_add(1, Ordering::Relaxed);
     let (history, mut rx) = c.history_and_subscribe(&s.tx);
     let exited = *s.exit.lock();
     let sid = s.id;
     let mut out = tokio::spawn(async move {
-        send_history(&mut w, &history, events).await?;
+        send_history(&mut w, &history, events, a).await?;
         if let Some(code) = exited {
-            send(&mut w, &Down::Exit { code }).await?;
+            send(&mut w, &Down::Exit { code }, a).await?;
             if !events {
                 return Ok::<_, anyhow::Error>(());
             }
         }
         loop {
             match rx.recv().await {
-                Ok(Ev::Event(f)) => send_events(&mut w, &f, events).await?,
+                Ok(Ev::Event(f)) => send_events(&mut w, &f, events, a).await?,
                 Ok(Ev::Data(_)) => {}
                 Ok(Ev::Exit(code)) => {
-                    send(&mut w, &Down::Exit { code }).await?;
+                    send(&mut w, &Down::Exit { code }, a).await?;
                     if !events {
                         return Ok(());
                     }
@@ -1310,8 +1437,8 @@ async fn attach_chat(
         }
     });
     let input = async {
-        while let Some((t, payload)) = aio::read(&mut r).await? {
-            if t == T_CBOR && matches!(harness_proto::cbor::decode::<Up>(&payload), Ok(Up::Detach)) {
+        while let Some((t, payload)) = frame_io::read(&mut r, a).await? {
+            if t == T_CBOR && matches!(proto::decode::<Up>(&payload, a), Ok(Up::Detach)) {
                 break;
             }
         }
@@ -1326,31 +1453,32 @@ async fn attach_chat(
     res
 }
 
-/// Whole T_EVENT frames to a chat attach: as they are (`events`), or as their text in one T_DATA frame.
-async fn send_events(w: &mut tokio::net::unix::OwnedWriteHalf, frames: &[u8], events: bool) -> Result<()> {
+/// Whole T_EVENT frames to a chat attach: as they are (`events`), or as their text in one T_DATA frame (the events
+/// read and the frame made in `a`).
+async fn send_events(w: &mut tokio::net::unix::OwnedWriteHalf, frames: &[u8], events: bool, a: H) -> Result<()> {
     if events {
-        aio::write_frames(w, frames).await?;
+        frame_io::write_frames(w, frames).await?;
     } else {
-        let text = chat::text_of_frames([frames]).replace('\n', "\r\n");
+        let text = chat::text_of_frames([frames], a).replace('\n', "\r\n");
         if !text.is_empty() {
-            aio::write(w, T_DATA, text.as_bytes()).await?;
+            frame_io::write(w, T_DATA, text.as_bytes(), a).await?;
         }
     }
     Ok(())
 }
 
 /// A chat's history to an attach, about 256 KB of frames at a time.
-async fn send_history(w: &mut tokio::net::unix::OwnedWriteHalf, history: &[Arc<[u8]>], events: bool) -> Result<()> {
-    let mut buf = Vec::new();
+async fn send_history(w: &mut tokio::net::unix::OwnedWriteHalf, history: &[Arc<[u8]>], events: bool, a: H) -> Result<()> {
+    let mut buf = proto::Bytes::with_capacity_in(256 * 1024, a);
     for f in history {
         buf.extend_from_slice(f);
         if buf.len() >= 256 * 1024 {
-            send_events(w, &buf, events).await?;
+            send_events(w, &buf, events, a).await?;
             buf.clear();
         }
     }
     if !buf.is_empty() {
-        send_events(w, &buf, events).await?;
+        send_events(w, &buf, events, a).await?;
     }
     Ok(())
 }
@@ -1390,28 +1518,34 @@ mod tests {
     /// reply; with std's poisoning locks the second request panicked too and the connection closed.
     #[tokio::test]
     async fn a_panicking_request_fails_only_itself() {
-        let d = Arc::new(Daemon { sessions: Mutex::new(BTreeMap::new()), next: AtomicU64::new(1), last: Mutex::new(None) });
+        let d = Arc::new(Daemon {
+            heap: blaze_own::testing::heap(),
+            sessions: Mutex::new(BTreeMap::new()),
+            next: AtomicU64::new(1),
+            last: Mutex::new(None),
+        });
+        let a = blaze_own::testing::heap().shared();
         let list = || Up::Req(Req::List { all: false, chats: false });
         let open = |d: Arc<Daemon>| async move {
             let (client, server) = UnixStream::pair().expect("socket pair");
             tokio::spawn(guarded(d, server));
             let mut client = client;
-            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }).await.expect("hello");
-            assert!(matches!(recv(&mut client).await.expect("hello back"), Down::Hello { .. }));
+            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).await.expect("hello");
+            assert!(matches!(recv(&mut client, a).await.expect("hello back"), Down::Hello { .. }));
             client
         };
         let mut c = open(d.clone()).await;
         PANIC_NEXT.store(true, Ordering::SeqCst);
-        send(&mut c, &list()).await.expect("send");
-        match recv(&mut c).await.expect("an answer to the panicking request") {
+        send(&mut c, &list(), a).await.expect("send");
+        match recv(&mut c, a).await.expect("an answer to the panicking request") {
             Down::Error { error } => assert!(error.contains("panicked") && error.contains("planted panic"), "{error}"),
-            m => panic!("the planted panic was not reported: {m:?}"),
+            m => panic!("the planted panic was not reported: {}", proto::describe(&m, a)),
         }
-        send(&mut c, &list()).await.expect("send");
-        assert!(matches!(recv(&mut c).await.expect("the next request answered"), Down::Reply(Reply::Sessions { .. })));
+        send(&mut c, &list(), a).await.expect("send");
+        assert!(matches!(recv(&mut c, a).await.expect("the next request answered"), Down::Reply(Reply::Sessions { .. })));
         let mut c2 = open(d).await;
-        send(&mut c2, &list()).await.expect("send");
-        assert!(matches!(recv(&mut c2).await.expect("a new connection answered"), Down::Reply(Reply::Sessions { .. })));
+        send(&mut c2, &list(), a).await.expect("send");
+        assert!(matches!(recv(&mut c2, a).await.expect("a new connection answered"), Down::Reply(Reply::Sessions { .. })));
     }
 }
 

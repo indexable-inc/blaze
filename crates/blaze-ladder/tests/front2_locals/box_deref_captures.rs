@@ -1,6 +1,6 @@
 //! RFC 2229 disjoint field captures through `Box` dereferences (`&(*b).field`, `&mut (*b).field`,
 //! `&(*b)`), verified end-to-end across borrow checking (`ProjectWorld::check_borrows` with real
-//! `std::boxed::Box`) AND native codegen + execution (`run_with` on the new front end).
+//! `std::boxed::Box`) AND native codegen + execution (`run::run`).
 //!
 //! Covers:
 //! - Borrowck positive:
@@ -25,7 +25,7 @@
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::NewFront;
 use blaze_own::{AString, AVec};
 
 const BORROW_SOURCE: &str = r#"
@@ -331,7 +331,7 @@ fn run(body: &str) -> Result<u8, AString<'static>> {
         SourceFile { path: "src/prelude.rs", text: PRELUDE },
         SourceFile { path: "src/future.rs", text: FUTURE },
     ];
-    run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared())
         .map_err(|e| blaze_own::format_in!(alloc, "{e}"))
 }
 

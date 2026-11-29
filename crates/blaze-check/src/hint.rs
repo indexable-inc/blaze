@@ -1,9 +1,9 @@
 //! `std::hint`: `spin_loop` is a yield in a model, so a thread that spins waiting for another
 //! lets it run and the execution ends.
 
-use std::panic::Location;
+use core::panic::Location;
 
-pub use std::hint::{assert_unchecked, black_box, unreachable_unchecked};
+pub use core::hint::{assert_unchecked, black_box, unreachable_unchecked};
 
 use crate::rt;
 
@@ -11,6 +11,6 @@ use crate::rt;
 #[track_caller]
 pub fn spin_loop() {
     if rt::yield_now(Location::caller()).is_none() {
-        std::hint::spin_loop();
+        core::hint::spin_loop();
     }
 }

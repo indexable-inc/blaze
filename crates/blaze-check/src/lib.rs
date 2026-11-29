@@ -8,6 +8,18 @@
 //! module; outside a model they do what `std`'s do. A finding (a panic in any thread, a data race
 //! on an [`cell::UnsafeCell`], a deadlock, an execution that never ends) stops the model with
 //! the seed and the schedule, which `CHECK_REPLAY` runs again.
+//!
+//! Why this crate is on `std` (D170 exempts the model checker from C1). Three uses of `std`
+//! stay, and every other path names `core`: (1) the modelled subject: the shims' public types
+//! mirror `std::sync`, `std::thread` and `std::thread_local!` and hold, or re-export, `std`'s own
+//! (`Arc`, `Weak`, the lock results, `io::Result`, `thread::Result`, `Instant` in `lot`'s API),
+//! which outside a model do what `std`'s do; (2) the carrier: real OS threads, `std`'s locks and
+//! once cells under the shims, `catch_unwind` on a coroutine's stack, the thread-locals that hold
+//! the runtime, and the `CHECK_*` environment the [`Builder`] reads; (3) the bookkeeping's
+//! collections (`Vec`, `Box`, `String`, `Rc`, `VecDeque`, `BTreeMap`), because blaze-own,
+//! blaze-hash, blaze-spin and bstd all depend on this crate (under `cfg(blaze_check)`) so their
+//! own code can be model-checked, and depending back on any of them is a cycle. The root is not
+//! `#![no_std]`: with `extern crate std;` it would only trade the prelude for named `std` imports.
 
 #![deny(unsafe_code)]
 #![feature(allocator_ext)]

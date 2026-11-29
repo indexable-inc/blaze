@@ -147,7 +147,7 @@ fn kind_of(a: Act) -> &'static str {
 
 /// What a set of calls did, as a line's marks: each kind of step and how many, in the order they first happened.
 /// Waiting counts only when nothing else happened; calls that did nothing are one `cell`.
-fn tally<'c>(calls: impl IntoIterator<Item = &'c group::Call>) -> Vec<(&'static str, usize)> {
+fn tally<'c>(calls: impl IntoIterator<Item = &'c wire::Call>) -> Vec<(&'static str, usize)> {
     let acts: Vec<Act> = calls.into_iter().flat_map(|c| c.acts.iter().chain(&c.fails).copied()).collect();
     let only_waits = acts.iter().all(|a| *a == Act::Wait);
     let mut out: Vec<(&'static str, usize)> = Vec::new(); // alloc: a few kinds a line
@@ -163,19 +163,32 @@ fn tally<'c>(calls: impl IntoIterator<Item = &'c group::Call>) -> Vec<(&'static 
     out
 }
 
-thread_local! {
-    /// The step the live line last filled is on (the chat in front's turn): what a tucked-away window's item shows.
-    static LIVE_FACE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("think") };
+/// The step the live line last filled is on (the chat in front's turn): what a tucked-away window's item shows. A world
+/// singleton, `think` until a live line sets it (the app sets that first value at startup). The words are a
+/// [`ScriptString`](harness_native_flecs::ScriptString), as every component holding words (`PixelBlock::face`): a
+/// component's fields need a `Layout`, and `&str` has none.
+#[derive(Component, Clone, Default, Debug, PartialEq)]
+pub(in crate::app) struct LiveFace(pub harness_native_flecs::ScriptString);
+
+impl LiveFace {
+    /// The face before any turn's live line filled.
+    const FIRST: &'static str = "think";
+
+    /// The value the app sets at startup: [`Self::FIRST`].
+    pub(in crate::app) fn first() -> Self {
+        Self(Self::FIRST.into())
+    }
 }
 
-/// The step the turn in front is on, as its live line last showed it.
-pub(in crate::app) fn live_face() -> &'static str {
-    LIVE_FACE.with(std::cell::Cell::get)
+/// The tucked-away window's item (harness_native_render::block::item) of the step the turn in front is on, as its live
+/// line last showed it.
+pub(in crate::app) fn live_item(w: WorldRef<'_>) -> &'static str {
+    w.try_get::<&LiveFace>(|f| harness_native_render::block::item(f.0.as_str())).unwrap_or_else(|| harness_native_render::block::item(LiveFace::FIRST))
 }
 
 /// The kind of step `calls` are on now: the newest step of the newest call still running; `think` when none runs (the
 /// agent is between steps).
-fn now_kind<'c>(calls: impl DoubleEndedIterator<Item = &'c group::Call>) -> &'static str {
+fn now_kind<'c>(calls: impl DoubleEndedIterator<Item = &'c wire::Call>) -> &'static str {
     calls.rev().find(|c| c.running).and_then(|c| c.acts.last().copied()).map_or("think", kind_of)
 }
 
@@ -195,10 +208,11 @@ fn doing(d: &Detail) -> Option<String> {
 /// A turn's one line, all its steps folded under it (only its last answer shows beside it): what one of its `calls` is
 /// doing now while it runs (`live`), else what they did, named ("Edited chat.rs, ran cargo test"), failures marked;
 /// how long the turn took (`ms`) its tooltip.
-pub(super) fn turn_line(key: &str, calls: &[group::Call], t: &Transcript, ms: Option<u64>, live: bool, open: bool) -> Line {
+pub(super) fn turn_line(key: &str, calls: &[wire::Call], t: &Transcript, ms: Option<u64>, live: bool, open: bool) -> Line {
     let now = if live { calls.iter().rev().filter(|c| c.running).find_map(|c| t.details.get(&c.block).and_then(doing)) } else { None };
-    let names: Vec<(Act, String)> = calls.iter().flat_map(|c| c.names.iter().cloned()).collect();
-    let did = group::told_named(calls.iter().flat_map(|c| c.acts.iter().copied()), &names, calls.iter().flat_map(|c| c.fails.iter().copied()));
+    let names = calls.iter().flat_map(|c| c.names.iter().map(|(a, n)| (*a, n.as_str())));
+    let acts = calls.iter().flat_map(|c| c.acts.iter().copied());
+    let did = group::told_named(acts, names, calls.iter().flat_map(|c| c.fails.iter().copied()), t.allocator()).as_str().to_owned();
     let words = match now {
         Some(n) => n,
         None if live && did.is_empty() => "Working\u{2026}".to_owned(),
@@ -208,8 +222,8 @@ pub(super) fn turn_line(key: &str, calls: &[group::Call], t: &Transcript, ms: Op
     };
     let mut why: Vec<String> = Vec::new();
     for w in calls.iter().flat_map(|c| &c.why) {
-        if !why.contains(w) {
-            why.push(w.clone());
+        if !why.iter().any(|y| y == w.as_str()) {
+            why.push(w.as_str().to_owned());
         }
     }
     let tip = ms.map(|ms| format!("Worked {}", secs(ms))).unwrap_or_default();
@@ -217,21 +231,23 @@ pub(super) fn turn_line(key: &str, calls: &[group::Call], t: &Transcript, ms: Op
 }
 
 /// A lone cell's line: what it is doing now, else what it did ([`group::Call::summary`]).
-pub(super) fn call_line(key: &str, c: &group::Call, d: &Detail, open: bool) -> Line {
-    let words = doing(d).unwrap_or_else(|| c.summary());
+pub(super) fn call_line(key: &str, c: &wire::Call, d: &Detail, open: bool) -> Line {
+    let words = doing(d).unwrap_or_else(|| c.summary(*c.block.allocator()).as_str().to_owned());
     let tip = if d.status == "running" { String::new() } else { took(d.ms) };
-    Line { key: key.to_owned(), tally: tally([c]), live: c.running.then(|| now_kind([c].into_iter())), words, why: c.why.join("\n"), tip, open }
+    let why = c.why.iter().map(|w| w.as_str()).collect::<Vec<_>>().join("\n");
+    Line { key: key.to_owned(), tally: tally([c]), live: c.running.then(|| now_kind([c].into_iter())), words, why, tip, open }
 }
 
 /// A run's line: what its running call is doing now, else what its calls did ([`group::Run::summary`]), how long they
 /// took together.
-pub(super) fn run_line(key: &str, run: &group::Run, t: &Transcript, open: bool) -> Line {
+pub(super) fn run_line(key: &str, run: &wire::Run, t: &Transcript, open: bool) -> Line {
     let details = || run.calls.iter().filter_map(|(_, c)| t.details.get(&c.block));
     let now = run.running().then(|| details().filter_map(doing).last()).flatten();
-    let words = now.unwrap_or_else(|| run.summary());
+    let words = now.unwrap_or_else(|| run.summary(t.allocator()).as_str().to_owned());
     let ms: Vec<u64> = details().filter_map(|d| d.ms).collect();
     let tip = if run.running() || ms.is_empty() { String::new() } else { took(Some(ms.iter().sum())) };
-    Line { key: key.to_owned(), tally: tally(run.calls.iter().map(|(_, c)| c)), live: run.running().then(|| now_kind(run.calls.iter().map(|(_, c)| c))), words, why: run.why().join("\n"), tip, open }
+    let why = run.why(t.allocator()).join("\n");
+    Line { key: key.to_owned(), tally: tally(run.calls.iter().map(|(_, c)| c)), live: run.running().then(|| now_kind(run.calls.iter().map(|(_, c)| c))), words, why, tip, open }
 }
 
 /// What a failed step could not do, from its words while it ran ("Searching Google for x" → "Couldn't search Google
@@ -293,13 +309,14 @@ pub(super) fn outs(block: &str, d: &Detail, fold: &HashMap<String, bool>, out: &
     }
     if d.status == "error" {
         // A failure a step said already is not said again.
-        let why = group::plain(d.value["message"].as_str().unwrap_or(""));
-        let said = d.effects.iter().any(|e| e.status == "error" && group::plain(&e.detail) == why);
+        let al = *d.cell.allocator();
+        let why = plain(field(&d.value, "message"), al);
+        let said = d.effects.iter().any(|e| e.status == "error" && plain(&e.detail, al) == why);
         if !why.is_empty() && !said {
             out.push(Row::Out(Out::Fail(why)));
         }
     } else {
-        value_outs(&format!("{block}#v"), &d.value, fold, out);
+        value_outs(&format!("{block}#v"), &d.value, *d.cell.allocator(), fold, out);
     }
     if !d.logs.trim().is_empty() {
         out.push(Row::Out(Out::Code(head_lines(&d.logs, OUTPUT_LINES))));
@@ -308,12 +325,20 @@ pub(super) fn outs(block: &str, d: &Detail, fold: &HashMap<String, bool>, out: &
 
 /// The harness browser view a step's shown value names as open for the person (`{t: "browser", view, pane: true}`,
 /// cdp.ts `Page.kept`): the one a press shows in the browser pane.
-pub(super) fn pane_view(v: &Value) -> Option<u64> {
-    genui::browser_view_id(&v["view"]).filter(|_| v["t"] == "browser" && v["pane"] == true)
+pub(super) fn pane_view(v: &wire::Value) -> Option<u64> {
+    if field(v, "t") != "browser" || v.get("pane").and_then(wire::Value::as_bool) != Some(true) {
+        return None;
+    }
+    // As genui's `Browser` reads a view: a positive number, or one in digits.
+    let n = match v.get("view")? {
+        wire::Value::Text(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        n => n.as_u64()?,
+    };
+    (n > 0).then_some(n)
 }
 
 /// One step's rows: its head (a page's host, a file's chip, or its words), then its output.
-fn effect_outs(key: &str, e: &model::chat::Effect, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
+fn effect_outs(key: &str, e: &wire::Effect, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
     let kind = kind_of(Act::of_effect(&e.kind));
     let mut tip = [step_detail(&e.detail), e.ms.map(secs).unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
     if e.status == "running" {
@@ -321,8 +346,8 @@ fn effect_outs(key: &str, e: &model::chat::Effect, fold: &HashMap<String, bool>,
         return;
     }
     if e.status == "error" {
-        let why = group::plain(&e.detail);
-        tip.retain(|t| *t != e.detail);
+        let why = plain(&e.detail, *e.detail.allocator());
+        tip.retain(|t| t.as_str() != e.detail.as_str());
         out.push(Row::Out(Out::Head { kind, words: tried(&e.doing, &e.done), why, tip: tip.join(" \u{00B7} ") }));
         return;
     }
@@ -333,23 +358,23 @@ fn effect_outs(key: &str, e: &model::chat::Effect, fold: &HashMap<String, bool>,
         "wait" => {}
         // A fetched page is its host and path; its body is the agent's to read, not the person's.
         "net" if e.target.starts_with("http://") || e.target.starts_with("https://") => {
-            out.push(Row::Out(Out::Page { verb: verb(), url: e.target.clone(), tip, view: pane_view(&e.value) }));
+            out.push(Row::Out(Out::Page { verb: verb(), url: e.target.as_str().to_owned(), tip, view: pane_view(&e.value) }));
             return;
         }
         "read" | "write" | "delete" if is_path(&e.target) && empty_value(&e.value) => {
-            out.push(Row::Out(Out::File { verb: verb(), path: e.target.clone(), tip }));
+            out.push(Row::Out(Out::File { verb: verb(), path: e.target.as_str().to_owned(), tip }));
         }
-        _ => out.push(Row::Out(Out::Head { kind, words: e.done.clone(), why: String::new(), tip })),
+        _ => out.push(Row::Out(Out::Head { kind, words: e.done.as_str().to_owned(), why: String::new(), tip })),
     }
     // A command's output is the terminal's: the code face.
-    if e.kind == "exec" && e.value["t"] == "text" {
-        let s = e.value["v"].as_str().unwrap_or("");
+    if e.kind == "exec" && field(&e.value, "t") == "text" {
+        let s = field(&e.value, "v");
         if !s.trim().is_empty() {
             out.push(Row::Out(Out::Code(head_lines(s, OUTPUT_LINES))));
         }
         return;
     }
-    value_outs(key, &e.value, fold, out);
+    value_outs(key, &e.value, *e.kind.allocator(), fold, out);
 }
 
 /// A step's detail as its tooltip says it: a command that exited 0 says nothing more.
@@ -359,10 +384,12 @@ fn step_detail(d: &str) -> String {
 
 /// The rows a shown value (mcp/src/shown.ts) is drawn as, by its kind: search results as links, words as words, an
 /// error as its sentence, anything else as one line of it that opens (by `key`) to its table.
-fn value_outs(key: &str, v: &Arc<Value>, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
+fn value_outs(key: &str, v: &wire::Value, al: wire::Al, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
     if empty_value(v) {
         return;
     }
+    // Opened only: the rows below and the grid read serde_json (see [`json_of`]).
+    let v = &json_of(v);
     if v["kind"] == "search" {
         out.extend(results(v).into_iter().map(|(query, items, more)| Row::Out(Out::Results { query, items: Rc::new(items), more })));
         return;
@@ -374,7 +401,7 @@ fn value_outs(key: &str, v: &Arc<Value>, fold: &HashMap<String, bool>, out: &mut
             out.push(Row::Out(if s.lines().count() > 1 { Out::Code(head_lines(s, OUTPUT_LINES)) } else { Out::Text(s.to_owned()) }));
         }
         "scalar" => out.push(Row::Out(Out::Text(cell_text(&v["v"])))),
-        "error" => out.push(Row::Out(Out::Fail(group::plain(v["message"].as_str().unwrap_or(""))))),
+        "error" => out.push(Row::Out(Out::Fail(plain(v["message"].as_str().unwrap_or(""), al)))),
         "table" | "record" | "list" => {
             let open = fold.get(key).copied().unwrap_or(false);
             out.push(Row::Out(Out::Value { key: key.to_owned(), preview: preview(v), open }));
@@ -454,7 +481,7 @@ fn results(v: &Value) -> Vec<(String, Vec<view::table::Result>, usize)> {
 }
 
 /// A step's kind, as `hn.StepKind` names its glyph (the composer's activity cards list steps by it too).
-pub(super) fn effect_kind(e: &model::chat::Effect) -> &'static str {
+pub(super) fn effect_kind(e: &wire::Effect) -> &'static str {
     kind_of(Act::of_effect(&e.kind))
 }
 
@@ -505,7 +532,10 @@ pub(super) fn fill_line(row: View<'_>, l: &Line) {
         }
         // The step it is on, to the ear (src/audio.rs: a new one plays its cue), and for a tucked-away window's item.
         crate::audio::step(kind);
-        LIVE_FACE.with(|f| f.set(kind));
+        let w = e.world();
+        if w.try_get::<&LiveFace>(|f| f.0.as_str() == kind) != Some(true) {
+            w.set(LiveFace(kind.into()));
+        }
     }
     let tally: &[(&'static str, usize)] = if l.live.is_some() { &[] } else { &l.tally };
     if let Some(items) = h.part("items") {

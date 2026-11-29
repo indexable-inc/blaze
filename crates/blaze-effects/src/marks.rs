@@ -1,0 +1,286 @@
+//! What an item's `blaze::` effect attributes declare (effect-check.md, "Rows and marks"), read
+//! one attribute at a time while its head is lowered, and the two bytes the head record keeps.
+//!
+//! - `#[blaze::expect(w, ..)]` is exact: [`Declared::Exact`] of the listed words
+//!   (`expect()` is the empty row).
+//! - `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]` and `#[blaze::nonblocking]` are
+//!   bounds, intersected: [`Declared::Bound`] ([`Declared::from_marks`]).
+//! - Anything else of that shape is a [`MarkError`], kept on the head and refused by the check
+//!   with the item's name: never read as "unmarked" (rule 3).
+//!
+//! The same reader serves a type parameter's `#[blaze::pure] F` / `#[blaze::expect(..)] F`
+//! once the lowered form keeps a parameter's attributes (effect-check.md, "Not built").
+#![blaze::sans_io]
+
+use core::fmt;
+
+use blaze_ty::effect_ty::EffectSet;
+
+use crate::check::Declared;
+
+/// An effect attribute the reader could not take.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MarkError {
+    /// `#[blaze::expect]` or `#[blaze::expect = ..]`: the row is a parenthesized list.
+    ExpectNeedsList,
+    /// A word in `expect(..)` that is none of `panic`, `alloc`, `block`, `diverge`, `state`
+    /// (`pure` is a bound, not a word: write `#[blaze::pure]`).
+    UnknownWord,
+    /// A word listed twice in one `expect(..)`.
+    RepeatedWord,
+    /// Two `expect(..)` on one item.
+    ExpectTwice,
+    /// `#[blaze::pure(..)]` (or `noalloc`, `nopanic`, `nonblocking` with arguments or a value):
+    /// a bound mark is a bare path.
+    MarkWithArgs,
+    /// `expect(..)` and a bound on one item: the exact row already says everything the bound
+    /// does, or contradicts it.
+    ExactWithBound,
+}
+
+impl MarkError {
+    const ALL: [MarkError; 6] = [
+        MarkError::ExpectNeedsList,
+        MarkError::UnknownWord,
+        MarkError::RepeatedWord,
+        MarkError::ExpectTwice,
+        MarkError::MarkWithArgs,
+        MarkError::ExactWithBound,
+    ];
+
+    /// Its byte in the head record (`1..=6`).
+    pub const fn code(self) -> u8 {
+        match self {
+            MarkError::ExpectNeedsList => 1,
+            MarkError::UnknownWord => 2,
+            MarkError::RepeatedWord => 3,
+            MarkError::ExpectTwice => 4,
+            MarkError::MarkWithArgs => 5,
+            MarkError::ExactWithBound => 6,
+        }
+    }
+
+    fn of_code(code: u8) -> Option<MarkError> {
+        MarkError::ALL.iter().copied().find(|e| e.code() == code)
+    }
+}
+
+impl fmt::Display for MarkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            MarkError::ExpectNeedsList => "`#[blaze::expect]` takes a parenthesized list of effect words: `#[blaze::expect(alloc, panic)]`",
+            MarkError::UnknownWord => "`#[blaze::expect(..)]` names a word that is none of `panic`, `alloc`, `block`, `diverge`, `state`",
+            MarkError::RepeatedWord => "`#[blaze::expect(..)]` lists one word twice",
+            MarkError::ExpectTwice => "two `#[blaze::expect(..)]` on one item",
+            MarkError::MarkWithArgs => "`#[blaze::pure]`, `noalloc`, `nopanic` and `nonblocking` take no arguments",
+            MarkError::ExactWithBound => "`#[blaze::expect(..)]` beside `pure`, `noalloc`, `nopanic` or `nonblocking`: the exact row says it all; keep one",
+        })
+    }
+}
+
+/// What an item declares of its effects, as its head keeps it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ItemRow {
+    /// No effect attribute: the check asks nothing of it.
+    Unmarked,
+    Declared(Declared),
+    /// An attribute written wrong: the check refuses the item by name.
+    Malformed(MarkError),
+}
+
+impl ItemRow {
+    /// The head record's two bytes: a tag (`0` unmarked, `1` exact, `2` bound, `3` malformed)
+    /// and the row's bits or the error's code.
+    pub const fn to_bytes(self) -> [u8; 2] {
+        match self {
+            ItemRow::Unmarked => [0, 0],
+            ItemRow::Declared(Declared::Exact(row)) => [1, row.bits()],
+            ItemRow::Declared(Declared::Bound(row)) => [2, row.bits()],
+            ItemRow::Malformed(e) => [3, e.code()],
+        }
+    }
+
+    /// The inverse of [`ItemRow::to_bytes`]; `None` for two bytes it never writes.
+    pub fn from_bytes(bytes: [u8; 2]) -> Option<ItemRow> {
+        let [tag, value] = bytes;
+        let row = || (EffectSet::from_bits(value).bits() == value).then_some(EffectSet::from_bits(value));
+        match tag {
+            0 if value == 0 => Some(ItemRow::Unmarked),
+            1 => row().map(|r| ItemRow::Declared(Declared::Exact(r))),
+            2 => row().map(|r| ItemRow::Declared(Declared::Bound(r))),
+            3 => MarkError::of_code(value).map(ItemRow::Malformed),
+            _ => None,
+        }
+    }
+}
+
+/// How an attribute's arguments were written, as the lowered form tells it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Args<'t> {
+    /// `#[blaze::x]`.
+    None,
+    /// `#[blaze::x(tokens)]`: the text inside and including the parentheses.
+    Tokens(&'t str),
+    /// `#[blaze::x = ..]` or another form.
+    Other,
+}
+
+/// The effect attributes of one item, read in written order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MarksReader {
+    pure: bool,
+    noalloc: bool,
+    nopanic: bool,
+    nonblocking: bool,
+    exact: Option<EffectSet>,
+    error: Option<MarkError>,
+}
+
+impl Default for MarksReader {
+    fn default() -> Self {
+        MarksReader::new()
+    }
+}
+
+impl MarksReader {
+    pub const fn new() -> MarksReader {
+        MarksReader { pure: false, noalloc: false, nopanic: false, nonblocking: false, exact: None, error: None }
+    }
+
+    /// Reads one attribute whose path is `path` as written (`blaze::pure`, spaces around `::`
+    /// allowed). Whether it was an effect mark (a path that is not one is left to its own
+    /// reader, and changes nothing here).
+    pub fn read(&mut self, path: &str, args: Args<'_>) -> bool {
+        let Some(name) = blaze_name(path) else { return false };
+        let flag = match name {
+            "pure" => &mut self.pure,
+            "noalloc" => &mut self.noalloc,
+            "nopanic" => &mut self.nopanic,
+            "nonblocking" => &mut self.nonblocking,
+            "expect" => {
+                let row = match args {
+                    Args::Tokens(text) => expect_list(text),
+                    Args::None | Args::Other => Err(MarkError::ExpectNeedsList),
+                };
+                match (row, self.exact) {
+                    (Err(e), _) => self.fail(e),
+                    (Ok(_), Some(_)) => self.fail(MarkError::ExpectTwice),
+                    (Ok(r), None) => self.exact = Some(r),
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        // A bound mark written twice is the same bound: intersection is idempotent.
+        *flag = true;
+        if !matches!(args, Args::None) {
+            self.fail(MarkError::MarkWithArgs);
+        }
+        true
+    }
+
+    fn fail(&mut self, e: MarkError) {
+        // The first error is the one named.
+        self.error.get_or_insert(e);
+    }
+
+    /// What the attributes read declare.
+    pub fn finish(self) -> ItemRow {
+        if let Some(e) = self.error {
+            return ItemRow::Malformed(e);
+        }
+        let bound = Declared::from_marks(self.pure, self.noalloc, self.nopanic, self.nonblocking);
+        match (self.exact, bound) {
+            (Some(_), Some(_)) => ItemRow::Malformed(MarkError::ExactWithBound),
+            (Some(row), None) => ItemRow::Declared(Declared::Exact(row)),
+            (None, Some(b)) => ItemRow::Declared(b),
+            (None, None) => ItemRow::Unmarked,
+        }
+    }
+}
+
+/// The segment after `blaze::` of an attribute path as written, `None` for any other path.
+fn blaze_name(path: &str) -> Option<&str> {
+    let (tool, rest) = path.split_once("::")?;
+    (tool.trim() == "blaze").then(|| rest.trim())
+}
+
+/// `(w, w, ..)`, a trailing comma allowed, to its row.
+fn expect_list(text: &str) -> Result<EffectSet, MarkError> {
+    let inner = text.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')).ok_or(MarkError::ExpectNeedsList)?;
+    let mut row = EffectSet::PURE;
+    let mut words = inner.split(',').map(str::trim).peekable();
+    while let Some(word) = words.next() {
+        if word.is_empty() {
+            // `expect()` and one trailing comma; an empty word between two commas is not a word.
+            if words.peek().is_none() {
+                break;
+            }
+            return Err(MarkError::UnknownWord);
+        }
+        let one = EffectSet::from_word(word).ok_or(MarkError::UnknownWord)?;
+        if row.contains(one) {
+            return Err(MarkError::RepeatedWord);
+        }
+        row = row.union(one);
+    }
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_of(attrs: &[(&str, Args<'_>)]) -> ItemRow {
+        let mut r = MarksReader::new();
+        for &(path, args) in attrs {
+            r.read(path, args);
+        }
+        r.finish()
+    }
+
+    /// Each form to its row; each row survives the head record's two bytes. Flipped by
+    /// `Declared::from_marks`'s `PURE_BOUND` start (the `pure` row) and by `expect_list`'s
+    /// `union` (the exact row).
+    #[test]
+    fn each_form_reads_to_its_row_and_round_trips() {
+        let pure = row_of(&[("blaze::pure", Args::None)]);
+        assert_eq!(pure, ItemRow::Declared(Declared::Bound(EffectSet::PURE_BOUND)));
+        let exact = row_of(&[("blaze :: expect", Args::Tokens("(alloc, panic,)"))]);
+        assert_eq!(exact, ItemRow::Declared(Declared::Exact(EffectSet::ALLOC.union(EffectSet::PANIC))));
+        let empty = row_of(&[("blaze::expect", Args::Tokens("()"))]);
+        assert_eq!(empty, ItemRow::Declared(Declared::Exact(EffectSet::PURE)));
+        // Bounds intersect: `pure` and `noalloc` leave `panic, diverge`.
+        let both = row_of(&[("blaze::pure", Args::None), ("blaze::noalloc", Args::None)]);
+        assert_eq!(both, ItemRow::Declared(Declared::Bound(EffectSet::PANIC.union(EffectSet::DIVERGE))));
+        // Another tool's or a plain attribute is not read.
+        assert_eq!(row_of(&[("inline", Args::None), ("clippy::pure", Args::None)]), ItemRow::Unmarked);
+        for row in [ItemRow::Unmarked, pure, exact, empty, both, ItemRow::Malformed(MarkError::ExactWithBound)] {
+            assert_eq!(ItemRow::from_bytes(row.to_bytes()), Some(row));
+        }
+        // Bytes no row writes are refused, never read as unmarked.
+        assert_eq!(ItemRow::from_bytes([0, 1]), None);
+        assert_eq!(ItemRow::from_bytes([1, 0b10_0000]), None);
+        assert_eq!(ItemRow::from_bytes([3, 0]), None);
+        assert_eq!(ItemRow::from_bytes([4, 0]), None);
+    }
+
+    /// Each wrong form is its own error, the first one named.
+    #[test]
+    fn wrong_forms_are_errors_not_unmarked() {
+        let cases: [(&[(&str, Args<'_>)], MarkError); 7] = [
+            (&[("blaze::expect", Args::None)], MarkError::ExpectNeedsList),
+            (&[("blaze::expect", Args::Other)], MarkError::ExpectNeedsList),
+            (&[("blaze::expect", Args::Tokens("(mutate)"))], MarkError::UnknownWord),
+            (&[("blaze::expect", Args::Tokens("(pure)"))], MarkError::UnknownWord),
+            (&[("blaze::expect", Args::Tokens("(alloc, alloc)"))], MarkError::RepeatedWord),
+            (&[("blaze::pure", Args::Tokens("(x)"))], MarkError::MarkWithArgs),
+            (&[("blaze::expect", Args::Tokens("(alloc)")), ("blaze::pure", Args::None)], MarkError::ExactWithBound),
+        ];
+        for (attrs, want) in cases {
+            assert_eq!(row_of(attrs), ItemRow::Malformed(want), "{attrs:?}");
+        }
+        let twice = row_of(&[("blaze::expect", Args::Tokens("()")), ("blaze::expect", Args::Tokens("(panic)"))]);
+        assert_eq!(twice, ItemRow::Malformed(MarkError::ExpectTwice));
+    }
+}

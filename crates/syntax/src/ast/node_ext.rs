@@ -3,7 +3,7 @@
 //!
 //! These methods should only do simple, shallow tasks related to the syntax of the node itself.
 
-use std::{fmt, iter::successors};
+use core::{fmt, iter::successors};
 
 use parser::SyntaxKind;
 use syntax_tree::TextSize;
@@ -14,7 +14,6 @@ use crate::{
         self, AnyComment, AstNode, AstToken, CommentShape, HasAttrs, HasGenericArgs,
         HasGenericParams, HasName, HasTypeBounds, SyntaxNode, support,
     },
-    syntax_editor::SyntaxEditor,
 };
 
 use super::{GenericParam, RangeItem, RangeOp};
@@ -490,51 +489,6 @@ impl ast::UseTreeList {
             .children_with_tokens()
             .filter_map(|it| it.into_token().filter(|it| it.kind() == T![,]))
     }
-
-    /// Remove the unnecessary braces in current `UseTreeList`
-    pub fn remove_unnecessary_braces(mut self, editor: &SyntaxEditor) {
-        // Returns true iff there is a single subtree and it is not the self keyword. The braces in
-        // `use x::{self};` are necessary and so we should not remove them.
-        let has_single_subtree_that_is_not_self = |u: &ast::UseTreeList| {
-            let mut use_trees =
-                u.use_trees().filter(|use_tree| !editor.deleted(use_tree.syntax()));
-            if let (Some(single_subtree), None) = (use_trees.next(), use_trees.next()) {
-                // We have a single subtree, check whether it is self.
-
-                let is_self = single_subtree.path().as_ref().is_some_and(|path| {
-                    path.segment().and_then(|seg| seg.self_token()).is_some()
-                        && path.qualifier().is_none()
-                });
-
-                !is_self
-            } else {
-                // Not a single subtree
-                false
-            }
-        };
-
-        let remove_brace_in_use_tree_list = |u: &ast::UseTreeList| {
-            if has_single_subtree_that_is_not_self(u) {
-                if let Some(a) = u.l_curly_token() {
-                    editor.delete(a)
-                }
-                if let Some(a) = u.r_curly_token() {
-                    editor.delete(a)
-                }
-                u.comma().for_each(|u| editor.delete(u));
-            }
-        };
-
-        // take `use crate::{{{{A}}}}` for example
-        // the below remove the innermost {}, got `use crate::{{{A}}}`
-        remove_brace_in_use_tree_list(&self);
-
-        // the below remove other unnecessary {}, got `use crate::A`
-        while let Some(parent_use_tree_list) = self.parent_use_tree().parent_use_tree_list() {
-            remove_brace_in_use_tree_list(&parent_use_tree_list);
-            self = parent_use_tree_list;
-        }
-    }
 }
 
 impl ast::Impl {
@@ -856,7 +810,7 @@ pub struct SlicePatComponents {
 impl ast::SlicePat {
     pub fn components(&self) -> SlicePatComponents {
         let mut args = self.pats().peekable();
-        let prefix = std::iter::from_fn(|| {
+        let prefix = core::iter::from_fn(|| {
             args.next_if(|p| match p {
                 ast::Pat::RestPat(_) => false,
                 ast::Pat::IdentPat(bp) => !matches!(bp.pat(), Some(ast::Pat::RestPat(_))),
@@ -1147,7 +1101,7 @@ impl ast::ArgList {
         let mut after_arg = false;
         self.syntax().children_with_tokens().filter_map(move |it| {
             if into_comma(it.clone()).is_some() {
-                if std::mem::take(&mut after_arg) { None } else { Some(None) }
+                if core::mem::take(&mut after_arg) { None } else { Some(None) }
             } else {
                 Some(ast::Expr::cast(it.into_node()?).inspect(|_| after_arg = true))
             }

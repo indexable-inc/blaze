@@ -580,7 +580,7 @@ fn each_planted_bug_is_caught() {
 #[test]
 fn a_name_resolves_from_the_test_s_table_and_one_not_there_is_named() {
     let mut sim = Sim::new(3, Faults::default());
-    let (a, b): (std::net::IpAddr, std::net::IpAddr) =
+    let (a, b): (core::net::IpAddr, core::net::IpAddr) =
         ("10.0.0.2".parse().unwrap(), "::1".parse().unwrap());
     sim.name("cache.example", &[a, b]);
     let mut effects = vec![

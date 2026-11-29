@@ -35,8 +35,9 @@ blaze-blake3.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # `examples/gen_table.rs`: the files it writes, through bstd's effect layer.
 blaze-std.workspace = true
-# The reference evaluator every emitted function is compared with.
-blaze-lir = { workspace = true, features = ["eval"] }
+# The reference evaluator every emitted function is compared with, and the one generator of
+# the random functions (`random::flat` with `random::BASELINE`).
+blaze-lir = { workspace = true, features = ["eval", "random"] }
 # `check`: random LIR functions run as machine code and in the evaluator.
 blaze-sim.workspace = true
 # `Executable`: emitted code made executable in the test process and called.

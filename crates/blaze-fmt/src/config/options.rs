@@ -3,15 +3,12 @@
 #![allow(unused_imports)]
 
 use std::collections::{HashSet, hash_set};
-use std::fmt;
+use core::fmt;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
+use core::str::FromStr;
 
 use crate::config::config_type_macro::config_type;
 use stdx::iter::IterExt;
-use serde::de::{SeqAccess, Visitor};
-use serde::ser::SerializeSeq;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::Config;
 use crate::config::file_lines::FileLines;
@@ -275,7 +272,7 @@ pub enum Verbosity {
 }
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WidthHeuristics {
     // Maximum width of the args of a function call before falling back
     // to vertical formatting.
@@ -359,7 +356,7 @@ impl WidthHeuristics {
     }
 }
 
-impl ::std::str::FromStr for WidthHeuristics {
+impl ::core::str::FromStr for WidthHeuristics {
     type Err = &'static str;
 
     fn from_str(_: &str) -> Result<Self, Self::Err> {
@@ -394,50 +391,6 @@ impl fmt::Display for IgnoreList {
                     path.to_string_lossy()
                 )))
         )
-    }
-}
-
-impl Serialize for IgnoreList {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut seq = serializer.serialize_seq(Some(self.path_set.len()))?;
-        for e in &self.path_set {
-            seq.serialize_element(e)?;
-        }
-        seq.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for IgnoreList {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct HashSetVisitor;
-        impl<'v> Visitor<'v> for HashSetVisitor {
-            type Value = HashSet<PathBuf>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a sequence of path")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'v>,
-            {
-                let mut path_set = HashSet::new();
-                while let Some(elem) = seq.next_element()? {
-                    path_set.insert(elem);
-                }
-                Ok(path_set)
-            }
-        }
-        Ok(IgnoreList {
-            path_set: deserializer.deserialize_seq(HashSetVisitor)?,
-            rustfmt_toml_path: PathBuf::new(),
-        })
     }
 }
 
@@ -540,7 +493,7 @@ impl From<Edition> for StyleEdition {
 }
 
 impl PartialOrd for Edition {
-    fn partial_cmp(&self, other: &Edition) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Edition) -> Option<core::cmp::Ordering> {
         crate::span::edition::Edition::partial_cmp(&(*self).into(), &(*other).into())
     }
 }
@@ -602,13 +555,13 @@ impl From<StyleEdition> for crate::span::edition::Edition {
 }
 
 impl PartialOrd for StyleEdition {
-    fn partial_cmp(&self, other: &StyleEdition) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &StyleEdition) -> Option<core::cmp::Ordering> {
         // FIXME(ytmimi): Update `StyleEdition::Edition2027` logic when
         // `crate::span::edition::Edition::Edition2027` becomes available in the compiler
         match (self, other) {
-            (Self::Edition2027, Self::Edition2027) => Some(std::cmp::Ordering::Equal),
-            (_, Self::Edition2027) => Some(std::cmp::Ordering::Less),
-            (Self::Edition2027, _) => Some(std::cmp::Ordering::Greater),
+            (Self::Edition2027, Self::Edition2027) => Some(core::cmp::Ordering::Equal),
+            (_, Self::Edition2027) => Some(core::cmp::Ordering::Less),
+            (Self::Edition2027, _) => Some(core::cmp::Ordering::Greater),
             (Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024, _) => {
                 crate::span::edition::Edition::partial_cmp(&(*self).into(), &(*other).into())
             }

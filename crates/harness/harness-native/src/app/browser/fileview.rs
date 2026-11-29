@@ -9,7 +9,7 @@
 //! A folder, a binary file, a web page's own formats (html, svg, pdf, a picture) or a file too large to read whole stay
 //! what the pane showed before: the file itself.
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
-use std::fmt::Write as _;
+use core::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// The most of a file a page is made of.
@@ -37,7 +37,7 @@ pub fn page(path: &str, line: Option<u32>) -> Option<PathBuf> {
     let dir = crate::link::home().join("view");
     std::fs::create_dir_all(&dir).ok()?;
     // One page a source path: its name the path's hash, so opening the same file again replaces its page.
-    use std::hash::{Hash, Hasher};
+    use core::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
     let out = dir.join(format!("{:016x}.html", h.finish()));

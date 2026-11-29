@@ -76,7 +76,7 @@ fn check_ask(text: &'static str) -> String {
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["ask"] }, alloc.clone())
         .unwrap_or_else(|e| panic!("`ask`: {e}"));
     let k = found.whole(1).unwrap_or_else(|| panic!("`ask` not named")).key;

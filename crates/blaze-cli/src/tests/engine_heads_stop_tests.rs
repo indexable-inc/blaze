@@ -53,7 +53,8 @@ fn a_planted_stop_stops_heads_after_exactly_that_many_tasks() {
     // CONTROL: unplanted, the same check answers, and the Heads row is whole.
     let control = Io::simulated(SimWorld::new(13, Limits::USUAL));
     six_heads(&control);
-    assert!(checked(&control, Asking::NONE).is_ok(), "the unplanted check answers");
+    // The unplanted check answers.
+    bstd::test::expect_ok(checked(&control, Asking::NONE));
     assert_eq!(on_stderr(&control, "stopped at "), 0);
     with_profile(&control, |text| {
         let (done, started, known) = counts(text, Stage::Heads);
@@ -68,6 +69,7 @@ fn a_status_asked_in_heads_counts_the_head_tasks() {
     let io = Io::simulated(SimWorld::new(17, Limits::USUAL));
     six_heads(&io);
     let plant = Plant::StatusAfter { stage: Stage::Heads, done: 1, by: By::User1 };
-    assert!(checked(&io, Asking { requests: None, every: None, plant }).is_ok(), "a status changes nothing: the check answers");
+    // A status changes nothing: the check answers.
+    bstd::test::expect_ok(checked(&io, Asking { requests: None, every: None, plant }));
     assert_eq!(on_stderr(&io, "(asked by SIGUSR1)"), 1, "the status written once");
 }

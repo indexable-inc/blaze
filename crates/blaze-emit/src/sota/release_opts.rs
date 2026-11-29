@@ -154,6 +154,12 @@ pub(crate) fn detect_tail_calls<'a>(
         if Conv::from_byte(call_sig.conv) != Some(Conv::C) {
             continue;
         }
+        // A C-variadic call is never made a tail call: its `...` values may sit in the
+        // caller's outgoing area, which the tail call tears down (the explicit form is refused
+        // the same way: isel.rs `SigSite::TailCall`, pass.rs `tail_call`).
+        if call_sig.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
+            continue;
+        }
         if call_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value)) || has_stacked(call_sig) {
             continue;
         }

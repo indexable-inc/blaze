@@ -51,6 +51,8 @@ pub enum ExportError {
     /// An [`crate::InitStatic`]'s datum cannot form an initializer table entry (zeroed, empty, or
     /// not an 8-byte multiple).
     InitBadDatum { symbol: Symbol, why: &'static str },
+    /// `ProgramIn::bootstrap_init` is not among the program's functions.
+    BootstrapInitNotPlaced { symbol: Symbol },
     /// An address relocation (`Page21`, `PageOff12`) names a thread-local: a thread-local is
     /// reached through its index word (`GotPage21`/`GotPageOff12`) or relro `Abs64`.
     TlsAddress { from: Symbol, at: u32 },
@@ -173,6 +175,9 @@ impl fmt::Display for ExportError {
             }
             ExportError::InitBadDatum { symbol, why } => {
                 write!(f, "export: initializer static {symbol} is invalid: {why}")
+            }
+            ExportError::BootstrapInitNotPlaced { symbol } => {
+                write!(f, "export: the bootstrap initializer {symbol} is not among the program's functions")
             }
             ExportError::TlsAddress { from, at } => write!(
                 f,

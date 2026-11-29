@@ -149,6 +149,14 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
             written.strip_prefix("extern").unwrap_or(written).trim()
         }
     };
+    let block_text = slice(block, item.range)?;
+    for a in outline.attrs(item) {
+        if !a.inner && matches!(a.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
+            if !attr_keeps(slice(block_text, a.range)?, a.kind, edition, cfg, alloc)? {
+                return Ok((abi, AVec::new_in(alloc)));
+            }
+        }
+    }
     let mut out = AVec::new_in(alloc);
     for (_, child) in outline.children(Some(at)) {
         // A form the reading refuses is refused only when the cfg keeps it ([cfg.attr.effect]:

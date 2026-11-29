@@ -12,7 +12,7 @@
 //!
 //! Safe code: the typed store and the handle's pointer are [`crate::typed`]'s.
 
-use std::{
+use core::{
     fmt::{self, Debug, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -245,7 +245,7 @@ pub use crate::_impl_internable as impl_internable;
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
+    use blaze_own::testing::TestHeap;
 
     use super::*;
 
@@ -389,10 +389,10 @@ mod tests {
     #[test]
     fn interning_agrees_with_a_map_model() {
         let mut rng = blaze_ids::rng::SplitMix64::new(0x1a7e);
-        let mut model: blaze_hash::Map<Vec<u8>, *const Keyed, blaze_hash::FixedState, Global> =
+        let mut model: blaze_hash::Map<Vec<u8>, *const Keyed, blaze_hash::FixedState, TestHeap> =
             blaze_hash::Map::new(blaze_hash::MapOpts {
                 hasher: blaze_hash::FixedState,
-                alloc: Global,
+                alloc: TestHeap,
                 capacity: None,
             }); // alloc: a test's model
         for _ in 0..20_000 {

@@ -8,7 +8,9 @@
 use blaze_int::{Int as _, idx};
 use blaze_own::planted::{NoPlant, Planted};
 
-use crate::ascii::{Ascii, LOWER, UPPER};
+use blaze_hex::{LOWER, UPPER};
+
+use crate::ascii::Ascii;
 use crate::plant::TextPlant;
 
 /// Room for any integer in any form here: 128 binary digits.
@@ -75,7 +77,7 @@ pub(crate) fn u64_into_planted<const N: usize, P: Planted<TextPlant>>(mut n: u64
     if m >= 10 {
         out.front_pair(idx(m), plant);
     } else {
-        out.front_digit(&LOWER, idx(m));
+        out.front_digit(LOWER, idx(m));
     }
 }
 
@@ -111,7 +113,7 @@ pub(crate) fn u128_into_planted<const N: usize, P: Planted<TextPlant>>(mut n: u1
         u64_into_planted(chunk, out, plant);
         // Each chunk below the top one is exactly 19 digits.
         for _ in out.len() - before..19 {
-            out.front_digit(&LOWER, 0);
+            out.front_digit(LOWER, 0);
         }
     }
 }
@@ -137,8 +139,8 @@ pub(crate) fn radix_pow2_into(mut bits: u128, shift: u32, table: &[u8; 16], widt
 
 pub(crate) fn table(upper: bool) -> &'static [u8; 16] {
     match upper {
-        true => &UPPER,
-        false => &LOWER,
+        true => UPPER,
+        false => LOWER,
     }
 }
 
@@ -260,6 +262,29 @@ impl Integer for i128 {
     #[inline(always)]
     fn decimal_into_planted<P: Planted<TextPlant>>(self, out: &mut Decimal, plant: P) {
         u128_into_planted(self.unsigned_abs(), out, plant);
+    }
+}
+
+/// A reference to an integer is that integer, so `.int(x)` takes an argument bound by
+/// reference (`for x in &v`, `|&x|` not written) as `{}` did.
+impl<I: Integer> sealed::Sealed for &I {}
+impl<I: Integer> Integer for &I {
+    const BITS: u32 = I::BITS;
+    #[inline(always)]
+    fn negative(self) -> bool {
+        (*self).negative()
+    }
+    #[inline(always)]
+    fn magnitude(self) -> u128 {
+        (*self).magnitude()
+    }
+    #[inline(always)]
+    fn bits(self) -> u128 {
+        (*self).bits()
+    }
+    #[inline(always)]
+    fn decimal_into_planted<P: Planted<TextPlant>>(self, out: &mut Decimal, plant: P) {
+        (*self).decimal_into_planted(out, plant);
     }
 }
 

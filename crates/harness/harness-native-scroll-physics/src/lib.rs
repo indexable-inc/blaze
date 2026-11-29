@@ -6,6 +6,10 @@
 //! fork (`zed/crates/gpui/src/scroll_physics/`, 71f75df3c4), where each piece was
 //! measured against the real AppKit classes; the oracle tables and traces stay in den, where they run as the tests. The design and
 //! measurements are `os/research/scroll-physics.md`.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 #![allow(dead_code)]
 
 mod animator;

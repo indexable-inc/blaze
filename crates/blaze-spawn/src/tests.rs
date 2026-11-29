@@ -2,7 +2,6 @@
 //! whole run: `test blaze-spawn: exit 0; 7 passed, 0 failed`.
 
 use core::fmt::Write as _;
-use std::format;
 
 use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc};
@@ -249,9 +248,9 @@ fn env_order_does_not_change_the_key() {
 #[test]
 fn fixed_env_is_always_there() {
     let request = request_with(AVec::new_in(g()), AVec::new_in(g())).expect("blaze-spawn: an empty env is well formed");
-    let held: std::vec::Vec<(&str, &str)> =
-        request.env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
-    assert_eq!(held, fixed_env().to_vec(), "an empty env holds the four fixed entries, sorted");
+    let mut held: AVec<'static, (&str, &str)> = AVec::new_in(g());
+    held.extend(request.env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
+    assert_eq!(held.as_slice(), fixed_env().as_slice(), "an empty env holds the four fixed entries, sorted");
     assert!(request_with(list([(s("TZ"), s("UTC0"))]), AVec::new_in(g())).is_ok(), "restating TZ=UTC0 is allowed");
     let berlin = request_with(list([(s("TZ"), s("Europe/Berlin"))]), AVec::new_in(g()));
     assert_eq!(berlin, Err(RequestError::FixedEnv { name: "TZ" }), "another time zone is refused");
@@ -389,7 +388,8 @@ fn off_refuses_naming_the_program() {
         matches!(&refused, SpawnRefused::NoSandbox { program, why: NoSandbox::OwnerHasNotAllowed } if program == "perl"),
         "the refusal is NoSandbox for perl: {refused:?}"
     );
-    let text = format!("{refused}");
+    let mut text = AString::new_in(g());
+    write!(text, "{refused}").expect("blaze-spawn tests: writing into a String does not fail");
     assert!(text.starts_with("perl"), "the refusal names the program first: {text}");
     assert!(text.contains("D94"), "the refusal says why: {text}");
 }

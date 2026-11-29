@@ -15,8 +15,6 @@
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_own::Alloc;
-
 use super::check_body;
 use crate::body::{BinOp, Expr, IntSuffix};
 use crate::columns::Checked;
@@ -107,7 +105,7 @@ fn said(c: &Case, done: &Checked<'_>, rules: Rules) -> String {
     let named = |t: Taken| match t {
         Taken::Local(p) => String::from(c.name_of(p)),
     };
-    match pick(s, &s.holes[0], &c.names, rules, Alloc::global()).expect("the names are in the text") {
+    match pick(s, &s.holes[0], &c.names, rules, blaze_own::testing::heap().alloc()).expect("the names are in the text") {
         Pick::Nothing => String::from("nothing"),
         Pick::Unused(x) => std::format!("unused {}", named(x.taken)),
         Pick::Spelled(x) => std::format!("spelled {}", named(x.taken)),
@@ -131,7 +129,7 @@ fn the_owners_case_offers_the_unused_parameter() {
     assert_eq!(said(&c, &done, Rules::All), "unused b");
     assert_eq!(said(&c, &done, Rules::WithoutUnused), "tied a b", "the control: rule (2) decides");
     let s = &done.suggests;
-    let fix = pick(s, &s.holes[0], &c.names, Rules::All, Alloc::global()).expect("text").fix(&s.holes[0]);
+    let fix = pick(s, &s.holes[0], &c.names, Rules::All, blaze_own::testing::heap().alloc()).expect("text").fix(&s.holes[0]);
     assert_eq!(fix.map(|x| (x.at, x.from)), Some((Range { start: hole.0, end: hole.0 + 1 }, Range { start: 1001, end: 1002 })));
 }
 
@@ -200,7 +198,7 @@ fn a_tie_offers_no_fix_and_names_both() {
     let done = check(&fx, &c, f, root);
     assert_eq!(said(&c, &done, Rules::All), "tied x y");
     let s = &done.suggests;
-    let p = pick(s, &s.holes[0], &c.names, Rules::All, Alloc::global()).expect("text");
+    let p = pick(s, &s.holes[0], &c.names, Rules::All, blaze_own::testing::heap().alloc()).expect("text");
     assert_eq!(p.fix(&s.holes[0]), None);
 }
 
@@ -233,7 +231,7 @@ fn the_hole_is_no_use_and_an_underscore_is_unused_on_purpose() {
     let s = &done.suggests;
     assert_eq!(s.holes.len(), 2);
     for h in &s.holes {
-        assert!(matches!(pick(s, h, &c.names, Rules::All, Alloc::global()), Ok(Pick::Unused(x)) if x.taken == Taken::Local(PatId(1))), "{s:?}");
+        assert!(matches!(pick(s, h, &c.names, Rules::All, blaze_own::testing::heap().alloc()), Ok(Pick::Unused(x)) if x.taken == Taken::Local(PatId(1))), "{s:?}");
     }
     let mut u = Case::new();
     let a = u.param("a");

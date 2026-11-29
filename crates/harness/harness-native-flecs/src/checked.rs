@@ -3,40 +3,71 @@
 //! `ecs_log_last_error()` returns its code once. [`checked`] runs a step and returns that error as a value, so a feature
 //! whose registration fails is marked degraded and skipped rather than taking the process down. The internal sanity checks
 //! (`ecs_assert`) still abort: those are bugs in flecs or in the bindings, not in a feature.
-use hyperion_ecs::sys;
+//!
+//! Driver over flecs's log: the message source is a process-wide fn pointer because flecs's error state is process-wide C
+//! state with no context pointer to carry one (the one `static` here, beside flecs's own).
+use blaze_own::FixedString;
+use blaze_text::{Put, Show, Shown, Writes};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use hyperion_ecs::sys;
+
+/// The longest log line a [`FlecsError`] keeps; a longer one is reported by its length (see [`FlecsError::message`]).
+pub const MESSAGE_BYTES: usize = 1024;
 
 /// A flecs call that was refused: flecs's error code and the log line that says why.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy)]
 pub struct FlecsError {
     pub code: i32,
-    pub message: String,
+    /// The host's last flecs log line, inline (no allocator: flecs reports from any image and any call).
+    pub message: FixedString<MESSAGE_BYTES>,
 }
 
-impl core::fmt::Display for FlecsError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} (flecs error {})", self.message, self.code)
+impl Show for FlecsError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self.message.text() {
+            Ok(text) => out.str(text),
+            Err(over) => out.str("a flecs log line of ").int(over.needed).str(" bytes (more than ").int(over.capacity).str(" kept)"),
+        };
+        out.str(" (flecs error ").int(self.code).str(")");
     }
 }
 
-impl std::error::Error for FlecsError {}
+/// Kept for `{:?}`, `unwrap` and `expect` on a `Result<_, FlecsError>`: the text is `Show`'s.
+impl core::fmt::Debug for FlecsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+/// The bridge `core::error::Error` needs: the text is `Show`'s.
+impl core::fmt::Display for FlecsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for FlecsError {}
 
 static MESSAGE: AtomicUsize = AtomicUsize::new(0);
 
-/// Where [`FlecsError::message`] comes from: the host's last flecs log line (harness-native-ecs's `last_error`). Without it the message
-/// only names the code, which is all an image without the host's log hook can know.
-pub fn set_message_source(source: fn() -> String) {
+/// Where [`FlecsError::message`] comes from: the host's last flecs log line (harness-native-ecs's `last_error`), written into
+/// the sink it is handed. Without it the message only names the code, which is all an image without the host's log hook can
+/// know.
+pub fn set_message_source(source: fn(&mut dyn Put)) {
     MESSAGE.store(source as usize, Ordering::Relaxed);
 }
 
-fn message() -> String {
+fn message() -> FixedString<MESSAGE_BYTES> {
+    let mut out = FixedString::new();
     let f = MESSAGE.load(Ordering::Relaxed);
     if f == 0 {
-        return "flecs refused the call (see the log)".to_owned();
+        out.put_str("flecs refused the call (see the log)");
+        return out;
     }
-    // SAFETY: only `set_message_source` stores here, always a `fn() -> String`.
-    let f: fn() -> String = unsafe { core::mem::transmute::<usize, fn() -> String>(f) };
-    f()
+    // SAFETY: only `set_message_source` stores here, always a `fn(&mut dyn Put)`.
+    let f: fn(&mut dyn Put) = unsafe { core::mem::transmute::<usize, fn(&mut dyn Put)>(f) };
+    f(&mut out);
+    out
 }
 
 /// Forget any error flecs reported before this point.

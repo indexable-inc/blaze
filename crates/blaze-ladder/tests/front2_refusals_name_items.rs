@@ -76,7 +76,7 @@ fn a_nested_item_is_shown_by_its_path() {
     let by_lib = ItemShown::of_lib(&names, k).to_string();
     let by_checker = ItemShown::of(&names, &front.keys, checker_of(k)).to_string();
     println!("refusal names: deep: {by_lib}");
-    let tail: String = k.0.0[8..14].iter().map(|b| format!("{b:02x}")).collect();
+    let tail = blaze_hex::Hex(&k.0.0[8..14]);
     assert!(by_lib.ends_with(&format!("outer::inner::deep (key {tail})")), "{by_lib}");
     assert_eq!(by_lib, by_checker, "one item, one line, by either key");
 }
@@ -98,7 +98,7 @@ fn a_needed_head_names_its_item_and_the_header_that_needed_it() {
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["local"] }, alloc.clone())
         .unwrap_or_else(|e| panic!("`local`: {e}"));
     let k = found.whole(1).unwrap_or_else(|| panic!("`local` not named")).key;

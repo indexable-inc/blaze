@@ -4,7 +4,6 @@
 use std::{format, string::String, thread, vec, vec::Vec as StdVec};
 
 use blaze_ids::ContentId;
-use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::columns::View;
@@ -65,7 +64,7 @@ fn fn_text_prefix_stops_at_the_definition_block() {
 
 fn dump_of(l: &Lowered<'_, '_>) -> String {
     let mut out = String::new();
-    crate::dump::dump(&l.view(), Alloc::global(), &mut out).expect("a String takes every write");
+    crate::dump::dump(&l.view(), blaze_own::testing::heap().alloc(), &mut out).expect("a String takes every write");
     out
 }
 
@@ -391,7 +390,7 @@ fn an_async_body_converts_with_its_output() {
             Ok(0)
         }
     }
-    let mut tys = PortableTys::new_in(Alloc::global());
+    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let u8_ = tys.intern(PNode::Uint(blaze_typeck::UintTy::U8)).expect("u8");
     let none = tys.intern_list(&[]).expect("()");
     let unit = tys.intern(PNode::Tuple(none)).expect("()");
@@ -402,7 +401,7 @@ fn an_async_body_converts_with_its_output() {
     ];
     for (text, output) in cases {
         let l = body(text);
-        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, Alloc::global()).expect(text);
+        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
         assert_eq!(b.coroutine, output.map(|output| blaze_typeck::CoroutineKind::Async { output }), "{text}");
         let awaits = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Await(_))).count();
         let blocks = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::AsyncBlock { .. })).count();
@@ -552,6 +551,18 @@ fn labels_find_their_loop() {
     assert!(l.view().diags().filter_map(Result::ok).any(|d| d.kind == DiagKind::UndeclaredLabel));
 }
 
+/// A tuple index past `u32::MAX` names no field: a diagnostic at the index, never a hole that
+/// says nothing. CONTROL: in machine.rs `FIELD_EXPR`, drop the `self.diag(..)` of the index
+/// that does not parse: the first assert fails. The index `0` has none.
+#[test]
+fn a_tuple_index_that_is_no_u32_is_a_diagnostic() {
+    let l = body("fn f(t: (u8,)) { t.4294967296; }");
+    let kinds: StdVec<_> = l.view().diags().filter_map(Result::ok).map(|d| d.kind).collect();
+    assert_eq!(kinds, [DiagKind::Syntax], "{}", dump_of(&l));
+    let l = body("fn f(t: (u8,)) { t.0; }");
+    assert!(l.view().diags().next().is_none(), "{}", dump_of(&l));
+}
+
 #[test]
 fn closures_see_out_and_shadow_in() {
     let text = "fn f(x: u8, y: u8) { let g = |x: u8| x + y; x; }";
@@ -586,7 +597,7 @@ impl Sink for Collect {
     }
 
     fn refused(&mut self, item: &ItemRef<'_>, refusal: crate::Refusal<'_>) {
-        panic!("{}: {} refused, {}", item.item_text(), refusal.path, refusal.bound);
+        panic!("{}: {} refused, {}", item.item_text(), refusal.path, refusal.why);
     }
 }
 
@@ -647,7 +658,7 @@ const NOISE: &[&str] = &["\n", "// a comment\n", "    ", "/* a block */", "fn no
 
 fn records(text: &str) -> StdVec<(ContentId, What, StdVec<u8>)> {
     let mut sink = Collect(StdVec::new());
-    lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut NoMacros, &mut sink, Alloc::global());
+    lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut NoMacros, &mut sink, blaze_own::testing::heap().alloc());
     sink.0
 }
 
@@ -715,11 +726,11 @@ fn deep(text: &str) -> usize {
                 let lexed = parser::LexedStr::new(pe, text);
                 let mut cfg = Unix;
                 let mut module = crate::NoModule;
-                let mut m = crate::machine::Machine::new(text, crate::Mode::Body, Edition::E2024, &mut cfg, Some(&mut module), Alloc::global());
+                let mut m = crate::machine::Machine::new(text, crate::Mode::Body, Edition::E2024, &mut cfg, Some(&mut module), blaze_own::testing::heap().alloc());
                 crate::feed::feed_steps(&mut m, &lexed, steps.into_iter(), 0);
                 let l = m.finish().unwrap_or_else(|_| panic!("no cfg in it"));
                 let mut out = String::new();
-                crate::dump::dump(&l.view(), Alloc::global(), &mut out).expect("a String takes every write");
+                crate::dump::dump(&l.view(), blaze_own::testing::heap().alloc(), &mut out).expect("a String takes every write");
                 assert!(l.view().unhandled.is_empty());
                 l.view().exprs.len()
             })
@@ -934,8 +945,8 @@ fn format_args_converts_with_its_uses() {
         }
     }
     let l = body("fn f(x: u8, w: usize) { format_args!(\"{x:>w$} {:?} {:.*} {0:#x}\", 1, 2, 3); }");
-    let mut tys = blaze_typeck::PortableTys::new_in(Alloc::global());
-    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, Alloc::global()).expect("it converts");
+    let mut tys = blaze_typeck::PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, blaze_own::testing::heap().alloc()).expect("it converts");
     // Arguments: 1, 2, 3 written, then w and x captured in the order the template reads them
     // (`w$` before the placeholder's own `x`): w is 3, x is 4.
     let uses: StdVec<FmtUse> = b.fmt_uses.iter().copied().collect();
@@ -949,8 +960,8 @@ fn format_args_converts_with_its_uses() {
     ];
     assert_eq!(uses, want);
     let l = body("fn f(x: u8) { format_args!(\"{x:.*}\", 1, 2); }");
-    let mut tys = blaze_typeck::PortableTys::new_in(Alloc::global());
-    let refused = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, Alloc::global()).map(|_| ());
+    let mut tys = blaze_typeck::PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let refused = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, blaze_own::testing::heap().alloc()).map(|_| ());
     assert!(matches!(refused, Err(Refused::Form { what: "`.*` after a named or numbered argument", .. })), "{refused:?}");
 }
 
@@ -991,8 +1002,8 @@ fn a_rest_in_a_tuple_or_struct_pattern_converts() {
     }
     let convert = |text: &str| {
         let l = body(text);
-        let mut tys = blaze_typeck::PortableTys::new_in(Alloc::global());
-        to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut NoTypes, Alloc::global()).map(|_| ())
+        let mut tys = blaze_typeck::PortableTys::new_in(blaze_own::testing::heap().alloc());
+        to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut NoTypes, blaze_own::testing::heap().alloc()).map(|_| ())
     };
     // A slice's `..` converts too, at its list's `rest` (typeck_tests' `slice_patterns_with_rest`).
     for text in [
@@ -1027,7 +1038,7 @@ impl crate::ValueNames for Module {
 }
 
 fn body_in<'t>(text: &'t str, values: &mut dyn crate::ValueNames) -> Lowered<'static, 't> {
-    match lower_body(text, Edition::E2024, &mut Unix, values, Alloc::global()) {
+    match lower_body(text, Edition::E2024, &mut Unix, values, blaze_own::testing::heap().alloc()) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
     }

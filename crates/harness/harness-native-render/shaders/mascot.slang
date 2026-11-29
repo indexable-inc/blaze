@@ -1,5 +1,5 @@
 // Kip, den's mascot (harness-native-kip; copied from den-native's shaders/mascot.slang): a voxel character drawn off screen into a picture of its own device pixels (4x MSAA, with
-// depth), then set into the frame as a premultiplied quad over a soft contact shadow. Its own metallib (SPIR-V on
+// depth), then set into the frame as a premultiplied quad over a soft contact shadow. Its own MSL file and library (SPIR-V on
 // Linux in den), so harness.slang's binding table is untouched.
 //
 // Light is flat per face and worked in linear light: a key light, a fill from the sky above and the ground below, a rim

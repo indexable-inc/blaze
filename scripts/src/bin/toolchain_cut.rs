@@ -46,7 +46,7 @@ use blaze_script::input::{self, Fields, Input, InputError};
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
 use blaze_toolchain::side::{SideTriple, TargetSide, cut_triples};
-use blaze_toolchain::{Hex, ToolchainView, parse_hex};
+use blaze_toolchain::ToolchainView;
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, TargetDesc, UnitGraph, UnitKind as GraphKind};
 
 const SCRIPT: &str = "toolchain_cut";
@@ -183,7 +183,7 @@ fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<
     for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
         let path = tree.join(rel);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        let data: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         if let Some(target) = data.get("targets").and_then(|t| t.get(triple)) {
             found = Some((path, target.clone()));
             break;
@@ -197,7 +197,7 @@ fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<
         ))
     };
     let strs = |key: &str| -> Vec<String> {
-        target.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        target.get(key).and_then(|v| v.as_list()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };
     let Some(panic) = target.get("panic").and_then(|p| p.as_str()) else { fail(&format!("{}: `{triple}` has no `panic`", path.display())) };
     let mut lines = strs("cfg");
@@ -231,11 +231,11 @@ fn recorded_targets(tree: &Path) -> Vec<String> {
     for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
         let path = tree.join(rel);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        let data: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        let Some(targets) = data.get("targets").and_then(|t| t.as_object()) else {
+        let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let Some(targets) = data.get("targets").and_then(|t| t.as_map()) else {
             fail(&format!("{}: no `targets` object", path.display()))
         };
-        out.extend(targets.keys().cloned());
+        out.extend(targets.iter().map(|(triple, _)| triple.to_owned()));
     }
     out.sort();
     out.dedup();
@@ -313,7 +313,7 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
         }
         (LockSource::Registry { .. }, Origin::Workspace) => {
             let Checksum::Sha256(hex) = &p.checksum else { fail(&format!("{what}: the lock has no checksum")) };
-            let Some(sha256) = parse_hex(hex.as_str().as_bytes()) else { fail(&format!("{what}: a checksum that is not 64 hex digits")) };
+            let Ok(sha256) = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()) else { fail(&format!("{what}: a checksum that is not 64 hex digits")) };
             let source_id = SourceId::Crate { name, version: &version, sha256 };
             let (pack, view): (&'static [u8], PackView<'static>) = if let Some(sources) = source.sources
                 && let Ok(bytes) = std::fs::read(sources.join(source_id.key().to_string()))
@@ -501,7 +501,7 @@ fn crate_files(top: &Path, dir: &str) -> Vec<(String, Vec<u8>, Mode)> {
     let mut done_folders: Vec<String> = Vec::new();
     while !folders.is_empty() || !singles.is_empty() {
         let mut fresh: Vec<String> = Vec::new();
-        for folder in std::mem::take(&mut folders) {
+        for folder in core::mem::take(&mut folders) {
             if done_folders.iter().any(|done| within(&folder, done)) {
                 continue;
             }
@@ -513,7 +513,7 @@ fn crate_files(top: &Path, dir: &str) -> Vec<(String, Vec<u8>, Mode)> {
                 files.insert(path, (bytes, mode));
             }
         }
-        for single in std::mem::take(&mut singles) {
+        for single in core::mem::take(&mut singles) {
             if files.contains_key(&single) {
                 continue;
             }
@@ -703,8 +703,8 @@ fn cut_target(graphs: &[(Origin, &UnitGraph<'static>, &Side)], facts: &mut BTree
 /// `bytes` on the shelf under its digest: written to a temporary name and renamed, or, when a
 /// file of that name is there, read and compared.
 fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
-    let name = Hex::of(digest);
-    let path = shelf.join(name.as_str());
+    let name = blaze_hex::Hex(digest);
+    let path = shelf.join(name.to_string());
     if let Ok(there) = std::fs::read(&path) {
         if there != bytes {
             fail(&format!("{}: a file under this digest holds other bytes; remove it", path.display()));
@@ -723,19 +723,19 @@ fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
 /// have. Written to a temporary name and renamed; a helper already there is compared.
 fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let json = |path: &Path| -> serde_json::Value {
+    let json = |path: &Path| -> blaze_script::Value {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())))
+        blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())))
     };
     let marker = prefix.join("blaze-llvm.json");
     let built = json(&marker);
-    let Some(target) = built["target"].as_str() else {
+    let Some(target) = built.get("target").and_then(blaze_script::Value::as_str) else {
         fail(&format!("{}: no `target`: not a blaze LLVM prefix", marker.display()))
     };
     let pin_path = tree.join("pins/cfront.json");
     let pin = json(&pin_path);
-    let Some(member) = pin["member"].as_str() else { fail(&format!("{}: no `member`", pin_path.display())) };
-    let Some(want) = pin["targets"][target]["sha256"].as_str() else {
+    let Some(member) = pin.get("member").and_then(blaze_script::Value::as_str) else { fail(&format!("{}: no `member`", pin_path.display())) };
+    let Some(want) = pin.get("targets").and_then(|it| it.get(target)).and_then(|it| it.get("sha256")).and_then(blaze_script::Value::as_str) else {
         fail(&format!(
             "{} pins no helper for {target}: build the LLVM archive with the llvm workflow, then `llvm.py pin`",
             pin_path.display()
@@ -743,7 +743,7 @@ fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
     };
     let from = prefix.join(member);
     let bytes = std::fs::read(&from).unwrap_or_else(|e| fail(&format!("{}: {e}", from.display())));
-    let got = Hex::of(&blaze_sha256::digest(&bytes));
+    let got = blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string();
     if got.as_str() != want {
         fail(&format!("{}: sha256 {got}, {} pins {want} for {target}", from.display(), pin_path.display()));
     }
@@ -983,7 +983,8 @@ fn main() {
     let pinned_path = tree.join("crates/blaze-toolchain/PINNED");
     if args.check {
         let pinned = std::fs::read(&pinned_path).unwrap_or_else(|e| fail(&format!("{}: {e}", pinned_path.display())));
-        if parse_hex(&pinned) != Some(id.0) {
+        // The pin file is the 64 digits and an optional newline.
+        if blaze_hex::decode_lower_array::<32>(pinned.strip_suffix(b"\n").unwrap_or(&pinned)) != Ok(id.0) {
             fail(&format!("{} is not {id}: run toolchain_cut with \"write_pin\": true", pinned_path.display()));
         }
         println!("check         {} is the tree's toolchain", pinned_path.display());
@@ -1009,6 +1010,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An input field the cut does not take is refused by its name, before anything is read.
+    #[test]
+    fn an_unknown_field_is_refused_by_name() {
+        let given = blaze_script::json!({"tree": ".", "targets": ["x"], "shelf": "s", "shelves": "t"});
+        let said = input::of::<Args>(&given, "").err().expect("an unknown field is refused").0;
+        assert!(said.starts_with("no field shelves (the fields are "), "{said}");
+    }
 
     /// The tree's `library/` resolved as the cut resolves it, for `triple`, with `features`
     /// asked of `sysroot`: std's target library unit's dependency names, and every unit's

@@ -440,11 +440,8 @@ impl Dynamic {
     }
 }
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 fn hex2(out: &mut [u8], v: u8) {
-    out[0] = HEX[usize::from(v >> 4)];
-    out[1] = HEX[usize::from(v & 0xF)];
+    out[..2].copy_from_slice(&blaze_hex::byte(v));
 }
 
 /// `rgb:rr/gg/bb` (color.zig:519 `encodeRgb8`), what an OSC 21 reply carries.

@@ -1136,12 +1136,7 @@ fn parse_hex_scalar(digits: &str) -> Option<u32> {
     }
     let mut acc = 0u32;
     for &b in digits.as_bytes() {
-        let d = match b {
-            b'0'..=b'9' => u32::from(b - b'0'),
-            b'a'..=b'f' => u32::from(b - b'a') + 10,
-            b'A'..=b'F' => u32::from(b - b'A') + 10,
-            _ => return None,
-        };
+        let d = u32::from(blaze_hex::nibble(b)?);
         acc = acc.saturating_mul(16).saturating_add(d);
         if acc > 0x10_FFFF {
             return None;

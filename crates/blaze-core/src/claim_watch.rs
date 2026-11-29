@@ -291,7 +291,7 @@ mod tests {
     //! Run: `cargo test -p blaze-core claim_watch` (or blaze's). Every test prints nothing on a
     //! pass; cargo reports `test claim_watch::tests::<name> ... ok` for each of the three.
 
-    use std::alloc::Global;
+    use blaze_own::testing::TestHeap;
 
     use blaze_own::Vec;
     use blaze_sim::{Broke, Config, check};
@@ -312,13 +312,13 @@ mod tests {
     /// The planner's scenario: two owners of kind 0 claim at 0; A publishes at 5 ms, B never
     /// does. Returns what the ticks at 49, 50 and 60 ms named.
     fn two_owners(plant: WatchPlant) -> [std::vec::Vec<Hung>; 3] {
-        let mut watch = ClaimWatch::planted_in(4, plant, Global).expect("a small watch");
+        let mut watch = ClaimWatch::planted_in(4, plant, TestHeap).expect("a small watch");
         let (a, b) = (At(3), At(11));
         watch.claimed(a, TaskId(0), 0, Nanos(0)).expect("A claims");
         watch.claimed(b, TaskId(1), 0, Nanos(0)).expect("B claims");
         watch.published(a).expect("A publishes at 5 ms");
         [49 * MS, 50 * MS, 60 * MS].map(|now| {
-            let mut out: Vec<Hung, Global> = Vec::new_in(Global);
+            let mut out: Vec<Hung, TestHeap> = Vec::new_in(TestHeap);
             watch.tick(Nanos(now), deadline, &mut out).expect("a tick");
             out.as_slice().to_vec()
         })
@@ -367,7 +367,7 @@ mod tests {
                 // Slots collide in the index on purpose: multiples of the index's length.
                 plan.push((At(i * 16 + tape.int_in(0..=1u32, "slot step")), kind, claim, publish));
             }
-            let mut watch = ClaimWatch::new_in(cap, Global).map_err(|e| Broke::Harness(format!("{e}")))?;
+            let mut watch = ClaimWatch::new_in(cap, TestHeap).map_err(|e| Broke::Harness(format!("{e}")))?;
             let mut named = std::vec![false; plan.len()];
             for ms in 0..=130u64 {
                 for (i, &(at, kind, claim, _)) in plan.iter().enumerate() {
@@ -395,7 +395,7 @@ mod tests {
                     }
                 }
                 want.sort_by_key(|h| (h.kind, h.at.0));
-                let mut out: Vec<Hung, Global> = Vec::new_in(Global);
+                let mut out: Vec<Hung, TestHeap> = Vec::new_in(TestHeap);
                 watch.tick(Nanos(ms * MS), deadline, &mut out).map_err(|e| Broke::Oracle(format!("tick: {e}")))?;
                 if !want.is_empty() {
                     tape.reached("a claim was named hung");
@@ -405,7 +405,7 @@ mod tests {
                 }
             }
             // The bounds are typed refusals.
-            let mut full = ClaimWatch::new_in(cap, Global).map_err(|e| Broke::Harness(format!("{e}")))?;
+            let mut full = ClaimWatch::new_in(cap, TestHeap).map_err(|e| Broke::Harness(format!("{e}")))?;
             for i in 0..cap {
                 full.claimed(At(i), TaskId(i), 0, Nanos(0)).map_err(|e| Broke::Oracle(format!("under cap: {e}")))?;
             }

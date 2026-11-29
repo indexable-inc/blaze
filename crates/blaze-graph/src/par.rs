@@ -28,14 +28,17 @@
 //! checked again, the one function described again), whose loops hold one to a few items
 //! (docs/v2/plan/design/end-state.md D171: a batch is worth its dispatch).
 
-use std::{
+use core::{
     any::Any,
     marker::PhantomData,
     mem::ManuallyDrop,
     ops::Range,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::AssertUnwindSafe,
     ptr, slice,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
+use std::{
+    panic::{catch_unwind, resume_unwind},
     thread,
     time::Instant,
 };
@@ -954,13 +957,11 @@ pub fn all<I: IntoSource>(items: I, f: impl Fn(I::Item) -> bool + Sync) -> bool 
 #[cfg(all(test, not(blaze_check)))]
 #[allow(clippy::disallowed_types, reason = "a test's own bookkeeping, off every hot path")]
 mod tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
+    use core::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::Duration,
     };
+    use std::sync::Arc;
 
     use blaze_ids::rng::SplitMix64 as Rng;
     use blaze_core::chan::unbounded;
@@ -1189,7 +1190,7 @@ mod tests {
     fn an_item_of_a_one_job_loop_that_panics_reaches_the_caller() {
         let pool = Pool::new(&Topology::flat(1), false).unwrap();
         let runs = AtomicUsize::new(0);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             pool.install(|| {
                 super::for_each(0..8, |at| {
                     runs.fetch_add(1, Ordering::Relaxed);
@@ -1351,7 +1352,7 @@ mod tests {
                         });
                         for pass in 0..PASSES {
                             let ran =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
                                     super::map(0..1, |at| {
                                         if flights.get_or_run(q, || Ok(0)).is_err() {
                                             std::panic::resume_unwind(Box::new("gave way"));
@@ -1477,7 +1478,7 @@ mod tests {
     fn any_other_panic_of_a_batch_reaches_the_caller_after_every_task() {
         let pool = Pool::new(&Topology::flat(2), false).unwrap();
         let ran = AtomicUsize::new(0);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             pool.install(|| {
                 super::for_each_giving_way(
                     4,
@@ -1741,7 +1742,7 @@ mod tests {
     fn an_items_panic_is_the_callers_and_the_pool_goes_on() {
         let pool = Pool::new(&Topology::flat(4), false).unwrap();
         let ran = Lock::new("graph.test.par.ran", 0usize);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             pool.install(|| {
                 super::for_each(0..10_000usize, |at| {
                     assert_ne!(at, 5_000, "item five thousand");

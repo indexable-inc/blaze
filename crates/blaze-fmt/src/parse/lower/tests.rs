@@ -3,7 +3,7 @@
 //! node, span, symbol or token that changes shows), and a qualified path's segments come out
 //! innermost qualifier first.
 
-use std::fmt::{self, Write as _};
+use core::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use test_utils::expect_file;
@@ -47,18 +47,6 @@ fn lowered(src: &str) -> Result<ast::Crate, String> {
     Ok(krate)
 }
 
-/// FNV-1a over what is written to it: a hash that no toolchain bump changes.
-struct Fnv(u64);
-
-impl fmt::Write for Fnv {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Ok(())
-    }
-}
-
 #[test]
 fn every_source_file_lowers_as_recorded() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -71,9 +59,10 @@ fn every_source_file_lowers_as_recorded() {
         let src = std::fs::read_to_string(path).expect("a source file is UTF-8");
         match lowered(&src) {
             Ok(krate) => {
-                let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+                // FNV-1a over the `Debug` text: a hash that no toolchain bump changes.
+                let mut hash = blaze_hash::Fnv1a64::new();
                 write!(hash, "{krate:?}").expect("hashing does not fail");
-                writeln!(record, "{rel} {} {:016x}", krate.items.len(), hash.0).unwrap();
+                writeln!(record, "{rel} {} {:016x}", krate.items.len(), hash.get()).unwrap();
             }
             Err(why) => writeln!(failed, "{rel}: {why}").unwrap(),
         }

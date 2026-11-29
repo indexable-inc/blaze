@@ -257,12 +257,7 @@ fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), Failure> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    blaze_hex::Hex(bytes).to_string()
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -382,15 +377,17 @@ fn correct_vendored(vendor: &Path) -> Result<(), Failure> {
             .correct_crate(version, |file| texts.iter().find(|(path, _)| path == file).map(|(_, bytes)| bytes.as_slice()), blaze_lex_cpu(), blaze_own::Alloc::global())
             .map_err(|why| refuse(&dir, why.to_string()))?;
         let checksum_path = dir.join(".cargo-checksum.json");
-        let mut checksums: serde_json::Value = serde_json::from_str(&read(&checksum_path)?).map_err(|error| refuse(&checksum_path, error.to_string()))?;
+        // Read strictly (a key twice is refused) and written back compact in the file's key
+        // order: the bytes cargo's and the old writer's compact form are (no float in it).
+        let mut checksums = blaze_script::json::parse(&read(&checksum_path)?).map_err(|error| refuse(&checksum_path, error.to_string()))?;
         let mut count = 0;
         for (file, fixed) in corrected.iter() {
             write(&dir.join(file), fixed.text.as_str())?;
-            let entry = checksums.get_mut("files").and_then(|files| files.get_mut(*file)).ok_or_else(|| refuse(&checksum_path, format!("lists no {file}")))?;
-            *entry = serde_json::Value::String(sha256(fixed.text.as_str().as_bytes()));
+            let entry = checksums.get_mut("files").and_then(|files| files.get_mut(file)).ok_or_else(|| refuse(&checksum_path, format!("lists no {file}")))?;
+            *entry = blaze_script::json::text(&sha256(fixed.text.as_str().as_bytes()));
             count += fixed.replaced.len();
         }
-        write(&checksum_path, serde_json::to_string(&checksums).map_err(|error| refuse(&checksum_path, error.to_string()))?)?;
+        write(&checksum_path, blaze_script::json::to_string(&checksums))?;
         println!("corrected: {name} {version}: {count} predicates ({})", row.decision.as_str());
     }
     Ok(())
@@ -476,12 +473,14 @@ fn closure_lines(lock: &str, name: &str, version: &str) -> Result<Vec<String>, F
 fn artifacts_of(output: &str) -> (String, String) {
     let (mut compiled, mut readable) = (String::new(), String::new());
     for line in output.lines() {
-        let Ok(serde_json::Value::Object(message)) = serde_json::from_str::<serde_json::Value>(line) else {
+        // A line that is no JSON object (cargo's own words) is shown as it is.
+        let parsed = blaze_script::json::parse(line);
+        let Ok(blaze_script::Value::Map(message)) = &parsed else {
             readable.push_str(line);
             readable.push('\n');
             continue;
         };
-        let text = |key: &str| message.get(key).and_then(serde_json::Value::as_str).unwrap_or("");
+        let text = |key: &str| message.get(key).and_then(blaze_script::Value::as_str).unwrap_or("");
         match text("reason") {
             "compiler-artifact" => {
                 // `<source>#<name>@<version>`, or `<source>/<name>#<version>` where the
@@ -496,7 +495,7 @@ fn artifacts_of(output: &str) -> (String, String) {
                 compiled.push_str(&format!("{name} {version} {dir}\n"));
             }
             "compiler-message" => {
-                if let Some(rendered) = message.get("message").and_then(|it| it.get("rendered")).and_then(serde_json::Value::as_str) {
+                if let Some(rendered) = message.get("message").and_then(|it| it.get("rendered")).and_then(blaze_script::Value::as_str) {
                     readable.push_str(rendered);
                 }
             }
@@ -615,7 +614,7 @@ struct PathPackage {
 /// read like any other, where a scan of the text before its first table found no name.
 struct Members<'c> {
     checkout: &'c Path,
-    read: std::cell::OnceCell<Result<Vec<PathPackage>, Failure>>,
+    read: core::cell::OnceCell<Result<Vec<PathPackage>, Failure>>,
 }
 
 /// The most passes the layout reader is given: a pass asks for everything it can see it needs,
@@ -625,7 +624,7 @@ const LAYOUT_PASSES: usize = 64;
 
 impl<'c> Members<'c> {
     fn new(checkout: &'c Path) -> Members<'c> {
-        Members { checkout, read: std::cell::OnceCell::new() }
+        Members { checkout, read: core::cell::OnceCell::new() }
     }
 
     /// The folder of the member `wanted` names: matched by name, then its version checked
@@ -765,13 +764,9 @@ fn git_origin(args: &Args, wanted: &Wanted, source: &str, alloc: blaze_own::Allo
     let lock = args.checkout.join("Cargo.lock");
     let refuse = |why: String| Failure::Manifest { path: lock.clone(), why: format!("{} {}: {why}", wanted.name, wanted.version) };
     let commit = source.rsplit_once('#').map(|it| it.1).unwrap_or("");
-    let mut oid = [0u8; 20];
-    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let Ok(oid) = blaze_hex::decode_array::<20>(commit.as_bytes()) else {
         return Err(refuse(format!("the git source {source} pins no 40-digit commit")));
-    }
-    for (at, byte) in oid.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&commit[at * 2..at * 2 + 2], 16).map_err(|_| refuse(format!("the commit {commit} is not hex")))?;
-    }
+    };
     let store = args.fetch_store.as_ref().ok_or_else(|| refuse(format!("comes from git ({source}): the input names no \"fetch_store\" to read it from")))?;
     let id = blaze_fetch::SourceId::Git { commit: blaze_git_fetch::Oid(oid) };
     let record = store.join("records").join(hex(&id.key().0));
@@ -801,7 +796,7 @@ fn git_origin(args: &Args, wanted: &Wanted, source: &str, alloc: blaze_own::Allo
         // Every manifest of the commit is a candidate, as cargo walks a git source; its name is
         // read as TOML (a comment may open it). One that is no TOML is no package, as cargo
         // skips a malformed package there; it is named, not passed over in silence.
-        let name = match std::str::from_utf8(bytes.as_slice()) {
+        let name = match core::str::from_utf8(bytes.as_slice()) {
             Ok(text) => match manifest_package_name(text, alloc) {
                 Ok(name) => name,
                 Err(why) => {
@@ -1994,22 +1989,8 @@ impl Plan<'_> {
 /// The name of the module's exported `__rustc_proc_macro_decls_*` global, from its export
 /// section.
 fn decls_export(wasm: &[u8]) -> Option<String> {
-    fn leb(bytes: &[u8], at: &mut usize) -> Option<u64> {
-        let mut value = 0u64;
-        let mut shift = 0;
-        loop {
-            let byte = *bytes.get(*at)?;
-            *at += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte < 0x80 {
-                return Some(value);
-            }
-            shift += 7;
-            if shift > 63 {
-                return None;
-            }
-        }
-    }
+    // Sizes, counts and indexes are wasm's `u32` LEB128 (at most 5 bytes).
+    let leb = |bytes: &[u8], at: &mut usize| blaze_leb128::read_u32(bytes, at).ok();
     let mut at = 8;
     while at < wasm.len() {
         let id = wasm[at];
@@ -2021,7 +2002,7 @@ fn decls_export(wasm: &[u8]) -> Option<String> {
             let count = leb(wasm, &mut p)?;
             for _ in 0..count {
                 let len = usize::try_from(leb(wasm, &mut p)?).ok()?;
-                let name = std::str::from_utf8(wasm.get(p..p + len)?).ok()?;
+                let name = core::str::from_utf8(wasm.get(p..p + len)?).ok()?;
                 p += len;
                 let kind = *wasm.get(p)?;
                 p += 1;

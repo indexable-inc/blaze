@@ -28,6 +28,10 @@ pub mod body_host;
 pub mod body_scopes;
 #[cfg(test)]
 mod body_host_include_tests;
+#[cfg(test)]
+mod lifetime_shadow_tests;
+#[cfg(test)]
+mod method_probe_tests;
 pub mod body_left;
 pub mod body_reads;
 pub mod borrow_reads;
@@ -121,7 +125,6 @@ pub mod test_entry;
 pub mod texts;
 pub mod tait;
 mod type_expand;
-mod type_marks;
 pub(crate) mod type_name;
 pub mod types;
 pub mod world_items;
@@ -190,11 +193,20 @@ pub struct Front2<'n, S = &'n Names<'n>> {
 
 impl<'n> Front2<'n> {
     /// The front end over `names`, the program's crate at index 0 and its files `user` as the
-    /// caller gave them: [`Front2::for_program`] for the program crate 0 links. `frame` is the
-    /// caller's, alive for the command; `alloc` holds the link closure, a bitmap for this call.
-    pub fn new(names: &'n Names<'n>, frame: &'n blaze_mem::Frame, user: &[SourceFile<'_>], alloc: blaze_own::Alloc<'_>) -> Result<Front2<'n>, FrontError> {
+    /// caller gave them: [`Front2::for_program_in`] for the program crate 0 links. `frame` is
+    /// the caller's, alive for the command; `alloc` holds the link closure (a bitmap for this
+    /// call) and the key map's tables, which live as long as the front end (so `'static`, as
+    /// the head store's tables are).
+    pub fn new(names: &'n Names<'n>, frame: &'n blaze_mem::Frame, user: &[SourceFile<'_>], alloc: blaze_own::Alloc<'static>) -> Result<Front2<'n>, FrontError> {
         let linked = linked::Linked::of(names, &[0], alloc).map_err(FrontError::Roots)?;
-        Self::for_program(names, frame, user, &linked)
+        Self::for_program_in(names, frame, user, &linked, alloc)
+    }
+
+    /// The old form of [`Front2::for_program_in`], its key map over the ambient process heap:
+    /// kept only for its callers outside this crate's lane (blaze-real examples/tempo_front.rs,
+    /// front2/program.rs `Front2Program`); they move to [`Front2::for_program_in`], then this goes.
+    pub fn for_program(names: &'n Names<'n>, frame: &'n blaze_mem::Frame, user: &[SourceFile<'_>], linked: &linked::Linked<'_>) -> Result<Front2<'n>, FrontError> {
+        Self::for_program_in(names, frame, user, linked, blaze_own::Alloc::global())
     }
 
     /// The front end over `names` for ONE program, the crates `linked` links (linked.rs), and
@@ -202,11 +214,18 @@ impl<'n> Front2<'n> {
     /// `#[global_allocator]` and `#[panic_handler]`, are one per program, not per workspace);
     /// a library-only survey passes the library crates as its roots. Every item, variant and
     /// impl the library keys is filed in the key map here, so a clash stops the program before
-    /// any item is lowered. `frame` is the caller's, alive for the command.
-    pub fn for_program(names: &'n Names<'n>, frame: &'n blaze_mem::Frame, user: &[SourceFile<'_>], linked: &linked::Linked<'_>) -> Result<Front2<'n>, FrontError> {
-        let texts = texts::Texts::new(names, user).map_err(FrontError::Texts)?;
-        let index = index::Index::new(names, linked).map_err(FrontError::Lang)?;
-        let keys = keys::Keys::new();
+    /// any item is lowered. `frame` is the caller's, alive for the command; `keys_alloc`
+    /// backs the key map's tables, alive as long as the front end.
+    pub fn for_program_in(
+        names: &'n Names<'n>,
+        frame: &'n blaze_mem::Frame,
+        user: &[SourceFile<'_>],
+        linked: &linked::Linked<'_>,
+        keys_alloc: blaze_own::Alloc<'static>,
+    ) -> Result<Front2<'n>, FrontError> {
+        let texts = texts::Texts::new(names, user, frame).map_err(FrontError::Texts)?;
+        let index = index::Index::new(names, linked, frame).map_err(FrontError::Lang)?;
+        let keys = keys::Keys::new_in(keys_alloc);
         for (krate, c) in names.crates().iter().enumerate() {
             for (key, _, _) in names.items(krate) {
                 keys.item(key).map_err(FrontError::Key)?;
@@ -231,22 +250,29 @@ impl<'n> Front2<'n, &'n source::Records<'n>> {
     /// The front end over each crate's records, nothing solved in this command. Per crate it
     /// does NOTHING up front: no key is filed (a key is filed in `keys` when a head or a body
     /// first meets it, where a clash is then reported), no text is listed (`texts` starts
-    /// empty), no impl is filed (`buckets::Buckets::lazy` files a crate's impls the first time
-    /// a question's home admits that crate).
+    /// empty), no impl is filed (`buckets::Buckets::lazy_in` files a crate's impls the first
+    /// time a question's home admits that crate).
     ///
     /// The one thing read here: the lang rows of `lang_crates` (the crates that can declare a
     /// lang item: core, alloc, std and the program's own, as the driver's crate graph names
     /// them), from their items records, which this opens. A lang item declared in a crate not
     /// listed is not found; two crates declaring one name differently is `FrontError::Lang`.
+    /// `keys_alloc` backs the key map's tables, alive as long as the front end.
     ///
     /// A crate with no record, a record that does not read and a question no record answers
     /// are in `records.errors()` (see [`source`]): read it after each body.
-    pub fn from_records(records: &'n source::Records<'n>, frame: &'n blaze_mem::Frame, lang_crates: &[usize]) -> Result<Front2<'n, &'n source::Records<'n>>, FrontError> {
-        let index = index::Index::from_source(records, lang_crates).map_err(FrontError::Lang)?;
+    pub fn from_records(
+        records: &'n source::Records<'n>,
+        frame: &'n blaze_mem::Frame,
+        lang_crates: &[usize],
+        keys_alloc: blaze_own::Alloc<'static>,
+    ) -> Result<Front2<'n, &'n source::Records<'n>>, FrontError> {
+        let alloc: blaze_own::Alloc<'n> = frame.alloc(blaze_own::Erased::new(frame)).handle();
+        let index = index::Index::from_source_in(records, lang_crates, alloc).map_err(FrontError::Lang)?;
         // The same crates' records (opened just above) say which may write incoherent impls:
         // one fact for the whole graph, so no inherent question opens every crate's record.
         records.name_lang_crates(lang_crates);
-        Ok(Front2 { names: records, resolver: crate::resolve::Paths { names: records }, texts: texts::Texts::empty(), keys: keys::Keys::new(), index, frame })
+        Ok(Front2 { names: records, resolver: crate::resolve::Paths { names: records }, texts: texts::Texts::empty(), keys: keys::Keys::new_in(keys_alloc), index, frame })
     }
 }
 

@@ -8,7 +8,7 @@ use blaze_own::{AString, AVec, Alloc};
 use blaze_sim::{Broken, Config, check};
 
 use crate::{
-    Answer, Bytes, DateTime, DirEntry, EngineState, ErrorKind, EvalOutcome, ExternalResult,
+    Answer, Bytes, DateTime, DirEntry, EngineState, ErrorKind, EvalOutcome, ExternalMode, ExternalResult,
     FileKind, FsOp, Machine, Nanos, ProcEntry, Request, RustEvalResult, ShellError, Span, Step,
     StreamChunk, SysSnapshot, Value, highlight, is_incomplete,
 };
@@ -26,6 +26,8 @@ struct FakeHost {
     rust_calls: StdVec<(StdVec<StdString>, StdString, StdString)>,
     rm_ops: StdVec<(StdString, bool, bool, bool)>,
     fork_count: usize,
+    /// Each `Request::SpawnExternal`'s program and mode, in the order asked.
+    spawns: StdVec<(StdString, ExternalMode)>,
 }
 
 impl FakeHost {
@@ -69,6 +71,7 @@ impl FakeHost {
             rust_calls: StdVec::new(),
             rm_ops: StdVec::new(),
             fork_count: 0,
+            spawns: StdVec::new(),
         }
     }
 
@@ -231,6 +234,7 @@ impl FakeHost {
                 Answer::Processes(procs)
             }
             Request::SpawnExternal { program, args, stdin, mode, .. } => {
+                self.spawns.push((StdString::from(program.as_str()), mode));
                 let mut out = AVec::new_in(a);
                 if program.as_str() == "upper" {
                     if let Some(data) = stdin {
@@ -251,7 +255,7 @@ impl FakeHost {
                     stdout: out,
                     stderr: AVec::new_in(a),
                     chunks: AVec::new_in(a),
-                    interactive: matches!(mode, crate::ExternalMode::Interactive),
+                    interactive: matches!(mode, ExternalMode::Interactive),
                 })
             }
             Request::EvalRust { prior_cells, code, input_json, .. } => {
@@ -586,6 +590,25 @@ fn external_command_returns_structured_timed_output() {
     }
     let piped = host.run("\"hi\" | upper | str downcase", st.fork());
     assert_eq!(piped.value, Value::string("hi", alloc()));
+}
+
+#[test]
+fn external_only_the_last_statement_of_a_line_is_in_the_foreground() {
+    let mut host = FakeHost::new();
+    let st = base_state();
+    host.run("make; ./a.out", st.fork());
+    assert_eq!(
+        host.spawns,
+        std::vec![
+            (StdString::from("make"), ExternalMode::Capture),
+            (StdString::from("./a.out"), ExternalMode::Interactive),
+        ]
+    );
+
+    // A one-statement line keeps its program in the foreground.
+    host.spawns.clear();
+    host.run("make", st.fork());
+    assert_eq!(host.spawns, std::vec![(StdString::from("make"), ExternalMode::Interactive)]);
 }
 
 #[test]

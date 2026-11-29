@@ -158,13 +158,8 @@ enum Pending {
 
 /// One step of the module hash: FNV-1a over the parent's hash and the name, a separator after.
 fn mix(parent: u64, name: &[u8]) -> u64 {
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = parent ^ 0xcbf2_9ce4_8422_2325;
-    for byte in name {
-        h ^= u64::from(*byte);
-        h = h.wrapping_mul(PRIME);
-    }
-    (h ^ 0xff).wrapping_mul(PRIME)
+    use blaze_hash::fnv::{FNV64_OFFSET, Fnv1a64};
+    Fnv1a64::from_state(parent ^ FNV64_OFFSET).bytes(name).byte(0xff).get()
 }
 
 /// A parsed integer literal and whether its suffix leaves its type as `usize`.

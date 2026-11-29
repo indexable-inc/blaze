@@ -201,6 +201,13 @@ pub struct ProgramIn<'r> {
     /// Rust statics placed in `.init_array` / `.init_array.<prio>` (ELF) or
     /// `__DATA,__mod_init_func` (Mach-O), each naming a `Space::Static` datum in `data`.
     pub inits: &'r [InitStatic],
+    /// Optional exporter-reserved bootstrap initializer function among `functions`, placed in
+    /// ELF `DT_INIT_ARRAY` / Mach-O `__DATA_CONST,__mod_init_func` strictly ahead of EVERY user
+    /// `InitStatic` (including `.init_array.00000` regardless of symbol ordering) and ahead of all
+    /// native C archive initializers (running immediately after `blaze-export`'s synthesized macOS
+    /// TLS setup when `tls` is `Some`). User code cannot express or tie this slot via
+    /// `#[link_section]`.
+    pub bootstrap_init: Option<Symbol>,
     /// Optional human-readable names for reached functions (emitted as local Mach-O `N_SECT`
     /// symbols so `nm`, `lldb`, `sample`, `xctrace`, and `otool`/`llvm-objdump` resolve addresses
     /// to Rust function names). Any order; empty leaves the symbol table with imports only.

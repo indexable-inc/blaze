@@ -238,7 +238,7 @@ impl<'a> FactFiles<'a> {
             return match blaze_proc_macro::native_facts::image_digest(&shim) {
                 Ok(digest) => Ok(digest),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(crate::engine_script_reads::NONE),
-                Err(_) => Err(CliError::Text { what: "cannot read blaze-fact-shim beside blaze while following a native build-script probe" }),
+                Err(error) => Err(CliError::FactShim { kind: error.kind() }),
             };
         }
         use blaze_proc_macro::fact_pins::{FactNow, command_spawn_setting, fact_now};
@@ -266,34 +266,6 @@ impl<'a> FactFiles<'a> {
             FactNow::NotAFact => Err(CliError::Text { what: "saved build-script reply names no question in the pinned fact table" }),
         }
     }
-}
-
-/// Verifies every [`FACT_MOUNT`] leaf row in `leaves` against today's host shim image (under
-/// `exe_dir` when provided, else beside `current_exe`) and pinned userland facts. Returns `true`
-/// iff every `FACT_MOUNT` row matches its stored digest.
-pub(crate) fn verify_fact_leaves(leaves: &Leaves<'_>, exe_dir: Option<&str>, frame: &Frame) -> bool {
-    let erased = blaze_own::Erased::new(frame);
-    let mut fact_files = FactFiles {
-        setting: None,
-        exe_dir,
-        home: None,
-        home_path: None,
-        sdk_digest: None,
-        cached_sdk: None,
-        #[cfg(target_os = "linux")]
-        root_reader: None,
-    };
-    for i in 0..leaves.len() {
-        let row = leaves.row(i);
-        let path = leaves.path(i);
-        if row.kind == LeafKind::ScriptFile && path.starts_with(FACT_MOUNT) {
-            match fact_files.read(path, erased.handle()) {
-                Ok(id) if id == row.id => {}
-                _ => return false,
-            }
-        }
-    }
-    true
 }
 
 #[cfg(test)]
@@ -2117,8 +2089,11 @@ mod tests {
         let mut torn = LEAVES_MAGIC.to_vec();
         torn.extend_from_slice(&9u32.to_le_bytes());
         torn.extend_from_slice(b"a.r");
-        let refused = Leaves::of(&torn).err().expect("a malformed table of this form is refused");
-        assert!(std::format!("{refused}").contains("leaf table"), "{refused}");
+        match Leaves::of(&torn) {
+            Err(CliError::Leaves(WireError { what: "leaf table", .. })) => {}
+            Err(other) => panic!("a malformed table of this form is refused as a leaf table, not: {other}"),
+            Ok(_) => panic!("a malformed table of this form is refused"),
+        }
     }
 
     /// A stamp with no inode is none: such a file system's stamps prove nothing.
@@ -2345,14 +2320,13 @@ mod tests {
             // SDK resolution errors must propagate through sweep rather than substituting the
             // empty SDK digest and falsely accepting stale no-SDK probe records.
             let failing_sdk = || Err(CliError::Text { what: "simulated SDK resolution I/O failure" });
-            let err = Follow { stamps: &model, plant: Plant::None }
-                .follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), None, frame)
-                .err()
-                .expect("SDK resolution failure must propagate during c-probe sweep");
-            assert!(
-                std::format!("{err}").contains("simulated SDK resolution I/O failure"),
-                "unexpected SDK sweep error: {err}"
-            );
+            // Matched by variant: the closure's error comes back through `?` unchanged.
+            let follow = Follow { stamps: &model, plant: Plant::None };
+            match follow.follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), None, frame) {
+                Err(CliError::Text { what: "simulated SDK resolution I/O failure" }) => {}
+                Err(other) => panic!("unexpected SDK sweep error: {other}"),
+                Ok(_) => panic!("SDK resolution failure must propagate during c-probe sweep"),
+            }
         }
 
         // Replace ONLY probe A's sealed file with a different answer; probe B stays valid.

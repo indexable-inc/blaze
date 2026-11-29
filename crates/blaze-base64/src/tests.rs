@@ -8,8 +8,8 @@ use blaze_own::Alloc;
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 use crate::{
-    Base64Plant, DecodeError, Engine, OutputTooSmall, Padding, STANDARD, STANDARD_NO_PAD,
-    URL_SAFE, URL_SAFE_NO_PAD,
+    Base64Plant, DecodeError, Engine, OutputTooSmall, Padding, STANDARD, STANDARD_FORGIVING,
+    STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
 };
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
@@ -99,6 +99,14 @@ fn encode_append_pads_only_the_last_piece() {
     let n = STANDARD.encode_into(&input, &mut buf).unwrap();
     assert_eq!(enc(STANDARD, &input).as_bytes(), &buf[..n]);
     assert_eq!(STANDARD.padding(), Padding::Padded);
+    // The bytes form appends the same symbols after what the vector held.
+    for engine in [STANDARD, URL_SAFE_NO_PAD] {
+        let mut bytes = blaze_own::Vec::new_in(heap());
+        bytes.extend_from_slice(b"Basic ");
+        engine.encode_append_bytes(&input, &mut bytes);
+        assert_eq!(&bytes.as_slice()[..6], b"Basic ");
+        assert_eq!(&bytes.as_slice()[6..], enc(engine, &input).as_bytes());
+    }
 }
 
 const ENGINES: [Engine; 4] = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD];
@@ -214,4 +222,32 @@ fn a_text_that_decodes_is_the_canonical_one() {
             }
         }
     });
+}
+
+/// simdutf's loose `base64_to_binary` (the kitty graphics payload, ghostty's reading): moved
+/// here with the decoder from blaze-vt's `kitty/command.rs`.
+#[test]
+fn the_forgiving_reading_skips_whitespace_and_takes_padding_or_none() {
+    let loose = |s: &[u8]| {
+        let mut v = s.to_vec();
+        STANDARD_FORGIVING.decode_in_place(&mut v).map(|n| v[..n].to_vec())
+    };
+    assert_eq!(loose(b"QUFBQQ"), Ok(b"AAAA".to_vec()));
+    assert_eq!(loose(b"QUFBQQ=="), Ok(b"AAAA".to_vec()));
+    assert_eq!(loose(b"QUF BQQ\n=\n="), Ok(b"AAAA".to_vec()));
+    assert_eq!(loose(b"QUFBQUE"), Ok(b"AAAAA".to_vec()));
+    assert_eq!(loose(b"QUFBQUE="), Ok(b"AAAAA".to_vec()));
+    assert_eq!(loose(b""), Ok(b"".to_vec()));
+    assert_eq!(loose(b"QUFBQUE=="), Err(DecodeError::Padding { at: 7 }));
+    assert_eq!(loose(b"QUFBQQ==="), Err(DecodeError::Padding { at: 6 }));
+    assert_eq!(loose(b"QUFBQ"), Err(DecodeError::Length { len: 5 }));
+    assert_eq!(loose(b"Q"), Err(DecodeError::Length { len: 1 }));
+    assert_eq!(loose(b"QU=FB"), Err(DecodeError::Padding { at: 2 }));
+    assert_eq!(loose(b"QU-B"), Err(DecodeError::NotASymbol { at: 2, byte: b'-' }));
+    // Loose: the bits after the last byte are not checked.
+    assert_eq!(loose(b"QR"), Ok(b"A".to_vec()));
+    // What a canonical engine reads, the forgiving one reads the same.
+    for text in ["Zg==", "Zm8=", "Zm9v", "Zm9vYmFy"] {
+        assert_eq!(loose(text.as_bytes()).unwrap(), dec(STANDARD, text).unwrap(), "{text:?}");
+    }
 }

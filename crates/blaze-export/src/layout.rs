@@ -27,7 +27,7 @@
 //! header, ELF's first load), which the loader slides as a whole. The layout's bytes depend on
 //! nothing but its input: no map order, no machine.
 
-use blaze_code::a64::{ADD64, ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, up, write32};
+use blaze_code::a64::{self, ADD64, ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, up, write32};
 use blaze_code::record::{CodeView, NO_TARGET, OWN_CODE, OWN_RELRO, SiteKind, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_hash::{FixedState, Map, MapOpts};
@@ -307,10 +307,15 @@ pub(crate) struct InitPlan<'a> {
     /// On macOS, the `tls_init` function symbol placed first in `__DATA_CONST,__mod_init_func`.
     /// `None` on Linux (where the start wrapper calls `tls_init` directly).
     pub tls_init_fn: Option<Symbol>,
+    /// Optional exporter-reserved bootstrap initializer function placed immediately after
+    /// `tls_init_fn` (slot 0 on Linux and on macOS without TLS), strictly ahead of every user
+    /// `InitStatic` (including `.init_array.00000`) and native C archive `Inits`.
+    pub bootstrap_init_fn: Option<Symbol>,
     /// Rust `#[link_section = ".init_array..."]` / `"__DATA,__mod_init_func"` statics.
     pub statics: &'a [InitStatic],
-    /// On Linux ELF, when both Rust `statics` and native C `Region::Inits` are present, trailing
-    /// zeroed bytes reserved at the end of `Laid::inits` for native C initializers.
+    /// On Linux ELF, when both Rust `statics` (or `bootstrap_init_fn`) and native C
+    /// `Region::Inits` are present, trailing zeroed bytes reserved at the end of `Laid::inits`
+    /// for native C initializers.
     pub native_tail_len: u64,
 }
 
@@ -360,6 +365,8 @@ pub(crate) struct ConstAndData<'a> {
     pub(crate) inits: Option<(u64, u64)>,
     pub(crate) tls_init_at: Option<u64>,
     pub(crate) tls_init_fn: Option<Symbol>,
+    pub(crate) bootstrap_init_at: Option<u64>,
+    pub(crate) bootstrap_init_fn: Option<Symbol>,
     pub(crate) native_inits_at: Option<u64>,
     pub(crate) tls_indices_at: u64,
     pub(crate) tls_rows_at: u64,
@@ -465,6 +472,7 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
         return Err(ExportError::TooLarge { what: "unaligned native Inits tail", len: init_plan.native_tail_len });
     }
     let total_inits_bytes = (if init_plan.tls_init_fn.is_some() { 8u64 } else { 0u64 })
+        .saturating_add(if init_plan.bootstrap_init_fn.is_some() { 8u64 } else { 0u64 })
         .saturating_add(rust_inits_bytes)
         .saturating_add(init_plan.native_tail_len);
     // Gather all `Space::Tls` data in deterministic symbol order (already sorted in `by_target`).
@@ -533,6 +541,11 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
     let mut data_home: AVec<'a, u64> = Vec::from_elem_in(0, data.len(), alloc);
     let inits_start = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
     let tls_init_at = init_plan.tls_init_fn.map(|_| {
+        let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
+        konst.resize(konst.len() + 8, 0);
+        at
+    });
+    let bootstrap_init_at = init_plan.bootstrap_init_fn.map(|_| {
         let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
         konst.resize(konst.len() + 8, 0);
         at
@@ -688,6 +701,8 @@ pub(crate) fn lay_out_const_and_data<'a, M: LayoutMember>(
         inits,
         tls_init_at,
         tls_init_fn: init_plan.tls_init_fn,
+        bootstrap_init_at,
+        bootstrap_init_fn: init_plan.bootstrap_init_fn,
         native_inits_at,
         tls_indices_at,
         tls_rows_at,
@@ -959,6 +974,8 @@ impl<'a> ConstAndData<'a> {
             inits,
             tls_init_at,
             tls_init_fn,
+            bootstrap_init_at,
+            bootstrap_init_fn,
             native_inits_at,
             tls_indices_at: _,
             tls_rows_at,
@@ -980,7 +997,7 @@ impl<'a> ConstAndData<'a> {
             u32::try_from(idx).ok()
         };
         // Pre-reserve exact upper bound of word fixups to eliminate doubling reallocations.
-        let mut est_fixups = fixups.len() + tls_targets.len() + 2;
+        let mut est_fixups = fixups.len() + tls_targets.len() + 3;
         for (pos, &i) in order.iter().enumerate() {
             if rep[pos] as usize == pos {
                 est_fixups += members[i as usize].words();
@@ -992,6 +1009,12 @@ impl<'a> ConstAndData<'a> {
         fixups.reserve(est_fixups.saturating_sub(fixups.len()));
         // Emit `__mod_init_func` rebase (macOS TLS startup initializer).
         if let (Some(at), Some(init_sym)) = (tls_init_at, tls_init_fn)
+            && let Some(target) = home_of(Target { space: Space::Func, symbol: init_sym })
+        {
+            fixups.push(Fixup { at, to: FixTo::Rebase { target } });
+        }
+        // Emit exporter-reserved bootstrap initializer rebase (strictly ahead of all user inits).
+        if let (Some(at), Some(init_sym)) = (bootstrap_init_at, bootstrap_init_fn)
             && let Some(target) = home_of(Target { space: Space::Func, symbol: init_sym })
         {
             fixups.push(Fixup { at, to: FixTo::Rebase { target } });
@@ -1301,19 +1324,12 @@ fn is_trap_stub<M: LayoutMember>(m: &M) -> bool {
             continue;
         };
         let inst = u32::from_le_bytes(bytes);
-        // `ret` / `ret xN` (`0xD65F_0000` mask `0xFFFF_FC1F`), `retaa` / `retab`
-        // (`0xD65F_0BFF` / `0xD65F_0FFF`), unconditional tail branch `b imm26`
-        // (`0x1400_0000` mask `0xFC00_0000`), indirect tail branch `br xN`
-        // (`0xD61F_0000` mask `0xFFFF_FC1F`).
-        if (inst & 0xFFFF_FC1F) == 0xD65F_0000
-            || (inst & 0xFFFF_FBFF) == 0xD65F_0BFF
-            || (inst & 0xFC00_0000) == 0x1400_0000
-            || (inst & 0xFFFF_FC1F) == 0xD61F_0000
-        {
+        // `ret` / `ret xN` / `retaa` / `retab`, the tail branch `b imm26`, the indirect tail
+        // branch `br xN`.
+        if a64::is_ret(inst) || inst & a64::B.0 == a64::B.1 || inst & a64::BR.0 == a64::BR.1 {
             return false;
         }
-        // `brk #imm16` (`0xD420_0000` mask `0xFFE0_001F`).
-        if !has_brk && (inst & 0xFFE0_001F) == 0xD420_0000 {
+        if !has_brk && a64::brk_code(inst).is_some() {
             has_brk = true;
         }
     }
@@ -4006,17 +4022,13 @@ mod bolt_tests {
     use crate::optimized::{Member02, lay_out_records, v1_to_v2};
     use crate::{elf, macho};
 
-    const STP_FP_LR: u32 = 0xA9BF_7BFD;
-    const MOV_FP_SP: u32 = 0x9100_03FD;
-    const LDP_FP_LR: u32 = 0xA8C1_7BFD;
-    const RET: u32 = 0xD65F_03C0;
+    use blaze_code::a64::{self, BLR_X16, LDP_FP_LR, MOV_FP_SP, NOP, RET, Reg, STP_FP_LR};
+
     const ADRP_X16: u32 = 0x9000_0010;
     const LDR_X16: u32 = 0xF940_0210;
-    const BLR_X16: u32 = 0xD63F_0200;
     const ADRP_X0: u32 = 0x9000_0000;
     const LDR_X0: u32 = 0xF940_0000;
-    const BRK_1: u32 = 0xD420_0020;
-    const NOP: u32 = 0xD503_201F;
+    const BRK_1: u32 = a64::brk(1);
 
     fn sym(name: &str) -> Symbol {
         Symbol::of_name(name)
@@ -4027,7 +4039,7 @@ mod bolt_tests {
     }
 
     fn mov_w0(imm: u16) -> u32 {
-        0x5280_0000 | (u32::from(imm) << 5)
+        a64::movz_w(Reg::new(0), imm, 0)
     }
 
     struct TestDeclares;

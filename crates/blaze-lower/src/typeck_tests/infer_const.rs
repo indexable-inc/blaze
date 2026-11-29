@@ -1,3 +1,5 @@
+// Test code (under typeck_tests.rs), said here so the file alone reads as such.
+#![cfg(test)]
 //! `_` in a const-argument position is an INFERRED CONST, never an expression (the Reference,
 //! "Array expressions": "the length operand must be either an inferred const or a constant
 //! expression of type `usize`"; "Generic arguments": a const argument may be an inferred const

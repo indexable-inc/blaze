@@ -2,8 +2,8 @@
 
 //! Code related to parsing literals.
 
-use std::fmt::Write as _;
-use std::{ascii, fmt, str};
+use core::fmt::Write as _;
+use core::{ascii, fmt, str};
 
 use crate::ast::ByteSymbol;
 use crate::span::{Span, Symbol, kw, sym};

@@ -1,10 +1,14 @@
 [package]
 name = "harness-native"
 description = "Native macOS app for the harness: AppKit + Metal, Slang shaders, atlas text, a flecs world of devices and objects (den-native's stack, copied from github.com/andrewgazelka/den)"
-version = "0.1.0"
-edition = "2024"
 license = "Apache-2.0"
 publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [lib]
 name = "harness_native"
@@ -15,73 +19,83 @@ name = "harness-native"
 path = "src/main.rs"
 
 [dependencies]
-harness-native-blaze = { path = "../harness-native-blaze" }
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-harness-native-model = { path = "../harness-native-model" }
-harness-chat-library = { path = "../harness-chat-library" }
-harness-native-ui-inline = { path = "../harness-native-ui-inline" }
-harness-native-flecs = { path = "../harness-native-flecs", features = ["json"] }
-harness-native-ecs = { path = "../harness-native-ecs" }
-harness-native-api = { path = "../harness-native-api" }
-harness-native-ui-node-api = { path = "../harness-native-ui-node-api" }
-harness-native-ui-layout-api = { path = "../harness-native-ui-layout-api" }
-harness-native-ui-layout = { path = "../harness-native-ui-layout" }
-harness-native-scroll-physics = { path = "../harness-native-scroll-physics" }
-harness-native-ui-look-api = { path = "../harness-native-ui-look-api" }
-harness-native-ui-text-api = { path = "../harness-native-ui-text-api" }
-harness-native-ui-input-api = { path = "../harness-native-ui-input-api" }
-harness-native-ui-input = { path = "../harness-native-ui-input" }
-harness-native-ui-motion-api = { path = "../harness-native-ui-motion-api" }
-harness-native-ui-timeline-api = { path = "../harness-native-ui-timeline-api" }
-harness-native-ui-motion = { path = "../harness-native-ui-motion" }
-harness-native-ui-spring-api = { path = "../harness-native-ui-spring-api" }
-harness-native-ui-state-api = { path = "../harness-native-ui-state-api" }
-harness-native-ui-browser-api = { path = "../harness-native-ui-browser-api" }
-harness-native-ui-draw-api = { path = "../harness-native-ui-draw-api" }
-harness-native-ui-draw = { path = "../harness-native-ui-draw" }
-harness-native-ui-prims = { path = "../harness-native-ui-prims" }
-harness-native-ui-view = { path = "../harness-native-ui-view" }
-harness-native-render = { path = "../harness-native-render" }
-hyperion-ecs = { path = "../vendor/hyperion-ecs", features = ["pipeline", "meta"] }
-hyperion-flecs-c = { path = "../vendor/hyperion-flecs-c", features = ["prefab", "constraint_traits", "pipeline", "script", "script_input", "rest"] }
-harness-vt = { path = "../harness-vt" }
-harness-proto = { path = "../harness-proto" }
+# `std`: `ToValue`/`FromValue` for the std `String`/`Vec`/`PathBuf` the app still holds (phase 2 ports them).
+blaze-data = { workspace = true, features = ["std"] }
+blaze-hash.workspace = true
+blaze-json.workspace = true
+blaze-own.workspace = true
+blaze-std.workspace = true
+blaze-text.workspace = true
+harness-native-blaze.workspace = true
+pulldown-cmark = { workspace = true, features = ["html"] }
+harness-native-model.workspace = true
+harness-chat-library.workspace = true
+harness-native-ui-inline.workspace = true
+harness-native-flecs = { workspace = true, features = ["json"] }
+harness-native-ecs.workspace = true
+harness-native-api.workspace = true
+harness-native-ui-node-api.workspace = true
+harness-native-ui-layout-api.workspace = true
+harness-native-ui-layout.workspace = true
+harness-native-scroll-physics.workspace = true
+harness-native-ui-look-api.workspace = true
+harness-native-ui-text-api.workspace = true
+harness-native-ui-input-api.workspace = true
+harness-native-ui-input.workspace = true
+harness-native-ui-motion-api.workspace = true
+harness-native-ui-timeline-api.workspace = true
+harness-native-ui-motion.workspace = true
+harness-native-ui-spring-api.workspace = true
+harness-native-ui-state-api.workspace = true
+harness-native-ui-browser-api.workspace = true
+harness-native-ui-draw-api.workspace = true
+harness-native-ui-draw.workspace = true
+harness-native-ui-prims.workspace = true
+harness-native-ui-view.workspace = true
+harness-native-render.workspace = true
+hyperion-ecs = { workspace = true, features = ["pipeline", "meta"] }
+hyperion-flecs-c = { workspace = true, features = ["prefab", "constraint_traits", "pipeline", "script", "script_input", "rest"] }
+harness-vt.workspace = true
+harness-proto.workspace = true
 # Learn, the home: courses, spaced memory and the lesson walk (src/app/learn.rs).
-harness-learn = { path = "../harness-learn" }
-harness-ghostty-config = { path = "../harness-ghostty-config" }
-serde_json = "1"
-serde = { version = "1", features = ["derive"] }
-bytemuck = { version = "1", features = ["derive"] }
-png = "0.17"
-libc = "0.2"
+harness-learn.workspace = true
+harness-ghostty-config.workspace = true
+# Still read by genui's trees, the gallery and the maps card (their move to blaze-data's `Value` is its own piece).
+serde_json.workspace = true
+bytemuck.workspace = true
+png.workspace = true
+libc.workspace = true
 # den's typesetter: HarfRust shapes, read-fonts reads, ICU4X breaks, unicode-bidi orders. Pinned exactly as den pins them.
-harfrust = "=0.14.0"
-read-fonts = "=0.45.0"
-icu_segmenter = "=2.3.0"
-icu_properties = "=2.3.0"
-unicode-bidi = "=0.3.18"
+harfrust.workspace = true
+read-fonts.workspace = true
+icu_segmenter.workspace = true
+icu_properties.workspace = true
+unicode-bidi.workspace = true
 
 # The Mac's shell (src/window.rs): AppKit's window, events, menus and pasteboard.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = "0.3"
+objc2-app-kit.workspace = true
 
 # The phone's shell (src/ios.rs): UIKit's view, touches and keyboard.
 [target.'cfg(target_os = "ios")'.dependencies]
-objc2-ui-kit = "0.3"
+objc2-ui-kit.workspace = true
 
 # What both shells and the app's core use: Metal, layers, text, the run loop.
 [target.'cfg(target_vendor = "apple")'.dependencies]
-objc2 = "0.6"
-objc2-foundation = "0.3"
-objc2-metal = "0.3"
-objc2-quartz-core = "0.3"
-objc2-core-text = "0.3"
-objc2-core-graphics = "0.3"
-objc2-core-foundation = "0.3"
-dispatch2 = "0.3"
-block2 = "0.6"
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true
+objc2-quartz-core.workspace = true
+objc2-core-text.workspace = true
+objc2-core-graphics.workspace = true
+objc2-core-foundation.workspace = true
+dispatch2.workspace = true
+block2.workspace = true
 # The embedded browser's link to its host (src/app/browser.rs).
-harness-mach = { path = "../harness-mach" }
+harness-mach.workspace = true
 
 [lints.rust]
 unsafe_code = "allow"
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }

@@ -128,8 +128,6 @@ crates/blaze-format-core/src/verified.rs	SCHEMA	none
 crates/blaze-format-core/src/writer.rs	SCHEMA	none
 crates/blaze-format/src/lib.rs	SCHEMA	none
 crates/blaze-format/src/lib.rs	SPANS_SCHEMA	none
-crates/blaze-hashcons/src/persist.rs	PACK_SCHEMA	none
-crates/blaze-hashcons/src/persist.rs	SCHEMA	none
 crates/blaze-http/src/h3/config.rs	VERSION	none
 crates/blaze-keyed/src/kind.rs	LAYOUT	none
 crates/blaze-keyed/src/kind.rs	VERSION	none
@@ -169,7 +167,6 @@ crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_MAGIC	none
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_VERSION	none
 crates/blaze-lower/src/form.rs	ROW_FORMAT	none
 crates/blaze-macro-run/src/call.rs	FORMAT	test previous_format_1_is_refused
-crates/blaze-manifest/src/metadata.rs	VERSION	not persisted: cargo metadata's output, not blaze's
 crates/blaze-native/src/descriptor.rs	MAGIC	none
 crates/blaze-native/src/descriptor.rs	MAGIC_BNL1	none
 crates/blaze-native/src/descriptor.rs	MH_MAGIC_64	none
@@ -190,7 +187,6 @@ crates/blaze-pins/src/lib.rs	RUSTC_VERSION	none
 crates/blaze-proc-macro/src/comptime_patch.rs	COMPTIME_PATCH_VERSION	test comptime_patch_previous_version_is_distinct
 crates/blaze-proc-macro/src/record.rs	HOST_VERSION	test an_answer_of_a_previous_host_version_is_not_read
 crates/blaze-proc-macro/src/table.rs	MAGIC	none
-crates/blaze-protocol/src/lib.rs	SCHEMA	not persisted: the protocol's messages
 crates/blaze-record/src/list.rs	LAYOUT	none
 crates/blaze-remote/src/http3.rs	TICKETS_LAYOUT	none
 crates/blaze-remote/src/http3.rs	TICKETS_MAGIC	none
@@ -287,7 +283,6 @@ crates/blaze-tier/src/record/form.rs	MAGIC	none
 crates/blaze-tier/src/table.rs	TABLE_MAGIC	none
 crates/blaze-tokens/src/form.rs	TOKENS_SCHEMA	none
 crates/blaze-toolchain/src/record.rs	MAGIC	none
-crates/blaze-ty/src/portable.rs	MAGIC	none
 crates/blaze-typeck/src/checked_record.rs	CHECKED_RECORD_MAGIC	test previous_magic_bzchkd06_is_rejected
 crates/blaze-ui/src/slug.rs	BZG1_MAGIC	not persisted: static site font outline table built by gen/glyphtable.ts
 crates/blaze-ui/src/slug.rs	BZG1_VERSION	not persisted: static site font outline table built by gen/glyphtable.ts

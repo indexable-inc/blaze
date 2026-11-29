@@ -98,8 +98,20 @@ impl core::error::Error for SysError {}
 /// The error of `call`, from `errno`.
 #[cfg(target_os = "macos")]
 fn failed(call: &'static str, at: usize, len: usize) -> SysError {
-    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    SysError { call, errno, at, len }
+    SysError { call, errno: errno(), at, len }
+}
+
+/// The calling thread's `errno`, as a C library call that returned -1 left it: the crate's one
+/// reader of it outside a signal handler's save and restore (`signals.rs`, `sample/linux.rs`).
+/// macOS by blaze-sys (`__error`), Linux by the C library's `__errno_location` (the process's
+/// own libc set it: a raw system call of blaze-sys returns its error instead).
+pub(crate) fn errno() -> i32 {
+    #[cfg(target_os = "macos")]
+    let at = i32::from(blaze_sys::posix::signal::errno().raw());
+    // SAFETY: the calling thread's own `errno` cell, live and aligned for the thread's life.
+    #[cfg(target_os = "linux")]
+    let at = unsafe { *libc::__errno_location() };
+    at
 }
 
 /// Converts a `usize` to `u64` without an unchecked `as` cast.

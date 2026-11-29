@@ -5,11 +5,9 @@
 //! build script gets (native_script.rs `run_script`), narrowed to one compile:
 //!
 //! - the program: `bin/clang-23` of the shelf, run with `-fintegrated-cc1 -c` and
-//!   `--no-default-config`, reading no `clang.cfg`; C/C++ compiles run a single `-cc1` job
-//!   in-process (no `helpers`: Linux seccomp refuses `clone` without `CLONE_THREAD`), while
-//!   assembly (`.S` / `-xassembler-with-cpp` / `.s`) and `-save-temps*`/`-fno-integrated-cc1`
-//!   compiles spawn `clang-23` itself for `-cc1 -E` / `-cc1as` (`helpers: &[self.clang]`:
-//!   Landlock still permits executing only that one binary and no other);
+//!   `--no-default-config`, so it starts no helper (no `helpers`: it may exec nothing) and reads
+//!   no `clang.cfg`; the driver keeps a job in its own process only when it has one, so a `.S`
+//!   on Linux (preprocess, then assemble) is issued as two runs of one job each ([`Jobs`]);
 //! - reads: the package's folder, the script's `OUT_DIR` as its record laid, each dependency's
 //!   laid `OUT_DIR` (`DEP_*_INCLUDE`), the SDK, the shelf: each a tree root named by its
 //!   digest ([`Laid`]); nothing else but macOS's loader reads;
@@ -238,20 +236,10 @@ pub struct FileArea<'f> {
     pub folder: &'f str,
 }
 
-fn hex(digest: &[u8; 32]) -> [u8; 64] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (at, byte) in digest.iter().enumerate() {
-        out[2 * at] = HEX[usize::from(byte >> 4)];
-        out[2 * at + 1] = HEX[usize::from(byte & 15)];
-    }
-    out
-}
-
 impl FileArea<'_> {
     fn path<'b>(&self, sha256: &[u8; 32], suffix: &str, buf: &'b mut [u8; PATH_MOST]) -> Result<&'b str, StoreFailed> {
-        let name = hex(sha256);
-        let name = core::str::from_utf8(&name).map_err(|_| StoreFailed)?;
+        let mut digits = [0u8; 64];
+        let name = blaze_hex::encode_into(sha256, &mut digits).map_err(|_| StoreFailed)?;
         join(buf, &[self.folder, "/", name, suffix]).ok_or(StoreFailed)
     }
 }
@@ -513,18 +501,6 @@ fn lang_flags(lang: Lang) -> &'static [&'static str] {
     }
 }
 
-/// Whether `clang-23` will `posix_spawn` itself during `compile`:
-/// - `Lang::AsmCpp` (`.S` / `-xassembler-with-cpp`) runs two jobs (`-cc1 -E` + `-cc1as`), and
-///   `Lang::Asm` runs `-cc1as` (two jobs on Darwin); clang's `-fintegrated-cc1` cannot run
-///   multi-job pipelines in-process, so it spawns `self.clang`.
-/// - Explicit `-fno-integrated-cc1` or `-save-temps*` on C/C++ also spawns `self.clang`.
-/// Plain C/C++ compiles run a single `-cc1` job in-process and stay at `helpers: &[]` so Linux
-/// seccomp keeps `Filter { processes: false }` (`clone` without `CLONE_THREAD` returns `EPERM`).
-fn needs_self_exec(lang: Lang, args: &[&str]) -> bool {
-    matches!(lang, Lang::Asm | Lang::AsmCpp)
-        || args.iter().any(|arg| *arg == "-fno-integrated-cc1" || *arg == "-save-temps" || arg.starts_with("-save-temps="))
-}
-
 fn refused<'a>(alloc: Alloc<'a>, parts: &[&str]) -> Refused<'a> {
     let mut words = String::new_in(alloc);
     for part in parts {
@@ -628,29 +604,52 @@ impl CCompiler for ShelfClang<'_> {
             held.push(text(&["-ffile-prefix-map=", laid.host, "=", laid.guest]));
         }
         held.push(text(&["-ffile-prefix-map=", self.task_out, "=", self.roots.out]));
-        let depfile = text(&[self.task_out, "/", DEPFILE]);
-        held.push(text(&["-MD"]));
-        held.push(text(&["-MF"]));
-        held.push(depfile.clone());
-        // Assembly through the preprocessor (`.S`: aws-lc's, ring's) is two jobs in one clang:
-        // the preprocessor writes its text to a TEMPORARY file, which the assembler reads. With
-        // no `TMPDIR` that file is under the user's temporary folder, which the grant does not
-        // let it write, so the preprocessor failed and wrote no depfile (the run's ReadOutput of
-        // `.c-task.d`, ENOENT). `-save-temps=obj` names it `<task>/<source stem>.s` instead: in
-        // the folder it may write, under a name of the source's (a random temporary name would
-        // be in the object's debug info: rule 25), mapped to the guest `OUT_DIR` by the prefix
-        // map below; it is not stored (only the object is).
-        for flag in lang_flags(unit.lang) {
-            held.push(text(&[flag]));
-        }
-        held.push(text(&["-c"]));
-        held.push(self.host(unit.source, alloc)?);
-        held.push(text(&["-o"]));
         // Flat in the task folder: cc-rs's objects are in a folder of `OUT_DIR` the run does not
         // make; the object's path in the archive is its file name alone.
-        held.push(text(&[self.task_out, "/", object_name]));
-        let mut args: AVec<'a, &str> = Vec::with_capacity_in(held.len(), alloc);
-        args.extend(held.iter().map(|a| a.as_str()));
+        let object = text(&[self.task_out, "/", object_name]);
+        let source = self.host(unit.source, alloc)?;
+        let depfile = text(&[self.task_out, "/", DEPFILE]);
+        // The preprocessor's text, when the compile is two runs (assigned in that arm alone).
+        let text_at: AString<'a>;
+        // What every run of this compile shares (the flags above), then each run's own tail.
+        let mut first: AVec<'a, &str> = Vec::with_capacity_in(held.len() + 8, alloc);
+        first.extend(held.iter().map(|a| a.as_str()));
+        let mut second: AVec<'a, &str> = Vec::new_in(alloc);
+        first.extend(["-MD", "-MF", depfile.as_str()]);
+        match jobs_of(unit.lang, self.sysroot) {
+            // Assembly through the preprocessor (`.S`: aws-lc's, ring's) is two jobs in one
+            // clang: the preprocessor writes its text to a TEMPORARY file, which the assembler
+            // reads. With no `TMPDIR` that file is under the user's temporary folder, which the
+            // grant does not let it write, so the preprocessor failed and wrote no depfile (the
+            // run's ReadOutput of `.c-task.d`, ENOENT). `-save-temps=obj` names it `<task>/<source
+            // stem>.s` instead: in the folder it may write, under a name of the source's (a random
+            // temporary name would be in the object's debug info: rule 25), mapped to the guest
+            // `OUT_DIR` by the prefix map below; it is not stored (only the object is). macOS:
+            // Seatbelt lets the program exec itself, so the driver's two jobs run as it starts them.
+            Jobs::One => {
+                first.extend(lang_flags(unit.lang).iter().copied());
+                first.extend(["-c", source.as_str(), "-o", object.as_str()]);
+            }
+            // Linux: the driver runs `-fintegrated-cc1` in its own process only when it has ONE
+            // job; with two (preprocess, then `-cc1as`) it `posix_spawn`s itself for each, and
+            // the confinement refuses the child (blaze-sys linux/confine.rs `Filter { processes:
+            // false }`: a `clone` without `CLONE_THREAD` is EPERM; CI run 46051980331, 493 lines
+            // "posix_spawn failed: Operation not permitted" for psm, ring and corosensei). So the
+            // compile is issued as the two jobs, each a run of its own with one job and no child,
+            // and the sandbox stays as narrow as for C: the preprocessor writes `<task>/<source
+            // stem>.s` (the name `-save-temps=obj` gave it, so the object's debug info names the
+            // same file) and the depfile, then the assembler reads that text from the task folder.
+            // Neither run can start a program (`helpers` empty), as for C.
+            Jobs::PreprocessThenAssemble => {
+                let stem = preprocessed_stem(unit.source).ok_or_else(|| refused(alloc, &["a source with no file name: ", unit.source]))?;
+                text_at = text(&[self.task_out, "/", stem, ".s"]);
+                first.extend(["-E", source.as_str(), "-o", text_at.as_str()]);
+                second.extend(held.iter().map(|a| a.as_str()));
+                // The flags only the preprocessor reads (`-D`, `-std=`, warnings) are unused by
+                // the assembler's run; the driver would say so on each, and `-Werror` would fail it.
+                second.extend(["-Wno-unused-command-line-argument", "-x", "assembler", "-c", text_at.as_str(), "-o", object.as_str()]);
+            }
+        }
 
         // The roots: each laid folder a tree root by its digest; the task folder the output.
         let mut roots: AVec<'a, Root<'_>> = Vec::new_in(alloc);
@@ -669,18 +668,56 @@ impl CCompiler for ShelfClang<'_> {
 
         let files = CFiles { folders: &folders, out: OutDir { root: output, folder: self.task_out, package_root: None }, facts: self.facts };
         files.clear_output().map_err(|_| refused(alloc, &["the task folder could not be emptied: ", self.task_out]))?;
-        let env = [("SOURCE_DATE_EPOCH", "0")];
         let report = RelPath::new(DEPFILE, blaze_roots::Limits::SHIPPED.most_path).map_err(|_| refused(alloc, &["the depfile's name"]))?;
-        let self_clang = [self.clang];
-        let helpers: &[&str] = if needs_self_exec(unit.lang, unit.args.as_slice()) { &self_clang } else { &[] };
+        // The first run's depfile is the compile's read list (the preprocessor's, when two).
+        let reads = match self.run_clang(&first, roots, &mounts, &files, ReportSpec::Program { file: report, parser: &Depfile }, alloc)? {
+            Ok(reads) => reads,
+            Err(failed) => return Ok(failed),
+        };
+        // A compile reads its source at least: none read is a clang that wrote no depfile and
+        // still exited 0, whose object no read list could find again (rule 3).
+        if reads.is_empty() {
+            return Err(refused(alloc, &["clang exited 0 but wrote no depfile naming its reads: ", unit.source]));
+        }
+        // The assembler's run reads the preprocessor's text in the task folder alone (the output
+        // root; no package root, so the whole-roots report names nothing).
+        if !second.is_empty() {
+            if let Err(failed) = self.run_clang(&second, roots, &mounts, &files, ReportSpec::WholeRoots, alloc)? {
+                return Ok(failed);
+            }
+        }
+        // The depfile was the report; the object alone goes to the file area, renamed in.
+        std::fs::remove_file(depfile.as_str()).map_err(|_| refused(alloc, &["the depfile could not be removed: ", depfile.as_str()]))?;
+        let mut listed = listed_under(self.task_out).map_err(|e| refused(alloc, &["the task folder could not be listed: ", &e.to_string()]))?;
+        // The object alone: the preprocessed text (`-save-temps=obj`'s, or the first of two
+        // runs') is the compile's own step.
+        listed.retain(|entry| entry.name.as_str() == object_name);
+        let mut stored = Outputs::new_in(self.roots.out, alloc);
+        store_out_dir(self.task_out, self.area, &listed, &mut stored, FileLimits { bytes: u64::MAX, files: 1 }, alloc)
+            .map_err(|e| refused(alloc, &["the object could not be stored: ", &e.to_string()]))?;
+        let Some(object) = stored.stored.iter().find(|file| file.name.as_str() == object_name) else {
+            return Err(refused(alloc, &["the compile left no object named ", object_name]));
+        };
+        Ok(Compiled::Made { object: FileRef { sha256: object.sha256, len: object.len }, reads })
+    }
+}
+
+impl ShelfClang<'_> {
+    /// One confined run of the shelf's clang on `args` (the guest paths of its argv already
+    /// host paths) under this compile's `roots`: `Ok(Err(failed))` when clang said no (its
+    /// status and first lines), else the guest paths `report` named (none for
+    /// `ReportSpec::WholeRoots`). The spec starts no program (`helpers` empty): each run is ONE
+    /// driver job, run in clang's own process ([`jobs_of`]).
+    fn run_clang<'a>(&self, args: &[&str], roots: Roots<'_>, mounts: &[Mount<'_>], files: &CFiles<'_>, report: ReportSpec<'_>, alloc: Alloc<'a>) -> Result<Result<AVec<'a, AString<'a>>, Compiled<'a>>, Refused<'a>> {
+        let env = [("SOURCE_DATE_EPOCH", "0")];
         let spec = HermeticSpec::new(HermeticOpts {
             program: Program::Stored { name: "clang", digest: Digest(self.shelf.digest), path: self.clang },
-            args: &args,
+            args,
             env: &env,
             roots,
-            mounts: &mounts,
+            mounts,
             cwd: self.task_out,
-            helpers,
+            helpers: &[],
             helper_folders: &[],
             channels: &[],
             clock: ClockSpec::Fixed { unix_secs: 0 },
@@ -689,14 +726,14 @@ impl CCompiler for ShelfClang<'_> {
             deadline: Deadline::after(self.clock.now().since_start(), self.deadline),
             streams: HermeticStreams { stdout: Capture::Keep { most: MOST_STREAM }, stderr: Capture::Keep { most: MOST_STREAM } },
             level: Level::Inputs,
-            report: ReportSpec::Program { file: report, parser: &Depfile },
+            report,
         })
         .map_err(|error| {
             let mut words = String::from_str_in("the C task's spec was refused: ", alloc);
             _ = core::fmt::Write::write_fmt(&mut words, format_args!("{:?} ({:?})", error.fault, error.rule));
             Refused { words }
         })?;
-        let ran = self.hermetic.run(self.cx, &spec, &files, alloc).map_err(|error| {
+        let ran = self.hermetic.run(self.cx, &spec, files, alloc).map_err(|error| {
             let mut words = String::from_str_in("the compile was stopped or refused: ", alloc);
             _ = core::fmt::Write::write_fmt(&mut words, format_args!("{:?} ({:?})", error.fault, error.rule));
             Refused { words }
@@ -712,33 +749,47 @@ impl CCompiler for ShelfClang<'_> {
                 first_lines.push_str(self.shown(line, alloc).as_str());
                 first_lines.push('\n');
             }
-            return Ok(Compiled::Failed { status, first_lines });
+            return Ok(Err(Compiled::Failed { status, first_lines }));
         }
         // The reads as guest paths; the SDK's and the shelf's are covered by the toolchain's
         // identity in the pre key.
         let mut reads = Vec::new_in(alloc);
         for entry in ran.reads.checked().entries() {
             let Some(laid) = self.sources.get(entry.root.index()) else { continue };
-            reads.push(text(&[laid.guest, "/", entry.path.as_str()]));
+            let mut read = String::from_str_in(laid.guest, alloc);
+            read.push('/');
+            read.push_str(entry.path.as_str());
+            reads.push(read);
         }
-        // A compile reads its source at least: none read is a clang that wrote no depfile and
-        // still exited 0, whose object no read list could find again (rule 3).
-        if reads.is_empty() {
-            return Err(refused(alloc, &["clang exited 0 but wrote no depfile naming its reads: ", unit.source]));
-        }
-        // The depfile was the report; the object alone goes to the file area, renamed in.
-        std::fs::remove_file(depfile.as_str()).map_err(|_| refused(alloc, &["the depfile could not be removed: ", depfile.as_str()]))?;
-        let mut listed = listed_under(self.task_out).map_err(|e| refused(alloc, &["the task folder could not be listed: ", &e.to_string()]))?;
-        // The object alone: `-save-temps=obj`'s preprocessed text is the compile's own step.
-        listed.retain(|entry| entry.name.as_str() == object_name);
-        let mut stored = Outputs::new_in(self.roots.out, alloc);
-        store_out_dir(self.task_out, self.area, &listed, &mut stored, FileLimits { bytes: u64::MAX, files: 1 }, alloc)
-            .map_err(|e| refused(alloc, &["the object could not be stored: ", &e.to_string()]))?;
-        let Some(object) = stored.stored.iter().find(|file| file.name.as_str() == object_name) else {
-            return Err(refused(alloc, &["the compile left no object named ", object_name]));
-        };
-        Ok(Compiled::Made { object: FileRef { sha256: object.sha256, len: object.len }, reads })
+        Ok(Ok(reads))
     }
+}
+
+/// How a compile of `lang` is issued to the driver: one run, or two runs of one job each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Jobs {
+    /// `-c` of the source: one driver job (`-cc1`, or `-cc1as` for `.s`), in clang's process.
+    One,
+    /// `.S` on Linux: `-E` into the task folder, then `-x assembler -c` of that text. The
+    /// driver runs its jobs in its own process only when there is ONE (clang's Driver.cpp: more
+    /// than one job turns `InProcess` off), and the Linux confinement refuses a child; macOS's
+    /// Seatbelt lets the program exec itself, so its `.S` stays one run.
+    PreprocessThenAssemble,
+}
+
+fn jobs_of(lang: Lang, sysroot: Sysroot) -> Jobs {
+    match (lang, sysroot) {
+        (Lang::AsmCpp, Sysroot::LinuxHost | Sysroot::Pinned { .. }) => Jobs::PreprocessThenAssemble,
+        (Lang::AsmCpp, Sysroot::MacosSdk) | (Lang::C | Lang::Cxx | Lang::Asm, _) => Jobs::One,
+    }
+}
+
+/// The stem of the preprocessed text's file name for `source` (the file is `<stem>.s`, as
+/// `-save-temps=obj` names it): `None` for a source with no file name.
+fn preprocessed_stem(source: &str) -> Option<&str> {
+    let file = source.rsplit('/').next().filter(|f| !f.is_empty())?;
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    (!stem.is_empty()).then_some(stem)
 }
 
 fn replace_all<'a>(text: &str, from: &str, to: &str, alloc: Alloc<'a>) -> AString<'a> {
@@ -755,68 +806,28 @@ fn replace_all<'a>(text: &str, from: &str, to: &str, alloc: Alloc<'a>) -> AStrin
 
 #[cfg(test)]
 mod tests {
-    use core::time::Duration;
-
-    use super::{Depfile, Laid, PATH_MOST, join, laid_of, lang_flags, needs_self_exec, push_linux_sysroot_flags};
+    use super::{Depfile, Jobs, Laid, PATH_MOST, join, jobs_of, laid_of, lang_flags, preprocessed_stem, push_linux_sysroot_flags};
     use blaze_build_script::c_tasks::Lang;
-    use blaze_core::wait::Deadline;
-    use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};
-    use bstd::procs::hermetic::{Budget, Capture, ClockSpec, HermeticOpts, HermeticSpec, HermeticStreams, Level, Program, ReportParser, ReportSpec};
+    use blaze_build_script::toolchain::Sysroot;
+    use bstd::procs::hermetic::ReportParser;
 
-    /// Assembly compiles (`.S` / `-xassembler-with-cpp` like `psm` and `ring`, and `.s`) invoke
-    /// `clang-23` subprocesses via `posix_spawn` (`-cc1 -E` + `-cc1as`) and therefore must name
-    /// `clang-23` alone as a helper so Linux seccomp permits `clone` while Landlock keeps exec
-    /// restricted to that single binary. Plain C/C++ compiles run `-cc1` in-process and keep
-    /// `helpers: &[]` (`starts_programs() == false`).
+    /// CI run 46051980331: on Linux a `.S` (psm's `.s` under `-xassembler-with-cpp`, ring's,
+    /// corosensei's) was one clang run of two driver jobs, which clang starts as children, and
+    /// the confinement refused the child (`posix_spawn failed: Operation not permitted`). It is
+    /// two runs of one job each; C, C++ and plain `.s` stay one run, and macOS (whose Seatbelt
+    /// lets the program exec itself) keeps its one run.
     #[test]
-    fn self_exec_helpers_match_clang_job_model() {
-        assert!(needs_self_exec(Lang::AsmCpp, &[]));
-        assert!(needs_self_exec(Lang::Asm, &[]));
-        assert!(!needs_self_exec(Lang::C, &["-O2", "-fPIC"]));
-        assert!(!needs_self_exec(Lang::Cxx, &["-std=c++20"]));
-        assert!(needs_self_exec(Lang::C, &["-O2", "-save-temps=obj"]));
-        assert!(needs_self_exec(Lang::C, &["-save-temps"]));
-        assert!(needs_self_exec(Lang::Cxx, &["-fno-integrated-cc1"]));
-
-        let clang = "/shelf/bin/clang-23";
-        let roots_arr = [
-            Root { name: "shelf", kind: RootKind::Tree { tree: Digest([1; 32]) } },
-            Root { name: "out", kind: RootKind::Output },
-        ];
-        let mounts_arr = [
-            Mount { spelling: b"/shelf", root: RootId(0) },
-            Mount { spelling: b"/task", root: RootId(1) },
-        ];
-        let roots = Roots::new(&roots_arr).expect("roots");
-        let self_clang = [clang];
-        let build_spec = |lang: Lang| {
-            let helpers: &[&str] = if needs_self_exec(lang, &[]) { &self_clang } else { &[] };
-            HermeticSpec::new(HermeticOpts {
-                program: Program::Stored { name: "clang", digest: Digest([1; 32]), path: clang },
-                args: &["-c"],
-                env: &[("SOURCE_DATE_EPOCH", "0")],
-                roots,
-                mounts: &mounts_arr,
-                cwd: "/task",
-                helpers,
-                helper_folders: &[],
-                channels: &[],
-                clock: ClockSpec::Fixed { unix_secs: 0 },
-                seed: 0,
-                budget: Budget { cpu: Duration::from_secs(10), memory: 1 << 30, steps: None },
-                deadline: Deadline::after(Duration::ZERO, Duration::from_secs(10)),
-                streams: HermeticStreams { stdout: Capture::Keep { most: 4096 }, stderr: Capture::Keep { most: 4096 } },
-                level: Level::Inputs,
-                report: ReportSpec::WholeRoots,
-            })
-            .expect("valid hermetic spec")
-        };
-        let asm_spec = build_spec(Lang::AsmCpp);
-        assert!(asm_spec.starts_programs(), "AsmCpp must allow clang self-spawn on Linux seccomp");
-        assert_eq!(asm_spec.helpers(), [clang]);
-        let c_spec = build_spec(Lang::C);
-        assert!(!c_spec.starts_programs(), "plain C compile must keep Filter {{ processes: false }}");
-        assert!(c_spec.helpers().is_empty());
+    fn preprocessed_assembly_on_linux_is_two_runs_of_one_job() {
+        assert_eq!(jobs_of(Lang::AsmCpp, Sysroot::LinuxHost), Jobs::PreprocessThenAssemble);
+        assert_eq!(jobs_of(Lang::AsmCpp, Sysroot::Pinned { sha256: [0; 32] }), Jobs::PreprocessThenAssemble);
+        assert_eq!(jobs_of(Lang::AsmCpp, Sysroot::MacosSdk), Jobs::One);
+        for lang in [Lang::C, Lang::Cxx, Lang::Asm] {
+            assert_eq!(jobs_of(lang, Sysroot::LinuxHost), Jobs::One, "{lang:?}");
+            assert_eq!(jobs_of(lang, Sysroot::MacosSdk), Jobs::One, "{lang:?}");
+        }
+        assert_eq!(preprocessed_stem("/package/src/arch/aarch_aapcs64.s"), Some("aarch_aapcs64"));
+        assert_eq!(preprocessed_stem("/package/pregenerated/chacha-armv8-linux64.S"), Some("chacha-armv8-linux64"));
+        assert_eq!(preprocessed_stem("/package/src/"), None);
     }
 
     /// aws-lc's and ring's `.S`: clang's preprocessor writes a temporary file the assembler reads;

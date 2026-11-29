@@ -23,7 +23,7 @@ use blaze_own::{Soa, Vec, soa};
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, copy_remapped, each, filled},
+    dce::{Item, NONE, copy_remapped, each, filled, for_each_operand_use, for_each_use},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -766,11 +766,9 @@ fn record_rep_with_converts<A: Allocator>(
             break;
         }
         let mut src_vi = usize::MAX;
-        each(view, cur_vi, |sub| {
-            if let Item::Value(v) = sub {
-                src_vi = to_idx(v);
-            }
-        });
+        // Operand-only: `cur_vi` is a convert (`Zext`/`Sext`/`Trunc`/`Bitcast`), which has no
+        // targets; the scan wants its one source operand.
+        for_each_operand_use(view, cur_vi, |v| src_vi = to_idx(v));
         if src_vi >= len || src_vi == cur_vi || src_vi == param_vi {
             break;
         }
@@ -978,7 +976,10 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
 
     // O(N) whole-function state packed into one single-slab SoA: use summary, global loop
     // parameter replacement heads, per-block liveness stamps, per-segment pressure tables,
-    // and output value remapping.
+    // and output value remapping. The walk below keeps `each`'s two arms on purpose: `use_block`/
+    // `last_use_inst` take every use (edge args included), `same_block_val_uses` takes operand
+    // uses only (it defines "feeds only the exit edges" below), and the Edge arm needs the target
+    // block for `has_loop`. Heuristic only: no instruction moves past the terminator.
     let mut func_inst = FuncInstSoa::from_elem_in(
         FuncInstRow {
             use_block: NONE,
@@ -1164,51 +1165,52 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     let inst = seg_start + i;
                     let ops_begin = inst_ops.len();
                     op_starts.push(ops_begin);
-                    each(&view, inst, |item| {
-                        if let Item::Value(v) = item {
-                            let vi = to_idx(v);
-                            if vi >= seg_start && vi < seg_end {
-                                let p = vi - seg_start;
-                                if let Some(slot) = intra_val_uses.get_mut(p) {
-                                    *slot = slot.saturating_add(1);
-                                }
-                                if let Some(sp) = succs.get_mut(p) {
-                                    if sp.scan_for(&i).is_none() {
-                                        sp.push(i);
-                                        if let Some(pr) = pred_rem.get_mut(i) {
-                                            *pr += 1;
-                                        }
+                    // Operand-only: `inst` is a schedulable pure op (never a terminator), so it has
+                    // no targets; the terminator's edge args are counted in `use_block`/
+                    // `last_use_inst` above and the terminator never moves.
+                    for_each_operand_use(&view, inst, |v| {
+                        let vi = to_idx(v);
+                        if vi >= seg_start && vi < seg_end {
+                            let p = vi - seg_start;
+                            if let Some(slot) = intra_val_uses.get_mut(p) {
+                                *slot = slot.saturating_add(1);
+                            }
+                            if let Some(sp) = succs.get_mut(p) {
+                                if sp.scan_for(&i).is_none() {
+                                    sp.push(i);
+                                    if let Some(pr) = pred_rem.get_mut(i) {
+                                        *pr += 1;
                                     }
                                 }
                             }
-                            if counts_for_live_pressure(Ty(at_u16(view.tys, vi)), view.op(vi)) {
-                                let mut dup = false;
-                                for idx in ops_begin..inst_ops.len() {
-                                    if at_usize(&inst_ops, idx) == vi {
-                                        dup = true;
-                                        break;
-                                    }
+                        }
+                        if counts_for_live_pressure(Ty(at_u16(view.tys, vi)), view.op(vi)) {
+                            let mut dup = false;
+                            for idx in ops_begin..inst_ops.len() {
+                                if at_usize(&inst_ops, idx) == vi {
+                                    dup = true;
+                                    break;
                                 }
-                                if !dup {
-                                    inst_ops.push(vi);
-                                    if at_u32(seg_stamp, vi) != cur_stamp {
-                                        set_at(seg_stamp, vi, cur_stamp);
-                                        set_at(seg_rem_uses, vi, 1);
-                                        set_at(rem_non_exit_uses, vi, 0);
-                                        let ub = at_u32(use_block, vi);
-                                        let defined_outside_block =
-                                            vi < range.start || vi >= range.end;
-                                        let is_lo = (has_loop && defined_outside_block)
-                                            || (ub != NONE
-                                                && (ub != b32
-                                                    || to_idx(at_u32(last_use_inst, vi)) >= seg_end));
-                                        set_flag8(func_flags, vi, FUNC_SEG_LIVE_OUT, is_lo);
-                                        if vi < seg_start || vi >= seg_end {
-                                            region_live += 1;
-                                        }
-                                    } else if let Some(slot) = seg_rem_uses.get_mut(vi) {
-                                        *slot += 1;
+                            }
+                            if !dup {
+                                inst_ops.push(vi);
+                                if at_u32(seg_stamp, vi) != cur_stamp {
+                                    set_at(seg_stamp, vi, cur_stamp);
+                                    set_at(seg_rem_uses, vi, 1);
+                                    set_at(rem_non_exit_uses, vi, 0);
+                                    let ub = at_u32(use_block, vi);
+                                    let defined_outside_block =
+                                        vi < range.start || vi >= range.end;
+                                    let is_lo = (has_loop && defined_outside_block)
+                                        || (ub != NONE
+                                            && (ub != b32
+                                                || to_idx(at_u32(last_use_inst, vi)) >= seg_end));
+                                    set_flag8(func_flags, vi, FUNC_SEG_LIVE_OUT, is_lo);
+                                    if vi < seg_start || vi >= seg_end {
+                                        region_live += 1;
                                     }
+                                } else if let Some(slot) = seg_rem_uses.get_mut(vi) {
+                                    *slot += 1;
                                 }
                             }
                         }
@@ -1279,18 +1281,10 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                         let orig_p32 = to_u32(orig_p);
                         for post in seg_end..range.end {
                             let mut uses_p = false;
-                            each(&view, post, |item| match item {
-                                Item::Value(v) if v == orig_p32 => uses_p = true,
-                                Item::Edge(edge) => {
-                                    if let Some((es, ec)) = edge.args {
-                                        for k in 0..ec {
-                                            if at_u32(view.extra, es + k) == orig_p32 {
-                                                uses_p = true;
-                                            }
-                                        }
-                                    }
+                            for_each_use(&view, post, |v| {
+                                if v == orig_p32 {
+                                    uses_p = true;
                                 }
-                                _ => {}
                             });
                             if uses_p {
                                 saw_use = true;
@@ -1356,30 +1350,14 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     blk_used.clear();
                     for inst in range.start..range.end {
                         let inst32 = to_u32(inst);
-                        each(&view, inst, |item| match item {
-                            Item::Value(v) => {
-                                let vi = to_idx(v);
-                                if vi < len && is_gpr_live_pressure(&view, vi) {
-                                    if at_u32(blk_stamp, vi) != cur_blk_stamp {
-                                        set_at(blk_stamp, vi, cur_blk_stamp);
-                                        blk_used.push(vi);
-                                    }
-                                    set_at(blk_last_use, vi, inst32);
+                        for_each_use(&view, inst, |v| {
+                            let vi = to_idx(v);
+                            if vi < len && is_gpr_live_pressure(&view, vi) {
+                                if at_u32(blk_stamp, vi) != cur_blk_stamp {
+                                    set_at(blk_stamp, vi, cur_blk_stamp);
+                                    blk_used.push(vi);
                                 }
-                            }
-                            Item::Edge(edge) => {
-                                if let Some((start, count)) = edge.args {
-                                    for k in 0..count {
-                                        let vi = to_idx(at_u32(view.extra, start + k));
-                                        if vi < len && is_gpr_live_pressure(&view, vi) {
-                                            if at_u32(blk_stamp, vi) != cur_blk_stamp {
-                                                set_at(blk_stamp, vi, cur_blk_stamp);
-                                                blk_used.push(vi);
-                                            }
-                                            set_at(blk_last_use, vi, inst32);
-                                        }
-                                    }
-                                }
+                                set_at(blk_last_use, vi, inst32);
                             }
                         });
                     }
@@ -1426,11 +1404,9 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // immediately with full priority once the dying state is killed!
             let mut term_cond_vi = usize::MAX;
             if view.op(term) == Op::Br {
-                each(&view, term, |item| {
-                    if let Item::Value(v) = item {
-                        term_cond_vi = to_idx(v);
-                    }
-                });
+                // Operand-only: the scan wants the `br`'s condition operand, not the values its
+                // targets are passed.
+                for_each_operand_use(&view, term, |v| term_cond_vi = to_idx(v));
             }
             {
                 let (_, lats, intra_val_uses, height, _, _, _, seg_flags) = seg.columns_mut();
@@ -1522,10 +1498,9 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                                     Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast
                                 ) {
                                     let mut src_vi = usize::MAX;
-                                    each(&view, seg_start + node, |sub| {
-                                        if let Item::Value(v) = sub {
-                                            src_vi = to_idx(v);
-                                        }
+                                    // Operand-only: a convert has no targets; this wants its source.
+                                    for_each_operand_use(&view, seg_start + node, |v| {
+                                        src_vi = to_idx(v);
                                     });
                                     if src_vi >= seg_start && src_vi < seg_start + node {
                                         let prev = src_vi - seg_start;
@@ -1960,27 +1935,12 @@ mod tests {
         let mut inst_ops: Vec<Vec<usize, TestHeap>, TestHeap> = Vec::with_capacity_in(len, TestHeap);
         for inst in 0..len {
             let mut ops: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
-            each(&view, inst, |item| match item {
-                Item::Value(v) => {
-                    let vi = to_idx(v);
-                    if ops.scan_for(&vi).is_none() {
-                        ops.push(vi);
-                        if let Some(slot) = rem_uses.get_mut(vi) {
-                            *slot += 1;
-                        }
-                    }
-                }
-                Item::Edge(edge) => {
-                    if let Some((start, count)) = edge.args {
-                        for k in 0..count {
-                            let vi = to_idx(at_u32(view.extra, start + k));
-                            if ops.scan_for(&vi).is_none() {
-                                ops.push(vi);
-                                if let Some(slot) = rem_uses.get_mut(vi) {
-                                    *slot += 1;
-                                }
-                            }
-                        }
+            for_each_use(&view, inst, |v| {
+                let vi = to_idx(v);
+                if ops.scan_for(&vi).is_none() {
+                    ops.push(vi);
+                    if let Some(slot) = rem_uses.get_mut(vi) {
+                        *slot += 1;
                     }
                 }
             });
@@ -2417,11 +2377,10 @@ mod tests {
 
         let mut val_uses = filled(sv.len(), 0u32, &TestHeap);
         for inst in 0..sv.len() {
-            each(&sv, inst, |item| {
-                if let Item::Value(v) = item {
-                    if let Some(slot) = val_uses.get_mut(to_idx(v)) {
-                        *slot = slot.saturating_add(1);
-                    }
+            // Operand-only: separates the non-edge select from the edge-only one.
+            for_each_operand_use(&sv, inst, |v| {
+                if let Some(slot) = val_uses.get_mut(to_idx(v)) {
+                    *slot = slot.saturating_add(1);
                 }
             });
         }
@@ -2547,11 +2506,10 @@ mod tests {
         let loop_range = sv.block(Block(1));
         let mut same_blk_uses = filled(sv.len(), 0u32, &TestHeap);
         for inst in loop_range.clone() {
-            each(&sv, inst, |item| {
-                if let Item::Value(v) = item {
-                    if let Some(slot) = same_blk_uses.get_mut(to_idx(v)) {
-                        *slot = slot.saturating_add(1);
-                    }
+            // Operand-only: separates a select with an in-block reader from an edge-only one.
+            for_each_operand_use(&sv, inst, |v| {
+                if let Some(slot) = same_blk_uses.get_mut(to_idx(v)) {
+                    *slot = slot.saturating_add(1);
                 }
             });
         }
@@ -2795,11 +2753,10 @@ mod tests {
         let body_range = sv.block(Block(2));
         let mut same_blk_uses = filled(sv.len(), 0u32, &TestHeap);
         for inst in body_range.clone() {
-            each(&sv, inst, |item| {
-                if let Item::Value(v) = item {
-                    if let Some(slot) = same_blk_uses.get_mut(to_idx(v)) {
-                        *slot = slot.saturating_add(1);
-                    }
+            // Operand-only: separates a select with an in-block reader from an edge-only one.
+            for_each_operand_use(&sv, inst, |v| {
+                if let Some(slot) = same_blk_uses.get_mut(to_idx(v)) {
+                    *slot = slot.saturating_add(1);
                 }
             });
         }
@@ -3075,11 +3032,10 @@ mod tests {
         let body_range = sv.block(Block(2));
         let mut same_blk_uses = filled(sv.len(), 0u32, &TestHeap);
         for inst in body_range.clone() {
-            each(&sv, inst, |item| {
-                if let Item::Value(v) = item {
-                    if let Some(slot) = same_blk_uses.get_mut(to_idx(v)) {
-                        *slot = slot.saturating_add(1);
-                    }
+            // Operand-only: separates a select with an in-block reader from an edge-only one.
+            for_each_operand_use(&sv, inst, |v| {
+                if let Some(slot) = same_blk_uses.get_mut(to_idx(v)) {
+                    *slot = slot.saturating_add(1);
                 }
             });
         }
@@ -3088,11 +3044,10 @@ mod tests {
         for inst in body_range {
             if sv.op(inst) == Op::Select {
                 let mut reads_r2 = false;
-                each(&sv, inst, |item| {
-                    if let Item::Value(v) = item {
-                        if to_idx(v) == r2_vi {
-                            reads_r2 = true;
-                        }
+                // Operand-only: a select has no targets; does it read `r2`?
+                for_each_operand_use(&sv, inst, |v| {
+                    if to_idx(v) == r2_vi {
+                        reads_r2 = true;
                     }
                 });
                 if reads_r2 {
@@ -3248,27 +3203,12 @@ mod tests {
             Vec::with_capacity_in(sv.len(), TestHeap);
         for inst in 0..sv.len() {
             let mut ops: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
-            each(&sv, inst, |item| match item {
-                Item::Value(v) => {
-                    let vi = to_idx(v);
-                    if ops.scan_for(&vi).is_none() {
-                        ops.push(vi);
-                        if let Some(slot) = rem_uses.get_mut(vi) {
-                            *slot += 1;
-                        }
-                    }
-                }
-                Item::Edge(edge) => {
-                    if let Some((start, count)) = edge.args {
-                        for k in 0..count {
-                            let vi = to_idx(at_u32(sv.extra, start + k));
-                            if ops.scan_for(&vi).is_none() {
-                                ops.push(vi);
-                                if let Some(slot) = rem_uses.get_mut(vi) {
-                                    *slot += 1;
-                                }
-                            }
-                        }
+            for_each_use(&sv, inst, |v| {
+                let vi = to_idx(v);
+                if ops.scan_for(&vi).is_none() {
+                    ops.push(vi);
+                    if let Some(slot) = rem_uses.get_mut(vi) {
+                        *slot += 1;
                     }
                 }
             });
@@ -3439,11 +3379,10 @@ mod tests {
             match sv.op(inst) {
                 Op::Add => {
                     let mut reads_e_of = false;
-                    each(&sv, inst, |item| {
-                        if let Item::Value(v) = item {
-                            if to_idx(v) == seg_start {
-                                reads_e_of = true;
-                            }
+                    // Operand-only: an `add` has no targets.
+                    for_each_operand_use(&sv, inst, |v| {
+                        if to_idx(v) == seg_start {
+                            reads_e_of = true;
                         }
                     });
                     if reads_e_of {
@@ -3485,27 +3424,12 @@ mod tests {
             Vec::with_capacity_in(sv.len(), TestHeap);
         for inst in 0..sv.len() {
             let mut ops: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
-            each(&sv, inst, |item| match item {
-                Item::Value(v) => {
-                    let vi = to_idx(v);
-                    if ops.scan_for(&vi).is_none() {
-                        ops.push(vi);
-                        if let Some(slot) = rem_uses.get_mut(vi) {
-                            *slot += 1;
-                        }
-                    }
-                }
-                Item::Edge(edge) => {
-                    if let Some((start, count)) = edge.args {
-                        for k in 0..count {
-                            let vi = to_idx(at_u32(sv.extra, start + k));
-                            if ops.scan_for(&vi).is_none() {
-                                ops.push(vi);
-                                if let Some(slot) = rem_uses.get_mut(vi) {
-                                    *slot += 1;
-                                }
-                            }
-                        }
+            for_each_use(&sv, inst, |v| {
+                let vi = to_idx(v);
+                if ops.scan_for(&vi).is_none() {
+                    ops.push(vi);
+                    if let Some(slot) = rem_uses.get_mut(vi) {
+                        *slot += 1;
                     }
                 }
             });
@@ -3707,11 +3631,10 @@ mod tests {
                         of_val_pos = Some(inst);
                     } else if let Some(and_i) = and_pos {
                         let mut reads_and = false;
-                        each(&sv, inst, |item| {
-                            if let Item::Value(v) = item {
-                                if to_idx(v) == and_i {
-                                    reads_and = true;
-                                }
+                        // Operand-only: an `add` has no targets.
+                        for_each_operand_use(&sv, inst, |v| {
+                            if to_idx(v) == and_i {
+                                reads_and = true;
                             }
                         });
                         if reads_and {
@@ -3763,27 +3686,12 @@ mod tests {
             Vec::with_capacity_in(sv.len(), TestHeap);
         for inst in 0..sv.len() {
             let mut ops: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
-            each(&sv, inst, |item| match item {
-                Item::Value(v) => {
-                    let vi = to_idx(v);
-                    if ops.scan_for(&vi).is_none() {
-                        ops.push(vi);
-                        if let Some(slot) = rem_uses.get_mut(vi) {
-                            *slot += 1;
-                        }
-                    }
-                }
-                Item::Edge(edge) => {
-                    if let Some((start, count)) = edge.args {
-                        for k in 0..count {
-                            let vi = to_idx(at_u32(sv.extra, start + k));
-                            if ops.scan_for(&vi).is_none() {
-                                ops.push(vi);
-                                if let Some(slot) = rem_uses.get_mut(vi) {
-                                    *slot += 1;
-                                }
-                            }
-                        }
+            for_each_use(&sv, inst, |v| {
+                let vi = to_idx(v);
+                if ops.scan_for(&vi).is_none() {
+                    ops.push(vi);
+                    if let Some(slot) = rem_uses.get_mut(vi) {
+                        *slot += 1;
                     }
                 }
             });

@@ -243,11 +243,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             fargs.clear();
             fargs.extend_from_slice(ex.out.view().list(fargs_list)?);
-            let Ok(fargs_len) = u32::try_from(fargs.len()) else { continue };
+            let fargs_len = u32::try_from(fargs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
             let wc = match self.reads.predicates(k) {
                 Ok(wc) => wc,
-                Err(Stop::Need(_)) if self.reads.stopped() => return Ok(()),
-                Err(Stop::Need(_)) => continue,
+                // A `Need` is the run's hole, already recorded (world.rs `record_with`): the
+                // run makes no result and writeback.rs returns its need, so the driver comes
+                // back with the answer. No row is filed past it.
+                Err(Stop::Need(_)) => return Ok(()),
                 Err(Stop::Error(err)) => return Err(err),
             };
             for &clause in wc.clauses {
@@ -259,7 +261,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if cname.is_none() && inert.has(trait_) {
                     continue;
                 }
-                let Ok(formal_list) = wc.types.list(formal) else { continue };
+                let formal_list = wc.types.list(formal)?;
                 if !params_in_bounds(wc.types, formal_list, fargs_len, alloc)? {
                     continue;
                 }
@@ -489,9 +491,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let mut astack: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
                 let mut akids: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
                 astack.push(h.self_ty);
-                if let Ok(targs) = h.types.list(h.trait_args.list()) {
-                    astack.extend_from_slice(targs);
-                }
+                astack.extend_from_slice(h.types.list(h.trait_args.list())?);
                 if let Some(assoc_name) = row_name
                     && let Some(&(_, val_ty)) = h.assoc_types.iter().find(|&&(n, _)| n == assoc_name)
                 {
@@ -501,20 +501,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 while let Some(t) = astack.pop() {
                     asteps += 1;
                     if asteps > MOST_NODES {
-                        break;
+                        return Err(CheckError::Limit(Limit::Solver));
                     }
-                    let Ok(node) = h.types.node(t) else { break };
+                    let node = h.types.node(t)?;
                     if let PNode::Alias { trait_: nt, name: nn, args: na } = node {
                         aliases.push((nt, nn, na));
                     }
                     akids.clear();
-                    if h.types.children_of(node, &mut akids).is_ok() {
-                        astack.extend_from_slice(&akids);
-                    }
+                    h.types.children_of(node, &mut akids)?;
+                    astack.extend_from_slice(&akids);
                 }
-                let Ok(iargs_u32) = u32::try_from(iargs.len()) else { continue };
+                let iargs_u32 = u32::try_from(iargs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
                 for (nt, nn, na) in aliases {
-                    let Ok(formal_list) = h.types.list(na) else { continue };
+                    let formal_list = h.types.list(na)?;
                     if !params_in_bounds(h.types, formal_list, iargs_u32, alloc)? {
                         continue;
                     }
@@ -556,15 +555,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // `try_impl`); one not answered here files no row (never a wait at writeback).
             let wc = match self.reads.predicates(imp) {
                 Ok(wc) => wc,
-                // A world that stops at holes stops here ([`Self::selected_rows`]).
-                Err(Stop::Need(_)) if self.reads.stopped() => return Ok(()),
-                Err(Stop::Need(_)) => continue,
+                // A `Need` is the run's hole, already recorded (world.rs `record_with`): the
+                // run makes no result and writeback.rs returns its need ([`Self::selected_rows`]).
+                Err(Stop::Need(_)) => return Ok(()),
                 Err(Stop::Error(err)) => return Err(err),
             };
-            let iargs_len = match u32::try_from(iargs.len()) {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
+            let iargs_len = u32::try_from(iargs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
             for &clause in wc.clauses {
                 let (trait_, cname, formal, proj_term) = match clause {
                     PClause::Trait { trait_, args: formal } => (trait_, None, formal, None),
@@ -574,7 +570,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if cname.is_none() && inert.has(trait_) {
                     continue;
                 }
-                let Ok(formal_list) = wc.types.list(formal) else { continue };
+                let formal_list = wc.types.list(formal)?;
                 if !params_in_bounds(wc.types, formal_list, iargs_len, alloc)? {
                     continue;
                 }
@@ -1984,16 +1980,13 @@ fn scan_proj_clauses<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Option<PTy>, CheckError> {
     let sub_len = match subst {
-        Some(s) => match u32::try_from(s.len()) {
-            Ok(n) => n,
-            Err(_) => return Ok(None),
-        },
+        Some(s) => u32::try_from(s.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
         None => 0,
     };
     for &clause in clauses {
         match clause {
             PClause::Projection { trait_: pt, name: pn, args: pargs, term } => {
-                let Ok(plist) = src.list(pargs) else { continue };
+                let plist = src.list(pargs)?;
                 let Some(&p0) = plist.first() else { continue };
                 if let Some(sub_args) = subst {
                     if !params_in_bounds(src, plist, sub_len, alloc)? {
@@ -2057,7 +2050,7 @@ fn scan_proj_clauses<'a>(
                 if inert.has(ct) || work.len() >= limit {
                     continue;
                 }
-                let Ok(clist) = src.list(cargs) else { continue };
+                let clist = src.list(cargs)?;
                 let Some(&c0_raw) = clist.first() else { continue };
                 if let Some(sub_args) = subst {
                     if !params_in_bounds(src, clist, sub_len, alloc)? {

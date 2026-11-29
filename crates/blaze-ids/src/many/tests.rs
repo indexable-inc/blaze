@@ -2,6 +2,8 @@
 //! AVX-512 when the CPU has it; the last blocks are the same IDs at every width and on every
 //! x86 path; the register transposes (`blaze_blake3::lanes`') are the scalar one.
 
+use blaze_own::testing::TestHeap;
+
 use super::*;
 
 fn noise(len: usize, seed: u64) -> Vec<u8> {
@@ -32,7 +34,8 @@ fn leading_blocks_are_alike_at_every_width() {
         let inputs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
         for &count in COUNTS {
             let members: Vec<u32> = (0..count as u32).rev().collect();
-            let (mut eight, mut sixteen, mut dispatched) = (Vec::new(), Vec::new(), Vec::new());
+            let cvs = || blaze_own::Vec::new_in(TestHeap);
+            let (mut eight, mut sixteen, mut dispatched) = (cvs(), cvs(), cvs());
             leading_lanes_of::<8>(&key, &inputs, &members, blocks, &mut eight);
             leading_lanes_of::<16>(&key, &inputs, &members, blocks, &mut sixteen);
             leading_lanes(&key, &inputs, &members, blocks, &mut dispatched);
@@ -41,12 +44,12 @@ fn leading_blocks_are_alike_at_every_width() {
             #[cfg(target_arch = "x86_64")]
             {
                 if std::arch::is_x86_feature_detected!("avx512f") {
-                    let mut wide = Vec::new();
+                    let mut wide = cvs();
                     x86::leading_lanes_avx512(&key, &inputs, &members, blocks, &mut wide);
                     assert_eq!(eight, wide, "{blocks} blocks, {count} members, AVX-512");
                 }
                 if std::arch::is_x86_feature_detected!("avx2") {
-                    let mut narrow = Vec::new();
+                    let mut narrow = cvs();
                     x86::leading_lanes_avx2(&key, &inputs, &members, blocks, &mut narrow);
                     assert_eq!(eight, narrow, "{blocks} blocks, {count} members, AVX2");
                 }

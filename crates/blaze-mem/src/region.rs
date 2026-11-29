@@ -16,14 +16,15 @@
 //! one is huge pages from its second 2 MB on (and from its first under transparent huge
 //! pages, collapsed when it outgrows it).
 
-use std::{
-    io,
+use core::{
     ops::Range,
     ptr::NonNull,
-    sync::{PoisonError, atomic::AtomicUsize, atomic::Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
+// The mutex is `RESERVED_GROWTH`'s (below).
+use std::sync::PoisonError;
 
-use crate::{MemError, Tag, huge::Pages, os, tag};
+use crate::{MemError, OsError, Tag, huge::Pages, os, tag};
 
 /// The largest single commit: past it a region grows 64 MB per system call.
 const MAX_STEP: usize = 64 << 20;
@@ -491,16 +492,9 @@ impl Region {
     ///
     /// On a sparse region ([`Region::reserve_sparse`]), whose bytes must stay readable: its
     /// owner reads past the committed prefix.
-    pub fn decommit_after(&mut self, keep: usize) -> io::Result<()> {
+    pub fn decommit_after(&mut self, keep: usize) -> Result<(), OsError> {
         if self.sparse {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                // alloc: the error of a refused decommit, once
-                format!(
-                    "a sparse {:?} region of {} bytes is never decommitted: its owner reads past what it committed",
-                    self.tag, self.reserved
-                ),
-            ));
+            return Err(OsError::SparseDecommit { tag: self.tag, reserved: self.reserved });
         }
         let keep = crate::align::checked_align_up(keep, self.unit(keep))
             .unwrap_or(self.reserved)

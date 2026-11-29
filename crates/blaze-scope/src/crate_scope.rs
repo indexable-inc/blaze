@@ -15,9 +15,9 @@
 //! hash maps this entry read before, is kept as the control form the in-place reads are tested
 //! equal against ([`Form::Heap`], rule 78).
 
-use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use core::time::Duration;
 
+use blaze_core::lock::{Lock, LockGuard, Signal};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -927,8 +927,8 @@ impl<'a> Queue<'a> {
     }
 }
 
-fn locked<'q, 'a>(queue: &'q Mutex<Queue<'a>>) -> MutexGuard<'q, Queue<'a>> {
-    queue.lock().unwrap_or_else(|poisoned| panic!("the names ready queue's lock was poisoned by a panic while held: {poisoned}"))
+fn locked<'q, 'a>(queue: &'q Lock<Queue<'a>>) -> LockGuard<'q, Queue<'a>> {
+    queue.lock()
 }
 
 pub(crate) fn resolve_by_records_with<'a, S: SourceTexts<'a>, P: Par>(
@@ -1014,7 +1014,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
         }
     }
     let ready_now: AVec<'a, usize> = AVec::from_iter_in((0..n).filter(|&at| blocked[at] == 0), alloc);
-    let queue = Mutex::new(Queue {
+    let queue = Lock::new("names.ready_queue", Queue {
         records: AVec::from_iter_in(crates.iter().map(|_| None), alloc),
         digests: AVec::from_iter_in(crates.iter().map(|_| None), alloc),
         out: AVec::from_iter_in(crates.iter().map(|_| None), alloc),
@@ -1025,20 +1025,20 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
         needs: 0,
         failed: None,
     });
-    let woken = Condvar::new();
+    let woken = Signal::new("names.ready_queue.woken");
     let prepares = Prepares::new_in(bump);
     let rank_of = |at: usize| (ready.rank.map_or(0, |r| r[at]), pos[at]);
     let worker = |w: usize| {
         loop {
             // Take the best ready crate, or wait for one.
             let at = {
-                let q = locked(&queue);
+                let mut q = locked(&queue);
                 let idle = |q: &mut Queue<'a>| q.failed.is_none() && q.left > 0 && q.ready.is_empty() && q.in_flight > 0;
-                let (mut q, waited) = woken.wait_timeout_while(q, ready.wait, idle).unwrap_or_else(|poisoned| panic!("the names ready queue's lock was poisoned by a panic while held: {poisoned}"));
+                let timed_out = woken.wait_while_for(&mut q, idle, ready.wait);
                 if q.failed.is_some() || q.left == 0 {
                     return;
                 }
-                if waited.timed_out() && q.ready.is_empty() {
+                if timed_out && q.ready.is_empty() {
                     let at = graph.order().iter().map(|id| id.index()).find(|&at| q.out[at].is_none()).unwrap_or(0);
                     Queue::fail(&mut q, 0, at, CrateScopeError::Stalled { krate: crates[at].name, waited: ready.wait });
                     woken.notify_all();
@@ -1192,7 +1192,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     k.made(at, &done.record, &done.inner, &read);
                     if k.keeps_names() {
                         par.stage(crate::task::Stage::NamesRecord);
-                        let names = crate::names_record::encode(done.names, alloc).unwrap_or_else(|e| panic!("the names record of `{}` did not write: {e:?}", input.name));
+                        let names = crate::names_record::encode(blaze_own::Arena::of(bump), done.names).unwrap_or_else(|e| panic!("the names record of `{}` did not write: {e:?}", input.name));
                         k.names(at, &names);
                     }
                     if k.keeps_items() {
@@ -1244,7 +1244,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     };
     let mut ran = AVec::new_in(alloc);
     par.map(ready.workers.max(1), worker, &mut ran);
-    let q = queue.into_inner().unwrap_or_else(|poisoned| panic!("the names ready queue's lock was poisoned by a panic while held: {poisoned}"));
+    let q = queue.into_inner();
     if let Some((_, at, e)) = q.failed {
         return Err((at, e));
     }
@@ -1337,8 +1337,8 @@ fn resolve_crate_decoded<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         // `call_scratch` frame, copying ONLY the final record bytes into the crate frame
         // (~110 MB saved on `core`, rule 11). When `!write_inner`, `inner` is skipped completely.
         let mut written = None;
-        let mode = par.call_scratch(&mut |scratch_alloc| {
-            written = Some(write_records_opt(&names, built, leak_private, write_inner, scratch_alloc).map(|Records { exports, inner }| {
+        let mode = par.call_scratch(&mut |scratch| {
+            written = Some(write_records_opt(&names, built, leak_private, write_inner, scratch.alloc()).map(|Records { exports, inner }| {
                 let mut out_exports = RecordBytes::with_capacity_in(exports.len(), alloc);
                 out_exports.extend_from_slice(&exports);
                 let out_inner = if write_inner {
@@ -1419,7 +1419,7 @@ impl<P: Par> Par for OfMembers<'_, P> {
         self.par.stage(stage);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Alloc<'_>)) -> crate::task::Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> crate::task::Scratch {
         self.par.call_scratch(work)
     }
 
@@ -1476,7 +1476,7 @@ impl<P: Par> Par for Strategy<'_, P> {
         self.par.stage(stage);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Alloc<'_>)) -> crate::task::Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> crate::task::Scratch {
         self.par.call_scratch(work)
     }
 
@@ -1601,7 +1601,7 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
         // frame with every body's work kept (21 Nov 05:33). No macro call is open here (the
         // crate is solved), and a body's own calls run in this frame (resolve.rs
         // `solve_held_body_scratch`), so the scratch is never asked twice at once.
-        let hook = |work: &mut dyn FnMut(Alloc<'_>)| par.call_scratch(work);
+        let hook = |work: &mut dyn FnMut(blaze_own::Arena<'_>)| par.call_scratch(work);
         for held in c.bodies.iter() {
             match crate::body_scope::body_scope_scratch(&tree, &body_deps, input, source, *held, sources, prepares, &hook, bump) {
                 Ok(scope) => scopes.push(scope),

@@ -5,13 +5,11 @@ use std::vec;
 use std::vec::Vec;
 
 use alloc::alloc::Global;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use blaze_base64::{DecodeError as Base64Error, STANDARD};
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sim::Tape;
 
 use crate::codec::{self, EncodeError, ValueError};
-use crate::proto::{base64_18, put_base64};
 use crate::scram;
 use crate::{
     AuthError, Bound, Config, Connection, Error, Event, Expect, Fatal, MESSAGE_MOST, ParamType,
@@ -19,6 +17,22 @@ use crate::{
 };
 
 mod sim;
+
+/// `bytes` in standard padded base64, as the test server writes a salt and a signature.
+fn base64(bytes: &[u8]) -> String {
+    let mut text = vec![0u8; STANDARD.encoded_len(bytes.len()).expect("a test's bytes fit")];
+    let n = STANDARD.encode_into(bytes, &mut text).expect("sized by `encoded_len`");
+    text.truncate(n);
+    String::from_utf8(text).expect("base64 symbols are ASCII")
+}
+
+/// `text` read as standard padded base64, as the test server reads a proof.
+fn unbase64(text: &[u8]) -> Result<Vec<u8>, Base64Error> {
+    let mut bytes = vec![0u8; STANDARD.decoded_len_most(text.len())];
+    let n = STANDARD.decode_into(text, &mut bytes)?;
+    bytes.truncate(n);
+    Ok(bytes)
+}
 
 // ---------------------------------------------------------------------------------------------
 // Values the tests own.
@@ -211,7 +225,7 @@ pub(crate) mod server {
             let server_first = format!(
                 "r={},s={},i={iterations}",
                 String::from_utf8_lossy(&full),
-                STANDARD.encode(salt)
+                base64(salt)
             )
             .into_bytes();
             Ok(ScramServer {
@@ -237,7 +251,8 @@ pub(crate) mod server {
             if without_proof != want {
                 return Err(format!("client-final starts {without_proof:?}, not {want:?}"));
             }
-            let proof = STANDARD.decode(proof).map_err(|e| format!("proof is not base64: {e}"))?;
+            let proof =
+                unbase64(proof.as_bytes()).map_err(|e| format!("proof is not base64: {e}"))?;
             let salted = scram::pbkdf2(password, &self.salt, self.iterations);
             let client_key = scram::hmac(&salted, b"Client Key");
             let stored_key = blaze_sha256::digest(&client_key);
@@ -255,7 +270,7 @@ pub(crate) mod server {
                 return Err("the proof is not the password's".to_string());
             }
             let server_key = scram::hmac(&salted, b"Server Key");
-            Ok(format!("v={}", STANDARD.encode(scram::hmac(&server_key, &auth))).into_bytes())
+            Ok(format!("v={}", base64(&scram::hmac(&server_key, &auth))).into_bytes())
         }
     }
 
@@ -382,10 +397,9 @@ fn close_text(connection: &mut Connection<Global>) -> String {
 }
 
 fn hex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
-        .collect()
+    let mut out = vec![0; text.len() / 2];
+    blaze_hex::decode_into(text.as_bytes(), &mut out).expect("hex");
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -478,19 +492,6 @@ fn scram_refuses_a_server_first_message_by_name() {
     assert!(matches!(first(b"r=abcd,s=c2FsdA==,i=1,x=y"), Err(AuthError::ServerFirst { .. })));
     assert!(matches!(first(b"r=abcd,s=!!,i=1"), Err(AuthError::ServerFirst { .. })));
     assert_eq!(first(b"r=abcd,s=c2FsdA==,i=1"), Ok(()));
-}
-
-#[test]
-fn base64_is_the_crate_s() {
-    blaze_sim::check(blaze_sim::Config::cases(100), |tape| {
-        let bytes = tape.bytes(0..=70, "bytes");
-        let mut ours = Vec::new();
-        put_base64(&mut ours, &bytes);
-        assert_eq!(ours, STANDARD.encode(&bytes).into_bytes());
-        let nonce: [u8; 18] =
-            core::array::from_fn(|at| bytes.get(at).copied().unwrap_or(at as u8));
-        assert_eq!(base64_18(&nonce).to_vec(), STANDARD.encode(nonce).into_bytes());
-    });
 }
 
 // ---------------------------------------------------------------------------------------------

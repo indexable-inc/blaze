@@ -188,9 +188,7 @@ fn digest_bytes(hex: &str) -> Option<[u8; 32]> {
 pub(crate) fn files_hex(id: &ContentId) -> String {
     use core::fmt::Write as _;
     let mut out = String::with_capacity(64);
-    for byte in id.0 {
-        let _ = write!(out, "{byte:02x}");
-    }
+    let _ = write!(out, "{}", blaze_hex::Hex(&id.0));
     out
 }
 

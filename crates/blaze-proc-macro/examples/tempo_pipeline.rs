@@ -625,7 +625,7 @@ impl Sink for Records {
     }
 
     fn refused(&mut self, item: &ItemRef<'_>, refusal: blaze_lower::Refusal<'_>) {
-        println!("  refused: {} on {}: {}", refusal.path, item.item_text().lines().next().unwrap_or(""), refusal.bound);
+        println!("  refused: {} on {}: {}", refusal.path, item.item_text().lines().next().unwrap_or(""), refusal.why);
     }
 }
 
@@ -680,7 +680,12 @@ fn main() -> Result<(), RunError> {
     let mut built = modules(store, checkout, &locked, heap.alloc())?;
     let runtime = Runtime::new(heap).expect("the runtime");
     let records = expansion_records(&out);
-    let mut procs = ProcMacros::new(&runtime, &records, Limits::STANDARD);
+    let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
+        runtime: &runtime,
+        store: &records,
+        limits: Limits::STANDARD,
+        comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+    });
     let mut macros = Vec::new();
     let mut labels = HashMap::new();
     let unit_list = read_text(Path::new(units)).expect("the unit list");
@@ -911,6 +916,7 @@ fn main() -> Result<(), RunError> {
                     Finding::NoSuchMacro { .. } => Cow::Borrowed("no such macro in its module"),
                     Finding::Call { error, .. } => Cow::Owned(format!("call: {:?}", error.error.host_error().why)),
                     Finding::Record { .. } => Cow::Borrowed("record"),
+                    Finding::PatchBug(_) => Cow::Borrowed("comptime patch bug"),
                 };
                 let e = by_cause.entry(cause).or_insert((0, finding.to_string()));
                 e.0 += 1;

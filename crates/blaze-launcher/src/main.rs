@@ -41,16 +41,52 @@ use std::path::{Path, PathBuf};
 
 use blaze_launch::wire::ProgramId;
 use blaze_launch_rt::{Config, Driver, Loaded};
+use blaze_sys::posix::io::{ClockId, clock_gettime, close_on_exec, nanosleep, set_close_on_exec, write};
+use blaze_sys::posix::signal::exit_now;
+use blaze_sys::{Errno, Fd, Timespec};
 
 /// The exit status of a launcher that could not start its program: as a shell's for a
 /// command it could not run.
 const CANNOT_RUN: i32 = 127;
 
+/// The process's standard error: the launcher's one channel, as a loader's.
+const STDERR: Fd = Fd::new(2);
+
+/// Writes `parts`, in order, to standard error, each whole. Only the launcher's last words
+/// go through it: every caller ends the process next, so a write the system refuses (other
+/// than an interrupted one, which is made again) ends the words there and nothing else.
+fn say(parts: &[&[u8]]) {
+    for part in parts {
+        let mut rest: &[u8] = part;
+        while !rest.is_empty() {
+            match write(STDERR, rest) {
+                Ok(0) => return,
+                Ok(wrote) => rest = rest.get(wrote..).unwrap_or(&[]),
+                Err(Errno::Intr) => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 /// Says `why` and ends the process with `status`.
 fn stop(status: i32, why: &str) -> ! {
     // The process ends below whether or not its last words could be written.
-    let _ = writeln!(std::io::stderr().lock(), "blaze: {why}");
+    say(&[b"blaze: ", why.as_bytes(), b"\n"]);
     std::process::exit(status)
+}
+
+/// [`stop`] for a run whose program already ran: says `why`, flushes stdio and leaves by
+/// `_exit`, so dyld TLS destructors cannot try JIT stub resolution after the control thread
+/// stopped.
+fn stop_now(status: i32, why: &str) -> ! {
+    // The process ends below whether or not its last words could be written.
+    say(&[b"blaze: ", why.as_bytes(), b"\n"]);
+    // SAFETY: flushes every C stdio stream; it takes no memory of ours.
+    unsafe {
+        libc::fflush(core::ptr::null_mut());
+    }
+    exit_now(status)
 }
 
 /// What a sidecar says.
@@ -84,25 +120,9 @@ enum Sidecar {
 /// Decodes an even-length hex string into a `PathBuf` using a stack buffer (used for `store_hex=`
 /// so arbitrary Unix paths containing newlines or non-UTF-8 bytes survive line-oriented sidecars).
 fn hex_path(hex: &str) -> Option<PathBuf> {
-    let digits = hex.as_bytes();
-    if !digits.len().is_multiple_of(2) {
-        return None;
-    }
-    let out_len = digits.len() / 2;
     let mut buf = [0u8; 4096];
-    let dst = buf.get_mut(..out_len)?;
-    let digit = |it: u8| match it {
-        b'0'..=b'9' => Some(it - b'0'),
-        b'a'..=b'f' => Some(it - b'a' + 10),
-        b'A'..=b'F' => Some(it - b'A' + 10),
-        _ => None,
-    };
-    for (slot, pair) in dst.iter_mut().zip(digits.chunks_exact(2)) {
-        let high = digit(pair[0])?;
-        let low = digit(pair[1])?;
-        *slot = (high << 4) | low;
-    }
-    Some(PathBuf::from(OsStr::from_bytes(dst)))
+    let len = blaze_hex::decode_into(hex.as_bytes(), &mut buf).ok()?;
+    Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
 }
 
 /// Capacity of the in-binary stub configuration slot patched by `blaze test` when creating
@@ -236,33 +256,12 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
         return Ok(Sidecar::Run { socket, bin, owner, store, entry, native });
     }
     let hex = field("program")?;
-    let Some(id) = hex32(hex) else {
+    let Ok(id) = blaze_hex::decode_array::<32>(hex.as_bytes()) else {
         return Err(format!(
             "the sidecar {label} names program `{hex}`, which is no 64 hex digits: run the program with `blaze run`"
         ));
     };
     Ok(Sidecar::Daemon { socket, program: ProgramId(id) })
-}
-
-/// 64 hex digits as 32 bytes.
-fn hex32(hex: &str) -> Option<[u8; 32]> {
-    let mut id = [0u8; 32];
-    let digits = hex.as_bytes();
-    let digit = |it: u8| match it {
-        b'0'..=b'9' => Some(it - b'0'),
-        b'a'..=b'f' => Some(it - b'a' + 10),
-        b'A'..=b'F' => Some(it - b'A' + 10),
-        _ => None,
-    };
-    let whole = digits.len() == 64
-        && id.iter_mut().zip(digits.chunks(2)).all(|(byte, pair)| match (digit(pair[0]), digit(pair[1])) {
-            (Some(high), Some(low)) => {
-                *byte = high << 4 | low;
-                true
-            }
-            _ => false,
-        });
-    whole.then_some(id)
 }
 
 /// The path this process was started from, read once at its start: a new file may be placed
@@ -275,12 +274,7 @@ static STARTED_FROM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// preserving PID, environment, working directory, stdio, and process group. `blaze jit-exec` opens
 /// the pinned CAS answer and spawns `<self>` with `BLAZE_LAUNCH_FD=3`.
 fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut manifest_hex = Vec::with_capacity(raw_manifest.len() * 2);
-    for &b in raw_manifest.as_bytes() {
-        manifest_hex.push(HEX[usize::from(b >> 4)]);
-        manifest_hex.push(HEX[usize::from(b & 0x0f)]);
-    }
+    let manifest_hex = blaze_hex::Hex(raw_manifest.as_bytes()).to_string().into_bytes();
     let to_cstr = |label: &str, bytes: Vec<u8>| -> CString {
         CString::new(bytes).unwrap_or_else(|_| {
             stop(CANNOT_RUN, &format!("{} cannot boot JIT executable: {label} contains a NUL byte", exe.display()))
@@ -329,7 +323,7 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
 /// cannot be started again the process ends, saying why, since what it would run on is code
 /// that was replaced (rule `no-fallback`).
 fn restart(why: &str) -> String {
-    let _ = writeln!(std::io::stderr().lock(), "blaze: restart needed: {why}");
+    say(&[b"blaze: restart needed: ", why.as_bytes(), b"\n"]);
     let Some(exe) = STARTED_FROM.get() else {
         stop(101, "the program must start again, and the path it was started from was never read");
     };
@@ -459,12 +453,13 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
                     Ok(n) if n > 3 => n,
                     _ => stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd target is invalid"),
                 };
-                // SAFETY: validates `fd` is open and immediately marks it close-on-exec so no
-                // subprocess spawned by the test inherits the launcher-owned unwind channel.
-                if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1
-                    || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1
-                {
+                // `fd` must be open, and is marked close-on-exec at once, so no subprocess
+                // spawned by the test inherits the launcher-owned unwind channel.
+                if close_on_exec(Fd::new(fd)).is_err() {
                     stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd is not open");
+                }
+                if let Err(why) = set_close_on_exec(Fd::new(fd), true) {
+                    stop(CANNOT_RUN, &format!("BLAZE_LAUNCH_UNWOUND_FILE fd {fd} could not be marked close-on-exec: {why}"));
                 }
                 // SAFETY: `fd` was inherited from `blaze test` exclusively for this launcher.
                 Some(UnwoundSink::Fd(unsafe { OwnedFd::from_raw_fd(fd) }))
@@ -508,6 +503,16 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
         ),
         (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
     };
+    // The checkout `/workspace` names for a workspace member's test (D96 (3)): its compiled-in
+    // `env!("CARGO_MANIFEST_DIR")` is `/workspace/<member dir>`.
+    let workspace = match (env::var_os("BLAZE_LAUNCH_WORKSPACE"), start.form) {
+        (None, _) => None,
+        (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
+            CANNOT_RUN,
+            "BLAZE_LAUNCH_WORKSPACE is set for a non-test entry",
+        ),
+        (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
+    };
     let open_explore = env::var_os("BLAZE_LAUNCH_EXPLORE").is_some_and(|v| v == "1");
     if let Some(raw_stride) = env::var_os("BLAZE_ALLOC_SAMPLE_BYTES") {
         if let Some(stride) = raw_stride.to_str().and_then(|s| s.parse::<u64>().ok()) {
@@ -526,6 +531,7 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
         "BLAZE_LAUNCH_BINS_DIR",
         "BLAZE_LAUNCH_BINS_SOCK_DIR",
         "BLAZE_LAUNCH_BIN_MAP",
+        "BLAZE_LAUNCH_WORKSPACE",
         grants::VAR,
         telemetry::VAR,
         "BLAZE_LAUNCH_EXPLORE",
@@ -541,6 +547,15 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
             Err(why) => stop(CANNOT_RUN, &why.to_string()),
         },
     };
+    let remap_workspace = match workspace {
+        None => false,
+        Some(raw) => match run_mode::bin_remap::install_workspace(raw.as_encoded_bytes(), shared.local()) {
+            Ok(()) => true,
+            Err(why) => stop(CANNOT_RUN, &why.to_string()),
+        },
+    };
+    // The path wrappers serve both maps: a bound wrapper rewrites a `/workspace` path and a stub path.
+    let remap_bins = remap_bins || remap_workspace;
     #[cfg(target_os = "linux")]
     if let Some(raw_temp) = sandbox_temp {
         let Ok(temp_c) = CString::new(raw_temp.into_vec()) else {
@@ -614,25 +629,50 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
                 .next()
                 .and_then(|s| s.into_string().ok())
                 .unwrap_or_else(|| String::from("program"));
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
-            let _ = std::fs::write(&meta_path, format!("pid={}\npackage={pkg}\nstarted_ms={now_ms}\n", std::process::id()));
+            // The wall clock's milliseconds since 1970; a clock that does not read stops the run
+            // (rule `no-fallback`: never a made-up start time in the meta file).
+            let now_ms = match clock_gettime(ClockId::Realtime) {
+                Ok(now) => u64::try_from(now.sec)
+                    .unwrap_or(0)
+                    .saturating_mul(1_000)
+                    .saturating_add(u64::try_from(now.nsec / 1_000_000).unwrap_or(0)),
+                Err(why) => stop(CANNOT_RUN, &format!("{}: the wall clock does not read: {why}", telemetry::VAR)),
+            };
+            let pid = blaze_sys::posix::thread::getpid();
+            if let Err(why) = std::fs::write(&meta_path, format!("pid={pid}\npackage={pkg}\nstarted_ms={now_ms}\n")) {
+                stop(CANNOT_RUN, &format!("{}: the run's meta file {} could not be written: {why}", telemetry::VAR, meta_path.display()));
+            }
             let Ok(cpath) = CString::new(path.into_vec()) else {
                 stop(CANNOT_RUN, &format!("{} holds a NUL byte", telemetry::VAR));
             };
             let mapped = match blaze_launch_rt::telemetry::MappedRing::attach_file(&cpath) {
                 Ok(ring) => ring,
-                Err(_) => match blaze_launch_rt::telemetry::MappedRing::create(
-                    &cpath,
-                    blaze_launch_rt::telemetry::DEFAULT_CAP,
-                ) {
-                    Ok(ring) => ring,
-                    Err(why) => stop(CANNOT_RUN, &format!("{} could not open telemetry ring: {why}", telemetry::VAR)),
-                },
+                // No file there yet: this launcher makes the run's ring. Any other refusal (a
+                // corrupt or foreign file) is kept as it is, for whoever reads it.
+                Err(blaze_launch_rt::telemetry::TelemetryError::Absent) => {
+                    match blaze_launch_rt::telemetry::MappedRing::create(&cpath, blaze_launch_rt::telemetry::DEFAULT_CAP) {
+                        Ok(ring) => ring,
+                        Err(why) => stop(
+                            CANNOT_RUN,
+                            &format!("{}: could not create the telemetry ring {}: {why}", telemetry::VAR, path_buf.display()),
+                        ),
+                    }
+                }
+                Err(why) => stop(
+                    CANNOT_RUN,
+                    &format!(
+                        "{}: {} is there but is not a telemetry ring this launcher can attach ({why}); it was left untouched",
+                        telemetry::VAR,
+                        path_buf.display(),
+                    ),
+                ),
             };
-            let _ = mapped.install_forever();
+            if let Err(why) = mapped.install_forever() {
+                stop(
+                    CANNOT_RUN,
+                    &format!("{}: the telemetry ring {} could not be installed: {why}", telemetry::VAR, path_buf.display()),
+                );
+            }
             if open_explore {
                 if let (Ok(exe), Some(runs_dir)) = (std::env::current_exe(), path_buf.parent()) {
                     let _ = std::process::Command::new(exe)
@@ -649,8 +689,8 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
         }
         None => false,
     };
-    // SAFETY: asks whether descriptor 3 is open; changes nothing.
-    if unsafe { libc::fcntl(3, libc::F_GETFD) } == -1 {
+    // Asks whether descriptor 3 is open; changes nothing.
+    if close_on_exec(Fd::new(3)).is_err() {
         stop(CANNOT_RUN, "BLAZE_LAUNCH_FD is 3 and descriptor 3 is not open: start the program with `blaze run`");
     }
     // SAFETY: descriptor 3 is open (checked above) and is the parent's socket, which nothing
@@ -691,24 +731,44 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
             Ok(status) => stop(STOPPED, &format!("the run returned status {status} where it ends the process")),
             Err(run_mode::RunModeError::Unwound) => {
                 if let Some(sink) = unwound_sink.as_ref() {
+                    // The marker is how the parent learns the entry unwound: a marker not written
+                    // ends the run with blaze's own status and says where, never a bare 101.
                     match sink {
                         UnwoundSink::File(path) => {
-                            let _ = std::fs::write(path, b"1");
+                            if let Err(why) = std::fs::write(path, b"1") {
+                                stop_now(STOPPED, &format!(
+                                    "the program's entry unwound, and the unwind marker {} could not be written: {why}",
+                                    path.display(),
+                                ));
+                            }
                         }
                         UnwoundSink::Fd(fd) => {
                             use std::os::fd::AsRawFd;
+                            // One 5-byte length-prefixed sentinel frame on the open launcher-owned
+                            // unwind socket, before exiting 101.
                             let frame: [u8; 5] = [0, 0, 0, 1, b'1'];
-                            // SAFETY: `fd` is the open launcher-owned unwind socket; writes a
-                            // single 5-byte length-prefixed sentinel frame before exiting 101.
-                            let _ = unsafe { libc::write(fd.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
+                            match write(Fd::new(fd.as_raw_fd()), &frame) {
+                                Ok(wrote) if wrote == frame.len() => {}
+                                Ok(wrote) => stop_now(STOPPED, &format!(
+                                    "the program's entry unwound, and the unwind marker frame on descriptor {} was not written whole ({wrote} of {} bytes)",
+                                    fd.as_raw_fd(),
+                                    frame.len(),
+                                )),
+                                Err(why) => stop_now(STOPPED, &format!(
+                                    "the program's entry unwound, and the unwind marker frame on descriptor {} was not written: {why}",
+                                    fd.as_raw_fd(),
+                                )),
+                            }
                         }
                     }
-                    // SAFETY: flush stdio buffers and exit directly with `_exit(101)` so dyld TLS
-                    // destructors cannot attempt JIT stub resolution after the control thread stopped.
+                    // Flush stdio buffers and exit directly with `_exit(101)` so dyld TLS
+                    // destructors cannot attempt JIT stub resolution after the control thread
+                    // stopped.
+                    // SAFETY: flushes every C stdio stream; it takes no memory of ours.
                     unsafe {
                         libc::fflush(core::ptr::null_mut());
-                        libc::_exit(101);
                     }
+                    exit_now(101);
                 }
                 stop(STOPPED, "an uncaught panic unwound out of the program's entry")
             }
@@ -831,17 +891,19 @@ fn viewer_config_from_args() -> blaze_launch_rt::viewer::ViewerConfig {
     cfg
 }
 
-/// Runs the local loopback telemetry viewer daemon until idle expiry.
-fn run_viewer_daemon() -> ! {
+/// Runs the local loopback telemetry viewer daemon until idle expiry, its tables in `shared`
+/// (the heap `main` named).
+fn run_viewer_daemon(shared: blaze_own::SharedAlloc<'static>) -> ! {
     let cfg = viewer_config_from_args();
-    match blaze_launch_rt::viewer::start(cfg) {
+    match blaze_launch_rt::viewer::start_in(cfg, shared, blaze_core::wait::Monotonic::new()) {
         Ok(handle) => {
             handle.wait();
             std::process::exit(0);
         }
         Err(why) => {
-            // Another viewer is already listening on the port: exit quietly with 0.
-            let _ = writeln!(std::io::stderr().lock(), "{why}");
+            // Another viewer is already listening on the port: says why and exits with 0.
+            let said = format!("{why}\n");
+            say(&[said.as_bytes()]);
             std::process::exit(0);
         }
     }
@@ -866,7 +928,11 @@ fn ensure_viewer_and_open_explore() -> ! {
                 .spawn();
             // Bounded wait (20 * 25ms = 500ms) for the local viewer to bind.
             for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                // A sleep a signal cut short only shortens this bounded wait.
+                match nanosleep(Timespec { sec: 0, nsec: 25_000_000 }) {
+                    Ok(()) | Err(Errno::Intr) => {}
+                    Err(why) => stop(CANNOT_RUN, &format!("the wait for the local viewer to bind could not sleep: {why}")),
+                }
                 active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port);
                 if active.is_some() {
                     break;
@@ -922,7 +988,7 @@ fn main() {
         && let Some(first) = std::env::args().nth(1)
     {
         if first == "--viewer" {
-            run_viewer_daemon();
+            run_viewer_daemon(shared);
         } else if first == "--open-explore" {
             ensure_viewer_and_open_explore();
         }

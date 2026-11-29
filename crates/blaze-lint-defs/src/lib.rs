@@ -26,8 +26,9 @@
 #![forbid(unsafe_code)]
 
 
+// The crate's own collections: `LintOptions`'s flags (options.rs), left for phase 2 of the
+// bstd wave (amendment 1: the unmanaged containers).
 extern crate alloc;
-use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
 mod index;
 mod lints;
 mod names;
@@ -36,6 +37,10 @@ pub mod ready;
 mod rustc;
 mod set;
 
+use core::fmt;
+use core::ops::Range;
+
+use blaze_own::FixedVec;
 use blaze_swiss::sync::Once as OnceLock;
 
 use edition::Edition;
@@ -45,7 +50,7 @@ use self::index::{
     Joined, KNOWN_TOOLS, LINTS_BY_NAME, NO_GROUP, OTHER_KEYS, REFS, other,
 };
 pub use self::{
-    options::{Args, LintOptions},
+    options::{Args, LintOptions, OptionsError},
     set::LintSet,
 };
 
@@ -147,59 +152,76 @@ impl Reason {
         }
     }
 
-    /// Where to read more: rustc's `FutureIncompatibilityReason::reference`.
-    pub fn reference(self) -> String {
-        match self {
+    /// Where to read more: rustc's `FutureIncompatibilityReason::reference`, written into the
+    /// caller's sink as a diagnostic is built (nothing allocated).
+    pub const fn reference(self) -> Reference {
+        Reference(self)
+    }
+
+    /// What rustc warns of it, in a crate of edition `current`, written into the caller's sink.
+    pub const fn explanation(self, current: Edition) -> Explanation {
+        Explanation { reason: self, current }
+    }
+}
+
+/// [`Reason::reference`]: an issue's link, or the edition guide's page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reference(Reason);
+
+impl fmt::Display for Reference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
             Reason::FutureReleaseError(issue)
             | Reason::FutureReleaseSemanticsChange(issue)
             | Reason::Custom(_, issue) => {
-                // alloc: a note's text, as a diagnostic is built
-                format!("issue #{issue} <https://github.com/rust-lang/rust/issues/{issue}>")
+                write!(f, "issue #{issue} <https://github.com/rust-lang/rust/issues/{issue}>")
             }
             Reason::EditionError(edition, page)
             | Reason::EditionSemanticsChange(edition, page)
             | Reason::EditionAndFutureReleaseError(edition, page)
-            | Reason::EditionAndFutureReleaseSemanticsChange(edition, page) => {
-                // alloc: as above
-                format!(
-                    "<https://doc.rust-lang.org/edition-guide/rust-{}/{page}.html>",
-                    edition.number()
-                )
-            }
+            | Reason::EditionAndFutureReleaseSemanticsChange(edition, page) => write!(
+                f,
+                "<https://doc.rust-lang.org/edition-guide/rust-{}/{page}.html>",
+                edition.number()
+            ),
         }
     }
+}
 
-    /// What rustc warns of it, in a crate of edition `current`.
-    pub fn explanation(self, current: Edition) -> String {
-        match self {
-            // alloc: a note's text, as a diagnostic is built
-            Reason::FutureReleaseError(_) => "this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!".to_owned(),
+/// [`Reason::explanation`]: what rustc warns of a reason in a crate of edition `current`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Explanation {
+    reason: Reason,
+    current: Edition,
+}
+
+impl fmt::Display for Explanation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.reason {
+            Reason::FutureReleaseError(_) => f.write_str("this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!"),
             Reason::FutureReleaseSemanticsChange(_) => {
-                // alloc: as above
-                "this will change its meaning in a future release!".to_owned()
+                f.write_str("this will change its meaning in a future release!")
             }
-            // alloc: as above
-            Reason::EditionError(edition, _) => format!(
+            Reason::EditionError(edition, _) => write!(
+                f,
                 "this is accepted in the current edition (Rust {}) but is a hard error in Rust {}!",
-                current.number(),
+                self.current.number(),
                 edition.number()
             ),
             Reason::EditionSemanticsChange(edition, _) => {
-                // alloc: as above
-                format!("this changes meaning in Rust {}", edition.number())
+                write!(f, "this changes meaning in Rust {}", edition.number())
             }
-            // alloc: as above
-            Reason::EditionAndFutureReleaseError(edition, _) => format!(
+            Reason::EditionAndFutureReleaseError(edition, _) => write!(
+                f,
                 "this was previously accepted by the compiler but is being phased out; it will become a hard error in Rust {} and in a future release in all editions!",
                 edition.number()
             ),
-            // alloc: as above
-            Reason::EditionAndFutureReleaseSemanticsChange(edition, _) => format!(
+            Reason::EditionAndFutureReleaseSemanticsChange(edition, _) => write!(
+                f,
                 "this changes meaning in Rust {} and in a future release in all editions!",
                 edition.number()
             ),
-            // alloc: as above
-            Reason::Custom(text, _) => text.to_owned(),
+            Reason::Custom(text, _) => f.write_str(text),
         }
     }
 }
@@ -340,8 +362,9 @@ impl Lint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub name: &'static str,
-    /// In rustc's order: the order of `add_lint_group!`, or of registration.
-    pub lints: Vec<&'static Lint>,
+    /// In rustc's order: the order of `add_lint_group!`, or of registration. A range of the one
+    /// table of every group's lints ([`members`]); an alias shares its group's.
+    pub lints: &'static [&'static Lint],
     /// For an alias rustc keeps without saying so (`bad_style`): the group it stands for.
     pub alias_of: Option<&'static str>,
     /// [`Group::lints`] as a set.
@@ -349,8 +372,8 @@ pub struct Group {
 }
 
 impl Group {
-    fn new(name: &'static str, lints: Vec<&'static Lint>, alias_of: Option<&'static str>) -> Group {
-        // alloc: none, a `LintSet` is inline; and setup, once per process
+    fn new(name: &'static str, lints: &'static [&'static Lint], alias_of: Option<&'static str>) -> Group {
+        // alloc: none, a `LintSet` is inline
         let members = lints.iter().map(|it| it.id).collect();
         Group { name, lints, alias_of, members }
     }
@@ -510,24 +533,12 @@ pub fn group(name: &str) -> Option<&'static Group> {
 /// lints as it registers them, those of `register_builtins`, then the alias `bad_style`; after
 /// them blaze's, `blaze::hot`.
 pub fn groups() -> &'static [Group] {
-    static GROUPS: OnceLock<Vec<Group>> = OnceLock::new();
-    GROUPS.get_or_init(build_groups)
+    &built_groups().all
 }
 
 /// The internal group, `rustc::internal`.
 pub fn internal_group() -> &'static Group {
-    static GROUP: OnceLock<Group> = OnceLock::new();
-    GROUP.get_or_init(|| {
-        let lints = names::INTERNAL_GROUP
-            .iter()
-            .map(|name| match LINTS_BY_NAME.get(name) {
-                Some(at) if (BLAZE_END..INTERNAL_END).contains(&at) => &ALL[at],
-                _ => panic!("no internal lint `{name}`"),
-            })
-            // alloc: setup, once per process
-            .collect();
-        Group::new(INTERNAL_GROUP, lints, None)
-    })
+    &built_groups().internal
 }
 
 /// What `name` stands for among rustc's builtin lints and groups.
@@ -562,51 +573,132 @@ pub fn renamed_to(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The groups, at the indices the perfect hash of names gives them (`index::OTHER_KEYS`).
-fn build_groups() -> Vec<Group> {
-    let builtin = lints();
-    let mut groups: Vec<Group> = Vec::with_capacity(GROUP_COUNT);
-    for (name, kind) in index::fcw_groups() {
-        // alloc: setup, once per process (`GROUPS`)
-        let lints = builtin.iter().filter(|it| index::fcw_group(it) == Some(kind)).collect();
-        groups.push(Group::new(name, lints, None));
+/// How many lints the groups' tables ([`members`]) can hold: each builtin lint is of at most one
+/// future-incompatible group, then the members `add_lint_group!`'s groups and blaze's name, and
+/// the internal lints (an alias shares its group's range).
+const MEMBER_ROOM: usize = BUILTIN_END
+    + members_named(names::GROUPS)
+    + members_named(names::BLAZE_GROUPS)
+    + (INTERNAL_END - BLAZE_END);
+
+/// How many members `groups` name, all told.
+const fn members_named(groups: &[(&str, &[&str])]) -> usize {
+    let mut count = 0;
+    let mut at = 0;
+    while at < groups.len() {
+        count += groups[at].1.len();
+        at += 1;
     }
-    for &(name, members) in names::GROUPS {
-        let lints = members
-            .iter()
-            .map(|member| match LINTS_BY_NAME.get(member) {
-                Some(at) if at < BUILTIN_END => &ALL[at],
+    count
+}
+
+/// Every group's lints end to end, in the order of [`groups`] and then the internal group's,
+/// with each group's name, range and alias: made once, the one setup this crate does at run time.
+struct Members {
+    lints: FixedVec<&'static Lint, MEMBER_ROOM>,
+    /// Each of [`groups`], at the indices the perfect hash of names gives them
+    /// (`index::OTHER_KEYS`): its name, its range of `lints` and what it is an alias of.
+    heads: FixedVec<(&'static str, Range<usize>, Option<&'static str>), GROUP_COUNT>,
+    /// The internal group's range of `lints`.
+    internal: Range<usize>,
+}
+
+/// The groups, made from [`members`]'s ranges.
+struct Groups {
+    all: FixedVec<Group, GROUP_COUNT>,
+    internal: Group,
+}
+
+fn members() -> &'static Members {
+    static MEMBERS: OnceLock<Members> = OnceLock::new();
+    MEMBERS.get_or_init(build_members)
+}
+
+fn built_groups() -> &'static Groups {
+    static GROUPS: OnceLock<Groups> = OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let members = members();
+        let mut all = FixedVec::new();
+        for (name, range, alias_of) in members.heads.iter() {
+            let group = Group::new(*name, &members.lints[range.clone()], *alias_of);
+            if all.push(group).is_err() {
+                panic!("more groups than GROUP_COUNT");
+            }
+        }
+        let internal = Group::new(INTERNAL_GROUP, &members.lints[members.internal.clone()], None);
+        Groups { all, internal }
+    })
+}
+
+/// `lint` added to the end of `lints`; [`MEMBER_ROOM`] counts every one, so a full table is a
+/// bug of that count.
+fn put(lints: &mut FixedVec<&'static Lint, MEMBER_ROOM>, lint: &'static Lint) {
+    if lints.push(lint).is_err() {
+        panic!("the groups' lints are more than MEMBER_ROOM");
+    }
+}
+
+fn put_head(
+    heads: &mut FixedVec<(&'static str, Range<usize>, Option<&'static str>), GROUP_COUNT>,
+    head: (&'static str, Range<usize>, Option<&'static str>),
+) {
+    if heads.push(head).is_err() {
+        panic!("more groups than GROUP_COUNT");
+    }
+}
+
+/// The groups' lints and ranges, at the indices the perfect hash of names gives them
+/// (`index::OTHER_KEYS`).
+fn build_members() -> Members {
+    let builtin = lints();
+    let mut lints = FixedVec::new();
+    let mut heads = FixedVec::new();
+    for (name, kind) in index::fcw_groups() {
+        let start = lints.len();
+        for lint in builtin.iter().filter(|it| index::fcw_group(it) == Some(kind)) {
+            put(&mut lints, lint);
+        }
+        put_head(&mut heads, (name, start..lints.len(), None));
+    }
+    for &(name, named) in names::GROUPS {
+        let start = lints.len();
+        for member in named {
+            match LINTS_BY_NAME.get(member) {
+                Some(at) if at < BUILTIN_END => put(&mut lints, &ALL[at]),
                 _ => panic!("group `{name}` names no lint `{member}`"),
-            })
-            // alloc: setup, as above
-            .collect();
-        groups.push(Group::new(name, lints, None));
+            }
+        }
+        put_head(&mut heads, (name, start..lints.len(), None));
     }
     for &(alias, of) in names::ALIASES {
-        let lints = match other(of.as_bytes()) {
-            // clone: setup, as above
-            Some(Entry::Group(at)) if usize::from(at) < groups.len() => {
-                groups[usize::from(at)].lints.clone()
-            }
+        let range = match other(of.as_bytes()) {
+            Some(Entry::Group(at)) if usize::from(at) < heads.len() => heads[usize::from(at)].1.clone(),
             _ => panic!("alias `{alias}` of no group `{of}`"),
         };
-        groups.push(Group::new(alias, lints, Some(of)));
+        put_head(&mut heads, (alias, range, Some(of)));
     }
-    for &(name, members) in names::BLAZE_GROUPS {
-        let lints = members
-            .iter()
-            .map(|member| match LINTS_BY_NAME.get(member) {
-                Some(at) if (BUILTIN_END..BLAZE_END).contains(&at) => &ALL[at],
+    for &(name, named) in names::BLAZE_GROUPS {
+        let start = lints.len();
+        for member in named {
+            match LINTS_BY_NAME.get(member) {
+                Some(at) if (BUILTIN_END..BLAZE_END).contains(&at) => put(&mut lints, &ALL[at]),
                 _ => panic!("group `{name}` names no lint of blaze's `{member}`"),
-            })
-            // alloc: setup, once per process (`GROUPS`)
-            .collect();
-        groups.push(Group::new(name, lints, None));
+            }
+        }
+        put_head(&mut heads, (name, start..lints.len(), None));
     }
-    for (at, group) in groups.iter().enumerate() {
-        assert_eq!(OTHER_KEYS[at], group.name, "the groups are where the perfect hash has them");
+    for (at, (name, _, _)) in heads.iter().enumerate() {
+        assert_eq!(OTHER_KEYS[at], *name, "the groups are where the perfect hash has them");
     }
-    groups
+    let start = lints.len();
+    for name in names::INTERNAL_GROUP {
+        match LINTS_BY_NAME.get(name) {
+            Some(at) if (BLAZE_END..INTERNAL_END).contains(&at) => put(&mut lints, &ALL[at]),
+            _ => panic!("no internal lint `{name}`"),
+        }
+    }
+    let internal = start..lints.len();
+    Members { lints, heads, internal }
 }
 
 /// The group rustc puts the lints of an edition in: `Edition::lint_name`.
@@ -627,8 +719,8 @@ fn renaming(name: &[u8]) -> Option<Entry> {
 
 /// What rustc's `check_lint_name` finds of a name: `CheckLintNameResult`. The lists are the
 /// tables' own, with nothing allocated.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Checked {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checked<'n> {
     /// The lints it stands for: one, a group's, or none for an ignored name.
     Ok(&'static [&'static Lint]),
     /// Unknown. rustc suggests a similar name when `suggest`: of `tool::name` when a tool was
@@ -641,21 +733,37 @@ pub enum Checked {
     Renamed(&'static str),
     Removed(&'static str),
     /// Of a tool, with the name to use instead when this one is deprecated.
-    Tool(&'static [&'static Lint], Option<String>),
+    Tool(&'static [&'static Lint], Option<ToolName<'n>>),
     /// Of a tool that is not loaded: rustc says nothing of it.
     MissingTool,
 }
 
-/// rustc's lint store as one crate is checked with it: the builtin lints, the internal ones
-/// under `-Z unstable-options`, and the tools of `#![register_tool]` and
-/// `#![register_lint_tool]` (those of [`PREDEFINED_TOOLS`] always).
-#[derive(Clone, Debug, Default)]
-pub struct Store {
-    pub internal: bool,
-    pub registered_tools: Vec<String>,
+/// A lint's name with its tool, as a warning suggests it be written (`clippy::name`): the
+/// tool's and the written name's words, joined only when shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolName<'n> {
+    pub tool: &'static str,
+    pub name: &'n str,
 }
 
-impl Store {
+impl fmt::Display for ToolName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.tool)?;
+        f.write_str("::")?;
+        f.write_str(self.name)
+    }
+}
+
+/// rustc's lint store as one crate is checked with it: the builtin lints, the internal ones
+/// under `-Z unstable-options`, and the tools of `#![register_tool]` and
+/// `#![register_lint_tool]` (those of [`PREDEFINED_TOOLS`] always), lent by the caller.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Store<'t> {
+    pub internal: bool,
+    pub registered_tools: &'t [&'t str],
+}
+
+impl Store<'_> {
     /// The lints registered, in rustc's order.
     pub fn lints(&self) -> impl Iterator<Item = &'static Lint> {
         let end = if self.internal { INTERNAL_END } else { BLAZE_END };
@@ -701,7 +809,7 @@ impl Store {
             Entry::Renamed(new) => Some(self.by_name(new.as_bytes())?.id.alone()),
             Entry::Removed(_) => None,
             Entry::Ignored => Some(&[][..]),
-            Entry::Group(at) => Some(groups()[usize::from(at)].lints.as_slice()),
+            Entry::Group(at) => Some(groups()[usize::from(at)].lints),
             Entry::InternalGroup => self.internal.then(|| &internal_group().lints[..]),
         }
     }
@@ -738,10 +846,10 @@ impl Store {
 
     /// rustc's `check_lint_name` of `name`, written with `tool::` before it when `tool` is
     /// given. Nothing is allocated unless the name is deprecated.
-    pub fn check(&self, name: &str, tool: Option<&str>) -> Checked {
+    pub fn check<'n>(&self, name: &'n str, tool: Option<&str>) -> Checked<'n> {
         if let Some(tool) = tool
             && KNOWN_TOOLS.get(tool).is_none()
-            && !self.registered_tools.iter().any(|it| it == tool)
+            && !self.registered_tools.iter().any(|it| *it == tool)
         {
             return Checked::NoTool;
         }
@@ -757,7 +865,7 @@ impl Store {
             if renaming(complete).is_none() {
                 return match self.group(complete) {
                     // Every alias of rustc's is a quiet one: none is said to be deprecated.
-                    Some(group) => Checked::Tool(&group.lints, None),
+                    Some(group) => Checked::Tool(group.lints, None),
                     None => {
                         if self.has_lints_of(tool) {
                             Checked::NoLint { suggest: true }
@@ -778,7 +886,7 @@ impl Store {
             // Here `tool` is `None`: a tool's name that is not renamed, removed nor ignored
             // returned above.
             None => match self.group(complete) {
-                Some(group) => Checked::Ok(&group.lints),
+                Some(group) => Checked::Ok(group.lints),
                 None => self.backwards_compat(name, "clippy"),
             },
         }
@@ -786,19 +894,19 @@ impl Store {
 
     /// rustc's `check_tool_name_for_backwards_compat`: a name of clippy's written without
     /// `clippy::`, which rustc knows when clippy is loaded and this store never is.
-    fn backwards_compat(&self, name: &str, tool: &str) -> Checked {
+    fn backwards_compat<'n>(&self, name: &'n str, tool: &'static str) -> Checked<'n> {
         let joined = Joined::new(tool, name);
         let complete = joined.bytes();
+        // The name a warning suggests, for a clippy lint written without `clippy::`.
+        let suggested = ToolName { tool, name };
         if let Some(lint) = self.by_name(complete) {
-            // alloc: the name a warning suggests, for a clippy lint written without `clippy::`
-            return Checked::Tool(lint.id.alone(), Some(format!("{tool}::{name}")));
+            return Checked::Tool(lint.id.alone(), Some(suggested));
         }
         if renaming(complete).is_some() {
             return Checked::NoLint { suggest: false };
         }
         match self.group(complete) {
-            // alloc: as above
-            Some(group) => Checked::Tool(&group.lints, Some(format!("{tool}::{name}"))),
+            Some(group) => Checked::Tool(group.lints, Some(suggested)),
             None => Checked::NoLint { suggest: true },
         }
     }

@@ -24,8 +24,10 @@ blaze-compute-quic.workspace = true
 blaze-keyed.workspace = true
 # `ContentId` (BLAKE3 digests), CRC-32C.
 blaze-ids.workspace = true
-# Hex.
+# The remote index pages' row seek (`rows::Seeker`).
 blaze-format.workspace = true
+# Hex: digests, keys and seeds as text, SigV4's digests (the one home).
+blaze-hex.workspace = true
 # Ed25519 verification (statements, roots, key lists, bundles, heads), written here: no feature,
 # no third-party code (remote-read.md, "Ed25519, written here").
 blaze-ed25519.workspace = true

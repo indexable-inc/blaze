@@ -59,6 +59,10 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         if !impls.is_empty() {
             return Err(Why::Unsupported("an `impl Trait` a type macro writes outside a fn's return type", r));
         }
+        // The expansion is a text of its own, read at `env.module`. Its words' marks (the
+        // item's words its input passed on, and the ones the macros wrote) are in its own
+        // view, which `resolve_at` reads first (`View::mark_of_path`; type_expand.rs
+        // `expand_type_text`).
         // `marks` stays strictly for the view's non-expansion buffer (`text`, covered by
         // `text_marks` when `text` came from an enclosing macro expansion), while `expanded_marks`
         // carries `$crate`/def-site hygiene over `x.view().expanded` for constant expressions

@@ -28,7 +28,7 @@ use blaze_core::SharedSet;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::front2::source::{Load, LoadedExpansion};
 use blaze_own::{AVec, Alloc, Bump, SharedAlloc, Vec};
-use blaze_scope::items_record::{CurrentFile, ItemsRecordError, VerifiedItems};
+use blaze_scope::items_record::{CurrentFile, ItemsRecordError, OpenRefusal, StoreRefusal, VerifiedItems};
 use blaze_scope::names_record::{NamesRecordError, Verified, VerifiedModules};
 use blaze_scope::package_path::PackagePath;
 use blaze_scope::resolve::SourceTexts;
@@ -42,6 +42,23 @@ use crate::CliError;
 use crate::names::expansion_texts::ExpansionTexts;
 use crate::names::sections::{self, SectionsError};
 use crate::store::{Store, StoreSnapshot};
+
+/// Why front_load.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A crate's by-need open failed: its slot keeps the failure's words, one `&'static str`
+    /// handed to every asker of that crate (a `OnceLock` shared by the workers, so each later
+    /// ask gets the same refusal); the error is formatted into them and ended.
+    SaidInSlot,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInSlot => "said-in-slot: a crate's by-need open failed; its shared slot keeps the failure's words, returned to every asker of the crate, so nothing reads it as opened",
+        }
+    }
+}
 
 /// One crate's names and items sections, read from its `CrateScope` record, each 16-aligned.
 #[derive(Clone, Copy, Debug)]
@@ -328,12 +345,14 @@ pub(crate) fn open_pack_file_items<'n>(
             return Err(ItemsRecordError::FileItemsUnavailable {
                 file,
                 what: "cached pack FileItems record is a shape record without payload (front_load.rs)",
+                why: OpenRefusal::Found,
             });
         }
         Err(_) => {
             return Err(ItemsRecordError::FileItemsUnavailable {
                 file,
                 what: "cached pack FileItems record bytes are malformed (front_load.rs)",
+                why: OpenRefusal::Found,
             });
         }
     };
@@ -341,6 +360,7 @@ pub(crate) fn open_pack_file_items<'n>(
         return Err(ItemsRecordError::FileItemsUnavailable {
             file,
             what: "cached pack FileItems record source digest disagrees with file text (front_load.rs)",
+            why: OpenRefusal::Found,
         });
     }
     let fi = blaze_surface::FileItemsView::read(view.payload)
@@ -349,6 +369,7 @@ pub(crate) fn open_pack_file_items<'n>(
         return Err(ItemsRecordError::FileItemsUnavailable {
             file,
             what: "cached pack FileItems view digest disagrees with file text (front_load.rs)",
+            why: OpenRefusal::Found,
         });
     }
     if view.out != expected_surface {
@@ -602,6 +623,36 @@ impl OwnedPackRecord {
     }
 }
 
+/// The store snapshot's refusal of the read of a `FileItems` record at `key`, as blaze-scope's
+/// plain [`OpenRefusal`]: each variant of the store's error (and of its owner's, for `Lent`)
+/// named, none read as absent, so the store's reason reaches the message.
+pub(crate) fn store_refusal(key: Key, error: blaze_cas::plain::SnapshotError) -> OpenRefusal {
+    use blaze_cas::plain::{LentError, SnapshotError};
+    let why = match error {
+        SnapshotError::Lent { doing, why } => StoreRefusal::Lent {
+            doing,
+            lent: match why {
+                LentError::Store { .. } => "the plain store stopped",
+                LentError::TwoValues { .. } => "two values under one key",
+                LentError::Arena { .. } => "the arena's allocator refused a record",
+                LentError::ArenaReserve { .. } => "the shared arena could not take more",
+                LentError::NotWritable { .. } => "a namespace this store does not write",
+                LentError::PointerTag { .. } => "a pointer met where a record was asked",
+                LentError::PointsAtNothing { .. } => "a pointer to a target the store does not hold",
+                LentError::TargetGone { .. } => "a pointer whose target the store let go",
+                LentError::TargetTag { .. } => "a pointer whose target has another tag",
+                LentError::PointerForm { .. } => "a pointer record whose payload is not one key",
+            },
+        },
+        SnapshotError::NotWhole { generation } => StoreRefusal::NotWhole { generation },
+        SnapshotError::TooManySegments { generation, segments, most } => StoreRefusal::TooManySegments { generation, segments, most },
+        SnapshotError::Alloc { segments } => StoreRefusal::Alloc { segments },
+        SnapshotError::PointerTag { key: _ } => StoreRefusal::PointerTag,
+        SnapshotError::Unpublished { key: _ } => StoreRefusal::Unpublished,
+    };
+    OpenRefusal::StoreRead { key: key.0, why }
+}
+
 /// One immutable pack file's cached `FileItems` entry: either a zero-copy CAS snapshot hit
 /// (no heap buffer copied) or an in-memory 16-aligned `[plain_head | file_items]` record built
 /// once under singleflight on a CAS miss.
@@ -662,12 +713,14 @@ impl CachedPackFileItems {
                         return Some(Err(ItemsRecordError::FileItemsUnavailable {
                             file,
                             what: "cached pack FileItems record disappeared from committed snapshot (front_load.rs)",
+                            why: OpenRefusal::Found,
                         }));
                     }
-                    Err(_) => {
+                    Err(error) => {
                         return Some(Err(ItemsRecordError::FileItemsUnavailable {
                             file,
                             what: "reading cached pack FileItems record from committed snapshot failed (front_load.rs)",
+                            why: store_refusal(*key, error),
                         }));
                     }
                 };
@@ -911,10 +964,11 @@ impl SharedPackOutlines {
                         }));
                     }
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(error) => {
                         return Err(ItemsRecordError::FileItemsUnavailable {
                             file,
                             what: "reading cached pack FileItems record from committed snapshot failed (front_load.rs)",
+                            why: store_refusal(key, error),
                         });
                     }
                 }
@@ -945,6 +999,7 @@ impl SharedPackOutlines {
                         return Err(ItemsRecordError::FileItemsUnavailable {
                             file,
                             what: "cached pack FileItems slice bounds invalid (front_load.rs)",
+                            why: OpenRefusal::Found,
                         });
                     };
                     if let Err(why) = blaze_surface::FileItemsView::read(check_slice) {
@@ -963,6 +1018,7 @@ impl SharedPackOutlines {
             || ItemsRecordError::FileItemsUnavailable {
                 file,
                 what: "waiting for concurrent pack FileItems outline timed out or stopped (front_load.rs)",
+                why: OpenRefusal::Found,
             },
         );
         match got {
@@ -1118,7 +1174,11 @@ impl<'r> ScopeRecords<'r> {
                 let module_cache = records.names_proof.new_module_cache(self.heap.shared());
                 OpenedCrate { records, module_cache }
             })
-            .map_err(|why| crate::engine_head_notes::leak(self.heap.alloc(), format_args!("{why}")))
+            .map_err(|why| {
+                let said = crate::engine_head_notes::leak(self.heap.alloc(), format_args!("{why}"));
+                bstd::error::ignored(why, Ignore::SaidInSlot);
+                said
+            })
         });
         opened
             .as_ref()
@@ -1130,7 +1190,7 @@ impl<'r> ScopeRecords<'r> {
     fn read(&self, one: &Unopened, counts: &mut crate::engine_records::ReadCounts) -> Result<CrateRecords<'r>, ByNeedError> {
         let name = one.input.name;
         let bytes = self.snapshot.get(one.input.at).map_err(|error| ByNeedError::Snapshot { name, at: one.input.at, error })?;
-        let bytes = bytes.ok_or(ByNeedError::Read(LoadError::NotInStore { name, at: one.input.at }.into()))?;
+        let bytes = bytes.ok_or_else(|| ByNeedError::Read(LoadError::NotInStore { name, at: one.input.at }.into()))?;
         let record = blaze_cas::plain::Aligned16::new(bytes).map_err(|why| ByNeedError::Read(crate::engine_records::ReadError::NotInPlace { name, why: blaze_cas::plain::NotInPlace::Misaligned(why) }))?;
         crate::engine_records::open_record::<crate::engine_records::InPlace>(name, record, one.key, counts, self.heap.alloc()).map_err(ByNeedError::Read)
     }
@@ -1674,14 +1734,15 @@ impl<'n> StoreLoad<'n> {
 
     /// `answer` for the call `call` of crate `krate`: `Some` served, else filed unserved.
     fn served<T>(&self, krate: usize, call: ItemKey, answer: Result<Option<T>, ExpansionReadError>) -> Option<T> {
-        let (served, why) = match answer {
-            Ok(value) => (value, None),
-            Err(error) => (None, Some(error)),
+        // Each arm moves its refusal where it goes: a refused read is filed with its cause, never
+        // held past a test that the pass cannot read as "no error here".
+        let why = match answer {
+            Ok(Some(value)) => return Some(value),
+            Ok(None) => None,
+            Err(error) => Some(error),
         };
-        if served.is_none() {
-            self.unserved.borrow_mut().push(Unserved { krate, call, why });
-        }
-        served
+        self.unserved.borrow_mut().push(Unserved { krate, call, why });
+        None
     }
 
     /// The ONE store read of `call`'s expansion record: its text and both origin parts, each
@@ -1777,18 +1838,18 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             .or_else(|| mod_slot().filter(|o| o.edition == edition.byte()))
             .or(literal)
             .or_else(mod_slot)
-            .ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the checkout path has no planned file outline" })?;
+            .ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the checkout path has no planned file outline", why: OpenRefusal::Found })?;
         if one.edition != edition.byte() {
-            return Err(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has a different edition" });
+            return Err(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has a different edition", why: OpenRefusal::Found });
         }
-        let record = one.made.as_ref().map_err(|_| ItemsRecordError::FileItemsUnavailable { file: index, what: "the outline task failed" })?;
+        let record = one.made.as_ref().map_err(|_| ItemsRecordError::FileItemsUnavailable { file: index, what: "the outline task failed", why: OpenRefusal::Found })?;
         let physical = crate::signature::SignatureFile::new(real.as_bytes());
         let expected = blaze_ids::Hasher::new(crate::work::FILE_SURFACE_PHYSICAL_DOMAIN).id(&physical.subject()).id(&surface).finish();
-        let found = crate::engine_tasks::surface_of(record).ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has no surface" })?;
+        let found = crate::engine_tasks::surface_of(record).ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has no surface", why: OpenRefusal::Found })?;
         let Some(key) = self.crates.key(krate) else { return Ok(None) };
         let stale = |saw, found| ItemsRecordError::Stale { krate: key, file: Some(index), call: None, saw, found };
         if found != expected { return Err(stale(expected, found)); }
-        let payload = record.payload_bytes().map_err(|_| ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline payload is unavailable" })?;
+        let payload = record.payload_bytes().map_err(|released| ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline payload is unavailable", why: OpenRefusal::Released { bytes: released.bytes } })?;
         let view = blaze_surface::FileItemsView::read(payload).map_err(|why| ItemsRecordError::FileItemsRead { file: index, why })?;
         let digest = self.digests.and_then(|d| d.checkout_digest(real)).unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
         if view.file() != digest { return Err(stale(view.file(), digest)); }
@@ -1896,7 +1957,7 @@ mod tests {
         let mut out = std::vec::Vec::new();
         for c in names.crates().iter() {
             let e = blaze_scope::crate_scope::error_record(c.key, c.name, c.edition, g).unwrap_or_else(|e| panic!("exports record of `{}`: {e:?}", c.name));
-            let n = blaze_scope::names_record::encode(c, g).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name));
+            let n = blaze_scope::names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name));
             let i = blaze_scope::items_record::encode(c, g).unwrap_or_else(|e| panic!("items record of `{}`: {e:?}", c.name));
             let split = blaze_scope::expansion_records::write(c, g).unwrap_or_else(|e| panic!("expansions of `{}`: {e}", c.name));
             out.push(sections::write(0, [&e[..], &[], &n[..], &i[..], &[], &split.directory[..], &[], &[]]));
@@ -2041,8 +2102,14 @@ mod tests {
             let laid: &'static [u8] = blaze_scope::resolve::aligned(&whole, blaze_own::testing::bump());
             let record = Aligned16::new(laid).unwrap_or_else(|e| panic!("the laid record: {e}"));
             // Both routes open the same directory without reading the records it names.
-            let read = open_record::<InPlace>(name, record, *key, &mut in_place, g).unwrap_or_else(|e| panic!("in place: {e}"));
-            let copied = open_record::<Copying>(name, record, *key, &mut copying, g).unwrap_or_else(|e| panic!("copying: {e}"));
+            let read = match open_record::<InPlace>(name, record, *key, &mut in_place, g) {
+                Ok(opened) => opened,
+                Err(e) => panic!("in place: {e}"),
+            };
+            let copied = match open_record::<Copying>(name, record, *key, &mut copying, g) {
+                Ok(opened) => opened,
+                Err(e) => panic!("copying: {e}"),
+            };
             assert_eq!((read.names, read.items), (copied.names, copied.items), "the two routes read other bytes");
             assert_eq!(read.expansions.len(), copied.expansions.len(), "the two routes' directories hold other rows");
             let inside = laid.as_ptr_range();
@@ -2232,8 +2299,16 @@ mod tests {
         assert_eq!(view.len(), outline.items().len());
 
         // Stale / mismatched digest, conflicting surface, or corrupt record must be refused (rule 3, rule 21).
-        assert!(open_pack_file_items(stored_bytes, 0, other_digest, surface).is_err(), "mismatched digest must be refused");
-        assert!(open_pack_file_items(&stored_bytes[..8], 0, digest, surface).is_err(), "truncated bytes must be refused");
+        match open_pack_file_items(stored_bytes, 0, other_digest, surface) {
+            Err(ItemsRecordError::FileItemsUnavailable { file: 0, .. }) => {}
+            Ok(_) => panic!("mismatched digest must be refused"),
+            Err(other) => panic!("mismatched digest must be refused as FileItemsUnavailable, got {other:?}"),
+        }
+        match open_pack_file_items(&stored_bytes[..8], 0, digest, surface) {
+            Err(ItemsRecordError::FileItemsUnavailable { file: 0, .. }) => {}
+            Ok(_) => panic!("truncated bytes must be refused"),
+            Err(other) => panic!("truncated bytes must be refused as FileItemsUnavailable, got {other:?}"),
+        }
         let wrong_surface = ContentId([0xEE; 32]);
         match open_pack_file_items(stored_bytes, 0, digest, wrong_surface) {
             Err(ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found }) => {
@@ -2376,7 +2451,7 @@ mod tests {
         let g = blaze_own::testing::heap().alloc();
         let bump = blaze_own::testing::bump();
         let mut exports = blaze_scope::crate_scope::error_record(c.key, c.name, c.edition, g).expect("exports");
-        let names_sec = blaze_scope::names_record::encode(c, g).expect("names");
+        let names_sec = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), c).expect("names");
         let items_sec = blaze_scope::items_record::encode(c, g).expect("items");
         let split = blaze_scope::expansion_records::write(c, g).expect("expansions");
 
@@ -2398,10 +2473,18 @@ mod tests {
 
         // Positive control: current `scope_record::VERSION` opens cleanly on both eager and lazy paths.
         let current_payload = sections::write(0, [&exports[..], &[], &names_sec[..], &items_sec[..], &[], &split.directory[..], &[], &[]]);
-        assert!(crate_records(scope_name(c.key), &current_payload, c.key, bump).is_ok(), "current exports VERSION must open");
+        // A `match` (not `.is_ok()`): the `Err` side holds a must-handle `LoadError`, consumed by the
+        // panic arm that shows it.
+        match crate_records(scope_name(c.key), &current_payload, c.key, bump) {
+            Ok(_) => {}
+            Err(error) => panic!("current exports VERSION must open, got {error:?}"),
+        }
         let mut counts = ReadCounts::default();
         let current_aligned = Aligned16::new(wrap_record(&current_payload)).expect("aligned");
-        assert!(open_record::<InPlace>(scope_name(c.key), current_aligned, c.key, &mut counts, g).is_ok(), "lazy InPlace must open current exports VERSION");
+        match open_record::<InPlace>(scope_name(c.key), current_aligned, c.key, &mut counts, g) {
+            Ok(_) => {}
+            Err(error) => panic!("lazy InPlace must open current exports VERSION, got {error:?}"),
+        }
 
         // Negative control: downgrade `scope_record::VERSION` from 10 -> 9 (pre-`083ffadb3` stale CrateScope).
         let current_ver = u32::from_le_bytes([exports[4], exports[5], exports[6], exports[7]]);

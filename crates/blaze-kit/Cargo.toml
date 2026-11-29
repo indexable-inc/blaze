@@ -19,6 +19,8 @@ doctest = false
 [dependencies]
 blaze-hash.workspace = true
 blaze-int.workspace = true
+# The delta column's numbers (codec.rs): LEB128's one home.
+blaze-leb128.workspace = true
 blaze-own.workspace = true
 
 [dev-dependencies]

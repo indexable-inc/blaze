@@ -2,7 +2,7 @@
 //! the `ignore` option with the `ignore` crate's gitignore rules; those are not ported, so a
 //! non-empty `ignore` list is an error rather than a silently formatted file.
 
-use std::fmt;
+use core::fmt;
 
 use crate::config::{FileName, IgnoreList};
 
@@ -26,7 +26,7 @@ impl fmt::Display for IgnoreUnsupported {
     }
 }
 
-impl std::error::Error for IgnoreUnsupported {}
+impl core::error::Error for IgnoreUnsupported {}
 
 impl IgnorePathSet {
     pub(crate) fn from_ignore_list(ignore_list: &IgnoreList) -> Result<Self, IgnoreUnsupported> {

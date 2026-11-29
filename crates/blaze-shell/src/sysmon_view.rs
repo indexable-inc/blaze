@@ -2439,7 +2439,7 @@ mod tests {
         use blaze_own::{AString, AVec};
         use blaze_sysmon::{CoreTicks, RawGpuSample, RawMemSample, RawProcess, RawSnapshot};
 
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let make_snap = |ts_ns: u64, tick: u64| {
             let mut cores = AVec::new_in(alloc);
             for i in 0..8 {
@@ -2577,7 +2577,7 @@ mod tests {
         use blaze_own::{AString, AVec};
         use blaze_sysmon::{CoreTicks, RawGpuSample, RawMemSample, RawProcess, RawSnapshot};
 
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let make_proc = |pid: u32, ppid: u32, name: &str, cpu_ns: u64| RawProcess {
             pid,
             ppid,

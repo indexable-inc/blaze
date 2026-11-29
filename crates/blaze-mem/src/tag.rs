@@ -27,7 +27,10 @@
 //! ([`heap_churned`]). Churn far past what a tag holds is scratch that belongs on a frame: the
 //! pages it leaves behind are what the allocator keeps.
 
-use std::{cell::Cell, fmt, sync::OnceLock};
+use core::{cell::Cell, fmt};
+// The global allocator's and the daemon's hooks (`heap_committed_by`, `heap_pages_by`,
+// `resident_by`) are set once for the process: blaze-own's spinning once-cell, as `sync::Once`.
+use crate::sync::{Once, once};
 
 // `core`'s even under `cfg(blaze_check)`: the counters are process-wide statics every test
 // shares, and a model execution restarts a checker atomic from its initial value and writes
@@ -268,7 +271,7 @@ pub fn heap_by_tag() {
 
 /// What the global allocator has committed from the system, its live blocks and the pages it
 /// keeps free together: set once, by an allocator that can say ([`heap_committed_by`]).
-static HEAP_COMMITTED: OnceLock<fn() -> u64> = OnceLock::new();
+static HEAP_COMMITTED: Once<fn() -> u64> = once("blaze-mem tag: the global allocator's committed bytes");
 
 /// The global allocator says how many bytes it has committed with `committed` (mimalloc's
 /// `mi_process_info`), so a [`snapshot`] can set what its live blocks hold against what it keeps
@@ -276,7 +279,7 @@ static HEAP_COMMITTED: OnceLock<fn() -> u64> = OnceLock::new();
 /// pages. The first call wins; it allocates nothing and takes no lock, so an allocator may call it
 /// as it makes its first heap.
 pub fn heap_committed_by(committed: fn() -> u64) {
-    _ = HEAP_COMMITTED.set(committed);
+    set_once(&HEAP_COMMITTED, committed);
 }
 
 /// What the global allocator's pages hold for one tag's heap, read from the allocator's own
@@ -300,12 +303,12 @@ pub struct HeapPages {
 
 /// The global allocator's walk of its pages, by tag then the pages of no tag: set once
 /// ([`heap_pages_by`]).
-static HEAP_PAGES: OnceLock<fn(&mut [HeapPages; Tag::COUNT + 1])> = OnceLock::new();
+static HEAP_PAGES: Once<fn(&mut [HeapPages; Tag::COUNT + 1])> = once("blaze-mem tag: the global allocator's page walk");
 
 /// The global allocator says what its pages hold, heap by heap, with `walk`: it fills one
 /// [`HeapPages`] a tag and a last one for the pages of no tag. The first call wins.
 pub fn heap_pages_by(walk: fn(&mut [HeapPages; Tag::COUNT + 1])) {
-    _ = HEAP_PAGES.set(walk);
+    set_once(&HEAP_PAGES, walk);
 }
 
 /// What the global allocator's pages hold now, a tag's heap each and last the heap of no tag;
@@ -320,12 +323,19 @@ pub fn heap_pages() -> Option<[HeapPages; Tag::COUNT + 1]> {
 
 /// The process's footprint as the system counts it, where the daemon says how to read it
 /// ([`resident_by`]): what a limit on the process is held to and its watchdog reads.
-static RESIDENT: OnceLock<fn() -> Option<u64>> = OnceLock::new();
+static RESIDENT: Once<fn() -> Option<u64>> = once("blaze-mem tag: the footprint reader");
 
 /// The process's footprint is read with `read` (macOS's physical footprint, Linux's resident
 /// set): what [`resident`] says. The first call wins.
 pub fn resident_by(read: fn() -> Option<u64>) {
-    _ = RESIDENT.set(read);
+    set_once(&RESIDENT, read);
+}
+
+/// Sets `cell` to `value` unless a first call set it already (the first call wins, as each hook's
+/// doc says). Allocates nothing and takes no lock: a second caller racing the first spins for
+/// the store of one pointer.
+fn set_once<T>(cell: &Once<T>, value: T) {
+    _ = crate::sync::once_value(cell.get_or_try_init(|| Ok::<T, core::convert::Infallible>(value)));
 }
 
 /// The process's footprint now, as the system counts it ([`resident_by`]); `None` where nothing

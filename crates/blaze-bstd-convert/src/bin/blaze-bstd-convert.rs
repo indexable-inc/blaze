@@ -46,7 +46,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    match run(&args) {
+    // The program's entry takes the process heap once (D102) and hands its handle down: the
+    // scratch every manifest and JSON document is parsed and written in.
+    let heap = blaze_own::Heap::process();
+    match run(&args, heap.alloc()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -59,15 +62,15 @@ fn main() -> ExitCode {
     clippy::print_stdout,
     reason = "thin CLI driver writes command output to stdout"
 )]
-fn run(args: &[String]) -> Result<(), String> {
+fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
     match args[0].as_str() {
         "analyze" => {
             let root = args.get(1).ok_or_else(|| "analyze requires <workspace-dir>".to_owned())?;
             let json = args.iter().any(|a| a == "--json");
             let snap = load_workspace(Path::new(root))?;
-            let analysis = analyze_workspace(&snap);
+            let analysis = analyze_workspace(&snap, alloc);
             if json {
-                println!("{}", render_analysis_json(&analysis).map_err(|e| e.to_string())?);
+                println!("{}", render_analysis_json(&analysis, alloc).map_err(|e| e.to_string())?);
             } else {
                 print!("{}", render_analysis_markdown(&analysis));
             }
@@ -77,11 +80,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let root = args.get(1).ok_or_else(|| "questions requires <workspace-dir>".to_owned())?;
             let out_path = flag_value(args, "--out");
             let snap = load_workspace(Path::new(root))?;
-            let analysis = analyze_workspace(&snap);
+            let analysis = analyze_workspace(&snap, alloc);
             let questions = build_questions(&analysis);
             if let Some(path) = out_path {
                 let defaults = Decisions::from_recommended(&questions);
-                let json = defaults.to_json().map_err(|e| e.to_string())?;
+                let json = defaults.to_json(alloc).map_err(|e| e.to_string())?;
                 fs::write(path, json).map_err(|e| format!("write {path}: {e}"))?;
                 println!("Wrote recommended decisions template ({} questions) to {path}", questions.len());
             } else {
@@ -94,10 +97,10 @@ fn run(args: &[String]) -> Result<(), String> {
             let out_path = flag_value(args, "--out")
                 .ok_or_else(|| "ask requires --out <decisions.json>".to_owned())?;
             let snap = load_workspace(Path::new(root))?;
-            let analysis = analyze_workspace(&snap);
+            let analysis = analyze_workspace(&snap, alloc);
             let questions = build_questions(&analysis);
             let decisions = run_interactive_qa(&questions)?;
-            let json = decisions.to_json().map_err(|e| e.to_string())?;
+            let json = decisions.to_json(alloc).map_err(|e| e.to_string())?;
             fs::write(out_path, json).map_err(|e| format!("write {out_path}: {e}"))?;
             println!("\nSaved {} answers to {out_path}.", decisions.answers.len());
             Ok(())
@@ -112,7 +115,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 SmAllocMode::BstdExplicitAlloc
             };
             let src = fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"))?;
-            let machines = compile_file_functions_opts(&src, only_fn, None, mode);
+            let machines =
+                compile_file_functions_opts(&src, only_fn, None, mode).map_err(|refusal| format!("lift {file}: {refusal}"))?;
             if machines.is_empty() {
                 return Err(format!("no effectful / IO functions found in {file}"));
             }
@@ -136,7 +140,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "verify" => {
             let root = args.get(1).ok_or_else(|| "verify requires <converted-dir>".to_owned())?;
             let snap = load_workspace(Path::new(root))?;
-            verify_converted_workspace(&snap)
+            verify_converted_workspace(&snap, alloc)
         }
         "no-std-core" => {
             let write = args.iter().any(|a| a == "--write");
@@ -149,7 +153,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 return Err("no-std-core requires at least one <crate-dir>".to_owned());
             }
             for dir in dirs {
-                convert_crate_dir_no_std_core(Path::new(dir), write)?;
+                convert_crate_dir_no_std_core(Path::new(dir), write, alloc)?;
             }
             Ok(())
         }
@@ -163,12 +167,12 @@ fn run(args: &[String]) -> Result<(), String> {
             let only_crates = repeated_flag_values(args, "--crate");
 
             let snap = load_workspace(Path::new(root))?;
-            let analysis = analyze_workspace(&snap);
+            let analysis = analyze_workspace(&snap, alloc);
             let questions = build_questions(&analysis);
 
             let mut decisions = if let Some(dpath) = decisions_path {
                 let text = fs::read_to_string(dpath).map_err(|e| format!("read {dpath}: {e}"))?;
-                Decisions::from_json(&text).map_err(|e| e.to_string())?
+                Decisions::from_json(&text, alloc).map_err(|e| e.to_string())?
             } else if use_defaults {
                 Decisions::from_recommended(&questions)
             } else {
@@ -187,7 +191,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 Some(only_crates.into_iter().collect::<BTreeSet<_>>())
             };
 
-            let result = convert_workspace(&snap, &analysis, &decisions, filter.as_ref());
+            let result = convert_workspace(&snap, &analysis, &decisions, filter.as_ref(), alloc);
             write_output_dir(Path::new(out_dir), &result.files, filter.as_ref(), &analysis)?;
             print!("{}", render_conversion_markdown(&result));
             println!("\nConverted output written to `{out_dir}`.");
@@ -337,14 +341,13 @@ fn write_output_dir(
     clippy::print_stdout,
     reason = "no-std-core subcommand prints per-crate conversion summary"
 )]
-fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool) -> Result<(), String> {
+fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
     let src_dir = crate_dir.join("src");
     if !src_dir.is_dir() {
         return Err(format!("no src/ directory in {}", crate_dir.display()));
     }
     let snap = load_workspace(crate_dir)?;
     let is_proc_macro = snap.files.get("Cargo.toml").is_some_and(|toml| {
-        let alloc = blaze_own::Alloc::global();
         blaze_toml::Document::parse_in(toml, blaze_toml::Limits::CARGO, alloc)
             .ok()
             .and_then(|doc| doc.root().get("lib").and_then(|lib| lib.get("proc-macro")).and_then(|v| v.as_bool()))
@@ -412,7 +415,7 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool) -> Result<(), St
     clippy::print_stdout,
     reason = "verify subcommand prints structured verification summary to stdout"
 )]
-fn verify_converted_workspace(snap: &WorkspaceSnapshot) -> Result<(), String> {
+fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
     let mut rs_total = 0usize;
     let mut rs_parse_errors = 0usize;
     let mut toml_total = 0usize;
@@ -425,7 +428,6 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot) -> Result<(), String> {
 
     let mut sm_error_samples: Vec<String> = Vec::new();
     let mut rs_error_samples: Vec<String> = Vec::new();
-    let alloc = blaze_own::Alloc::global();
     for (rel, content) in &snap.files {
         if rel.ends_with("Cargo.toml") {
             toml_total += 1;

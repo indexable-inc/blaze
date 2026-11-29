@@ -23,8 +23,7 @@ use blaze_report::frame::Choice;
 use blaze_report::frame::words::{self, Area, Kind as WordKind};
 use bstd::Cx;
 use bstd::entry::Status;
-use bstd::env::VarName;
-use bstd::fs::{Content, Dir, Durable, Fs, ReadWrite};
+use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
 use bstd::mem::{Bytes, Frame, format_in};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -37,6 +36,26 @@ const DEFAULT_TODO_BTAB: &str = ".blaze/ci/todo.btab";
 const DEFAULT_TODO_JSON: &str = ".blaze/ci/todo.json";
 const DEFAULT_REVIEW_JSON: &str = ".blaze/ci/github-review.json";
 const CI_FILE_FRAME: usize = 32 << 20;
+
+/// Why ci_command.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The test runner's error is written, in words, as a `test-runner-error` todo item and
+    /// counted as a test failure, so `blaze ci` fails and the todo file names it.
+    ShownAsTodo,
+    /// Writing to the command's output failed first: `blaze ci` stops with that error, and the
+    /// test runner's error found beside it has no output left to be shown on.
+    AfterOutputFailure,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::ShownAsTodo => "shown-as-todo: the test runner's error is the words of a test-runner-error todo item and counts as a test failure, so ci fails naming it",
+            Ignore::AfterOutputFailure => "after-output-failure: writing the command's output failed first and ci stops with that error; the test runner's error has no output left to be shown on",
+        }
+    }
+}
 
 /// Output presentation for `blaze ci`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -255,6 +274,16 @@ impl Summary {
             && self.test_failures == 0
             && (allow_incomplete || self.incomplete == 0)
     }
+}
+
+/// The test failures `blaze ci` counts from a test run: its failed and unrun tests, and at
+/// least one when the run's own verdict (test_loop.rs `Status::passed`) is a failure without
+/// either (the filters matched no test, the check found errors): the one verdict, never a
+/// second sum beside it that misses a case.
+pub(crate) const fn test_failures_of(ts: &crate::test_loop::Status) -> u32 {
+    let counted = ts.failed.saturating_add(ts.not_run);
+    // `Ord::max` is not callable in a `const fn` on the pinned nightly: the comparison written out.
+    if ts.passed() || counted >= 1 { counted } else { 1 }
 }
 
 /// Compute 1-based `(line, col)` for byte offset `offset` in `text`.
@@ -877,12 +906,17 @@ fn write_output_file(
             .map_err(|_| CliError::Text { what: "could not open directory for CI output file" })?;
         let leaf = Path::new(file_part)?;
         if append {
+            // Only a file that is not there is created; any other failure to open it is returned.
             let file = match dir.open(cx, &leaf) {
                 Ok(f) => f,
-                Err(_) => dir.create(cx, &leaf)?,
+                Err(error) if error.kind == FsKind::NotFound => dir.create(cx, &leaf)?,
+                Err(error) => return Err(error.into()),
             };
-            file.append(cx, bytes, Durable::No)?;
-            file.close(cx, Durable::No)?;
+            // The file (linear) is closed before a failed append is returned, never dropped open.
+            let appended = file.append(cx, bytes, Durable::No);
+            let closed = file.close(cx, Durable::No);
+            appended?;
+            closed?;
         } else {
             dir.publish(cx, &leaf, Content::bytes(bytes), Durable::No)?;
         }
@@ -893,12 +927,17 @@ fn write_output_file(
     }
     let rel = Path::new(raw_path)?;
     if append {
+        // As above: only a file that is not there is created.
         let file = match checkout.open(cx, &rel) {
             Ok(f) => f,
-            Err(_) => checkout.create(cx, &rel)?,
+            Err(error) if error.kind == FsKind::NotFound => checkout.create(cx, &rel)?,
+            Err(error) => return Err(error.into()),
         };
-        file.append(cx, bytes, Durable::No)?;
-        file.close(cx, Durable::No)?;
+        // As above: closed before a failed append is returned.
+        let appended = file.append(cx, bytes, Durable::No);
+        let closed = file.close(cx, Durable::No);
+        appended?;
+        closed?;
     } else {
         checkout.publish(cx, &rel, Content::bytes(bytes), Durable::No)?;
     }
@@ -924,16 +963,13 @@ pub(crate) fn run(
     let ci_args = parse_ci_args(args)?;
     let started = clock.now();
 
-    let env_var = |name: &str| -> Option<&str> {
-        env?.get(&VarName::new(name).ok()?).ok().flatten()
-    };
-    let in_github = env_var("GITHUB_ACTIONS") == Some("true");
+    let in_github = crate::env_var(env, "GITHUB_ACTIONS")? == Some("true");
     let github_mode = match ci_args.style {
         OutputStyle::GitHub => true,
         OutputStyle::Plain => false,
         OutputStyle::Auto => in_github,
     };
-    let step_summary_path = env_var("GITHUB_STEP_SUMMARY").filter(|s| !s.is_empty());
+    let step_summary_path = crate::env_var(env, "GITHUB_STEP_SUMMARY")?.filter(|s| !s.is_empty());
 
     let mut flags = crate::Flags::empty();
     flags.dir = ci_args.dir;
@@ -1012,16 +1048,60 @@ pub(crate) fn run(
                 let test_res = crate::engine_start::run_tests_status(
                     cx, standing, &packages, None, &launch, clock, rng, phases, &silent,
                 );
-                if github_mode {
-                    out.line(cx, "::endgroup::")?;
-                }
+                // The group is closed after `test_res` is taken apart, so a refused write never
+                // returns with the test result (and the error it may hold) still unhandled.
+                let endgroup = if github_mode { out.line(cx, "::endgroup::") } else { Ok(()) };
+                let test_res = match endgroup {
+                    Ok(()) => test_res,
+                    Err(write) => {
+                        if let Err(error) = test_res {
+                            bstd::error::ignored(error, Ignore::AfterOutputFailure);
+                        }
+                        return Err(CliError::from(write));
+                    }
+                };
                 match test_res {
                     Ok(ts) => {
                         summary.tests_ran = true;
                         summary.tests_passed = ts.passed;
                         summary.tests_ignored = ts.ignored;
                         let tf = ts.failed.saturating_add(ts.not_run);
-                        summary.test_failures = tf;
+                        summary.test_failures = test_failures_of(&ts);
+                        if ts.matched_none {
+                            let item = TodoItem {
+                                kind: ItemKind::TestFailure,
+                                file: "",
+                                line: 0,
+                                col: 0,
+                                code: "test-matched-none",
+                                message: "the filters matched no test: nothing asked for ran",
+                                suggestion: None,
+                                command: Some("blaze test"),
+                            };
+                            if github_mode {
+                                let ann = format_github_annotation(&item, frame);
+                                out.line(cx, ann.as_str())?;
+                            }
+                            items.push(item);
+                        }
+                        if ts.check_errors > 0 && tf == 0 {
+                            let msg = format_in!(frame, "the test build's check found {} error(s)", ts.check_errors);
+                            let item = TodoItem {
+                                kind: ItemKind::TestFailure,
+                                file: "",
+                                line: 0,
+                                col: 0,
+                                code: "test-check-errors",
+                                message: frame.alloc_str(msg.as_str()),
+                                suggestion: None,
+                                command: Some("blaze test"),
+                            };
+                            if github_mode {
+                                let ann = format_github_annotation(&item, frame);
+                                out.line(cx, ann.as_str())?;
+                            }
+                            items.push(item);
+                        }
                         if ts.failed > 0 {
                             let msg = format_in!(frame, "{} test(s) failed", ts.failed);
                             let item = TodoItem {
@@ -1063,6 +1143,7 @@ pub(crate) fn run(
                         summary.tests_ran = true;
                         summary.test_failures = summary.test_failures.saturating_add(1);
                         let msg = format_in!(frame, "test runner error: {error}");
+                        bstd::error::ignored(error, Ignore::ShownAsTodo);
                         let item = TodoItem {
                             kind: ItemKind::TestFailure,
                             file: "",
@@ -1151,6 +1232,22 @@ mod tests {
             // Unreachable on any host with 4 MiB address space.
             loop {}
         })
+    }
+
+    /// `blaze ci`'s test verdict is the test run's own (`Status::passed`): a run whose filters
+    /// matched no test, or whose check found errors, fails though no test failed. Before, ci
+    /// summed `failed + not_run` and passed both; with `test_failures_of`'s `max(1)` removed,
+    /// the first two asserts fail.
+    #[test]
+    fn a_test_run_that_matched_nothing_or_found_errors_fails_ci() {
+        let none = crate::test_loop::Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: true };
+        assert_eq!(super::test_failures_of(&none), 1, "filters that matched no test fail ci");
+        let errors = crate::test_loop::Status { matched_none: false, check_errors: 2, ..none };
+        assert_eq!(super::test_failures_of(&errors), 1, "a check that found errors fails ci");
+        let clean = crate::test_loop::Status { passed: 3, check_errors: 0, ..errors };
+        assert_eq!(super::test_failures_of(&clean), 0, "a clean run passes");
+        let failed = crate::test_loop::Status { failed: 2, not_run: 1, ..clean };
+        assert_eq!(super::test_failures_of(&failed), 3, "failed and unrun tests are each counted");
     }
 
     #[test]
@@ -1242,10 +1339,13 @@ mod tests {
 
     #[test]
     fn todo_format_defaults_to_btab_and_infers_json_from_extension() {
-        assert_eq!(parse_todo_format("btab").ok(), Some(TodoKindFormat::Btab));
-        assert_eq!(parse_todo_format("tab").ok(), Some(TodoKindFormat::Btab));
-        assert_eq!(parse_todo_format("json").ok(), Some(TodoKindFormat::Json));
-        assert!(parse_todo_format("nuon").is_err());
+        assert_eq!(bstd::test::expect_ok(parse_todo_format("btab")), TodoKindFormat::Btab);
+        assert_eq!(bstd::test::expect_ok(parse_todo_format("tab")), TodoKindFormat::Btab);
+        assert_eq!(bstd::test::expect_ok(parse_todo_format("json")), TodoKindFormat::Json);
+        match parse_todo_format("nuon") {
+            Err(CliError::Usage(_)) => {}
+            other => panic!("--todo-format nuon: {other:?}"),
+        }
 
         let default_args = CiArgs::empty();
         assert_eq!(default_args.resolved_todo_format(), TodoKindFormat::Btab);

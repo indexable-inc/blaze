@@ -26,7 +26,7 @@
 #![feature(allocator_api)]
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 
 const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
 
@@ -61,7 +61,7 @@ fn launcher() -> i32 {
 #[test]
 fn a_hosted_entry_declared_in_a_body_starts_hosted() {
     let files = [SourceFile { path: "src/main.rs", text: PROGRAM }];
-    let said = match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+    let said = match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => format!("{e}"),
         Ok(status) => panic!("HOSTED IN A BODY: ran to status {status} with no host table; the hosted entry needs one"),
     };

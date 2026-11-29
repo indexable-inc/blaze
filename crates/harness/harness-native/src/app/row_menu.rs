@@ -257,7 +257,7 @@ impl App {
         let under = w
             .entity_named(APP)
             .target(Hovered::id(), 0)
-            .and_then(|h| std::iter::successors(Some(h), |n| n.parent()).take(8).find(|n| n.parent().is_some_and(|p| p.id() == plate_id)))
+            .and_then(|h| core::iter::successors(Some(h), |n| n.parent()).take(8).find(|n| n.parent().is_some_and(|p| p.id() == plate_id)))
             .and_then(|row| row.name().strip_prefix('r').and_then(|i| i.parse::<usize>().ok()))
             .filter(|&i| open.rows.get(i).is_some_and(Option::is_some));
         open.nav.pointer(under);

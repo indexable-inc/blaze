@@ -105,8 +105,8 @@ pub enum UnitScriptError {
     NativeOnSide { package: String, target: String },
 }
 
-impl std::fmt::Display for UnitScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for UnitScriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             UnitScriptError::NotAScript { unit } => write!(f, "unit {} is not a build script", unit.index()),
             UnitScriptError::ServesNothing { package } => write!(f, "the build script of {package} is no unit's build script"),
@@ -135,7 +135,7 @@ impl std::fmt::Display for UnitScriptError {
     }
 }
 
-impl std::error::Error for UnitScriptError {}
+impl core::error::Error for UnitScriptError {}
 
 /// The module record (`<store>/build-script/modules/<key>`) of `name version` compiled with
 /// exactly `features`: the one whose identity names all three (and no `files` line, for a
@@ -607,7 +607,7 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
             hasher.update_file(norm.as_str(), bytes.as_slice());
         }
     }
-    Ok(crate::module::hex(&hasher.finish()))
+    Ok(blaze_hex::Hex(&hasher.finish()).to_string())
 }
 
 /// Why the module store could not answer a lookup: each names the path (rule 19), and none is
@@ -623,8 +623,8 @@ pub enum ModuleLookupError {
     Ambiguous { first: PathBuf, second: PathBuf },
 }
 
-impl std::fmt::Display for ModuleLookupError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ModuleLookupError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ModuleLookupError::List { folder, error } => write!(f, "{}: the module store could not be listed: {error}", folder.display()),
             ModuleLookupError::Identity { path, error } => write!(f, "{}: a module record's identity could not be read: {error}", path.display()),
@@ -638,7 +638,7 @@ impl std::fmt::Display for ModuleLookupError {
     }
 }
 
-impl std::error::Error for ModuleLookupError {}
+impl core::error::Error for ModuleLookupError {}
 
 /// Each record of the store as (its folder, its identity's text), sorted by folder; none when
 /// the store has no `modules` folder.

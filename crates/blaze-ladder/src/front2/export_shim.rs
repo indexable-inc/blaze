@@ -292,7 +292,7 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
             }
             "linkage" => {
                 let args = v.text_at(a.args).map_err(|_| attrs_err())?;
-                if args.trim().trim_start_matches('=').trim().trim_matches('"') == "weak" {
+                if super::program::parse_linkage(a.meta, args) == Ok(super::program::Linkage::Weak) {
                     weak = true;
                 }
             }

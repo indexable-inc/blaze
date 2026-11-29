@@ -1045,7 +1045,7 @@ fn write_image_par<'a, R: ExportRunner>(
     homes.dedup();
     let mut last = 0u64;
     for &home in homes.iter() {
-        bytes::uleb(&mut link, home - last);
+        blaze_leb128::write_u64_in(&mut link, home - last);
         last = home;
     }
     link.push(0);

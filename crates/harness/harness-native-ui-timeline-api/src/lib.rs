@@ -3,10 +3,21 @@
 //! components, named by path (`"Pose.fade"`, `"Size.w.value"`, `"Fill.dark.a"`), from `from` to `to` on an [`Ease`].
 //! Any numeric member of any reflected component can be cued, so layout, looks and motion need nothing new to be animated:
 //! a cued `Size` relays out its neighbours, a cued `Pose` moves only the node. `harness-native-ui-timeline` applies them.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+use blaze_math::{expf, powf};
 use harness_native_flecs::prelude::*;
 
+/// `x` cubed: the product `powi(3)` is (LLVM's `powi` is the same multiplications).
+fn cube(x: f32) -> f32 {
+    x * x * x
+}
+
 /// How a cue's progress (0 to 1 in time) maps to its value's (0 to 1 from `from` to `to`).
-#[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Ease {
     /// Even speed.
@@ -32,22 +43,23 @@ impl Ease {
         match self {
             Self::Linear => t,
             Self::In => t * t * t,
-            Self::Out => 1.0 - (1.0 - t).powi(3),
+            Self::Out => 1.0 - cube(1.0 - t),
             Self::InOut => {
                 if t < 0.5 {
                     4.0 * t * t * t
                 } else {
-                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+                    1.0 - cube(-2.0 * t + 2.0) / 2.0
                 }
             }
             Self::Back => {
                 let (c1, c3) = (1.70158_f32, 2.70158_f32);
-                1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+                let u = t - 1.0;
+                1.0 + c3 * cube(u) + c1 * (u * u)
             }
             Self::Spring => {
                 // x(t) = 1 - (1 + wt) e^(-wt), normalised so it lands exactly on 1 at t = 1.
                 let w = 8.0_f32;
-                let x = |t: f32| 1.0 - (1.0 + w * t) * (-w * t).exp();
+                let x = |t: f32| 1.0 - (1.0 + w * t) * expf(-w * t);
                 x(t) / x(1.0)
             }
         }
@@ -57,7 +69,7 @@ impl Ease {
 /// Move `member` (a component's name, then a dotted path into it) of the nearest `Node` this entity is under from `from`
 /// to `to` over `at` to `at + dur` seconds, on `ease`. Cues on one member take turns by `at`: the latest one that has
 /// begun holds the value (its `to` once it is over), and before the first has begun the member holds the first's `from`.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct Cue {
     pub member: ScriptString,
     pub from: f32,
@@ -71,7 +83,7 @@ pub struct Cue {
 /// glyph `i` (in reading order) starting at `at + i * per`. The paint pass reads it against the frame clock; layout keeps
 /// every glyph's room from the start, so nothing moves as they arrive. With `cool` above 0 each glyph arrives hot, in
 /// the `hot` ink, and cools to its own over `cool` seconds.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct GlyphsIn {
     pub at: f32,
     pub per: f32,
@@ -91,12 +103,12 @@ impl GlyphsIn {
         let t = since / self.dur.max(1e-6);
         let p = self.ease.at(t);
         let heat = if self.cool > 0.0 { 1.0 - Ease::InOut.at(since / self.cool) } else { 0.0 };
-        (t.clamp(0.0, 1.0).powf(0.6), self.by * (1.0 - p), heat)
+        (powf(t.clamp(0.0, 1.0), 0.6), self.by * (1.0 - p), heat)
     }
 }
 
 /// An instrument a [`Sound`] plays (harness-native-blaze's soundtrack voices); the members it reads are on each.
-#[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Voice {
     /// Risset's bell: Pitch, Lasts, Gain, Pan.
@@ -121,38 +133,38 @@ pub enum Voice {
 /// starts ([`Onset`], required), how long it rings ([`Lasts`]), its pitch ([`Pitch`]), level ([`Gain`]) and where it is
 /// heard from ([`Pan`]). harness-native-ui-prims ships the `voice.*` prefabs, one a voice (scene/voice.flecs); harness-video
 /// mixes every entity under its frame with a `Sound` and an `Onset` into the soundtrack, in the same room as the mark's score.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Sound {
     pub voice: Voice,
 }
 
 /// When a [`Sound`] starts, seconds on the frame clock.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Onset {
     pub at: f32,
 }
 
 /// How long a [`Sound`] rings or lasts, seconds.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Lasts {
     pub dur: f32,
 }
 
 /// A [`Sound`]'s pitch, Hz (a whoosh's brightest, a click's ring).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Pitch {
     pub hz: f32,
 }
 
 /// A [`Sound`]'s level (the mark's mallets are about 0.05; a thud's is its size).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Gain {
     pub amp: f32,
 }
 
 /// Where a [`Sound`] is heard from: `pos` across the frame (-1 its left edge, 1 its right; placed binaurally, so on
 /// headphones it comes from there), moving by `sweep` over its length.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Pan {
     pub pos: f32,
     pub sweep: f32,
@@ -163,7 +175,7 @@ pub struct Pan {
 /// (by node), so the host only sets the longer text; glyphs already placed never move. A node first painted within `dur`
 /// of `born` (frame-clock seconds: when its words began) fades its first glyphs in too; one first painted later (scrolled
 /// back into view) shows them at once.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct GlyphsArrive {
     pub dur: f32,
     pub by: f32,

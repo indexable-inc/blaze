@@ -2296,10 +2296,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 match (base, name) {
                     (Some(b), Some(n)) if n.v == V::NameRef(INT_NUMBER) => {
-                        let text = self.out.name_ranges[n.id as usize].of(self.text());
-                        match text.parse::<u32>() {
+                        let at = self.out.name_ranges[n.id as usize];
+                        match at.of(self.text()).parse::<u32>() {
                             Ok(index) => Expr::TupleField { base: ExprId(b.id), index },
-                            Err(_) => Expr::Missing,
+                            // A tuple index that is no plain decimal `u32` (a suffix as in
+                            // `t.0u8`, a radix prefix, past `u32::MAX`): no field of any tuple.
+                            // A diagnostic at the index, never a hole with nothing said.
+                            Err(_) => {
+                                self.diag(DiagKind::Syntax, at);
+                                Expr::Missing
+                            }
                         }
                     }
                     (Some(b), Some(n)) => Expr::Field { base: ExprId(b.id), name: NameIdx(n.id) },
@@ -2609,9 +2615,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 Expr::Underscore
             }
-            // `builtin # asm(..)`, the form blaze-expand writes for `asm!`: its templates
-            // parsed and its operands placed (`asm.rs`, which clears the frame's values);
-            // `global_asm!` and `naked_asm!` are refused by name (`Why::Asm`).
+            // `builtin # asm(..)` and `builtin # naked_asm(..)`, the forms blaze-expand writes
+            // for `asm!` and `naked_asm!`: their templates parsed and their operands placed
+            // (`asm.rs`, which clears the frame's values); `builtin # global_asm(..)` is
+            // refused there (`Why::Asm`).
             ASM_EXPR => self.asm_expr(f, r),
             OFFSET_OF_EXPR => {
                 // `builtin # offset_of(Ty, a.b.0)`: the type, then the field path's names; the
@@ -3633,11 +3640,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 Err(w) => why = w,
             }
         }
-        // `asm!` and `naked_asm!` expand (blaze-expand's `builtin # asm(..)` / `builtin # naked_asm(..)`,
-        // lowered by `asm.rs`); `global_asm!` has no lowering yet: refused by name, never expanded.
-        if self.library_macro(path, &["global_asm"]).is_some() {
-            why = Why::Asm;
-        }
+        // `asm!`, `naked_asm!` and `global_asm!` are decided by what the call's path resolves
+        // to, never by its spelling: the expander writes the builtin's form (`builtin # asm(..)`
+        // and its kin) only when the path names the library's builtin, and `asm.rs` lowers it or,
+        // for `global_asm`, refuses it (`Why::Asm`). A user macro of the same name expands as
+        // itself.
         // A statement of a block, `m!(..);` among them, expands to statements (Rust's rule
         // for a call in statement position); every other place to its own fragment.
         // A BRACED call that is its block's tail (`fn f() -> T { m! { .. } }`, the parser's
@@ -3682,14 +3689,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     /// The name of segment `i` of a path (`usize::MAX` for the last).
+    /// `None` for a path with no such segment, or a segment with no name (an anchor). The path
+    /// and its segments are rows this lowering wrote: one that does not read back is a bug of
+    /// the lowering (a panic that fails this one item's job), never "no name".
     fn segment_name(&self, p: PathIdx, i: usize) -> Option<NameIdx> {
-        let path = PathRef::decode(self.out.paths[p.0 as usize]).ok()?;
+        let path = PathRef::decode(self.out.paths[p.0 as usize]).expect("a path row this lowering wrote");
         let len = path.segments.len as usize;
         let i = if i == usize::MAX { len.checked_sub(1)? } else { i };
         if i >= len {
             return None;
         }
-        Segment::decode(self.out.rows[path.segments.start as usize + i]).ok()?.name
+        Segment::decode(self.out.rows[path.segments.start as usize + i]).expect("a segment row this lowering wrote").name
     }
 
     /// `format_args`, `format_args_nl` or `const_format_args` when the path names one of
@@ -3700,8 +3710,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     /// The one of `names` the path names as the library's macro: one plain segment, or a path
     /// from `$crate`, `core` or `std` (`core::arch::asm`).
+    ///
+    /// KNOWN GAP (rule 4): this reads the path's SPELLING. It is asked only when the machine has
+    /// no expander (`!self.expanding`, [`Self::macro_call`]): an expanding lowering hands every
+    /// call to the expander, which resolves the path in the macro namespace and writes
+    /// `builtin # format_args(..)` only for the library's builtin. Without an expander the
+    /// machine holds no macro-namespace answer ([`crate::Cfg`] and [`crate::ValueNames`] are
+    /// its only queries), so a user `macro_rules! format_args` or a `use .. as format_args`
+    /// is read as the builtin here. The answer belongs to blaze-scope's
+    /// `Names::macro_definition` (resolve.rs), reached through [`crate::by_name::MacroNames`].
     fn library_macro(&self, p: PathIdx, names: &[&'static str]) -> Option<&'static str> {
-        let path = PathRef::decode(self.out.paths[p.0 as usize]).ok()?;
+        let path = PathRef::decode(self.out.paths[p.0 as usize]).expect("a path row this lowering wrote");
         let text = |name: NameIdx| self.out.name_ranges[name.0 as usize].of(self.text());
         match path.segments.len {
             1 => {}
@@ -3823,11 +3842,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             TYPE_ALIAS | CONST | STATIC => h[head::TY] = opt(t0),
             _ => {}
         }
-        // `#[repr(..)]`: the row of the attribute, read by layout.
+        // `#[repr(..)]`: the row of the attribute, read by layout. `attrs` are the rows
+        // `put_rows(f, ROW_ATTR)` just wrote: one that does not read back is a bug of this
+        // lowering, never an attribute skipped (a lost `repr` is the default layout).
         for i in attrs.start..attrs.start + attrs.len {
-            if let Ok(a) = Attr::decode(self.out.rows[i as usize], Lens::BUILDING)
-                && a.path.raw().of(self.text()) == "repr"
-            {
+            let a = Attr::decode(self.out.rows[i as usize], Lens::BUILDING).expect("an attribute row this lowering just wrote");
+            if a.path.raw().of(self.text()) == "repr" {
                 self.out.head[head::REPR] = i;
             }
         }
@@ -3848,10 +3868,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let Some(body) = body else { return };
                 let params = params.unwrap_or(List { start: 0, len: 0 });
                 let mut pats: AVec<'_, u32> = Vec::new_in(self.vals.allocator().clone());
+                // The rows `param_list` wrote (`put_rows(f, ROW_PARAM)`): one that does not read
+                // back is a bug of this lowering, never a parameter skipped (the later ones
+                // would shift onto the wrong patterns).
                 for i in params.start..params.start + params.len {
-                    if let Ok(p) = Param::decode(self.out.rows[i as usize]) {
-                        pats.push(opt(p.pat.map(|p| p.0)));
-                    }
+                    let p = Param::decode(self.out.rows[i as usize]).expect("a parameter row this lowering wrote");
+                    pats.push(opt(p.pat.map(|p| p.0)));
                 }
                 let (root, pats) = if f.flags & F_ASYNC != 0 {
                     self.async_fn(&pats, ExprId(body.id), r)

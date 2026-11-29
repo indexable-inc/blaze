@@ -1834,7 +1834,7 @@ impl Sim {
         let epoch = self.epoch;
         for file in self.files.values_mut() {
             let missing = file.ops.len().saturating_sub(file.stamps.len());
-            file.stamps.extend(std::iter::repeat_n(epoch, missing));
+            file.stamps.extend(core::iter::repeat_n(epoch, missing));
         }
     }
 

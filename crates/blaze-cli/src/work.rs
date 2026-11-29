@@ -141,6 +141,48 @@ impl Extras {
     }
 }
 
+/// [`Record::hand`] refused: the record already has a payload, built or handed (rule 3). Its own
+/// type, not a `CliError`, so a caller that reports it holds no must-handle error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PayloadHeld;
+
+impl core::fmt::Display for PayloadHeld {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a record handed a payload already has one (rule 3, work.rs `Record::hand`)")
+    }
+}
+
+impl From<PayloadHeld> for CliError {
+    fn from(PayloadHeld: PayloadHeld) -> CliError {
+        CliError::Text { what: "a record handed a payload already has one (rule 3, work.rs `Record::hand`)" }
+    }
+}
+
+/// [`Record::payload_bytes`] refused: the record's payload was freed once it was put
+/// ([`Record::release_handed`]), so it is read from the store now, never from the record (rule
+/// 51). Plain and `Send` (a record and a length, no frame-allocated part), so a pool worker's
+/// answer can carry it across threads (engine_names.rs `WorkerError::Payload`); it becomes
+/// [`CliError::Input`] with [`InputWhy::Released`] where it is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PayloadReleased {
+    /// The record whose payload was read after its release.
+    pub(crate) name: Name,
+    /// How many payload bytes were freed.
+    pub(crate) bytes: usize,
+}
+
+impl core::fmt::Display for PayloadReleased {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the record {:?}: {}", self.name, InputWhy::Released { bytes: self.bytes })
+    }
+}
+
+impl From<PayloadReleased> for CliError {
+    fn from(PayloadReleased { name, bytes }: PayloadReleased) -> CliError {
+        CliError::Input { name, why: InputWhy::Released { bytes } }
+    }
+}
+
 /// A record's handed payload, in its three states: none handed (the built payload is the
 /// record's), handed and kept, or freed after its put. The freed state keeps only the length, so
 /// a reader must match it and cannot be answered empty bytes (rule 76).
@@ -211,21 +253,21 @@ impl<A: Allocator + Copy> Record<A> {
 
     /// The record's payload: the bytes handed to it ([`Record::hand`]), else those it built.
     /// The one read of a record's payload (the store's write, a test's digest). A payload freed
-    /// after its put is refused, naming the record ([`InputWhy::Released`]), never read as empty.
-    pub(crate) fn payload_bytes(&self) -> Result<&[u8], CliError> {
+    /// after its put is refused, naming the record ([`PayloadReleased`]), never read as empty.
+    pub(crate) fn payload_bytes(&self) -> Result<&[u8], PayloadReleased> {
         match &self.handed {
             Handed::Kept(handed) => Ok(&**handed),
             Handed::None => Ok(&*self.payload),
-            Handed::Released { bytes } => Err(CliError::Input { name: self.name, why: InputWhy::Released { bytes: *bytes } }),
+            Handed::Released { bytes } => Err(PayloadReleased { name: self.name, bytes: *bytes }),
         }
     }
 
     /// Hands the record `bytes` as its whole payload, moved, never copied: they stay in the
     /// allocator that made them until the record is dropped. Refused (rule 3) when the record
     /// already has a payload, built or handed: two payloads would be one record's two answers.
-    pub(crate) fn hand(&mut self, bytes: Vec<u8, Global>) -> Result<(), CliError> {
+    pub(crate) fn hand(&mut self, bytes: Vec<u8, Global>) -> Result<(), PayloadHeld> {
         if !self.payload.is_empty() || !matches!(self.handed, Handed::None) {
-            return Err(CliError::Text { what: "a record handed a payload already has one (rule 3, work.rs `Record::hand`)" });
+            return Err(PayloadHeld);
         }
         self.handed = Handed::Kept(bytes);
         Ok(())
@@ -442,6 +484,15 @@ pub(crate) fn payload<'f>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, int
     Ok(Read { bytes, payload })
 }
 
+/// [`payload`] of an input read for the crate `krate`: its refusal names the crate beside the
+/// input ([`CliError::CrateInput`]), so "the input Script(..) could not be read" says whose.
+pub(crate) fn crate_payload<'f>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, krate: &'static str, into: &'f Frame) -> Result<Read<'f>, CliError> {
+    payload(cx, store, input, into).map_err(|error| match error {
+        CliError::Input { name, why } => CliError::CrateInput { krate, name, why },
+        other => other,
+    })
+}
+
 /// Why an input's record could not be read ([`CliError::Input`]).
 #[derive(Debug)]
 pub enum InputWhy {
@@ -459,6 +510,9 @@ pub enum InputWhy {
     /// Its record's payload was freed once it was put ([`Record::release_handed`]): it is read
     /// from the store now, never from the record (rule 51).
     Released { bytes: usize },
+    /// A Rust outline record's payload is not a `FileItems` outline
+    /// (engine_tasks.rs `data_digest_of`).
+    Outline(bstd::record::FormatError),
 }
 
 impl core::fmt::Display for InputWhy {
@@ -470,6 +524,7 @@ impl core::fmt::Display for InputWhy {
             InputWhy::Graph(error) => write!(f, "{error}"),
             InputWhy::Store(failure) => write!(f, "{failure}"),
             InputWhy::Released { bytes } => write!(f, "its record's payload ({bytes} bytes) was freed once put; read it from the store (work.rs `Record::release_handed`)"),
+            InputWhy::Outline(error) => write!(f, "its Rust outline payload is not a FileItems outline: {error} (engine_tasks.rs `data_digest_of`)"),
         }
     }
 }
@@ -928,11 +983,21 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             // `Lint` part, the file's task, over them (lints.rs `file_part`). Sorted by name
             // below: engine_lints.rs `part_place` searches them so.
             if let Some(rules) = job.lints.as_ref()
-                // The file stands as its own crate root: this record is keyed by the file's bytes
-                // alone (rule 21), and no crate root's text reaches a `Job`; engine_lints.rs reads
-                // the same marks, so the two keys agree.
-                && let Err(what) =
-                    crate::lints::parts_in(&outline, text, path, file.subject(), crate::lints::marks_of(text, text), rules, erased.handle(), &mut parts)
+                // OWED: every file stands as its own crate root (`FileIn::CrateRoot`), so a crate
+                // root's `#![deny(blaze::..)]` reaches the root file alone. This record is keyed
+                // by the file's bytes and edition alone (rule 21): no `Job` carries what the file
+                // declaring it gives (lints.rs `FileIn::Module`), so none may be read here.
+                // engine_lints.rs and print.rs read the same marks, so the keys and levels agree.
+                && let Err(what) = crate::lints::parts_in(
+                    &outline,
+                    text,
+                    path,
+                    file.subject(),
+                    crate::lints::marks_in(crate::lints::FileIn::CrateRoot, text),
+                    rules,
+                    erased.handle(),
+                    &mut parts,
+                )
             {
                 return Ok(Err(Why::Refused { what, rule: "blaze-cli lints.rs, parts" }));
             }

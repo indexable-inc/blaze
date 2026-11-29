@@ -11,8 +11,8 @@
 use super::*;
 use crate::pane::{TermFocus, TermGrid};
 use harness_native_ui_node_api::Node;
-use std::panic::Location;
-use std::sync::atomic::{AtomicU32, Ordering};
+use core::panic::Location;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// Frames the rings and the sparkline hold.
@@ -31,8 +31,8 @@ pub enum Why {
     At(&'static Location<'static>),
 }
 
-impl std::fmt::Display for Why {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Why {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::None => f.write_str("-"),
             Self::Tag(t) => f.write_str(t),
@@ -153,7 +153,7 @@ impl Stats {
 }
 
 fn rss_bytes() -> Option<u64> {
-    let mut info = std::mem::MaybeUninit::<libc::mach_task_basic_info>::zeroed();
+    let mut info = core::mem::MaybeUninit::<libc::mach_task_basic_info>::zeroed();
     let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
     // SAFETY: task_info writes at most `count` integers of MACH_TASK_BASIC_INFO into `info`, which is that struct.
     #[allow(deprecated)]
@@ -193,7 +193,7 @@ impl App {
     pub(super) fn toggle_stats(&mut self) {
         self.set_stats(!self.stats.shown);
         if self.persist {
-            crate::prefs::set("stats", serde_json::json!(self.stats.shown));
+            crate::prefs::set("stats", crate::proto::Value::Bool(self.stats.shown), self.shared);
         }
     }
 

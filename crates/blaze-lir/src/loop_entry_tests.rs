@@ -7,7 +7,7 @@
 //! it), never by a run of another compiler (LANE-RULES rule 9). Words are the convention's
 //! (loop_entry.rs "The convention"): integers zero-extended, an `f64` by its bits.
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use crate::{
     Block, Func, Op, Ty,
@@ -23,7 +23,7 @@ const FUEL: u64 = 1_000_000;
 
 /// A built function, the header to enter, and its loop map's keys (sorted).
 struct Case {
-    func: Func<Global>,
+    func: Func<TestHeap>,
     header: Block,
     keys: std::vec::Vec<LiveKey>,
 }
@@ -39,7 +39,7 @@ struct Case {
 ///
 /// Live at block1: `n`, `i`, `s`. After `k` iterations: `i = k`, `s = k(k-1)/2`.
 fn sum_loop() -> Case {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
@@ -82,7 +82,7 @@ fn sum_loop() -> Case {
 /// DEMOTES it (loop_entry.rs), and a variant that does not store its new value
 /// ([`Plant::NoSpill`]) keeps the entry's bound for every later outer iteration.
 fn nested_loops() -> Case {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     let [entry, outer, pre, inner, body, latch, exit] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
@@ -134,7 +134,7 @@ fn nested_loops() -> Case {
 /// Live at block1: `n`, `i`, `x`. After `k` iterations: `i = k`, `x = 1.5 k` (exact in `f64`
 /// for the grid's `k`).
 fn float_loop() -> Case {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::F64)]);
     b.set_signature(sig);
     let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
@@ -165,10 +165,10 @@ fn float_loop() -> Case {
 /// Runs `case`'s function on `n` and its variant (made with `plant`) on the words `words`
 /// (by key); whether the two outcomes are equal, with both printed when they are not.
 fn agrees(case: &Case, plant: Plant, args: &[Val], words: &[Val]) -> Result<(), std::string::String> {
-    let whole = run_in(case.func.view(), args, FUEL, Global).expect("the function runs");
+    let whole = run_in(case.func.view(), args, FUEL, TestHeap).expect("the function runs");
     let variant =
-        entry_variant_planted(case.func.view(), case.header, &case.keys, plant, Global).expect("the variant is made");
-    let entered = run_in(variant.view(), words, FUEL, Global).expect("the variant runs");
+        entry_variant_planted(case.func.view(), case.header, &case.keys, plant, TestHeap).expect("the variant is made");
+    let entered = run_in(variant.view(), words, FUEL, TestHeap).expect("the variant runs");
     match whole == entered {
         true => Ok(()),
         false => Err(format!(
@@ -238,10 +238,10 @@ fn a_value_missing_from_the_loop_map_is_refused() {
     let sum = sum_loop();
     let n = sum.keys[0];
     let without: std::vec::Vec<LiveKey> = sum.keys[1..].to_vec();
-    let refused = entry_variant(sum.func.view(), sum.header, &without, Global).map(|_| ());
+    let refused = entry_variant(sum.func.view(), sum.header, &without, TestHeap).map(|_| ());
     assert_eq!(refused, Err(LoopEntryError::NotInMap { value: n.0 }));
     let unsorted = [sum.keys[1], sum.keys[0], sum.keys[2]];
-    let refused = entry_variant(sum.func.view(), sum.header, &unsorted, Global).map(|_| ());
+    let refused = entry_variant(sum.func.view(), sum.header, &unsorted, TestHeap).map(|_| ());
     assert_eq!(refused, Err(LoopEntryError::Unsorted { key: sum.keys[0].0 }));
     println!("loop entry: a missing value and an unsorted map refused");
 }

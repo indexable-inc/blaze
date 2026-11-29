@@ -601,8 +601,7 @@ Built: 1 (blaze-sim board.rs), 3 (blaze-run property.rs), 4 (tapes.rs), 6 (oscal
 
 ### H. What blaze's own suite changes now
 
-- Refinement tests become `differ`: blaze-memo tests/resident.rs (memo `Resident` against
-  blaze-keyed's reference), blaze-keyed's `resident_refines_records_only`, and each rule-78 seam gets its `Seam` mark so `SeamUntested` lists
+- Refinement tests become `differ`: blaze-keyed's `resident_refines_records_only`, and each rule-78 seam gets its `Seam` mark so `SeamUntested` lists
   the rest.
 - The body referee of bottom.md 16 (the old driver against blaze-typeck) is a `differ` over
   sampled bodies, with its approved differences in code, not in prose.

@@ -2,6 +2,10 @@
 //! for the length of a closure on its own thread, and the code it names misbehaves on purpose.
 //! Compiled into tests only; the crate's code reads it through [`on`], which is `false` outside.
 
+// Said again here (lib.rs declares the module under `cfg(test)`) so the file alone reads as
+// test code: its `std::thread_local!` is the tests' (`blaze::std_use` is denied at the root).
+#![cfg(test)]
+
 use core::cell::Cell;
 
 /// A bug a control plants.
@@ -25,6 +29,30 @@ pub(crate) enum Plant {
     /// An `Alloc` handle's `grow` entry allocates a fresh block instead: the old bytes are lost
     /// and the old block is never freed.
     HandleGrowAllocates,
+    /// `FrameVec::remove` takes the last element into the hole (a `swap_remove`), so the order
+    /// after it changes.
+    FrameRemoveSwaps,
+    /// `FrameString::truncate` cuts nothing.
+    FrameStringTruncateKeepsLen,
+    /// `FrameString::extend` takes the size hint's lower bound as the count: the pieces past it
+    /// are never written.
+    FrameStringExtendTrustsHint,
+    /// `FrameDeque`'s growth copies a full ring as it lies in the block, as if it never wrapped.
+    FrameDequeGrowKeepsWrap,
+    /// `FrameDeque::extend` puts each item it writes past the block's end at the front of the
+    /// ring (the free slot before the head), not after the back.
+    FrameDequeExtendWrapsToFront,
+    /// `FrameVec::replace_range` leaves the new items at the end, never moved to the range.
+    FrameReplaceRangeAppends,
+    /// An `Inline` buffer grows any of its blocks in place (`ExtendTop`), not only the newest:
+    /// the grown block runs over the blocks after it.
+    ExtendIgnoresTop,
+    /// `FrameSortedMap`'s insert of a new key puts it at the end, not where the search left
+    /// off, so the keys stop being sorted.
+    FrameSortedInsertAppends,
+    /// `FrameLists::pop_row` takes the row's end off but leaves its items, so the next row
+    /// starts with them.
+    FrameListsPopKeepsItems,
 }
 
 std::thread_local! {

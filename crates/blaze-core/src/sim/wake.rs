@@ -78,7 +78,7 @@ pub(super) struct Wakes {
     wake: Arc<SimWake>,
     /// [`crate::Driver::waker`] was called: from then a poll with nothing to end it parks to
     /// its deadline, as a native driver's does.
-    given: std::cell::Cell<bool>,
+    given: core::cell::Cell<bool>,
     /// In the order due, the order given among those due at once.
     posts: Vec<Post, Global>,
     /// A wake that lands while the poll is parked ends nothing (the planted fault).
@@ -111,7 +111,7 @@ impl Wakes {
     pub(super) fn new() -> Wakes {
         Wakes {
             wake: Arc::new_in(SimWake { asked: AtomicBool::new(false) }, Global),
-            given: std::cell::Cell::new(false),
+            given: core::cell::Cell::new(false),
             posts: Vec::new_in(Global),
             lose_parked: false,
             others: Vec::new_in(Global),

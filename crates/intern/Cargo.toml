@@ -21,6 +21,8 @@ blaze-phf.workspace = true
 
 [dev-dependencies]
 blaze-alloc-count.workspace = true
+# `testing::TestHeap`: the allocator type the tests' map models are made in.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [target.'cfg(blaze_check)'.dependencies]
 blaze-check.workspace = true

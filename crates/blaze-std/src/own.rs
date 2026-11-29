@@ -38,8 +38,8 @@ use alloc::{
     sync::{self, Arc},
     vec::Vec,
 };
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     cell::{Cell, LazyCell, OnceCell, RefCell, UnsafeCell},
     mem::{ManuallyDrop, MaybeUninit},
     sync::atomic::{Atomic, AtomicPrimitive},

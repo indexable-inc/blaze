@@ -1,5 +1,5 @@
 {
-  "about": "S4's ban list (docs/v2/plan/design/sys.md, \"Migration\"; harness/v2/nostd.py reads it). `banned` paths may be named only under `sys`. `not_yet_moved` is every file or crate that still names one: the list only shrinks, and S4 is met when it is empty, every crate is #![no_std] and the dependency closure is blaze's crates and `no_std_packages`.",
+  "about": "S4's ban list (docs/v2/plan/design/sys.md, \"Migration\"; scripts/src/bin/nostd.rs reads it). `banned` paths may be named only under `sys`. `not_yet_moved` is every file or crate that still names one: the list only shrinks, and S4 is met when it is empty, every crate is #![no_std] and the dependency closure is blaze's crates and `no_std_packages`.",
   "sys": [
     "crates/blaze-sys"
   ],

@@ -202,7 +202,7 @@ mod with_sandbox {
                 self.keep_err(words.as_str())
             };
             let files = if CrateGraph::toolchain(&self.list, krate) {
-                sandbox_files(PackageAt::Toolchain)
+                sandbox_files(PackageAt::Toolchain).map_err(|e| fail(format_args!("{e}")))?
             } else if let Some(place) = self.package_of.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(self.placed, pkg_id)) {
                 crate::proc_callers::shown(place, self.checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
             } else if self.list.member(krate) {
@@ -387,7 +387,12 @@ mod with_sandbox {
                 buf
             };
             let list = CrateList::open(&EMPTY_LIST_BYTES).expect("valid empty BZCL header");
-            let mut procs = ProcMacros::new(&self.runtime, &self.records, blaze_proc_macro::host::Limits::STANDARD);
+            let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
+                runtime: &self.runtime,
+                store: &self.records,
+                limits: blaze_proc_macro::host::Limits::STANDARD,
+                comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+            });
             let mut keys = std::vec::Vec::new_in(Global);
             let mut crate_names = blaze_own::Vec::new_in(self.heap.shared());
             for (at, key, name, module) in entries {
@@ -424,7 +429,15 @@ mod with_sandbox {
         let runtime: &'static blaze_proc_macro::host::Runtime = std::boxed::Box::leak(std::boxed::Box::new_in(runtime, Global));
         let records = blaze_proc_macro::record::DirStore::new(&modules.join(super::EXPANSIONS));
         let records: &'static blaze_proc_macro::record::DirStore = std::boxed::Box::leak(std::boxed::Box::new_in(records, Global));
-        let mut procs = ProcMacros::new(runtime, records, blaze_proc_macro::host::Limits::STANDARD);
+        // The comptime patch is on for every command: no environment variable turns it off
+        // (rule 75). A flag that does would be read with the command's options and handed in
+        // through `side`, the one place this runner is told its choices.
+        let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
+            runtime,
+            store: records,
+            limits: blaze_proc_macro::host::Limits::STANDARD,
+            comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+        });
         let world = names.world();
         let graph = names.graph();
         let mut keys = std::vec::Vec::new_in(Global);

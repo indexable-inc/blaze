@@ -19,6 +19,13 @@ doctest = false
 blaze-own.workspace = true
 # Each pack entry is a zlib stream.
 blaze-deflate.workspace = true
+# Object ids and a pack's trailer: git's SHA-1, its one home.
+blaze-sha1.workspace = true
+# Object ids' forty digits and pkt-lines' four-digit lengths: hex, its one home.
+blaze-hex.workspace = true
+# A delta's two size varints (pack.rs): LEB128's one home. The entry header's size and the
+# offset delta's distance are git's own forms and stay in pack.rs.
+blaze-leb128.workspace = true
 
 [dev-dependencies]
 # Property tests and planted-bug controls.

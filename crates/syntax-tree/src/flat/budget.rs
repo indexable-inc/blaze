@@ -10,7 +10,7 @@
 //! A lazy node's part counts against its tree's tag, whichever task first walks into it
 //! ([`charging`]).
 
-use std::cell::Cell;
+use core::cell::Cell;
 
 use blaze_mem::{frame, Tag};
 

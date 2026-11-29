@@ -14,7 +14,8 @@
 //! invalidated (field order: [`Live`] drops first), after which VideoToolbox calls no more.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::{alloc::Allocator, ffi::c_void, ptr::NonNull};
+use core::alloc::Allocator;
+use core::{ffi::c_void, ptr::NonNull};
 
 use blaze_core::lock::Lock;
 use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -415,7 +416,7 @@ impl Session {
         if len == 0 {
             return Err(VideoError::Missing { what: "the packet's bytes" });
         }
-        let mut data = Vec::new_in(alloc);
+        let mut data = blaze_own::Vec::new_in(alloc);
         data.try_reserve_exact(len).map_err(|_| VideoError::OutOfMemory { what: "a packet's bytes", asked: len })?;
         data.resize(len, 0);
         // SAFETY: `data` is `len` writable bytes, the length the block buffer reports; the copy
@@ -608,16 +609,17 @@ mod tests {
         let mut packets = Vec::new();
         for i in 0..10i64 {
             let shade = (i * 20) as u8;
-            let luma = Plane { stride: 128, bytes: vec![shade; 128 * 64] };
-            let chroma = Plane { stride: 128, bytes: vec![128; 128 * 32] };
+            let heap = blaze_own::testing::heap();
+            let luma = Plane { stride: 128, bytes: blaze_own::Vec::from_elem_in(shade, 128 * 64, heap.alloc()) };
+            let chroma = Plane { stride: 128, bytes: blaze_own::Vec::from_elem_in(128, 128 * 32, heap.alloc()) };
             let frame = Frame::new(PixelFormat::Nv12, (128, 64), [luma, chroma], (i * 20, 20, 600)).expect("a frame");
             encoder.send(&frame).expect("the encoder takes the frame");
-            while let Some(p) = encoder.receive(std::alloc::Global).expect("a packet") {
+            while let Some(p) = encoder.receive(heap.alloc()).expect("a packet") {
                 packets.push(p);
             }
         }
         encoder.finish().expect("the encoder finishes");
-        while let Some(p) = encoder.receive(std::alloc::Global).expect("a packet") {
+        while let Some(p) = encoder.receive(blaze_own::testing::heap().alloc()).expect("a packet") {
             packets.push(p);
         }
         assert_eq!(packets.len(), 10, "one packet a frame");
@@ -626,7 +628,7 @@ mod tests {
         let hvcc = encoder.hvcc().expect("the stream's hvcC");
         assert_eq!(hvcc[0], 1, "hvcC's configurationVersion");
         let track = Track { width: 128, height: 64, timescale: 600, hvcc, colour: Colour::BT709 };
-        let mut muxer = Muxer::new(&track, Layout::Progressive, std::alloc::Global).expect("a muxer");
+        let mut muxer = Muxer::new(&track, Layout::Progressive, blaze_own::testing::heap().alloc()).expect("a muxer");
         for p in &packets {
             muxer.push(p).expect("the muxer takes the packet");
         }

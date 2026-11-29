@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn parse_inline_markdown_handles_code_bold_italic_links_and_math() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let spans = parse_inline_markdown_in(
             "check `crates/globset/src/serde_impl.rs` and `#[cfg]` with **bold**, *italic*, [docs](https://ix.dev), and 2 * 3",
             alloc,
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn parse_inline_markdown_handles_double_backticks_utf8_and_unmatched_delimiters() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let spans = parse_inline_markdown_in(
             "use `` `foo` ``, ** not bold **, *unclosed, [bad](a b), and café `src/lib.rs`",
             alloc,

@@ -41,7 +41,7 @@ fn hashes_as_official_blake3() {
     }
 }
 
-/// [`ContentId::of_many`] at every one-chunk length and group size, and beyond a chunk, is
+/// [`ContentId::of_many_in`] at every one-chunk length and group size, and beyond a chunk, is
 /// official BLAKE3's derived key of each input.
 #[test]
 fn of_many_is_official_blake3() {
@@ -56,7 +56,7 @@ fn of_many_is_official_blake3() {
             .flat_map(|len| (0..copies).map(move |copy| (len, copy)))
             .map(|(len, copy)| &bytes[copy * 13..copy * 13 + len])
             .collect();
-        let ids = ContentId::of_many("blaze v2 a 1", &inputs);
+        let ids = ContentId::of_many_in("blaze v2 a 1", &inputs, blaze_own::testing::TestHeap);
         for (input, id) in inputs.iter().zip(&ids) {
             let mut expected = blake3::Hasher::new_derive_key("blaze v2 a 1");
             expected.update(input);

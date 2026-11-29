@@ -4,7 +4,6 @@
 
 #![blaze::sans_io]
 
-use alloc::alloc::Global;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::any::TypeId;
@@ -72,8 +71,8 @@ impl Storage {
     /// `f64`, `String`, `Vec<u8>`. Only the types' ids are taken; nothing is allocated.
     #[expect(
         blaze::implicit_allocator,
-        reason = "names `String`, the type a text column is read into, for its `TypeId`; no \
-                  value is made"
+        reason = "names `String` and `Vec<u8>`, the types a text and a blob column are read \
+                  into, for their `TypeId`s; no value is made and no allocator is used"
     )]
     #[blaze::pure]
     #[blaze::nopanic]
@@ -85,7 +84,7 @@ impl Storage {
             Storage::Integer => RustTy::of::<i64>("i64"),
             Storage::Real => RustTy::of::<f64>("f64"),
             Storage::Text => RustTy::of::<alloc::string::String>("String"),
-            Storage::Blob => RustTy::of::<Vec<u8, Global>>("Vec<u8>"),
+            Storage::Blob => RustTy::of::<Vec<u8>>("Vec<u8>"),
         }
     }
 }

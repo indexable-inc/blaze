@@ -129,7 +129,7 @@ fn equal_bytes_under_one_key_are_kept_and_other_bytes_refused_by_offset() {
     let lent = lent(23, LentPlant::None, &root);
     // Committed by the first commit and by the second: equal bytes are the same value.
     for n in [5u32, 15] {
-        assert!(matches!(lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)), Ok(Put::Same)), "equal bytes of committed key {n} refused");
+        assert!(matches!(lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).expect("equal bytes of a committed key refused"), Put::Same), "equal bytes of committed key {n} not the same value");
     }
     let mut other = value(5);
     other[3] ^= 1;
@@ -139,8 +139,8 @@ fn equal_bytes_under_one_key_are_kept_and_other_bytes_refused_by_offset() {
     let words = std::format!("a committed record of kind {} and {} bytes, and a put of kind {} and {} bytes, first differing at byte 3", TAG.0, value(5).len(), TAG.0, other.len());
     assert!(refused.to_string().contains(words.as_str()), "{refused}");
     // This command's own put: once written, the same bytes again are the same value.
-    assert!(matches!(lent.put(&key(1000), Namespace::LOCAL, TAG, &value(1000)), Ok(Put::Written)));
-    assert!(matches!(lent.put(&key(1000), Namespace::LOCAL, TAG, &value(1000)), Ok(Put::Same)));
+    assert!(matches!(lent.put(&key(1000), Namespace::LOCAL, TAG, &value(1000)).expect("a fresh own put refused"), Put::Written));
+    assert!(matches!(lent.put(&key(1000), Namespace::LOCAL, TAG, &value(1000)).expect("equal bytes of an own key refused"), Put::Same));
     let mut longer = value(1000);
     let own_len = longer.len();
     longer.push(0);
@@ -165,9 +165,9 @@ fn a_put_of_parts_is_the_put_of_their_concatenation() {
         let whole = value(n);
         let at = (n as usize - 2000) % whole.len();
         let (head, tail) = whole.split_at(at);
-        assert!(matches!(lent.put_parts(&key(n), Namespace::LOCAL, TAG, &[head, tail]), Ok(Put::Written)), "parts split at {at}");
+        assert!(matches!(lent.put_parts(&key(n), Namespace::LOCAL, TAG, &[head, tail]).expect("a fresh put of parts refused"), Put::Written), "parts split at {at}");
         assert_eq!(lent.get(&key(n)).unwrap().expect("held").bytes, &whole[..], "the bytes lent are the parts joined (split at {at})");
-        assert!(matches!(lent.put(&key(n), Namespace::LOCAL, TAG, &whole), Ok(Put::Same)), "the joined bytes are the same value (split at {at})");
+        assert!(matches!(lent.put(&key(n), Namespace::LOCAL, TAG, &whole).expect("the joined bytes refused"), Put::Same), "the joined bytes are the same value (split at {at})");
         let mut other = whole.clone();
         other[whole.len() - 1] ^= 1;
         let (head, tail) = other.split_at(at);
@@ -177,7 +177,7 @@ fn a_put_of_parts_is_the_put_of_their_concatenation() {
     }
     // A committed key: parts of its bytes are the same value (the commit's segment).
     let whole = value(7);
-    assert!(matches!(lent.put_parts(&key(7), Namespace::LOCAL, TAG, &[&whole[..5], &whole[5..]]), Ok(Put::Same)));
+    assert!(matches!(lent.put_parts(&key(7), Namespace::LOCAL, TAG, &[&whole[..5], &whole[5..]]).expect("parts of a committed key's bytes refused"), Put::Same));
 }
 
 /// THE ARENA HOLDS NO PUT PAST ITS COMMIT (rule 51): puts no get lent from are freed by the
@@ -188,6 +188,7 @@ fn a_put_of_parts_is_the_put_of_their_concatenation() {
 /// held bytes where the kept chunk must be (its lend is never read).
 #[test]
 fn a_commit_frees_every_put_no_get_lent() {
+    use super::LentError;
     use blaze_keyed::store::Put;
     let root = super::super::test_root();
     for plant in [LentPlant::None, LentPlant::FreesLent] {
@@ -224,12 +225,13 @@ fn a_commit_frees_every_put_no_get_lent() {
             let got = lent.get(&key(n)).unwrap().expect("committed");
             assert!(!got.own, "key {n} is read from the segment, not the arena");
             assert_eq!(got.bytes, &want[..], "key {n}'s bytes from the segment");
-            assert!(matches!(lent.put(&key(n), Namespace::LOCAL, TAG, &want), Ok(Put::Same)), "key {n} again: the same value");
+            assert!(matches!(lent.put(&key(n), Namespace::LOCAL, TAG, &want).expect("equal bytes of a freed put's key refused"), Put::Same), "key {n} again: the same value");
         }
         assert_eq!(lent.counts().from_segments - gets, 99, "every freed put read from its segment");
         let mut other = value(3050);
         other[0] ^= 1;
-        assert!(lent.put(&key(3050), Namespace::LOCAL, TAG, &other).is_err(), "other bytes under a freed put's key: refused");
+        let refused = lent.put(&key(3050), Namespace::LOCAL, TAG, &other).expect_err("other bytes under a freed put's key were kept");
+        let LentError::TwoValues { .. } = refused else { panic!("other bytes under a freed put's key: not a two-values refusal: {refused}") };
         // A put after the commit goes to a fresh chunk, never into the lent one.
         lent.put(&key(3100), Namespace::LOCAL, TAG, &value(3100)).unwrap();
         lent.commit().unwrap();

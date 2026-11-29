@@ -164,15 +164,3 @@ pub fn render(result: &Result<Expanded<'_>, ExpandError>) -> String {
     let _ = writeln!(out, "arm {:?}", exp.arm);
     out
 }
-
-/// FNV-1a over `bytes` from `hash`: a baseline's digest, the same on every machine.
-pub fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-/// FNV-1a's starting value.
-pub const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;

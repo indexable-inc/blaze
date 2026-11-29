@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! The answer's simulation (rules 43, 64): random requests (rows made, re-made and retired, cells
 //! moved and moved back, readers added and removed, compactions, crashes between the segments and
 //! the root) are committed to a store of bytes and applied to a plain in-memory model; after every

@@ -12,8 +12,12 @@
 //! - The lexer: a token every 4 to 5 bytes, each a dispatch on its first byte, a run by
 //!   `trailing_ones` and its kind and length: about 12 cycles a token, 3 a byte, 1 GB/s.
 
+use core::hint::black_box;
+use core::sync::atomic::{AtomicUsize, Ordering};
+// The rest is std's, the program's edge: bstd's facade depends on blaze-lex (through
+// blaze-report), so an example on bstd would link two copies of this crate. Left: the
+// command line, the directory walk and reads, `exit`, the clock, and a scope of N threads.
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use blaze_lex::{Cpu, FrontmatterAllowed, skip_body, tokenize, validate};
@@ -21,7 +25,8 @@ use blaze_lex::{Cpu, FrontmatterAllowed, skip_body, tokenize, validate};
 fn widest() -> Cpu {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        use blaze_blake3::cpu;
+        if cpu::has(cpu::Feature::Avx2) {
             // SAFETY: the CPU said it has AVX2 just above.
             return unsafe { Cpu::avx2_unchecked() };
         }
@@ -128,7 +133,7 @@ fn main() {
     rows.push((
         "rustc_lexer::tokenize".into(),
         Box::new(move |f: &File| {
-            std::hint::black_box(rustc_lexer::tokenize(&f.text, rustc_lexer::FrontmatterAllowed::Yes).count());
+            black_box(rustc_lexer::tokenize(&f.text, rustc_lexer::FrontmatterAllowed::Yes).count());
             whole(f)
         }),
     ));
@@ -136,7 +141,7 @@ fn main() {
         rows.push((
             format!("blaze_lex::tokenize, {}", cpu.name()),
             Box::new(move |f: &File| {
-                std::hint::black_box(tokenize(&f.text, FrontmatterAllowed::Yes, cpu).count());
+                black_box(tokenize(&f.text, FrontmatterAllowed::Yes, cpu).count());
                 whole(f)
             }),
         ));
@@ -181,7 +186,7 @@ fn main() {
     rows.push((
         "core::str::from_utf8".into(),
         Box::new(move |f: &File| {
-            std::hint::black_box(core::str::from_utf8(std::hint::black_box(f.text.as_bytes())).is_ok());
+            black_box(core::str::from_utf8(black_box(f.text.as_bytes())).is_ok());
             whole(f)
         }),
     ));
@@ -189,7 +194,7 @@ fn main() {
         rows.push((
             format!("blaze_lex::validate, {}", cpu.name()),
             Box::new(move |f: &File| {
-                std::hint::black_box(validate(cpu, std::hint::black_box(f.text.as_bytes())).is_ok());
+                black_box(validate(cpu, black_box(f.text.as_bytes())).is_ok());
                 whole(f)
             }),
         ));

@@ -28,7 +28,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, coalesce_cfg, dead, each, filled},
+    dce::{Item, NONE, coalesce_cfg, dead, each, filled, for_each_use},
     value_info::{ValueInfo, scalar_int_width},
 };
 use crate::{
@@ -199,19 +199,6 @@ fn fits_in_ty(c: u64, ty: Ty) -> bool {
     } else {
         false
     }
-}
-
-fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
-    each(view, inst, |item| match item {
-        Item::Value(v) => f(v),
-        Item::Edge(edge) => {
-            if let Some((start, count)) = edge.args {
-                for k in 0..count {
-                    f(at(view.extra, start + k));
-                }
-            }
-        }
-    });
 }
 
 fn push_inst<A: Allocator>(

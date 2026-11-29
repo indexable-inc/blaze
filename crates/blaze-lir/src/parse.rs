@@ -3,7 +3,7 @@
 //! the verifier then judges (`parse` checks the text, not what it means).
 
 use alloc::{borrow::ToOwned, string::String, string::ToString, vec::Vec};
-use core::fmt;
+use core::{alloc::Allocator, fmt};
 use alloc::alloc::Global;
 
 use blaze_format::SpanRef;
@@ -262,21 +262,12 @@ impl<'t, 'a> Line<'t, 'a> {
     fn hex_id(&mut self) -> Result<ContentId> {
         let at = self.at;
         let word = self.word("a content ID in hex")?;
-        let mut id = [0u8; 32];
-        let bad = word.len() != 64
-            || (0..32).any(|i| match u8::from_str_radix(&word[2 * i..2 * i + 2], 16) {
-                Ok(byte) => {
-                    id[i] = byte;
-                    false
-                }
-                Err(_) => true,
-            });
-        match bad || !word.is_ascii() {
-            true => {
+        match blaze_hex::decode_array::<32>(word.as_bytes()) {
+            Ok(id) => Ok(ContentId(id)),
+            Err(_) => {
                 self.at = at;
                 Err(self.err("a content ID in hex"))
             }
-            false => Ok(ContentId(id)),
         }
     }
 
@@ -292,11 +283,11 @@ impl<'t, 'a> Line<'t, 'a> {
         // alloc: a constant's words, parse being a test and tool path
         let mut out = Vec::with_capacity(words as usize);
         for i in (0..words as usize).rev() {
-            let word = u32::from_str_radix(&digits[8 * i..8 * i + 8], 16).map_err(|_| {
+            let word = blaze_hex::decode_array::<4>(&digits.as_bytes()[8 * i..8 * i + 8]).map_err(|_| {
                 self.at = at;
                 self.err("a constant in hex")
             })?;
-            out.push(word);
+            out.push(u32::from_be_bytes(word));
         }
         Ok(out)
     }
@@ -337,10 +328,14 @@ impl<'t, 'a> Line<'t, 'a> {
     }
 }
 
-/// Reads a function from its text form.
+/// Reads a function from its text form, on the global heap: [`parse_in`] with `Global`.
 pub fn parse(text: &str) -> Result<Func<Global>> {
-    // alloc: the function, parse being a test and tool path
-    let mut func = Func::new_in(Head::default(), Global);
+    parse_in(text, Global)
+}
+
+/// Reads a function from its text form, its columns in `alloc`.
+pub fn parse_in<A: Allocator + Clone>(text: &str, alloc: A) -> Result<Func<A>> {
+    let mut func = Func::new_in(Head::default(), alloc);
     let mut header = false;
     let mut in_block = false;
     for (index, raw) in text.lines().enumerate() {
@@ -389,7 +384,7 @@ pub fn parse(text: &str) -> Result<Func<Global>> {
     Ok(func)
 }
 
-fn parse_header(line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Result<()> {
+fn parse_header<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
     line.keyword("func")?;
     func.head.ptr_bits = line.id("ptr", "the pointer width, `ptr64`")?;
     line.keyword("sig")?;
@@ -453,7 +448,7 @@ fn span_ref(line: &mut Line<'_, '_>) -> Result<SpanRef> {
     Ok(SpanRef { anchor, index })
 }
 
-fn table(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Result<()> {
+fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
     match keyword {
         "type" => {
             next_row(line, "t", func.compounds.len())?;
@@ -557,8 +552,8 @@ fn table(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Res
                 line.at -= 1;
                 return Err(line.err("bytes in hex"));
             }
-            for i in 0..hex.len() / 2 {
-                let byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| {
+            for pair in hex.as_bytes().chunks_exact(2) {
+                let [byte] = blaze_hex::decode_array::<1>(pair).map_err(|_| {
                     line.at -= 1;
                     line.err("bytes in hex")
                 })?;
@@ -676,7 +671,7 @@ fn table(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Res
 
 /// An `asm` row: its text goes in as the builder writes it, its template's text pieces,
 /// then its operands' registers, then its clobbers.
-fn asm(line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Result<()> {
+fn asm<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
     next_row(line, "a", func.asms.len())?;
     line.keyword("options")?;
     line.punct('[', "`[`")?;
@@ -780,7 +775,7 @@ fn target(line: &mut Line<'_, '_>, words: &mut Vec<u32>) -> Result<()> {
     Ok(())
 }
 
-fn instruction(line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Result<()> {
+fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
     let at = func.ops.len();
     let has_value = matches!(line.toks.get(1), Some(Tok::Punct('=')));
     if has_value {

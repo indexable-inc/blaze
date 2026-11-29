@@ -19,10 +19,10 @@
 //! read in the boot of the last one to hash nothing. The control plants the boot ignored (a
 //! proof of an earlier boot taken as this one's): a torn page is then accepted, and caught.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::vec::Vec as StdVec;
 use std::println;
-use std::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name, content_key};
@@ -88,7 +88,7 @@ struct Counts {
 }
 
 impl Counts {
-    fn line(&self) -> std::string::String {
+    fn line(&self) -> ::alloc::string::String {
         format!("pages: {} read, {} bytes, {} hashed", self.pages, self.bytes, self.hashed)
     }
 }

@@ -64,7 +64,7 @@ fn members_of(text: &str) -> Members {
     };
     // A store seeded from the frozen record, as a body's view is.
     let store = Store::new(sized, &frame, alloc);
-    let keys = Keys::new();
+    let keys = Keys::new_in(blaze_own::testing::heap().alloc());
     seed(&names, None, cell, &mut source, &store, &keys, alloc).unwrap_or_else(|e| panic!("seeding `Tr`'s members: {e}"));
     let container = checker_of(tr);
     let member = |name: &str| -> Result<(), String> {

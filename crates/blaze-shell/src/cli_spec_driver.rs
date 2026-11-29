@@ -2,14 +2,14 @@
 //! reads system fish completions, persists parsed `--help`/`man` specs under
 //! `~/.cache/blaze-shell/cli-specs/`, and runs bounded background probes without ever blocking UI.
 
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 

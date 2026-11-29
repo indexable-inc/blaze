@@ -28,7 +28,9 @@ const DOC: &str = r#"casts: the integer `as` casts only go down, per crate (AGEN
     command   check   each crate's count equals its row's in the list: one over its row is
                       refused (its new casts named given `base`), one under it must be lowered
                       with `write`; a crate with no row is held to 0, so a new crate starts at
-                      0; with `base`, no row is above the base's (CI)
+                      0; with `base`, no row is above the base's, but for the sites of files
+                      moved in whole from other crates as they stood at the base, less those
+                      moved out, and no moved file holds more than it did (CI)
               write   write the list from the tree as it is
               findings  print every cast as a `blaze_script::finding` document (for `advise`)
     root      the checkout (".")
@@ -82,7 +84,7 @@ use blaze_script::{
     TempDir, fail,
     finding::{self, Finding},
     input::{self, Fields, Input, InputError},
-    ratchet::{self, BaseError, CrateScope, FileTests, Hit, ListError, Policy, Run, Tests, comment_end, ident_len, quote_end, string_end, word_end},
+    ratchet::{self, BaseError, CrateScope, FileTests, Hit, ListError, Moves, Policy, Run, Tests, comment_end, ident_len, quote_end, string_end, word_end},
 };
 
 const SCRIPT: &str = "casts";
@@ -114,7 +116,8 @@ const KIND: finding::Kind = finding::Kind {
 const HEADER: &str = "# The integer `as` casts outside test code, by crate (its directory under crates/): `as`\n\
                       # followed by a primitive integer type (`u8`..`u128`, `usize`, `i8`..`i128`, `isize`), not in a\n\
                       # `use` item, read from the text. Only shrinks; a crate with no row is held to 0, so a new crate\n\
-                      # starts at 0 (AGENTS.md correct-by-construction; the conversions are crates/blaze-int's).\n\
+                      # starts at 0, except by a file moved in whole from another crate, counted as it stood at the base\n\
+                      # (AGENTS.md correct-by-construction; the conversions are crates/blaze-int's).\n\
                       # Written by scripts/src/bin/casts.rs (`{\"command\": \"write\"}`), checked in CI.\n\
                       # crate\tcasts\n";
 
@@ -245,7 +248,7 @@ fn main_with(tests: &Tests, it: &Args) {
     }
     let summary = summary(&counts);
     let run = Run { script: SCRIPT, policy: &POLICY, header: HEADER, root: &root, write: it.command == "write", base: it.base.as_deref(), summary: &summary };
-    ratchet::write_or_check(&run, &counts, named);
+    ratchet::write_or_check(&run, &counts, named, |at| count(tests, at));
 }
 
 fn expect(holds: bool, what: &str) {
@@ -369,13 +372,13 @@ fn selftest(tests: &Tests) {
     // The ratchet. As recorded, nothing is wrong, and the list reads back as it was written.
     let rows = ratchet::parse_rows(LIST, &ratchet::render(HEADER, &counts, &[])).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
     expect(rows == BTreeMap::from([("a".to_owned(), 11), ("b/c".to_owned(), 1)]), &format!("the rows read back: {rows:?}"));
-    expect(ratchet::problems(&POLICY, &counts, &rows, Some(&rows), None, named).is_empty(), "the tree as recorded is right");
+    expect(ratchet::problems(&POLICY, &counts, &rows, Some(&rows), None, &Moves::none(), named).is_empty(), "the tree as recorded is right");
     // Planted: one cast added. Named by its crate, its place (given the base's diff), what to
     // write instead and the rule.
     let mut fewer = rows.clone();
     fewer.insert("a".to_owned(), 10);
     let added = BTreeMap::from([("crates/a/src/lib.rs".to_owned(), BTreeSet::from([22]))]);
-    let said = ratchet::problems(&POLICY, &counts, &fewer, None, Some(&added), named);
+    let said = ratchet::problems(&POLICY, &counts, &fewer, None, Some(&added), &Moves::none(), named);
     expect(
         said.len() == 1
             && said[0].contains("`a` has 11 integer `as` casts outside tests, over its row's 10")
@@ -387,18 +390,22 @@ fn selftest(tests: &Tests) {
     // Planted: one cast removed. The row must come down; a crate with none left goes.
     let mut more = rows.clone();
     more.insert("b/c".to_owned(), 2);
-    let said = ratchet::problems(&POLICY, &counts, &more, None, None, named);
+    let said = ratchet::problems(&POLICY, &counts, &more, None, None, &Moves::none(), named);
     expect(said.len() == 1 && said[0].contains("`b/c`") && said[0].contains("lower it to 1"), &format!("one cast removed is caught: {said:?}"));
     let mut gone = rows.clone();
     gone.insert("old".to_owned(), 3);
-    let said = ratchet::problems(&POLICY, &counts, &gone, None, None, named);
+    let said = ratchet::problems(&POLICY, &counts, &gone, None, None, &Moves::none(), named);
     expect(said.len() == 1 && said[0].contains("`old`") && said[0].contains("remove the row"), &format!("a crate gone: {said:?}"));
     // Planted: a crate with no row is held to 0; a row raised above the base's is caught even
     // where the tree matches it.
-    let said = ratchet::problems(&POLICY, &counts, &BTreeMap::from([("a".to_owned(), 11)]), None, None, named);
+    let said = ratchet::problems(&POLICY, &counts, &BTreeMap::from([("a".to_owned(), 11)]), None, None, &Moves::none(), named);
     expect(said.len() == 1 && said[0].contains("`b/c` has 1") && said[0].contains("held"), &format!("a new crate starts at 0: {said:?}"));
-    let said = ratchet::problems(&POLICY, &counts, &rows, Some(&fewer), None, named);
+    let said = ratchet::problems(&POLICY, &counts, &rows, Some(&fewer), None, &Moves::none(), named);
     expect(said.len() == 1 && said[0].contains("the row `a` is 11 and was 10 at the base"), &format!("a row raised: {said:?}"));
+    // A file moved whole between crates: credited as it stood at the base.
+    for failed in ratchet::move_cases(&POLICY, ()) {
+        expect(false, &failed);
+    }
 
     // The base's diff: hunks of added lines, a deleted file, a hunk that only removes.
     // The first hunk adds a line whose text starts `++ `: it is no file's header.
@@ -459,10 +466,10 @@ mod tests {
     fn a_rise_is_refused_with_its_site() {
         let counts = BTreeMap::from([("s".to_owned(), sites_of("crates/s/src/lib.rs", &[3, 9]))]);
         let at_row = BTreeMap::from([("s".to_owned(), 2)]);
-        assert!(ratchet::problems(&POLICY, &counts, &at_row, Some(&at_row), None, named).is_empty());
+        assert!(ratchet::problems(&POLICY, &counts, &at_row, Some(&at_row), None, &Moves::none(), named).is_empty());
         let under = BTreeMap::from([("s".to_owned(), 1)]);
         let added = BTreeMap::from([("crates/s/src/lib.rs".to_owned(), BTreeSet::from([9]))]);
-        let said = ratchet::problems(&POLICY, &counts, &under, None, Some(&added), named);
+        let said = ratchet::problems(&POLICY, &counts, &under, None, Some(&added), &Moves::none(), named);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("over its row's 1") && said[0].contains("new: crates/s/src/lib.rs:9)"), "{said:?}");
     }

@@ -39,8 +39,7 @@ use core::cmp::Ordering;
 #[cfg(feature = "edge-first")]
 use core::ops::{Range, RangeInclusive};
 #[cfg(feature = "edge-first")]
-use std::alloc::Global;
-
+use crate::Root;
 #[cfg(feature = "edge-first")]
 use crate::tape::{Choice, Tape, list_stop_one_in};
 
@@ -178,11 +177,11 @@ pub(crate) struct Shaping {
     /// tape keeps no choices of its own, and still replays). An element's own choices are a
     /// range of it; cleared when the outermost open list closes, so an inner list's elements
     /// stay inside its outer element's range.
-    taken: Vec<Choice>,
+    taken: blaze_own::Vec<Choice, Root>,
     /// Lists open, nested.
     lists: u32,
     /// The copied values a replayed element draws, in reverse: the next is the last.
-    replay: Vec<u64>,
+    replay: blaze_own::Vec<u64, Root>,
     /// An element is being replayed: every draw takes one copied value, in step.
     replaying: bool,
 }
@@ -194,7 +193,12 @@ impl Shaping {
     #[blaze::nopanic]
     #[blaze::nonblocking]
     pub(crate) fn new() -> Shaping {
-        Shaping { taken: Vec::new_in(Global), lists: 0, replay: Vec::new_in(Global), replaying: false }
+        Shaping {
+            taken: blaze_own::Vec::new_in(Root::default()),
+            lists: 0,
+            replay: blaze_own::Vec::new_in(Root::default()),
+            replaying: false,
+        }
     }
 
     /// Back to no list open and no replay, keeping the buffers: a new case.
@@ -331,9 +335,11 @@ pub(crate) fn vec_shaped<T>(
         );
     }
     let stop = list_stop_one_in(min, max);
-    let mut out = Vec::with_capacity_in(edge.unwrap_or(min), Global);
+    // std's `Vec`: what `Tape::vec` hands the test (the crate's `implicit_allocator` note).
+    let mut out = Vec::with_capacity(edge.unwrap_or(min));
     // Where each element's own choices lie in the shaping's `taken`.
-    let mut owns: Vec<Range<usize>> = Vec::with_capacity_in(edge.unwrap_or(min), Global);
+    let mut owns: blaze_own::Vec<Range<usize>, Root> =
+        blaze_own::Vec::with_capacity_in(edge.unwrap_or(min), Root::default());
     tape.with_shaping(label, Shaping::open_list);
     // Bounded by the edge size or by `max`, and past `min` each turn draws, so a recorded
     // tape's bound holds it.

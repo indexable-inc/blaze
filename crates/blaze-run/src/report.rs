@@ -138,9 +138,9 @@ impl fmt::Display for ReportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ReportError::Write => f.write_str("the test report's writer refused a write"),
-            ReportError::TwoEntries { test } => write!(f, "test {} has two outcomes in one report", Hex(&test.0)),
+            ReportError::TwoEntries { test } => write!(f, "test {} has two outcomes in one report", Hex(&test.0[..8])),
             ReportError::NoEntry { test } => {
-                write!(f, "a flaky finding names test {}, which has no outcome in this report", Hex(&test.0))
+                write!(f, "a flaky finding names test {}, which has no outcome in this report", Hex(&test.0[..8]))
             }
             ReportError::TooMany { count } => write!(f, "{count} rows in one test report: more than a u32 counts"),
         }
@@ -567,9 +567,9 @@ fn summary_text(
         writeln!(
             out,
             " {path}: passed on checkout {}, {} on checkout {}",
-            Hex(&flaky.passed.0),
+            Hex(&flaky.passed.0[..8]),
             Why(flaky.why),
-            Hex(&flaky.failed.0)
+            Hex(&flaky.failed.0[..8])
         )?;
     }
     out.write_str("test result: ")?;
@@ -728,12 +728,9 @@ fn lossy(out: &mut dyn Write, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
+/// `bytes`' 64 digits as a JSON string.
 fn hex(out: &mut dyn Write, bytes: &[u8; 32]) -> fmt::Result {
-    out.write_char('"')?;
-    for byte in bytes {
-        write!(out, "{byte:02x}")?;
-    }
-    out.write_char('"')
+    write!(out, "\"{}\"", Hex(bytes))
 }
 
 fn opt_str(out: &mut dyn Write, text: Option<&str>) -> fmt::Result {

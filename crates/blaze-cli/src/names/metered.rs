@@ -169,7 +169,7 @@ impl Par for Metered<'_> {
         self.enter(STAGES + part as usize);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
         match self.mode {
             CallScratch::Reset => {}
             #[cfg(test)]
@@ -184,7 +184,7 @@ impl Par for Metered<'_> {
         let mut scratch = self.scratch.try_borrow_mut().unwrap_or_else(|_| panic!("the scratch was asked inside another use (blaze-scope resolve.rs `expand_decls` and `solve_held_body_scratch` are not re-entered)"));
         scratch.scope(|frame| {
             let erased = Erased::new(frame);
-            work(erased.handle());
+            work(erased.arena());
         });
         self.scratch_calls.set(self.scratch_calls.get() + 1);
         Scratch::Reset

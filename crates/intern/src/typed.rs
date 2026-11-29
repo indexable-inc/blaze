@@ -15,7 +15,7 @@
 //! The store a typed view wraps is private here, so nothing else puts a value of another kind
 //! into it.
 
-use std::{
+use core::{
     alloc::Layout,
     marker::PhantomData,
     ptr::{self, NonNull},
@@ -312,7 +312,7 @@ impl Record {
         // SAFETY: `Records::intern` allocates `len` bytes right after the header, in the same
         // allocation, and writes them before publishing it (the invariant); the arena never
         // writes, moves or frees them. A header of another allocation would read its neighbour.
-        unsafe { std::slice::from_raw_parts(after, self.head().len as usize) }
+        unsafe { core::slice::from_raw_parts(after, self.head().len as usize) }
     }
 
     /// The record at `at`.

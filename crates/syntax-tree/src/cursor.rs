@@ -32,18 +32,18 @@
 // part by its lazy node's index instead of a pointer finds its tree by a lookup through the
 // file's tree on every step, several dependent loads where this has one.
 
-use std::{
+use core::{
     cell::{Cell, RefCell},
     fmt,
     hash::{Hash, Hasher},
     iter,
     ops::Range,
     ptr,
-    sync::Arc,
 };
+use std::sync::Arc;
 
-use blaze_hash::{FixedState, Map};
-use std::alloc::Global;
+use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_mem::Kept;
 
 use crate::{
     flat::FlatTree, Direction, FlatTreeBuilder, NodeOrToken, SyntaxKind, SyntaxText, TextRange,
@@ -56,8 +56,18 @@ struct FlatRoot {
     tree: Arc<FlatTree>,
     /// For a part's root: the file's root, which owns it, and the lazy node it is the part of.
     file: Option<(ptr::NonNull<FlatRoot>, u32)>,
-    /// For a file's root: the roots of the parts cursors entered, by their lazy node.
-    parts: RefCell<Map<u32, ptr::NonNull<FlatRoot>, FixedState, Global>>,
+    /// For a file's root: the roots of the parts cursors entered, by their lazy node; kept
+    /// under the tree's tag, as the tree is ([`FlatRoot::parts_of`]).
+    parts: RefCell<Map<u32, ptr::NonNull<FlatRoot>, FixedState, Kept>>,
+}
+
+impl FlatRoot {
+    /// An empty table of parts for a root over `tree`, in the tree's tag: allocates nothing
+    /// until a cursor enters a part.
+    fn parts_of(tree: &FlatTree) -> RefCell<Map<u32, ptr::NonNull<FlatRoot>, FixedState, Kept>> {
+        let alloc = Kept(tree.tag());
+        RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }))
+    }
 }
 
 impl Drop for FlatRoot {
@@ -125,8 +135,8 @@ impl FlatRoot {
         }
         // clone: once per part, the first time a cursor enters it
         let tree = Arc::clone(self.tree.part(at));
-        let part =
-            FlatRoot { rc: Cell::new(0), tree, file: Some((this, at)), parts: RefCell::default() };
+        let parts = FlatRoot::parts_of(&tree);
+        let part = FlatRoot { rc: Cell::new(0), tree, file: Some((this, at)), parts };
         // alloc: once per part, the first time a cursor enters it
         let part = ptr::NonNull::from(Box::leak(Box::new(part)));
         self.parts.borrow_mut().insert(at, part);
@@ -300,7 +310,8 @@ impl SyntaxNode {
     /// The root of a flat tree.
     pub fn new_flat_root(tree: Arc<FlatTree>) -> SyntaxNode {
         assert!(!tree.is_empty() && !tree.is_token(0), "a tree's root is a node");
-        let root = FlatRoot { rc: Cell::new(1), tree, file: None, parts: RefCell::default() };
+        let parts = FlatRoot::parts_of(&tree);
+        let root = FlatRoot { rc: Cell::new(1), tree, file: None, parts };
         // alloc: once per tree, its root's count and parts
         let root = ptr::NonNull::from(Box::leak(Box::new(root)));
         SyntaxNode(Ref { root, at: 0 })
@@ -740,7 +751,7 @@ impl SyntaxToken {
 
     #[inline]
     pub fn ancestors(&self) -> impl Iterator<Item = SyntaxNode> {
-        std::iter::successors(self.parent(), SyntaxNode::parent)
+        core::iter::successors(self.parent(), SyntaxNode::parent)
     }
 
     #[inline]
@@ -1069,7 +1080,7 @@ impl Iterator for Preorder {
     type Item = WalkEvent<SyntaxNode>;
 
     fn next(&mut self) -> Option<WalkEvent<SyntaxNode>> {
-        let skip = std::mem::take(&mut self.skip_subtree);
+        let skip = core::mem::take(&mut self.skip_subtree);
         let event = match self.last.take() {
             None if self.done => None,
             // clone: the walk keeps its start to stop at and returns entering it, a count bump
@@ -1118,7 +1129,7 @@ impl Iterator for PreorderWithTokens {
     type Item = WalkEvent<SyntaxElement>;
 
     fn next(&mut self) -> Option<WalkEvent<SyntaxElement>> {
-        let skip = std::mem::take(&mut self.skip_subtree);
+        let skip = core::mem::take(&mut self.skip_subtree);
         let event = match self.last.take() {
             None if self.done => None,
             // clone: the walk keeps its start to stop at and returns entering it, a count bump

@@ -86,16 +86,13 @@ pub const SOCKET_PATH_BYTES: usize = SOCKET_FOLDER.len() + 1 + SOCKET_NAME_BYTES
 /// whose keys share their first 8 bytes (2^-64 a pair) meet at one socket, where the hello's
 /// whole key refuses the other's helper ([`NotAsked::OtherCheckout`]), never trusts it.
 pub fn socket_path(key: &CheckoutKey) -> [u8; SOCKET_PATH_BYTES] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = [0u8; SOCKET_PATH_BYTES];
     let folder = SOCKET_FOLDER.as_bytes();
     out[..folder.len()].copy_from_slice(folder);
     out[folder.len()] = b'/';
     let name = &mut out[folder.len() + 1..];
-    for (at, byte) in key.0[..8].iter().enumerate() {
-        name[2 * at] = HEX[usize::from(byte >> 4)];
-        name[2 * at + 1] = HEX[usize::from(byte & 0xf)];
-    }
+    let first: &[u8; 8] = key.0.first_chunk::<8>().expect("a checkout key is 32 bytes");
+    name[..16].copy_from_slice(&blaze_hex::encode_array::<8, 16>(first));
     name[16..].copy_from_slice(b".sock");
     out
 }

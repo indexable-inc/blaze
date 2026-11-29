@@ -23,7 +23,9 @@
 //! (Destructors) "When control flow leaves a drop scope all variables associated to that
 //! scope are dropped": the cancel path is the builder's, and the pass must run exactly it.
 
-use std::alloc::{Allocator, Global};
+use core::alloc::Allocator;
+
+use blaze_own::testing::TestHeap;
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
@@ -33,7 +35,7 @@ use crate::{
     coroutine::{CoroutineError, PANICKED, Plant, Saved, Shape, Split, StateField, split, split_planted},
     func::{Conv, RefId, RefKind, SigId, SlotId, SlotKind},
     op::Target,
-    parse, print, verify,
+    parse_in, print, verify,
 };
 
 /// The bytes of the two `i64` upvars every body here has.
@@ -542,7 +544,7 @@ enum Open {
 /// statement goes.
 struct Gen<'t> {
     t: &'t Tape,
-    b: Builder<Global, Full>,
+    b: Builder<TestHeap, Full>,
     state: Value,
     cx: Value,
     observe: RefId,
@@ -769,7 +771,7 @@ impl Gen<'_> {
 
 /// A random body, its shape, and the slots the state must not keep.
 struct Made {
-    func: Func<Global>,
+    func: Func<TestHeap>,
     shape: Shape,
     temps: Vec<SlotId>,
 }
@@ -786,7 +788,7 @@ fn own_sig<A: Allocator + Clone>(b: &mut Builder<A, Full>) {
 }
 
 fn random_body(t: &Tape) -> Result<Made, BuildError> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     own_sig(&mut b);
     let observe_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
     let observe = b.reference(RefKind::Func, 0);
@@ -858,7 +860,7 @@ fn case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let made = random_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = made.func.view();
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
-    let split = split_planted(view, made.shape, plant, Global).map_err(|e| match e {
+    let split = split_planted(view, made.shape, plant, TestHeap).map_err(|e| match e {
         CoroutineError::Output(..) => Broke::Oracle(format!("{e}\n{}", print(view))),
         _ => Broke::Harness(format!("the pass refused: {e}\n{}", print(view))),
     })?;
@@ -912,7 +914,7 @@ fn control_resuming_at_the_next_point() {
 /// stays on the stack of each function.
 #[test]
 fn the_state_holds_what_crosses_a_suspend_and_nothing_else() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     own_sig(&mut b);
     let observe_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
     let observe = b.reference(RefKind::Func, 0);
@@ -943,7 +945,7 @@ fn the_state_holds_what_crosses_a_suspend_and_nothing_else() {
     b.cancelled();
     let func = b.finish_checked().expect("the body is LIR");
     let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
-    let split = split(func.view(), shape, Global).expect("the body splits");
+    let split = split(func.view(), shape, TestHeap).expect("the body splits");
     let layout = &split.layout;
     assert_eq!((layout.size, layout.align, layout.tag_offset, layout.tag_ty, layout.points), (40, 3, 32, Ty::I8, 1));
     assert_eq!(
@@ -969,7 +971,7 @@ fn the_state_holds_what_crosses_a_suspend_and_nothing_else() {
 #[test]
 fn a_suspend_reads_back_and_its_blocks_take_no_parameters() {
     let body = |resume_takes: bool| {
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         own_sig(&mut b);
         let [entry, resume, cancel] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
@@ -987,7 +989,7 @@ fn a_suspend_reads_back_and_its_blocks_take_no_parameters() {
     let func = body(false).expect("a suspend to plain blocks is LIR");
     let text = print(func.view());
     assert!(text.contains("suspend 0") && text.contains("cancelled"), "{text}");
-    assert_eq!(parse(&text).expect("the text parses").view(), func.view());
+    assert_eq!(parse_in(&text, TestHeap).expect("the text parses").view(), func.view());
     match body(true) {
         Err(BuildError::Verify(error)) => {
             assert_eq!(error.rule, "a suspend whose resume or cancel block has parameters or is a landing block");
@@ -1001,7 +1003,7 @@ fn a_suspend_reads_back_and_its_blocks_take_no_parameters() {
 #[test]
 fn paths_that_end_the_wrong_way_are_refused() {
     let body = |cancel_returns: bool| {
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         own_sig(&mut b);
         let [entry, resume, cancel, unresumed] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
@@ -1024,8 +1026,8 @@ fn paths_that_end_the_wrong_way_are_refused() {
         b.finish_checked().expect("the body is LIR")
     };
     let shape = Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed: Block(3) };
-    assert_eq!(split(body(true).view(), shape, Global).err(), Some(CoroutineError::ReturnOnCancel { block: 2 }));
-    assert_eq!(split(body(false).view(), shape, Global).err(), Some(CoroutineError::CancelledOnResume { block: 1 }));
+    assert_eq!(split(body(true).view(), shape, TestHeap).err(), Some(CoroutineError::ReturnOnCancel { block: 2 }));
+    assert_eq!(split(body(false).view(), shape, TestHeap).err(), Some(CoroutineError::CancelledOnResume { block: 1 }));
 }
 
 /// A panic inside a poll (ASYNC.md D-A5), on this file's interpreter.

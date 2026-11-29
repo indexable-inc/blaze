@@ -195,8 +195,8 @@ fn findings(body: Body, shaped: bool) -> Result<vec::Vec<String>, Refusal> {
     let f = fx.func("f", 0, &[f_in], unit, vec![]);
     fx.finish();
     let shape = shaped.then(|| {
-        let mut s = ShapeBuf::new_in(Alloc::global());
-        if let Err(why) = read_shape(fx.t.view(), &[g_in], unit, &Counts { w: wk }, &mut s, Alloc::global()) {
+        let mut s = ShapeBuf::new_in(blaze_own::testing::heap().alloc());
+        if let Err(why) = read_shape(fx.t.view(), &[g_in], unit, &Counts { w: wk }, &mut s, blaze_own::testing::heap().alloc()) {
             panic!("`g`'s shape was not read: {why:?}");
         }
         (g, s)

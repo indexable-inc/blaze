@@ -376,8 +376,9 @@ pub struct WorkspaceAnalysis {
     pub total_newtype_candidates: usize,
 }
 
-/// Analyze an entire workspace snapshot without performing any IO.
-pub fn analyze_workspace(snapshot: &WorkspaceSnapshot) -> WorkspaceAnalysis {
+/// Analyze an entire workspace snapshot without performing any IO. `alloc` is the scratch the
+/// manifests are parsed in (blaze-toml); nothing made in it outlives the call.
+pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> WorkspaceAnalysis {
     // 1. Discover every `Cargo.toml` with a `[package]` table (workspace crates).
     let mut crate_manifests: Vec<(String, String, String, bool, Vec<(String, DepSection, bool)>)> = Vec::new();
     let mut workspace_crate_names: BTreeSet<String> = BTreeSet::new();
@@ -386,7 +387,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot) -> WorkspaceAnalysis {
         if !path.ends_with("Cargo.toml") {
             continue;
         }
-        if let Some(parsed) = parse_crate_manifest(path, text) {
+        if let Some(parsed) = parse_crate_manifest(path, text, alloc) {
             workspace_crate_names.insert(parsed.name.clone());
             let dir = parent_dir(path);
             crate_manifests.push((parsed.name, dir, path.clone(), parsed.is_proc_macro, parsed.deps));
@@ -566,8 +567,7 @@ struct ParsedManifest {
     deps: Vec<(String, DepSection, bool)>,
 }
 
-fn parse_crate_manifest(_path: &str, text: &str) -> Option<ParsedManifest> {
-    let alloc = Alloc::global();
+fn parse_crate_manifest(_path: &str, text: &str, alloc: Alloc<'_>) -> Option<ParsedManifest> {
     let doc = Document::parse_in(text, Limits::CARGO, alloc).ok()?;
     let root = doc.root();
     let pkg = root.get("package")?;

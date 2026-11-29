@@ -7,8 +7,11 @@ use crate::script::ScriptBuilder;
 use crate::system::{ObserverBuilder, SystemBuilder};
 use crate::{Access, ComponentId, Entity, EntityView, Get, Query, host};
 use core::marker::PhantomData;
+use crate::string::{CText, CTextOpts, OnNul};
 use hyperion_ecs::sys;
-use std::ffi::CString;
+
+/// A path or name handed to flecs: a NUL would name something else, so it is refused.
+pub(crate) const NAME: CTextOpts = CTextOpts { nul: OnNul::Refuse, dots_as_scopes: false };
 
 /// Path separator of `entity_named` and `lookup` (flecs-rust's): `den::app` is `app` under `den`.
 const SEP: &core::ffi::CStr = c"::";
@@ -57,7 +60,11 @@ impl<'a> WorldRef<'a> {
     /// The entity at `path` (`den::app`), created with its parents when missing.
     #[must_use]
     pub fn entity_named(self, path: &str) -> EntityView<'a> {
-        let p = CString::new(path).expect("an entity path without NUL");
+        self.entity_named_c(&CText::new(path, NAME).expect("an entity path without NUL"))
+    }
+
+    /// [`entity_named`](Self::entity_named) of a path already made a C string.
+    pub(crate) fn entity_named_c(self, p: &CText) -> EntityView<'a> {
         // SAFETY: zeroed desc is flecs's "unset"; the strings outlive the call (flecs copies the names).
         let id = unsafe {
             let mut d: sys::ecs_entity_desc_t = core::mem::zeroed();
@@ -77,7 +84,7 @@ impl<'a> WorldRef<'a> {
     /// The entity at `path`, if there is one.
     #[must_use]
     pub fn try_lookup(self, path: &str) -> Option<EntityView<'a>> {
-        let p = CString::new(path).ok()?;
+        let p = CText::new(path, NAME).ok()?;
         // SAFETY: live world; the strings outlive the call.
         let id = unsafe { sys::ecs_lookup_path_w_sep(self.w.as_ptr(), 0, p.as_ptr(), SEP.as_ptr(), SEP.as_ptr(), true) };
         (id != 0).then(|| EntityView::new(self.w, id))
@@ -207,7 +214,7 @@ impl ComponentView<'_> {
         unsafe {
             let name = sys::ecs_get_name(self.w.as_ptr(), self.id);
             assert!(!name.is_null(), "child_of_aliased a component without a name");
-            let name = std::ffi::CStr::from_ptr(name).to_owned();
+            let name = CText::copy_of(core::ffi::CStr::from_ptr(name)).expect("a copy of the component's name");
             sys::ecs_add_id(self.w.as_ptr(), self.id, hyperion_ecs::pair(sys::EcsChildOf, parent));
             sys::ecs_set_alias(self.w.as_ptr(), self.id, name.as_ptr());
         }
@@ -222,7 +229,7 @@ impl ComponentView<'_> {
         unsafe {
             let name = sys::ecs_get_name(self.w.as_ptr(), self.id);
             assert!(!name.is_null(), "aliased a component without a name");
-            let name = std::ffi::CStr::from_ptr(name).to_owned();
+            let name = CText::copy_of(core::ffi::CStr::from_ptr(name)).expect("a copy of the component's name");
             sys::ecs_set_alias(self.w.as_ptr(), self.id, name.as_ptr());
         }
         self

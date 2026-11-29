@@ -17,9 +17,9 @@ use blaze_fetch::plan::{self, Unit};
 use blaze_fetch::{FetchIo, Failed, Limits, Machine, Method, NetFailure, Outcome, Reply, Reserved, StoreFailure, Woke};
 use blaze_ids::ContentId;
 use blaze_http::driver::{Fetched, Handle};
-use blaze_http::{Client, Config, Kind, Request, Step, mailbox};
+use blaze_http::{Client, Config, ConfigOpts, Kind, Request, Step, mailbox};
 use blaze_manifest::lock::Lock;
-use blaze_own::String as OwnString;
+use blaze_own::{CollectIn as _, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_text::Writes as _;
 
 const USER_AGENT: &str = concat!("blaze/", env!("CARGO_PKG_VERSION"));
@@ -303,16 +303,19 @@ fn main() {
 
     let (cert_file, cert_dir) = (std::env::var_os("SSL_CERT_FILE"), std::env::var_os("SSL_CERT_DIR"));
     let places = blaze_core::trust::Places { cert_file: cert_file.as_deref(), cert_dir: cert_dir.as_deref() };
-    let tls = blaze_http::roots::system(places).unwrap_or_else(|e| fail(&format!("the machine's root certificates: {e}")));
+    let tls = blaze_http::roots::system(places, alloc).unwrap_or_else(|e| fail(&format!("the machine's root certificates: {e}")));
     let limits = Limits::REAL;
-    let config = Config::new(tls, USER_AGENT, Duration::from_secs(60));
+    // The client crosses to its driver's thread: its requests and answers are on the process's
+    // heap (a plain `fn main` is the program's entry, `Heap::process`'s one caller here).
+    let shared = blaze_own::Heap::process().shared();
+    let config = Config::new(ConfigOpts { tls, user_agent: USER_AGENT, timeout: Duration::from_secs(60), alloc: shared });
     let handle = Handle::spawn(Client::new(config), limits.in_flight_most as usize)
         .unwrap_or_else(|e| fail(&format!("starting blaze-http's driver: {e}")));
-    let (to, answers) = blaze_core::chan::unbounded::<(u64, Fetched)>();
+    let (to, answers) = blaze_core::chan::unbounded::<(u64, Fetched<'static>)>();
 
     let mut machine = Machine::new(&plan.units, limits, alloc);
     let git: std::vec::Vec<bool> = plan.units.iter().map(|unit| matches!(unit, Unit::Git { .. })).collect();
-    let mut io = Io { started, records: &records, disk: &mut disk, handle: &handle, to: &to, answers: &answers, git: &git, last: None, kept: std::collections::HashMap::new(), wrote: 0 };
+    let mut io = Io { started, records: &records, disk: &mut disk, handle: &handle, to: &to, answers: &answers, git: &git, last: None, kept: std::collections::HashMap::new(), wrote: 0, shared };
     while !machine.is_done() {
         blaze_fetch::drive::step(&mut machine, &mut io, limits.ask_ns);
     }
@@ -398,16 +401,18 @@ struct Io<'r> {
     records: &'r std::path::Path,
     disk: &'r mut blaze_core::Native,
     handle: &'r Handle,
-    to: &'r blaze_core::chan::Sender<(u64, Fetched)>,
-    answers: &'r blaze_core::chan::Receiver<(u64, Fetched)>,
+    to: &'r blaze_core::chan::Sender<(u64, Fetched<'static>)>,
+    answers: &'r blaze_core::chan::Receiver<(u64, Fetched<'static>)>,
     /// Per unit, whether it is a git commit (for the footprint's phase).
     git: &'r [bool],
     /// The answer the last wait gave: its unit and body.
-    last: Option<(u32, std::vec::Vec<u8>)>,
+    last: Option<(u32, OwnVec<u8, SharedAlloc<'static>>)>,
     /// Answers kept for a reservation, by unit, until it is made.
-    kept: std::collections::HashMap<u32, std::vec::Vec<u8>>,
+    kept: std::collections::HashMap<u32, OwnVec<u8, SharedAlloc<'static>>>,
     /// Bytes of records written.
     wrote: u64,
+    /// The client's allocator: where each request is made.
+    shared: SharedAlloc<'static>,
 }
 
 /// An answer's bytes leaving [`footprint::HELD`] when this drops.
@@ -445,9 +450,12 @@ impl FetchIo for Io<'_> {
                 Method::Get => blaze_http::Method::Get,
                 Method::Post => blaze_http::Method::Post,
             },
-            url: url.to_owned(),
-            headers: headers.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect(),
-            body: body.to_vec(),
+            url: OwnString::from_str_in(url, self.shared),
+            headers: headers
+                .iter()
+                .map(|(n, v)| (OwnString::from_str_in(n, self.shared), OwnString::from_str_in(v, self.shared)))
+                .collect_in(self.shared),
+            body: OwnVec::from_slice_in(body, self.shared),
             gzip: false,
             most,
             https_only: true,
@@ -556,7 +564,7 @@ impl FetchIo for Io<'_> {
 
 /// What a blaze-http error is to the machine: only no connection, a broken one and no answer
 /// in time are transient.
-fn failure(kind: &Kind) -> NetFailure {
+fn failure(kind: &Kind<'_>) -> NetFailure {
     match kind {
         Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
         Kind::Io { step: Step::Tls, .. } => NetFailure::Refused,

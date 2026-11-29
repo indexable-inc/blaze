@@ -6,11 +6,11 @@
 //! copying tables, variables, or `def`s.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 
 use blaze_sh::{EngineState, ShellError, Value};
 use blaze_vt::terminal::{Terminal, Which};
 
+use crate::host::{ExternalEnd, RunWatch};
 use crate::prompt::PromptInfo;
 
 /// Default maximum rows shown in a folded table viewport (~1/3 screen height on standard windows).
@@ -50,8 +50,10 @@ pub enum BlockBody {
     /// A command running asynchronously while the prompt is already live on the next line.
     Running {
         label: String,
-        /// Live OS child PID (0 until child process spawns or for in-process tasks).
-        pid: Arc<AtomicU32>,
+        /// The run's live view, shared with the job thread running it: the external program's
+        /// pid, its last line of output, the elapsed time (`run.view(now).status_line()` is the
+        /// block's line) and the cancel that stops it.
+        run: Arc<RunWatch>,
     },
     /// Native Metal btop + macOS Activity & GPU Monitor (`top` / `btop` / `htop` / `sysmon`).
     SysMon(Box<crate::sysmon_view::SysMonState>),
@@ -89,6 +91,10 @@ pub struct Block {
     /// `(row, col)` table cells currently expanded inline (for nested lists/records/tables).
     pub expanded_cells: Vec<(usize, usize)>,
     pub body: BlockBody,
+    /// How the line's last captured external program ended, when it ended other than by
+    /// exiting ([`ExternalEnd::needs_statement`]): a cancel, a passed deadline, a signal. The
+    /// block states it under the output, which it keeps whole.
+    pub external_end: Option<ExternalEnd>,
 }
 
 impl Block {
@@ -260,6 +266,7 @@ impl BlockStore {
             col_width_overrides: Vec::new(),
             expanded_cells: Vec::new(),
             body,
+            external_end: None,
         };
         self.push_block(block)
     }
@@ -572,12 +579,11 @@ impl BlockStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::Alloc;
     use blaze_vt::terminal::{Opts as VtOpts, Terminal};
 
     #[test]
     fn clear_active_branch_preserves_pinned_live_blocks() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[], alloc);
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
         let mut store = BlockStore::new(state.fork());
@@ -632,7 +638,7 @@ mod tests {
             0,
             BlockBody::Running {
                 label: "sleep 10".to_owned(),
-                pid: Arc::new(AtomicU32::new(4243)),
+                run: Arc::new(crate::host::RunWatch::new(std::time::Instant::now())),
             },
         );
         assert_eq!(store.active_branch().blocks, vec![done_id, exited_pty, live_pty, live_job]);

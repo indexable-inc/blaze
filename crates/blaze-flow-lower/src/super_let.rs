@@ -36,10 +36,11 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         self.body.super_lets.binary_search_by(|q| q.0.cmp(&s.0)).is_ok()
     }
 
-    /// The block expression whose statement list holds statement `s`.
+    /// The block expression (a block or an inline const block) whose statement list holds
+    /// statement `s`.
     fn block_of_stmt(&self, s: StmtId) -> Result<ExprId, Refusal> {
         for (i, e) in self.body.exprs.iter().enumerate() {
-            if let Expr::Block { stmts, .. } = e
+            if let Expr::Block { stmts, .. } | Expr::ConstBlock { stmts, .. } = e
                 && self.body.stmt_lists.get(stmts.range()).is_some_and(|ss| ss.iter().any(|x| x.0 == s.0))
             {
                 return Ok(ExprId(i as u32));
@@ -71,7 +72,16 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
             return Ok(());
         }
         let block = self.block_of_stmt(s)?;
-        let ext = self.super_ext.iter().rev().find(|&&(b, _)| b == block.0).map(|&(_, d)| d as usize);
+        // A `super let` in an inline const block's own statements, lowered as that block's flow
+        // (const_block.rs, `const_init`): the block is the constant's initializer, an extending
+        // expression whose extended scope is `'static` (rustc region.rs `resolve_body`), so its
+        // bindings are in no scope, never dropped or ended, as an extended temporary of a
+        // constant initializer is (lib.rs `extend_temp`, `STATIC_EXTENDED`).
+        if self.const_init && matches!(self.body.exprs.get(block.ix()), Some(Expr::ConstBlock { .. })) {
+            self.vars.truncate(from);
+            return Ok(());
+        }
+        let ext =self.super_ext.iter().rev().find(|&&(b, _)| b == block.0).map(|&(_, d)| d as usize);
         match ext {
             Some(d) => {
                 let Some(&m) = self.scope_marks.get(d) else { return self.refuse(Form::Malformed, block) };

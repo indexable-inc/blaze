@@ -749,8 +749,9 @@ def checked(
     targets = workspace_targets()
     entries = load_baseline(baseline, targets)
     results = read_logs(logs)
-    # Logs with no test in them hold nothing to the list (agents.json A39, vacuous success): no
-    # new failure, no crash, and without `asked` no package that did not run. Refused, by name.
+    # Logs with no test in them hold nothing to the list (vacuous success, agents/kb/facts.jsonl
+    # vac-2): no new failure, no crash, and without `asked` no package that did not run. Refused,
+    # by name.
     if not results.tests:
         raise Refused(
             "the logs hold no test result (" + ", ".join(str(log) for log in logs) + "): "

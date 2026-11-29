@@ -230,7 +230,7 @@ impl fmt::Display for ImportsError {
     }
 }
 
-impl std::error::Error for ImportsError {}
+impl core::error::Error for ImportsError {}
 
 /// One symbol of nm's output: the file (and member) it is in, and its name as nm shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]

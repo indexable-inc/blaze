@@ -25,7 +25,8 @@
 //! 10.1 to 12.8 against 51.1 to 53.2. A second run (2026-11-15, one run, this machine):
 //! insert 43 to 48 ns against 1,647 to 1,806.
 
-use core::{alloc::Allocator, marker::PhantomData, ops::Range};
+use core::alloc::Allocator;
+use core::{marker::PhantomData, ops::Range};
 
 use blaze_own::AllocFailure;
 

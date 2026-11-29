@@ -397,12 +397,8 @@ fn key_of<P: Planted<SdkPlant>>(env: &XcrunEnv<'_>, plant: P, frame: &Frame) -> 
 /// The record's file name of `key` in [`ANSWERS`]: its first 16 bytes in hex (the record holds
 /// the whole key, checked on read).
 pub(crate) fn record_name(key: ContentId) -> Result<Path, PathError> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut name = [0u8; 32];
-    for (at, byte) in key.0[..16].iter().enumerate() {
-        name[2 * at] = HEX[usize::from(byte >> 4)];
-        name[2 * at + 1] = HEX[usize::from(byte & 15)];
-    }
+    let Some(first) = key.0.first_chunk::<16>() else { unreachable!("a content id is 32 bytes") };
+    let name: [u8; 32] = blaze_hex::encode_array(first);
     // Hex digits are UTF-8.
     Path::new(core::str::from_utf8(&name).unwrap_or_default())
 }

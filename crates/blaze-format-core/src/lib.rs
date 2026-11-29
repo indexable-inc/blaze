@@ -179,13 +179,6 @@ impl<A: Allocator> WordTables for blaze_own::Vec<WordTable, A> {
     }
 }
 
-#[cfg(feature = "alloc")]
-impl<A: Allocator> WordTables for alloc::vec::Vec<WordTable, A> {
-    fn push_table(&mut self, table: WordTable) {
-        self.push(table);
-    }
-}
-
 /// The words in a `T` when a [`Slice`] of them is a [`WordTable`], 0 when it is not: a `T`
 /// a whole number of `u32` words long and at least as aligned as one, so each item starts on
 /// a word. Its fields' meaning doesn't matter, only their bytes.
