@@ -1499,6 +1499,145 @@ fn copy_proj_generic_tuple_exclusive_err<A: Alignment>(p: Ptr<'_, u8, (Exclusive
     let _ = (a, b);
 }
 
+// Round 10 regressions:
+// 1. Projection RHS is an impl type parameter (`Out = U`) whose concrete substitution carries lifetimes.
+struct ProjSubstTok<'a, T, U>(PhantomData<&'a ()>, PhantomData<T>, PhantomData<U>);
+impl<'a, T: Has<'a, Out = U>, U> Copy for ProjSubstTok<'a, T, U> {}
+impl<'a, T: Has<'a, Out = U>, U> Clone for ProjSubstTok<'a, T, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+fn copy_proj_subst_param_same_ok<'a>(p: ProjSubstTok<'a, ConcreteRefHas, &'a u8>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_proj_subst_param_diff_err<'a, 'b>(p: ProjSubstTok<'a, ConcreteRefHas, &'b u8>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+trait HasStatic {
+    type Out;
+}
+impl HasStatic for ConcreteRefHas {
+    type Out = &'static u8;
+}
+struct ProjSubstStaticTok<T, U>(PhantomData<T>, PhantomData<U>);
+impl<T: HasStatic<Out = U>, U> Copy for ProjSubstStaticTok<T, U> {}
+impl<T: HasStatic<Out = U>, U> Clone for ProjSubstStaticTok<T, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+fn copy_proj_subst_static_ok(p: ProjSubstStaticTok<ConcreteRefHas, &'static u8>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_proj_subst_static_short_err<'a>(p: ProjSubstStaticTok<ConcreteRefHas, &'a u8>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+// 2. Comments or identifiers containing `default` must NOT classify an impl as a specialization default impl.
+struct DefaultCommentTok<'a, T>(PhantomData<&'a ()>, PhantomData<T>);
+impl<'a, T: Has<'a, Out = u8>> Copy for DefaultCommentTok<'a, T> {
+    // default comment does not make this a specialization impl
+}
+impl<'a, T: Has<'a, Out = u8>> Clone for DefaultCommentTok<'a, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+struct DefaultCommentHas;
+impl<'a> Has<'a> for DefaultCommentHas {
+    // default comment inside trait impl
+    type Out = u8;
+}
+
+fn copy_comment_default_impl_ok<'a>(p: DefaultCommentTok<'a, DefaultCommentHas>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+// 3. Constrained/nested self arguments (`Vec<T>`) must preserve outer-ADT mappings for sibling params (`U: Marker<'a>`).
+struct ConstrainedSelfTok<'a, A, U>(PhantomData<&'a ()>, PhantomData<A>, PhantomData<U>);
+impl<'a, T, U: Marker<'a>> Copy for ConstrainedSelfTok<'a, Vec<T>, U> {}
+impl<'a, T, U: Marker<'a>> Clone for ConstrainedSelfTok<'a, Vec<T>, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+fn copy_constrained_vec_self_ok<'a>(p: ConstrainedSelfTok<'a, Vec<u8>, InnerMarker<'a>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_constrained_vec_self_owner_ok<'a, T, U: Marker<'a>>(p: ConstrainedSelfTok<'a, Vec<T>, U>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_constrained_vec_self_mismatch_err<'a, 'b>(p: ConstrainedSelfTok<'a, Vec<u8>, InnerMarker<'b>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+// 4. Deferred closure bodies (`let overwrite = || r = non_static; drop(overwrite);`) do not execute
+//    unless actually called or passed to a non-sink function before the traced use.
+fn call_once_closure<F: FnOnce()>(f: F) {
+    f();
+}
+
+fn dyn_expect_deferred_closure_dropped_ok(
+    static_r: Vec<Reader>,
+    non_static: Vec<Box<dyn Fn(&(dyn MyErr + '_)) -> bool + Send + Sync>>,
+) {
+    let mut r = static_r;
+    let overwrite = || {
+        r = non_static;
+    };
+    drop(overwrite);
+    r.push(Box::new(move |link| link.downcast()));
+}
+
+fn dyn_expect_deferred_closure_called_err(
+    static_r: Vec<Reader>,
+    non_static: Vec<Box<dyn Fn(&(dyn MyErr + '_)) -> bool + Send + Sync>>,
+) {
+    let mut r = static_r;
+    let mut overwrite = || {
+        r = non_static;
+    };
+    overwrite();
+    r.push(Box::new(move |link| link.downcast()));
+}
+
+fn dyn_expect_deferred_closure_passed_to_caller_err(
+    static_r: Vec<Reader>,
+    non_static: Vec<Box<dyn Fn(&(dyn MyErr + '_)) -> bool + Send + Sync>>,
+) {
+    let mut r = static_r;
+    let overwrite = || {
+        r = non_static;
+    };
+    call_once_closure(overwrite);
+    r.push(Box::new(move |link| link.downcast()));
+}
+
 fn main() {}
 "#;
 
@@ -1557,9 +1696,15 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "dyn_expect_mut_ref_read_only_ok",
         "dyn_expect_loop_break_ok",
         "dyn_expect_labeled_loop_break_ok",
+        "dyn_expect_deferred_closure_dropped_ok",
         "fn_ptr_expect_deep_parens_ok",
         "copy_proj_shared_ok",
         "copy_proj_generic_tuple_shared_ok",
+        "copy_proj_subst_param_same_ok",
+        "copy_proj_subst_static_ok",
+        "copy_comment_default_impl_ok",
+        "copy_constrained_vec_self_ok",
+        "copy_constrained_vec_self_owner_ok",
         "copy_outlives_static_scalar_ok",
         "copy_outlives_static_ref_ok",
         "copy_outlives_free_fn_bound_ok",
@@ -1611,6 +1756,8 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "dyn_expect_mut_method_extend_err",
         "dyn_expect_mut_ref_alias_overwrite_err",
         "dyn_expect_mut_ref_alias_assign_err",
+        "dyn_expect_deferred_closure_called_err",
+        "dyn_expect_deferred_closure_passed_to_caller_err",
     ] {
         let body = find(err_fn);
         let (types, v) = world.check_borrows(body, heap.alloc());
@@ -1667,6 +1814,9 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "copy_mapped_proj_static_impl_short_err",
         "copy_mapped_trait_self_mismatch_err",
         "copy_mapped_proj_ref_assoc_diff_err",
+        "copy_proj_subst_param_diff_err",
+        "copy_proj_subst_static_short_err",
+        "copy_constrained_vec_self_mismatch_err",
         "copy_outlives_fn_ptr_free_short_err",
         "copy_outlives_fn_ptr_short_in_closure_err",
         "copy_outlives_fn_ptr_param_err",

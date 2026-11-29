@@ -2341,9 +2341,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 | Expr::Await(i)
                 | Expr::Do(i)
                 | Expr::Defer(i)
-                | Expr::Let { init: i, .. }
-                | Expr::Closure { body: i, .. }
-                | Expr::AsyncBlock { body: i, .. } => stack.push(i),
+                | Expr::Let { init: i, .. } => stack.push(i),
+                Expr::Closure { body: i, .. } | Expr::AsyncBlock { body: i, .. } => {
+                    if self.deferred_body_may_execute(cur) {
+                        stack.push(i);
+                    }
+                }
                 Expr::Return { value: Some(i) } | Expr::Break { value: Some(i), .. } | Expr::Become { value: i } => {
                     stack.push(i);
                 }
@@ -2562,6 +2565,174 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             }
         }
         true
+    }
+
+    /// Whether `call_expr` (`callee(arg_expr)`) is a single-argument call to a purely parametric
+    /// sink (`fn<T>(_: T) -> ()` with zero trait/outlives clauses, e.g. `core::mem::drop`), which
+    /// cannot invoke or poll a closure/async-block argument and does not return it.
+    fn call_is_parametric_sink(&self, call_expr: ExprId, callee: ExprId, arg_expr: ExprId, arg_top: ExprId) -> bool {
+        let (alo, ahi) = self.adjust_rows(arg_expr);
+        if alo != ahi {
+            return false;
+        }
+        if arg_top != arg_expr {
+            let (tlo, thi) = self.adjust_rows(arg_top);
+            if tlo != thi {
+                return false;
+            }
+        }
+        let mut cal = callee;
+        let max_steps = self.body.exprs.len().saturating_add(1);
+        for _ in 0..max_steps {
+            match self.body.exprs.get(cal.ix()) {
+                Some(&Expr::Paren(inner)) => cal = inner,
+                _ => break,
+            }
+        }
+        let Some(item) = self.callee_of(call_expr).map(|(k, _)| k).or_else(|| match self.expr_def(cal) {
+            Some(blaze_typeck::Def::Fn(k)) => Some(k),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if !self.ck.call_selections(call_expr).iter().all(|s| self.facts.trait_relates_nothing(s.trait_)) {
+            return false;
+        }
+        let Ok(sig) = self.facts.regions().sig(item) else {
+            return false;
+        };
+        if sig.params.count() != 0 {
+            return false;
+        }
+        let heads = self.facts.region_tys().unwrap_or(self.tys);
+        let Ok(PNode::FnPtr(l, _)) = heads.node(sig.col.ty()) else {
+            return false;
+        };
+        let Ok(&[inp, out]) = heads.list(l) else {
+            return false;
+        };
+        if !matches!(heads.node(inp), Ok(PNode::Param(0))) {
+            return false;
+        }
+        if !matches!(heads.node(out), Ok(PNode::Tuple(el)) if heads.list(el).is_ok_and(|es| es.is_empty())) {
+            return false;
+        }
+        if !self.facts.regions().clauses(item).is_ok_and(|cls| {
+            cls.iter().all(|cv| {
+                cv.outlives.is_none()
+                    && matches!(heads.node(cv.col.ty()), Ok(PNode::ExTrait(tr, _)) if self.facts.trait_relates_nothing(tr))
+            })
+        }) {
+            return false;
+        }
+        self.facts.regions().outlives(item).is_ok_and(|o| o.is_empty())
+    }
+
+    /// Whether a use `use_e` of a deferred closure or async-block value is strictly discarded or
+    /// passed directly to a parametric sink like `core::mem::drop`, so it can never invoke or
+    /// poll the deferred body.
+    fn deferred_use_never_executes(&self, use_e: ExprId) -> bool {
+        use blaze_typeck::{Pat, Stmt};
+        let mut top = use_e;
+        let max_steps = self.body.exprs.len().saturating_add(1);
+        for _ in 0..max_steps {
+            let Some(p) = self.direct_expr_parent(top) else { return false };
+            if matches!(self.body.exprs.get(p.ix()), Some(&Expr::Paren(_))) {
+                top = p;
+            } else {
+                break;
+            }
+        }
+        let Some(parent) = self.direct_expr_parent(top) else {
+            return false;
+        };
+        let Some(&pex) = self.body.exprs.get(parent.ix()) else {
+            return false;
+        };
+        match pex {
+            Expr::Block { stmts, tail, .. } if tail != Some(top) => {
+                let Some(ss) = self.body.stmt_lists.get(stmts.range()) else { return false };
+                ss.iter().any(|&s| {
+                    self.body.stmts.get(s.ix()).is_some_and(|st| match *st {
+                        Stmt::Expr { expr: e, .. } => e == top,
+                        Stmt::Let { pat, init: Some(i), else_: None, .. } if i == top => {
+                            matches!(self.body.pats.get(pat.ix()), Some(Pat::Wild))
+                        }
+                        _ => false,
+                    })
+                })
+            }
+            Expr::Call { callee, args } if self.body.expr_lists.get(args.range()) == Some(&[top]) => {
+                self.call_is_parametric_sink(parent, callee, use_e, top)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a deferred `Expr::Closure` or `Expr::AsyncBlock` expression `deferred_expr` may
+    /// execute (invoked, polled, or escaped to unknown code). Returns `false` only when the
+    /// deferred value is directly discarded/dropped or bound to a simple local whose every use in
+    /// the body is discarded or passed to a parametric sink like `drop`.
+    fn deferred_body_may_execute(&self, deferred_expr: ExprId) -> bool {
+        use blaze_typeck::{Pat, Stmt};
+        if self.deferred_use_never_executes(deferred_expr) {
+            return false;
+        }
+        let (lo, hi) = self.adjust_rows(deferred_expr);
+        if lo != hi {
+            return true;
+        }
+        let mut top = deferred_expr;
+        let max_steps = self.body.exprs.len().saturating_add(1);
+        for _ in 0..max_steps {
+            let Some(p) = self.direct_expr_parent(top) else { return true };
+            if matches!(self.body.exprs.get(p.ix()), Some(&Expr::Paren(_))) {
+                top = p;
+            } else {
+                break;
+            }
+        }
+        if top != deferred_expr {
+            let (tlo, thi) = self.adjust_rows(top);
+            if tlo != thi {
+                return true;
+            }
+        }
+        let Some(parent) = self.direct_expr_parent(top) else {
+            return true;
+        };
+        let Some(&Expr::Block { stmts, tail, .. }) = self.body.exprs.get(parent.ix()) else {
+            return true;
+        };
+        if tail == Some(top) {
+            return true;
+        }
+        let Some(ss) = self.body.stmt_lists.get(stmts.range()) else {
+            return true;
+        };
+        let mut bound_pat: Option<PatId> = None;
+        for &s in ss {
+            if let Some(&Stmt::Let { pat, init: Some(i), else_: None, .. }) = self.body.stmts.get(s.ix())
+                && i == top
+            {
+                if matches!(self.body.pats.get(pat.ix()), Some(Pat::Bind { .. })) {
+                    bound_pat = Some(pat);
+                }
+                break;
+            }
+        }
+        let Some(alias_pat) = bound_pat else {
+            return true;
+        };
+        for (ix, ex) in self.body.exprs.iter().enumerate() {
+            if matches!(*ex, Expr::Local(q) if q == alias_pat) {
+                let use_e = ExprId(to_u32(ix));
+                if !self.deferred_use_never_executes(use_e) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Whether a statement `stmt_id` contains an assignment or mutable borrow writing to `target`.

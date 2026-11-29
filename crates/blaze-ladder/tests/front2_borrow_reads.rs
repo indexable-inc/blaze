@@ -444,7 +444,12 @@ fn target<'a>(p: Tok<'a, Concrete>) {{ let a = p; let b = p; let _ = (a, b); }}
         )
     };
     let no_default = run(impl_src(""));
+    let comment_default = run(impl_src("/* default */"));
     let with_default = run(impl_src("default"));
+    assert_eq!(
+        no_default.digest, comment_default.digest,
+        "a `/* default */` comment inside an impl must NOT mark it as a specialization default impl"
+    );
     assert_ne!(
         no_default.digest, with_default.digest,
         "toggling `default` on a conditional-Copy impl must move the body read digest"
