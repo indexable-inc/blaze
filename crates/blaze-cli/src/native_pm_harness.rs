@@ -6,16 +6,19 @@
 //! and zero `dlopen`/`dlsym`.
 //!
 //! Architecture (strict one-shot confined process per expansion, matching PR #2891):
-//! - Clears ambient process `environ` at priority `0` (`#[unsafe(link_section = ".init_array.00000")]`,
-//!   which `blaze-export` sorts ahead of EVERY user Rust initializer on both ELF `DT_INIT_ARRAY`
-//!   and Mach-O `__DATA_CONST,__mod_init_func`, and ahead of native archive `Inits`) and fails
-//!   closed unconditionally on `__blaze_environ_walked` (`_exit(101)` before `Expand`, `TAG_PANIC`
-//!   + `_exit(0)` during `Expand`).
-//! - Speaks Blaze's `BZPM` v1 binary protocol over inherited `CHILD_FD` (fd 3): performs `Hello` /
-//!   `HelloAck`, handles **at most one `Expand`** (or `Shutdown`/EOF), enters the host-provided
-//!   package directory (`CurrentDir` / `CurrentDirVal`), runs `Client::run` inside
-//!   `std::panic::catch_unwind`, transitions the single-mutex `EnvCore` irreversibly to
-//!   `EnvPhase::PostExpand`, sends `Output` or `Panic`, and exits immediately via `_exit(0)`.
+//! - Priority `0` initializer (`#[unsafe(link_section = ".init_array.00000")]`, which
+//!   `blaze-export` sorts ahead of EVERY user Rust initializer on both ELF `DT_INIT_ARRAY` and
+//!   Mach-O `__DATA_CONST,__mod_init_func`, and ahead of native C archive `Inits`) clears ambient
+//!   process `environ`, performs the BZPM v1 `Hello`/`HelloAck`, reads the single `Expand` (or
+//!   `Shutdown`/EOF -> immediate `_exit(0)` before user initializers run), enters the
+//!   host-provided package directory (`CurrentDir` / `CurrentDirVal` -> `chdir`), and transitions
+//!   `OneShotEnvRuntime` to `EnvPhase::InExpand` — so user `.init_array` / `__mod_init_func` / C
+//!   constructors already observe tracked host env vars and the package working directory!
+//! - Fails closed unconditionally on `__blaze_environ_walked` (`TAG_PANIC` + `_exit(0)` during
+//!   `Expand`; `_exit(101)` outside `Expand`).
+//! - `main` takes the pending `Expand` payload, runs `Client::run` inside `std::panic::catch_unwind`,
+//!   transitions the single-mutex `OneShotEnvRuntime` irreversibly to `EnvPhase::PostExpand` while
+//!   atomically emitting `Output` or `Panic`, and exits immediately via `_exit(0)`.
 //! - Because each process serves at most one expansion and all `EnvCore` + `CHILD_FD` operations
 //!   are serialized under one `Mutex<EnvCore>` (zero custom lock-free atomics), detached threads
 //!   can never observe a later expansion, `setenv(..., overwrite = false)` has no TOCTOU race,
@@ -51,40 +54,20 @@ pub(crate) const NATIVE_PROC_MACRO_HARNESS: &str = concat!(
 use std::{
     any::Any,
     cell::Cell,
-    ffi::{CStr, OsStr, c_char, c_int},
-    io::ErrorKind,
+    ffi::{CStr, c_char, c_int},
     mem::ManuallyDrop,
-    os::unix::ffi::OsStrExt,
     panic::{self, AssertUnwindSafe},
-    path::Path,
     sync::Mutex,
 };
 
 const CHILD_FD: i32 = 3;
-const MAGIC: [u8; 4] = *b"BZPM";
-const PROTO_VERSION: u32 = 1;
 const FRAME_PREFIX_LEN: usize = 4;
 const MAX_FRAME_BYTES: u32 = 64 << 20;
-
-const TAG_HELLO: u8 = 0x01;
-const TAG_HELLO_ACK: u8 = 0x02;
-const TAG_EXPAND: u8 = 0x10;
-const TAG_REPLY: u8 = 0x11;
-const TAG_ENV_VAL: u8 = 0x12;
-const TAG_CURRENT_DIR_VAL: u8 = 0x13;
-const TAG_SHUTDOWN: u8 = 0x14;
-
-const TAG_DISPATCH: u8 = 0x20;
-const TAG_ENV_VAR: u8 = 0x21;
-const TAG_CURRENT_DIR: u8 = 0x22;
-const TAG_OUTPUT: u8 = 0x23;
-const TAG_PANIC: u8 = 0x24;
-
-const KIND_FN_LIKE: u8 = 2;
 
 unsafe extern "C" {
     fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn chdir(path: *const c_char) -> c_int;
     fn _exit(status: c_int) -> !;
     fn __blaze_pm_decls() -> *const Client;
     fn __blaze_pm_decls_len() -> usize;
@@ -109,22 +92,28 @@ unsafe fn environ_slot() -> *mut *const *const c_char {
 }
 
 #[cfg(target_vendor = "apple")]
-unsafe fn set_errno(val: c_int) {
+unsafe fn errno_ptr() -> *mut c_int {
     unsafe extern "C" {
         fn __error() -> *mut c_int;
     }
-    let ptr = unsafe { __error() };
-    if !ptr.is_null() {
-        unsafe { *ptr = val };
-    }
+    unsafe { __error() }
 }
 
 #[cfg(not(target_vendor = "apple"))]
-unsafe fn set_errno(val: c_int) {
+unsafe fn errno_ptr() -> *mut c_int {
     unsafe extern "C" {
         fn __errno_location() -> *mut c_int;
     }
-    let ptr = unsafe { __errno_location() };
+    unsafe { __errno_location() }
+}
+
+unsafe fn get_errno() -> c_int {
+    let ptr = unsafe { errno_ptr() };
+    if ptr.is_null() { 0 } else { unsafe { *ptr } }
+}
+
+unsafe fn set_errno(val: c_int) {
+    let ptr = unsafe { errno_ptr() };
     if !ptr.is_null() {
         unsafe { *ptr = val };
     }
@@ -137,27 +126,34 @@ unsafe fn reset_process_environ() {
     }
 }
 
-extern "C" fn blaze_pm_early_clear_environ() {
-    unsafe { reset_process_environ() };
-}
-
-// Priority 0 (`.init_array.00000`): `blaze-ladder` (`parse_init_section`) parses this to
-// `Some(Some(0))` and `blaze-export` (`layout.rs`) sorts all Rust initializers by
-// `(priority.unwrap_or(u32::MAX), symbol)` for BOTH ELF `DT_INIT_ARRAY` (Linux) AND Mach-O
-// `__DATA_CONST,__mod_init_func` (macOS), placing this reset strictly BEFORE every user Rust
-// initializer (`__DATA,__mod_init_func` / `.init_array` = `u32::MAX`, `.init_array.101..65535`)
-// and BEFORE all native C archive initializers.
-#[used]
-#[unsafe(link_section = ".init_array.00000")]
-static BLAZE_PM_EARLY_ENVIRON_INIT: extern "C" fn() = blaze_pm_early_clear_environ;
-
 "#,
     include_str!("../guest/native_pm_env_core.rs.in"),
     r#"
-/// Single lock serializing all `EnvCore` transitions and `CHILD_FD` wire I/O (zero custom
-/// lock-free atomics: once `finish_expand` transitions to `EnvPhase::PostExpand` and emits
-/// `Output`/`Panic`, no detached thread can emit another frame or touch the host).
-static STATE: Mutex<EnvCore> = Mutex::new(EnvCore::new());
+struct StdEnvMutex(Mutex<EnvCore>);
+
+impl StdEnvMutex {
+    const fn new(core: EnvCore) -> Self {
+        Self(Mutex::new(core))
+    }
+}
+
+impl EnvMutex for StdEnvMutex {
+    fn with_lock<R>(&self, f: impl FnOnce(&mut EnvCore) -> R) -> R {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+
+    fn try_with_lock<R>(&self, f: impl FnOnce(&mut EnvCore) -> R) -> Option<R> {
+        let mut guard = self.0.try_lock().ok()?;
+        Some(f(&mut guard))
+    }
+}
+
+/// Single production runtime serializing all `EnvCore` transitions and `CHILD_FD` wire I/O
+/// (zero custom lock-free atomics: once `finish_expand_and_send` latches `EnvPhase::PostExpand`
+/// and emits `Output`/`Panic`, no detached thread can emit another frame or touch the host).
+static RUNTIME: OneShotEnvRuntime<StdEnvMutex> =
+    OneShotEnvRuntime::new(StdEnvMutex::new(EnvCore::new()));
 
 thread_local! {
     static IN_RPC: Cell<bool> = const { Cell::new(false) };
@@ -235,7 +231,7 @@ fn read_exact_fd(buf: &mut [u8], allow_clean_eof: bool) -> Result<bool, ()> {
             pos += n as usize;
         } else if n == 0 {
             return if pos == 0 && allow_clean_eof { Ok(false) } else { Err(()) };
-        } else if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+        } else if unsafe { get_errno() } == ERRNO_EINTR {
             continue;
         } else {
             return Err(());
@@ -251,7 +247,7 @@ fn write_all_fd(mut buf: &[u8]) -> Result<(), ()> {
             buf = &buf[n as usize..];
         } else if n == 0 {
             return Err(());
-        } else if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+        } else if unsafe { get_errno() } == ERRNO_EINTR {
             continue;
         } else {
             return Err(());
@@ -260,61 +256,103 @@ fn write_all_fd(mut buf: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-fn recv_frame(out: &mut Vec<u8>) -> Result<bool, ()> {
-    let mut prefix = [0u8; FRAME_PREFIX_LEN];
-    if !read_exact_fd(&mut prefix, true)? {
-        return Ok(false);
+struct FdEnvWire;
+
+impl EnvWire for FdEnvWire {
+    fn recv_frame(&self, out: &mut Vec<u8>) -> Result<bool, ()> {
+        let mut prefix = [0u8; FRAME_PREFIX_LEN];
+        if !read_exact_fd(&mut prefix, true)? {
+            return Ok(false);
+        }
+        let body_len = u32::from_be_bytes(prefix);
+        if body_len == 0 || body_len > MAX_FRAME_BYTES {
+            return Err(());
+        }
+        let len = usize::try_from(body_len).map_err(|_| ())?;
+        out.clear();
+        out.resize(len, 0);
+        read_exact_fd(out.as_mut_slice(), false)?;
+        Ok(true)
     }
-    let body_len = u32::from_be_bytes(prefix);
-    if body_len == 0 || body_len > MAX_FRAME_BYTES {
-        return Err(());
+
+    fn send_framed_bytes(&self, tag: u8, payload: &[u8]) -> Result<(), ()> {
+        let payload_len = u32::try_from(payload.len()).map_err(|_| ())?;
+        let body_len = 1usize
+            .checked_add(4)
+            .and_then(|n| n.checked_add(payload.len()))
+            .ok_or(())?;
+        let body_u32 = u32::try_from(body_len).map_err(|_| ())?;
+        if body_u32 == 0 || body_u32 > MAX_FRAME_BYTES {
+            return Err(());
+        }
+        let mut frame = Vec::with_capacity(FRAME_PREFIX_LEN + body_len);
+        frame.extend_from_slice(&body_u32.to_be_bytes());
+        frame.push(tag);
+        frame.extend_from_slice(&payload_len.to_le_bytes());
+        frame.extend_from_slice(payload);
+        write_all_fd(&frame)
     }
-    let len = usize::try_from(body_len).map_err(|_| ())?;
-    out.clear();
-    out.resize(len, 0);
-    read_exact_fd(out.as_mut_slice(), false)?;
-    Ok(true)
-}
 
-fn send_framed_bytes(tag: u8, payload: &[u8]) -> Result<(), ()> {
-    let payload_len = u32::try_from(payload.len()).map_err(|_| ())?;
-    let body_len = 1usize
-        .checked_add(4)
-        .and_then(|n| n.checked_add(payload.len()))
-        .ok_or(())?;
-    let body_u32 = u32::try_from(body_len).map_err(|_| ())?;
-    if body_u32 == 0 || body_u32 > MAX_FRAME_BYTES {
-        return Err(());
+    fn send_tag_only(&self, tag: u8) -> Result<(), ()> {
+        let mut frame = [0u8; FRAME_PREFIX_LEN + 1];
+        frame[0..4].copy_from_slice(&1u32.to_be_bytes());
+        frame[4] = tag;
+        write_all_fd(&frame)
     }
-    let mut frame = Vec::with_capacity(FRAME_PREFIX_LEN + body_len);
-    frame.extend_from_slice(&body_u32.to_be_bytes());
-    frame.push(tag);
-    frame.extend_from_slice(&payload_len.to_le_bytes());
-    frame.extend_from_slice(payload);
-    write_all_fd(&frame)
+
+    fn send_hello_ack(&self) -> Result<(), ()> {
+        let mut frame = [0u8; FRAME_PREFIX_LEN + 9];
+        frame[0..4].copy_from_slice(&9u32.to_be_bytes());
+        frame[4] = TAG_HELLO_ACK;
+        frame[5..9].copy_from_slice(&MAGIC);
+        frame[9..13].copy_from_slice(&PROTO_VERSION.to_le_bytes());
+        write_all_fd(&frame)
+    }
+
+    fn enter_dir(&self, dir_bytes: &[u8]) -> Result<(), &'static str> {
+        if dir_bytes.contains(&0) {
+            return Err("failed to enter proc-macro working directory");
+        }
+        let mut cpath = Vec::with_capacity(dir_bytes.len().saturating_add(1));
+        cpath.extend_from_slice(dir_bytes);
+        cpath.push(0);
+        if unsafe { chdir(cpath.as_ptr().cast::<c_char>()) } == 0 {
+            Ok(())
+        } else {
+            Err("failed to enter proc-macro working directory")
+        }
+    }
 }
 
-fn send_tag_only(tag: u8) -> Result<(), ()> {
-    let mut frame = [0u8; FRAME_PREFIX_LEN + 1];
-    frame[0..4].copy_from_slice(&1u32.to_be_bytes());
-    frame[4] = tag;
-    write_all_fd(&frame)
+fn early_init_once() {
+    if IN_RPC.with(|flag| flag.replace(true)) {
+        return;
+    }
+    let _rpc_guard = RpcGuard;
+    let decls_ptr = unsafe { __blaze_pm_decls() };
+    let decls_len = unsafe { __blaze_pm_decls_len() };
+    match RUNTIME.early_init_expansion(&FdEnvWire, decls_len, !decls_ptr.is_null()) {
+        InitOutcome::Ready | InitOutcome::AlreadyInitialized => {}
+        InitOutcome::Exit(code) => unsafe { _exit(code) },
+    }
 }
 
-fn send_hello_ack() -> Result<(), ()> {
-    let mut frame = [0u8; FRAME_PREFIX_LEN + 9];
-    frame[0..4].copy_from_slice(&9u32.to_be_bytes());
-    frame[4] = TAG_HELLO_ACK;
-    frame[5..9].copy_from_slice(&MAGIC);
-    frame[9..13].copy_from_slice(&PROTO_VERSION.to_le_bytes());
-    write_all_fd(&frame)
+extern "C" fn blaze_pm_early_clear_environ() {
+    unsafe { reset_process_environ() };
+    early_init_once();
 }
 
-fn read_u32_le(slice: &[u8], at: usize) -> Option<u32> {
-    let bytes = slice.get(at..at + 4)?;
-    let arr: [u8; 4] = bytes.try_into().ok()?;
-    Some(u32::from_le_bytes(arr))
-}
+// Priority 0 (`.init_array.00000`): `blaze-ladder` (`parse_init_section`) parses this to
+// `Some(Some(0))` and `blaze-export` (`layout.rs`) sorts all Rust initializers by
+// `(priority.unwrap_or(u32::MAX), symbol)` for BOTH ELF `DT_INIT_ARRAY` (Linux) AND Mach-O
+// `__DATA_CONST,__mod_init_func` (macOS), placing this startup handshake strictly BEFORE every
+// user Rust initializer (`__DATA,__mod_init_func` / `.init_array` = `u32::MAX`,
+// `.init_array.101..65535`) and BEFORE all native C archive initializers. That way user
+// initializers already observe the tracked expansion environment and package working directory
+// (and `Shutdown`/EOF exits immediately before user initializers ever run).
+#[used]
+#[unsafe(link_section = ".init_array.00000")]
+static BLAZE_PM_EARLY_ENVIRON_INIT: extern "C" fn() = blaze_pm_early_clear_environ;
 
 fn panic_payload_str(payload: &(dyn Any + Send)) -> &str {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -324,68 +362,6 @@ fn panic_payload_str(payload: &(dyn Any + Send)) -> &str {
     } else {
         "a payload that is not a string"
     }
-}
-
-/// Caller must hold `STATE` (serializing all `CHILD_FD` RPCs).
-fn fetch_host_env_locked(name_bytes: &[u8]) -> Option<Vec<u8>> {
-    if send_framed_bytes(TAG_ENV_VAR, name_bytes).is_err() {
-        unsafe { _exit(0) };
-    }
-    let mut body = Vec::new();
-    match recv_frame(&mut body) {
-        Ok(true) => {}
-        Ok(false) => unsafe { _exit(0) },
-        Err(()) => unsafe { _exit(1) },
-    }
-    if body.as_slice() == [TAG_SHUTDOWN] {
-        unsafe { _exit(0) };
-    }
-    if body.first().copied() != Some(TAG_ENV_VAL) {
-        unsafe { _exit(1) };
-    }
-    match body.get(1).copied() {
-        Some(0) if body.len() == 2 => None,
-        Some(1) => {
-            let Some(val_len) = read_u32_le(&body, 2).and_then(|n| usize::try_from(n).ok()) else {
-                unsafe { _exit(1) };
-            };
-            if body.len() != 6usize.saturating_add(val_len) {
-                unsafe { _exit(1) };
-            }
-            Some(body[6..].to_vec())
-        }
-        _ => unsafe { _exit(1) },
-    }
-}
-
-fn enter_working_directory() -> Result<(), &'static str> {
-    if send_tag_only(TAG_CURRENT_DIR).is_err() {
-        unsafe { _exit(0) };
-    }
-    let mut body = Vec::new();
-    match recv_frame(&mut body) {
-        Ok(true) => {}
-        Ok(false) => unsafe { _exit(0) },
-        Err(()) => unsafe { _exit(1) },
-    }
-    if body.as_slice() == [TAG_SHUTDOWN] {
-        unsafe { _exit(0) };
-    }
-    if body.first().copied() != Some(TAG_CURRENT_DIR_VAL) {
-        unsafe { _exit(1) };
-    }
-    let Some(dir_len) = read_u32_le(&body, 1).and_then(|n| usize::try_from(n).ok()) else {
-        unsafe { _exit(1) };
-    };
-    if body.len() != 5usize.saturating_add(dir_len) {
-        unsafe { _exit(1) };
-    }
-    let dir_bytes = &body[5..];
-    if dir_bytes.is_empty() || dir_bytes == b"." {
-        return Ok(());
-    }
-    let dir = Path::new(OsStr::from_bytes(dir_bytes));
-    std::env::set_current_dir(dir).map_err(|_| "failed to enter proc-macro working directory")
 }
 
 #[unsafe(no_mangle)]
@@ -398,24 +374,15 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
     }
     let _rpc_guard = RpcGuard;
     let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-    let mut core = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    match core.getenv_capped(
+    match RUNTIME.getenv(
         name_bytes,
         MAX_ENV_ARENA_BYTES,
         MAX_ENV_ARENA_ENTRIES,
-        fetch_host_env_locked,
+        &FdEnvWire,
     ) {
-        Ok(Some(slot)) => core.slot_ptr(slot),
-        Ok(None) => std::ptr::null_mut(),
-        Err(EnvError::OutOfMemory) => {
-            core.finish_expand();
-            let _ = send_framed_bytes(
-                TAG_PANIC,
-                b"proc-macro environment arena exceeded 4 MiB / 8192 entries cap",
-            );
-            unsafe { _exit(0) };
-        }
-        Err(_) => std::ptr::null_mut(),
+        GetenvOutcome::Slot(_, ptr) => ptr,
+        GetenvOutcome::None => std::ptr::null_mut(),
+        GetenvOutcome::Exit(code) => unsafe { _exit(code) },
     }
 }
 
@@ -436,20 +403,20 @@ pub unsafe extern "C" fn setenv(
     let _rpc_guard = RpcGuard;
     let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
     let val_bytes = unsafe { CStr::from_ptr(value) }.to_bytes();
-    let mut core = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    match core.setenv_capped(
+    match RUNTIME.setenv(
         name_bytes,
         val_bytes,
         overwrite != 0,
         MAX_ENV_ARENA_BYTES,
         MAX_ENV_ARENA_ENTRIES,
-        fetch_host_env_locked,
+        &FdEnvWire,
     ) {
-        Ok(()) => 0,
-        Err(err) => {
-            unsafe { set_errno(err.to_errno()) };
+        SetenvOutcome::Ok => 0,
+        SetenvOutcome::Errno(err) => {
+            unsafe { set_errno(err) };
             -1
         }
+        SetenvOutcome::Exit(code) => unsafe { _exit(code) },
     }
 }
 
@@ -465,182 +432,99 @@ pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
     }
     let _rpc_guard = RpcGuard;
     let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-    let mut core = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    match core.unsetenv_capped(name_bytes, MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES) {
-        Ok(()) => 0,
-        Err(err) => {
-            unsafe { set_errno(err.to_errno()) };
+    match RUNTIME.unsetenv(name_bytes, MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES) {
+        SetenvOutcome::Ok => 0,
+        SetenvOutcome::Errno(err) => {
+            unsafe { set_errno(err) };
             -1
         }
+        SetenvOutcome::Exit(code) => unsafe { _exit(code) },
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __blaze_environ_walked() {
-    // Fail closed UNCONDITIONALLY — including when called from static initializers before `main`
-    // (`PreExpand`) or from detached threads after `Expand` (`PostExpand`) — so whole-environment
-    // enumeration can never silently observe an ambient startup environment.
+    // Fail closed UNCONDITIONALLY — including when called before `Expand` (`PreExpand`) or from
+    // detached threads after `Expand` (`PostExpand`) — so whole-environment enumeration can never
+    // silently observe an ambient startup environment.
     unsafe { reset_process_environ() };
-    let mut core = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if core.phase == EnvPhase::InExpand {
-        core.finish_expand();
-        let _ = send_framed_bytes(
-            TAG_PANIC,
-            b"proc-macro enumerated whole environment (std::env::vars / vars_os), which is unsupported in confined Tier-2 expansions; read individual variables via std::env::var / var_os",
-        );
-        unsafe { _exit(0) };
-    }
-    unsafe { _exit(101) };
-}
-
-extern "C" fn dispatch_call(_env: *mut u8, buffer: Buffer) -> Buffer {
-    let mut bytes = unsafe { buffer.into_vec() };
     let _rpc_guard = {
         IN_RPC.with(|flag| flag.set(true));
         RpcGuard
     };
-    let core = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if core.phase != EnvPhase::InExpand {
-        unsafe { _exit(0) };
-    }
-    if send_framed_bytes(TAG_DISPATCH, &bytes).is_err() {
-        unsafe { _exit(0) };
-    }
-    let mut body = Vec::new();
-    match recv_frame(&mut body) {
-        Ok(true) => {}
-        Ok(false) => unsafe { _exit(0) },
-        Err(()) => unsafe { _exit(1) },
-    }
-    if body.as_slice() == [TAG_SHUTDOWN] {
-        unsafe { _exit(0) };
-    }
-    if body.first().copied() != Some(TAG_REPLY) {
-        unsafe { _exit(1) };
-    }
-    let Some(rep_len) = read_u32_le(&body, 1).and_then(|n| usize::try_from(n).ok()) else {
-        unsafe { _exit(1) };
+    let code = RUNTIME.environ_walked(&FdEnvWire);
+    unsafe { _exit(code) };
+}
+
+extern "C" fn dispatch_call(_env: *mut u8, buffer: Buffer) -> Buffer {
+    let bytes = unsafe { buffer.into_vec() };
+    let _rpc_guard = {
+        IN_RPC.with(|flag| flag.set(true));
+        RpcGuard
     };
-    if body.len() != 5usize.saturating_add(rep_len) {
-        unsafe { _exit(1) };
+    match RUNTIME.dispatch(&bytes, &FdEnvWire) {
+        Ok(reply) => Buffer::of(reply),
+        Err(code) => unsafe { _exit(code) },
     }
-    bytes.clear();
-    bytes.extend_from_slice(&body[5..]);
-    Buffer::of(bytes)
 }
 
 fn main() {
-    // Re-assert empty process `environ` (already cleared at priority 0 before user initializers
-    // by `BLAZE_PM_EARLY_ENVIRON_INIT`).
+    // Re-assert empty process `environ` (already cleared and initialized at priority 0 before
+    // user initializers by `BLAZE_PM_EARLY_ENVIRON_INIT`).
     unsafe { reset_process_environ() };
 
     panic::set_hook(Box::new(|info| {
         if !info.can_unwind() {
-            if let Ok(mut core) = STATE.try_lock() {
-                if core.phase == EnvPhase::InExpand {
-                    core.finish_expand();
-                    let _ = send_framed_bytes(
-                        TAG_PANIC,
-                        panic_payload_str(info.payload()).as_bytes(),
-                    );
-                }
-            }
+            RUNTIME.abort_panic_notify(panic_payload_str(info.payload()).as_bytes(), &FdEnvWire);
         }
     }));
 
-    let mut body = Vec::new();
-    // 1. Versioned BZPM v1 handshake.
-    match recv_frame(&mut body) {
-        Ok(true) => {}
-        Ok(false) => unsafe { _exit(0) },
-        Err(()) => unsafe { _exit(1) },
-    }
-    if body.len() != 9
-        || body[0] != TAG_HELLO
-        || body[1..5] != MAGIC
-        || read_u32_le(&body, 5) != Some(PROTO_VERSION)
-    {
-        unsafe { _exit(1) };
-    }
-    if send_hello_ack().is_err() {
-        unsafe { _exit(1) };
-    }
+    // Idempotent no-op when `BLAZE_PM_EARLY_ENVIRON_INIT` already completed the BZPM v1
+    // handshake, received `Expand`, entered the package directory, and entered `EnvPhase::InExpand`.
+    early_init_once();
 
+    let Some((idx, input)) = RUNTIME.take_pending_expand() else {
+        unsafe { _exit(1) };
+    };
     let decls_ptr = unsafe { __blaze_pm_decls() };
     let decls_len = unsafe { __blaze_pm_decls_len() };
-
-    // 2. Strict one-shot expansion: handle at most ONE `Expand` (or `Shutdown`/EOF), send
-    //    `Output` or `Panic`, and exit immediately via `_exit(0)` so mutable proc-macro static
-    //    state or detached threads can never leak across expansions.
-    match recv_frame(&mut body) {
-        Ok(true) => {}
-        Ok(false) => unsafe { _exit(0) },
-        Err(()) => unsafe { _exit(1) },
+    if idx >= decls_len || decls_ptr.is_null() {
+        let _rpc_guard = {
+            IN_RPC.with(|flag| flag.set(true));
+            RpcGuard
+        };
+        let code = RUNTIME.finish_expand_and_send(
+            TAG_PANIC,
+            b"proc-macro index out of bounds",
+            &FdEnvWire,
+        );
+        unsafe { _exit(code) };
     }
-    match body.first().copied() {
-        Some(TAG_SHUTDOWN) if body.len() == 1 => unsafe { _exit(0) },
-        Some(TAG_EXPAND) => {
-            let Some(index) = read_u32_le(&body, 1) else {
-                unsafe { _exit(1) };
-            };
-            let Some(kind) = body.get(5).copied() else {
-                unsafe { _exit(1) };
-            };
-            let Some(input_len) = read_u32_le(&body, 6).and_then(|n| usize::try_from(n).ok()) else {
-                unsafe { _exit(1) };
-            };
-            if kind > KIND_FN_LIKE || body.len() != 10usize.saturating_add(input_len) {
-                unsafe { _exit(1) };
-            }
-            let idx = match usize::try_from(index) {
-                Ok(i) => i,
-                Err(_) => {
-                    let _ = send_framed_bytes(TAG_PANIC, b"proc-macro index out of range");
-                    unsafe { _exit(0) };
-                }
-            };
-            if idx >= decls_len || decls_ptr.is_null() {
-                let _ = send_framed_bytes(TAG_PANIC, b"proc-macro index out of bounds");
-                unsafe { _exit(0) };
-            }
-            if let Err(msg) = enter_working_directory() {
-                let _ = send_framed_bytes(TAG_PANIC, msg.as_bytes());
-                unsafe { _exit(0) };
-            }
-            let client = unsafe { *decls_ptr.add(idx) };
-            let input = body[10..].to_vec();
-            let config = Config {
-                input: Buffer::of(input),
-                dispatch: Closure { call: dispatch_call, env: std::ptr::null_mut() },
-                force_show_panics: false,
-            };
-            {
-                let mut core = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                if core.begin_expand().is_err() {
-                    unsafe { _exit(1) };
-                }
-            }
-            let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                (client.run)(config).into_vec()
-            }));
-            // Acquiring `STATE` waits for any in-flight `getenv`/`setenv`/`unsetenv`/`dispatch_call`,
-            // latches `EnvPhase::PostExpand` permanently, and sends `Output`/`Panic` atomically
-            // before immediate `_exit(0)`.
-            let mut core = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            core.finish_expand();
-            let sent = match result {
-                Ok(out) => send_framed_bytes(TAG_OUTPUT, &out),
-                Err(payload) => {
-                    send_framed_bytes(TAG_PANIC, panic_payload_str(&*payload).as_bytes())
-                }
-            };
-            if sent.is_err() {
-                unsafe { _exit(1) };
-            }
-            unsafe { _exit(0) };
-        }
-        _ => unsafe { _exit(1) },
-    }
+    let client = unsafe { *decls_ptr.add(idx) };
+    let config = Config {
+        input: Buffer::of(input),
+        dispatch: Closure { call: dispatch_call, env: std::ptr::null_mut() },
+        force_show_panics: false,
+    };
+    let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+        (client.run)(config).into_vec()
+    }));
+    // Acquiring `RUNTIME` waits for any in-flight `getenv`/`setenv`/`unsetenv`/`dispatch_call`,
+    // latches `EnvPhase::PostExpand` permanently, and sends `Output`/`Panic` atomically before
+    // immediate `_exit(code)`.
+    let _rpc_guard = {
+        IN_RPC.with(|flag| flag.set(true));
+        RpcGuard
+    };
+    let code = match result {
+        Ok(out) => RUNTIME.finish_expand_and_send(TAG_OUTPUT, &out, &FdEnvWire),
+        Err(payload) => RUNTIME.finish_expand_and_send(
+            TAG_PANIC,
+            panic_payload_str(&*payload).as_bytes(),
+            &FdEnvWire,
+        ),
+    };
+    unsafe { _exit(code) };
 }
 "#
 );
@@ -711,17 +595,19 @@ mod tests {
             "const TAG_PANIC: u8 = 0x24;",
             "fn __blaze_pm_decls() -> *const Client;",
             "fn __blaze_pm_decls_len() -> usize;",
+            "fn chdir(path: *const c_char) -> c_int;",
             "fn _exit(status: c_int) -> !;",
             "#[unsafe(link_section = \".init_array.00000\")]",
             "static BLAZE_PM_EARLY_ENVIRON_INIT",
-            "fn enter_working_directory(",
+            "fn early_init_once()",
+            "fn enter_working_directory<",
+            "struct OneShotEnvRuntime<M>",
             "pub unsafe extern \"C\" fn getenv(",
             "pub unsafe extern \"C\" fn setenv(",
             "pub unsafe extern \"C\" fn unsetenv(",
             "pub unsafe extern \"C\" fn __blaze_environ_walked()",
-            "unsafe { set_errno(err.to_errno()) };",
-            "unsafe { _exit(101) };",
-            "unsafe { _exit(0) };",
+            "unsafe { set_errno(err) };",
+            "unsafe { _exit(code) }",
             "panic::catch_unwind(",
         ] {
             assert!(
@@ -742,6 +628,10 @@ mod tests {
             "NATIVE_PROC_MACRO_HARNESS must preserve raw non-UTF-8 Unix env/path bytes"
         );
         // Verify POSIX errno constants against std::io::ErrorKind on the host OS.
+        assert_eq!(
+            std::io::Error::from_raw_os_error(ERRNO_EINTR).kind(),
+            std::io::ErrorKind::Interrupted
+        );
         assert_eq!(
             std::io::Error::from_raw_os_error(ERRNO_EINVAL).kind(),
             std::io::ErrorKind::InvalidInput
@@ -1262,11 +1152,11 @@ pub fn make_item() {}
         core.begin_expand().expect("begin_expand once");
         assert_eq!(core.begin_expand(), Err(EnvError::NotInExpand), "cannot re-enter InExpand");
         assert_eq!(
-            core.setenv_capped(b"", b"V", true, 1024, 100, |_| None),
+            core.setenv_capped(b"", b"V", true, 1024, 100, |_| Ok(None)),
             Err(EnvError::InvalidName)
         );
         assert_eq!(
-            core.setenv_capped(b"A=B", b"V", true, 1024, 100, |_| None),
+            core.setenv_capped(b"A=B", b"V", true, 1024, 100, |_| Ok(None)),
             Err(EnvError::InvalidName)
         );
         assert_eq!(
@@ -1303,14 +1193,14 @@ pub fn make_item() {}
         for i in 0..3usize {
             let k = std::format!("KEY_{i}"); // 5 bytes each -> 15 key bytes + 2 arena = 17 bytes
             assert_eq!(
-                c_dedup.setenv_capped(k.as_bytes(), b"v", true, 20, 4, |_| None),
+                c_dedup.setenv_capped(k.as_bytes(), b"v", true, 20, 4, |_| Ok(None)),
                 Ok(())
             );
         }
         assert_eq!(c_dedup.total_entries(), 4);
         assert_eq!(c_dedup.total_bytes(), 17);
         assert_eq!(
-            c_dedup.setenv_capped(b"KEY_3", b"v", true, 20, 4, |_| None),
+            c_dedup.setenv_capped(b"KEY_3", b"v", true, 20, 4, |_| Ok(None)),
             Err(EnvError::OutOfMemory),
             "4th distinct key mapped to deduplicated value must fail before allocating"
         );
@@ -1323,7 +1213,7 @@ pub fn make_item() {}
         c_atomic.begin_expand().expect("begin");
         // Cap = 1 entry: a brand-new (key, value) pair needs 2 entries -> rejected atomically!
         assert_eq!(
-            c_atomic.setenv_capped(b"NEW_K", b"NEW_V", true, 1024, 1, |_| None),
+            c_atomic.setenv_capped(b"NEW_K", b"NEW_V", true, 1024, 1, |_| Ok(None)),
             Err(EnvError::OutOfMemory)
         );
         assert_eq!(c_atomic.total_entries(), 0, "failed setenv must not leak an orphaned arena slot");
@@ -1338,7 +1228,7 @@ pub fn make_item() {}
         let slot = c_raw
             .getenv_capped(raw_key, MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES, |k| {
                 assert_eq!(k, raw_key);
-                Some(host_val.to_vec())
+                Ok(Some(host_val.to_vec()))
             })
             .expect("raw getenv")
             .expect("slot");
@@ -1353,7 +1243,7 @@ pub fn make_item() {}
                 false,
                 MAX_ENV_ARENA_BYTES,
                 MAX_ENV_ARENA_ENTRIES,
-                |_| Some(host_val.to_vec()),
+                |_| Ok(Some(host_val.to_vec())),
             ),
             Ok(())
         );
@@ -1480,7 +1370,7 @@ pub fn make_item() {}
                     let before_rpc = host_rpc_count;
                     let res = core.getenv_capped(k, MAX_BYTES, MAX_ENTRIES, |_| {
                         host_rpc_count += 1;
-                        hv.map(|b| b.to_vec())
+                        Ok(hv.map(|b| b.to_vec()))
                     });
                     if (core.phase != EnvPhase::InExpand || finished) && host_rpc_count != before_rpc {
                         return Err(std::format!(
@@ -1509,7 +1399,7 @@ pub fn make_item() {}
                             overwrite,
                             MAX_BYTES,
                             MAX_ENTRIES,
-                            |_| None,
+                            |_| Ok(None),
                         );
                     }
                 } else {
@@ -1570,6 +1460,600 @@ pub fn make_item() {}
                 "planted control {plant:?} failed with unexpected error: {err}"
             );
         }
+    }
+
+    struct CheckEnvMutex(blaze_check::sync::Mutex<EnvCore>);
+
+    impl CheckEnvMutex {
+        fn new(core: EnvCore) -> Self {
+            Self(blaze_check::sync::Mutex::new(core))
+        }
+    }
+
+    impl EnvMutex for CheckEnvMutex {
+        fn with_lock<R>(&self, f: impl FnOnce(&mut EnvCore) -> R) -> R {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
+        }
+
+        fn try_with_lock<R>(&self, f: impl FnOnce(&mut EnvCore) -> R) -> Option<R> {
+            let mut guard = self.0.try_lock().ok()?;
+            Some(f(&mut guard))
+        }
+    }
+
+    struct MockWireInner {
+        incoming: std::collections::VecDeque<Vec<u8>>,
+        sent: Vec<(u8, Vec<u8>)>,
+        entered_dirs: Vec<Vec<u8>>,
+        fail_enter_dir: bool,
+        host_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        pending_reply: Option<Vec<u8>>,
+        terminal_sent: bool,
+    }
+
+    /// Simulated `CHILD_FD` wire for both sequential early-init tests and `blaze_check` DPOR
+    /// concurrency model checking. Detects concurrent unsynchronized wire I/O (torn/interleaved
+    /// frames), overlapping request/reply RPCs, and any request emitted after terminal
+    /// `Output`/`Panic`.
+    struct MockWire {
+        in_flight: blaze_check::sync::atomic::AtomicUsize,
+        yield_in_model: bool,
+        inner: std::sync::Mutex<MockWireInner>,
+    }
+
+    impl MockWire {
+        fn new(
+            incoming: Vec<Vec<u8>>,
+            host_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+            yield_in_model: bool,
+        ) -> Self {
+            Self {
+                in_flight: blaze_check::sync::atomic::AtomicUsize::new(0),
+                yield_in_model,
+                inner: std::sync::Mutex::new(MockWireInner {
+                    incoming: incoming.into_iter().collect(),
+                    sent: Vec::new(),
+                    entered_dirs: Vec::new(),
+                    fail_enter_dir: false,
+                    host_env,
+                    pending_reply: None,
+                    terminal_sent: false,
+                }),
+            }
+        }
+
+        fn enter_wire_op(&self) {
+            let prev = self
+                .in_flight
+                .fetch_add(1, blaze_check::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                prev, 0,
+                "concurrent unsynchronized CHILD_FD access: interleaved wire frames"
+            );
+            if self.yield_in_model {
+                blaze_check::thread::yield_now();
+            }
+        }
+
+        fn leave_wire_op(&self) {
+            let prev = self
+                .in_flight
+                .fetch_sub(1, blaze_check::sync::atomic::Ordering::SeqCst);
+            assert_eq!(prev, 1, "unbalanced wire op counter");
+        }
+    }
+
+    impl EnvWire for MockWire {
+        fn recv_frame(&self, out: &mut Vec<u8>) -> Result<bool, ()> {
+            self.enter_wire_op();
+            let res = {
+                let mut inner = self
+                    .inner
+                    .try_lock()
+                    .expect("concurrent unsynchronized CHILD_FD recv");
+                if let Some(reply) = inner.pending_reply.take() {
+                    out.clear();
+                    out.extend_from_slice(&reply);
+                    Ok(true)
+                } else if let Some(frame) = inner.incoming.pop_front() {
+                    out.clear();
+                    out.extend_from_slice(&frame);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            };
+            self.leave_wire_op();
+            res
+        }
+
+        fn send_framed_bytes(&self, tag: u8, payload: &[u8]) -> Result<(), ()> {
+            self.enter_wire_op();
+            {
+                let mut inner = self
+                    .inner
+                    .try_lock()
+                    .expect("concurrent unsynchronized CHILD_FD send");
+                assert!(
+                    inner.pending_reply.is_none(),
+                    "interleaved request tag 0x{tag:02x} on CHILD_FD while awaiting reply"
+                );
+                if inner.terminal_sent {
+                    panic!(
+                        "frame tag 0x{tag:02x} sent AFTER terminal Output/Panic on CHILD_FD"
+                    );
+                }
+                inner.sent.push((tag, payload.to_vec()));
+                match tag {
+                    TAG_OUTPUT | TAG_PANIC => {
+                        inner.terminal_sent = true;
+                    }
+                    TAG_ENV_VAR => {
+                        let found = inner
+                            .host_env
+                            .iter()
+                            .find(|(k, _)| k.as_slice() == payload)
+                            .and_then(|(_, v)| v.clone());
+                        let mut reply = Vec::new();
+                        reply.push(TAG_ENV_VAL);
+                        match found {
+                            None => reply.push(0),
+                            Some(val) => {
+                                reply.push(1);
+                                reply.extend_from_slice(
+                                    &u32::try_from(val.len()).expect("len").to_le_bytes(),
+                                );
+                                reply.extend_from_slice(&val);
+                            }
+                        }
+                        inner.pending_reply = Some(reply);
+                    }
+                    TAG_DISPATCH => {
+                        let mut reply = Vec::new();
+                        reply.push(TAG_REPLY);
+                        let rep = b"bridge_ok";
+                        reply.extend_from_slice(
+                            &u32::try_from(rep.len()).expect("len").to_le_bytes(),
+                        );
+                        reply.extend_from_slice(rep);
+                        inner.pending_reply = Some(reply);
+                    }
+                    _ => {}
+                }
+            }
+            self.leave_wire_op();
+            if self.yield_in_model {
+                blaze_check::thread::yield_now();
+            }
+            Ok(())
+        }
+
+        fn send_tag_only(&self, tag: u8) -> Result<(), ()> {
+            self.enter_wire_op();
+            {
+                let mut inner = self
+                    .inner
+                    .try_lock()
+                    .expect("concurrent unsynchronized CHILD_FD send_tag_only");
+                assert!(
+                    inner.pending_reply.is_none(),
+                    "interleaved tag 0x{tag:02x} while awaiting reply"
+                );
+                assert!(
+                    !inner.terminal_sent,
+                    "tag 0x{tag:02x} sent AFTER terminal Output/Panic"
+                );
+                inner.sent.push((tag, Vec::new()));
+            }
+            self.leave_wire_op();
+            Ok(())
+        }
+
+        fn send_hello_ack(&self) -> Result<(), ()> {
+            self.enter_wire_op();
+            {
+                let mut inner = self
+                    .inner
+                    .try_lock()
+                    .expect("concurrent unsynchronized CHILD_FD send_hello_ack");
+                inner.sent.push((TAG_HELLO_ACK, Vec::new()));
+            }
+            self.leave_wire_op();
+            Ok(())
+        }
+
+        fn enter_dir(&self, dir_bytes: &[u8]) -> Result<(), &'static str> {
+            let mut inner = self
+                .inner
+                .try_lock()
+                .expect("concurrent enter_dir");
+            if inner.fail_enter_dir {
+                return Err("failed to enter proc-macro working directory");
+            }
+            inner.entered_dirs.push(dir_bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    fn make_hello_frame() -> Vec<u8> {
+        let mut f = vec![TAG_HELLO];
+        f.extend_from_slice(&MAGIC);
+        f.extend_from_slice(&PROTO_VERSION.to_le_bytes());
+        f
+    }
+
+    fn make_expand_frame(index: u32, kind: u8, input: &[u8]) -> Vec<u8> {
+        let mut f = vec![TAG_EXPAND];
+        f.extend_from_slice(&index.to_le_bytes());
+        f.push(kind);
+        f.extend_from_slice(&u32::try_from(input.len()).expect("len").to_le_bytes());
+        f.extend_from_slice(input);
+        f
+    }
+
+    fn make_current_dir_val_frame(dir: &[u8]) -> Vec<u8> {
+        let mut f = vec![TAG_CURRENT_DIR_VAL];
+        f.extend_from_slice(&u32::try_from(dir.len()).expect("len").to_le_bytes());
+        f.extend_from_slice(dir);
+        f
+    }
+
+    /// Verifies that priority-0 `early_init_expansion` establishes the full expansion context
+    /// (`Hello`/`HelloAck`, `Expand`, package `CurrentDir`/`chdir`, `EnvPhase::InExpand`) BEFORE
+    /// user `.init_array` / `__mod_init_func` / C constructors execute — so user initializers
+    /// observe tracked host `getenv` values (recording `TAG_ENV_VAR` on the wire) and the package
+    /// working directory, `main()` is idempotent, and `Shutdown` / OOB / bad-dir exit before user
+    /// initializers ever run.
+    #[test]
+    fn early_init_provides_tracked_env_and_cwd_before_user_initializers() {
+        let wire = MockWire::new(
+            vec![
+                make_hello_frame(),
+                make_expand_frame(0, KIND_FN_LIKE, b"tok_in"),
+                make_current_dir_val_frame(b"/workspace/pkg_a"),
+            ],
+            vec![(b"CARGO_PKG_VERSION".to_vec(), Some(b"1.2.3".to_vec()))],
+            false,
+        );
+        let rt = OneShotEnvRuntime::new(CheckEnvMutex::new(EnvCore::new()));
+
+        // 1. Priority-0 `BLAZE_PM_EARLY_ENVIRON_INIT` runs BEFORE any user initializer.
+        assert_eq!(rt.early_init_expansion(&wire, 1, true), InitOutcome::Ready);
+
+        // 2. Simulated user static initializer runs BEFORE `main()` / `take_pending_expand()`:
+        //    - Working directory is ALREADY set to the host package directory.
+        //    - `getenv` sends a real tracked `TAG_ENV_VAR` RPC and returns the host value.
+        //    - `setenv` updates the expansion overlay visible later to `main()`.
+        assert_eq!(
+            wire.inner.lock().expect("lock").entered_dirs,
+            vec![b"/workspace/pkg_a".to_vec()]
+        );
+        let slot = match rt.getenv(
+            b"CARGO_PKG_VERSION",
+            MAX_ENV_ARENA_BYTES,
+            MAX_ENV_ARENA_ENTRIES,
+            &wire,
+        ) {
+            GetenvOutcome::Slot(s, ptr) => {
+                assert!(!ptr.is_null());
+                s
+            }
+            other => panic!("expected tracked host value in user initializer, got {other:?}"),
+        };
+        assert_eq!(rt.slot_bytes_owned(slot), Some(b"1.2.3\0".to_vec()));
+        assert_eq!(
+            rt.setenv(
+                b"INIT_CACHE",
+                b"warm",
+                true,
+                MAX_ENV_ARENA_BYTES,
+                MAX_ENV_ARENA_ENTRIES,
+                &wire,
+            ),
+            SetenvOutcome::Ok
+        );
+        {
+            let sent = &wire.inner.lock().expect("lock").sent;
+            assert_eq!(sent[0], (TAG_HELLO_ACK, Vec::new()));
+            assert_eq!(sent[1], (TAG_CURRENT_DIR, Vec::new()));
+            assert_eq!(sent[2], (TAG_ENV_VAR, b"CARGO_PKG_VERSION".to_vec()));
+        }
+
+        // 3. `main()` calls `early_init_expansion` idempotently, takes `pending_expand`, sees
+        //    overlay state written by the user initializer, dispatches, and finishes cleanly.
+        assert_eq!(
+            rt.early_init_expansion(&wire, 1, true),
+            InitOutcome::AlreadyInitialized
+        );
+        assert_eq!(rt.take_pending_expand(), Some((0, b"tok_in".to_vec())));
+        let init_slot = match rt.getenv(
+            b"INIT_CACHE",
+            MAX_ENV_ARENA_BYTES,
+            MAX_ENV_ARENA_ENTRIES,
+            &wire,
+        ) {
+            GetenvOutcome::Slot(s, _) => s,
+            other => panic!("expected INIT_CACHE from user initializer, got {other:?}"),
+        };
+        assert_eq!(rt.slot_bytes_owned(init_slot), Some(b"warm\0".to_vec()));
+        assert_eq!(rt.dispatch(b"req", &wire), Ok(b"bridge_ok".to_vec()));
+        assert_eq!(rt.finish_expand_and_send(TAG_OUTPUT, b"tok_out", &wire), 0);
+
+        // 4. `Shutdown` in priority-0 early init exits immediately (`Exit(0)`) before user inits!
+        let shut_wire = MockWire::new(
+            vec![make_hello_frame(), vec![TAG_SHUTDOWN]],
+            Vec::new(),
+            false,
+        );
+        let shut_rt = OneShotEnvRuntime::new(CheckEnvMutex::new(EnvCore::new()));
+        assert_eq!(
+            shut_rt.early_init_expansion(&shut_wire, 1, true),
+            InitOutcome::Exit(0)
+        );
+        assert_eq!(
+            shut_wire.inner.lock().expect("lock").sent,
+            vec![(TAG_HELLO_ACK, Vec::new())]
+        );
+
+        // 5. Out-of-bounds macro index or `chdir` failure in priority-0 init sends `TAG_PANIC`
+        //    and exits `Exit(0)` before user initializers run!
+        let oob_wire = MockWire::new(
+            vec![
+                make_hello_frame(),
+                make_expand_frame(9, KIND_FN_LIKE, b""),
+            ],
+            Vec::new(),
+            false,
+        );
+        let oob_rt = OneShotEnvRuntime::new(CheckEnvMutex::new(EnvCore::new()));
+        assert_eq!(
+            oob_rt.early_init_expansion(&oob_wire, 1, true),
+            InitOutcome::Exit(0)
+        );
+        assert_eq!(oob_wire.inner.lock().expect("lock").sent.last().map(|(t, _)| *t), Some(TAG_PANIC));
+
+        let bad_dir_wire = MockWire::new(
+            vec![
+                make_hello_frame(),
+                make_expand_frame(0, KIND_FN_LIKE, b""),
+                make_current_dir_val_frame(b"/nonexistent"),
+            ],
+            Vec::new(),
+            false,
+        );
+        bad_dir_wire.inner.lock().expect("lock").fail_enter_dir = true;
+        let bad_dir_rt = OneShotEnvRuntime::new(CheckEnvMutex::new(EnvCore::new()));
+        assert_eq!(
+            bad_dir_rt.early_init_expansion(&bad_dir_wire, 1, true),
+            InitOutcome::Exit(0)
+        );
+        assert_eq!(
+            bad_dir_wire.inner.lock().expect("lock").sent.last().map(|(t, _)| *t),
+            Some(TAG_PANIC)
+        );
+    }
+
+    /// Bounded-DPOR concurrency model check (`blaze_check`) interleaving the **EXACT production
+    /// `OneShotEnvRuntime<CheckEnvMutex>`** (with `blaze_check::sync::Mutex<EnvCore>` and
+    /// mid-frame/mid-RPC `blaze_check::thread::yield_now()` schedule points) across concurrent
+    /// main + detached worker threads, plus 3 planted-bug controls proving `blaze_check` catches:
+    /// 1. Sending `Output` outside the mutex before latching `PostExpand` (interleaved / post-`Output` frames).
+    /// 2. Forgetting to latch `PostExpand` under the mutex (post-`Output` `EnvVar`/`Dispatch` frames).
+    /// 3. Dropping the mutex during the `overwrite == false` host check in `setenv` (interleaved RPC + TOCTOU overwrite).
+    #[test]
+    fn blaze_check_interleaves_production_oneshot_mutex_and_catches_planted_defects() {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum ConcurrencyPlant {
+            None,
+            FinishSendOutsideLock,
+            FinishSkipPhaseLatch,
+            SetenvUnlockDuringHostCheck,
+        }
+
+        fn make_builder(max_preemptions: u8) -> blaze_check::Builder {
+            let mut b = blaze_check::Builder::new();
+            b.max_preemptions = Some(max_preemptions);
+            b.random = None;
+            b.replay = None;
+            b
+        }
+
+        // Scenario A: Main thread calling `finish_expand_and_send(TAG_OUTPUT)` racing with a
+        // detached proc-macro thread calling `getenv` + `dispatch` on the SAME production
+        // `OneShotEnvRuntime` and `CHILD_FD` wire!
+        let run_finish_race = |plant: ConcurrencyPlant| {
+            make_builder(3).check(move || {
+                let wire = blaze_check::sync::Arc::new(MockWire::new(
+                    vec![
+                        make_hello_frame(),
+                        make_expand_frame(0, KIND_FN_LIKE, b"in"),
+                        make_current_dir_val_frame(b"."),
+                    ],
+                    vec![(b"CARGO_PKG_VERSION".to_vec(), Some(b"0.1.0".to_vec()))],
+                    true,
+                ));
+                let rt = blaze_check::sync::Arc::new(OneShotEnvRuntime::new(CheckEnvMutex::new(
+                    EnvCore::new(),
+                )));
+                assert_eq!(rt.early_init_expansion(wire.as_ref(), 1, true), InitOutcome::Ready);
+
+                let rt_w = blaze_check::sync::Arc::clone(&rt);
+                let wire_w = blaze_check::sync::Arc::clone(&wire);
+                let worker = blaze_check::thread::spawn(move || {
+                    let slot = match rt_w.getenv(
+                        b"CARGO_PKG_VERSION",
+                        MAX_ENV_ARENA_BYTES,
+                        MAX_ENV_ARENA_ENTRIES,
+                        wire_w.as_ref(),
+                    ) {
+                        GetenvOutcome::Slot(s, ptr) => {
+                            assert!(!ptr.is_null());
+                            Some(s)
+                        }
+                        GetenvOutcome::None => None,
+                        GetenvOutcome::Exit(code) => panic!("unexpected getenv exit {code}"),
+                    };
+                    let _ = rt_w.dispatch(b"bridge_req", wire_w.as_ref());
+                    slot
+                });
+
+                let exit = match plant {
+                    ConcurrencyPlant::FinishSendOutsideLock => {
+                        rt.planted_finish_send_outside_lock(TAG_OUTPUT, b"out", wire.as_ref())
+                    }
+                    ConcurrencyPlant::FinishSkipPhaseLatch => {
+                        rt.planted_finish_skip_phase_latch(TAG_OUTPUT, b"out", wire.as_ref())
+                    }
+                    ConcurrencyPlant::None | ConcurrencyPlant::SetenvUnlockDuringHostCheck => {
+                        rt.finish_expand_and_send(TAG_OUTPUT, b"out", wire.as_ref())
+                    }
+                };
+                assert_eq!(exit, 0);
+
+                let worker_slot = worker.join().expect("worker join");
+                if let Some(slot) = worker_slot {
+                    // Arena slot must remain live & intact even after `finish_expand_and_send`!
+                    assert_eq!(rt.slot_bytes_owned(slot), Some(b"0.1.0\0".to_vec()));
+                }
+            });
+        };
+
+        // Scenario B: Two concurrent threads calling `setenv(b"RACE_KEY", ..., overwrite = false)`
+        // (host returns `None`) racing with each other AND with `finish_expand_and_send`!
+        let run_overwrite_race = |plant: ConcurrencyPlant| {
+            make_builder(2).check(move || {
+                let wire = blaze_check::sync::Arc::new(MockWire::new(
+                    vec![
+                        make_hello_frame(),
+                        make_expand_frame(0, KIND_FN_LIKE, b"in"),
+                        make_current_dir_val_frame(b"."),
+                    ],
+                    Vec::new(), // RACE_KEY absent on host
+                    true,
+                ));
+                let rt = blaze_check::sync::Arc::new(OneShotEnvRuntime::new(CheckEnvMutex::new(
+                    EnvCore::new(),
+                )));
+                assert_eq!(rt.early_init_expansion(wire.as_ref(), 1, true), InitOutcome::Ready);
+
+                let rt_a = blaze_check::sync::Arc::clone(&rt);
+                let wire_a = blaze_check::sync::Arc::clone(&wire);
+                let t_a = blaze_check::thread::spawn(move || {
+                    if plant == ConcurrencyPlant::SetenvUnlockDuringHostCheck {
+                        rt_a.planted_setenv_unlock_during_host_check(
+                            b"RACE_KEY",
+                            b"val_A",
+                            MAX_ENV_ARENA_BYTES,
+                            MAX_ENV_ARENA_ENTRIES,
+                            wire_a.as_ref(),
+                        )
+                    } else {
+                        rt_a.setenv(
+                            b"RACE_KEY",
+                            b"val_A",
+                            false,
+                            MAX_ENV_ARENA_BYTES,
+                            MAX_ENV_ARENA_ENTRIES,
+                            wire_a.as_ref(),
+                        )
+                    }
+                });
+
+                let rt_b = blaze_check::sync::Arc::clone(&rt);
+                let wire_b = blaze_check::sync::Arc::clone(&wire);
+                let t_b = blaze_check::thread::spawn(move || {
+                    if plant == ConcurrencyPlant::SetenvUnlockDuringHostCheck {
+                        rt_b.planted_setenv_unlock_during_host_check(
+                            b"RACE_KEY",
+                            b"val_B",
+                            MAX_ENV_ARENA_BYTES,
+                            MAX_ENV_ARENA_ENTRIES,
+                            wire_b.as_ref(),
+                        )
+                    } else {
+                        rt_b.setenv(
+                            b"RACE_KEY",
+                            b"val_B",
+                            false,
+                            MAX_ENV_ARENA_BYTES,
+                            MAX_ENV_ARENA_ENTRIES,
+                            wire_b.as_ref(),
+                        )
+                    }
+                });
+
+                let ra = t_a.join().expect("t_a join");
+                let rb = t_b.join().expect("t_b join");
+                assert_eq!(ra, SetenvOutcome::Ok);
+                assert_eq!(rb, SetenvOutcome::Ok);
+
+                // Under serialized `STATE`, ONLY ONE of the two `setenv(..., overwrite = false)`
+                // calls may query the host; the second MUST observe the first's overlay entry and
+                // NEVER send a second `TAG_ENV_VAR("RACE_KEY")` or overwrite it!
+                let env_rpcs = wire
+                    .inner
+                    .lock()
+                    .expect("lock")
+                    .sent
+                    .iter()
+                    .filter(|(tag, key)| *tag == TAG_ENV_VAR && key.as_slice() == b"RACE_KEY")
+                    .count();
+                assert_eq!(
+                    env_rpcs, 1,
+                    "overwrite=false TOCTOU race: both threads queried host ({env_rpcs} RPCs)"
+                );
+                assert_eq!(rt.finish_expand_and_send(TAG_OUTPUT, b"ok", wire.as_ref()), 0);
+            });
+        };
+
+        // 1. Production `OneShotEnvRuntime` passes EVERY explored interleaving in BOTH scenarios!
+        run_finish_race(ConcurrencyPlant::None);
+        run_overwrite_race(ConcurrencyPlant::None);
+
+        // 2. Planted-bug controls MUST be deterministically caught by `blaze_check`!
+        let err_outside = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_finish_race(ConcurrencyPlant::FinishSendOutsideLock);
+        }))
+        .expect_err("FinishSendOutsideLock planted bug MUST be caught by blaze_check");
+        let msg_outside = err_outside
+            .downcast_ref::<std::string::String>()
+            .map(std::string::String::as_str)
+            .unwrap_or("");
+        assert!(
+            msg_outside.contains("interleaved")
+                || msg_outside.contains("AFTER terminal Output/Panic")
+                || msg_outside.contains("unsynchronized"),
+            "unexpected FinishSendOutsideLock finding: {msg_outside}"
+        );
+
+        let err_latch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_finish_race(ConcurrencyPlant::FinishSkipPhaseLatch);
+        }))
+        .expect_err("FinishSkipPhaseLatch planted bug MUST be caught by blaze_check");
+        let msg_latch = err_latch
+            .downcast_ref::<std::string::String>()
+            .map(std::string::String::as_str)
+            .unwrap_or("");
+        assert!(
+            msg_latch.contains("AFTER terminal Output/Panic"),
+            "unexpected FinishSkipPhaseLatch finding: {msg_latch}"
+        );
+
+        let err_toctou = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_overwrite_race(ConcurrencyPlant::SetenvUnlockDuringHostCheck);
+        }))
+        .expect_err("SetenvUnlockDuringHostCheck planted bug MUST be caught by blaze_check");
+        let msg_toctou = err_toctou
+            .downcast_ref::<std::string::String>()
+            .map(std::string::String::as_str)
+            .unwrap_or("");
+        assert!(
+            msg_toctou.contains("TOCTOU")
+                || msg_toctou.contains("interleaved")
+                || msg_toctou.contains("unsynchronized"),
+            "unexpected SetenvUnlockDuringHostCheck finding: {msg_toctou}"
+        );
     }
 
     #[test]
