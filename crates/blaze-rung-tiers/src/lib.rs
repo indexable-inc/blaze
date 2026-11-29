@@ -7,3 +7,6 @@
 //! What the test proves, and how, is in the test file's documentation.
 
 #![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]

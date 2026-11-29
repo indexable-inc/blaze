@@ -455,9 +455,42 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         false
     }
 
+    /// Whether an unresolved source position facing `y` can be an unsizing to a `dyn`: `y` is
+    /// the object itself (`?V: Unsize<dyn U>`), or a pointer one step above it (`&dyn U`,
+    /// `*const dyn U`, an ADT with a `dyn U` argument such as `Box<dyn U>`: the `Pin<?P>` to
+    /// `Pin<Box<dyn U>>` case, `?P: CoerceUnsized<Box<dyn U>>`). Anything deeper is not: an
+    /// `Unsize` target is unsized, so `?T` facing a sized `Mutex<Option<Retained<ProtocolObject<
+    /// dyn U>>>>` can only be that type (rustc's `coerce_unsized` defers only `?V: Unsize<dyn ..>`
+    /// and otherwise falls to unification). Before this, `let b: Arc<Mutex<..dyn..>> =
+    /// Arc::default();` deferred `Arc<?T>: CoerceUnsized<..>`, never bound `?T`, and was E0283 on
+    /// `Arc<?T>: Default` (harness-native-render media/shader.rs).
+    fn faces_dyn(&mut self, y: Ty) -> bool {
+        let y = self.ty.shallow_resolve(y);
+        match self.view(y) {
+            TyView::Dynamic(_) => true,
+            TyView::Ref(_, p) | TyView::Ptr(_, p) => {
+                let p = self.ty.shallow_resolve(p);
+                matches!(self.view(p), TyView::Dynamic(_))
+            }
+            TyView::Adt(_, args) => {
+                let n = self.ty.list_len(args);
+                for i in 0..n {
+                    let arg = self.ty.list_get(args, i);
+                    let arg = self.ty.shallow_resolve(arg);
+                    if matches!(self.view(arg), TyView::Dynamic(_)) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `a` has an unresolved type variable, unnormalized alias, or opaque type at any
-    /// position where `b` is (or reaches) a trait object `dyn ..`, walking through matching ADTs,
-    /// references, and raw pointers (BFS bounded by `MAX_PAIRS`, rule 18).
+    /// position where `b` is a trait object `dyn ..` or a pointer one step above one
+    /// ([`Self::faces_dyn`]), walking through matching ADTs, references, and raw pointers (BFS
+    /// bounded by `MAX_PAIRS`, rule 18).
     ///
     /// Identical subtrees (`x == y`) are skipped in O(1) and visited `(x, y)` pairs are
     /// deduplicated so DAG-shared types never inflate the walk count. When `b` reaches no
@@ -492,7 +525,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     | TyView::Alias { .. },
                     _,
                 ) => {
-                    if self.ty_reaches_dyn(y) {
+                    if self.faces_dyn(y) {
                         return true;
                     }
                 }

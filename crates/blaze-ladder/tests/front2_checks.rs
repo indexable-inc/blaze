@@ -255,7 +255,7 @@ fn deref_and_try_through_front2() {
     };
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut buckets = None;
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let test_alloc = blaze_own::testing::heap().alloc();
     let mut failed = blaze_own::AVec::new_in(test_alloc);
     let mut report = blaze_own::AVec::new_in(test_alloc);

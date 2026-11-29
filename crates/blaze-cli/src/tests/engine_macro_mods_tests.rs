@@ -59,7 +59,21 @@ pub(super) fn refused(seed: u64, files: &[(&str, &str)]) -> std::string::String 
     let net = io.net();
     match engine_check::check(&cx, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, opts(&io, 2, true), &mut shown, &mut phases, &out, &err) {
         Ok(checked) => panic!("the check answered (status {}) where it must stop:\n{}", checked.status.0, stdout(&io)),
-        Err(error) => std::format!("{error}"),
+        Err(error) => {
+            let words = std::format!("{error}");
+            bstd::error::ignored(error, WordsReturned);
+            words
+        }
+    }
+}
+
+/// Why [`refused`] drops the check's error ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+struct WordsReturned;
+
+impl bstd::error::Why for WordsReturned {
+    fn id(self) -> &'static str {
+        "words-returned: the stopped check's error is returned to the test as its words, which the test asserts on"
     }
 }
 

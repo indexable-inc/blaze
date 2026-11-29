@@ -20,11 +20,15 @@
 //! Cost: a take or give is one compare-and-swap on the stack's head; carving is one
 //! `fetch_add`, plus a commit system call every quarter of what is committed.
 
-use std::{cell::Cell, ptr::NonNull, sync::OnceLock};
+use core::{cell::Cell, ptr::NonNull};
 
+// Each place's space and each segment of it is reserved once for the process (the chunks are
+// the allocator's own definition, below every allocator handed down): blaze-own's spinning
+// once-cell, as `sync::Once`.
 use crate::{
     MemError, Region, Tag,
     stack::{LinkTable, Links, Stack},
+    sync::{Once, once, once_value},
     sync::atomic::{AtomicU32, Ordering},
     tag,
 };
@@ -93,12 +97,14 @@ struct Segments<const N: usize = SEGMENTS> {
     /// The NUMA node each segment is reserved on, if any.
     node: Option<u32>,
     tag: Tag,
-    regions: [OnceLock<Result<Region, String>>; N],
+    /// Each segment once reserved. A refused reservation is not kept: that carve returns the
+    /// typed refusal, and the next carve there asks the kernel anew.
+    regions: [Once<Region>; N],
 }
 
 impl<const N: usize> Segments<N> {
     const fn new(per: u32, count: u32, node: Option<u32>, tag: Tag) -> Segments<N> {
-        Segments { per, count, node, tag, regions: [const { OnceLock::new() }; N] }
+        Segments { per, count, node, tag, regions: [const { once("blaze-mem chunks: a segment") }; N] }
     }
 
     fn split(&self, local: u32) -> (usize, usize) {
@@ -112,24 +118,17 @@ impl<const N: usize> Segments<N> {
         let Some(slot) = self.regions.get(segment) else {
             return Err(MemError::Exhausted { tag: self.tag, reserved: SPACE_BYTES, wanted: (local as usize + 1) * CHUNK });
         };
-        let made = slot.get_or_init(|| {
-            let region = match self.node {
-                None => Region::reserve_huge(bytes, self.tag),
-                Some(node) => Region::reserve_huge_on(bytes, node, self.tag),
-            };
-            region.map_err(|error| error.to_string()) // alloc: once, when a segment cannot be reserved
-        });
-        match made {
-            Ok(region) => Ok(region),
-            Err(message) => Err(MemError::Reserve { tag: self.tag, bytes, os: std::io::Error::other(message.as_str()) }),
-        }
+        once_value(slot.get_or_try_init(|| match self.node {
+            None => Region::reserve_huge(bytes, self.tag),
+            Some(node) => Region::reserve_huge_on(bytes, node, self.tag),
+        }))
     }
 
     /// Chunk `local`'s segment, reserved when it was carved.
     fn made(&self, local: u32) -> &Region {
         let (segment, _) = self.split(local);
-        match self.regions.get(segment).and_then(OnceLock::get) {
-            Some(Ok(region)) => region,
+        match self.regions.get(segment).and_then(|slot| slot.get()) {
+            Some(region) => region,
             _ => unreachable!("chunk {local} was carved before its segment was reserved"),
         }
     }
@@ -178,7 +177,9 @@ struct Space<const N: usize = SEGMENTS> {
     cold_count: AtomicU32,
 }
 
-static SPACES: [OnceLock<Result<Space, String>>; PLACES] = [const { OnceLock::new() }; PLACES];
+/// Each place's space once made. A refused one is not kept: that take returns the typed
+/// refusal, and the next take there asks the kernel anew.
+static SPACES: [Once<Space>; PLACES] = [const { once("blaze-mem chunks: a place's space") }; PLACES];
 
 thread_local! {
     /// Where the calling thread's chunks are carved: 0 unplaced, `n + 1` NUMA node `n`.
@@ -213,14 +214,14 @@ pub fn thread_node() -> Option<u32> {
 }
 
 fn space(place: usize) -> Result<&'static Space, MemError> {
-    let space = SPACES[place].get_or_init(|| {
+    once_value(SPACES[place].get_or_try_init(|| {
         let node = match place {
             0 => None,
             node => Some(node as u32 - 1),
         };
         // No address space yet: each segment is reserved when its first chunk is carved.
         let segments = Segments::new(SEGMENT_CHUNKS, COUNT, node, Tag::Chunks);
-        let made = LinkTable::new(COUNT, Tag::Chunks).map(|links| Space {
+        LinkTable::new(COUNT, Tag::Chunks).map(|links| Space {
             segments,
             links,
             carved: AtomicU32::new(0),
@@ -230,23 +231,14 @@ fn space(place: usize) -> Result<&'static Space, MemError> {
             most: WARM_MOST,
             cold: Stack::new(),
             cold_count: AtomicU32::new(0),
-        });
-        made.map_err(|error| error.to_string()) // alloc: once, when a space cannot be reserved
-    });
-    match space {
-        Ok(space) => Ok(space),
-        Err(message) => Err(MemError::Reserve {
-            tag: Tag::Chunks,
-            bytes: SPACE_BYTES,
-            os: std::io::Error::other(message.as_str()),
-        }),
-    }
+        })
+    }))
 }
 
 /// The space a chunk exists in: made before the chunk was carved.
 fn made(place: usize) -> &'static Space {
     match SPACES[place].get() {
-        Some(Ok(space)) => space,
+        Some(space) => space,
         _ => unreachable!("a chunk outlived its space"),
     }
 }
@@ -370,7 +362,7 @@ pub(crate) fn link(chunk: u32) -> &'static AtomicU32 {
 /// committed and come back zeroed. Returns how many it purged. For after a burst, never in
 /// the warm loop.
 pub fn trim() -> usize {
-    SPACES.iter().filter_map(|space| space.get()?.as_ref().ok()).map(|space| space.trim_to(0)).sum()
+    SPACES.iter().filter_map(|space| space.get()).map(|space| space.trim_to(0)).sum()
 }
 
 /// The chunks no owner holds, over every place, in bytes: `warm` ones keep their pages (resident,
@@ -385,7 +377,7 @@ pub struct Cached {
 
 /// [`Cached`] now: two loads a place made.
 pub fn cached() -> Cached {
-    SPACES.iter().filter_map(|space| space.get()?.as_ref().ok()).map(Space::cached).fold(
+    SPACES.iter().filter_map(|space| space.get()).map(Space::cached).fold(
         Cached::default(),
         |sum, it| Cached { warm: sum.warm + it.warm, cold: sum.cold + it.cold },
     )
@@ -393,7 +385,7 @@ pub fn cached() -> Cached {
 
 /// Bytes of chunks carved so far (held or cached), over every place.
 pub fn carved_bytes() -> usize {
-    SPACES.iter().filter_map(|space| space.get()?.as_ref().ok()).map(Space::carved_bytes).sum()
+    SPACES.iter().filter_map(|space| space.get()).map(Space::carved_bytes).sum()
 }
 
 /// Bytes of chunks carved so far on NUMA node `node`, or in the unplaced space with `None`.
@@ -403,7 +395,7 @@ pub fn carved_on(node: Option<u32>) -> usize {
         Some(node) if node < MAX_NODES => node as usize + 1,
         Some(_) => return 0,
     };
-    SPACES[place].get().and_then(|space| space.as_ref().ok()).map_or(0, Space::carved_bytes)
+    SPACES[place].get().map_or(0, Space::carved_bytes)
 }
 
 impl<const N: usize> Space<N> {

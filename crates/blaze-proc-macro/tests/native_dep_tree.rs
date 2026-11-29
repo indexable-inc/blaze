@@ -75,11 +75,6 @@ fn child() {
     println!("cargo::metadata=include={}", std::env::var("DEP_LZ4_INCLUDE").unwrap_or_default());
 }
 
-/// A digest's lowercase hex: a stored file's name in the file area.
-fn hex(digest: &[u8; 32]) -> std::string::String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn producer() -> DepProducer {
     DepProducer {
         tree: Tree::Mem { files: Arc::new(vec![("inc/b.h".to_owned(), b"int b;\n".to_vec())]), submodules: Arc::from([]), git: None },
@@ -173,7 +168,7 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
     // The file the script left is a stored file of the record: its bytes are in the file area
     // under its digest, read here (before the folder goes) as a reader of the record would.
     let file = match &ran {
-        Ok(ran) => ran.outputs.stored_file("lz4.h.seen").map(|stored| std::fs::read(format!("{files}/{}", hex(&stored.sha256))).expect("the stored file in the area")).unwrap_or_default(),
+        Ok(ran) => ran.outputs.stored_file("lz4.h.seen").map(|stored| std::fs::read(format!("{files}/{}", blaze_hex::Hex(&stored.sha256))).expect("the stored file in the area")).unwrap_or_default(),
         Err(_) => std::vec::Vec::new(),
     };
     _ = std::fs::remove_dir_all(&root);

@@ -48,6 +48,35 @@ impl fmt::Display for NotSorted {
 
 impl core::error::Error for NotSorted {}
 
+/// Where `key` is among `entries` (strictly increasing by key), or where it would go: the one
+/// search of [`SortedMap`] and the arena's `FrameSortedMap`.
+#[inline]
+pub(crate) fn search<K: Borrow<Q>, Q: Ord + ?Sized, V>(entries: &[(K, V)], key: &Q) -> Result<usize, usize> {
+    entries.binary_search_by(|(k, _)| k.borrow().cmp(key))
+}
+
+/// The indices of `entries` (strictly increasing by key) whose keys are in `range`: two
+/// searches. Empty, never inverted, for a range that ends before it starts.
+pub(crate) fn range_of<K: Borrow<Q>, Q: Ord + ?Sized, V, R: RangeBounds<Q>>(entries: &[(K, V)], range: R) -> core::ops::Range<usize> {
+    let start = match range.start_bound() {
+        Bound::Included(q) => entries.partition_point(|(k, _)| k.borrow() < q),
+        Bound::Excluded(q) => entries.partition_point(|(k, _)| k.borrow() <= q),
+        Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        Bound::Included(q) => entries.partition_point(|(k, _)| k.borrow() <= q),
+        Bound::Excluded(q) => entries.partition_point(|(k, _)| k.borrow() < q),
+        Bound::Unbounded => entries.len(),
+    };
+    start..end.max(start)
+}
+
+/// The first index of `entries` whose key is not greater than the one before it: what makes
+/// them not strictly increasing.
+pub(crate) fn first_unsorted<K: Ord, V>(entries: &[(K, V)]) -> Option<NotSorted> {
+    entries.windows(2).position(|pair| pair[0].0 >= pair[1].0).map(|at| NotSorted { at: at + 1 })
+}
+
 impl<K: Ord, V, A: Allocator> SortedMap<K, V, A> {
     pub const fn new_in(alloc: A) -> SortedMap<K, V, A> {
         SortedMap { entries: Vec::new_in(alloc) }
@@ -60,8 +89,8 @@ impl<K: Ord, V, A: Allocator> SortedMap<K, V, A> {
     /// Takes over `entries` already strictly increasing by key, checked in `O(n)`; else gives
     /// where they are not, and the entries are dropped.
     pub fn from_sorted(entries: Vec<(K, V), A>) -> Result<SortedMap<K, V, A>, NotSorted> {
-        if let Some(at) = entries.windows(2).position(|pair| pair[0].0 >= pair[1].0) {
-            return Err(NotSorted { at: at + 1 });
+        if let Some(unsorted) = first_unsorted(&entries) {
+            return Err(unsorted);
         }
         Ok(SortedMap { entries })
     }
@@ -82,7 +111,7 @@ impl<K: Ord, V, A: Allocator> SortedMap<K, V, A> {
     where
         K: Borrow<Q>,
     {
-        self.entries.binary_search_by(|(k, _)| k.borrow().cmp(key))
+        search(&self.entries, key)
     }
 
     pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
@@ -267,17 +296,7 @@ impl<K: Ord, V, A: Allocator> SortedMap<K, V, A> {
     where
         K: Borrow<Q>,
     {
-        let start = match range.start_bound() {
-            Bound::Included(q) => self.entries.partition_point(|(k, _)| k.borrow() < q),
-            Bound::Excluded(q) => self.entries.partition_point(|(k, _)| k.borrow() <= q),
-            Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(q) => self.entries.partition_point(|(k, _)| k.borrow() <= q),
-            Bound::Excluded(q) => self.entries.partition_point(|(k, _)| k.borrow() < q),
-            Bound::Unbounded => self.entries.len(),
-        };
-        Iter { entries: self.entries[start..end.max(start)].iter() }
+        Iter { entries: self.entries[range_of(&self.entries, range)].iter() }
     }
 
     /// The entries as one slice, in key order.
@@ -521,6 +540,14 @@ pub struct Iter<'a, K, V> {
     entries: slice::Iter<'a, (K, V)>,
 }
 
+impl<'a, K, V> Iter<'a, K, V> {
+    /// The walk of sorted `entries`: [`SortedMap`]'s and the arena's `FrameSortedMap`'s.
+    #[inline]
+    pub(crate) fn over(entries: &'a [(K, V)]) -> Iter<'a, K, V> {
+        Iter { entries: entries.iter() }
+    }
+}
+
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
 
@@ -545,6 +572,14 @@ impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
 /// the order.
 pub struct IterMut<'a, K, V> {
     entries: slice::IterMut<'a, (K, V)>,
+}
+
+impl<'a, K, V> IterMut<'a, K, V> {
+    /// The walk of sorted `entries`, values mutable: as [`Iter::over`].
+    #[inline]
+    pub(crate) fn over(entries: &'a mut [(K, V)]) -> IterMut<'a, K, V> {
+        IterMut { entries: entries.iter_mut() }
+    }
 }
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {

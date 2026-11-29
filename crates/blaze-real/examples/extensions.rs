@@ -13,7 +13,7 @@
 //!   - expansion: blaze-real's macro census, which says whether an attribute or call is one a
 //!     macro must answer (a `blaze::` attribute is, unless the driver lists `blaze` as a tool);
 //!   - bodies: blaze-lower's `lower_body` and `to_typeck`, every fn, const and static body;
-//!   - names, check and build: blaze-ladder's `refusals` (its front stands in for blaze-scope;
+//!   - names, check and build: blaze-ladder's `run::build_new` (blaze-scope's names, front2,
 //!     then blaze-typeck's checker, blaze-build and blaze-emit, every stage before placing).
 //!
 //!   A fixture whose header says `expect: refuse` holds a violation of the feature's rule: when
@@ -201,8 +201,10 @@ fn probe(name: &str, fixture: &str) {
     // Names, check, build (the ladder).
     let files = [SourceFile { path: "src/main.rs", text: &text }];
     // `blaze run`'s setting: the dev profile's overflow checks (D101).
-    let refusals = blaze_ladder::run::refusals(&files, "src/main.rs", blaze_ladder::run::OverflowChecks::On, alloc);
-    match refusals.first() {
+    let new = blaze_ladder::run::NewFront { package: "extensions", edition: "2024", shelf: None, overflow: blaze_ladder::run::OverflowChecks::On };
+    // The first refusal of the first stage that stopped the build, as `blaze run` reports it.
+    let first = blaze_ladder::run::build_new(&files, "src/main.rs", new, alloc).err().and_then(|error| error.refusals().into_iter().next());
+    match first {
         Some(r) => {
             let at = (r.place + r.start) as usize;
             println!("  REFUSED at names/check/build (ladder, {:?}): {:?}  [{}]", r.rule, &*r.message, line_text(&text, at));

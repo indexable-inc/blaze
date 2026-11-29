@@ -91,7 +91,12 @@ fn pin_report(pin: &Pin, json: &str, prefix: Option<&std::ffi::OsStr>, found: &s
         true => say("fact.found", &format!("`{PIN_PREFIX}` is not set")),
         false => say("fact.found", found),
     }
-    say("fix", "nix develop");
+    say(
+        "fix",
+        &format!(
+            "python3 .github/scripts/llvm.py '{{\"command\": \"fetch\", \"target\": \"<triple>\", \"dir\": \"<dir>\"}}', then set `{PIN_PREFIX}` to <dir>"
+        ),
+    );
     let target = std::env::var("TARGET").unwrap_or_default();
     match pin_sha256(json, &target) {
         Ok(Some(_)) => {

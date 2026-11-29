@@ -14,19 +14,17 @@
 //!   same bytes. The module name tells the two apart, so a 32-bit guest can never be linked
 //!   against the 64-bit calls by accident, or the other way.
 //! - **Policy.** What a call does (which files it may read, whether a write reaches a file or
-//!   is dropped, what the clock says) is the [`System`]'s: the macro sandbox's in
-//!   `blaze-macro-eval` (`wasm/wasi.rs`), the seed runner's in `blaze-seed-run`. This crate
+//!   is dropped, what the clock says) is the [`System`]'s: the macro sandbox's and the build
+//!   script sandbox's in blaze-proc-macro (`sandbox.rs`, `script_sandbox.rs`). This crate
 //!   decodes the guest's arguments, checks every address against the guest's memory, calls the
 //!   system, and writes its answer back. A guest address outside its memory stops the guest
 //!   with a [`Stop`] naming it, never a host fault.
 //! - **Store.** The embedder's store data implements [`Embed`]: it hands the guest's memory and
 //!   its system to each call, and keeps the [`Stop`] a call ended with.
-//! - **Two ABIs.** [`link`] defines [`FUNCTIONS`], the WASI p1 calls every guest may import:
+//! - **The calls.** [`link`] defines [`FUNCTIONS`], the WASI p1 calls every guest may import:
 //!   the reads, stdio, clocks and exits a sandboxed macro or build script is served, nothing
-//!   that writes the file system. The seed's own calls ([`seed`], module `blaze_seed`: files
-//!   written, memory decommitted) are blaze's ABI, not WASI's, linked only by an embedder whose
-//!   store implements [`seed::EmbedSeed`]: the seed runner. The macro host does not, so it
-//!   cannot link them, and its import check refuses their module.
+//!   that writes the file system. The `blaze_seed` ABI's names are in [`seed`]; its one embedder
+//!   is the proc-macro host (blaze-proc-macro `host.rs`), which defines the calls itself.
 //! - **Descriptors.** Every embedder preopens one directory, `/` ([`ROOT`]), at [`ROOT_FD`];
 //!   0, 1 and 2 are stdio.
 //!
@@ -34,16 +32,16 @@
 //! address checks and encoding, pure functions over the guest's memory and a [`System`] handed
 //! in, refusing with a typed [`Fault`]. The rest is the driver, Wasmtime's side, holding nothing
 //! but handles and straight-line calls: `calls` (each call defined in a `Linker`, its arguments
-//! handed to the core) and [`seed`] (the seed's calls and its fibers on Wasmtime's).
+//! handed to the core).
 
 #![cfg_attr(not(test), no_std)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::sans_io_core)]
 
-
+// `Stop`'s words, the one allocation left: see its doc.
 extern crate alloc;
-use alloc::{string::String, string::ToString, vec::Vec};
+use alloc::{string::String, string::ToString};
 mod calls;
 mod layout;
 pub mod seed;
@@ -351,8 +349,9 @@ pub trait System {
     /// Opens `path`, the bytes the guest named, from the directory `at`: the new descriptor.
     fn open(&mut self, at: u32, path: &[u8], how: Open) -> Answer<u32>;
     fn path_stat(&mut self, at: u32, path: &[u8], follow: bool) -> Answer<Filestat>;
-    /// The target of the link `path` from `at` names.
-    fn readlink(&mut self, at: u32, path: &[u8]) -> Answer<Vec<u8>>;
+    /// The target of the link `path` from `at` names, held by the system (the call copies it
+    /// into the guest's buffer, cut to its length).
+    fn readlink(&mut self, at: u32, path: &[u8]) -> Answer<&[u8]>;
     /// Entry `cookie` of the directory `fd` opened, or `None` past its last.
     fn dir_entry(&mut self, fd: u32, cookie: u64) -> Answer<Option<Dirent<'_>>>;
     /// `poll_oneoff`, which `thread::sleep` makes: no system blaze runs a guest under serves a

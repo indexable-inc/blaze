@@ -55,10 +55,28 @@ clones selftest | 120 | - | "$BLAZE_SCRIPTS/clones" selftest
 clones | 300 | base | "$BLAZE_SCRIPTS/clones" '{"command": "check"}'
 casts selftest | 120 | - | "$BLAZE_SCRIPTS/casts" selftest
 casts | 300 | base | "$BLAZE_SCRIPTS/casts" '{"command": "check"}'
+fmt selftest | 120 | - | "$BLAZE_SCRIPTS/fmts" selftest
+fmt | 300 | base | "$BLAZE_SCRIPTS/fmts" '{"command": "check"}'
 recursion selftest | 120 | - | "$BLAZE_SCRIPTS/recursion" selftest
 recursion | 300 | base | "$BLAZE_SCRIPTS/recursion" '{"command": "check"}'
+# Errors dropped where nothing says so, per crate (errors-must-be-handled.md): blaze-lint's discarded-error.
+discarded selftest | 120 | - | "$BLAZE_SCRIPTS/discarded" selftest
+discarded | 300 | base | "$BLAZE_SCRIPTS/discarded" '{"command": "check"}'
+# Identity decided by spelling, per crate and lint (identity-not-spelling.md): path-by-spelling,
+# host-target-fact, capability-shadowed, core-assert-eq.
+spelling selftest | 120 | - | "$BLAZE_SCRIPTS/spelling" selftest
+spelling | 300 | base | "$BLAZE_SCRIPTS/spelling" '{"command": "check"}'
+# One concept, one home (rules 24, 30): crates nothing uses, unfinished replacements, each concept's home.
+homes selftest | 120 | - | "$BLAZE_SCRIPTS/homes" selftest
+orphans | 300 | - | "$BLAZE_SCRIPTS/homes" '{"command": "orphans-check"}'
+switches | 120 | base | "$BLAZE_SCRIPTS/homes" '{"command": "switches-check"}'
+homes | 120 | - | "$BLAZE_SCRIPTS/homes" '{"command": "homes-check"}'
 dups selftest | 120 | - | "$BLAZE_SCRIPTS/dups" selftest
 layouts selftest | 120 | - | "$BLAZE_SCRIPTS/layouts" selftest
 layouts | 300 | base | "$BLAZE_SCRIPTS/layouts" '{"command": "check"}'
+# harness-native-render's checked-in MSL and binding tables (shaders/gen/) name the SHA-256 of the .slang they came from;
+# CI has no slangc, so this holds the digests (`{"command": "check", "slangc": ..}` regenerates where one is).
+shaders selftest | 120 | - | "$BLAZE_SCRIPTS/shaders" selftest
+shaders stale | 120 | - | "$BLAZE_SCRIPTS/shaders" '{"command": "stale"}'
 # The runner's own selftest.
 gate selftest | 120 | - | "$BLAZE_SCRIPTS/gate" selftest

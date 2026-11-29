@@ -16,7 +16,7 @@ mod ty;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::collections::HashMap;
 
 use syntax::view::{self as ra, AstNode, HasGenericArgs as _, HasName as _, HasTypeBounds as _};
@@ -464,7 +464,7 @@ impl<'a> Lower<'a> {
             innermost = q;
         }
         // A qualifier is a child of the path it qualifies, so its parent is the next segment out.
-        let chain = std::iter::successors(Some(innermost), |p| {
+        let chain = core::iter::successors(Some(innermost), |p| {
             if *p == path {
                 None
             } else {

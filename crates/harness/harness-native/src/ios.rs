@@ -25,7 +25,7 @@ use objc2_ui_kit::{
     UIApplication, UIApplicationDelegate, UIEvent, UIKeyInput, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
     UISceneSession, UITextInputTraits, UITouch, UIView, UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
 };
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::sync::Arc;
 
 /// How far a finger moves (points) before its touch is a scroll, not a tap.
@@ -52,6 +52,8 @@ struct State {
 }
 
 thread_local! {
+    /// `main`'s grants from [`run`] until the scene's start takes them.
+    static LAUNCH: RefCell<Option<crate::Grants>> = const { RefCell::new(None) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
@@ -269,7 +271,7 @@ define_class!(
         fn will_connect(&self, scene: &UIScene, _session: &UISceneSession, _options: &UISceneConnectionOptions) {
             let mtm = self.mtm();
             // SAFETY: the app's scenes are window scenes (Info.plist's manifest names no other role).
-            let scene: &UIWindowScene = unsafe { &*std::ptr::from_ref(scene).cast() };
+            let scene: &UIWindowScene = unsafe { &*core::ptr::from_ref(scene).cast() };
             if let Err(e) = start(mtm, scene) {
                 eprintln!("harness-native: {e}");
                 std::process::exit(1);
@@ -298,7 +300,11 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
     let bounds = window.bounds();
     // SAFETY: UIView's designated initialiser, on a fresh allocation of its subclass.
     let view: Retained<HarnessView> = unsafe { msg_send![HarnessView::alloc(mtm), initWithFrame: bounds] };
-    let renderer = Renderer::new(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?);
+    let alloc = LAUNCH
+        .with(|l| l.borrow().as_ref().map(|g| g.alloc))
+        .ok_or_else(|| "harness-native: the scene connected without main's grants (ios::run hands them over)".to_owned())?;
+    let renderer = Renderer::compiled(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, alloc)
+        .map_err(|e| format!("{}", blaze_text::Shown(&e)))?;
     // SAFETY: the view's layer is a CAMetalLayer (`layerClass`).
     let layer: Retained<CAMetalLayer> = unsafe { Retained::cast_unchecked(view.layer()) };
     layer.setDevice(Some(&**renderer.device()));
@@ -321,7 +327,10 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
             with(|st| st.app.poke());
         });
     });
-    let mut app = App::new(wake)?;
+    let grants = LAUNCH
+        .with(|l| l.borrow_mut().take())
+        .ok_or_else(|| "harness-native: the scene connected without main's grants (ios::run hands them over)".to_owned())?;
+    let mut app = App::new(wake, grants)?;
     app.set_gpu_clock(renderer.gpu_clock());
     app.set_media(renderer.media());
     // A phone has no room for the tree beside the chat: it starts folded.
@@ -345,9 +354,12 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
     Ok(())
 }
 
-/// Run the app: UIKit's main loop, which makes the scene's delegate (Info.plist names it) and with it the window.
-pub fn run() -> ! {
+/// Run the app on `grants`: UIKit's main loop, which makes the scene's delegate (Info.plist names it) and with it the
+/// window. UIKit makes the delegates by class name, with no way to hand them a value, so the grants wait in the
+/// main thread's `LAUNCH` cell until the scene takes them (a driver's capture, as `STATE` is).
+pub fn run(grants: crate::Grants) -> ! {
     let mtm = MainThreadMarker::new().expect("harness-native runs on the main thread");
+    LAUNCH.with(|l| *l.borrow_mut() = Some(grants));
     // The classes UIKit makes by name exist before it asks for them.
     let _ = (SceneDelegate::class(), HarnessView::class());
     let delegate = NSString::from_str(AppDelegate::class().name().to_str().unwrap_or("HarnessAppDelegate"));

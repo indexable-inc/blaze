@@ -153,7 +153,7 @@ impl Narrows for KeysCase {
     fn whole(io: &Io, _: &Cx) -> Result<Keys, String> {
         scripted(io, |host| {
             for name in three(|raw| KeyName::new(raw).expect("a test's key name")) {
-                host.keys.push(SimKey { name, material: vec![7; 4], hardware: false });
+                host.keys.push(SimKey { name, material: &[7; 4], hardware: false });
             }
         })?;
         io.need_keys().map_err(|e| format!("harness: {e}"))
@@ -169,7 +169,7 @@ impl Narrows for KeysCase {
 
     fn reaches(cap: &Keys, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
         let key = &three(|raw| KeyName::new(raw).expect("a test's key name"))[thing];
-        reached(cap.fetch(cx, key), |error| &error.kind)
+        reached(cap.fetch(cx, key, cx.bytes()), |error| &error.kind)
     }
 }
 

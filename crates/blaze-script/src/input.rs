@@ -26,9 +26,12 @@
 
 use std::io::Read;
 
-use serde_json::{Map, Value};
-
-use crate::{os_error, pyjson::dumps, pypath::pure_path};
+use crate::{
+    json::{self, Map, Value},
+    os_error,
+    pyjson::dumps,
+    pypath::pure_path,
+};
 
 /// What is wrong with the input, naming the field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +62,8 @@ pub fn read(text: &str) -> Result<Value, InputError> {
     } else {
         text
     };
-    serde_json::from_str(text).map_err(|e| InputError(format!("the input is not JSON: {e}")))
+    // Strict (blaze-json): a key given twice is refused (`json::parse`).
+    json::parse(text).map_err(|e| InputError(format!("the input is not JSON: {e}")))
 }
 
 /// `T` read from the JSON `text` (inline, a path, or `-`); ends the script naming what is wrong.
@@ -72,13 +76,12 @@ pub fn parse<T: Input>(text: &str, script: &str) -> T {
 
 /// `T` from `value`, the object at `where_` (empty for the input itself).
 pub fn of<T: Input>(value: &Value, where_: &str) -> Result<T, InputError> {
-    let Value::Object(given) = value else {
+    let Value::Map(given) = value else {
         let what = if where_.is_empty() { "the input" } else { where_ };
         return Err(InputError(format!("{what} is a JSON object, not {}", dumps(value))));
     };
     let prefix = if where_.is_empty() { String::new() } else { format!("{where_}.") };
-    let mut unknown: Vec<&str> =
-        given.keys().map(String::as_str).filter(|key| !T::FIELDS.contains(key)).collect();
+    let mut unknown: Vec<&str> = given.iter().map(|(key, _)| key).filter(|key| !T::FIELDS.contains(key)).collect();
     if !unknown.is_empty() {
         unknown.sort_unstable();
         let names: Vec<String> = unknown.iter().map(|it| format!("{prefix}{it}")).collect();
@@ -95,7 +98,7 @@ pub fn of<T: Input>(value: &Value, where_: &str) -> Result<T, InputError> {
 
 /// The fields of one JSON object, read by name.
 pub struct Fields<'a> {
-    given: &'a Map<String, Value>,
+    given: &'a Map,
     prefix: String,
 }
 
@@ -122,16 +125,16 @@ impl Fields<'_> {
     pub fn str(&self, name: &str, default: Option<&str>) -> Result<String, InputError> {
         match self.get(name) {
             None => self.required(name, default.map(str::to_owned)),
-            Some(Value::String(it)) => Ok(it.clone()),
+            Some(Value::Text(it)) => Ok(it.as_str().to_owned()),
             Some(other) => Err(self.not_a(name, "str", other)),
         }
     }
 
-    /// An `int` field. A bool is not an int, and neither is `1.0`.
+    /// An `int` field. A bool is not an int, and neither is `1.0`; one past `i64` is refused.
     pub fn int(&self, name: &str, default: Option<i64>) -> Result<i64, InputError> {
         match self.get(name) {
             None => self.required(name, default),
-            Some(Value::Number(n)) if n.is_i64() => Ok(n.as_i64().unwrap_or(0)),
+            Some(Value::Int(n)) if n.as_i64().is_some() => Ok(n.as_i64().unwrap_or(0)),
             Some(other) => Err(self.not_a(name, "int", other)),
         }
     }
@@ -140,7 +143,7 @@ impl Fields<'_> {
     pub fn float(&self, name: &str, default: Option<f64>) -> Result<f64, InputError> {
         match self.get(name) {
             None => self.required(name, default),
-            Some(Value::Number(n)) if n.is_f64() => Ok(n.as_f64().unwrap_or(0.0)),
+            Some(Value::Float(f)) => Ok(*f),
             Some(other) => Err(self.not_a(name, "float", other)),
         }
     }
@@ -158,13 +161,13 @@ impl Fields<'_> {
     pub fn one_of(&self, name: &str, allowed: &[&str], default: Option<&str>) -> Result<String, InputError> {
         match self.get(name) {
             None => self.required(name, default.map(str::to_owned)),
-            Some(Value::String(it)) if allowed.contains(&it.as_str()) => Ok(it.clone()),
+            Some(Value::Text(it)) if allowed.contains(&it.as_str()) => Ok(it.as_str().to_owned()),
             Some(other) => Err(self.not_one_of(name, allowed, other)),
         }
     }
 
     fn not_one_of(&self, name: &str, allowed: &[&str], value: &Value) -> InputError {
-        let listed: Vec<String> = allowed.iter().map(|it| dumps(&Value::String((*it).to_owned()))).collect();
+        let listed: Vec<String> = allowed.iter().map(|it| dumps(&json::text(it))).collect();
         InputError(format!("{} is one of {}, not {}", self.at(name), listed.join(", "), dumps(value)))
     }
 
@@ -172,7 +175,7 @@ impl Fields<'_> {
     pub fn one_of_or_null(&self, name: &str, allowed: &[&str]) -> Result<Option<String>, InputError> {
         match self.get(name) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::String(it)) if allowed.contains(&it.as_str()) => Ok(Some(it.clone())),
+            Some(Value::Text(it)) if allowed.contains(&it.as_str()) => Ok(Some(it.as_str().to_owned())),
             Some(other) => Err(InputError(format!(
                 "{} or {} is null, not {}",
                 self.not_one_of(name, allowed, other).0,
@@ -186,7 +189,7 @@ impl Fields<'_> {
     pub fn str_or_null(&self, name: &str) -> Result<Option<String>, InputError> {
         match self.get(name) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::String(it)) => Ok(Some(it.clone())),
+            Some(Value::Text(it)) => Ok(Some(it.as_str().to_owned())),
             Some(other) => Err(InputError(format!(
                 "{} or {} is null, not {}",
                 self.not_a(name, "str", other).0,
@@ -199,12 +202,12 @@ impl Fields<'_> {
     /// A `tuple[str, ...]` field, empty when it was not given.
     pub fn strs(&self, name: &str) -> Result<Vec<String>, InputError> {
         let Some(value) = self.get(name) else { return Ok(Vec::new()) };
-        let Value::Array(items) = value else { return Err(self.not_a(name, "list", value)) };
+        let Value::List(items) = value else { return Err(self.not_a(name, "list", value)) };
         items
             .iter()
             .enumerate()
             .map(|(i, item)| match item {
-                Value::String(it) => Ok(it.clone()),
+                Value::Text(it) => Ok(it.as_str().to_owned()),
                 other => Err(InputError(format!("{}[{i}] is a str, not {}", self.at(name), dumps(other)))),
             })
             .collect()
@@ -221,12 +224,12 @@ impl Fields<'_> {
     /// A `tuple[Literal[...], ...]` field of strings, `default` when it was not given.
     pub fn ones_of(&self, name: &str, allowed: &[&str], default: &[&str]) -> Result<Vec<String>, InputError> {
         let Some(value) = self.get(name) else { return Ok(default.iter().map(|it| (*it).to_owned()).collect()) };
-        let Value::Array(items) = value else { return Err(self.not_a(name, "list", value)) };
+        let Value::List(items) = value else { return Err(self.not_a(name, "list", value)) };
         items
             .iter()
             .enumerate()
             .map(|(i, item)| match item {
-                Value::String(it) if allowed.contains(&it.as_str()) => Ok(it.clone()),
+                Value::Text(it) if allowed.contains(&it.as_str()) => Ok(it.as_str().to_owned()),
                 other => Err(self.not_one_of(&format!("{name}[{i}]"), allowed, other)),
             })
             .collect()
@@ -238,7 +241,7 @@ impl Fields<'_> {
         let Some(value) = self.get(name) else {
             return if required { self.required(name, None) } else { Ok(Vec::new()) };
         };
-        let Value::Array(items) = value else { return Err(self.not_a(name, "list", value)) };
+        let Value::List(items) = value else { return Err(self.not_a(name, "list", value)) };
         items.iter().enumerate().map(|(i, item)| of::<T>(item, &format!("{}[{i}]", self.at(name)))).collect()
     }
 
@@ -274,9 +277,8 @@ impl Fields<'_> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+    use crate::json;
 
     #[derive(Debug, PartialEq)]
     struct Inner {
@@ -352,5 +354,17 @@ mod tests {
             r#"no field engine.x (the fields are blaze) or engine is null, not {"x": 1}"#
         );
         assert_eq!(refused(&json!({"suite": "uv", "only": 3})), "only is a str, not 3 or only is null, not 3");
+        assert_eq!(
+            refused(&json!({"suite": "uv", "timeout_minutes": 9_223_372_036_854_775_808u64})),
+            "timeout_minutes is a int, not 9223372036854775808"
+        );
+    }
+
+    #[test]
+    fn a_text_is_read_strictly() {
+        assert_eq!(of::<Run>(&read(r#"{"suite": "uv"}"#).unwrap(), "").unwrap().suite, "uv");
+        let twice = read(r#"{"suite": "uv", "suite": "pip"}"#).unwrap_err().0;
+        assert!(twice.starts_with("the input is not JSON: a key the object already has at line 1 column "), "{twice}");
+        assert!(read("{\"suite\": \"uv\",}").is_err());
     }
 }

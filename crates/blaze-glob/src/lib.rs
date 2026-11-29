@@ -1,3 +1,7 @@
+//! Two dialects, the one home of each (`tools/homes.txt`): this module's, for cargo's
+//! `workspace.members`, and [`path`]'s, for gitignore and a package's declared file patterns,
+//! where no wildcard crosses a `/` and `**` is whole segments.
+//!
 //! Unix shell patterns as cargo reads `workspace.members`: glob 0.3's syntax, its matches and
 //! its errors under its default options (case-sensitive, `*` and `?` match a `/`, a leading `.`
 //! is matched by a wildcard), and [`glob`], the walk that expands one over a [`Tree`] in glob's
@@ -27,6 +31,9 @@ extern crate std;
 
 #[cfg(test)]
 mod tests;
+
+pub mod path;
+pub use path::{PathPattern, PathPatternError};
 
 use core::alloc::Allocator;
 use core::fmt;

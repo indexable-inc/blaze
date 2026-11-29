@@ -60,18 +60,17 @@
 //! committed. In a debug build (every test) a root dropped with a block still live panics naming
 //! the count: a leak is a test's failure.
 
+use core::alloc::{AllocError, Allocator, Layout};
 use core::{
-    alloc::{AllocError, Allocator, Layout},
     cell::Cell,
     fmt, hint,
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicUsize, Ordering},
 };
-use std::io;
-
+use blaze_own::alloc_ref::{Describe, Full, Who};
 use blaze_own::{Alloc, Headed, Header, SharedAlloc};
 
-use crate::{MemError, Region, Tag};
+use crate::{MemError, OsError, Region, Tag};
 
 /// The smallest block, and the unit of the small classes.
 pub const GRAIN: usize = 16;
@@ -145,7 +144,7 @@ pub const fn class_of(size: usize) -> Option<usize> {
     Some(SMALL_CLASSES + STEPS * (shift - SMALL_SHIFT) as usize + (step - 1))
 }
 
-/// Why a root refused a take (kept as [`Root::refusal`] says).
+/// Why a root refused a take (kept as [`Root::refused_why`] says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refused {
     /// The reservation has no room for `wanted` more bytes.
@@ -169,9 +168,9 @@ impl Refused {
         match error {
             MemError::Exhausted { .. } => Refused::Exhausted { wanted },
             MemError::TooLarge { .. } => Refused::TooLarge { wanted },
-            MemError::Commit { bytes, os, .. } => Refused::Commit { bytes: *bytes, errno: os.raw_os_error().unwrap_or(0) },
+            MemError::Commit { bytes, os, .. } => Refused::Commit { bytes: *bytes, errno: os.code() },
             MemError::Reserve { os, .. } | MemError::Evict { os, .. } => {
-                Refused::Commit { bytes: wanted, errno: os.raw_os_error().unwrap_or(0) }
+                Refused::Commit { bytes: wanted, errno: os.code() }
             }
         }
     }
@@ -180,7 +179,7 @@ impl Refused {
     fn error(self, tag: Tag, reserved: usize) -> MemError {
         match self {
             Refused::Exhausted { wanted } => MemError::Exhausted { tag, reserved, wanted },
-            Refused::Commit { bytes, errno } => MemError::Commit { tag, bytes, os: io::Error::from_raw_os_error(errno) },
+            Refused::Commit { bytes, errno } => MemError::Commit { tag, bytes, os: OsError::Kept { code: errno } },
             Refused::TooLarge { wanted } => MemError::TooLarge { tag, what: "a block of a root (its largest class)", wanted },
             Refused::Align { wanted } => MemError::TooLarge { tag, what: "a block's alignment in a root (at most 64 KiB)", wanted },
         }
@@ -326,7 +325,7 @@ fn acquire_spin(held: &AtomicBool, class: usize, tag: Tag) -> SpinGuard<'_> {
             if yields > YIELDS {
                 stuck(class, tag);
             }
-            std::thread::yield_now();
+            blaze_own::spin::Yield::yield_now(&crate::sync::OsYield);
         }
     }
 }
@@ -408,7 +407,7 @@ fn stuck(class: usize, tag: Tag) -> ! {
     )
 }
 
-/// Cold error-reporting slots for [`Root::refusal`], grouped on their own 128-byte cache line
+/// Cold error-reporting slots for [`Root::refused_why`], grouped on their own 128-byte cache line
 /// so cold refusal state never shares a line with hot allocation atomics or free lists.
 struct RefusalSlots {
     kind: AtomicU8,
@@ -430,13 +429,16 @@ pub struct Root {
     region: Region,
     /// The maker's choice for blocks live at the drop ([`RootOpts::live_at_drop`]).
     live_at_drop: LiveAtDrop,
+    /// Its name, where it was made and, for a child (`Frame::shared_child`), the parent its
+    /// reservation is a share of: what its [`Full`] names. Written once, at construction.
+    who: Who,
     /// First shard to allocate from this root (`usize::MAX` until claimed); when a second shard
     /// uses the root, `shared_mode` flips to `true` and enables multi-block batch carving.
     owner_shard: AtomicUsize,
     shared_mode: AtomicBool,
     /// The end of the carved part, an offset into the reservation (hot CAS on carve/uncarve).
     carved: Padded<AtomicUsize>,
-    /// The last refusal, for [`Root::refusal`]: its kind ([`Refused`]'s codes), the size it
+    /// The last refusal, for [`Root::refused_why`]: its kind ([`Refused`]'s codes), the size it
     /// named and the kernel's error number. Written by the refusing thread, read whole only by
     /// the caller it refused (another thread's refusal at once may mix the fields).
     refusal: Padded<RefusalSlots>,
@@ -460,7 +462,19 @@ const _: () = assert!(LOCAL_FLUSH < LOCAL_HIGH_WATER);
 impl Root {
     /// A root reserving `opts.reserve` bytes of address space for `opts.tag`, committing nothing
     /// until its first block. Errs when the kernel refuses the reservation.
+    ///
+    /// A ROOT constructor (docs/v2/plan/design/bounds-have-parents.md): its bound is a parent of
+    /// none, so it is for a program's entry, a stage with no task above it, and tests; anything
+    /// inside a task takes a share of the task's frame instead (`Frame::shared_child`). The
+    /// `freestanding-bound` lint reports it elsewhere.
+    #[track_caller]
     pub fn new(opts: RootOpts) -> Result<Root, MemError> {
+        let who = Who { name: opts.tag.name(), at: core::panic::Location::caller(), parent: None };
+        Root::new_as(opts, who)
+    }
+
+    /// A root that is `who`: a child's, whose reservation its parent granted.
+    pub(crate) fn new_as(opts: RootOpts, who: Who) -> Result<Root, MemError> {
         let region = Region::reserve(opts.reserve, opts.tag)?;
         assert!(
             crate::align::is_aligned(region.base().addr().get(), MAX_ALIGN),
@@ -473,6 +487,7 @@ impl Root {
             header: Header::of::<Root>(),
             region,
             live_at_drop: opts.live_at_drop,
+            who,
             owner_shard: AtomicUsize::new(usize::MAX),
             shared_mode: AtomicBool::new(false),
             carved: Padded(AtomicUsize::new(0)),
@@ -608,7 +623,9 @@ impl Root {
     /// Why its last take was refused ([`MemError::Exhausted`] naming the reservation, a commit
     /// the kernel refused, a size or alignment past what a root gives); `None` if none was.
     /// The allocator's error, `AllocError`, carries nothing, so this is where it is named.
-    pub fn refusal(&self) -> Option<MemError> {
+    /// Its exhaustion, with who the root is and what it held, is [`Describe::refusal`]'s
+    /// [`Full`], the one way every allocator says it is full; this is the kind of any refusal.
+    pub fn refused_why(&self) -> Option<MemError> {
         let wanted = self.refusal.0.wanted.load(Ordering::Acquire);
         let why = match self.refusal.0.kind.load(Ordering::Acquire) {
             Refused::EXHAUSTED => Refused::Exhausted { wanted },
@@ -627,7 +644,7 @@ impl Root {
         (at < self.region.reserved()).then_some(at)
     }
 
-    /// Keeps `why` for [`Root::refusal`]; the allocator's error.
+    /// Keeps `why` for [`Root::refused_why`]; the allocator's error.
     #[cold]
     fn refuse(&self, why: Refused) -> AllocError {
         let (kind, wanted, errno) = match why {
@@ -1070,6 +1087,36 @@ unsafe impl Allocator for Root {
 // `Root::new`, the only constructor, and never written after (the field is private).
 unsafe impl Headed for Root {}
 
+// Sound under `min_specialization`: a concrete type (blaze-own spec.rs's notes).
+impl Describe for Root {
+    /// Its last refusal for want of room: its bound the reservation, its use the carved bytes.
+    /// A commit the kernel refused or a size past its classes is no exhaustion: `None` here,
+    /// named by [`Root::refused_why`].
+    fn refusal(&self) -> Option<Full> {
+        if self.refusal.0.kind.load(Ordering::Acquire) != Refused::EXHAUSTED {
+            return None;
+        }
+        let wanted = self.refusal.0.wanted.load(Ordering::Acquire);
+        let used = self.carved.0.load(Ordering::Acquire);
+        Some(Full { who: self.who, bound: self.region.reserved(), used, wanted })
+    }
+
+    /// Its name, where it was made and its parent.
+    fn who(&self) -> Option<Who> {
+        Some(self.who)
+    }
+}
+
+impl Describe for &Root {
+    fn refusal(&self) -> Option<Full> {
+        Describe::refusal(*self)
+    }
+
+    fn who(&self) -> Option<Who> {
+        Describe::who(*self)
+    }
+}
+
 impl Drop for Root {
     fn drop(&mut self) {
         self.check_live_at_end("dropped");
@@ -1093,9 +1140,53 @@ pub struct SharedBump {
 }
 
 impl SharedBump {
+    /// A ROOT constructor, as [`Root::new`]'s: inside a task, take a share of its frame
+    /// instead (`Frame::shared_child`), so the arena's bound is a part of the task's.
+    #[track_caller]
     pub fn new(reserve: usize, tag: Tag) -> Result<Self, MemError> {
         let root = Root::new(RootOpts { reserve, tag, live_at_drop: LiveAtDrop::Freed })?;
         Ok(Self { header: Header::of::<SharedBump>(), root })
+    }
+
+    /// An arena that is `who`, reserving the `reserve` bytes its parent granted it.
+    pub(crate) fn new_as(reserve: usize, tag: Tag, who: Who) -> Result<Self, MemError> {
+        let root = Root::new_as(RootOpts { reserve, tag, live_at_drop: LiveAtDrop::Freed }, who)?;
+        Ok(Self { header: Header::of::<SharedBump>(), root })
+    }
+
+    /// The kind of its last refusal ([`Root::refused_why`]); `None` if none was. Its
+    /// exhaustion with who it is: [`Describe::refusal`].
+    pub fn refused_why(&self) -> Option<MemError> {
+        self.root.refused_why()
+    }
+
+    /// The arena as one, for blaze-own's arena containers: what they hold lives while it is
+    /// borrowed (its root frees in bulk at its drop).
+    #[inline]
+    pub fn arena(&self) -> blaze_own::Arena<'_> {
+        blaze_own::Arena::of_frame(self)
+    }
+}
+
+// Sound under `min_specialization`: a concrete type.
+impl Describe for SharedBump {
+    fn refusal(&self) -> Option<Full> {
+        Describe::refusal(&self.root)
+    }
+
+    /// Its root's: the name, place and parent it was made with.
+    fn who(&self) -> Option<Who> {
+        Describe::who(&self.root)
+    }
+}
+
+impl Describe for &SharedBump {
+    fn refusal(&self) -> Option<Full> {
+        Describe::refusal(*self)
+    }
+
+    fn who(&self) -> Option<Who> {
+        Describe::who(*self)
     }
 }
 

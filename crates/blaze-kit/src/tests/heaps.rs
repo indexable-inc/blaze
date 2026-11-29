@@ -1,4 +1,6 @@
-//! `Heap4` against a sorted `Vec`, `TimerWheel` against a list of deadlines.
+//! `TimerWheel` against a list of deadlines, and the `try_` forms of `TimerWheel` and of
+//! `Heap4` (blaze-own's, re-exported here) under every refusal. `Heap4`'s model test and its
+//! planted control live with it, in blaze-own's src/tests/heap4.rs.
 
 use std::{format, vec::Vec as StdVec};
 
@@ -6,49 +8,6 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::{Failing, Why, counted, ensure, no_leaks, planted, step, under_every_failure};
 use crate::{Heap4, TimerWheel, plant::Plant, wheel::Timer};
-
-fn heap_case(tape: &Tape) -> Result<(), Broke> {
-    let alloc = counted();
-    {
-        let mut heap: Heap4<u64, _> = Heap4::new_in(&alloc);
-        let mut model: StdVec<u64> = StdVec::new();
-        for _ in 0..tape.below(200, "ops") {
-            let value = tape.below(500, "value");
-            match tape.below(5, "op") {
-                0..=1 => {
-                    heap.push(value);
-                    model.push(value);
-                }
-                2..=3 => {
-                    model.sort_unstable_by(|a, b| b.cmp(a));
-                    ensure(heap.pop() == model.pop(), || format!("pop gave other than the least"))?;
-                }
-                _ => {
-                    model.push(value);
-                    model.sort_unstable_by(|a, b| b.cmp(a));
-                    let least = model.pop();
-                    ensure(Some(heap.push_pop(value)) == least, || format!("push_pop gave other than the least"))?;
-                }
-            }
-            ensure(heap.len() == model.len(), || format!("len differs from the model"))?;
-            ensure(heap.peek().copied() == model.iter().copied().min(), || format!("peek gave other than the least"))?;
-        }
-    }
-    no_leaks(&alloc)
-}
-
-/// The refinement: `Heap4` matches a sorted `Vec` and `TimerWheel` matches a list of deadlines under any sequence of operations.
-#[test]
-fn heap4_matches_a_sorted_vec() {
-    blaze_sim::check(Config::cases(300), heap_case);
-}
-
-#[test]
-fn the_oracle_catches_a_sift_that_skips_the_fourth_child() {
-    blaze_sim::control(Config::cases(400), Plant::Clean, Plant::HeapSkipsFourthChild, "other than the least", |tape, p| {
-        planted(p, tape, heap_case)
-    });
-}
 
 /// A span of ticks of any scale: below `2^k` for a drawn `k`.
 fn ticks(tape: &Tape, label: &'static str) -> u64 {

@@ -1,189 +1,467 @@
-//! Byte-oriented provider normalization; no filesystem, clock or environment access.
+//! Byte-oriented provider normalization; no filesystem, clock or environment access. Records arrive as bytes (a whole
+//! snapshot, or one record at a time from the driver) and leave as a [`Parsed`] in the caller's allocator.
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use super::{MAX_RECORD, MAX_SNAPSHOT, Parsed, Session, Source};
+use core::alloc::Allocator;
+
+use blaze_data::Value;
+use blaze_json::{Limits, Duplicates, WriteError, WriteOptions};
+use blaze_own::{String, Vec};
+use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
+use bstd::time::{DateTime, TimeError};
 use harness_proto::event::{Body, Event, Kind};
-use serde_json::Value;
+use harness_proto::frame::{FrameError, HEAD, T_EVENT};
+
+use super::{MAGIC, MAX_RECORD, MAX_SNAPSHOT, Parsed, Place, Provider, Session, Source, file_stem};
+
+/// How a record's JSON is read: serde_json's reading, so the providers' logs read as before. A later duplicate key
+/// replaces an earlier one (serde_json's `Value` kept the last); depth 128 is serde_json's recursion limit.
+const JSON: Limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+
+/// A record that is not what its provider writes: the source, where in it, and why.
+pub struct ParseError<A: Allocator> {
+    pub path: String<A>,
+    pub at: Place,
+    pub why: ParseWhy<A>,
+}
+
+/// Why a record is refused.
+pub enum ParseWhy<A: Allocator> {
+    /// A snapshot past the in-memory limit (the streaming reader takes it).
+    SnapshotTooLarge { len: u64, most: u64 },
+    /// One JSONL record past the record limit.
+    RecordTooLarge { len: u64, most: u64 },
+    /// A complete line that is no JSON.
+    Json(blaze_json::Error),
+    /// A JSON record that is not an object.
+    NotObject,
+    /// A `timestamp` that is text but no RFC 3339 time.
+    Timestamp(TimeError),
+    /// A `timestamp` that is neither milliseconds nor RFC 3339 text, or is before 1970.
+    TimestampNotTime,
+    /// A harness log without its `harness-chat/1` header.
+    NoHeader,
+    Frame(FrameError),
+    /// A frame of a type a chat log does not hold.
+    NotEvent { ty: u8 },
+    /// An event frame whose payload is no event.
+    Cbor(harness_proto::cbor::Error<A>),
+    /// A tool call's input that JSON cannot say (a NaN in a harness event), so its search text cannot be written.
+    Unwritable(WriteError<A>),
+    /// Nothing in the source, its name included, gives the conversation an id.
+    NoConversationId,
+}
+
+impl<A: Allocator> Show for ParseError<A> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("chat source ").str(&self.path);
+        match &self.why {
+            ParseWhy::SnapshotTooLarge { most, .. } => {
+                _ = out.str(" exceeds the ").int(*most).str("-byte in-memory snapshot limit; use its streaming source reader");
+            }
+            ParseWhy::RecordTooLarge { len, most } => {
+                _ = out.show(&self.at).str(" exceeds the ").int(*most).str("-byte record limit (").int(*len).str(" bytes)");
+            }
+            ParseWhy::Json(e) => _ = out.show(&self.at).str(": ").put_display(e),
+            ParseWhy::NotObject => _ = out.show(&self.at).str(": record is not an object"),
+            ParseWhy::Timestamp(e) => _ = out.show(&self.at).str(": timestamp: ").put_display(e),
+            ParseWhy::TimestampNotTime => {
+                _ = out.show(&self.at).str(": timestamp is neither milliseconds since 1970 nor an RFC 3339 time after it");
+            }
+            ParseWhy::NoHeader => _ = out.str(" has no harness-chat/1 header"),
+            ParseWhy::Frame(e) => _ = out.show(&self.at).str(": ").show(e),
+            ParseWhy::NotEvent { ty } => _ = out.show(&self.at).str(": expected an event frame, got type ").int(*ty),
+            ParseWhy::Cbor(e) => _ = out.show(&self.at).str(": ").show(e),
+            ParseWhy::Unwritable(e) => _ = out.show(&self.at).str(": a tool call's input as JSON: ").put_display(e),
+            ParseWhy::NoConversationId => _ = out.str(" contains no conversation id"),
+        }
+    }
+}
+
+/// The bridge `{}` and `core::error::Error` need; the text is [`Show`]'s.
+impl<A: Allocator> core::fmt::Display for ParseError<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+/// For `unwrap` in tests: the same text.
+impl<A: Allocator> core::fmt::Debug for ParseError<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+impl<A: Allocator> core::error::Error for ParseError<A> {}
 
 /// Parse a snapshot. A torn final record is expected while another process appends; malformed complete records fail.
-pub fn parse(source: &Source, bytes: &[u8]) -> Result<Parsed, String> {
+///
+/// # Errors
+/// A snapshot past the in-memory limit, or a malformed complete record (named by line or byte).
+pub fn parse<A: Allocator + Copy>(source: &Source<A>, bytes: &[u8], alloc: A) -> Result<Parsed<A>, ParseError<A>> {
+    let mut state = State::new(source, alloc);
     if bytes.len() as u64 > MAX_SNAPSHOT {
-        return Err(format!("chat source {} exceeds the {MAX_SNAPSHOT}-byte in-memory snapshot limit; use its streaming source reader", source.path.display()));
+        return Err(state.fail(ParseWhy::SnapshotTooLarge { len: bytes.len() as u64, most: MAX_SNAPSHOT }));
     }
-    let mut state = State::new(source);
-    match source.agent.as_str() {
-        "harness" => state.harness(bytes)?,
-        "claude" | "codex" => {
+    match source.provider {
+        Provider::Harness => state.harness(bytes)?,
+        Provider::Claude | Provider::Codex => {
             for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
-                if !state.json_line(line, i)? { break; }
+                if !state.json_line(line, i)? {
+                    break;
+                }
             }
         }
-        agent => return Err(format!("chat source {}: unknown provider {agent:?}", source.path.display())),
     }
     state.finish()
 }
 
-pub(super) struct State<'a> {
-    source: &'a Source,
-    session: Session,
-    events: Vec<Event>,
-    text: String,
-    title_priority: u8,
-    subagent: String,
+/// The text at `key` of a map.
+fn text<'v, A: Allocator>(v: &'v Value<A>, key: &str) -> Option<&'v str> {
+    v.get(key).and_then(Value::as_str)
 }
 
-impl<'a> State<'a> {
-    pub(super) fn new(source: &'a Source) -> Self {
+/// `dst` holds `s`, reusing its room.
+fn set<A: Allocator>(dst: &mut String<A>, s: &str) {
+    dst.clear();
+    dst.push_str(s);
+}
+
+/// Whether a JSON error at the end of a line with no `\n` is the record being cut short (an append in flight): the
+/// text ended where more was wanted, or ended inside a UTF-8 character.
+fn torn(line: &[u8], e: &blaze_json::Error) -> bool {
+    match e.what {
+        blaze_json::What::End { .. } => true,
+        blaze_json::What::Utf8 => core::str::from_utf8(line).err().is_some_and(|u| u.error_len().is_none()),
+        _ => false,
+    }
+}
+
+pub(super) struct State<'s, A: Allocator> {
+    source: &'s Source<A>,
+    alloc: A,
+    session: Session<A>,
+    events: Vec<Event<A>, A>,
+    text: String<A>,
+    title_priority: u8,
+    subagent: String<A>,
+    /// The record being read, for errors.
+    at: Place,
+}
+
+impl<'s, A: Allocator + Copy> State<'s, A> {
+    pub(super) fn new(source: &'s Source<A>, alloc: A) -> Self {
+        let empty = || String::new_in(alloc);
         Self {
             source,
-            session: Session { key: String::new(), agent: source.agent.clone(), chat_id: String::new(), title: String::new(), cwd: String::new(), model: String::new(), effort: String::new(), updated_ms: source.modified_ms, path: source.path.clone(), harness_id: source.harness_id },
-            events: Vec::new(), // alloc: the selected source's normalized events
-            text: String::new(), // alloc: the full searchable conversation, owned by this one source parse
+            alloc,
+            session: Session {
+                key: empty(),
+                agent: String::from_str_in(source.provider.name(), alloc),
+                chat_id: empty(),
+                title: empty(),
+                cwd: empty(),
+                model: empty(),
+                effort: empty(),
+                updated_ms: source.modified_ms,
+                path: String::from_str_in(&source.path, alloc),
+                harness_id: source.harness_id,
+            },
+            events: Vec::new_in(alloc),  // the selected source's normalized events
+            text: String::new_in(alloc), // the full searchable conversation, owned by this one source parse
             title_priority: 0,
-            subagent: String::new(),
+            subagent: empty(),
+            at: Place::Whole,
         }
     }
 
+    fn fail(&self, why: ParseWhy<A>) -> ParseError<A> {
+        ParseError { path: String::from_str_in(&self.source.path, self.alloc), at: self.at, why }
+    }
+
+    fn s(&self, text: &str) -> String<A> {
+        String::from_str_in(text, self.alloc)
+    }
+
     /// One complete line, or the final non-newline-terminated record at EOF. False means a torn final append.
-    pub(super) fn json_line(&mut self, line: &[u8], n: usize) -> Result<bool, String> {
+    pub(super) fn json_line(&mut self, line: &[u8], n: usize) -> Result<bool, ParseError<A>> {
+        self.at = Place::Line(n + 1);
         if line.len() as u64 > MAX_RECORD {
-            return Err(format!("chat source {} line {} exceeds the {MAX_RECORD}-byte record limit ({} bytes)", self.source.path.display(), n + 1, line.len()));
+            return Err(self.fail(ParseWhy::RecordTooLarge { len: line.len() as u64, most: MAX_RECORD }));
         }
-        if line.iter().all(u8::is_ascii_whitespace) { return Ok(true); }
-        match serde_json::from_slice::<Value>(line) {
-            Ok(row) if row.is_object() => {
-                if self.source.agent == "claude" { self.claude(&row, n)?; } else { self.codex(&row, n)?; }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return Ok(true);
+        }
+        match blaze_json::read_in(line, JSON, self.alloc) {
+            Ok(row) if row.as_map().is_some() => {
+                match self.source.provider {
+                    Provider::Claude => self.claude(&row, n)?,
+                    Provider::Codex | Provider::Harness => self.codex(&row, n)?,
+                }
                 Ok(true)
             }
-            Ok(_) => Err(format!("chat source {} line {}: record is not an object", self.source.path.display(), n + 1)),
-            Err(e) if !line.ends_with(b"\n") && e.is_eof() => Ok(false),
-            Err(e) => Err(format!("chat source {} line {}: {e}", self.source.path.display(), n + 1)),
+            Ok(_) => Err(self.fail(ParseWhy::NotObject)),
+            Err(e) if !line.ends_with(b"\n") && torn(line, &e) => Ok(false),
+            Err(e) => Err(self.fail(ParseWhy::Json(e))),
         }
     }
 
     fn title(&mut self, title: &str, priority: u8) {
         if (priority > self.title_priority || (priority == self.title_priority && priority >= 3)) && !title.trim().is_empty() {
-            self.session.title = title.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
-            if self.session.title.chars().count() > 200 { self.session.title = self.session.title.chars().take(200).collect(); }
+            let t = &mut self.session.title;
+            t.clear();
+            for (i, word) in title.split_whitespace().take(24).enumerate() {
+                if i > 0 {
+                    t.push(' ');
+                }
+                t.push_str(word);
+            }
+            if let Some((end, _)) = t.char_indices().nth(200) {
+                t.truncate(end);
+            }
             self.title_priority = priority;
         }
     }
 
-    fn push(&mut self, ts: u64, body: Body) {
-        let text = match &body {
-            Body::User { text, .. } | Body::Block { text, .. } | Body::ToolResult { text, .. } | Body::Note { text } | Body::Error { text } => Some(text.clone()),
-            Body::ToolCall { name, input, .. } => Some(format!("{name} {input}")),
-            Body::TurnEnd { text, .. } => Some(text.clone()),
-            _ => None,
-        };
-        if let Some(text) = text {
-            self.text.push_str(&text);
-            self.text.push('\n');
+    fn push(&mut self, ts: u64, body: Body<A>) -> Result<(), ParseError<A>> {
+        match &body {
+            Body::User { text, .. }
+            | Body::Block { text, .. }
+            | Body::ToolResult { text, .. }
+            | Body::Note { text }
+            | Body::Error { text }
+            | Body::TurnEnd { text, .. } => {
+                self.text.push_str(text);
+                self.text.push('\n');
+            }
+            Body::ToolCall { name, input, .. } => {
+                self.text.push_str(name);
+                self.text.push(' ');
+                if let Err(e) = blaze_json::write_into(input, &mut self.text, WriteOptions::COMPACT) {
+                    return Err(self.fail(ParseWhy::Unwritable(e)));
+                }
+                self.text.push('\n');
+            }
+            _ => {}
         }
         self.events.push(Event { ts, body });
+        Ok(())
     }
 
-    fn claude(&mut self, row: &Value, n: usize) -> Result<(), String> {
-        let ts = timestamp(row).unwrap_or(self.source.modified_ms);
-        if let Some(id) = row["sessionId"].as_str() { self.session.chat_id = id.to_owned(); }
-        if let Some(cwd) = row["cwd"].as_str() { self.session.cwd = cwd.to_owned(); }
-        if row["isSidechain"] == true || self.source.path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("agent-")) {
-            if let Some(id) = row["agentId"].as_str() { self.subagent = id.to_owned(); }
+    /// A record's time: its `timestamp` (milliseconds, or RFC 3339 text), else the file's modification time.
+    fn timestamp(&self, row: &Value<A>) -> Result<u64, ParseError<A>> {
+        let at = match row.get("timestamp") {
+            None | Some(Value::Null) => return Ok(self.source.modified_ms),
+            Some(at) => at,
+        };
+        if let Some(ms) = at.as_u64() {
+            return Ok(ms);
         }
-        let ty = row["type"].as_str().unwrap_or("");
+        let Some(text) = at.as_str() else { return Err(self.fail(ParseWhy::TimestampNotTime)) };
+        let time = DateTime::parse_rfc3339(text).map_err(|e| self.fail(ParseWhy::Timestamp(e)))?;
+        u64::try_from(time.to_unix_nanos().div_euclid(1_000_000)).map_err(|_| self.fail(ParseWhy::TimestampNotTime))
+    }
+
+    fn claude(&mut self, row: &Value<A>, n: usize) -> Result<(), ParseError<A>> {
+        let ts = self.timestamp(row)?;
+        if let Some(id) = text(row, "sessionId") {
+            set(&mut self.session.chat_id, id);
+        }
+        if let Some(cwd) = text(row, "cwd") {
+            set(&mut self.session.cwd, cwd);
+        }
+        let sidechain = row.get("isSidechain").is_some_and(|v| *v == true);
+        if sidechain || file_stem(&self.source.path).starts_with("agent-") {
+            if let Some(id) = text(row, "agentId") {
+                set(&mut self.subagent, id);
+            }
+        }
+        let ty = text(row, "type").unwrap_or("");
         match ty {
             "custom-title" => {
-                if let Some(title) = row["customTitle"].as_str().or_else(|| row["title"].as_str()) { self.title(title, 4); }
+                if let Some(title) = text(row, "customTitle").or_else(|| text(row, "title")) {
+                    self.title(title, 4);
+                }
             }
-            "summary" => if let Some(title) = row["summary"].as_str() { self.title(title, 3); },
+            "summary" => {
+                if let Some(title) = text(row, "summary") {
+                    self.title(title, 3);
+                }
+            }
             "assistant" | "user" => {
-                let message = &row["message"];
-                if let Some(model) = message["model"].as_str() { self.session.model = model.to_owned(); }
-                if let Some(effort) = row["perTurnEffort"].as_str().or_else(|| row["effort"].as_str()) { self.session.effort = effort.to_owned(); }
-                let id = row["uuid"].as_str().map(str::to_owned).unwrap_or_else(|| format!("claude-line-{n}"));
-                if let Some(text) = message["content"].as_str() {
+                let message = row.get("message");
+                let content = message.and_then(|m| m.get("content"));
+                if let Some(model) = message.and_then(|m| text(m, "model")) {
+                    set(&mut self.session.model, model);
+                }
+                if let Some(effort) = text(row, "perTurnEffort").or_else(|| text(row, "effort")) {
+                    set(&mut self.session.effort, effort);
+                }
+                let id = match text(row, "uuid") {
+                    Some(id) => self.s(id),
+                    None => text_in(self.alloc, |o| o.str("claude-line-").int(n)),
+                };
+                if let Some(said) = content.and_then(Value::as_str) {
                     if ty == "user" {
-                        self.title(text, 1);
-                        self.push(ts, Body::User { text: text.to_owned(), images: Vec::new() });
+                        self.title(said, 1);
+                        self.push(ts, Body::User { text: self.s(said), images: Vec::new_in(self.alloc) })?;
                     } else {
-                        self.push(ts, Body::Block { block: id, kind: Kind::Text, text: text.to_owned() });
+                        self.push(ts, Body::Block { block: id, kind: Kind::Text, text: self.s(said) })?;
                     }
-                } else if let Some(blocks) = message["content"].as_array() {
+                } else if let Some(blocks) = content.and_then(Value::as_list) {
                     for (i, b) in blocks.iter().enumerate() {
-                        let block = format!("{id}-{i}");
-                        match b["type"].as_str().unwrap_or("") {
-                            "text" => if let Some(text) = b["text"].as_str() {
-                                if ty == "user" {
-                                    self.title(text, 1);
-                                    self.push(ts, Body::User { text: text.to_owned(), images: Vec::new() });
-                                } else { self.push(ts, Body::Block { block, kind: Kind::Text, text: text.to_owned() }); }
-                            },
-                            "thinking" => if let Some(text) = b["thinking"].as_str() { self.push(ts, Body::Block { block, kind: Kind::Thinking, text: text.to_owned() }); },
-                            "tool_use" => self.push(ts, Body::ToolCall { block: b["id"].as_str().unwrap_or(&block).to_owned(), name: b["name"].as_str().unwrap_or("tool").to_owned(), input: b["input"].clone() }),
-                            "tool_result" => self.push(ts, Body::ToolResult { block: b["tool_use_id"].as_str().unwrap_or(&block).to_owned(), text: content_text(&b["content"]), error: b["is_error"].as_bool().unwrap_or(false) }),
+                        let block = text_in(self.alloc, |o| o.str(&id).byte(b'-').int(i));
+                        match text(b, "type").unwrap_or("") {
+                            "text" => {
+                                if let Some(said) = text(b, "text") {
+                                    if ty == "user" {
+                                        self.title(said, 1);
+                                        self.push(ts, Body::User { text: self.s(said), images: Vec::new_in(self.alloc) })?;
+                                    } else {
+                                        self.push(ts, Body::Block { block, kind: Kind::Text, text: self.s(said) })?;
+                                    }
+                                }
+                            }
+                            "thinking" => {
+                                if let Some(said) = text(b, "thinking") {
+                                    self.push(ts, Body::Block { block, kind: Kind::Thinking, text: self.s(said) })?;
+                                }
+                            }
+                            "tool_use" => {
+                                let call = Body::ToolCall {
+                                    block: text(b, "id").map_or(block, |id| self.s(id)),
+                                    name: self.s(text(b, "name").unwrap_or("tool")),
+                                    input: b.get("input").map_or(Value::Null, |v| v.copy_in(self.alloc)),
+                                };
+                                self.push(ts, call)?;
+                            }
+                            "tool_result" => {
+                                let result = Body::ToolResult {
+                                    block: text(b, "tool_use_id").map_or(block, |id| self.s(id)),
+                                    text: content_text(b.get("content"), self.alloc),
+                                    error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                                };
+                                self.push(ts, result)?;
+                            }
                             _ => {}
                         }
                     }
                 }
-                if let Some(stop) = message["stop_reason"].as_str().filter(|s| matches!(*s, "end_turn" | "stop_sequence")) {
-                    self.end(ts, true, stop, None, String::new());
+                if let Some(stop) = message.and_then(|m| text(m, "stop_reason")).filter(|s| matches!(*s, "end_turn" | "stop_sequence")) {
+                    self.end(ts, true, stop, None, String::new_in(self.alloc))?;
                 }
             }
-            "system" if row["subtype"] == "turn_duration" => self.end(ts, true, "end_turn", row["durationMs"].as_u64(), String::new()),
+            "system" if row.get("subtype").is_some_and(|v| *v == "turn_duration") => {
+                let ms = row.get("durationMs").and_then(Value::as_u64);
+                self.end(ts, true, "end_turn", ms, String::new_in(self.alloc))?;
+            }
             // Progress, API snapshots, filesystem snapshots and attachments are structural records, not conversation messages.
             _ => {}
         }
         Ok(())
     }
 
-    fn codex(&mut self, row: &Value, n: usize) -> Result<(), String> {
-        let ts = timestamp(row).unwrap_or(self.source.modified_ms);
-        let p = &row["payload"];
-        match row["type"].as_str().unwrap_or("") {
+    fn codex(&mut self, row: &Value<A>, n: usize) -> Result<(), ParseError<A>> {
+        let ts = self.timestamp(row)?;
+        let null = Value::Null;
+        let p = row.get("payload").unwrap_or(&null);
+        match text(row, "type").unwrap_or("") {
             "session_meta" => {
-                if let Some(id) = p["id"].as_str().or_else(|| p["session_id"].as_str()) { self.session.chat_id = id.to_owned(); }
-                if let Some(cwd) = p["cwd"].as_str() { self.session.cwd = cwd.to_owned(); }
-                if let Some(title) = p["title"].as_str().or_else(|| p["name"].as_str()) { self.title(title, 4); }
+                if let Some(id) = text(p, "id").or_else(|| text(p, "session_id")) {
+                    set(&mut self.session.chat_id, id);
+                }
+                if let Some(cwd) = text(p, "cwd") {
+                    set(&mut self.session.cwd, cwd);
+                }
+                if let Some(title) = text(p, "title").or_else(|| text(p, "name")) {
+                    self.title(title, 4);
+                }
             }
             "turn_context" => {
-                if let Some(model) = p["model"].as_str() { self.session.model = model.to_owned(); }
-                if let Some(effort) = p["effort"].as_str().or_else(|| p["model_reasoning_effort"].as_str()) { self.session.effort = effort.to_owned(); }
-                if let Some(cwd) = p["cwd"].as_str() { self.session.cwd = cwd.to_owned(); }
+                if let Some(model) = text(p, "model") {
+                    set(&mut self.session.model, model);
+                }
+                if let Some(effort) = text(p, "effort").or_else(|| text(p, "model_reasoning_effort")) {
+                    set(&mut self.session.effort, effort);
+                }
+                if let Some(cwd) = text(p, "cwd") {
+                    set(&mut self.session.cwd, cwd);
+                }
             }
             "response_item" => {
-                let block = p["id"].as_str().map(str::to_owned).unwrap_or_else(|| format!("codex-line-{n}"));
-                match p["type"].as_str().unwrap_or("") {
-                    "message" if p["role"] == "user" => {
-                        let text = content_text(&p["content"]);
-                        if !text.is_empty() { self.title(&text, 1); self.push(ts, Body::User { text, images: Vec::new() }); }
+                let block = match text(p, "id") {
+                    Some(id) => self.s(id),
+                    None => text_in(self.alloc, |o| o.str("codex-line-").int(n)),
+                };
+                let role = text(p, "role");
+                match text(p, "type").unwrap_or("") {
+                    "message" if role == Some("user") => {
+                        let said = content_text(p.get("content"), self.alloc);
+                        if !said.is_empty() {
+                            self.title(&said, 1);
+                            self.push(ts, Body::User { text: said, images: Vec::new_in(self.alloc) })?;
+                        }
                     }
-                    "message" if p["role"] == "assistant" => {
-                        let text = content_text(&p["content"]);
-                        if !text.is_empty() { self.push(ts, Body::Block { block, kind: Kind::Text, text }); }
+                    "message" if role == Some("assistant") => {
+                        let said = content_text(p.get("content"), self.alloc);
+                        if !said.is_empty() {
+                            self.push(ts, Body::Block { block, kind: Kind::Text, text: said })?;
+                        }
                     }
                     "reasoning" => {
-                        let text = content_text(&p["summary"]);
-                        if !text.is_empty() { self.push(ts, Body::Block { block, kind: Kind::Thinking, text }); }
+                        let said = content_text(p.get("summary"), self.alloc);
+                        if !said.is_empty() {
+                            self.push(ts, Body::Block { block, kind: Kind::Thinking, text: said })?;
+                        }
                     }
                     "function_call" | "custom_tool_call" | "mcp_tool_call" => {
-                        let input = p.get("arguments").or_else(|| p.get("input")).cloned().unwrap_or(Value::Null);
-                        let input = if let Some(s) = input.as_str() { serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_owned())) } else { input };
-                        self.push(ts, Body::ToolCall { block: p["call_id"].as_str().unwrap_or(&block).to_owned(), name: p["name"].as_str().unwrap_or("tool").to_owned(), input });
+                        let input = match p.get("arguments").or_else(|| p.get("input")) {
+                            // A function call's arguments are JSON text; a custom tool's input is free text, kept as
+                            // that text. Both shapes are the provider's, so neither is an error.
+                            Some(Value::Text(s)) => match blaze_json::read_in(s.as_bytes(), JSON, self.alloc) {
+                                Ok(v) => v,
+                                Err(_) => Value::Text(self.s(s)),
+                            },
+                            Some(v) => v.copy_in(self.alloc),
+                            None => Value::Null,
+                        };
+                        let call = Body::ToolCall {
+                            block: text(p, "call_id").map_or(block, |id| self.s(id)),
+                            name: self.s(text(p, "name").unwrap_or("tool")),
+                            input,
+                        };
+                        self.push(ts, call)?;
                     }
-                    "function_call_output" | "custom_tool_call_output" | "mcp_tool_call_output" => self.push(ts, Body::ToolResult { block: p["call_id"].as_str().unwrap_or(&block).to_owned(), text: content_text(&p["output"]), error: false }),
+                    "function_call_output" | "custom_tool_call_output" | "mcp_tool_call_output" => {
+                        let result = Body::ToolResult {
+                            block: text(p, "call_id").map_or(block, |id| self.s(id)),
+                            text: content_text(p.get("output"), self.alloc),
+                            error: false,
+                        };
+                        self.push(ts, result)?;
+                    }
                     "agent_message" => {
-                        let text = content_text(&p["content"]);
-                        if !text.is_empty() { self.push(ts, Body::Note { text }); }
+                        let said = content_text(p.get("content"), self.alloc);
+                        if !said.is_empty() {
+                            self.push(ts, Body::Note { text: said })?;
+                        }
                     }
                     _ => {}
                 }
             }
-            "event_msg" => match p["type"].as_str().unwrap_or("") {
-                "task_started" => self.push(ts, Body::Busy { busy: true }),
-                "task_complete" => self.end(ts, true, "end_turn", p["duration_ms"].as_u64(), p["last_agent_message"].as_str().unwrap_or("").to_owned()),
-                "turn_aborted" => self.end(ts, false, "interrupted", None, String::new()),
-                "thread_name_updated" => if let Some(title) = p["name"].as_str().or_else(|| p["title"].as_str()) { self.title(title, 4); },
+            "event_msg" => match text(p, "type").unwrap_or("") {
+                "task_started" => self.push(ts, Body::Busy { busy: true })?,
+                "task_complete" => {
+                    let last = self.s(text(p, "last_agent_message").unwrap_or(""));
+                    self.end(ts, true, "end_turn", p.get("duration_ms").and_then(Value::as_u64), last)?;
+                }
+                "turn_aborted" => self.end(ts, false, "interrupted", None, String::new_in(self.alloc))?,
+                "thread_name_updated" => {
+                    if let Some(title) = text(p, "name").or_else(|| text(p, "title")) {
+                        self.title(title, 4);
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -191,18 +469,17 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    fn end(&mut self, ts: u64, ok: bool, stop: &str, duration_ms: Option<u64>, text: String) {
-        self.push(ts, Body::TurnEnd { ok, stop: stop.to_owned(), duration_ms, cost_usd: None, usage: Value::Null, text });
+    fn end(&mut self, ts: u64, ok: bool, stop: &str, duration_ms: Option<u64>, text: String<A>) -> Result<(), ParseError<A>> {
+        let stop = self.s(stop);
+        self.push(ts, Body::TurnEnd { ok, stop, duration_ms, cost_usd: None, usage: Value::Null, text })
     }
 
-    fn harness(&mut self, bytes: &[u8]) -> Result<(), String> {
-        const MAGIC: &[u8] = b"harness-chat/1\n";
-        if !bytes.starts_with(MAGIC) {
-            return Err(format!("chat source {} has no harness-chat/1 header", self.source.path.display()));
-        }
+    fn harness(&mut self, bytes: &[u8]) -> Result<(), ParseError<A>> {
+        self.harness_header(bytes.get(..MAGIC.len()).unwrap_or(&[]))?;
         let mut at = MAGIC.len();
         while at < bytes.len() {
-            let frame = harness_proto::frame::split(&bytes[at..]).map_err(|e| format!("chat source {} byte {at}: {e}", self.source.path.display()))?;
+            self.at = Place::Byte(at as u64);
+            let frame = harness_proto::frame::split(&bytes[at..]).map_err(|e| self.fail(ParseWhy::Frame(e)))?;
             let Some((ty, payload, used)) = frame else { break };
             self.harness_event(ty, payload, at as u64)?;
             at += used;
@@ -210,72 +487,132 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    pub(super) fn harness_event(&mut self, ty: u8, payload: &[u8], at: u64) -> Result<(), String> {
-        if ty != harness_proto::frame::T_EVENT {
-            return Err(format!("chat source {} byte {at}: expected an event frame, got type {ty}", self.source.path.display()));
+    /// A harness log's first bytes, which must be its header.
+    pub(super) fn harness_header(&mut self, first: &[u8]) -> Result<(), ParseError<A>> {
+        self.at = Place::Whole;
+        if first != MAGIC {
+            return Err(self.fail(ParseWhy::NoHeader));
         }
-        let event: Event = harness_proto::cbor::decode(payload).map_err(|e| format!("chat source {} byte {at}: {e}", self.source.path.display()))?;
+        Ok(())
+    }
+
+    /// A frame's header at byte `at`: its payload's length.
+    pub(super) fn harness_head(&mut self, head: &[u8; HEAD], at: u64) -> Result<usize, ParseError<A>> {
+        self.at = Place::Byte(at);
+        let (_, len) = harness_proto::frame::check(head).map_err(|e| self.fail(ParseWhy::Frame(e)))?;
+        Ok(len)
+    }
+
+    pub(super) fn harness_event(&mut self, ty: u8, payload: &[u8], at: u64) -> Result<(), ParseError<A>> {
+        self.at = Place::Byte(at);
+        if ty != T_EVENT {
+            return Err(self.fail(ParseWhy::NotEvent { ty }));
+        }
+        let event: Event<A> = harness_proto::cbor::decode(payload, self.alloc).map_err(|e| self.fail(ParseWhy::Cbor(e)))?;
         match &event.body {
             Body::Session { agent, model, session_id, effort } => {
-                self.session.agent = agent.clone();
-                self.session.model = model.clone();
-                if let Some(id) = session_id { self.session.chat_id = id.clone(); }
-                if let Some(effort) = effort { self.session.effort = effort.clone(); }
+                set(&mut self.session.agent, agent);
+                set(&mut self.session.model, model);
+                if let Some(id) = session_id {
+                    set(&mut self.session.chat_id, id);
+                }
+                if let Some(effort) = effort {
+                    set(&mut self.session.effort, effort);
+                }
             }
             Body::Choice { model, effort } => {
-                if let Some(model) = model { self.session.model = model.clone(); }
-                if let Some(effort) = effort { self.session.effort = effort.clone(); }
+                if let Some(model) = model {
+                    set(&mut self.session.model, model);
+                }
+                if let Some(effort) = effort {
+                    set(&mut self.session.effort, effort);
+                }
             }
             Body::User { text, .. } => self.title(text, 1),
             _ => {}
         }
-        self.push(event.ts, event.body);
-        Ok(())
+        self.push(event.ts, event.body)
     }
 
-    pub(super) fn finish(mut self) -> Result<Parsed, String> {
+    pub(super) fn finish(mut self) -> Result<Parsed<A>, ParseError<A>> {
+        self.at = Place::Whole;
+        let a = self.alloc;
         if self.session.chat_id.is_empty() {
             if let Some(id) = self.source.harness_id {
-                self.session.chat_id = format!("s{id}");
+                self.session.chat_id = text_in(a, |o| o.byte(b's').int(id));
             } else {
-                let stem = self.source.path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                let id = if self.source.agent == "codex" { stem.get(stem.len().saturating_sub(36)..).unwrap_or("") } else { stem };
+                let stem = file_stem(&self.source.path);
+                let id = if self.source.provider == Provider::Codex { stem.get(stem.len().saturating_sub(36)..).unwrap_or("") } else { stem };
                 if id.is_empty() {
-                    return Err(format!("chat source {} contains no conversation id", self.source.path.display()));
+                    return Err(self.fail(ParseWhy::NoConversationId));
                 }
-                self.session.chat_id = id.to_owned();
+                set(&mut self.session.chat_id, id);
             }
         }
-        if !self.subagent.is_empty() { self.session.chat_id.push_str(&format!("/agent:{}", self.subagent)); }
-        self.session.key = if let Some(id) = self.session.harness_id { format!("harness:s{id}") } else { format!("{}:{}", self.session.agent, self.session.chat_id) };
-        if self.session.title.is_empty() { self.session.title = format!("{} chat {}", self.session.agent, self.session.chat_id); }
-        if self.source.agent != "harness" {
-            self.events.insert(0, Event { ts: self.events.first().map_or(self.source.modified_ms, |e| e.ts), body: Body::Session { agent: self.session.agent.clone(), model: self.session.model.clone(), session_id: Some(self.session.chat_id.clone()), effort: (!self.session.effort.is_empty()).then(|| self.session.effort.clone()) } });
+        if !self.subagent.is_empty() {
+            self.session.chat_id.push_str("/agent:");
+            self.session.chat_id.push_str(&self.subagent);
+        }
+        let s = &self.session;
+        let key = match s.harness_id {
+            Some(id) => text_in(a, |o| o.str("harness:s").int(id)),
+            None => text_in(a, |o| o.str(&s.agent).byte(b':').str(&s.chat_id)),
+        };
+        self.session.key = key;
+        if self.session.title.is_empty() {
+            let s = &self.session;
+            let title = text_in(a, |o| o.str(&s.agent).str(" chat ").str(&s.chat_id));
+            self.session.title = title;
+        }
+        if self.source.provider != Provider::Harness {
+            let s = &self.session;
+            let body = Body::Session {
+                agent: String::from_str_in(&s.agent, a),
+                model: String::from_str_in(&s.model, a),
+                session_id: Some(String::from_str_in(&s.chat_id, a)),
+                effort: (!s.effort.is_empty()).then(|| String::from_str_in(&s.effort, a)),
+            };
+            let ts = self.events.first().map_or(self.source.modified_ms, |e| e.ts);
+            self.events.insert(0, Event { ts, body });
         }
         Ok(Parsed { session: self.session, events: self.events, text: self.text })
     }
 }
 
-fn content_text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a.iter().map(content_text).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"),
-        Value::Object(o) => o.get("text").or_else(|| o.get("content")).map(content_text).unwrap_or_default(),
-        _ => String::new(),
+/// The text of a message's content: a string; a list's items' texts, the empty ones left out, joined by newlines; a
+/// map's `text` (else its `content`); nothing for anything else.
+fn content_text<A: Allocator + Copy>(v: Option<&Value<A>>, alloc: A) -> String<A> {
+    let mut out = String::new_in(alloc);
+    if let Some(v) = v {
+        content_into(v, &mut out);
     }
+    out
 }
 
-fn timestamp(v: &Value) -> Option<u64> {
-    if let Some(n) = v["timestamp"].as_u64() { return Some(n); }
-    let s = v["timestamp"].as_str()?;
-    let number = |a, b| s.get(a..b)?.parse::<i64>().ok();
-    let (y, m, d, h, minute, sec) = (number(0, 4)?, number(5, 7)?, number(8, 10)?, number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
-    let frac: String = s.get(20..).filter(|_| s.as_bytes().get(19) == Some(&b'.')).unwrap_or("").chars().take_while(char::is_ascii_digit).take(3).collect();
-    let ms = if frac.is_empty() { 0 } else { format!("{frac:0<3}").parse().ok()? };
-    u64::try_from(((days * 24 + h) * 60 + minute) * 60_000 + sec * 1000 + ms).ok()
+fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>) {
+    match v {
+        Value::Text(s) => out.push_str(s),
+        Value::List(items) => {
+            let mut wrote = false;
+            for item in items.iter() {
+                let mark = out.len();
+                if wrote {
+                    out.push('\n');
+                }
+                let start = out.len();
+                content_into(item, out);
+                if out.len() == start {
+                    out.truncate(mark);
+                } else {
+                    wrote = true;
+                }
+            }
+        }
+        Value::Map(m) => {
+            if let Some(inner) = m.get("text").or_else(|| m.get("content")) {
+                content_into(inner, out);
+            }
+        }
+        _ => {}
+    }
 }

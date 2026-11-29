@@ -50,10 +50,10 @@ use blaze_script::{
     TempDir,
     child::{self, Ended, Measured},
     exit, expect, fail,
+    Map, Put, Value,
     input::{self, Fields, Input, InputError},
-    py_round, read_text_lossy, run_within, utc_now,
+    json, py_round, read_text_lossy, run_within, utc_now,
 };
-use serde_json::{Map, Number, Value};
 
 const SCRIPT: &str = "bench_wave";
 const WORKLOADS: [&str; 6] = [
@@ -331,7 +331,7 @@ impl Drop for WorkRoot {
     reason = "bench_wave reports the host core count for Rule 84 per-core metrics and does not run inside blaze's worker pool"
 )]
 fn host_cores() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
 }
 
 fn write_stdout(text: &str) {
@@ -350,7 +350,7 @@ fn write_stderr(text: &str) {
     }
 }
 
-fn push_line(out: &mut String, args: std::fmt::Arguments<'_>) {
+fn push_line(out: &mut String, args: core::fmt::Arguments<'_>) {
     if out.write_fmt(args).is_ok() {
         out.push('\n');
     }
@@ -2059,32 +2059,44 @@ fn kb_workload_slug(label: &str) -> String {
     }
 }
 
-fn json_f64(value: f64) -> Result<Value, String> {
+/// `value` rounded to two decimals, finite, never `-0.0`. So it is `0.0` or at least `0.01` in
+/// size, outside `1e-5 <= |x| < 1e-4`, the one range where blaze-json's float form (`{:?}`)
+/// differs from serde_json's (ryu): the line is the bytes serde_json wrote.
+fn json_f64(value: f64) -> Value {
     let finite = if value.is_finite() { value } else { 0.0 };
     let rounded = py_round(finite, 2);
     let clean = if rounded == 0.0 { 0.0 } else { rounded };
-    Number::from_f64(clean)
-        .map(Value::Number)
-        .ok_or_else(|| format!("non-finite float cannot be serialized to JSON: {value}"))
+    Value::Float(clean)
 }
 
-fn breakdown_item(component: &str, value: f64, unit: &str) -> Result<Value, String> {
-    let mut obj = Map::with_capacity(3);
-    obj.insert("component".to_owned(), Value::String(component.to_owned()));
-    obj.insert("value".to_owned(), json_f64(value)?);
-    obj.insert("unit".to_owned(), Value::String(unit.to_owned()));
-    Ok(Value::Object(obj))
+fn breakdown_item(component: &str, value: f64, unit: &str) -> Value {
+    let mut obj = json::map();
+    obj.put("component", json::text(component));
+    obj.put("value", json_f64(value));
+    obj.put("unit", json::text(unit));
+    Value::Map(obj)
+}
+
+/// The first float of `value` that blaze-json writes in another form than serde_json did
+/// (`1e-5 <= |x| < 1e-4`: `1e-5` where ryu wrote `0.00001`), with its path.
+fn float_unlike_serde(value: &Value, at: &str) -> Option<(String, f64)> {
+    match value {
+        Value::Float(x) if (1e-5..1e-4).contains(&x.abs()) => Some((at.to_owned(), *x)),
+        Value::List(items) => items.iter().enumerate().find_map(|(i, it)| float_unlike_serde(it, &format!("{at}[{i}]"))),
+        Value::Map(map) => map.iter().find_map(|(k, it)| float_unlike_serde(it, &format!("{at}.{k}"))),
+        _ => None,
+    }
 }
 
 /// Build one canonical JSONL line for `<kb_root>/agents/kb/baselines.jsonl` from a measured `new` row.
 fn build_baseline_entry(
     row: &RowSummary,
     meta: &KbRecordMeta<'_>,
-) -> Result<(String, String), String> {
+) -> (String, String) {
     let workload = kb_workload_slug(&row.workload);
     let id = format!("{}-{workload}-{}", meta.machine, meta.commit);
-    let wall_ms = json_f64(row.new.wall_ms)?;
-    let rss_mb = json_f64(row.new.peak_rss_bytes as f64 / 1_000_000.0)?;
+    let wall_ms = json_f64(row.new.wall_ms);
+    let rss_mb = json_f64(row.new.peak_rss_bytes as f64 / 1_000_000.0);
 
     let mut breakdown = Vec::new();
     for (stage_name, stage) in [
@@ -2093,8 +2105,8 @@ fn build_baseline_entry(
         ("stage_bodies", row.new.bodies),
     ] {
         if let Some(st) = stage {
-            breakdown.push(breakdown_item(&format!("{stage_name}_wall"), st.wall_ms, "ms")?);
-            breakdown.push(breakdown_item(&format!("{stage_name}_cpu"), st.cpu_ms, "ms")?);
+            breakdown.push(breakdown_item(&format!("{stage_name}_wall"), st.wall_ms, "ms"));
+            breakdown.push(breakdown_item(&format!("{stage_name}_cpu"), st.cpu_ms, "ms"));
         }
     }
     if workload.starts_with("noop_startup")
@@ -2104,7 +2116,7 @@ fn build_baseline_entry(
             "binary_size",
             bin_bytes as f64 / 1_000_000.0,
             "MB",
-        )?);
+        ));
     }
 
     let per_core = format_per_core(row.new.wall_ms, meta.cores, row.work_bytes);
@@ -2123,21 +2135,21 @@ fn build_baseline_entry(
         format!("bench_wave ({} trials, {} cores): {per_core}", meta.trials, meta.cores)
     };
 
-    let mut obj = Map::with_capacity(10);
-    obj.insert("id".to_owned(), Value::String(id.clone()));
-    obj.insert("machine".to_owned(), Value::String(meta.machine.to_owned()));
-    obj.insert("cores".to_owned(), Value::Number(Number::from(meta.cores as u64)));
-    obj.insert("commit".to_owned(), Value::String(meta.commit.to_owned()));
-    obj.insert("date".to_owned(), Value::String(meta.date.to_owned()));
-    obj.insert("workload".to_owned(), Value::String(workload));
-    obj.insert("wall_ms".to_owned(), wall_ms);
-    obj.insert("rss_mb".to_owned(), rss_mb);
-    obj.insert("breakdown".to_owned(), Value::Array(breakdown));
-    obj.insert("floor_note".to_owned(), Value::String(floor_note));
+    let mut obj: Map = json::map();
+    obj.put("id", json::text(&id));
+    obj.put("machine", json::text(meta.machine));
+    obj.put("cores", json::of(&meta.cores));
+    obj.put("commit", json::text(meta.commit));
+    obj.put("date", json::text(meta.date));
+    obj.put("workload", json::text(&workload));
+    obj.put("wall_ms", wall_ms);
+    obj.put("rss_mb", rss_mb);
+    obj.put("breakdown", json::list(breakdown));
+    obj.put("floor_note", json::text(&floor_note));
 
-    let line = serde_json::to_string(&Value::Object(obj))
-        .map_err(|e| format!("failed to serialize KB baseline `{id}`: {e}"))?;
-    Ok((id, line))
+    // serde_json's compact form, keys in insertion order; every float is `json_f64`'s.
+    let line = json::to_string(&Value::Map(obj));
+    (id, line)
 }
 
 /// Upsert measured `new` workload rows into `<kb_root>/agents/kb/baselines.jsonl`, keeping
@@ -2160,11 +2172,12 @@ fn upsert_kb_baselines(
                 continue;
             }
             let line_no = idx + 1;
-            let val: Value = serde_json::from_str(trimmed)
+            // Strict: a key given twice or an integer past `u64` is refused (serde_json kept the
+            // last key and rounded the integer).
+            let val: Value = json::parse(trimmed)
                 .map_err(|e| format!("{}:{line_no}: invalid JSON line: {e}", path.display()))?;
             let id = val
-                .as_object()
-                .and_then(|obj| obj.get("id"))
+                .get("id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
@@ -2174,9 +2187,16 @@ fn upsert_kb_baselines(
                     )
                 })?
                 .to_owned();
-            let canonical = serde_json::to_string(&val).map_err(|e| {
-                format!("{}:{line_no}: failed to serialize baseline row: {e}", path.display())
-            })?;
+            // The row rewritten in serde_json's compact form. A float blaze-json would write
+            // otherwise is refused rather than changed (blaze-json has no ryu float form).
+            if let Some((at, x)) = float_unlike_serde(&val, "") {
+                return Err(format!(
+                    "{}:{line_no}: the float {x:?} at `{at}` would be rewritten in another form \
+                     (blaze-json writes `1e-5 <= |x| < 1e-4` in exponent form, serde_json wrote it plain)",
+                    path.display()
+                ));
+            }
+            let canonical = json::to_string(&val);
             if by_id.contains_key(&id) {
                 return Err(format!("{}:{line_no}: duplicate baseline id `{id}`", path.display()));
             }
@@ -2186,7 +2206,7 @@ fn upsert_kb_baselines(
 
     let mut written = 0usize;
     for row in rows {
-        let (id, line) = build_baseline_entry(row, meta)?;
+        let (id, line) = build_baseline_entry(row, meta);
         by_id.insert(id, line);
         written += 1;
     }
@@ -2627,11 +2647,11 @@ Names ran 0.0 s beside Scripts
         && first_lines.len() == initial_rows.len()
         && first_text.ends_with('\n');
     for line in &first_lines {
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        let Some(obj) = json::parse(line).ok().and_then(Value::into_map) else {
             schema_ok = false;
             break;
         };
-        let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        let keys: Vec<&str> = obj.iter().map(|(key, _)| key).collect();
         let expected_keys = [
             "id",
             "machine",
@@ -2650,9 +2670,9 @@ Names ran 0.0 s beside Scripts
         }
         let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
         let cores_ok = obj.get("cores").and_then(Value::as_i64) == Some(18);
-        let wall_ok = matches!(obj.get("wall_ms"), Some(Value::Number(n)) if n.is_f64());
-        let rss_ok = matches!(obj.get("rss_mb"), Some(Value::Number(n)) if n.is_f64());
-        let breakdown_ok = obj.get("breakdown").is_some_and(Value::is_array);
+        let wall_ok = matches!(obj.get("wall_ms"), Some(Value::Float(_)));
+        let rss_ok = matches!(obj.get("rss_mb"), Some(Value::Float(_)));
+        let breakdown_ok = matches!(obj.get("breakdown"), Some(Value::List(_)));
         let note_ok = obj
             .get("floor_note")
             .and_then(Value::as_str)
@@ -2714,7 +2734,7 @@ Names ran 0.0 s beside Scripts
     let mut second_ids = Vec::with_capacity(second_lines.len());
     let mut updated_warm_check_ok = false;
     for line in &second_lines {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line)
+        if let Some(obj) = json::parse(line).ok().and_then(Value::into_map)
             && let Some(id) = obj.get("id").and_then(Value::as_str)
         {
             if id == "macos-aarch64-noop_startup_warm_check-abc1234" {
@@ -2728,7 +2748,7 @@ Names ran 0.0 s beside Scripts
                     .is_some_and(|r| approx_eq(r, 7.9));
                 let has_bin_size = obj
                     .get("breakdown")
-                    .and_then(Value::as_array)
+                    .and_then(Value::as_list)
                     .is_some_and(|arr| {
                         arr.iter().any(|item| {
                             item.get("component").and_then(Value::as_str) == Some("binary_size")
@@ -2751,6 +2771,19 @@ Names ran 0.0 s beside Scripts
     let bad_kb_rejected = bad_setup_ok
         && upsert_kb_baselines(&bad_kb_root, &upsert_rows, &kb_meta)
             .is_err_and(|msg| msg.contains("baselines.jsonl:1:"));
+    // A key given twice, and a float blaze-json would write in another form, are refused by line.
+    let twice_rejected = std::fs::write(bad_kb_dir.join("baselines.jsonl"), "{\"id\":\"a\"}\n{\"id\":\"b\",\"id\":\"c\"}\n").is_ok()
+        && upsert_kb_baselines(&bad_kb_root, &upsert_rows, &kb_meta).is_err_and(|msg| msg.contains("baselines.jsonl:2:"));
+    let tiny_rejected = std::fs::write(bad_kb_dir.join("baselines.jsonl"), "{\"id\":\"a\",\"x\":[0.00005]}\n").is_ok()
+        && upsert_kb_baselines(&bad_kb_root, &upsert_rows, &kb_meta).is_err_and(|msg| msg.contains("baselines.jsonl:1:") && msg.contains("`.x[0]`"));
+    // The bytes of one line, as serde_json wrote them.
+    let (_, golden) = build_baseline_entry(&initial_rows[1], &kb_meta);
+    let golden_ok = golden
+        == "{\"id\":\"macos-aarch64-cold_hello-abc1234\",\"machine\":\"macos-aarch64\",\"cores\":18,\"commit\":\"abc1234\",\
+            \"date\":\"2026-11-26\",\"workload\":\"cold_hello\",\"wall_ms\":47.8,\"rss_mb\":18.2,\"breakdown\":[],\
+            \"floor_note\":\"bench_wave (3 trials, 18 cores): 0.14 kB/s/core (860.4 core-ms)\"}";
+    let item_ok = json::to_string(&breakdown_item("stage_names_wall", 30.204, "ms")) == "{\"component\":\"stage_names_wall\",\"value\":30.2,\"unit\":\"ms\"}"
+        && json::to_string(&breakdown_item("z", -0.001, "ms")) == "{\"component\":\"z\",\"value\":0.0,\"unit\":\"ms\"}";
 
     drop(tmp);
 
@@ -2777,6 +2810,9 @@ Names ran 0.0 s beside Scripts
         bad_kb_rejected,
         "record_kb refuses malformed existing baselines.jsonl naming file and line",
     );
+    check(twice_rejected && tiny_rejected, "record_kb refuses a key given twice and a float it would rewrite, naming the line");
+    check(golden_ok, &format!("a baseline line is the bytes serde_json wrote: {golden}"));
+    check(item_ok, "a breakdown item is rounded to two decimals, -0.0 written 0.0");
 }
 
 fn selftest() {

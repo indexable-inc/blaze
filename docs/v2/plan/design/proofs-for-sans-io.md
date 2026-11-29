@@ -499,5 +499,6 @@ the count of invariants at `proved`; atomics.
 
 The models under `lean/BlazeModel/blaze_core` are what the proofs in the tree were checked
 against. With no translator in the tree, nothing holds them to the source today;
-`harness/v2/lean_gate.py '{"command": "models", "emitted": "<target>/lean/lib"}'` compares
-emitted models with the checked-in ones, byte for byte, once something emits them.
+the Python gate's `models` command, which compared emitted models with the checked-in ones byte
+for byte, was not ported to `scripts/src/bin/lean_gate.rs`; it is to be written there once
+something emits them.

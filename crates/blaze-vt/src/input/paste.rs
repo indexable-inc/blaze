@@ -104,7 +104,7 @@ pub fn is_safe(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec::Vec;
+    use alloc::vec::Vec;
 
     const BRACKETED: PasteOpts = PasteOpts { bracketed: true };
     const PLAIN: PasteOpts = PasteOpts { bracketed: false };

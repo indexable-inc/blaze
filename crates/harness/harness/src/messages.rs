@@ -30,7 +30,7 @@ fn home() -> PathBuf { PathBuf::from(std::env::var_os("HOME").unwrap_or_default(
 /// "2026-11-04T00:23:15.838Z" -> unix ms.
 fn iso_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let num = |r: core::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
     let (y, mo, d, h, mi, sec) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
     let mut ms = 0;
     if b.get(19) == Some(&b'.') {
@@ -248,7 +248,7 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf]) -> anyhow:
 pub fn poll() {
     sync(false);
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(core::time::Duration::from_secs(2));
         sync(true);
     }
 }

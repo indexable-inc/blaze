@@ -27,7 +27,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled},
+    dce::{Item, NONE, each, filled, for_each_use},
 };
 use crate::{
     Block, BlockKind, Func, Op, Ty, View,
@@ -536,16 +536,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                             escapes = true;
                         }
                     };
-                    each(&view, inst, |item| match item {
-                        Item::Value(v) => check_val(v),
-                        Item::Edge(edge) => {
-                            if let Some((start, count)) = edge.args {
-                                for k in 0..count {
-                                    check_val(at(view.extra, start + k));
-                                }
-                            }
-                        }
-                    });
+                    for_each_use(&view, inst, |v| check_val(v));
                     if escapes {
                         break;
                     }
@@ -566,16 +557,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                         uses_ok = false;
                     }
                 };
-                each(&view, inst, |item| match item {
-                    Item::Value(v) => check_src(v),
-                    Item::Edge(edge) => {
-                        if let Some((start, count)) = edge.args {
-                            for k in 0..count {
-                                check_src(at(view.extra, start + k));
-                            }
-                        }
-                    }
-                });
+                for_each_use(&view, inst, |v| check_src(v));
                 if !uses_ok {
                     break;
                 }
@@ -696,16 +678,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                                 escapes = true;
                             }
                         };
-                        each(&view, inst, |item| match item {
-                            Item::Value(v) => check_val(v),
-                            Item::Edge(edge) => {
-                                if let Some((start, count)) = edge.args {
-                                    for k in 0..count {
-                                        check_val(at(view.extra, start + k));
-                                    }
-                                }
-                            }
-                        });
+                        for_each_use(&view, inst, |v| check_val(v));
                         if escapes {
                             break;
                         }
@@ -728,16 +701,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                             uses_ok = false;
                         }
                     };
-                    each(&view, inst, |item| match item {
-                        Item::Value(v) => check_src(v),
-                        Item::Edge(edge) => {
-                            if let Some((start, count)) = edge.args {
-                                for k in 0..count {
-                                    check_src(at(view.extra, start + k));
-                                }
-                            }
-                        }
-                    });
+                    for_each_use(&view, inst, |v| check_src(v));
                     if !uses_ok {
                         break;
                     }
@@ -750,16 +714,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                                 uses_ok = false;
                             }
                         };
-                        each(&view, inst, |item| match item {
-                            Item::Value(v) => check_src(v),
-                            Item::Edge(edge) => {
-                                if let Some((start, count)) = edge.args {
-                                    for k in 0..count {
-                                        check_src(at(view.extra, start + k));
-                                    }
-                                }
-                            }
-                        });
+                        for_each_use(&view, inst, |v| check_src(v));
                         if !uses_ok {
                             break;
                         }

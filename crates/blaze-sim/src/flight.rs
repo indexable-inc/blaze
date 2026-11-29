@@ -5,8 +5,7 @@
 
 #![blaze::sans_io]
 
-use std::alloc::Global;
-
+use crate::Root;
 use crate::tape::Tape;
 
 #[cfg(test)]
@@ -30,10 +29,10 @@ pub(crate) enum Plant {
 }
 
 /// Answers asked for and not yet delivered: what a simulated host keeps between an effect and
-/// its completion.
+/// its completion. Its answers live in the test root ([`Root`]).
 pub struct Flight<T> {
     /// Each answer with the time it is due, in the order asked.
-    waiting: Vec<(Nanos, T)>,
+    waiting: blaze_own::Vec<(Nanos, T), Root>,
     #[cfg(test)]
     plant: Plant,
 }
@@ -45,7 +44,7 @@ impl<T> Flight<T> {
     #[blaze::nonblocking]
     pub fn new() -> Flight<T> {
         Flight {
-            waiting: Vec::new_in(Global),
+            waiting: blaze_own::Vec::new_in(Root::default()),
             #[cfg(test)]
             plant: Plant::None,
         }
@@ -54,7 +53,7 @@ impl<T> Flight<T> {
     /// `new` with a bug planted, for a control.
     #[cfg(test)]
     pub(crate) fn planted(plant: Plant) -> Flight<T> {
-        Flight { waiting: Vec::new_in(Global), plant }
+        Flight { waiting: blaze_own::Vec::new_in(Root::default()), plant }
     }
 
     /// Due at once.
@@ -110,11 +109,11 @@ impl<T> Flight<T> {
         #[cfg(test)]
         {
             if self.plant == Plant::SwapRemove {
-                return Some(self.waiting.swap_remove(place).1);
+                return Some(self.waiting.remove_swap(place).1);
             }
         }
-        // `remove`, not `swap_remove`: the others keep the order they were asked in.
-        Some(self.waiting.remove(place).1)
+        // `remove_shift`, not `remove_swap`: the others keep the order they were asked in.
+        Some(self.waiting.remove_shift(place).1)
     }
 
     /// A kill: everything in flight is gone. How many were.

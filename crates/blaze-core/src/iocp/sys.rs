@@ -248,7 +248,7 @@ fn full_path(wide: &[u16], into: &mut Vec<u16>) -> io::Result<()> {
         into.resize(room, 0);
         // SAFETY: a NUL-terminated path, a buffer of the length given, and no part asked for.
         let len = unsafe {
-            GetFullPathNameW(wide.as_ptr(), room as u32, into.as_mut_ptr(), std::ptr::null_mut())
+            GetFullPathNameW(wide.as_ptr(), room as u32, into.as_mut_ptr(), core::ptr::null_mut())
         };
         let len = len as usize;
         if len == 0 {
@@ -341,7 +341,7 @@ impl Head {
     /// The head of the request whose handle's bits are `id`.
     pub(super) fn new(id: u64) -> Head {
         // SAFETY: all zeros is an `OVERLAPPED` of no offset and no event.
-        let overlapped = unsafe { std::mem::zeroed() };
+        let overlapped = unsafe { core::mem::zeroed() };
         Head { slot: UnsafeCell::new(Slot { overlapped, id }), _pinned: PhantomPinned }
     }
 
@@ -357,7 +357,7 @@ impl Head {
         let overlapped = self.overlapped();
         // SAFETY: all zeros is an `OVERLAPPED` of no offset and no event: integers, a union of
         // integers and a null handle.
-        let mut fresh: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let mut fresh: OVERLAPPED = unsafe { core::mem::zeroed() };
         fresh.Anonymous.Anonymous =
             OVERLAPPED_0_0 { Offset: at as u32, OffsetHigh: (at >> 32) as u32 };
         // SAFETY: `overlapped` is the first field of this head's `repr(C)` slot, aligned and
@@ -389,7 +389,7 @@ impl Head {
     /// `overlapped` is a [`Head::overlapped`], in memory that is still mapped: a request's
     /// entry, which the slab keeps mapped for the driver's life, or a test's own head.
     pub(super) unsafe fn id_of(overlapped: *const OVERLAPPED) -> u64 {
-        let id = overlapped.cast::<u8>().wrapping_add(std::mem::offset_of!(Slot, id)).cast::<u64>();
+        let id = overlapped.cast::<u8>().wrapping_add(core::mem::offset_of!(Slot, id)).cast::<u64>();
         // SAFETY: as the caller says, `overlapped` starts a live `repr(C)` `Slot`, so `id` is
         // its aligned `u64` field. The id is written as the request is made, never by the
         // kernel, which writes only the `OVERLAPPED`; a foreign pointer would read anything.
@@ -536,7 +536,7 @@ pub(super) unsafe fn post_head(port: Handle, head: *mut OVERLAPPED) -> io::Resul
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use core::time::Duration;
 
     use super::*;
     use crate::wait::Clock as _;
@@ -563,7 +563,7 @@ mod tests {
             let wanted =
                 wide(OsStr::new(&format!(r"\\.\pipe\blaze-{pid}-{n}-out-{count}"))).unwrap();
             // SAFETY: the name's units, NUL-terminated within its room.
-            let made = unsafe { std::slice::from_raw_parts(name.as_ptr(), wanted.len()) };
+            let made = unsafe { core::slice::from_raw_parts(name.as_ptr(), wanted.len()) };
             assert_eq!(made, &wanted[..]);
         }
     }
@@ -577,7 +577,7 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
         port.post(KEY_WAKE, 3, 7).unwrap();
         // SAFETY: all zeros is an `OVERLAPPED_ENTRY` of no packet: integers and a null pointer.
-        let mut entries = [unsafe { std::mem::zeroed::<OVERLAPPED_ENTRY>() }; 2];
+        let mut entries = [unsafe { core::mem::zeroed::<OVERLAPPED_ENTRY>() }; 2];
         let clock = crate::wait::Monotonic::new();
         let soon = Some(Deadline::after(clock.now(), Duration::from_millis(100)));
         assert_eq!(port.take(&mut entries, soon, &clock).unwrap(), 1);

@@ -6,7 +6,7 @@
 //! at runtime. The table holds the compiled-in texts first, so interning a declared symbol's
 //! text gives the declared symbol. A symbol is never freed while the process runs.
 
-use std::{cmp::Ordering, fmt, num::NonZeroU32};
+use core::{cmp::Ordering, fmt, num::NonZeroU32};
 
 pub mod symbols;
 
@@ -96,7 +96,7 @@ mod text {
         // SAFETY: every value of `TABLE` is text (the module's doc): its compiled-in values are
         // `&str`s and `intern` copies a `&str`. A value that was not would make a `&str` that is
         // not UTF-8.
-        unsafe { std::str::from_utf8_unchecked(bytes) }
+        unsafe { core::str::from_utf8_unchecked(bytes) }
     }
 
     /// One past the highest ID made so far.

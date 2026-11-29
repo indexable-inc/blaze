@@ -2,7 +2,7 @@
 //! through the terminal: `testWriteString`'s `\n` is `\r\n`, `cursorAbsolute(x, y)` is CUP,
 //! `.reflow = false` is DECAWM reset before the resize (Terminal.zig:3537 reflows only with ?7).
 
-use std::vec::Vec as StdVec;
+use alloc::vec::Vec as StdVec;
 
 use crate::page::Wide;
 use crate::screen::{PromptRedraw, Resize, SemanticSet};
@@ -56,7 +56,7 @@ fn run(cases: &[ResizeCase]) {
         let bad =
             got != c.text || c.all.is_some_and(|a| a != all) || c.cursor.is_some_and(|x| x != at);
         if bad {
-            failed.push(std::format!(
+            failed.push(alloc::format!(
                 "{} ({}):\n  text   {:?}\n  wanted {:?}\n  all    {:?}\n  wanted {:?}\n  cursor {:?}, wanted {:?}",
                 c.name, c.at, got, c.text, all, c.all, at, c.cursor
             ));

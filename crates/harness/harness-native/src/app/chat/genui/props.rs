@@ -74,7 +74,7 @@ const LEAVES: [&str; 14] = ["Toast", "Progress", "Loading", "Skeleton", "Icon", 
 const KIP_MOODS: [&str; 8] = ["wave", "happy", "celebrate", "thinking", "working", "oops", "sleepy", "idle"];
 const KIP_JOINS: [&str; 2] = ["then", "and"];
 const MAX_KIP_STEPS: usize = 6;
-pub(super) const KIP_SIZES: std::ops::RangeInclusive<f64> = 20.0..=160.0;
+pub(super) const KIP_SIZES: core::ops::RangeInclusive<f64> = 20.0..=160.0;
 
 /// The prefab a tier-3 element's props pick, when not its type's own.
 pub(super) fn prefab(kind: &str, node: &Value) -> Option<&'static str> {

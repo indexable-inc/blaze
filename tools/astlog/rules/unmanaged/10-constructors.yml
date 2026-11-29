@@ -1,0 +1,325 @@
+# unmanaged conversion, pass 10: constructors that take the converted allocator.
+#
+# Run ONLY through the driver (docs/v2/plan/design/unmanaged-conversion.md, "Rewriter"): it
+# replaces `__P__` with the converting function's allocator spellings (`alloc`, `self.alloc`)
+# and adds an `inside:` range per converting function from converted-fns.tsv. Run raw, every
+# rule matches nothing (no expression is spelled `__P__`).
+#
+# The arena is always spelled `arena` afterwards: pass 40 renames the parameter.
+id: unmanaged-vec-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(Vec|AVec|BVec|OwnVec)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::new()
+---
+id: unmanaged-vec-with-capacity
+language: rust
+rule:
+  pattern: $T::with_capacity_in($N, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(Vec|AVec|BVec|OwnVec)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::with_capacity_in(&arena, $N)
+---
+id: unmanaged-vec-from-iter
+language: rust
+rule:
+  pattern: $T::from_iter_in($I, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(Vec|AVec|BVec|OwnVec)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_iter_in(&arena, $I)
+---
+id: unmanaged-vec-from-elem
+language: rust
+rule:
+  pattern: $T::from_elem_in($X, $N, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(Vec|AVec|BVec|OwnVec)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_elem_in(&arena, $X, $N)
+---
+# `FrameVec::from_slice_in(&arena, items)` clones each item once into an exact block (24cc59f02c).
+id: unmanaged-vec-from-slice
+language: rust
+rule:
+  pattern: $T::from_slice_in($S, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(Vec|AVec|BVec|OwnVec)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_slice_in(&arena, $S)
+---
+id: unmanaged-vec-from-array
+language: rust
+rule:
+  pattern: $T::from_array_in($A, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(Vec|AVec|BVec|OwnVec)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_iter_in(&arena, $A)
+---
+# `collect_in` names no target type: the binding's type decides. FrameVec is the only target
+# the driver writes; a String or map target is a compile error the writer fixes by hand.
+id: unmanaged-collect-in
+language: rust
+rule:
+  pattern: $I.collect_in($P)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_iter_in(&arena, $I)
+---
+id: unmanaged-string-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(String|AString|BString|OwnString)$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameString::new()
+---
+id: unmanaged-string-with-capacity
+language: rust
+rule:
+  pattern: $T::with_capacity_in($N, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(String|AString|BString|OwnString)$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameString::with_capacity_in(&arena, $N)
+---
+id: unmanaged-string-from-str
+language: rust
+rule:
+  pattern: $T::from_str_in($S, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(String|AString|BString|OwnString)$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameString::from_str_in(&arena, $S)
+---
+# `frame_format!(arena, ..)` is a `FrameString` (blaze-own macros.rs, 24cc59f02c; `#[macro_export]`,
+# so the driver adds `use blaze_own::frame_format;`, `use crate::frame_format;` in blaze-own, or
+# `use bstd::arena::frame_format;` where the file took `format_in` from bstd). The text forms are
+# `blaze_text::frame_text_in` and `text_exact_in_arena` (1712aad0fc). A path-qualified call keeps
+# its crate: `bstd::mem::format_in!` becomes `bstd::arena::frame_format!`.
+id: unmanaged-format-in
+language: rust
+rule:
+  pattern: format_in!($P, $$$R)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: frame_format!(arena, $$$R)
+---
+id: unmanaged-format-in-own
+language: rust
+rule:
+  pattern: blaze_own::format_in!($P, $$$R)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: blaze_own::frame_format!(arena, $$$R)
+---
+id: unmanaged-format-in-bstd
+language: rust
+rule:
+  pattern: bstd::mem::format_in!($P, $$$R)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: bstd::arena::frame_format!(arena, $$$R)
+---
+id: unmanaged-format-in-crate
+language: rust
+rule:
+  pattern: crate::format_in!($P, $$$R)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: crate::frame_format!(arena, $$$R)
+---
+id: unmanaged-text-in
+language: rust
+rule:
+  pattern: $T($P, $W)
+constraints:
+  T: {regex: '^((\w+::)*)text_in$'}
+  P: {regex: '^&?(__P__)$'}
+fix: blaze_text::frame_text_in(&arena, $W)
+---
+# `text_exact_in_arena` returns the finished `&'a str` (v3 section 2); a caller that grows the
+# text afterwards is a type error the compiler names.
+id: unmanaged-text-exact-in
+language: rust
+rule:
+  pattern: $T($P, $W)
+constraints:
+  T: {regex: '^((\w+::)*)text_exact_in$'}
+  P: {regex: '^&?(__P__)$'}
+fix: blaze_text::text_exact_in_arena(&arena, $W)
+---
+# A bare `Map` / `Set` is not matched: it is blaze-data's sorted value map in most files
+# (blaze-cbor, blaze-std, blaze-script, the harness). A hash map imported as `Map` is left; the
+# compiler names it.
+id: unmanaged-map-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(HashMap|AHashMap|FastMap)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameMap::new()
+---
+id: unmanaged-set-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(HashSet|AHashSet|FastSet)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameSet::new()
+---
+# A sized map: `FrameMap::with_capacity_in(&arena, n)` (39dcbf853e).
+id: unmanaged-map-with-capacity
+language: rust
+rule:
+  pattern: $T::with_capacity_in($N, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(HashMap|AHashMap|FastMap)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameMap::with_capacity_in(&arena, $N)
+---
+id: unmanaged-deque-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(VecDeque|ADeque|Deque)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameDeque::new()
+---
+id: unmanaged-deque-with-capacity
+language: rust
+rule:
+  pattern: $T::with_capacity_in($N, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(VecDeque|ADeque|Deque)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameDeque::with_capacity_in(&arena, $N)
+---
+# A box leaked to a reference never ran its drop before either: the value goes straight into
+# the arena. Listed before `unmanaged-box-new` so the outer call is rewritten whole.
+id: unmanaged-box-into-ref
+language: rust
+rule:
+  pattern: $R($T::new_in($X, $P))
+constraints:
+  R: {regex: '^((\w+::)*)Box::(into_bump_ref|leak)$'}
+  T: {regex: '^((\w+::)*)(Box|ABox|BBox|OwnBox)$'}
+  P: {regex: '^&?(__P__)$'}
+fix: arena.put($X)
+---
+# An owned box keeps its drop: `FrameBox` drops its value (crates/blaze-own/src/frame_box.rs).
+id: unmanaged-box-new
+language: rust
+rule:
+  pattern: $T::new_in($X, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(Box|ABox|BBox|OwnBox)$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameBox::new_in(&arena, $X)
+---
+id: unmanaged-bump-put
+language: rust
+rule:
+  pattern: $P.alloc_val($X)
+constraints:
+  P: {regex: '^(__P__)$'}
+fix: arena.put($X)
+---
+id: unmanaged-bump-put-slice
+language: rust
+rule:
+  pattern: $P.alloc_slice_copy($X)
+constraints:
+  P: {regex: '^(__P__)$'}
+fix: arena.put_slice($X)
+---
+id: unmanaged-bump-put-str
+language: rust
+rule:
+  pattern: $P.alloc_str($X)
+constraints:
+  P: {regex: '^(__P__)$'}
+fix: arena.put_str($X)
+
+---
+# `vec_in![a; v; n]` (the repeat form) before the list form.
+id: unmanaged-vec-in-elem
+language: rust
+rule:
+  pattern: vec_in![$P; $X; $N]
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_elem_in(&arena, $X, $N)
+---
+id: unmanaged-vec-in-list
+language: rust
+rule:
+  pattern: vec_in![$P; $$$R]
+  not: {pattern: "vec_in![$P; $X; $N]"}
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_iter_in(&arena, [$$$R])
+---
+id: unmanaged-to-vec-in
+language: rust
+rule:
+  pattern: $S.to_vec_in($P)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_slice_in(&arena, $S)
+---
+# Sorted maps convert always (v3 section 5); B-trees do NOT (JUDGEMENT: the ~512-entry threshold
+# and interleaved inserts), so no rule names `BTreeMap`/`BTreeSet`.
+id: unmanaged-sorted-map-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(SortedMap|ASortedMap)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameSortedMap::new()
+---
+id: unmanaged-sorted-set-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(SortedSet|ASortedSet)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameSortedSet::new()
+---
+id: unmanaged-sorted-map-with-capacity
+language: rust
+rule:
+  pattern: $T::with_capacity_in($N, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(SortedMap|ASortedMap)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameSortedMap::with_capacity_in(&arena, $N)
+---
+id: unmanaged-texts-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(Texts|ATexts)$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameTexts::new()
+---
+id: unmanaged-lists-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(Lists|ALists)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameLists::new()

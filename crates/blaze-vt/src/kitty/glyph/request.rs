@@ -587,7 +587,7 @@ mod tests {
 
     #[test]
     fn register_payload_size_cap() {
-        let mut data = std::vec::Vec::from(&b"r;;"[..]);
+        let mut data = alloc::vec::Vec::from(&b"r;;"[..]);
         data.resize(3 + (MAX_PAYLOAD_SIZE / 3 + 1) * 4, b'A');
         assert_eq!(
             register(&data).decode_glyf_payload(alloc()).unwrap_err(),

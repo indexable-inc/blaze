@@ -2,9 +2,9 @@
 //! snapshot & restore (`snapshot.rs`).
 
 use core::fmt;
-use std::collections::BTreeMap;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec as StdVec;
 
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
@@ -150,7 +150,7 @@ fn check_style_refs<P: Planted<VtPlant>>(
         }
     }
     if s.styles.live() != named.len() {
-        return Err(Broken::Harness(std::format!(
+        return Err(Broken::Harness(alloc::format!(
             "{name}: {} styles live but {} named: style leak",
             s.styles.live(),
             named.len()
@@ -637,14 +637,15 @@ impl SnapOp {
     }
 
     fn write_bytes(&self, out: &mut StdVec<u8>) {
-        use std::io::Write as _;
+        use core::fmt::Write as _;
+        let out = &mut crate::model::ByteSink(out);
         let _ = match self {
             SnapOp::PrintAscii(s) => write!(out, "{s}"),
-            SnapOp::PrintWide => out.write_all("漢".as_bytes()),
-            SnapOp::PrintCombining => out.write_all("e\u{0301}".as_bytes()),
-            SnapOp::Cr => out.write_all(b"\r"),
-            SnapOp::Lf => out.write_all(b"\n"),
-            SnapOp::Bs => out.write_all(b"\x08"),
+            SnapOp::PrintWide => out.write_str("漢"),
+            SnapOp::PrintCombining => out.write_str("e\u{0301}"),
+            SnapOp::Cr => out.write_str("\r"),
+            SnapOp::Lf => out.write_str("\n"),
+            SnapOp::Bs => out.write_str("\x08"),
             SnapOp::Cup(r, c) => write!(out, "\x1b[{r};{c}H"),
             SnapOp::Cuu(n) => write!(out, "\x1b[{n}A"),
             SnapOp::Cud(n) => write!(out, "\x1b[{n}B"),
@@ -660,7 +661,7 @@ impl SnapOp {
             SnapOp::El(m) => write!(out, "\x1b[{m}K"),
             SnapOp::Ed(m) => write!(out, "\x1b[{m}J"),
             SnapOp::Stbm(t, b) => write!(out, "\x1b[{t};{b}r"),
-            SnapOp::SgrReset => out.write_all(b"\x1b[0m"),
+            SnapOp::SgrReset => out.write_str("\x1b[0m"),
             SnapOp::SgrFlag(f) => write!(out, "\x1b[{f}m"),
             SnapOp::SgrUnderline(u) => write!(out, "\x1b[4:{u}m"),
             SnapOp::SgrFgPal(i) => write!(out, "\x1b[38;5;{i}m"),
@@ -670,7 +671,7 @@ impl SnapOp {
             SnapOp::DecMode(m, on) => write!(out, "\x1b[?{m}{}", if *on { 'h' } else { 'l' }),
             SnapOp::CursorShape(s) => write!(out, "\x1b[{s} q"),
             SnapOp::HyperlinkStart(id) => write!(out, "\x1b]8;id=k{id};https://ex/{id}\x1b\\"),
-            SnapOp::HyperlinkEnd => out.write_all(b"\x1b]8;;\x1b\\"),
+            SnapOp::HyperlinkEnd => out.write_str("\x1b]8;;\x1b\\"),
             SnapOp::Title(t) => write!(out, "\x1b]2;title-{t}\x1b\\"),
             SnapOp::Pwd(p) => write!(out, "\x1b]7;file://localhost/dir/{p}\x1b\\"),
             SnapOp::Palette(i, r, g, b) => {
@@ -690,7 +691,7 @@ fn snapshot_round_trip_property(
     let ops = tape.vec(1..=45, "ops", |t| SnapOp::draw(t, cols, rows));
 
     let mut orig = Terminal::new_planted(opts(cols, rows), heap(), plant)
-        .map_err(|e| Broken::Harness(std::format!("heap refused: {e:?}")))?;
+        .map_err(|e| Broken::Harness(alloc::format!("heap refused: {e:?}")))?;
     let mut stream = StdVec::new();
     for op in &ops {
         stream.clear();
@@ -699,11 +700,11 @@ fn snapshot_round_trip_property(
     }
 
     let snap = capture(&orig, heap())
-        .map_err(|e| Broken::Harness(std::format!("snapshot refused: {e:?}")))?;
+        .map_err(|e| Broken::Harness(alloc::format!("snapshot refused: {e:?}")))?;
     let mut restored = Terminal::new_planted(opts(cols, rows), heap(), plant)
-        .map_err(|e| Broken::Harness(std::format!("heap refused: {e:?}")))?;
+        .map_err(|e| Broken::Harness(alloc::format!("heap refused: {e:?}")))?;
     restore(&mut restored, &snap)
-        .map_err(|e| Broken::Harness(std::format!("restore failed: {e}")))?;
+        .map_err(|e| Broken::Harness(alloc::format!("restore failed: {e}")))?;
 
     compare_terminals(&orig, &restored)?;
 

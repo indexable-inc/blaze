@@ -46,6 +46,22 @@ use crate::job_texts::{JobTexts, Packs};
 use crate::proc_runner::ProcRunner;
 use crate::store::{SharedSnapshot, Store, StoreSnapshot};
 
+/// Why run_names.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The snapshot's refusal of a build-script record, kept as the words of why a crate's
+    /// environment could not be made ([`RunEnvs`]).
+    EnvWords,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::EnvWords => "env-words: a crate's environment made by need keeps why it could not be made as words (`RunEnvs::made`, job_texts.rs `EnvsByNeed`), and each `env!` and include of that crate is refused by name; the snapshot's refusal is named in them",
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "run_names_tests.rs"]
 mod tests;
@@ -727,6 +743,31 @@ impl fmt::Display for RunNamesError {
             RunNamesError::Trees { why } => write!(f, "{why}"),
             RunNamesError::Items { crate_name, why } => write!(f, "the program's names records: the items record of `{crate_name}`: {why:?}"),
             RunNamesError::Form(error) => write!(f, "the record of the program's names rows at the certificate: {error} ({at})"),
+        }
+    }
+}
+
+/// Why [`names_in`] made no names records: the one way it fails. Plain data, so `Send`: a code
+/// worker that makes its own names records sends it to the export's dispatcher (engine_export.rs
+/// `ExportFromWorker::NamesFailed`), where a [`RunNamesError`] (which holds a `CliError`) cannot go.
+#[derive(Clone, Debug)]
+pub(crate) enum NamesInError {
+    /// The items record of `crate_name` could not be opened for its edition ([`NamesError::Items`]).
+    Items { crate_name: &'static str, why: ItemsRecordError },
+}
+
+impl fmt::Display for NamesInError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NamesInError::Items { crate_name, why } => write!(f, "the program's names records: the items record of `{crate_name}`: {why:?}"),
+        }
+    }
+}
+
+impl From<NamesInError> for RunNamesError {
+    fn from(error: NamesInError) -> RunNamesError {
+        match error {
+            NamesInError::Items { crate_name, why } => RunNamesError::Items { crate_name, why },
         }
     }
 }
@@ -1559,7 +1600,7 @@ pub(crate) fn names_of<'n, 'm: 'n>(
 ) -> Result<NamesRecords<'n>, RunNamesError> {
     let _cx = cx.span("run names: open the names records");
     let crates = crates_of(cx, found, owner, store, kept, read, env, dirs, frame, heap)?;
-    names_in(cx, root, crates, procs, seen, frame)
+    Ok(names_in(cx, root, crates, procs, seen, frame)?)
 }
 
 /// [`names_of`], opening every dependency crate past the owner on demand through `by_need`
@@ -1584,7 +1625,7 @@ pub(crate) fn names_of_by_need<'n, 'm: 'n>(
 ) -> Result<NamesRecords<'n>, RunNamesError> {
     let _cx = cx.span("run names: open the names records");
     let crates = crates_of_by_need(cx, found, owner, store, kept, read, by_need, env, dirs, frame, heap)?;
-    names_in(cx, root, crates, procs, seen, frame)
+    Ok(names_in(cx, root, crates, procs, seen, frame)?)
 }
 
 /// The [`RunCrates`] of `found` ([`names_of`]'s first half, on the command thread): what every
@@ -1725,7 +1766,10 @@ impl<'n> RunEnvs<'n> {
             Some(name) => {
                 let found = self.scripts.binary_search_by_key(&at, |(row, _)| *row).ok().and_then(|i| self.scripts.get(i)).filter(|(_, input)| input.name == name);
                 let (_, input) = found.ok_or("its build-script run has no row in the answer, or a row that failed (run_names.rs `Program::scripts`)")?;
-                let bytes = self.snapshot.get(input.at).map_err(|_| "its build-script record could not be read from the store's snapshot")?;
+                let bytes = self.snapshot.get(input.at).map_err(|why| {
+                    bstd::error::ignored(why, Ignore::EnvWords);
+                    "its build-script record could not be read from the store's snapshot (the snapshot refused the read)"
+                })?;
                 let bytes = bytes.ok_or("its build-script record is not in the store's snapshot")?;
                 match blaze_drive::record::open(bytes) {
                     Ok(blaze_drive::record::Stored::Whole(view)) => Some(view.payload),
@@ -1906,7 +1950,7 @@ pub(crate) fn names_in<'n>(
     procs: crate::job_texts::Procs<'n>,
     seen: &'n TreesSeen,
     frame: &'n Frame,
-) -> Result<NamesRecords<'n>, RunNamesError> {
+) -> Result<NamesRecords<'n>, NamesInError> {
     let RunCrates { list, crates: opened, rows, scripts, lang, corrected, packs, dirs, snapshot, from, heap } = crates;
     // The trees: shared command-wide mapping cache and command-scoped pack directories, so
     // multi-suite `blaze test` never leaks per-suite drivers/FDs or duplicate pack mappings.
@@ -1921,7 +1965,7 @@ pub(crate) fn names_in<'n>(
         RunScope::ByNeed(scope) => ScopeCrates::ByNeed(scope),
     };
     let made = names_records_envs(cx, root, scope, trees, corrected, procs, std::vec::Vec::new_in(Global), envs, Some(snapshot), None, frame, heap.alloc()).map_err(|error| match error {
-        NamesError::Items { at, why } => RunNamesError::Items { crate_name: rows.get(at).map_or("?", |&world_at| CrateGraph::name(list, world_at)), why },
+        NamesError::Items { at, why } => NamesInError::Items { crate_name: rows.get(at).map_or("?", |&world_at| CrateGraph::name(list, world_at)), why },
     })?;
     Ok(NamesRecords { records: made.records, frame, lang_crates: lang, body_sources: Some(made.sources) })
 }

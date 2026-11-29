@@ -585,7 +585,7 @@ impl Line {
             let digit = (value >> shift) & 0xf;
             if digit != 0 || started || shift == 0 {
                 started = true;
-                self.put(&[b"0123456789abcdef"[digit]]);
+                self.put(&[blaze_hex::digit(digit as u8)]);
             }
         }
     }

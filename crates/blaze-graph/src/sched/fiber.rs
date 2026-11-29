@@ -27,20 +27,22 @@
 //! reason. A thread-local whose value a job keeps across a wait is [`Carried`] with the job:
 //! taken off the thread when the job parks and put on the thread that resumes it.
 
-use std::{
+use core::{
     any::Any,
     cell::Cell,
-    fmt, io, mem,
+    fmt, mem,
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
-    panic::{self, AssertUnwindSafe},
+    panic::AssertUnwindSafe,
     ptr,
-    sync::{
-        Arc, Once,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    time::Duration,
+};
+use std::{
+    io, panic,
+    sync::{Arc, Once},
     thread::{self, JoinHandle, Thread},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use blaze_core::lock::LockGuard;
@@ -48,7 +50,7 @@ use blaze_core::lock::LockGuard;
 use super::{
     CoreId, Cores, CounterId, Cycle, JobId, OWN, Spawn, Stats, Suspend, Wait, World, Yielded,
     domain::{Domain, Guard, Scheduler, lock_joined, wait_cell},
-    stack::{FIBER_STACK, Resumed, Stack, Stackful, Yielder},
+    stack::{FIBER_STACK, Resumed, Stack, StackError, Stackful, Yielder},
 };
 use crate::Key;
 
@@ -92,7 +94,7 @@ pub struct Handle {
 #[derive(Debug)]
 pub enum DriverError {
     /// A fiber's stack could not be mapped.
-    Stack { bytes: usize, why: io::Error },
+    Stack { bytes: usize, why: StackError },
     /// A worker's setup (binding it to its core, its QoS class) failed.
     Setup { core: CoreId, why: io::Error },
     /// A worker thread could not be started.
@@ -115,7 +117,7 @@ impl fmt::Display for DriverError {
     }
 }
 
-impl std::error::Error for DriverError {}
+impl core::error::Error for DriverError {}
 
 // dyn: a job's panic payload, carried to `Driver::join` and raised there; cold.
 pub(super) type Panic = Box<dyn Any + Send>;
@@ -397,10 +399,7 @@ fn new_fiber<W: Work>(shared: &Arc<Shared<W>>) -> Result<Fiber<W::Job>, DriverEr
     let bytes = shared.config.stack;
     #[cfg(test)]
     if shared.fail_fibers.load(Ordering::Acquire) {
-        return Err(DriverError::Stack {
-            bytes,
-            why: io::Error::other("a test failed the driver's next fiber"),
-        });
+        return Err(DriverError::Stack { bytes, why: StackError::Planted });
     }
     let stack = Stack::new(bytes).map_err(|why| DriverError::Stack { bytes, why })?;
     let limit = stack.limit();

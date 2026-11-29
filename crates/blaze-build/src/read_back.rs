@@ -20,7 +20,7 @@
 //! Which variant and how many elements are read from the placed bytes on the host side, by
 //! the same layout; the loads that give the leaves are the emitted code's.
 
-use std::alloc::{Allocator, Global};
+use core::alloc::Allocator;
 
 use blaze_emit::{Code, Isa, Os, emit};
 use blaze_inproc::exec::Executable;
@@ -93,15 +93,18 @@ fn int_ty(bytes: u64) -> Option<(Ty, u8)> {
 }
 
 /// The value of type `ty` that `record` holds, read back through emitted code (module doc).
+/// Its scratch (the placed allocations, the function, its code) and the leaves it returns are
+/// in `layouts`' allocator.
 pub fn read_back<A: Allocator + Clone>(
     ty: PTy,
     record: &DataRecord<A>,
     layouts: &mut Layouts<A>,
     cx: &mut LayoutCx<'_, '_>,
-) -> Result<Vec<u64, Global>, ReadBackError> {
+) -> Result<Vec<u64, A>, ReadBackError> {
+    let alloc = layouts.alloc();
     // Place every allocation at its alignment in one buffer of 16-byte words, then fill its
     // relocations: each word is the target allocation's address plus the addend it holds.
-    let mut at = Vec::with_capacity_in(record.allocs.len(), Global);
+    let mut at = Vec::with_capacity_in(record.allocs.len(), alloc.clone());
     let mut end = 0u64;
     for a in record.allocs.iter() {
         let align = 1u64 << a.align.min(4);
@@ -112,7 +115,7 @@ pub fn read_back<A: Allocator + Clone>(
         at.push(start);
         end = start + a.bytes.len() as u64;
     }
-    let mut words: Vec<u128, Global> = Vec::new_in(Global);
+    let mut words: Vec<u128, A> = Vec::new_in(alloc.clone());
     words.resize(end.div_ceil(16) as usize + 1, 0);
     let base = words.as_mut_ptr() as u64;
     // SAFETY: `words` has `end` bytes or more, 16-aligned, alive until the function returns;
@@ -139,7 +142,7 @@ pub fn read_back<A: Allocator + Clone>(
         }
     }
 
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<A, Full>::new_in(64, alloc.clone());
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -147,10 +150,10 @@ pub fn read_back<A: Allocator + Clone>(
     let root = b.param(Ty::PTR);
     let out = b.param(Ty::PTR);
     let mut leaves = 0u32;
-    let mut stack: Vec<Part, Global> = Vec::new_in(Global);
+    let mut stack: Vec<Part, A> = Vec::new_in(alloc.clone());
     stack.push(Part { ty, ptr: root, off: 0, host: base + at[0] });
-    let mut parts: Vec<PTy, A> = Vec::new_in(layouts.alloc());
-    let leaf =|b: &mut Builder<Global, Full>, v: Value, leaves: &mut u32| {
+    let mut parts: Vec<PTy, A> = Vec::new_in(alloc.clone());
+    let leaf =|b: &mut Builder<A, Full>, v: Value, leaves: &mut u32| {
         let wide = match b.ty(v) == Ty::I64 {
             true => v,
             false => b.convert(Op::Zext, Flags::NONE, Ty::I64, v),
@@ -244,7 +247,7 @@ pub fn read_back<A: Allocator + Clone>(
     }
     b.ret(&[]);
     let func = b.finish_verified().map_err(ReadBackError::Build)?;
-    let mut code = Code::new_in(Global);
+    let mut code = Code::new_in(alloc.clone());
     // Every Apple M-series core implements FEAT_LSE; the function has no atomics anyway.
     emit(func.verified(), &[], Isa { lse: true, os: Os::MacOs }, &mut code).map_err(ReadBackError::Emit)?;
     if !code.fixups.is_empty() || !code.relocs.is_empty() {
@@ -252,7 +255,7 @@ pub fn read_back<A: Allocator + Clone>(
     }
     let exec = Executable::written(code.bytes.len(), 0, |o, _| o.copy_from_slice(&code.bytes))
         .map_err(|_| ReadBackError::Record { why: "the code did not map" })?;
-    let mut got: Vec<u64, Global> = Vec::new_in(Global);
+    let mut got: Vec<u64, A> = Vec::new_in(alloc);
     got.resize(leaves as usize, 0);
     // SAFETY: the code is an emitted C function `fn(ptr, ptr)` that reads only the placed
     // allocations (alive in `words`) and writes `leaves` words to `got`.

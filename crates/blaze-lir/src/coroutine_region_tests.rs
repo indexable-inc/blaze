@@ -8,7 +8,7 @@
 //! at 0..16, the local at 16..24, an `i8` tag at 24, 32 bytes aligned to 8. The builder names
 //! the slot at 16; the split places it there and takes the rest as given.
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use super::{PENDING, PREFIX, READY, STATE, agree, own_sig};
 use crate::{
@@ -33,8 +33,8 @@ enum Extra {
 
 /// `let kept = upvar; suspend; return kept`, and `extra`. Gives the body, the saved slot, the
 /// value `upvar + cx`, and the scratch slot (when made).
-fn body(extra: Extra) -> (Func<Global>, SlotId, crate::Value, Option<SlotId>) {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn body(extra: Extra) -> (Func<TestHeap>, SlotId, crate::Value, Option<SlotId>) {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     own_sig(&mut b);
     let [entry, resume, cancel, unresumed] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
     let kept = b.slot(8, 3, SlotKind::Named);
@@ -86,7 +86,7 @@ fn named(kept: SlotId) -> [SlotName; 1] {
 #[test]
 fn a_split_inside_a_region_keeps_its_layout() {
     let (func, kept, _, _) = body(Extra::None);
-    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), Global).expect("the body splits into its region");
+    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).expect("the body splits into its region");
     let l = &split.layout;
     assert_eq!((l.size, l.align, l.tag_offset, l.tag_ty, l.points), (32, 3, 24, Ty::I8, 1));
     assert_eq!(&l.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3 }]);
@@ -102,7 +102,7 @@ fn a_split_inside_a_region_keeps_its_layout() {
 #[test]
 fn a_builder_made_slot_across_a_suspend_is_refused() {
     let (func, kept, _, _) = body(Extra::None);
-    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &[], Global).err();
+    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &[], TestHeap).err();
     assert_eq!(got, Some(CoroutineError::UnnamedAcrossSuspend { slot: kept.0 }));
     std::println!("a builder-made slot across a suspend is UnnamedAcrossSuspend");
 }
@@ -114,7 +114,7 @@ fn a_builder_made_slot_across_a_suspend_is_refused() {
 #[test]
 fn a_scratch_slot_before_the_suspend_is_not_kept() {
     let (func, kept, _, scratch) = body(Extra::ScratchBefore);
-    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), Global).expect("the scratch slot needs no name");
+    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).expect("the scratch slot needs no name");
     let scratch = scratch.expect("made");
     assert!(split.layout.fields.iter().all(|f| f.what != Saved::Slot(scratch)), "{:?}", split.layout.fields);
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
@@ -131,7 +131,7 @@ fn a_scratch_slot_before_the_suspend_is_not_kept() {
 fn an_escaped_scratch_slot_is_refused() {
     let (func, kept, _, scratch) = body(Extra::Escaped);
     let scratch = scratch.expect("made");
-    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), Global).err();
+    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).err();
     assert_eq!(got, Some(CoroutineError::UnnamedAcrossSuspend { slot: scratch.0 }));
     std::println!("an escaped scratch slot is UnnamedAcrossSuspend");
 }
@@ -142,7 +142,7 @@ fn an_escaped_scratch_slot_is_refused() {
 fn control_a_name_past_the_region_is_refused() {
     let (func, kept, _, _) = body(Extra::None);
     let short = Region { end: 23, ..LAID };
-    let got = split_in(func.view(), SHAPE, Panics::NONE, short, &named(kept), Global).err();
+    let got = split_in(func.view(), SHAPE, Panics::NONE, short, &named(kept), TestHeap).err();
     assert_eq!(got, Some(CoroutineError::NameOutside { slot: kept.0, offset: 16 }));
     std::println!("control: a name past the region is NameOutside");
 }
@@ -153,9 +153,9 @@ fn control_a_name_past_the_region_is_refused() {
 #[test]
 fn a_builder_value_across_a_suspend_is_refused() {
     let (func, kept, sum, _) = body(Extra::Value);
-    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), Global).err();
+    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).err();
     assert_eq!(got, Some(CoroutineError::ValueAcrossSuspend { value: sum.index() as u32 }));
-    let old = crate::coroutine::split(func.view(), SHAPE, Global).expect("without a region the value is a field");
+    let old = crate::coroutine::split(func.view(), SHAPE, TestHeap).expect("without a region the value is a field");
     assert!(old.layout.fields.iter().any(|f| f.what == Saved::Value(sum)));
     std::println!("a builder value across a suspend is refused in a laid state");
 }
@@ -166,7 +166,7 @@ fn a_builder_value_across_a_suspend_is_refused() {
 fn a_region_with_another_tag_width_is_refused() {
     let (func, kept, _, _) = body(Extra::None);
     let wide = Region { tag_ty: Ty::I16, ..LAID };
-    assert_eq!(split_in(func.view(), SHAPE, Panics::NONE, wide, &named(kept), Global).err(), Some(CoroutineError::RegionTag { points: 1 }));
+    assert_eq!(split_in(func.view(), SHAPE, Panics::NONE, wide, &named(kept), TestHeap).err(), Some(CoroutineError::RegionTag { points: 1 }));
     std::println!("a region with another tag width is RegionTag");
 }
 

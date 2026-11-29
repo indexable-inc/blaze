@@ -100,9 +100,9 @@ mod threads {
     fn a_timed_acquire_gives_up_on_a_held_lock() {
         let lock = Mutex::new(());
         let held = lock.lock();
-        assert!(lock.try_lock_for(std::time::Duration::from_millis(20)).is_none());
+        assert!(lock.try_lock_for(core::time::Duration::from_millis(20)).is_none());
         drop(held);
-        assert!(lock.try_lock_for(std::time::Duration::from_millis(20)).is_some());
+        assert!(lock.try_lock_for(core::time::Duration::from_millis(20)).is_some());
     }
 }
 

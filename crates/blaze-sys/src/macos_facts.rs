@@ -193,6 +193,8 @@ impl core::fmt::Display for MacFacts {
 
 #[cfg(test)]
 mod tests {
+    use std::string::ToString;
+
     use super::*;
 
     #[test]

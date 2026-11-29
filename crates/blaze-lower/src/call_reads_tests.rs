@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! [`crate::call_reads::CallReads`]: the body expander keeps, per body call, the span of the
 //! body's read list its expansion joined, so the body's D111 finding (a member's proc macro
 //! reading outside its package) can be placed at the call that read (blaze-ladder front2

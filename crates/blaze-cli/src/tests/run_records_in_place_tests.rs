@@ -86,18 +86,36 @@ fn stored() -> std::vec::Vec<Stored> {
     let g = blaze_own::testing::heap().alloc();
     let inputs = [input("app", "/0/app/lib.rs", &[("lib", 1)]), input("lib", "/1/lib/lib.rs", &[("base", 2)]), input("base", "/2/base/lib.rs", &[])];
     let sysroot = Sysroot::default();
-    let names: Names<'static> = blaze_scope::resolve::resolve_crates(&inputs, sysroot, &Files, &blaze_scope::task::Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the three crates' names: {e:?}"));
+    let names: Names<'static> = match blaze_scope::resolve::resolve_crates(&inputs, sysroot, &Files, &blaze_scope::task::Serial, blaze_own::testing::bump()) {
+        Ok(value) => value,
+        Err(e) => panic!("the three crates' names: {e:?}"),
+    };
     let mut out = std::vec::Vec::new();
     for c in names.crates().iter() {
-        let e = blaze_scope::crate_scope::error_record(c.key, c.name, c.edition, g).unwrap_or_else(|e| panic!("exports record of `{}`: {e:?}", c.name));
-        let n = blaze_scope::names_record::encode(c, g).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name));
-        let i = blaze_scope::items_record::encode(c, g).unwrap_or_else(|e| panic!("items record of `{}`: {e:?}", c.name));
+        let e = match blaze_scope::crate_scope::error_record(c.key, c.name, c.edition, g) {
+            Ok(value) => value,
+            Err(e) => panic!("exports record of `{}`: {e:?}", c.name),
+        };
+        let n = match blaze_scope::names_record::encode(blaze_own::testing::arena(), c) {
+            Ok(value) => value,
+            Err(e) => panic!("names record of `{}`: {e:?}", c.name),
+        };
+        let i = match blaze_scope::items_record::encode(c, g) {
+            Ok(value) => value,
+            Err(e) => panic!("items record of `{}`: {e:?}", c.name),
+        };
         // The writer names.rs `scope_record` writes through: the directory is the section, the
         // expansion records are put beside the crate's record (front_load.rs's tests' `payloads`).
-        let split = blaze_scope::expansion_records::write(c, g).unwrap_or_else(|e| panic!("expansions of `{}`: {e}", c.name));
+        let split = match blaze_scope::expansion_records::write(c, g) {
+            Ok(value) => value,
+            Err(e) => panic!("expansions of `{}`: {e}", c.name),
+        };
         let extras: std::vec::Vec<(Key, std::vec::Vec<u8>)> = split.records.iter().map(|r| (Key(r.key), r.bytes.to_vec())).collect();
         let payload = sections::write(0, [&e[..], &[], &n[..], &i[..], &[], &split.directory[..], &[], &[]]);
-        let parts = sections::sections(&payload).unwrap_or_else(|e| panic!("the sections of `{}`: {e}", c.name));
+        let parts = match sections::sections(&payload) {
+            Ok(value) => value,
+            Err(e) => panic!("the sections of `{}`: {e}", c.name),
+        };
         let (names_bytes, items_bytes, expansions_bytes) = (parts.names.to_vec(), parts.items.to_vec(), parts.expansions.to_vec());
         let name = blaze_drive::key::crate_scope_name(&c.key);
         let source = ContentId::of("blaze-cli run records in place test source", c.name.as_bytes());
@@ -188,20 +206,33 @@ fn the_runs_reader_reads_each_crates_sections_in_place() {
     let lent = process(Sim::new(41, Faults::default()), 1);
     let mut store = Placed { place: PlainPlace::new(&lent, false), gets: 0 };
     for one in crates.iter() {
-        store.put(&cx, one.input.at, &one.whole).unwrap_or_else(|e| panic!("the put of {:?}: {e}", one.input.name));
+        if let Err(e) = store.put(&cx, one.input.at, &one.whole) {
+            panic!("the put of {:?}: {e}", one.input.name);
+        }
         for (key, bytes) in one.extras.iter() {
-            store.put_record(&cx, *key, blaze_keyed::kind::ReservedTag::Expansion.tag(), &[&one.whole], bytes).unwrap_or_else(|e| panic!("the expansion record {key:?} of {:?}: {e}", one.input.name));
+            if let Err(e) = store.put_record(&cx, *key, blaze_keyed::kind::ReservedTag::Expansion.tag(), &[&one.whole], bytes) {
+                panic!("the expansion record {key:?} of {:?}: {e}", one.input.name);
+            }
         }
     }
-    store.place.commit().unwrap_or_else(|e| panic!("the commit: {e:?}"));
+    if let Err(e) = store.place.commit() {
+        panic!("the commit: {e:?}");
+    }
     let mut read = EngineRecords::new(g);
     let mut sections_read = 0u64;
     for one in crates.iter() {
-        let records = read.records(&cx, &mut store, &one.input, one.key, g).unwrap_or_else(|e| panic!("in place: {e}"));
+        let records = match read.records(&cx, &mut store, &one.input, one.key, g) {
+            Ok(value) => value,
+            Err(e) => panic!("in place: {e}"),
+        };
         assert_eq!(records.key, one.key, "the record read is another crate's");
         assert_eq!(records.names, &one.names[..], "the names section differs from the payload's");
         assert_eq!(records.items, &one.items[..], "the items section differs from the payload's");
-        let held = store.place.get(one.input.at).unwrap_or_else(|e| panic!("the get: {e:?}")).expect("the record is held");
+        let held = match store.place.get(one.input.at) {
+            Ok(Some(held)) => held,
+            Ok(None) => panic!("the record is held"),
+            Err(e) => panic!("the get: {e:?}"),
+        };
         assert!(held.place.is_ok(), "the record was lent from the arena, not a segment: {:?}", held.place.as_ref().err());
         let mapped = held.bytes.as_ptr_range();
         assert!(mapped.contains(&records.names.as_ptr()), "the names section is not borrowed from the segment's mapping");
@@ -214,8 +245,14 @@ fn the_runs_reader_reads_each_crates_sections_in_place() {
     assert_eq!(first.sections, sections_read, "the sections' bytes are not counted read: {first:?}");
     assert_eq!(store.gets, 3, "one store get a crate");
     // (b) The same crate asked again: a hit, no get, the same bytes where they lie.
-    let again = read.records(&cx, &mut store, &crates[1].input, crates[1].key, g).unwrap_or_else(|e| panic!("the second ask: {e}"));
-    let once = read.records(&cx, &mut store, &crates[1].input, crates[1].key, g).unwrap_or_else(|e| panic!("the third ask: {e}"));
+    let again = match read.records(&cx, &mut store, &crates[1].input, crates[1].key, g) {
+        Ok(value) => value,
+        Err(e) => panic!("the second ask: {e}"),
+    };
+    let once = match read.records(&cx, &mut store, &crates[1].input, crates[1].key, g) {
+        Ok(value) => value,
+        Err(e) => panic!("the third ask: {e}"),
+    };
     assert_eq!(store.gets, 3, "a second ask went to the store");
     assert_eq!(again.names.as_ptr(), once.names.as_ptr(), "a hit handed out other bytes");
     let after = read.counts();
@@ -240,7 +277,9 @@ fn a_record_still_in_the_arena_is_refused_by_name() {
     let lent = Lent::with_visibility(driven, g, blaze_cas::plain::Visibility::AfterCommit);
     let mut store = Placed { place: PlainPlace::new(&lent, false), gets: 0 };
     let one = &crates[2];
-    store.put(&cx, one.input.at, &one.whole).unwrap_or_else(|e| panic!("the put: {e}"));
+    if let Err(e) = store.put(&cx, one.input.at, &one.whole) {
+        panic!("the put: {e}");
+    }
     let mut read = EngineRecords::new(g);
     match read.records(&cx, &mut store, &one.input, one.key, g) {
         Err(error @ ReadError::NotInPlace { why: NotInPlace::Arena { .. }, .. }) => {
@@ -257,9 +296,14 @@ fn a_record_still_in_the_arena_is_refused_by_name() {
     // directly from the 16-byte-aligned shared arena with zero copies.
     let live = process(Sim::new(43, Faults::default()), 2);
     let mut live_store = Placed { place: PlainPlace::new(&live, false), gets: 0 };
-    live_store.put(&cx, one.input.at, &one.whole).unwrap_or_else(|e| panic!("the put: {e}"));
+    if let Err(e) = live_store.put(&cx, one.input.at, &one.whole) {
+        panic!("the put: {e}");
+    }
     let mut live_read = EngineRecords::new(g);
-    let _ = live_read.records(&cx, &mut live_store, &one.input, one.key, g).unwrap_or_else(|e| panic!("InArena read: {e}"));
+    let _records = match live_read.records(&cx, &mut live_store, &one.input, one.key, g) {
+        Ok(value) => value,
+        Err(e) => panic!("InArena read: {e}"),
+    };
     assert_eq!(live_read.counts().copied, 0, "InArena read copied");
 }
 
@@ -274,7 +318,10 @@ fn a_misaligned_section_is_refused_by_name() {
     let base: &'static [u8] = blaze_scope::resolve::aligned(&[7u8; 64], blaze_own::testing::bump());
     let name: Name = blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId::of("blaze-cli run records in place test crate", b"bent")));
     let mut counts = crate::engine_records::ReadCounts::default();
-    let whole = <InPlace as Route>::section(name, "names section", &base[..32], &mut counts, g).unwrap_or_else(|e| panic!("CONTROL: an aligned section was refused: {e}"));
+    let whole = match <InPlace as Route>::section(name, "names section", &base[..32], &mut counts, g) {
+        Ok(value) => value,
+        Err(e) => panic!("CONTROL: an aligned section was refused: {e}"),
+    };
     assert_eq!(whole.as_ptr(), base.as_ptr(), "CONTROL: the aligned section was not borrowed");
     match <InPlace as Route>::section(name, "names section", &base[1..33], &mut counts, g) {
         Err(error @ ReadError::Misaligned { which: "names section", .. }) => {
@@ -352,9 +399,13 @@ fn exports_cache_serves_repeat_reads_without_store_gets() {
     let lent = process(Sim::new(47, Faults::default()), 1);
     let mut store = Placed { place: PlainPlace::new(&lent, false), gets: 0 };
     for one in crates.iter() {
-        store.put(&cx, one.input.at, &one.whole).unwrap_or_else(|e| panic!("put: {e}"));
+        if let Err(e) = store.put(&cx, one.input.at, &one.whole) {
+            panic!("put: {e}");
+        }
     }
-    store.place.commit().unwrap_or_else(|e| panic!("commit: {e:?}"));
+    if let Err(e) = store.place.commit() {
+        panic!("commit: {e:?}");
+    }
     let mut read = EngineRecords::new(g);
     let first = read.exports::<crate::engine_records::InPlace>(&cx, &mut store, &crates[0].input, g).expect("first exports read");
     assert_eq!(store.gets, 1, "first read hits the store once");

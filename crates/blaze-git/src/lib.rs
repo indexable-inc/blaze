@@ -585,6 +585,9 @@ pub enum GitFile {
     Wire,
     Merge,
     Infect,
+    /// A rebase/am state file (`msgnum`, `end`, `next`, `last`) under `.git/rebase-merge` or
+    /// `.git/rebase-apply`.
+    RepoStateFile,
 }
 
 /// Specific cause of a [`GitError`].

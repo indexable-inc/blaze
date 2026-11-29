@@ -96,15 +96,6 @@ impl fmt::Display for Bad {
 
 impl core::error::Error for Bad {}
 
-/// Appends `n` as LEB128.
-pub fn leb<A: Allocator>(out: &mut Vec<u8, A>, mut n: u64) {
-    while n >= 0x80 {
-        out.push((n as u8) | 0x80);
-        n >>= 7;
-    }
-    out.push(n as u8);
-}
-
 pub const fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
@@ -132,26 +123,14 @@ struct Leb<'a> {
 impl Leb<'_> {
     fn number(&mut self) -> Result<u64, Bad> {
         let start = self.at;
-        let mut n = 0u64;
-        for i in 0..10 {
-            // `end` is at most the input's length (each reader is made so).
-            if self.at >= self.end || self.at >= self.input.len() {
-                return Err(Bad::Truncated { at: self.at });
-            }
-            let byte = self.input[self.at];
-            self.at += 1;
-            if i == 9 && byte > 1 {
-                return Err(Bad::Overlong { at: start });
-            }
-            n |= u64::from(byte & 0x7f) << (7 * i);
-            if byte & 0x80 == 0 {
-                if byte == 0 && i > 0 {
-                    return Err(Bad::NotShortest { at: start });
-                }
-                return Ok(n);
-            }
-        }
-        Err(Bad::Overlong { at: start })
+        // `end` is at most the input's length (each reader is made so): a number cut short runs
+        // out there.
+        let end = self.end.min(self.input.len());
+        blaze_leb128::read_u64_shortest(&self.input[..end], &mut self.at).map_err(|error| match error {
+            blaze_leb128::LebError::NotShortest { .. } => Bad::NotShortest { at: start },
+            blaze_leb128::LebError::Overflow => Bad::Overlong { at: start },
+            blaze_leb128::LebError::Truncated | blaze_leb128::LebError::PlaceTooSmall { .. } => Bad::Truncated { at: end },
+        })
     }
 }
 
@@ -197,8 +176,8 @@ pub fn write<A: Allocator, S: Allocator, K: Allocator + Clone>(
             index.insert(row.event.key, table.len() as u64);
         }
     }
-    leb(out, rows.len() as u64);
-    leb(out, table.len() as u64);
+    blaze_leb128::write_u64_in(out, rows.len() as u64);
+    blaze_leb128::write_u64_in(out, table.len() as u64);
     for key in table.iter() {
         out.extend_from_slice(key);
     }
@@ -222,10 +201,10 @@ pub fn write<A: Allocator, S: Allocator, K: Allocator + Clone>(
                     (false, None) => unreachable!("the table holds every key of the block"),
                 },
             };
-            leb(scratch, value);
+            blaze_leb128::write_u64_in(scratch, value);
             before = *row;
         }
-        leb(out, scratch.len() as u64);
+        blaze_leb128::write_u64_in(out, scratch.len() as u64);
         out.extend_from_slice(scratch);
     }
     Ok(())

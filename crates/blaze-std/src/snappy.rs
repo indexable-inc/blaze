@@ -221,40 +221,23 @@ fn snappy_hash(seq: u32) -> usize {
 #[inline]
 fn write_varint_u32<A: Allocator>(
     cur: &mut ByteCursor<'_, A>,
-    mut value: u32,
+    value: u32,
 ) -> Result<(), SnappyError> {
-    cur.try_reserve(5)?;
-    loop {
-        let low = u8::try_from(value & 0x7F).unwrap_or(0);
-        value >>= 7;
-        if value == 0 {
-            let _ = cur.push_within_cap(low);
-            return Ok(());
-        }
-        let _ = cur.push_within_cap(low | 0x80);
-    }
+    let (bytes, len) = blaze_leb128::encode_u64(u64::from(value));
+    cur.try_write_slice(&bytes[..len])?;
+    Ok(())
 }
 
+/// The preamble's length: a LEB128 `u32` of at most 5 bytes (blaze-leb128, the one home).
 fn decode_varint_u32(input: &[u8]) -> Result<(u32, usize), SnappyError> {
-    let mut value: u32 = 0;
-    let mut shift: u32 = 0;
-    let mut pos: usize = 0;
-    loop {
-        let byte = *input.get(pos).ok_or(SnappyError::Truncated)?;
-        pos += 1;
-        if shift == 28 {
-            if byte > 0x0F {
-                return Err(SnappyError::InvalidVarint);
-            }
-            value |= u32::from(byte) << 28;
-            return Ok((value, pos));
-        }
-        value |= u32::from(byte & 0x7F) << shift;
-        if (byte & 0x80) == 0 {
-            return Ok((value, pos));
-        }
-        shift += 7;
-    }
+    let mut pos = 0;
+    let value = blaze_leb128::read_u32(input, &mut pos).map_err(|error| match error {
+        blaze_leb128::LebError::Truncated => SnappyError::Truncated,
+        blaze_leb128::LebError::Overflow
+        | blaze_leb128::LebError::NotShortest { .. }
+        | blaze_leb128::LebError::PlaceTooSmall { .. } => SnappyError::InvalidVarint,
+    })?;
+    Ok((value, pos))
 }
 
 #[inline]

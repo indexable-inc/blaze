@@ -10,14 +10,14 @@ defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGra
 name = "Blaze"
 globs = ["Blaze.*"]
 
-# Models as `hir-ty-lean` emits them, one module per function, byte for byte (the golden tests
-# of crates/hir-ty-lean compare them).
+# Models as the old front end's translator (`hir-ty-lean`, deleted with it) emitted them, one
+# module per function, byte for byte; no translator on the new layer writes them yet.
 [[lean_lib]]
 name = "BlazeModel"
 globs = ["BlazeModel.+"]
 
-# MIR bodies as `hir-ty-lean`'s encoder writes them (`embed.rs`), one module per function, byte
-# for byte (the golden tests compare them): terms of `Blaze.Mir.Program`.
+# MIR bodies as the deleted `hir-ty-lean`'s encoder wrote them (`embed.rs`), one module per
+# function: terms of `Blaze.Mir.Program`.
 [[lean_lib]]
 name = "BlazeMir"
 globs = ["BlazeMir.+"]
@@ -35,9 +35,8 @@ name = "BlazeGraph"
 srcDir = "../crates/blaze-graph/lean"
 globs = ["BlazeGraph.+"]
 
-# blaze-core's proofs, beside its `src/`: over the models of its own functions, which
-# crates/hir-ty-lean's golden test holds to what the translator emits from the crate's source
-# (lean/BlazeModel/blaze_core). When `blaze prove` is the gate, the models are its outputs
+# blaze-core's proofs, beside its `src/`: over the models of its own functions, which the deleted
+# hir-ty-lean emitted from the crate's source (lean/BlazeModel/blaze_core). When `blaze prove` is the gate, the models are its outputs
 # and this library goes (docs/v2/plan/design/proofs-for-sans-io.md, section 5).
 [[lean_lib]]
 name = "BlazeCore"

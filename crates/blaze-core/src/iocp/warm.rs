@@ -153,7 +153,7 @@ impl Drop for Remote {
                     self.launcher,
                     Handle::from_raw(value as usize as *mut c_void),
                     Handle::NULL,
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     0,
                     Bool::FALSE,
                     DUPLICATE_CLOSE_SOURCE,

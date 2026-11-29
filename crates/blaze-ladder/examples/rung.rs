@@ -1,4 +1,4 @@
-//! Runs one rung (or support program) in this process, as tests/ladder.rs does, and prints its
+//! Runs one rung (or support program) in this process, as tests/ladder_front2.rs does, and prints its
 //! status, or the first refusal of the stage that stopped it, with every finding. The quick
 //! probe of a rung that is not running yet: `examplerun.sh blaze-ladder rung 7b-dyn`. A hosted
 //! program needs a host table and is refused here (`RunError::NoHost`); tests/hosted.rs runs it.
@@ -17,7 +17,11 @@ fn main() {
     let dir = rungs::ladder().join(&rung);
     let files = rungs::sources(&dir);
     let views: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
-    match blaze_ladder::run::run(&views, "src/main.rs", None, rungs::x::overflow_of(&dir), heap.shared()) {
+    let edition = rungs::x::edition_of(&dir);
+    // A blaze edition builds against the real libraries: the toolchain's shelf.
+    let shelf = rungs::x::on_shelf(&edition).then(rungs::x::shelf);
+    let new = blaze_ladder::run::NewFront { package: "ladder", edition: &edition, shelf: shelf.as_deref(), overflow: rungs::x::overflow_of(&dir) };
+    match blaze_ladder::run::run(&views, "src/main.rs", None, new, heap.shared()) {
         Ok(status) => println!("{rung}: status {status}"),
         Err(error) => {
             println!("{rung}: {error}");

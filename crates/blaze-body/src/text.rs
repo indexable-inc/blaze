@@ -152,11 +152,7 @@ pub fn print<W: Write>(body: &BodyRef<'_>, w: &mut W) -> Result<(), PrintError> 
         match d.kind {
             ConstKind::Scalar { bits } => write!(w, "scalar 0x{bits:x}")?,
             ConstKind::Bytes { .. } => {
-                w.write_str("bytes \"")?;
-                for byte in b.bytes(Const(c))? {
-                    write!(w, "{byte:02x}")?;
-                }
-                w.write_str("\"")?;
+                write!(w, "bytes \"{}\"", blaze_hex::Hex(b.bytes(Const(c))?))?;
             }
             ConstKind::Item { key, args } => item(w, "item", key, args)?,
             ConstKind::Promoted(i) => write!(w, "promoted {i}")?,
@@ -993,7 +989,7 @@ impl<A: Allocator + Copy> Parser<A> {
                         self.bytes.clear();
                         while !c.tight("\"") {
                             let start = c.at;
-                            let pair = c.rest().get(..2).and_then(|h| u8::from_str_radix(h, 16).ok());
+                            let pair = c.rest().as_bytes().get(..2).and_then(|h| blaze_hex::decode_array::<1>(h).ok()).map(|[byte]| byte);
                             let byte = pair.ok_or_else(|| Cur { at: start, ..*c }.err(ParseWhat::Expected("a hex byte")))?;
                             self.bytes.push(byte);
                             c.at += 2;

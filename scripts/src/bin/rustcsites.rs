@@ -27,7 +27,7 @@
 use std::path::{Path, PathBuf};
 
 use blaze_script::{
-    Map, Value, fail,
+    Map, Value, fail, json,
     pyjson::dumps_indent,
     pystr::{is_space, is_word, lstrip},
     regex::Regex,
@@ -114,8 +114,8 @@ fn asks_blaze(lines: &[&str], index: usize) -> bool {
 }
 
 /// The `.rs` files under crates/ in `os.walk`'s order: a directory's files (by name) before its
-/// directories (by name, not `target`, not crates/harness, not a link), each path from the
-/// root.
+/// directories (by name, not `target`, not crates/harness/vendor (others' code, as vendor/ is),
+/// not a link), each path from the root.
 fn rust_files(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut todo = vec!["crates".to_owned()];
@@ -129,7 +129,7 @@ fn rust_files(root: &Path) -> Vec<String> {
             let link = entry.file_type().is_ok_and(|t| t.is_symlink());
             // `os.walk` counts a link to a directory as a directory, and does not enter it.
             if entry.path().is_dir() {
-                if !link && name != "target" && !(dir == "crates" && name == "harness") {
+                if !link && name != "target" && !(dir == "crates/harness" && name == "vendor") {
                     dirs.push(name);
                 }
             } else {
@@ -191,15 +191,16 @@ fn main() {
     if std::env::args().skip(1).any(|it| it == "--record") {
         let mut sorted: Vec<&(String, Vec<usize>)> = found.iter().collect();
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        let counts: Map<String, Value> = sorted.iter().map(|(path, lines)| (path.clone(), Value::from(lines.len()))).collect();
-        if let Err(e) = std::fs::write(&sites, dumps_indent(&Value::Object(counts), 1) + "\n") {
+        if let Err(e) = std::fs::write(&sites, sites_text(&sorted)) {
             fail(SCRIPT, &blaze_script::os_error(&e, &sites.to_string_lossy()));
         }
         println!("recorded {total} places in {} files", found.len());
         return;
     }
-    let recorded: Map<String, Value> = match std::fs::read_to_string(&sites).map(|it| serde_json::from_str::<Map<String, Value>>(&it)) {
-        Ok(Ok(recorded)) => recorded,
+    // Strict: a path recorded twice is refused.
+    let recorded: Map = match std::fs::read_to_string(&sites).map(|it| json::parse(&it).map(Value::into_map)) {
+        Ok(Ok(Some(recorded))) => recorded,
+        Ok(Ok(None)) => fail(SCRIPT, &format!("{} is not a JSON object", sites.display())),
         Ok(Err(e)) => fail(SCRIPT, &format!("{} is not a JSON object: {e}", sites.display())),
         Err(e) => fail(SCRIPT, &blaze_script::os_error(&e, &sites.to_string_lossy())),
     };
@@ -214,8 +215,9 @@ fn main() {
             println!("{path}: {now} places, {was} recorded; `blaze run -q -p scripts --bin rustcsites -- --record` lowers it");
         }
     }
-    for (path, was) in &recorded {
+    for (path, was) in recorded.iter() {
         if !found.iter().any(|(it, _)| it == path) {
+            let was = json::to_string(was);
             println!("{path}: no place, {was} recorded; `blaze run -q -p scripts --bin rustcsites -- --record` lowers it");
         }
     }
@@ -229,9 +231,25 @@ fn main() {
     println!("{total} places start rustc, rustdoc, cargo or rustup, none new");
 }
 
+/// `sites.json`: each file's count of places, in `sorted`'s order, as Python's
+/// `json.dumps(indent=1)` wrote it, with a newline (integers only, so the bytes are the file's).
+fn sites_text(sorted: &[&(String, Vec<usize>)]) -> String {
+    let counts = json::object(sorted.iter().map(|(path, lines)| (path.as_str(), json::of(&lines.len()))));
+    dumps_indent(&counts, 1) + "\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The recorded file's exact bytes, and a path recorded twice refused.
+    #[test]
+    fn the_record_is_its_bytes() {
+        let (one, two) = (("a/b.rs".to_owned(), vec![3, 9]), ("c.rs".to_owned(), vec![1]));
+        assert_eq!(sites_text(&[&one, &two]), "{\n \"a/b.rs\": 2,\n \"c.rs\": 1\n}\n");
+        assert_eq!(sites_text(&[]), "{}\n");
+        assert!(json::parse("{\"c.rs\": 1, \"c.rs\": 2}").is_err());
+    }
 
     /// The refinement: `code_of` gives what the Python's `RAW.sub` gave (each expectation is
     /// Python 3.13's), and a place is found where the Python found one.

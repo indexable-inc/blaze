@@ -69,7 +69,7 @@
 //! plus an offset"), so the outputs drop them.
 
 use alloc::vec::Vec;
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 use core::{convert::Infallible, fmt};
 
 use crate::{

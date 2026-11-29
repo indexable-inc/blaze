@@ -5,7 +5,7 @@
 //! The host depends on this crate for the types its buffers hold and for each entry point's
 //! binding table (`harness::panel_fs::insts` is where `panel_fs` binds `insts`); a device build of it
 //! (`artifact = "gpu"`) is the shaders themselves. Which shaders the host takes from here rather
-//! than from Slang is harness-native-render's build.rs's `SLANG` list.
+//! than from Slang is the `SLANG` list of `scripts/src/bin/shaders.rs`.
 pub mod harness;
 pub mod mascot;
 

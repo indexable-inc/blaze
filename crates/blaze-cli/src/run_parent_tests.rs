@@ -686,7 +686,10 @@ fn an_absent_workspace_body_is_refused_and_an_unknown_symbol_is_unknown() {
     drop(lazy);
     // Unknown only once the walk from the roots has stepped every row and no record declares it.
     let mut clean = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
-    assert!(matches!(clean.resolve(&Symbol([9; 32])), Ok(Resolved::Unknown)), "an unknown symbol was answered with a record");
+    match clean.resolve(&Symbol([9; 32])) {
+        Ok(Resolved::Unknown) => {}
+        other => panic!("an unknown symbol was answered with a record: {other:?}"),
+    }
     assert_eq!(calls.get(), 4, "the walk from the roots did not step every row before answering Unknown");
     std::println!("lazy parent: an unchecked body refused by name, an unknown symbol Unknown");
 }
@@ -858,8 +861,14 @@ fn an_unreached_callee_is_walked_to_from_the_roots() {
         Resolved::Waiting => panic!("main waited for its code under `Codes::Serial`"),
     }
     assert_eq!(calls.get(), 3, "a row stepped ahead was made again at its call");
-    assert!(matches!(lazy.resolve(&symbol_of(A)), Err(ParentError::ResolvedTwice { .. })), "a served row was served again");
-    assert!(matches!(lazy.resolve(&symbol_of(B)), Ok(Resolved::Record { .. })), "b, never stepped, is made at its call");
+    match lazy.resolve(&symbol_of(A)) {
+        Err(ParentError::ResolvedTwice { .. }) => {}
+        other => panic!("a served row was served again: {other:?}"),
+    }
+    match lazy.resolve(&symbol_of(B)) {
+        Ok(Resolved::Record { .. }) => {}
+        other => panic!("b, never stepped, is made at its call: {other:?}"),
+    }
     assert_eq!(calls.get(), 4);
     assert_eq!(lazy.tally(), Tally { reached: 4, found: 0, made: 4, unkeyed: 0 });
     std::println!("lazy parent: an unreached callee walked to from the roots; rows stepped ahead served once");
@@ -895,7 +904,10 @@ fn a_records_statics_are_told_once_before_its_publish() {
     assert_eq!(told, [static_of(S), static_of(T)], "the record's statics, its own first, the cycle once");
     assert_eq!(calls.get(), 3, "shout, S and T each made once");
     assert_eq!(lazy.tally(), Tally { reached: 3, found: 0, made: 3, unkeyed: 0 });
-    assert!(matches!(lazy.resolve(&static_of(S)), Ok(Resolved::Unknown)), "a static's symbol was answered as a need");
+    match lazy.resolve(&static_of(S)) {
+        Ok(Resolved::Unknown) => {}
+        other => panic!("a static's symbol was answered as a need: {other:?}"),
+    }
     match lazy.resolve(&symbol_of(LEAF)).expect("leaf resolves") {
         Resolved::Record { data, .. } => assert!(data.is_empty(), "a static told already was sent again"),
         Resolved::Unknown => panic!("leaf is unknown"),
@@ -985,8 +997,10 @@ fn a_record_naming_a_static_told_before_is_a_group_after_its_datum() {
     );
 
     let mut rogue = std::vec::Vec::new();
-    let refused = needs.serve(&mut namers, &need(Needed::Symbol(Symbol([4; 32]))), &mut rogue);
-    assert!(matches!(refused, Err(ParentError::StaticUnsent { record, symbol, touches_tls: false, .. }) if record == [40; 32] && symbol == [0x77; 32]), "{refused:?}");
+    match needs.serve(&mut namers, &need(Needed::Symbol(Symbol([4; 32]))), &mut rogue) {
+        Err(ParentError::StaticUnsent { record, symbol, touches_tls: false, .. }) if record == [40; 32] && symbol == [0x77; 32] => {}
+        refused => panic!("a record naming a static never sent was not refused by name: {refused:?}"),
+    }
     assert!(!frames(&rogue).iter().any(|frame| frame.starts_with("Publish")), "a record naming an unsent static was published: {:?}", frames(&rogue));
     std::println!("run_parent: a record naming a static sent before is a group after the datum's; one never sent is refused");
 }
@@ -1334,7 +1348,10 @@ fn a_record_that_lands_with_no_routine_is_refused_naming_its_fn() {
     let mut folder = ToyFolder::default();
     let mut named = Lazy::new(&cx, Landing { toy: toy(), routine: true }, &mut folder, &mut store, builder(), alloc);
     named.resolve(&symbol_of(MAIN)).expect("`main` resolves with a routine");
-    assert!(matches!(named.resolve(&symbol_of(A)), Ok(Resolved::Record { .. })), "`a` was refused with a routine named");
+    match named.resolve(&symbol_of(A)) {
+        Ok(Resolved::Record { .. }) => {}
+        other => panic!("`a` was refused with a routine named: {other:?}"),
+    }
     std::println!("lazy parent: no routine, `main` runs and `a` is refused: {shown}");
 }
 
@@ -1481,8 +1498,10 @@ fn the_native_library_is_the_first_frame() {
     let mut before = std::vec::Vec::new();
     late.name_personality(Some(CodeSymbol([9; 32])), &mut before).expect("the personality named");
     let mut after = std::vec::Vec::new();
-    let refused = late.tell_native(RecordId([5; 32]), &words, &mut after);
-    assert!(matches!(refused, Err(ParentError::NativeLate { slots: 1 })), "a late library was not refused: {refused:?}");
+    match late.tell_native(RecordId([5; 32]), &words, &mut after) {
+        Err(ParentError::NativeLate { slots: 1 }) => {}
+        refused => panic!("a late library was not refused: {refused:?}"),
+    }
     assert!(after.is_empty(), "a refused library wrote a frame");
     std::println!("native: the library told first, its words slots 0 and 1; told late refused");
 }

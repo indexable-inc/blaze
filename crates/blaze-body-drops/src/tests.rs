@@ -6,12 +6,12 @@
 //! Types are handles: t0 `()`, t1 `bool`, t2 a type with drop glue, t3 a struct of four t2
 //! fields, t4 `u32`, t5 a type parameter.
 
-use std::alloc::Global;
-use std::format;
-use std::println;
-use std::string::String;
-use std::vec;
-use std::vec::Vec;
+// Rust's `alloc`, so the tests name no Rust `std` path (bstd's test surface is not built: S5b).
+use alloc::alloc::Global;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use blaze_body::body::PTy;
 use blaze_body::{
@@ -249,7 +249,6 @@ bb2:
 fn a_local_dropped_on_every_path_keeps_its_drop() {
     let facts = Facts { at: &[(2, DropState::Init)], no_drop: &[], generic: &[] };
     check(ALWAYS, &facts, ALWAYS);
-    println!("drops: a local dropped on every path keeps its one drop");
 }
 
 /// `let x = f(); if c { g(x) }; h();` with `h` unwinding: `x` is moved on one arm only.
@@ -324,7 +323,6 @@ bb7 cleanup:
   resume
 ";
     check(ONE_ARM, &ONE_ARM_FACTS, want);
-    println!("drops: a local moved on one arm gets one flag, tested on both paths");
 }
 
 /// Prints "drops: a forgotten clear at the move is caught: _2 dropped while moved out".
@@ -333,7 +331,6 @@ fn a_flag_kept_at_the_move_is_caught() {
     let out = run(ONE_ARM, &ONE_ARM_FACTS, Plant::KeepFlagAtMove);
     let found = first_bad_drop(&out).expect("the checker catches the planted bug");
     assert!(found.starts_with("_2 dropped while moved out at "), "{found}");
-    println!("drops: a forgotten clear at the move is caught: {found}");
 }
 
 const ALL_PATHS: &str = "\
@@ -358,7 +355,6 @@ fn a_local_moved_on_every_path_loses_its_drop() {
     let facts = Facts { at: &[(3, DropState::Uninit)], no_drop: &[], generic: &[] };
     let want = ALL_PATHS.replace("  drop _1 then bb3 unwind continue\n", "  goto bb3\n");
     check(ALL_PATHS, &facts, &want);
-    println!("drops: a local moved on every path loses its drop and has no flag");
 }
 
 const PARTIAL: &str = "\
@@ -415,7 +411,6 @@ bb3:
   return
 ";
     check(PARTIAL, &facts, want);
-    println!("drops: a struct with field 1 moved drops fields 0, 2, 3 in order, each landing dropping the rest");
 }
 
 /// `let a = f(); let b = g();` with `g` unwinding into the scope's cleanup, which the lowering
@@ -456,7 +451,6 @@ fn a_call_between_two_locals_unwinds_dropping_only_the_first() {
     };
     let want = TWO.replace("bb4 cleanup:\n  drop _2 then bb5 unwind terminate\n", "bb4 cleanup:\n  goto bb5\n");
     check(TWO, &facts, &want);
-    println!("drops: the call's unwind edge reaches a cleanup that drops only the first local");
 }
 
 const NO_DROP: &str = "\
@@ -485,7 +479,6 @@ fn a_type_that_needs_no_drop_loses_its_drop() {
     let facts = Facts { at: &[(4, DropState::Init), (5, DropState::Init)], no_drop: &[4], generic: &[5] };
     let want = NO_DROP.replace("  drop _1 then bb4 unwind continue\n", "  goto bb4\n");
     check(NO_DROP, &facts, &want);
-    println!("drops: a type that needs no drop loses its drop; a generic one keeps it");
 }
 
 /// Non-field projections (`Deref`, `DerefBox`, `Index`, `ConstIndex`, `Downcast`) resolve their

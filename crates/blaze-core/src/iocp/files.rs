@@ -61,7 +61,7 @@ pub(super) fn open(wide: &[u16], access: Access) -> io::Result<OwnedHandle> {
             wide.as_ptr(),
             rights,
             SHARE_ALL,
-            std::ptr::null(),
+            core::ptr::null(),
             disposition,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
             Handle::NULL,
@@ -83,7 +83,7 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
             wide.as_ptr(),
             GENERIC_READ,
             SHARE_ALL,
-            std::ptr::null(),
+            core::ptr::null(),
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
             Handle::NULL,
@@ -110,7 +110,7 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
                 bytes.spare_capacity_mut().as_mut_ptr().cast(),
                 room as u32,
                 &mut got,
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
             )
         })?;
         // SAFETY: the call wrote `got` bytes, at most `room`, from the start of the spare room.
@@ -282,7 +282,7 @@ pub(super) fn set_times_of(wide: &[u16], modified_ns: u64) -> io::Result<()> {
             wide.as_ptr(),
             FILE_WRITE_ATTRIBUTES,
             SHARE_ALL,
-            std::ptr::null(),
+            core::ptr::null(),
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS,
             Handle::NULL,
@@ -293,7 +293,7 @@ pub(super) fn set_times_of(wide: &[u16], modified_ns: u64) -> io::Result<()> {
     // SAFETY: an open handle with the right to write attributes, and a `FILETIME` alive across
     // the call for both the access and the write time; the null creation time is left as is.
     sys::check(unsafe {
-        SetFileTime(sys::handle_of(&handle), std::ptr::null(), &time, &time)
+        SetFileTime(sys::handle_of(&handle), core::ptr::null(), &time, &time)
     })
 }
 
@@ -314,7 +314,7 @@ fn plain(path: &Path, rights: u32, disposition: u32) -> io::Result<OwnedHandle> 
             wide.as_ptr(),
             rights,
             SHARE_ALL,
-            std::ptr::null(),
+            core::ptr::null(),
             disposition,
             FILE_ATTRIBUTE_NORMAL,
             Handle::NULL,
@@ -338,7 +338,7 @@ fn clone_source(from: &Path) -> io::Result<OwnedHandle> {
             wide.as_ptr(),
             GENERIC_READ,
             SHARE_ALL,
-            std::ptr::null(),
+            core::ptr::null(),
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             Handle::NULL,
@@ -371,14 +371,14 @@ fn clone_source(from: &Path) -> io::Result<OwnedHandle> {
 /// The attributes and reparse tag of the open `handle` (`FileAttributeTagInfo`).
 fn attribute_tag(handle: &OwnedHandle) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     // SAFETY: all zeros is a valid buffer of plain integers.
-    let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { core::mem::zeroed() };
     // SAFETY: an open handle and a buffer of the type and size the class fills.
     sys::check(unsafe {
         GetFileInformationByHandleEx(
             sys::handle_of(handle),
             FileAttributeTagInfo,
             (&raw mut info).cast(),
-            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            core::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
         )
     })?;
     Ok(info)
@@ -409,7 +409,7 @@ pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
             wide.as_ptr(),
             FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
             SHARE_ALL,
-            std::ptr::null(),
+            core::ptr::null(),
             OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             Handle::NULL,
@@ -468,7 +468,7 @@ pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
             sys::handle_of(&handle),
             FileBasicInfo,
             (&raw const basic).cast(),
-            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
         )
     })
     .map_err(named)
@@ -483,10 +483,10 @@ fn file_system(handle: &OwnedHandle) -> io::Result<(String, bool)> {
     sys::check(unsafe {
         GetVolumeInformationByHandleW(
             sys::handle_of(handle),
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
             &mut flags,
             name.as_mut_ptr(),
             name.len() as u32,
@@ -504,9 +504,9 @@ fn control<T, U>(
     output: Option<&mut U>,
 ) -> io::Result<()> {
     let (in_ptr, in_len) =
-        input.map_or((std::ptr::null(), 0), |it| ((it as *const T).cast(), size_of::<T>()));
+        input.map_or((core::ptr::null(), 0), |it| ((it as *const T).cast(), size_of::<T>()));
     let (out_ptr, out_len) =
-        output.map_or((std::ptr::null_mut(), 0), |it| ((it as *mut U).cast(), size_of::<U>()));
+        output.map_or((core::ptr::null_mut(), 0), |it| ((it as *mut U).cast(), size_of::<U>()));
     let mut returned = 0;
     // SAFETY: an open handle that is not overlapped, so the call is synchronous and the buffers
     // (of `size_of::<T>()` and `size_of::<U>()` bytes, from live references) outlive it; every
@@ -522,7 +522,7 @@ fn control<T, U>(
             out_ptr,
             out_len as u32,
             &mut returned,
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
         )
     })
 }
@@ -551,7 +551,7 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
         // Both must keep checksums alike, and the clone is in whole clusters.
         let mut integrity: FSCTL_GET_INTEGRITY_INFORMATION_BUFFER =
             // SAFETY: all zeros is a valid buffer of plain integers.
-            unsafe { std::mem::zeroed() };
+            unsafe { core::mem::zeroed() };
         control::<(), _>(&source, FSCTL_GET_INTEGRITY_INFORMATION, None, Some(&mut integrity))?;
         let set = FSCTL_SET_INTEGRITY_INFORMATION_BUFFER {
             ChecksumAlgorithm: integrity.ChecksumAlgorithm,

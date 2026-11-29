@@ -2,7 +2,7 @@
 //! as it comes, branch and PC-relative fields patched once everything is placed from the list
 //! of patches the pass kept (no second walk of the input).
 
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 use alloc::vec::Vec;
 
 use blaze_lir::{

@@ -1,0 +1,29 @@
+[package]
+name = "blaze-leb128"
+description = "LEB128 (DWARF, .eh_frame, Mach-O dyld opcodes and export tries, the wasm binary format, blaze's cold columns), the one implementation: word-at-a-time encode and decode of u64/i64 (and wasm's 5-byte u32/i32), the padded form a relocated field keeps, a shortest-form read for formats that require it, and typed errors; writes into the caller's buffer or a `Vec<u8, A>` in the caller's allocator; `no_std`, no `alloc`"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# `Vec<u8, A>` for the appending writers, in the allocator the caller names.
+blaze-own.workspace = true
+
+[dev-dependencies]
+# "Reads and writes into room allocate nothing", counted.
+blaze-alloc-count.workspace = true
+# Properties: the word-at-a-time paths equal the byte-at-a-time reference.
+blaze-sim.workspace = true
+# `blaze_own::testing::heap()`: a test's root allocator (D102), in place of `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

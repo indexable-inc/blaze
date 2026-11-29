@@ -5,6 +5,7 @@
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
+#![deny(blaze::std_use)]
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 

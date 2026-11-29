@@ -12,7 +12,7 @@
 
 use blaze_hash::HashMap;
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, Arena};
 
 use crate::facts::{Name, ScopeFacts};
 use crate::resolver::MAX_MODULE_DEPTH;
@@ -122,7 +122,12 @@ pub trait Par {
     /// By default [`Scratch::Kept`]: the library holds no allocator of its own (sans-IO); a
     /// driver hands one through this method (blaze-cli names/metered.rs). The two answers
     /// write equal bytes (tests/call_scratch.rs); only the frame's peak differs.
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    ///
+    /// The scratch is an [`Arena`] (a frame reset after `work`, by its nature a bump): `work`
+    /// puts its arena-lived values there (blaze-expand's kept entry, `kept::write_entry`) and
+    /// hands `arena.alloc()` to what stays allocator-general. An `Alloc` beside it would be
+    /// the same allocator twice, so none is handed.
+    fn call_scratch(&self, work: &mut dyn FnMut(Arena<'_>)) -> Scratch {
         let _ = work;
         Scratch::Kept
     }
@@ -175,11 +180,11 @@ pub enum Scratch {
 
 /// A driver's scratch, as one piece of work takes it: [`Par::call_scratch`] by another name,
 /// for work that has no `Par` at hand (one held body's solve, `crate::body_scope`).
-pub type ScratchHook<'r> = &'r dyn Fn(&mut dyn FnMut(Alloc<'_>)) -> Scratch;
+pub type ScratchHook<'r> = &'r dyn Fn(&mut dyn FnMut(Arena<'_>)) -> Scratch;
 
 impl Scratch {
-    /// The hook of no driver: every piece of work runs in the caller's allocator.
-    pub fn kept(work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    /// The hook of no driver: every piece of work runs in the caller's arena.
+    pub fn kept(work: &mut dyn FnMut(Arena<'_>)) -> Scratch {
         let _ = work;
         Scratch::Kept
     }
@@ -188,9 +193,9 @@ impl Scratch {
     /// `home` when the hook kept none ([`Scratch::Kept`]). What `work` returns holds nothing of
     /// the scratch: its type names no lifetime of it. A hook that says [`Scratch::Reset`]
     /// without running `work` broke its contract: a bug that fails this job (rule 20).
-    pub fn run<T>(hook: ScratchHook<'_>, home: Alloc<'_>, mut work: impl FnMut(Alloc<'_>) -> T) -> T {
+    pub fn run<T>(hook: ScratchHook<'_>, home: Arena<'_>, mut work: impl FnMut(Arena<'_>) -> T) -> T {
         let mut out = None;
-        let mut step = |scratch: Alloc<'_>| out = Some(work(scratch));
+        let mut step = |scratch: Arena<'_>| out = Some(work(scratch));
         if hook(&mut step) == Scratch::Kept {
             step(home);
         }

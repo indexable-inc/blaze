@@ -10,7 +10,7 @@ use blaze_build::intrinsics::target::{Target as IntrinsicTarget, float::FloatCal
 use blaze_build::intrinsics::{Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, Site, Which, lir};
 use blaze_build::layout::{LayoutCx, LayoutId, Prim};
 use blaze_build::vtable::{self, HEADER_WORDS};
-use blaze_build::{Abi, CallerSite, Instance, Intrinsic, OverflowChecks, Panic, PanicConst, abi};
+use blaze_build::{Abi, BecomeRefusal, CallerSite, Instance, Intrinsic, OverflowChecks, Panic, PanicConst, abi};
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Ext, ParamKind, RefId, SigId, SlotKind};
 use blaze_lir::{Block, Flags, IntCond, Ty, Value};
@@ -774,11 +774,21 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
     }
 
     /// Explicit tail call (`StmtKind::TailCall`, RFC 3407 `become <call_expr>`): emits
-    /// `Op::TailCall` / `Op::TailCallIndirect` when tail-call-eligible (reusing incoming
-    /// caller-owned `Pass::Ref` parameter buffers), or falls back cleanly to a normal call +
-    /// return when ineligible (variadic, `byval`, stacked args, unmatched `Pass::Ref`, or
-    /// incompatible return pass).
+    /// `Op::TailCall` / `Op::TailCallIndirect` (reusing incoming caller-owned `Pass::Ref`
+    /// parameter buffers), or refuses by name as [`BuildError::Become`] when the callee cannot
+    /// reuse the caller's frame, for the ABI reasons blaze-build's walk/tail_call.rs refuses:
+    /// a C-variadic callee, an argument in stack memory, a `byval` parameter, another return
+    /// lowering or hidden result pointer, a by-reference argument with no caller buffer; and a
+    /// coroutine body. More arguments than the target's registers is the emitter's refusal, for
+    /// the target it emits for. Never a call and a return instead: that
+    /// keeps the caller's frame, so a recursive `become` grows the stack. An intrinsic callee is
+    /// built in place and returned (it has no frame); the walk refuses it.
     fn tail_call(&mut self, callee: CalleeId, args: Ops) -> Result<(), BuildError> {
+        let stmt = self.row()?;
+        let refuse = |why| Err(BuildError::Become { stmt, why });
+        if self.co.is_some() {
+            return refuse(BecomeRefusal::Coroutine);
+        }
         let ret_ty = *self.tys.first().ok_or(self.malformed("a body without its return local"))?;
         let ret_lay = *self.lays.first().ok_or(self.malformed("a body without its return local"))?;
         let ret_place = self.v.local_place(blaze_body::Local(0));
@@ -791,8 +801,6 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             out
         };
         let mut dyn_slot: Option<u32> = None;
-        let mut variadic = Variadic::No;
-        let mut declared: Option<usize> = None;
         let mut tracked_loc: Option<Value> = None;
         let (to, call_abi) = match self.v.callee(callee) {
             Callee::FnItem { key, args: fn_args } => {
@@ -809,20 +817,20 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     None => {}
                 }
                 let abi = self.adts.abi(key).ok_or(BuildError::NoAbi { item: key })?;
-                if let Some(d) = self.adts.c_variadic(key) {
+                if self.adts.c_variadic(key).is_some() {
                     self.check_c_variadic_abi(abi, self.adts.nounwind(key))?;
-                    variadic = Variadic::Yes;
-                    declared = Some(usize::try_from(d).map_err(|_| self.malformed("a C-variadic parameter count past usize"))?);
+                    return refuse(BecomeRefusal::CVariadic);
                 }
                 let instance = self.instance(key, fn_args)?;
                 tracked_loc = self.caller_arg(instance, "the callee")?;
-                if tracked_loc.is_some() && variadic == Variadic::Yes {
-                    return Err(self.malformed("a C-variadic fn that is `#[track_caller]` (E0737)"));
-                }
                 (Target::Direct(self.func_ref(instance)), abi)
             }
             Callee::Method { key, args: fn_args } => {
                 let abi = self.adts.abi(key).ok_or(BuildError::NoAbi { item: key })?;
+                if self.adts.c_variadic(key).is_some() {
+                    self.check_c_variadic_abi(abi, self.adts.nounwind(key))?;
+                    return refuse(BecomeRefusal::CVariadic);
+                }
                 let instance = self.instance(key, fn_args)?;
                 if let Some(slot) = self.dyn_vtable_slot(instance)? {
                     if self.adts.track_caller(instance, self.subst.ground).map_err(|e| self.facts(e))? == Some(true) {
@@ -839,6 +847,9 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 let (x, g) = self.operand(o)?;
                 let abi = match self.node(g)? {
                     PNode::FnPtr(_, header) => {
+                        if header.c_variadic {
+                            return refuse(BecomeRefusal::CVariadic);
+                        }
                         pointer_abi(header.abi).ok_or(self.unsupported("a fn pointer of an unsupported ABI"))?
                     }
                     _ => Abi::Rust,
@@ -877,10 +888,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 continue;
             }
             let lay = self.layout(g)?;
-            let pass = match declared {
-                Some(d) if idx >= d => self.vararg_pass(g)?,
-                _ => self.pass_of_abi(g, call_abi)?,
-            };
+            let pass = self.pass_of_abi(g, call_abi)?;
             arg_vals.push((x, lay, pass, matches!(o, Operand::Move(_))));
             passes.push(pass);
         }
@@ -922,166 +930,94 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             passes.push(ptr_pass);
         }
 
+        // A diverging caller tail-calls a diverging callee: nothing is returned either way.
         let rpass = if diverges { Pass::Ignore } else { self.pass_of_abi(ret_ty, call_abi)? };
-        let named = match declared {
-            Some(d) => passes
-                .get(..d)
-                .ok_or(self.malformed("a C-variadic call with fewer arguments than declared parameters"))?,
-            None => &passes,
-        };
-        let (params, rets) = abi::sig_of_in(named, rpass, self.alloc);
+        let (params, rets) = abi::sig_of_in(&passes, rpass, self.alloc);
 
-        // Check tail-call eligibility (matching `blaze-build`'s `walk/tail_call.rs`).
-        let mut can_tail = declared.is_none()
-            && !diverges
-            && !passes.iter().any(|p| matches!(p, Pass::Memory { .. }));
-        if can_tail {
-            let (_, own_rets) = abi::sig_of_in(&[], self.ret, self.alloc);
-            let need_sret = matches!(rpass, Pass::Ref | Pass::Memory { .. });
-            let have_sret = matches!(self.ret, Pass::Ref | Pass::Memory { .. }) && self.sret.is_some();
-            if rets.as_slice() != own_rets.as_slice() || need_sret != have_sret {
-                can_tail = false;
-            }
+        // The ABI reasons a callee cannot reuse this frame, in blaze-build walk/tail_call.rs
+        // `emit_tail_call`'s order.
+        if passes.iter().any(|p| matches!(p, Pass::Memory { .. })) {
+            return refuse(BecomeRefusal::MemoryArg);
         }
-        if can_tail {
-            let max_gpr = if cfg!(target_arch = "x86_64") { 6u32 } else { 8u32 };
-            let mut gpr = 0u32;
-            let mut fpr = 0u32;
-            for p in params.iter() {
-                if p.kind == ParamKind::Byval {
-                    can_tail = false;
-                    break;
-                }
-                if p.kind == ParamKind::Sret {
-                    if cfg!(target_arch = "x86_64") {
-                        gpr += 1;
-                    }
-                    continue;
-                }
-                if p.ty.is_float() {
-                    fpr += 1;
-                } else if p.ty == Ty::I128 {
-                    if !cfg!(target_arch = "x86_64") {
-                        gpr = (gpr + 1) & !1;
-                    }
-                    gpr += 2;
-                } else {
-                    gpr += 1;
-                }
-            }
-            if gpr > max_gpr || fpr > 8 {
-                can_tail = false;
-            }
+        let (_, own_rets) = abi::sig_of_in(&[], self.ret, self.alloc);
+        if rets.as_slice() != own_rets.as_slice() {
+            return refuse(BecomeRefusal::ReturnDiffers);
         }
+        let need_sret = matches!(rpass, Pass::Ref | Pass::Memory { .. });
+        let have_sret = matches!(self.ret, Pass::Ref | Pass::Memory { .. }) && self.sret.is_some();
+        if need_sret != have_sret {
+            return refuse(BecomeRefusal::SretDiffers);
+        }
+        if params.iter().any(|p| p.kind == ParamKind::Byval) {
+            return refuse(BecomeRefusal::Byval);
+        }
+        // Whether the arguments fit the target's argument registers is the emitter's check, for
+        // the target it emits for (blaze-emit pass.rs `tail_call`; sota/x86_64.rs
+        // `check_x64_sig`): this LIR is target-neutral, so no host `cfg!` decides it here.
         let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(arg_vals.len(), self.alloc);
-        if can_tail {
-            let mut used: Vec<bool, A> = Vec::with_capacity_in(self.ref_params.len(), self.alloc);
-            used.resize(self.ref_params.len(), false);
-            for &(_, lay, pass, _) in arg_vals.iter() {
-                if pass == Pass::Ref {
-                    let l = *self.layouts.get(lay);
-                    let mut chosen = None;
-                    for (used_slot, &(ptr, in_size, in_align)) in used.iter_mut().zip(self.ref_params.iter()) {
-                        if !*used_slot && in_size >= l.size && in_align >= l.align {
-                            *used_slot = true;
-                            chosen = Some(ptr);
-                            break;
-                        }
-                    }
-                    if chosen.is_none() {
-                        can_tail = false;
+        let mut used: Vec<bool, A> = Vec::with_capacity_in(self.ref_params.len(), self.alloc);
+        used.resize(self.ref_params.len(), false);
+        for &(_, lay, pass, _) in arg_vals.iter() {
+            if pass == Pass::Ref {
+                let l = *self.layouts.get(lay);
+                let mut chosen = None;
+                for (used_slot, &(ptr, in_size, in_align)) in used.iter_mut().zip(self.ref_params.iter()) {
+                    if !*used_slot && in_size >= l.size && in_align >= l.align {
+                        *used_slot = true;
+                        chosen = Some(ptr);
                         break;
                     }
-                    ref_match.push(chosen);
-                } else {
-                    ref_match.push(None);
                 }
+                if chosen.is_none() {
+                    return refuse(BecomeRefusal::RefArgUnmatched);
+                }
+                ref_match.push(chosen);
+            } else {
+                ref_match.push(None);
             }
         }
 
-        if can_tail {
-            let mut values: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-            if matches!(rpass, Pass::Ref | Pass::Memory { .. }) {
-                let sret = self.sret.ok_or(self.malformed("an aggregate `become` result without its sret pointer"))?;
-                values.push(sret);
-            }
-            let mut ref_copies: Vec<(LayoutId, V, Value), A> = Vec::new_in(self.alloc);
-            for (i, &(v, lay, pass, moved)) in arg_vals.iter().enumerate() {
-                if pass == Pass::Ref {
-                    let dst_ptr = ref_match
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .ok_or(self.malformed("a `Pass::Ref` tail-call arg without a matched buffer"))?;
-                    let src = match v {
-                        V::Mem { ptr, .. } if self.ref_params.iter().any(|&(rp, _, _)| rp == ptr) => {
-                            let tmp = self.new_slot(lay, SlotKind::Temp)?;
-                            let tptr = self.b.slot_addr(tmp);
-                            self.store_v(tptr, 0, lay, v)?;
-                            V::Mem { ptr: tptr, off: 0, lay }
-                        }
-                        other => other,
-                    };
-                    values.push(dst_ptr);
-                    ref_copies.push((lay, src, dst_ptr));
-                } else {
-                    self.pass_arg(v, lay, pass, moved, &mut values)?;
-                }
-            }
-            for &(lay, src, dst_ptr) in ref_copies.iter() {
-                self.store_v(dst_ptr, 0, lay, src)?;
-            }
-            let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
-            match final_target {
-                Target::Direct(r) => {
-                    self.b.tail_call(Flags::NONE, r, sig, &values);
-                }
-                Target::Pointer(p) => {
-                    self.b.tail_call_indirect(Flags::NONE, p, sig, &values);
-                }
-            }
-            return Ok(());
-        }
-
-        // Fallback to normal call + return when ineligible for hardware tail call.
         let mut values: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-        let result = if diverges {
-            ResultTo::Nothing
-        } else {
-            match rpass {
-                Pass::Ignore => ResultTo::Nothing,
-                Pass::Scalar { .. } => ResultTo::Value { dest: ret_place, lay: ret_lay },
-                Pass::Wide { .. } => ResultTo::Wide { dest: ret_place, lay: ret_lay },
-                Pass::Ref | Pass::Memory { .. } => {
-                    let (ptr, temp) = match self.dest_memory(ret_place)? {
-                        Some(ptr) => (ptr, None),
-                        None => {
-                            let slot = self.new_slot(ret_lay, SlotKind::Temp)?;
-                            let ptr = self.b.slot_addr(slot);
-                            (ptr, Some(ptr))
-                        }
-                    };
-                    values.push(ptr);
-                    ResultTo::Memory { dest: ret_place, lay: ret_lay, temp }
-                }
-                Pass::Words { size } => ResultTo::Words { dest: ret_place, lay: ret_lay, size },
+        if matches!(rpass, Pass::Ref | Pass::Memory { .. }) {
+            let sret = self.sret.ok_or(self.malformed("an aggregate `become` result without its sret pointer"))?;
+            values.push(sret);
+        }
+        let mut ref_copies: Vec<(LayoutId, V, Value), A> = Vec::new_in(self.alloc);
+        for (i, &(v, lay, pass, moved)) in arg_vals.iter().enumerate() {
+            if pass == Pass::Ref {
+                let dst_ptr = ref_match
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .ok_or(self.malformed("a `Pass::Ref` tail-call arg without a matched buffer"))?;
+                let src = match v {
+                    V::Mem { ptr, .. } if self.ref_params.iter().any(|&(rp, _, _)| rp == ptr) => {
+                        let tmp = self.new_slot(lay, SlotKind::Temp)?;
+                        let tptr = self.b.slot_addr(tmp);
+                        self.store_v(tptr, 0, lay, v)?;
+                        V::Mem { ptr: tptr, off: 0, lay }
+                    }
+                    other => other,
+                };
+                values.push(dst_ptr);
+                ref_copies.push((lay, src, dst_ptr));
+            } else {
+                self.pass_arg(v, lay, pass, moved, &mut values)?;
             }
-        };
-        for &(v, lay, pass, moved) in arg_vals.iter() {
-            self.pass_arg(v, lay, pass, moved, &mut values)?;
         }
-        let sig = self.b.sig(Conv::C, variadic, &params, &rets);
-        let r = match final_target {
-            Target::Direct(rf) => self.b.call(Flags::NONE, rf, sig, &values),
-            Target::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, &values),
-        };
-        self.write_call_result(r, result)?;
-        if diverges {
-            self.b.unreachable();
-            Ok(())
-        } else {
-            self.ret()
+        for &(lay, src, dst_ptr) in ref_copies.iter() {
+            self.store_v(dst_ptr, 0, lay, src)?;
         }
+        let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        match final_target {
+            Target::Direct(r) => {
+                self.b.tail_call(Flags::NONE, r, sig, &values);
+            }
+            Target::Pointer(p) => {
+                self.b.tail_call_indirect(Flags::NONE, p, sig, &values);
+            }
+        }
+        Ok(())
     }
 
     fn tail_intrinsic_table(&mut self, which: Which, fn_args: List, args: Ops, dest: Option<Place>) -> Result<(), BuildError> {

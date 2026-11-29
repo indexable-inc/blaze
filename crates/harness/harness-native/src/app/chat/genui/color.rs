@@ -211,9 +211,9 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
 /// The well's wheel: a wedge of each of `wheel`'s hues, from twelve o'clock round, each a little past its turn so no
 /// seam shows between them.
 fn wedges(v: View<'_>, wheel: Option<EntityView<'_>>) {
-    let turn = std::f32::consts::TAU / WEDGES as f32;
+    let turn = core::f32::consts::TAU / WEDGES as f32;
     view::for_each_of(v, (0..WEDGES).map(|i| (format!("w{i}"), "hn.GenShape", i)), |w, i, _| {
-        let a0 = -std::f32::consts::FRAC_PI_2 + turn * i as f32;
+        let a0 = -core::f32::consts::FRAC_PI_2 + turn * i as f32;
         let a1 = a0 + turn * 1.08;
         let d = format!("M0 0L{} {}A1 1 0 0 1 {} {}Z", a0.cos(), a0.sin(), a1.cos(), a1.sin());
         let want = Vector { d: d.as_str().into(), view_x: -1.0, view_y: -1.0, view_w: 2.0, view_h: 2.0, fit: VectorFit::Meet, ..Vector::default() };

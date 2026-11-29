@@ -5,13 +5,13 @@ use crate::{
     SyntaxToken,
     ast::AstToken,
 };
-use std::{fmt, hash};
+use core::{fmt, hash};
 pub struct Byte {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for Byte {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for Byte {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for Byte {
@@ -39,9 +39,9 @@ impl PartialEq for Byte {
 pub struct ByteString {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for ByteString {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for ByteString {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for ByteString {
@@ -69,9 +69,9 @@ impl PartialEq for ByteString {
 pub struct CString {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for CString {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for CString {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for CString {
@@ -99,9 +99,9 @@ impl PartialEq for CString {
 pub struct Char {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for Char {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for Char {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for Char {
@@ -129,9 +129,9 @@ impl PartialEq for Char {
 pub struct Comment {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for Comment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for Comment {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for Comment {
@@ -159,9 +159,9 @@ impl PartialEq for Comment {
 pub struct FloatNumber {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for FloatNumber {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for FloatNumber {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for FloatNumber {
@@ -189,9 +189,9 @@ impl PartialEq for FloatNumber {
 pub struct Ident {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for Ident {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for Ident {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for Ident {
@@ -219,9 +219,9 @@ impl PartialEq for Ident {
 pub struct IntNumber {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for IntNumber {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for IntNumber {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for IntNumber {
@@ -249,9 +249,9 @@ impl PartialEq for IntNumber {
 pub struct String {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for String {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for String {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for String {
@@ -279,9 +279,9 @@ impl PartialEq for String {
 pub struct Whitespace {
     pub(crate) syntax: SyntaxToken,
 }
-impl std::fmt::Display for Whitespace {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.syntax, f)
+impl core::fmt::Display for Whitespace {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax, f)
     }
 }
 impl AstToken for Whitespace {

@@ -19,6 +19,8 @@ blaze-data.workspace = true
 # Bytes in a `Value` are written as base64 only when the caller picks that encoding.
 blaze-base64.workspace = true
 blaze-own.workspace = true
+# `WriteError`'s human form (`Show`).
+blaze-text.workspace = true
 
 [dev-dependencies]
 # Properties: write then read gives the value back, and the event stream copied through the

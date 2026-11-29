@@ -43,8 +43,8 @@
 //!    - [`Io::Send`]: write all of the bytes, then [`Completion::Sent`] or
 //!      [`Completion::Broken`]. At most one send per connection is in flight.
 //!    - [`Io::Recv`]: read what the peer sent, up to any amount the driver picks ([`driver`]
-//!      reads at most [`driver::RECV_MOST`]), then [`Completion::Received`] (empty
-//!      when the peer closed) or [`Completion::Broken`]. At most one receive per connection is
+//!      reads at most [`driver::RECV_MOST`]), then [`Client::received`] with the bytes lent
+//!      (empty when the peer closed) or [`Completion::Broken`]. At most one receive per connection is
 //!      in flight. The core keeps one asked of every idle connection, so it hears when a
 //!      server closes one.
 //!    - [`Io::Close`]: drop the connection, abandoning what is in flight on it. No completion;
@@ -68,9 +68,34 @@
 //!
 //! [`roots`] reads the machine's root certificates, outside the core, once per client;
 //! [`proxy_env`] the proxy variables, the same way.
+//!
+//! # Memory
+//!
+//! Everything the core keeps or hands out is in the allocator its [`Config`] names
+//! ([`Config::alloc`], a `SharedAlloc`: the client crosses to its driver's thread), never the
+//! global heap: requests, events, IO and the core's own tables.
+//!
+//! # Where `std` is, and why
+//!
+//! The crate is `#![no_std]`; every core module (marked `#![blaze::sans_io]`) names core and
+//! blaze-own only. `std` is named, by path, in two kinds of module and nowhere else:
+//!
+//! - **The drivers**: [`driver`], [`mailbox`], [`proxy_env`] and `h3::driver`. They run on
+//!   blaze-core's effects, whose payloads (`Effect`'s byte vectors, its threads and channels)
+//!   are std's until blaze-core's effects take a named allocator.
+//! - **The third-party boundary**: `tls` and [`roots`] (rustls: its `Arc`'d configs, its
+//!   `io::Read`/`Write` connection), and `h3::config` and `h3::endpoint` (quinn-proto and
+//!   `bytes`: its `Instant` clock, `Bytes`, `Arc`'d configs). Whether blaze keeps the vendored
+//!   TLS and QUIC or owns them is the owner's open decision; until then these files are the one
+//!   place their types are named, and the cores reach them only through `tls::Session`,
+//!   [`Tls`] and the h3 endpoint.
 
+#![no_std]
 #![feature(register_tool, custom_inner_attributes, allocator_api, btreemap_alloc)]
 #![register_tool(blaze)]
+
+// The drivers' and the third-party boundary's (above); no core module names it.
+extern crate std;
 
 pub mod client;
 pub mod driver;
@@ -90,8 +115,9 @@ mod tests;
 
 pub use blaze_h1::Range;
 pub use client::{
-    Client, Completion, Config, ConnId, Error, Event, IDLE_FOR, IDLE_MOST, Io, Kind, REDIRECTS,
-    Request, RequestId, Step, WINDOW,
+    Client, Completion, Config, ConfigOpts, ConnId, Error, Event, HeaderRefused, IDLE_FOR,
+    IDLE_MOST, Io, IoWhy, Kind, REDIRECTS, Request, RequestId, Retries, Step, UrlRefused, WINDOW,
 };
 pub use method::Method;
-pub use proxy::{Proxies, Proxy, ProxyError, ProxyKind};
+pub use proxy::{Proxies, Proxy, ProxyError, ProxyKind, ProxyWhy, TunnelWhy, Var};
+pub use tls::{Tls, TlsError};

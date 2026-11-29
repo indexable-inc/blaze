@@ -6,7 +6,7 @@ use crate::Span;
 
 /// Minimal text container interface operated on by [`crate::VimMachine`].
 ///
-/// Any host text representation (an `AString`, `std::string::String`, rope snapshot, or
+/// Any host text representation (an `AString`, another crate's string, rope snapshot, or
 /// shell editor buffer) can implement these two methods and immediately gain full Vim editing.
 pub trait TextBuffer {
     /// Current UTF-8 contents of the buffer.

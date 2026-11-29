@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::color::{DEFAULT_PALETTE, DynamicRgb};
-use std::vec;
-use std::vec::Vec;
+use alloc::vec;
+use alloc::vec::Vec;
 
 mod context_signal;
 mod kitty;
@@ -485,17 +485,17 @@ fn osc_4_empty_param() {
 fn osc_4() {
     for idx in 0..=255u8 {
         let set = Request::Set { target: Target::Palette(idx), color: RED };
-        assert_eq!(parse_color(Operation::Palette, std::format!("{idx};red").as_bytes()), [set]);
+        assert_eq!(parse_color(Operation::Palette, alloc::format!("{idx};red").as_bytes()), [set]);
         assert_eq!(
-            parse_color(Operation::Palette, std::format!("{idx};?").as_bytes()),
+            parse_color(Operation::Palette, alloc::format!("{idx};?").as_bytes()),
             [Request::Query(Target::Palette(idx))]
         );
-        assert_eq!(parse_color(Operation::Palette, std::format!("{idx};red;").as_bytes()), [set]);
-        assert_eq!(parse_color(Operation::Palette, std::format!("{idx};red ").as_bytes()), [set]);
+        assert_eq!(parse_color(Operation::Palette, alloc::format!("{idx};red;").as_bytes()), [set]);
+        assert_eq!(parse_color(Operation::Palette, alloc::format!("{idx};red ").as_bytes()), [set]);
     }
     for (i, special) in Special::ALL.iter().enumerate() {
         assert_eq!(
-            parse_color(Operation::Palette, std::format!("{};red", 256 + i).as_bytes()),
+            parse_color(Operation::Palette, alloc::format!("{};red", 256 + i).as_bytes()),
             [Request::Set { target: Target::Special(*special), color: RED }]
         );
     }
@@ -506,7 +506,7 @@ fn osc_4() {
 fn osc_5() {
     for (i, special) in Special::ALL.iter().enumerate() {
         assert_eq!(
-            parse_color(Operation::Special, std::format!("{i};red").as_bytes()),
+            parse_color(Operation::Special, alloc::format!("{i};red").as_bytes()),
             [Request::Set { target: Target::Special(*special), color: RED }]
         );
     }
@@ -536,13 +536,13 @@ fn osc_4_multiple_requests() {
 fn osc_104() {
     for idx in 0..=255u8 {
         assert_eq!(
-            parse_color(Operation::ResetPalette, std::format!("{idx}").as_bytes()),
+            parse_color(Operation::ResetPalette, alloc::format!("{idx}").as_bytes()),
             [Request::Reset(Target::Palette(idx))]
         );
     }
     for (i, special) in Special::ALL.iter().enumerate() {
         assert_eq!(
-            parse_color(Operation::ResetPalette, std::format!("{}", 256 + i).as_bytes()),
+            parse_color(Operation::ResetPalette, alloc::format!("{}", 256 + i).as_bytes()),
             [Request::Reset(Target::Special(*special))]
         );
     }
@@ -587,7 +587,7 @@ fn osc_10_to_19_dynamic() {
             [Request::Set { target: Target::Dynamic(d), color: RED }]
         );
         // And through the prefix.
-        let input = std::format!("{};red", d.code());
+        let input = alloc::format!("{};red", d.code());
         assert_eq!(
             reqs(&p(input.as_bytes()).unwrap()),
             [Request::Set { target: Target::Dynamic(d), color: RED }]
@@ -615,7 +615,7 @@ fn osc_110_to_119_reset_dynamic() {
         assert_eq!(parse_color(op, b""), [Request::Reset(Target::Dynamic(d))]);
         assert_eq!(parse_color(op, b";"), [Request::Reset(Target::Dynamic(d))]);
         assert_eq!(parse_color(op, b" "), []);
-        let input = std::format!("1{}", d.code());
+        let input = alloc::format!("1{}", d.code());
         assert_eq!(reqs(&p(input.as_bytes()).unwrap()), [Request::Reset(Target::Dynamic(d))]);
     }
 }
@@ -961,7 +961,7 @@ fn inventory_osc_9_9_and_9_12() {
 #[test]
 fn inventory_osc_13_to_19_parsed_ignored() {
     for code in 13..=19u8 {
-        let input = std::format!("{code};red");
+        let input = alloc::format!("{code};red");
         let cmd = p(input.as_bytes()).unwrap();
         let d = Dynamic::from_code(code).unwrap();
         assert_eq!(reqs(&cmd), [Request::Set { target: Target::Dynamic(d), color: RED }]);
@@ -990,7 +990,7 @@ fn inventory_rgb_spec_forms() {
         "red",
         " Red ",
     ] {
-        let input = std::format!("10;{spec}");
+        let input = alloc::format!("10;{spec}");
         assert_eq!(
             reqs(&p(input.as_bytes()).unwrap()),
             [Request::Set { target: Target::Dynamic(Dynamic::Foreground), color: RED }],
@@ -1057,7 +1057,7 @@ fn inventory_osc_110_with_args_is_noop() {
 #[test]
 fn inventory_any_other_number_dropped() {
     for n in [3, 6, 11_000, 50, 99, 1000, 4000, 9999] {
-        let input = std::format!("{n};x");
+        let input = alloc::format!("{n};x");
         let r = p(input.as_bytes());
         // 11000 is not 110 (three digits only).
         assert!(r.is_none(), "{n}: {r:?}");

@@ -2,7 +2,8 @@
 //! along the path the last one left, until every branch is taken (or the random runs are done),
 //! and stops at the first finding with the seed and the schedule that replay it.
 
-use std::{any::Any, env, rc::Rc, str::FromStr};
+use core::{any::Any, str::FromStr};
+use std::{env, rc::Rc};
 
 
 use crate::{

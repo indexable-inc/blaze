@@ -97,7 +97,7 @@ pub fn test_roots<'n, 'a, S: NamesSource<'n>>(
     let shown = || -> Box<str> { ItemShown::of_lib(names, test).to_string().into_boxed_str() };
     let refused = |refusal: TestRefusal| RootsError::Test(refusal);
     let mut store = Store::new(None, frame, tables);
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(tables);
     if let Err(error) = store.ensure(names, &mut keys, Want::Fn(test)) {
         return Err(refused(TestRefusal::Head { test: shown(), why: error.to_string().into_boxed_str() }));
     }

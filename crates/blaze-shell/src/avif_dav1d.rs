@@ -11,8 +11,8 @@
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::ffi::{CStr, c_char, c_int, c_void};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::ffi::{CStr, c_char, c_int, c_void};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -70,21 +70,21 @@ mod imp {
                     let p = dlsym(h, name.as_ptr());
                     (!p.is_null()).then_some(p)
                 };
-                let ver_fn: FnVersionApi = std::mem::transmute(sym(c"dav1d_version_api")?);
+                let ver_fn: FnVersionApi = core::mem::transmute(sym(c"dav1d_version_api")?);
                 let api_ver = ver_fn();
                 if (api_ver >> 16) != 7 {
                     return None;
                 }
                 Some(Dav1dApi {
-                    default_settings: std::mem::transmute(sym(c"dav1d_default_settings")?),
-                    open: std::mem::transmute(sym(c"dav1d_open")?),
-                    close: std::mem::transmute(sym(c"dav1d_close")?),
-                    flush: std::mem::transmute(sym(c"dav1d_flush")?),
-                    data_create: std::mem::transmute(sym(c"dav1d_data_create")?),
-                    data_unref: std::mem::transmute(sym(c"dav1d_data_unref")?),
-                    send_data: std::mem::transmute(sym(c"dav1d_send_data")?),
-                    get_picture: std::mem::transmute(sym(c"dav1d_get_picture")?),
-                    picture_unref: std::mem::transmute(sym(c"dav1d_picture_unref")?),
+                    default_settings: core::mem::transmute(sym(c"dav1d_default_settings")?),
+                    open: core::mem::transmute(sym(c"dav1d_open")?),
+                    close: core::mem::transmute(sym(c"dav1d_close")?),
+                    flush: core::mem::transmute(sym(c"dav1d_flush")?),
+                    data_create: core::mem::transmute(sym(c"dav1d_data_create")?),
+                    data_unref: core::mem::transmute(sym(c"dav1d_data_unref")?),
+                    send_data: core::mem::transmute(sym(c"dav1d_send_data")?),
+                    get_picture: core::mem::transmute(sym(c"dav1d_get_picture")?),
+                    picture_unref: core::mem::transmute(sym(c"dav1d_picture_unref")?),
                 })
             }
         })
@@ -368,7 +368,7 @@ mod imp {
         pub(crate) fn new(threads: i32) -> Option<Self> {
             let api = load_dav1d()?;
             let mut settings = [0u8; 256];
-            let mut ctx: *mut c_void = std::ptr::null_mut();
+            let mut ctx: *mut c_void = core::ptr::null_mut();
             // SAFETY: `Dav1dSettings` in ABI 7.0.0 is 80 bytes; 256-byte zeroed buffer gives wide
             // headroom. Offsets 0 and 4 are `n_threads: c_int` and `max_frame_delay: c_int`.
             unsafe {
@@ -409,7 +409,7 @@ mod imp {
                 if buf.is_null() {
                     return false;
                 }
-                std::ptr::copy_nonoverlapping(sample.as_ptr(), buf, sample.len());
+                core::ptr::copy_nonoverlapping(sample.as_ptr(), buf, sample.len());
                 let mut sent = (self.api.send_data)(self.ctx, dav_data.as_mut_ptr());
                 let mut got_pic = false;
                 while sent == -EAGAIN {
@@ -521,8 +521,8 @@ mod imp {
             // SAFETY: `sy < h` and `sx < w`; `y_stride`/`uv_stride` are valid row byte strides from `dav1d`.
             unsafe {
                 let y_row = y_ptr.offset(sy as isize * y_stride);
-                let u_row = if mono { std::ptr::null() } else { u_ptr.offset(cy_row as isize * uv_stride) };
-                let v_row = if mono { std::ptr::null() } else { v_ptr.offset(cy_row as isize * uv_stride) };
+                let u_row = if mono { core::ptr::null() } else { u_ptr.offset(cy_row as isize * uv_stride) };
+                let v_row = if mono { core::ptr::null() } else { v_ptr.offset(cy_row as isize * uv_stride) };
 
                 if high_bit {
                     let y16 = y_row.cast::<u16>();

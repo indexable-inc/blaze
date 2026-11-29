@@ -25,6 +25,21 @@ static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 #[path = "../test_data/generated/runner.rs"]
 mod runner;
 
+/// Names the case a panic under it came from: said as the guard unwinds, after the panic's own
+/// message. Replaces `stdx::panic_context` (a process-wide panic hook and a string per case).
+struct Case<D: core::fmt::Debug>(D);
+
+impl<D: core::fmt::Debug> Drop for Case<D> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            #[expect(clippy::print_stderr, reason = "a failing test's context, while it unwinds")]
+            {
+                eprintln!("in case {:?}", self.0);
+            }
+        }
+    }
+}
+
 fn infer_edition(file_path: &Path) -> Edition {
     let file_content = std::fs::read_to_string(file_path).unwrap();
     if let Some(edition) = file_content.strip_prefix("//@ edition: ") {
@@ -37,7 +52,7 @@ fn infer_edition(file_path: &Path) -> Edition {
 #[test]
 fn lex_ok() {
     for case in TestCase::list("lexer/ok") {
-        let _guard = stdx::panic_context::enter(format!("{:?}", case.rs));
+        let _case = Case(&case.rs);
         let actual = lex(&case.text, infer_edition(&case.rs));
         expect_file![case.rast].assert_eq(&actual)
     }
@@ -46,7 +61,7 @@ fn lex_ok() {
 #[test]
 fn lex_err() {
     for case in TestCase::list("lexer/err") {
-        let _guard = stdx::panic_context::enter(format!("{:?}", case.rs));
+        let _case = Case(&case.rs);
         let actual = lex(&case.text, infer_edition(&case.rs));
         expect_file![case.rast].assert_eq(&actual)
     }
@@ -140,7 +155,7 @@ fn a_dense_text_grows_the_columns_by_doubling() {
 #[test]
 fn parse_ok() {
     for case in TestCase::list("parser/ok") {
-        let _guard = stdx::panic_context::enter(format!("{:?}", case.rs));
+        let _case = Case(&case.rs);
         let (actual, errors) = parse(TopEntryPoint::SourceFile, &case.text, Edition::CURRENT);
         assert!(!errors, "errors in an OK file {}:\n{actual}", case.rs.display());
         expect_file![case.rast].assert_eq(&actual);
@@ -150,7 +165,7 @@ fn parse_ok() {
 #[test]
 fn parse_err() {
     for case in TestCase::list("parser/err") {
-        let _guard = stdx::panic_context::enter(format!("{:?}", case.rs));
+        let _case = Case(&case.rs);
         let (actual, errors) = parse(TopEntryPoint::SourceFile, &case.text, Edition::CURRENT);
         assert!(errors, "no errors in an ERR file {}:\n{actual}", case.rs.display());
         expect_file![case.rast].assert_eq(&actual)
@@ -483,7 +498,7 @@ mod termination {
                     ][random.index(8)];
                     let token = (delimiter, SyntaxKind::EOF, edition, false, false);
                     let count = 1 + random.index(64);
-                    tokens.splice(at..at, std::iter::repeat_n(token, count));
+                    tokens.splice(at..at, core::iter::repeat_n(token, count));
                 }
                 6 => {
                     let other = &known[random.index(known.len())];
@@ -520,17 +535,17 @@ mod termination {
     /// Parses `input` with every entry point, full and as an outline.
     fn parse_everywhere(input: &Input) {
         for entry in TOP {
-            let _guard = stdx::panic_context::enter(format!("{entry:?}"));
+            let _case = super::Case(entry);
             entry.parse(input);
             entry.parse_outline(input);
         }
         for entry in PREFIX {
-            let _guard = stdx::panic_context::enter(format!("{entry:?}"));
+            let _case = super::Case(entry);
             entry.parse(input);
         }
-        let _guard = stdx::panic_context::enter("Reparser::top_level_item".to_owned());
+        let _case = super::Case("Reparser::top_level_item");
         Reparser::top_level_item().parse(input);
-        let _guard = stdx::panic_context::enter("Reparser::trait_item".to_owned());
+        let _case = super::Case("Reparser::trait_item");
         Reparser::trait_item().parse(input);
     }
 
@@ -563,7 +578,7 @@ mod termination {
             for _ in 0..=random.index(4) {
                 alphabet.change(&mut random, &mut tokens, &known, edition);
             }
-            let _guard = stdx::panic_context::enter(format!("run {run}: {tokens:?}"));
+            let _case = super::Case((run, &tokens));
             fill(&mut input, &tokens);
             parse_everywhere(&input);
             done.store(run + 1, Ordering::Relaxed);

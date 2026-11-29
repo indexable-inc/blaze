@@ -74,16 +74,24 @@ pub struct WriteError<A: Allocator> {
     pub what: Unwritable,
 }
 
-impl<A: Allocator> fmt::Display for WriteError<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<A: Allocator> blaze_text::Show for WriteError<A> {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes;
         let path = match self.path.is_empty() {
             true => "the value",
             false => self.path.as_str(),
         };
         match self.what {
-            Unwritable::Bytes => write!(f, "{path}: bytes have no JSON form; choose an encoding"),
-            Unwritable::NonFinite(x) => write!(f, "{path}: {x} has no JSON form"),
-        }
+            Unwritable::Bytes => out.str(path).str(": bytes have no JSON form; choose an encoding"),
+            Unwritable::NonFinite(x) => out.str(path).str(": ").float(x).str(" has no JSON form"),
+        };
+    }
+}
+
+/// For `core::error::Error` and code still on `core::fmt`: the text is `Show`'s.
+impl<A: Allocator> fmt::Display for WriteError<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 

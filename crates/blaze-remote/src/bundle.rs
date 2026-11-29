@@ -5,22 +5,27 @@
 //! zero u32, then the toolchain, target and cfg names, each zero-padded to 64 bytes (232 bytes
 //! so far). Then per segment 56 bytes: digest 32, length u64, index offset u64, records u32,
 //! zero u32. Last come the signer's key (32) and signature (64).
+//!
+//! A bundle's id is inline (its parts are name parts, at most [`PART_MOST`] bytes); its segment
+//! list is in the allocator `'a` its caller names; the signature check is noted in the caller's
+//! [`Ledger`].
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
 use blaze_cas::plain::Namespace;
+use blaze_own::{Alloc, FixedString, Vec};
 
-use crate::{
-    name::{self, Toolchain},
-    segment::SegmentRef,
-    trust::{PublicKey, Refusal, Why, verify_sig},
-    wire::{Bounded, key_at, sig_at, u32_at, u64_at},
-};
 #[cfg(feature = "sign")]
 use crate::{
     trust::Signer,
     wire::{put_u32, put_u64},
+};
+use crate::{
+    name::{self, BadName, ObjectName, PART_MOST, Toolchain},
+    segment::SegmentRef,
+    trust::{About, Ledger, PublicKey, Refusal, Why, verify_sig},
+    wire::{Bounded, key_at, sig_at, u32_at, u64_at},
 };
 
 const DOMAIN: &str = "blaze-remote bundle 1";
@@ -35,33 +40,40 @@ pub const MANIFEST_MOST: u64 = (HEADER + SEGMENTS_MOST * ROW + 96) as u64;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BundleId {
     pub toolchain: Toolchain,
-    pub target: String,
-    pub cfg: String,
+    pub target: FixedString<PART_MOST>,
+    pub cfg: FixedString<PART_MOST>,
+}
+
+/// A name part already checked by [`name::part`], held inline.
+fn held(part: &str) -> FixedString<PART_MOST> {
+    let mut out = FixedString::new();
+    out.try_push_str(part).expect("a checked name part is at most PART_MOST bytes");
+    out
 }
 
 impl BundleId {
-    pub fn new(toolchain: &str, target: &str, cfg: &str) -> Result<BundleId, name::BadName> {
+    pub fn new(toolchain: &str, target: &str, cfg: &str) -> Result<BundleId, BadName> {
         name::part("target", target)?;
         name::part("cfg", cfg)?;
-        Ok(BundleId { toolchain: Toolchain::new(toolchain)?, target: target.to_owned(), cfg: cfg.to_owned() })
+        Ok(BundleId { toolchain: Toolchain::new(toolchain)?, target: held(target), cfg: held(cfg) })
     }
 
-    pub fn object(&self, namespace: Namespace) -> Result<String, name::BadName> {
-        name::bundle(namespace, &self.toolchain, &self.target, &self.cfg)
+    pub fn object(&self, namespace: Namespace) -> Result<ObjectName, BadName> {
+        name::bundle(namespace, &self.toolchain, self.target.as_str(), self.cfg.as_str())
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Bundle {
+pub struct Bundle<'a> {
     pub namespace: Namespace,
     pub id: BundleId,
     pub issued: u64,
     pub keys_serial: u64,
-    pub segments: Bounded<SegmentRef, SEGMENTS_MOST>,
+    pub segments: Bounded<SegmentRef, SEGMENTS_MOST, Alloc<'a>>,
 }
 
 #[cfg(feature = "sign")]
-fn padded(out: &mut Vec<u8>, text: &str) {
+fn padded(out: &mut Vec<u8, Alloc<'_>>, text: &str) {
     let mut field = [0u8; 64];
     field[..text.len()].copy_from_slice(text.as_bytes());
     out.extend_from_slice(&field);
@@ -69,13 +81,13 @@ fn padded(out: &mut Vec<u8>, text: &str) {
 
 fn unpadded(field: &[u8]) -> Option<&str> {
     let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
-    field[end..].iter().all(|b| *b == 0).then(|| std::str::from_utf8(&field[..end]).ok()).flatten()
+    field[end..].iter().all(|b| *b == 0).then(|| core::str::from_utf8(&field[..end]).ok()).flatten()
 }
 
-impl Bundle {
+impl<'a> Bundle<'a> {
     #[cfg(feature = "sign")]
-    pub fn encode(&self, signer: &Signer) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER + self.segments.len() * ROW + 96);
+    pub fn encode<'o>(&self, signer: &Signer, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+        let mut out = Vec::with_capacity_in(HEADER + self.segments.len() * ROW + 96, alloc);
         out.extend_from_slice(b"BLRB");
         put_u32(&mut out, 1);
         put_u64(&mut out, self.namespace.0);
@@ -84,20 +96,20 @@ impl Bundle {
         put_u32(&mut out, self.segments.len() as u32);
         put_u32(&mut out, 0);
         padded(&mut out, self.id.toolchain.as_str());
-        padded(&mut out, &self.id.target);
-        padded(&mut out, &self.id.cfg);
+        padded(&mut out, self.id.target.as_str());
+        padded(&mut out, self.id.cfg.as_str());
         for segment in &self.segments {
             out.extend_from_slice(&segment.encode());
         }
         out.extend_from_slice(&signer.public().0);
-        let signature = signer.sign(DOMAIN, &out);
+        let signature = signer.sign(DOMAIN, &out, alloc);
         out.extend_from_slice(&signature);
         out
     }
 
     /// The manifest in `bytes`, its signature checked under the key it names, and its
     /// coordinates checked to be the ones asked for (an object binds where it lies).
-    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, id: &BundleId) -> Result<(Bundle, PublicKey), Refusal> {
+    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, id: &BundleId, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<(Bundle<'a>, PublicKey), Refusal> {
         let refuse = |why| Refusal::new(object, None, why);
         if bytes.len() as u64 > MANIFEST_MOST {
             return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: MANIFEST_MOST }));
@@ -111,8 +123,8 @@ impl Bundle {
         }
         let body = bytes.len() - 64;
         let signer = PublicKey(key_at(bytes, body - 32));
-        if let Err(why) = verify_sig(&signer, DOMAIN, &bytes[..body], &sig_at(bytes, body)) {
-            return Err(Refusal::new(object, Some(signer.to_string()), Why::Signature(why)));
+        if let Err(why) = verify_sig(&signer, DOMAIN, &bytes[..body], &sig_at(bytes, body), ledger) {
+            return Err(Refusal::new(object, Some(About::Signer(signer)), Why::Signature(why)));
         }
         if u64_at(bytes, 8) != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found: u64_at(bytes, 8), wanted: namespace.0 }));
@@ -121,7 +133,7 @@ impl Bundle {
         if names != (Some(id.toolchain.as_str()), Some(id.target.as_str()), Some(id.cfg.as_str())) {
             return Err(refuse(Why::Malformed("a bundle manifest for other coordinates than where it lies")));
         }
-        let mut segments = Vec::with_capacity(count);
+        let mut segments = Vec::with_capacity_in(count, alloc);
         for i in 0..count {
             let at = HEADER + i * ROW;
             segments.push(SegmentRef::decode(&bytes[at..at + ROW]).map_err(|why| refuse(Why::Wire(why)))?);

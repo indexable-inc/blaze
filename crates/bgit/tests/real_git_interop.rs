@@ -788,7 +788,10 @@ fn fsmonitor_o_dirty_status_diff_and_structured_queries() {
     assert!(branches.iter().any(|b| b.name == "dev" && !b.is_current && b.subject == "init"));
 
     // Start in-process kernel journal monitor (`blaze_core::Native` `Effect::Journal` + `Effect::Flush`).
-    assert!(bgit::ensure_fsmonitor_watching(&repo), "expected kernel fsmonitor to start");
+    assert!(
+        bgit::ensure_fsmonitor_watching(&repo).expect("kernel fsmonitor failed to start"),
+        "expected a repository at {repo:?}"
+    );
 
     // 1. Prime baselines (clean).
     let st1 = bgit::run_bgit_in_process(&["status", "--porcelain"], &repo, false, alloc);

@@ -248,6 +248,27 @@ impl<'e, 'f> CTasks<'e, 'f> {
     }
 }
 
+/// Why native_runner_c.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// An error whose words the returned refusal holds.
+    SaidInWords,
+    /// The store's error whose words the built record's refusal holds.
+    BuiltInWords,
+    /// A later store failure of one C run, met after the first was kept.
+    AfterFirstStore,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInWords => "said-in-words: the C tasks' refusal (`CTaskWhy::Tasks`) is returned holding this error's words, and the store's failure with them when there was one: `TasksError` borrows the run's inputs, which end here, so words are the form that outlives it",
+            Ignore::BuiltInWords => "built-in-words: the built record's refusal (`CTaskWhy::Built`) is returned holding the store's error's words: every `CTaskWhy` is words by design, said by package as engine_native.rs `NativeError::CTasks`",
+            Ignore::AfterFirstStore => "after-first-store: the C run's first store failure is kept (`OnCStore::failed`) and returned with the run's refusal; a later one comes after the run already fails",
+        }
+    }
+}
+
 fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
     crate::work::held_str(bstd::mem::format_in!(scratch, "{words}").as_str(), scratch)
 }
@@ -276,7 +297,7 @@ fn set_up<'w>(home: Option<&str>, sdk: TargetSdk<'_>, alloc: Alloc<'static>, scr
     let real = std::fs::canonicalize(clang.as_str()).map_err(|e| words(format_args!("{}: {e}", clang.as_str())))?;
     let real = real.to_str().ok_or_else(|| words(format_args!("{}: its real path is not UTF-8", clang.as_str())))?;
     let clang = String::from_str_in(real, alloc);
-    let compiler = hex32(setting.shelf.as_str().rsplit('/').next().unwrap_or("")).ok_or_else(|| words(format_args!("the shelf {} is not named by its digest", setting.shelf.as_str())))?;
+    let compiler = blaze_hex::decode_lower_array::<32>(setting.shelf.as_str().rsplit('/').next().unwrap_or("").as_bytes()).ok().ok_or_else(|| words(format_args!("the shelf {} is not named by its digest", setting.shelf.as_str())))?;
     let mut area = String::from_str_in(home, alloc);
     area.push('/');
     area.push_str(crate::scripts::STORE_UNDER_HOME);
@@ -289,7 +310,8 @@ fn set_up<'w>(home: Option<&str>, sdk: TargetSdk<'_>, alloc: Alloc<'static>, scr
     let sdk_key = match sdk {
         TargetSdk::Macos(sdk) => SdkKey::Macos(sdk.identity().key()),
         TargetSdk::LinuxHost(_) => {
-            let bytes = hex32(setting.sdk_version.as_str())
+            let bytes = blaze_hex::decode_lower_array::<32>(setting.sdk_version.as_str().as_bytes())
+                .ok()
                 .ok_or_else(|| words(format_args!("Linux host sysroot digest is malformed: {}", setting.sdk_version.as_str())))?;
             SdkKey::LinuxHost(bytes)
         }
@@ -298,24 +320,6 @@ fn set_up<'w>(home: Option<&str>, sdk: TargetSdk<'_>, alloc: Alloc<'static>, scr
     digest.update(sdk_key.as_bytes());
     let sysroot = setting.sysroot;
     Ok(Setup { setting, clang, area, compiler, sysroot, sdk_key, sdk_digest: digest.finish().0 })
-}
-
-/// 64 hex digits as 32 bytes.
-fn hex32(text: &str) -> Option<[u8; 32]> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let digit = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0u8; 32];
-    for (at, pair) in bytes.chunks_exact(2).enumerate() {
-        out[at] = (digit(pair[0])? << 4) | digit(pair[1])?;
-    }
-    Some(out)
 }
 
 /// The command's store as c_tasks' [`CStore`]; the first refusal is kept to be named.
@@ -335,7 +339,7 @@ impl CStore for OnCStore<'_, '_> {
             }
             Ok(None) => Ok(false),
             Err(error) => {
-                self.failed.get_or_insert(error);
+                self.keep_failed(error);
                 Err(StoreFailed)
             }
         }
@@ -343,9 +347,20 @@ impl CStore for OnCStore<'_, '_> {
 
     fn put(&mut self, key: ContentId, bytes: &[u8]) -> Result<(), StoreFailed> {
         self.store.put(self.cx, Key(key), bytes).map_err(|error| {
-            self.failed.get_or_insert(error);
+            self.keep_failed(error);
             StoreFailed
         })
+    }
+}
+
+impl OnCStore<'_, '_> {
+    /// Keeps `error` as the run's store failure ([`OnCStore::failed`]): the first one kept, a
+    /// later one ignored by name ([`Ignore::AfterFirstStore`]), never written over the first.
+    fn keep_failed(&mut self, error: CliError) {
+        match self.failed {
+            None => self.failed = Some(error),
+            Some(_) => bstd::error::ignored(error, Ignore::AfterFirstStore),
+        }
     }
 }
 
@@ -454,7 +469,11 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let key = c_tasks_built::built_key(script.out, &toolchain, pinned, &demand_text, &dep_keys, tree_digest);
 
     // One get: the built record, read in place.
-    let held = store.get(&cx, Key(key)).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("the store: {e}")) })?;
+    let held = store.get(&cx, Key(key)).map_err(|e| {
+        let words = kept(scratch, format_args!("the store: {e}"));
+        bstd::error::ignored(e, Ignore::BuiltInWords);
+        CTaskWhy::Built { words }
+    })?;
     if let Some(held) = held {
         let Some(payload) = c_tasks_built::open_built(held.bytes) else {
             return Err(CTaskWhy::Built { words: kept(scratch, format_args!("the record at {key:?} is no built record (c_tasks_built.rs `BUILT_MAGIC`)")) });
@@ -544,12 +563,16 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let run = match ran_tasks {
         Ok(run) => run,
         Err(error) => {
-            return Err(CTaskWhy::Tasks {
-                words: match on.failed.take() {
-                    Some(store) => kept(scratch, format_args!("{error}: {store}")),
-                    None => kept(scratch, format_args!("{error}")),
-                },
-            });
+            let words = match on.failed.take() {
+                Some(store) => {
+                    let words = kept(scratch, format_args!("{error}: {store}"));
+                    bstd::error::ignored(store, Ignore::SaidInWords);
+                    words
+                }
+                None => kept(scratch, format_args!("{error}")),
+            };
+            bstd::error::ignored(error, Ignore::SaidInWords);
+            return Err(CTaskWhy::Tasks { words });
         }
     };
     let built = c_tasks::built(&outputs, &run.made, &run.tree, alloc).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("its archives as stored files: {e:?}")) })?;
@@ -561,7 +584,11 @@ pub(crate) fn built_for<'s, 'm: 's>(
     body.extend_from_slice(&encoded);
     let mut bytes = Vec::new_in(alloc);
     c_tasks_built::encode_built(&body, &mut bytes);
-    on.store.put(&cx, Key(key), &bytes).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("the store: {e}")) })?;
+    on.store.put(&cx, Key(key), &bytes).map_err(|e| {
+        let words = kept(scratch, format_args!("the store: {e}"));
+        bstd::error::ignored(e, Ignore::BuiltInWords);
+        CTaskWhy::Built { words }
+    })?;
     let payload: &'s [u8] = scratch.alloc_slice_copy(&body);
     Ok((ScriptIn { name: script.name, out: key, payload }, Some(run.report)))
 }
@@ -608,15 +635,12 @@ fn built_stored_files_present(home: Option<&str>, payload: &[u8], alloc: Alloc<'
 /// every crate it depends on; a `links` producer whose `DEP_<LINKS>_*` a reader's script read is
 /// one of the reader's direct dependencies (the cargo book, "links": the metadata goes to the
 /// dependents' scripts), so it is in `done` when its reader asks. One that is not is refused by
-/// name ([`DepOut::NotYet`]), never laid from its deferred record.
-///
-/// `refused`: the crates whose C step was refused (engine_native.rs `image_for` leaves their C
-/// out of the image): a reader of one's `OUT_DIR` is refused naming it ([`DepOut::Refused`]),
-/// so its C is left out too, never built against a deferred record.
+/// name ([`DepOut::NotYet`]), never laid from its deferred record. A crate whose C step fails
+/// fails the image (engine_native.rs `prepare_crates`, `NativeError::CTasks`), so no reader runs
+/// after it.
 pub(crate) struct Producers<'p> {
     pub(crate) scripts: &'p [(usize, ScriptIn<'p>)],
     pub(crate) done: &'p [(usize, ScriptIn<'p>)],
-    pub(crate) refused: &'p [usize],
     pub(crate) graph: &'p [u8],
 }
 
@@ -647,8 +671,6 @@ pub(crate) enum DepOut {
     /// Crate `r`'s script ran with it, and its C step has not run yet: the order broke
     /// ([`Producers`]), and its deferred record lacks what its C makes.
     NotYet { r: usize },
-    /// Crate `r`'s C step ran and was refused: what its reader needs of it was never made.
-    Refused { r: usize },
     /// The producer's record does not open as a script's outputs.
     Record { r: usize },
 }
@@ -664,9 +686,6 @@ pub(crate) fn dep_out<'p>(producers: &Producers<'p>, guest: &str) -> Result<(Scr
     let Some(&(r, _)) = producers.scripts.iter().find(|(_, script)| out_dir_of(script).is_some_and(|opened| opened.out_dir() == guest)) else {
         return Err(DepOut::NoProducer);
     };
-    if producers.refused.contains(&r) {
-        return Err(DepOut::Refused { r });
-    }
     let Some(&(_, built)) = producers.done.iter().find(|(at, _)| *at == r) else { return Err(DepOut::NotYet { r }) };
     let opened = out_dir_of(&built).ok_or(DepOut::Record { r })?;
     Ok((built, opened.crate_digest().0))
@@ -696,7 +715,6 @@ fn dep_tree<'d, 's, 'a>(
                 "a request names `{guest}`, the OUT_DIR of `{}`, whose C step has not run before its reader's (engine_native.rs `image_for` runs dependencies first)",
                 list.name(r)
             ))),
-            Err(DepOut::Refused { r }) => Err(lay(format_args!("a request names `{guest}`, the OUT_DIR of `{}`, whose own C step was refused (said above)", list.name(r)))),
             Err(DepOut::Record { r }) => Err(lay(format_args!("a request names `{guest}`, and the record `{}` left does not open as a script's outputs", list.name(r)))),
         };
     };
@@ -1306,24 +1324,21 @@ mod dep_out_tests {
         let built = script(2, payload(&[("include/zstd.h", b"zstd"), ("include/zstd_config.h", b"#define ZSTD_MT 1")]));
         let scripts = [(4usize, deferred)];
         let done = [(4usize, built)];
-        let producers = Producers { scripts: &scripts, done: &done, refused: &[], graph: &[] };
+        let producers = Producers { scripts: &scripts, done: &done, graph: &[] };
         let (laid, digest) = dep_out(&producers, OUT).expect("the producer is found");
         assert_eq!(laid.out, built.out, "the reader is not laid the record the producer's C step left");
         let opened = OutputsRef::open(crate::scripts::payload_parts(laid.payload).expect("a run").1).expect("outputs");
         assert!(opened.all_files().any(|(name, _)| name == "include/zstd_config.h"), "the tree's header is not laid");
 
         let again = [(4usize, script(3, payload(&[("include/zstd.h", b"zstd"), ("include/zstd_config.h", b"#define ZSTD_MT 1")])))];
-        let equal = dep_out(&Producers { scripts: &scripts, done: &again, refused: &[], graph: &[] }, OUT).expect("found").1;
+        let equal = dep_out(&Producers { scripts: &scripts, done: &again, graph: &[] }, OUT).expect("found").1;
         assert_eq!(equal, digest, "a producer rebuilt to equal files moved its reader's key");
         let moved = [(4usize, script(5, payload(&[("include/zstd.h", b"zstd"), ("include/zstd_config.h", b"#define ZSTD_MT 0")])))];
-        let other = dep_out(&Producers { scripts: &scripts, done: &moved, refused: &[], graph: &[] }, OUT).expect("found").1;
+        let other = dep_out(&Producers { scripts: &scripts, done: &moved, graph: &[] }, OUT).expect("found").1;
         assert_ne!(other, digest, "a changed generated header did not move its reader's key");
 
-        let early = Producers { scripts: &scripts, done: &[], refused: &[], graph: &[] };
+        let early = Producers { scripts: &scripts, done: &[], graph: &[] };
         assert_eq!(dep_out(&early, OUT).map(|(_, d)| d), Err(DepOut::NotYet { r: 4 }), "a producer whose C has not run was laid");
-        // A producer whose C was refused: its reader is refused naming it, never laid.
-        let failed = Producers { scripts: &scripts, done: &[], refused: &[4], graph: &[] };
-        assert_eq!(dep_out(&failed, OUT).map(|(_, d)| d), Err(DepOut::Refused { r: 4 }));
         assert_eq!(dep_out(&producers, "/target/debug/build/lz4-sys-9/out").map(|(_, d)| d), Err(DepOut::NoProducer));
     }
 

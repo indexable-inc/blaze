@@ -8,13 +8,55 @@
 //! SDR white is placed at 203 nits (ITU-R BT.2408's reference white for graphics in HDR), so the UI reads as it does on
 //! an SDR screen and only what the renderer draws above 1.0 (the mark's fire, white-hot letters) rises past it, up to
 //! the 1000-nit mastering peak, where it clips.
-use std::ptr::NonNull;
+//!
+//! A driver over Metal.
+use core::ptr::NonNull;
 
+use blaze_text::{Put, PutDisplay, Show, Writes};
 use harness_native_render::gpu::{Dev, Tex};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
+
+/// What the HDR10 pass could not do, naming the Metal step.
+pub enum HdrError {
+    /// The kernel source did not compile (Metal's words).
+    Kernel(Retained<NSError>),
+    /// The compiled library has no `p010` function.
+    NoFunction,
+    /// The compute pipeline was refused (Metal's words).
+    Pipeline(Retained<NSError>),
+    NoQueue,
+    NoPeakBuffer,
+    NoCommandBuffer,
+    NoComputeEncoder,
+    /// The planes handed in are not the sizes a `w x h` frame's are.
+    Planes { luma: (usize, usize), chroma: (usize, usize), w: usize, h: usize },
+    /// The pass ran and failed (Metal's words).
+    Pass(Retained<NSError>),
+}
+
+impl Show for HdrError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("hdr: ");
+        match self {
+            HdrError::Kernel(e) => _ = out.str("the P010 kernel does not compile: ").put_display(&**e),
+            HdrError::NoFunction => _ = out.str("the P010 kernel has no `p010` function"),
+            HdrError::Pipeline(e) => _ = out.str("P010 pipeline: ").put_display(&**e),
+            HdrError::NoQueue => _ = out.str("no Metal command queue"),
+            HdrError::NoPeakBuffer => _ = out.str("no peak buffer"),
+            HdrError::NoCommandBuffer => _ = out.str("no command buffer"),
+            HdrError::NoComputeEncoder => _ = out.str("no compute encoder"),
+            HdrError::Planes { luma, chroma, w, h } => {
+                out.str("planes [(").int(luma.0).str(", ").int(luma.1).str("), (").int(chroma.0).str(", ").int(chroma.1);
+                out.str(")] for a ").int(*w).byte(b'x').int(*h).str(" frame (want luma ").int(*w).byte(b'x').int(*h);
+                out.str(", chroma ").int(w / 2).byte(b'x').int(h / 2).byte(b')');
+            }
+            HdrError::Pass(e) => _ = out.str("the P010 pass failed: ").put_display(&**e),
+        }
+    }
+}
 
 /// Nits of SDR reference white (BT.2408).
 pub const WHITE_NITS: f32 = 203.0;
@@ -104,20 +146,12 @@ pub struct P010 {
 }
 
 impl P010 {
-    pub fn new(dev: &Dev, w: u32, h: u32) -> Result<Self, String> {
-        let lib = dev
-            .newLibraryWithSource_options_error(&NSString::from_str(KERNEL), None)
-            .map_err(|e| format!("hdr: the P010 kernel does not compile: {e}"))?;
-        let f = lib
-            .newFunctionWithName(&NSString::from_str("p010"))
-            .ok_or("hdr: the P010 kernel has no `p010` function")?;
-        let pso = dev
-            .newComputePipelineStateWithFunction_error(&f)
-            .map_err(|e| format!("hdr: P010 pipeline: {e}"))?;
-        let queue = dev.newCommandQueue().ok_or("hdr: no Metal command queue")?;
-        let top = dev
-            .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
-            .ok_or("hdr: no peak buffer")?;
+    pub fn new(dev: &Dev, w: u32, h: u32) -> Result<Self, HdrError> {
+        let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(KERNEL), None).map_err(HdrError::Kernel)?;
+        let f = lib.newFunctionWithName(&NSString::from_str("p010")).ok_or(HdrError::NoFunction)?;
+        let pso = dev.newComputePipelineStateWithFunction_error(&f).map_err(HdrError::Pipeline)?;
+        let queue = dev.newCommandQueue().ok_or(HdrError::NoQueue)?;
+        let top = dev.newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared).ok_or(HdrError::NoPeakBuffer)?;
         // SAFETY: a 4-byte shared buffer, written before any GPU use.
         unsafe { top.contents().cast::<u32>().write(0) };
         Ok(Self { queue, pso, top, w, h })
@@ -125,14 +159,14 @@ impl P010 {
 
     /// Convert one rendered frame (the renderer has finished with `src`) into a pixel buffer's planes, `luma` (`R16Unorm`,
     /// `w x h`) and `chroma` (`RG16Unorm`, `w/2 x h/2`), and wait for it, so `src` can be drawn over next.
-    pub fn convert(&self, src: &Tex, luma: &Tex, chroma: &Tex) -> Result<(), String> {
+    pub fn convert(&self, src: &Tex, luma: &Tex, chroma: &Tex) -> Result<(), HdrError> {
         let sizes = [(luma.width(), luma.height()), (chroma.width(), chroma.height())];
         let (w, h) = (self.w as usize, self.h as usize);
         if sizes != [(w, h), (w / 2, h / 2)] {
-            return Err(format!("hdr: planes {sizes:?} for a {w}x{h} frame (want luma {w}x{h}, chroma {}x{})", w / 2, h / 2));
+            return Err(HdrError::Planes { luma: sizes[0], chroma: sizes[1], w, h });
         }
-        let cmd = self.queue.commandBuffer().ok_or("hdr: no command buffer")?;
-        let enc = cmd.computeCommandEncoder().ok_or("hdr: no compute encoder")?;
+        let cmd = self.queue.commandBuffer().ok_or(HdrError::NoCommandBuffer)?;
+        let enc = cmd.computeCommandEncoder().ok_or(HdrError::NoComputeEncoder)?;
         let p = Params { w: self.w, h: self.h, white: WHITE_NITS, peak: PEAK_NITS };
         enc.setComputePipelineState(&self.pso);
         // SAFETY: indices match the kernel's bindings; Params is repr(C) and matches its struct; the textures are borrowed
@@ -145,7 +179,7 @@ impl P010 {
             enc.setBuffer_offset_atIndex(Some(&self.top), 0, 0);
             enc.setBytes_length_atIndex(
                 NonNull::from(&p).cast(),
-                std::mem::size_of::<Params>(),
+                core::mem::size_of::<Params>(),
                 1,
             );
         }
@@ -158,7 +192,7 @@ impl P010 {
         cmd.commit();
         cmd.waitUntilCompleted();
         if let Some(e) = cmd.error() {
-            return Err(format!("hdr: the P010 pass failed: {e}"));
+            return Err(HdrError::Pass(e));
         }
         Ok(())
     }

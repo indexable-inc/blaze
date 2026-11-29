@@ -25,21 +25,26 @@
 //! slices it is given is that library's promise, not this crate's; design/columns.md's note on a
 //! decoder in safe Rust is the plan to make it ours.
 
-#![cfg_attr(not(test), no_std)]
-#![feature(allocator_api)]
+#![no_std]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 mod plant;
 #[cfg(test)]
 mod tests;
 
-use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_ids::ContentId;
+use blaze_own::Vec;
+use blaze_own::planted::{NoPlant, Planted};
+use plant::Plant;
 use zstd::zstd_safe::{self, CCtx, CParameter, DCtx, DDict};
 
 /// The first bytes of a squeezed record.
@@ -178,6 +183,12 @@ impl Encoder {
 
     /// `input` squeezed, appended to `out`.
     pub fn squeeze<A: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, A>) -> Result<(), Refused> {
+        self.squeeze_planted(input, out, NoPlant)
+    }
+
+    /// [`Encoder::squeeze`] with its plant taken through the seam (blaze-own `planted`): shipped
+    /// code passes [`NoPlant`], a control a [`Plant`].
+    pub(crate) fn squeeze_planted<A: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, A>, plant: impl Planted<Plant>) -> Result<(), Refused> {
         let head = MAGIC.len() + 1 + if self.dict.is_some() { 32 } else { 0 };
         let bound = head + zstd_safe::compress_bound(input.len());
         let start = out.len();
@@ -187,7 +198,7 @@ impl Encoder {
             Some(id) => {
                 out.push(1);
                 let mut name = id.0.0;
-                if plant::on(plant::Plant::NamesOtherDictionary) {
+                if plant.has(Plant::NamesOtherDictionary) {
                     name[0] ^= 1;
                 }
                 out.extend_from_slice(&name);
@@ -257,6 +268,19 @@ impl Decoder {
         limit: usize,
         out: &mut Vec<u8, A>,
     ) -> Result<(), Refused> {
+        self.unsqueeze_planted(input, find, limit, out, NoPlant)
+    }
+
+    /// [`Decoder::unsqueeze`] with its plant taken through the seam: shipped code passes
+    /// [`NoPlant`], a control a [`Plant`].
+    pub(crate) fn unsqueeze_planted<'d, A: Allocator, D: Allocator + 'd>(
+        &mut self,
+        input: &[u8],
+        find: impl Fn(DictId) -> Option<&'d Dictionary<D>>,
+        limit: usize,
+        out: &mut Vec<u8, A>,
+        plant: impl Planted<Plant>,
+    ) -> Result<(), Refused> {
         let head = header(input)?;
         let dict = match head.dict {
             Some(id) => Some(find(id).filter(|d| d.id == id).ok_or(Refused::MissingDictionary(id))?),
@@ -267,12 +291,12 @@ impl Decoder {
             Ok(None) => return Err(Refused::NoContentSize),
             Err(_) => return Err(Refused::Corrupt { what: "the frame header" }),
         };
-        if size > limit as u64 && !plant::on(plant::Plant::LimitIgnored) {
+        if size > limit as u64 && !plant.has(Plant::LimitIgnored) {
             return Err(Refused::TooLarge { size, limit });
         }
         let size = usize::try_from(size).map_err(|_| Refused::TooLarge { size, limit })?;
         match zstd_safe::find_frame_compressed_size(head.frame) {
-            Ok(n) if n == head.frame.len() || plant::on(plant::Plant::TrailingKept) => {}
+            Ok(n) if n == head.frame.len() || plant.has(Plant::TrailingKept) => {}
             Ok(n) => return Err(Refused::Trailing { bytes: head.frame.len().saturating_sub(n) }),
             Err(code) => return Err(Refused::Corrupt { what: zstd_safe::get_error_name(code) }),
         }

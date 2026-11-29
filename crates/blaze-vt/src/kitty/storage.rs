@@ -692,7 +692,7 @@ fn active_of(x: u32, y: u32) -> Option<ActivePoint> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::vec::Vec;
+    use alloc::vec::Vec;
 
     pub(crate) fn alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
@@ -1139,7 +1139,7 @@ pub(crate) mod tests {
 
     fn bytes_image(id: u32, n: usize) -> Image<'static> {
         let mut img = image(id, 1, 1);
-        img.data.try_extend_from_slice(&std::vec![0u8; n]).unwrap();
+        img.data.try_extend_from_slice(&alloc::vec![0u8; n]).unwrap();
         img
     }
 

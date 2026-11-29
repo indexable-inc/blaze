@@ -13,11 +13,15 @@
 //! When no slot is writable the paint is dropped and marked dirty; the latch that frees a slot asks for a repaint. A
 //! frame the app's full queue refused frees its slot at once and asks for a repaint later (nothing else would ask:
 //! the app may have no frame of ours to latch).
+#![blaze::sans_io]
+
+use blaze_text::{Put, Show, Writes};
 
 pub const SLOTS: usize = 3;
 
 /// What the driver does next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum After {
     Nothing,
     /// Ask the browser to paint again now (`invalidate`): a dropped paint can go.
@@ -40,8 +44,34 @@ pub enum Plant {
     NoRepaint,
 }
 
+/// A latch the core refuses: it names what the app was never sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum LatchError {
+    /// A slot past the ring's [`SLOTS`].
+    OutsideRing { generation: u32, slot: u8 },
+    /// A slot no outstanding frame names.
+    NotOutstanding { generation: u32, slot: u8 },
+}
+
+impl Show for LatchError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            Self::OutsideRing { generation, slot } => {
+                out.str("the app latched slot ").int(slot).str(" of ring generation ").int(generation).str("; a ring has ").int(SLOTS);
+            }
+            Self::NotOutstanding { generation, slot } => {
+                out.str("the app latched slot ")
+                    .int(slot)
+                    .str(" of ring generation ")
+                    .int(generation)
+                    .str(", which no outstanding frame names");
+            }
+        }
+    }
+}
+
 /// One ring generation's slots.
-#[derive(Debug)]
 pub struct Slots {
     generation: u32,
     /// The slot the app last latched.
@@ -124,16 +154,16 @@ impl Slots {
     /// # Errors
     /// A slot outside the ring, or one no outstanding frame names (the app latched what it was never sent), naming
     /// the slot and generation.
-    pub fn latched(&mut self, generation: u32, slot: u8) -> Result<After, String> {
+    pub fn latched(&mut self, generation: u32, slot: u8) -> Result<After, LatchError> {
         // A latch of an older ring is about surfaces already dropped here.
         if generation != self.generation {
             return Ok(After::Nothing);
         }
         if usize::from(slot) >= SLOTS {
-            return Err(format!("the app latched slot {slot} of ring generation {generation}; a ring has {SLOTS}"));
+            return Err(LatchError::OutsideRing { generation, slot });
         }
         let Some(seq) = self.out[usize::from(slot)] else {
-            return Err(format!("the app latched slot {slot} of ring generation {generation}, which no outstanding frame names"));
+            return Err(LatchError::NotOutstanding { generation, slot });
         };
         for o in &mut self.out {
             let dead = o.is_some_and(|s| s < seq);

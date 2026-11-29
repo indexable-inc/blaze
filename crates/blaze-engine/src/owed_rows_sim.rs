@@ -43,11 +43,11 @@
 //! `Plant::OwedRowCertified` ("certified while holding"), `Plant::PushedOwedLeftStanding` ("the
 //! owed tasks").
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::string::String;
+use ::alloc::vec::Vec as StdVec;
 use std::println;
-use std::string::String;
-use std::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};

@@ -27,12 +27,16 @@ blaze-id.workspace = true
 blaze-format.workspace = true
 # `HashMap`: a task's table from item keys to its local numbers.
 blaze-hash.workspace = true
+# A bucket hash's digits through `{}`.
+blaze-hex.workspace = true
 # `Vec`: every builder's rows, in the allocator its caller names.
 blaze-own.workspace = true
+# `eq_canonical`: Rust's Unicode canonical equivalence for selective `#[macro_use(..)]` allowlists.
+blaze-unicode.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
-# `Alloc::global()`: the handle the tests pass.
+# `blaze_own::testing::heap()`: the tests' root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 
 [lints]

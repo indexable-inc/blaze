@@ -18,6 +18,8 @@ doctest = false
 blaze-data.workspace = true
 # Explicit-allocator collections (`Vec`, `String`, `BTreeSet`, `Alloc`).
 blaze-own.workspace = true
+# Byte values written (`0x[..]`) and read back; `\uXXXX` escapes' digits.
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # Compact JSON comparison in the 50-item CI diagnostic token/byte-size benchmark test.

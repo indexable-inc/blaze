@@ -88,8 +88,17 @@ pub fn wanted(world: WorldRef<'_>) -> Vec<Wanted> {
         let one = e.has(OneLine::id()) || e.has(Truncate::id());
         out.push(Wanted {
             id: *e.id(),
-            // A one-line node is measured as it draws: its first line only (`harness_native_ui_text_api::one_line`).
-            text: if one { harness_native_ui_text_api::one_line(t.s.as_str()).into_owned() } else { t.s.as_str().to_owned() },
+            // A one-line node is measured as it draws: its first line only (`harness_native_ui_text_api::first_line`).
+            text: if one {
+                let first = harness_native_ui_text_api::first_line(t.s.as_str());
+                let mut s = first.line.to_owned();
+                if first.more {
+                    s.push_str(" \u{2026}");
+                }
+                s
+            } else {
+                t.s.as_str().to_owned()
+            },
             style: e.try_cloned::<&TextStyle>().unwrap_or_default(),
             at: e.try_cloned::<&Laid>().filter(|l| l.w > 0.0).map(|l| (l.w - pad).max(0.0)),
             now: *now,

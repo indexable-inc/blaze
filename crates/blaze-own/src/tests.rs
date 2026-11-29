@@ -80,6 +80,9 @@ mod spec;
 mod shapes;
 // `Heap4` against a sorted vector, and its plant's typed control.
 mod heap4;
+// The arena containers that do not carry their allocator (`Arena`, `FrameVec`'s added methods,
+// `FrameString`, `FrameDeque`) against std's, never calling the arena back.
+mod arena;
 
 // ---------------------------------------------------------------------------------------------
 // The counting allocator.
@@ -1200,6 +1203,37 @@ fn arc_slice_frees_everything_when_clone_panics() -> Result<(), Broke> {
     alloc.check()
 }
 
+/// `Arc<str>`, the form `SmolStr` and `FileName` build on: a refused block is an error with
+/// nothing held; zero-length text still makes a block (its counts) and frees it; the block
+/// outlives the last strong owner while a `Weak` holds it, and the `Weak` upgrades to nothing.
+#[test]
+fn arc_str_refused_empty_and_held_by_a_weak() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    alloc.refuse_after(0);
+    if Arc::try_from_str_in("refused", &alloc).is_ok() {
+        return Err(Broke::Oracle(String::from("a refused block made an Arc<str>")));
+    }
+    alloc.check()?;
+    let empty = Arc::try_from_str_in("", &alloc).map_err(|e| Broke::Oracle(format!("{e}")))?;
+    if !empty.is_empty() || alloc.live() != 1 {
+        return Err(Broke::Oracle(String::from("zero-length text did not make one block of counts")));
+    }
+    let shared = empty.clone();
+    drop((empty, shared));
+    alloc.check()?;
+    let text = Arc::from_str_in("held", &alloc);
+    let weak = Arc::downgrade(&text);
+    drop(text);
+    if alloc.live() != 1 {
+        return Err(Broke::Oracle(String::from("the last strong owner freed the block a Weak holds")));
+    }
+    if weak.upgrade().is_some() {
+        return Err(Broke::Oracle(String::from("a Weak upgraded after the last strong owner")));
+    }
+    drop(weak);
+    alloc.check()
+}
+
 fn arc_clone_case(tape: &Tape) -> Result<(), Broke> {
     let alloc = Counting::new();
     let drops = AtomicUsize::new(0);
@@ -1628,6 +1662,68 @@ fn sorted_map_entry_and_index() -> Result<(), Broke> {
         }
     }
     tokens::check(0)?;
+    alloc.check()
+}
+
+/// One case of `vec_sort_stable_by_matches_std`.
+fn vec_stable_sort_matches_std(tape: &Tape) -> Result<(), Broke> {
+    let alloc = Counting::new();
+    let scratch = Counting::new();
+    // Up to 80 values over 5 keys: many ties (stability shows) and both the insertion and the
+    // merge path.
+    let len = tape.index(81, "len");
+    let mut ours: Vec<(u32, usize), &Counting> = Vec::new_in(&alloc);
+    let mut theirs = StdVec::new();
+    for seq in 0..len {
+        let key = tape.next_u32("key") % 5;
+        ours.push((key, seq));
+        theirs.push((key, seq));
+    }
+    ours.sort_stable_by(|a, b| a.0.cmp(&b.0), &scratch);
+    theirs.sort_by(|a, b| a.0.cmp(&b.0));
+    same("Vec::sort_stable_by", ours.iter().copied(), theirs.iter().copied())?;
+    scratch.check()?;
+    drop(ours);
+    alloc.check()
+}
+
+/// Against std's stable sort over random keys with many ties.
+#[test]
+fn vec_sort_stable_by_matches_std() {
+    blaze_sim::check(cases(200), vec_stable_sort_matches_std);
+}
+
+/// A refused scratch block is an error and the vector is as it was; a panic in `cmp` loses and
+/// doubles no value.
+#[test]
+fn vec_sort_stable_by_refused_and_panicking() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    let scratch = Counting::new();
+    let mut v: Vec<u32, &Counting> = Vec::new_in(&alloc);
+    v.extend((0..40u32).rev());
+    scratch.refuse_after(0);
+    if v.try_sort_stable_by(|a, b| a.cmp(b), &scratch).is_ok() {
+        return Err(Broke::Oracle(String::from("a refused scratch block sorted")));
+    }
+    same("the vector after a refused sort", v.iter().copied(), (0..40u32).rev())?;
+    let mut calls = 0;
+    panics(|| {
+        v.sort_stable_by(
+            |a, b| {
+                calls += 1;
+                if calls == 50 {
+                    panic!("cmp panics");
+                }
+                a.cmp(b)
+            },
+            &scratch,
+        )
+    })?;
+    let mut seen: StdVec<u32> = v.iter().copied().collect();
+    seen.sort_unstable();
+    same("the values after a panicking sort", seen.into_iter(), 0..40u32)?;
+    scratch.check()?;
+    drop(v);
     alloc.check()
 }
 

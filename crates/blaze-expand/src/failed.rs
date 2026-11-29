@@ -7,7 +7,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Arena, Bump};
 
 use crate::expansion::{Diagnostic, Expansion, IncludeFailure, ProcLevel, TokenOrigin};
 use crate::record::{RecordBytes, RecordColumn, RecordError};
@@ -52,12 +52,12 @@ impl<'a> Failed<'a> {
     /// ([`crate::record::EXPANSION_SCHEMA`], the one encoding of a [`Diagnostic`]) of an
     /// expansion holding this diagnostic and its note table, no tokens. Equal failures write
     /// equal bytes.
-    pub fn write_record<'b>(&self, alloc: Alloc<'b>) -> RecordBytes<'b> {
-        let mut expansion = Expansion::new_in(alloc);
+    pub fn write_record<'b>(&self, arena: Arena<'b>) -> RecordBytes<'b> {
+        let mut expansion = Expansion::new_in(arena.alloc());
         expansion.notes.extend_from_slice(self.notes);
         expansion.diagnostics.push(self.diagnostic);
         expansion
-            .write_record(&crate::OriginMaps::NONE, alloc)
+            .write_record(arena, &crate::OriginMaps::NONE)
             .expect("a failure's expansion holds no token, so no origin needs a source")
     }
 
@@ -189,22 +189,22 @@ mod tests {
     /// restore equals the made value). Expected line: none printed.
     #[test]
     fn a_failure_round_trips_through_its_record() {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
+        // The test arena: the record's (empty) token record is arena-lived.
+        let arena = blaze_own::testing::arena();
         let inline = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&inline);
         let bump = erased.bump();
-        let mut expansion = Expansion::new_in(alloc);
+        let mut expansion = Expansion::new_in(arena.alloc());
         let expected = expansion.note("`)`").expect("a note");
         let token = expansion.note("x").expect("a note");
         expansion.diagnostics.push(Diagnostic::NoRuleMatched { rules: 3, closest: Some(1), token: Some(token), expected, at: Some(TokenOrigin::Input(4)) });
         let failed = Failed::of(&expansion, bump).expect("an error diagnostic is a failure");
-        let bytes = failed.write_record(alloc);
+        let bytes = failed.write_record(arena);
         // The record is read in place, 16-aligned: copy it to an aligned buffer first.
         let place = blaze_format::Aligned::copy_from(&bytes);
         let back = Failed::read_record(&place, bump).expect("its own record reads back");
         assert_eq!(back, failed);
         assert_eq!(back.to_string(), failed.to_string());
-        assert_eq!(failed.write_record(alloc)[..], bytes[..], "equal failures write equal bytes");
+        assert_eq!(failed.write_record(arena)[..], bytes[..], "equal failures write equal bytes");
     }
 }

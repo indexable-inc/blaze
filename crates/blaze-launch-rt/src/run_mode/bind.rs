@@ -28,7 +28,7 @@ use core::fmt;
 use blaze_comptime_sys::child::{Binding, binding};
 use blaze_comptime_sys::{How, NAMES, Os, Unbound, find};
 
-use crate::telemetry::{AllocOp, Event, IoOp, current_thread_id, emit, now_ns};
+use crate::telemetry::{AllocOp, Event, IoOp, current_thread_id, emit_lossy, now_ns};
 
 /// Why [`Bind::address`] refused to bind a C name (rule 19 & 76: typed error, never bare `&str`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -273,7 +273,7 @@ extern "C" fn traced_malloc(size: usize) -> *mut c_void {
     let ptr = unsafe { libc::malloc(size) };
     if guard.is_some() && crate::telemetry::should_sample_alloc(size) {
         let frames = caller_frames();
-        let _ = emit(Event::alloc(
+        emit_lossy(Event::alloc(
             current_thread_id(),
             AllocOp::Malloc,
             now_ns(),
@@ -292,7 +292,7 @@ extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
     let total = count.saturating_mul(size);
     if guard.is_some() && crate::telemetry::should_sample_alloc(total) {
         let frames = caller_frames();
-        let _ = emit(Event::alloc(
+        emit_lossy(Event::alloc(
             current_thread_id(),
             AllocOp::Calloc,
             now_ns(),
@@ -310,7 +310,7 @@ unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_voi
     let out = unsafe { libc::realloc(ptr, size) };
     if guard.is_some() && crate::telemetry::should_sample_alloc(size) {
         let frames = caller_frames();
-        let _ = emit(Event::alloc(
+        emit_lossy(Event::alloc(
             current_thread_id(),
             AllocOp::Realloc,
             now_ns(),
@@ -334,7 +334,7 @@ unsafe extern "C" fn traced_posix_memalign(
         // SAFETY: `ret == 0` guarantees `*memptr` was written by `posix_memalign`.
         let ptr = unsafe { *memptr };
         let frames = caller_frames();
-        let _ = emit(Event::alloc(
+        emit_lossy(Event::alloc(
             current_thread_id(),
             AllocOp::PosixMemalign,
             now_ns(),
@@ -350,7 +350,7 @@ unsafe extern "C" fn traced_free(ptr: *mut c_void) {
     let guard = crate::telemetry::try_enter_alloc_hook();
     if guard.is_some() && crate::telemetry::alloc_sample_bytes() == 0 && !ptr.is_null() {
         let frames = caller_frames();
-        let _ = emit(Event::alloc(
+        emit_lossy(Event::alloc(
             current_thread_id(),
             AllocOp::Free,
             now_ns(),
@@ -369,7 +369,7 @@ unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> i
     // SAFETY: forwarded from caller with POSIX `read` contract.
     let ret = unsafe { libc::read(fd, buf, count) };
     let end = now_ns();
-    let _ = emit(Event::io(
+    emit_lossy(Event::io(
         current_thread_id(),
         IoOp::Read,
         end,
@@ -387,7 +387,7 @@ unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -
     // SAFETY: forwarded from caller with POSIX `write` contract.
     let ret = unsafe { libc::write(fd, buf, count) };
     let end = now_ns();
-    let _ = emit(Event::io(
+    emit_lossy(Event::io(
         current_thread_id(),
         IoOp::Write,
         end,
@@ -405,7 +405,7 @@ extern "C" fn traced_close(fd: c_int) -> c_int {
     // SAFETY: standard POSIX `close`.
     let ret = unsafe { libc::close(fd) };
     let end = now_ns();
-    let _ = emit(Event::io(
+    emit_lossy(Event::io(
         current_thread_id(),
         IoOp::Close,
         end,
@@ -427,7 +427,7 @@ unsafe extern "C" fn traced_connect(
     // SAFETY: forwarded from caller with POSIX `connect` contract.
     let ret = unsafe { libc::connect(fd, addr, len) };
     let end = now_ns();
-    let _ = emit(Event::io(
+    emit_lossy(Event::io(
         current_thread_id(),
         IoOp::Connect,
         end,
@@ -445,7 +445,7 @@ unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
     // SAFETY: forwarded from caller with POSIX `getenv` contract.
     let ret = unsafe { libc::getenv(name) };
     let end = now_ns();
-    let _ = emit(Event::io(
+    emit_lossy(Event::io(
         current_thread_id(),
         IoOp::Getenv,
         end,
@@ -525,7 +525,7 @@ unsafe extern "C" fn traced_mutex_lock(mutex: *mut libc::pthread_mutex_t) -> c_i
     if ret == 0 {
         set_lock_holder(addr, tid, lr);
     }
-    let _ = emit(Event::sync_wait(
+    emit_lossy(Event::sync_wait(
         tid,
         end,
         end.saturating_sub(start),

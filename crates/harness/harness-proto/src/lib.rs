@@ -17,8 +17,18 @@
 //! - [`browser`]: the embedded browser host's messages (harness-browser): its socket's for the kernel, its Mach
 //!   channel's for the app.
 //!
+//! Every module is sans-IO and on bstd: each type holds its text in the allocator it was built or read in, and
+//! implements `blaze_data::ToValue` and `blaze_data::FromValue` in the wire shape serde's derive gave it before
+//! (`wire`); a driver (the daemon, a client, the app) does the reading and writing of sockets and files.
+//!
 //! The kernel mirrors these types once, in `mcp/src/wire.ts`, and `mcp/src/wire.test.ts` round-trips this crate's
-//! fixtures (`fixtures/`, written by this crate's `fixtures_are_current` test) through it byte for byte.
+//! fixtures (`fixtures/`, checked by this crate's `fixtures_are_current` test) through it byte for byte.
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::std_use)]
+
 pub mod browser;
 pub mod cbor;
 pub mod event;
@@ -29,6 +39,7 @@ pub mod log;
 pub mod migrate;
 pub mod msg;
 pub mod peek;
+mod wire;
 
 /// The schema's version: in every connection's hello and in every chat log's [`log::MAGIC`]. A change to any type here
 /// that an older reader would decode differently bumps it (and the log magic with it, which makes the daemon convert old

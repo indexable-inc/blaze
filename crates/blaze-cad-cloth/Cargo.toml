@@ -13,9 +13,6 @@ repository.workspace = true
 [lib]
 doctest = false
 
-[features]
-default = []
-std = []
 
 [dependencies]
 blaze-cad-field.workspace = true

@@ -1,10 +1,10 @@
 //! The run wire's `Up::Fault` with the faulting thread's callers (run schema 3, wire/fault.rs
 //! `Callers`): none, one, eight (every one named) and the full 32 (eight named), each walk end,
-//! read back as written as deterministic CBOR (blaze-protocol's `cbor::check`, the oracle);
-//! every cut refused; more spots than return addresses, 33 return addresses and an unknown end
-//! refused by name.
+//! read back as written as deterministic CBOR (blaze-cbor's `check`, the oracle); every cut
+//! refused; more spots than return addresses, 33 return addresses and an unknown end refused
+//! by name.
 
-use blaze_protocol::cbor;
+use crate::tests::deterministic;
 
 use super::run_wire::{Message, encoded};
 use crate::wire::fault::{Callers, Fault, MOST_CALLERS, NAMED_CALLERS, Placed, Signal, Spot, WalkEnd};
@@ -64,7 +64,7 @@ fn a_fault_with_callers_round_trips() {
         let fault = fault(callers);
         let frame = frame_of(fault);
         let item = &frame[4..];
-        if let Err(why) = cbor::check(item) {
+        if let Err(why) = deterministic(item) {
             panic!("{fault:?} is not deterministic CBOR: {why}");
         }
         assert_eq!(Up::decode(item), Ok((0, Up::Fault { fault })));

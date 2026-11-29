@@ -5,8 +5,16 @@
 //! whose search worked and whose fetch failed never reads as a failed search; each failure carries one plain sentence
 //! ([`Call::why`]). Every call starts folded; fold state a person set lives in the app, by call id. Agent-neutral:
 //! Claude's, Codex's and the harness REPL's calls alike.
+//!
+//! A view of a transcript, made in the allocator its caller hands (a frame's, as it is rebuilt each draw); the words are
+//! written straight into the one string each summary is, nothing counted or named is allocated on the way.
+use core::alloc::Allocator;
+
+use blaze_data::Value;
+use blaze_own::{String, Vec};
+use blaze_text::{Put, Writes, text_in};
+
 use crate::{Detail, Item, Transcript};
-use serde_json::Value;
 
 /// What one step of a call did, for counting in a run's summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +41,29 @@ pub enum Act {
     Other,
 }
 
+/// How many kinds of act there are.
+const ACTS: usize = 15;
+
 impl Act {
+    /// Every act, by [`Act::rank`]: what a run's words say first, first.
+    const BY_RANK: [Act; ACTS] = [
+        Act::Edit,
+        Act::Write,
+        Act::Delete,
+        Act::Build,
+        Act::Shell,
+        Act::Spawn,
+        Act::Query,
+        Act::Fetch,
+        Act::Search,
+        Act::Cell,
+        Act::Other,
+        Act::Read,
+        Act::List,
+        Act::Skill,
+        Act::Wait,
+    ];
+
     /// Its verb (past and plain) and what it counts (one, many).
     fn parts(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
@@ -55,25 +85,41 @@ impl Act {
         }
     }
 
-    /// `n` of this act in words, lower case: "ran 3 shell commands", "searched once".
+    /// `n` of this act in words, lower case, in `alloc`: "ran 3 shell commands", "searched once".
     #[must_use]
-    pub fn words(self, n: usize) -> String {
+    pub fn words<A: Allocator>(self, n: usize, alloc: A) -> String<A> {
+        text_in(alloc, |out| {
+            self.put_words(n, out);
+            out
+        })
+    }
+
+    /// [`Act::words`], written to `out`.
+    fn put_words<P: Put + ?Sized>(self, n: usize, out: &mut P) {
         let (past, _, one, many) = self.parts();
         match self {
-            Act::Search if n == 1 => "searched once".to_owned(),
-            Act::Search => format!("searched {n} times"),
-            _ => format!("{past} {n} {}", if n == 1 { one } else { many }),
+            Act::Search if n == 1 => _ = out.str("searched once"),
+            Act::Search => _ = out.str("searched ").int(n).str(" times"),
+            _ => _ = out.str(past).char(' ').int(n).char(' ').str(if n == 1 { one } else { many }),
         }
     }
 
-    /// `n` of this act that failed, in words, lower case: "couldn't fetch 1 page", "couldn't search".
+    /// `n` of this act that failed, in words, lower case, in `alloc`: "couldn't fetch 1 page", "couldn't search".
     #[must_use]
-    pub fn failed_words(self, n: usize) -> String {
+    pub fn failed_words<A: Allocator>(self, n: usize, alloc: A) -> String<A> {
+        text_in(alloc, |out| {
+            self.put_failed_words(n, out);
+            out
+        })
+    }
+
+    /// [`Act::failed_words`], written to `out`.
+    fn put_failed_words<P: Put + ?Sized>(self, n: usize, out: &mut P) {
         let (_, base, one, many) = self.parts();
         match self {
-            Act::Search if n == 1 => "couldn't search".to_owned(),
-            Act::Search => format!("couldn't search {n} times"),
-            _ => format!("couldn't {base} {n} {}", if n == 1 { one } else { many }),
+            Act::Search if n == 1 => _ = out.str("couldn't search"),
+            Act::Search => _ = out.str("couldn't search ").int(n).str(" times"),
+            _ => _ = out.str("couldn't ").str(base).char(' ').int(n).char(' ').str(if n == 1 { one } else { many }),
         }
     }
 
@@ -97,26 +143,32 @@ impl Act {
         }
     }
 
-    /// A plain tool call's act by its name: Claude Code's tools, Codex's items (harness/src/chat/codex.rs).
+    /// A plain tool call's act by its name: Claude Code's tools, Codex's items (harness/src/chat/codex.rs), any case.
     #[must_use]
     pub fn of_tool(name: &str) -> Act {
-        match name.to_ascii_lowercase().as_str() {
-            "bash" | "shell" | "local_shell" | "exec_command" | "bashoutput" => Act::Shell,
-            "read" | "notebookread" | "view" => Act::Read,
-            "edit" | "multiedit" | "notebookedit" | "apply_patch" | "str_replace" => Act::Edit,
-            "write" => Act::Write,
-            "grep" | "glob" | "ls" | "websearch" | "web_search" | "toolsearch" => Act::Search,
-            "webfetch" | "fetch" => Act::Fetch,
-            "task" | "agent" => Act::Spawn,
-            _ => Act::Other,
+        let is = |k: &str| name.eq_ignore_ascii_case(k);
+        if ["bash", "shell", "local_shell", "exec_command", "bashoutput"].into_iter().any(is) {
+            Act::Shell
+        } else if ["read", "notebookread", "view"].into_iter().any(is) {
+            Act::Read
+        } else if ["edit", "multiedit", "notebookedit", "apply_patch", "str_replace"].into_iter().any(is) {
+            Act::Edit
+        } else if is("write") {
+            Act::Write
+        } else if ["grep", "glob", "ls", "websearch", "web_search", "toolsearch"].into_iter().any(is) {
+            Act::Search
+        } else if ["webfetch", "fetch"].into_iter().any(is) {
+            Act::Fetch
+        } else if ["task", "agent"].into_iter().any(is) {
+            Act::Spawn
+        } else {
+            Act::Other
         }
     }
-}
 
-impl Act {
     /// Where it comes in a run's words, what matters first: what changed (edits, writes, deletes), then what ran
-    /// (builds, commands, sessions, queries), then what was looked at; waiting last.
-    fn rank(self) -> u8 {
+    /// (builds, commands, sessions, queries), then what was looked at; waiting last. Its place in [`Act::BY_RANK`].
+    fn rank(self) -> usize {
         match self {
             Act::Edit => 0,
             Act::Write => 1,
@@ -142,95 +194,125 @@ impl Act {
     }
 }
 
-/// Acts counted by kind, what matters first ([`Act::rank`]): `(act, n)`.
-fn counted(acts: impl IntoIterator<Item = Act>) -> Vec<(Act, usize)> {
-    let mut counts: Vec<(Act, usize)> = Vec::new();
+/// Acts counted by kind, by [`Act::rank`] (each count's index is its act's rank).
+fn counted(acts: impl IntoIterator<Item = Act>) -> [usize; ACTS] {
+    let mut counts = [0; ACTS];
     for a in acts {
-        match counts.iter_mut().find(|(k, _)| *k == a) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((a, 1)),
-        }
+        counts[a.rank()] += 1;
     }
-    counts.sort_by_key(|(a, _)| a.rank());
     counts
 }
 
-fn capitalised(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
-}
-
-/// One kind of act in words, by name where every one of them has one: "edited chat.rs and tokens.flecs", "ran cargo
-/// test", past three "edited a.rs, b.rs and 4 more files"; else counted, "edited 2 files".
-fn named_words(act: Act, n: usize, names: &[(Act, String)]) -> String {
-    let mut mine: Vec<&str> = Vec::new();
-    for (a, name) in names {
-        if *a == act && !mine.contains(&name.as_str()) {
-            mine.push(name);
-        }
-    }
-    let (past, _, one, many) = act.parts();
-    let named = mine.len().min(n);
-    if named == 0 || (named < n && named < NAMED) {
-        return act.words(n);
-    }
-    let shown = &mine[..named.min(NAMED)];
-    let rest = n - shown.len();
-    let list = match (shown, rest) {
-        ([a], 0) => (*a).to_owned(),
-        (_, 0) => format!("{} and {}", shown[..shown.len() - 1].join(", "), shown[shown.len() - 1]),
-        _ => format!("{} and {rest} more {}", shown.join(", "), if rest == 1 { one } else { many }),
-    };
-    format!("{past} {list}")
+/// The kinds counted, what matters first: `(act, n)` for each that came.
+fn kinds(counts: &[usize; ACTS]) -> impl Iterator<Item = (Act, usize)> + Clone + '_ {
+    Act::BY_RANK.into_iter().zip(counts.iter().copied()).filter(|&(_, n)| n > 0)
 }
 
 /// The most names one kind of act says before counting the rest.
 const NAMED: usize = 3;
 
-/// Acts in words, counted by kind, what matters first, capitalised: "Edited 2 files, ran 1 build".
-#[must_use]
-pub fn summary(acts: impl IntoIterator<Item = Act>) -> String {
-    told(acts, [])
+/// One kind of act in words, by name where every one of them has one: "edited chat.rs and tokens.flecs", "ran cargo
+/// test", past three "edited a.rs, b.rs and 4 more files"; else counted, "edited 2 files". `names` are what each act
+/// that went well was done to, in order (a name said twice counts once).
+fn named_words<'n, P: Put + ?Sized>(act: Act, n: usize, names: impl Iterator<Item = (Act, &'n str)>, out: &mut P) {
+    // Its first distinct names, up to as many as are ever said: what decides whether it is said by name needs no more.
+    let mut mine = [""; NAMED];
+    let mut distinct = 0;
+    for (_, name) in names.filter(|&(a, _)| a == act) {
+        if distinct == NAMED {
+            break;
+        }
+        if !mine[..distinct].contains(&name) {
+            mine[distinct] = name;
+            distinct += 1;
+        }
+    }
+    let (past, _, one, many) = act.parts();
+    let named = distinct.min(n);
+    if named == 0 || (named < n && named < NAMED) {
+        act.put_words(n, out);
+        return;
+    }
+    let shown = &mine[..named];
+    let rest = n - shown.len();
+    out.str(past).char(' ');
+    match (shown, rest) {
+        ([a], 0) => _ = out.str(a),
+        ([init @ .., last], 0) => _ = out.join(init.iter(), ", ").str(" and ").str(last),
+        _ => _ = out.join(shown.iter(), ", ").str(" and ").int(rest).str(" more ").str(if rest == 1 { one } else { many }),
+    }
 }
 
-/// What went well and what failed, in words: the acts that went well counted by kind, what changed first, then those
-/// that failed ("Edited 2 files, couldn't run 1 build"), capitalised. Looking (reads, listings, skills, waits) is said
-/// only when nothing that went well did more than look: the person cares what changed, not what was read on the way.
+/// Acts in words, counted by kind, what matters first, capitalised, in `alloc`: "Edited 2 files, ran 1 build".
 #[must_use]
-pub fn told(ok: impl IntoIterator<Item = Act>, failed: impl IntoIterator<Item = Act>) -> String {
-    told_named(ok, &[], failed)
+pub fn summary<A: Allocator>(acts: impl IntoIterator<Item = Act>, alloc: A) -> String<A> {
+    told(acts, [], alloc)
+}
+
+/// What went well and what failed, in words, in `alloc`: the acts that went well counted by kind, what changed first,
+/// then those that failed ("Edited 2 files, couldn't run 1 build"), capitalised. Looking (reads, listings, skills, waits)
+/// is said only when nothing that went well did more than look: the person cares what changed, not what was read on the
+/// way.
+#[must_use]
+pub fn told<A: Allocator>(ok: impl IntoIterator<Item = Act>, failed: impl IntoIterator<Item = Act>, alloc: A) -> String<A> {
+    told_named(ok, [], failed, alloc)
 }
 
 /// [`told`], each kind that went well said by what it was done to where its names are known ([`named_words`]):
-/// "Edited chat.rs and tokens.flecs, ran cargo test".
+/// "Edited chat.rs and tokens.flecs, ran cargo test". `names`: what each act that went well was done to, in order (a
+/// [`Call::names`], or a run's calls' in turn); walked once for each kind that went well.
 #[must_use]
-pub fn told_named(ok: impl IntoIterator<Item = Act>, names: &[(Act, String)], failed: impl IntoIterator<Item = Act>) -> String {
+pub fn told_named<'n, A: Allocator, N>(ok: impl IntoIterator<Item = Act>, names: N, failed: impl IntoIterator<Item = Act>, alloc: A) -> String<A>
+where
+    N: IntoIterator<Item = (Act, &'n str)>,
+    N::IntoIter: Clone,
+{
+    let names = names.into_iter();
     let (ok, failed) = (counted(ok), counted(failed));
-    let did = ok.iter().any(|(a, _)| !a.looks());
-    let busy = ok.iter().chain(&failed).any(|(a, _)| *a != Act::Wait);
-    let keep_ok = |(a, _): &&(Act, usize)| if did { !a.looks() } else { !busy || *a != Act::Wait };
-    let keep_failed = |(a, _): &&(Act, usize)| !busy || *a != Act::Wait;
-    let words: Vec<String> = ok
-        .iter()
-        .filter(keep_ok)
-        .map(|(a, n)| named_words(*a, *n, names))
-        .chain(failed.iter().filter(keep_failed).map(|(a, n)| a.failed_words(*n)))
-        .collect();
-    capitalised(&words.join(", "))
+    let did = kinds(&ok).any(|(a, _)| !a.looks());
+    let busy = kinds(&ok).chain(kinds(&failed)).any(|(a, _)| a != Act::Wait);
+    let keep_ok = |a: Act| if did { !a.looks() } else { !busy || a != Act::Wait };
+    let keep_failed = |a: Act| !busy || a != Act::Wait;
+    let mut out = String::new_in(alloc);
+    let mut first = true;
+    let mut sep = |out: &mut String<A>| {
+        if !first {
+            out.str(", ");
+        }
+        first = false;
+    };
+    for (a, n) in kinds(&ok).filter(|&(a, _)| keep_ok(a)) {
+        sep(&mut out);
+        named_words(a, n, names.clone(), &mut out);
+    }
+    for (a, n) in kinds(&failed).filter(|&(a, _)| keep_failed(a)) {
+        sep(&mut out);
+        a.put_failed_words(n, &mut out);
+    }
+    // Every piece starts with one of the verbs above or "couldn't": ASCII, so its first letter is one byte.
+    if let Some(head) = out.as_mut_str().get_mut(..1) {
+        head.make_ascii_uppercase();
+    }
+    out
 }
 
-/// One plain sentence for a failure (for the person: the model reads the whole error elsewhere): its first line, its
-/// first sentence, no trailing stop, at most [`WHY_CHARS`] characters; a command's "exit 2" as words.
+/// One plain sentence for a failure (for the person: the model reads the whole error elsewhere), in `alloc`: its first
+/// line, its first sentence, no trailing stop, at most [`WHY_CHARS`] characters; a command's "exit 2" as words.
 #[must_use]
-pub fn plain(s: &str) -> String {
+pub fn plain<A: Allocator>(s: &str, alloc: A) -> String<A> {
     let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     if let Some(code) = line.strip_prefix("exit ").filter(|c| c.parse::<i64>().is_ok()) {
-        return format!("Exited with code {code}");
+        return text_in(alloc, |out| out.str("Exited with code ").str(code));
     }
     let one = line.find(". ").map_or(line, |i| &line[..i]).trim_end_matches('.');
-    match one.char_indices().nth(WHY_CHARS) {
-        Some((i, _)) => format!("{}\u{2026}", &one[..i]),
-        None => one.to_owned(),
+    cut(one, WHY_CHARS, alloc)
+}
+
+/// `s` in `alloc`, cut to `n` characters with an ellipsis when it is longer.
+fn cut<A: Allocator>(s: &str, n: usize, alloc: A) -> String<A> {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => text_in(alloc, |out| out.str(&s[..i]).char('\u{2026}')),
+        None => String::from_str_in(s, alloc),
     }
 }
 
@@ -238,19 +320,19 @@ pub fn plain(s: &str) -> String {
 pub const WHY_CHARS: usize = 140;
 
 /// One tool call as the grouping sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Call {
+#[derive(Clone, PartialEq, Eq)]
+pub struct Call<A: Allocator> {
     /// The call's block id: the key its fold state is kept by.
-    pub block: String,
+    pub block: String<A>,
     /// What it did, one act per step that went well or still runs (a call that edited three files is three edits).
-    pub acts: Vec<Act>,
+    pub acts: Vec<Act, A>,
     /// What it could not do: one act per step that failed (a cell that threw with no step of its own: one Cell).
-    pub fails: Vec<Act>,
+    pub fails: Vec<Act, A>,
     /// What each act that went well was done to, where it names one ([`name_of`]: a file, a command, a host), in order:
     /// what a run's words say instead of a bare count.
-    pub names: Vec<(Act, String)>,
+    pub names: Vec<(Act, String<A>), A>,
     /// Each failure in one plain sentence ([`plain`]), in order.
-    pub why: Vec<String>,
+    pub why: Vec<String<A>, A>,
     /// It failed: an error result, a cell that threw, a step that failed (a command's non-zero exit).
     pub failed: bool,
     /// Still running.
@@ -260,51 +342,55 @@ pub struct Call {
     pub draws: bool,
 }
 
-impl Call {
+impl<A: Allocator> Call<A> {
     /// A shell call: a command (Claude's Bash, Codex's shell) or a cell that ran one.
     #[must_use]
     pub fn shell(&self) -> bool {
         self.acts.contains(&Act::Shell) || self.fails.contains(&Act::Shell)
     }
 
-    /// What it did, in words ([`told`]).
+    /// Its names as [`told_named`] takes them.
+    fn named(&self) -> impl Iterator<Item = (Act, &str)> + Clone {
+        self.names.iter().map(|(a, n)| (*a, n.as_str()))
+    }
+
+    /// What it did, in words, in `alloc` ([`told`]).
     #[must_use]
-    pub fn summary(&self) -> String {
-        told_named(self.acts.iter().copied(), &self.names, self.fails.iter().copied())
+    pub fn summary<B: Allocator>(&self, alloc: B) -> String<B> {
+        told_named(self.acts.iter().copied(), self.named(), self.fails.iter().copied(), alloc)
     }
 }
 
-/// Whether a shown value or genui tree has nothing to draw (null, an empty list of views).
-fn draws(ui: &Value) -> bool {
+/// Whether a shown value or genui tree has something to draw (not null, not an empty list of views).
+fn draws<A: Allocator>(ui: &Value<A>) -> bool {
     match ui {
-        Value::Null => false,
-        Value::Array(a) => a.iter().any(draws),
-        Value::Object(o) => o.contains_key("type"),
+        Value::List(a) => a.iter().any(draws),
+        Value::Map(o) => o.contains_key("type"),
         _ => false,
     }
 }
 
-/// Item `i` as a call, if it is one.
+/// Item `i` of `t` as a call, if it is one, in `alloc`.
 #[must_use]
-pub fn call(t: &Transcript, i: usize) -> Option<Call> {
+pub fn call<A: Allocator + Copy, B: Allocator + Copy>(t: &Transcript<A>, i: usize, alloc: B) -> Option<Call<B>> {
     let Item::Tool { block, name, input, result, done, .. } = t.items.get(i)? else { return None };
-    let detail: Option<&Detail> = t.details.get(block);
-    let (mut acts, mut fails, mut why, mut names) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let detail: Option<&Detail<A>> = t.details.get(block.as_str());
+    let (mut acts, mut fails, mut why, mut names) = (Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc));
     match detail {
         Some(d) => {
-            for e in &d.effects {
+            for e in d.effects.iter() {
                 let a = Act::of_effect(&e.kind);
                 if e.status == "error" {
                     fails.push(a);
-                    why.push(plain(&e.detail));
+                    why.push(plain(&e.detail, alloc));
                 } else {
                     acts.push(a);
-                    names.extend(name_of(a, &e.target).map(|n| (a, n)));
+                    names.extend(name_of(a, &e.target, alloc).map(|n| (a, n)));
                 }
             }
             if d.status == "error" {
                 // A cell that threw: its own error, said once (a step's failure it rethrew is said already).
-                let msg = plain(d.value["message"].as_str().unwrap_or(""));
+                let msg = plain(d.value.get("message").and_then(Value::as_str).unwrap_or(""), alloc);
                 if !msg.is_empty() && !why.contains(&msg) {
                     why.push(msg);
                 }
@@ -317,16 +403,16 @@ pub fn call(t: &Transcript, i: usize) -> Option<Call> {
         }
         None => {
             // A Codex patch names every file it changed.
-            let n = if name == "apply_patch" { input["paths"].as_array().map_or(1, |p| p.len().max(1)) } else { 1 };
+            let n = if name == "apply_patch" { input.get("paths").and_then(Value::as_list).map_or(1, |p| p.len().max(1)) } else { 1 };
             let a = Act::of_tool(name);
             match result {
                 Some(r) if r.error => {
-                    fails.extend(std::iter::repeat_n(a, n));
-                    why.push(plain(&r.text));
+                    fails.extend(core::iter::repeat_n(a, n));
+                    why.push(plain(&r.text, alloc));
                 }
                 _ => {
-                    acts.extend(std::iter::repeat_n(a, n));
-                    names.extend(tool_targets(name, input).into_iter().filter_map(|t| name_of(a, &t)).map(|n| (a, n)));
+                    acts.extend(core::iter::repeat_n(a, n));
+                    names.extend(tool_targets(name, input).filter_map(|t| name_of(a, t, alloc)).map(|n| (a, n)));
                 }
             }
         }
@@ -337,31 +423,31 @@ pub fn call(t: &Transcript, i: usize) -> Option<Call> {
         Some(d) => d.status == "running",
         None => result.is_none() && (!done || t.busy),
     };
-    Some(Call { block: block.clone(), acts, fails, names, why, failed, running, draws: detail.is_some_and(|d| draws(&d.ui)) })
+    let draws = detail.is_some_and(|d| draws(&d.ui));
+    Some(Call { block: block.clone_in(alloc), acts, fails, names, why, failed, running, draws })
 }
+
+/// The keys a plain tool call's input names what it was done to under, the first one present taken.
+const TARGET_KEYS: [&str; 7] = ["file_path", "notebook_path", "path", "command", "cmd", "url", "description"];
 
 /// What a plain tool call (Claude Code's, Codex's) was done to, from its input: a file's path, a patch's paths, a
 /// command, a page, a sub-agent's description.
-fn tool_targets(name: &str, input: &Value) -> Vec<String> {
-    let s = |k: &str| input[k].as_str().map(str::to_owned);
-    if name == "apply_patch" {
-        return input["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-    }
-    ["file_path", "notebook_path", "path", "command", "cmd", "url", "description"].iter().find_map(|k| s(k)).into_iter().collect()
+fn tool_targets<'v, A: Allocator>(name: &str, input: &'v Value<A>) -> impl Iterator<Item = &'v str> {
+    let patch = name == "apply_patch";
+    let paths: &'v [Value<A>] = if patch { input.get("paths").and_then(Value::as_list).unwrap_or(&[]) } else { &[] };
+    let one = if patch { None } else { TARGET_KEYS.iter().find_map(|k| input.get(k).and_then(Value::as_str)) };
+    paths.iter().filter_map(Value::as_str).chain(one)
 }
 
-/// The name a run's words give what `act` was done to (`target`: a path, a command, a URL): a file by its name, a
-/// command by its first words, a page by its host, a session by what it was asked; None for what has no useful name
-/// (a search, a wait, a cell).
-fn name_of(act: Act, target: &str) -> Option<String> {
+/// The name a run's words give what `act` was done to (`target`: a path, a command, a URL), in `alloc`: a file by its
+/// name, a command by its first words, a page by its host, a session by what it was asked; None for what has no useful
+/// name (a search, a wait, a cell).
+fn name_of<A: Allocator>(act: Act, target: &str, alloc: A) -> Option<String<A>> {
     let t = target.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let cut = |s: &str, n: usize| match s.char_indices().nth(n) {
-        Some((i, _)) => format!("{}\u{2026}", &s[..i]),
-        None => s.to_owned(),
-    };
     match act {
         Act::Read | Act::Edit | Act::Write | Act::Delete | Act::List => {
-            Some(t.trim_end_matches('/').rsplit('/').next().unwrap_or(t).to_owned()).filter(|n| !n.is_empty())
+            let name = t.trim_end_matches('/').rsplit('/').next().unwrap_or(t);
+            (!name.is_empty()).then(|| String::from_str_in(name, alloc))
         }
         Act::Shell | Act::Build => {
             // Past `cd <dir> &&` and leading VAR=value: the program and its first words.
@@ -372,43 +458,50 @@ fn name_of(act: Act, target: &str) -> Option<String> {
                     None => break,
                 }
             }
-            let words: Vec<&str> = rest
+            let mut words = rest
                 .split_whitespace()
                 .skip_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())))
                 .take(3)
                 .map(|w| if w.starts_with('/') { w.rsplit('/').next().unwrap_or(w) } else { w })
-                .collect();
-            (!words.is_empty()).then(|| cut(&words.join(" "), 32))
+                .peekable();
+            words.peek()?;
+            let mut s = text_in(alloc, |out| out.join(words, " "));
+            if let Some((i, _)) = s.char_indices().nth(32) {
+                s.truncate(i);
+                s.push('\u{2026}');
+            }
+            Some(s)
         }
-        Act::Fetch => t.split("://").nth(1).and_then(|r| r.split('/').next()).map(str::to_owned),
-        Act::Spawn => Some(cut(t, 32)),
+        Act::Fetch => t.split("://").nth(1).and_then(|r| r.split('/').next()).map(|host| String::from_str_in(host, alloc)),
+        Act::Spawn => Some(cut(t, 32, alloc)),
         _ => None,
     }
 }
 
 /// Calls in a row, with what came between them that is not the agent's words (its reasoning, a text block not yet
 /// written to): a run's members in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Run {
+#[derive(Clone, PartialEq, Eq)]
+pub struct Run<A: Allocator> {
     /// Item indices from the run's first call to its last, the reasoning between them included.
-    pub items: Vec<usize>,
+    pub items: Vec<usize, A>,
     /// Its calls (item index and call), in order.
-    pub calls: Vec<(usize, Call)>,
+    pub calls: Vec<(usize, Call<A>), A>,
 }
 
-impl Run {
-    /// The key a run's own fold state is kept by: its first call's id (a run only grows at its end).
+impl<A: Allocator> Run<A> {
+    /// The key a run's own fold state is kept by, in `alloc`: its first call's id (a run only grows at its end).
     #[must_use]
-    pub fn key(&self) -> String {
-        format!("run:{}", self.calls.first().map_or("", |(_, c)| c.block.as_str()))
+    pub fn key<B: Allocator>(&self, alloc: B) -> String<B> {
+        let first = self.calls.first().map_or("", |(_, c)| c.block.as_str());
+        text_in(alloc, |out| out.str("run:").str(first))
     }
 
-    /// What its calls did, in words, in the order each kind first came: "Read 2 files, ran 1 shell command"; what failed
+    /// What its calls did, in words, in `alloc`, what matters first: "Read 2 files, ran 1 shell command"; what failed
     /// after, as what could not be done ([`told`]).
     #[must_use]
-    pub fn summary(&self) -> String {
-        let names: Vec<(Act, String)> = self.calls.iter().flat_map(|(_, c)| c.names.iter().cloned()).collect();
-        told_named(self.calls.iter().flat_map(|(_, c)| c.acts.iter().copied()), &names, self.calls.iter().flat_map(|(_, c)| c.fails.iter().copied()))
+    pub fn summary<B: Allocator>(&self, alloc: B) -> String<B> {
+        let names = self.calls.iter().flat_map(|(_, c)| c.named());
+        told_named(self.calls.iter().flat_map(|(_, c)| c.acts.iter().copied()), names, self.calls.iter().flat_map(|(_, c)| c.fails.iter().copied()), alloc)
     }
 
     /// How many of its calls failed.
@@ -417,13 +510,13 @@ impl Run {
         self.calls.iter().filter(|(_, c)| c.failed).count()
     }
 
-    /// Its failures, one plain sentence each, in order, each said once.
+    /// Its failures, one plain sentence each, in order, each said once (borrowed from its calls; the list in `alloc`).
     #[must_use]
-    pub fn why(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for w in self.calls.iter().flat_map(|(_, c)| &c.why) {
-            if !out.contains(w) {
-                out.push(w.clone());
+    pub fn why<B: Allocator>(&self, alloc: B) -> Vec<&str, B> {
+        let mut out = Vec::new_in(alloc);
+        for w in self.calls.iter().flat_map(|(_, c)| c.why.iter()) {
+            if !out.contains(&w.as_str()) {
+                out.push(w.as_str());
             }
         }
         out
@@ -437,21 +530,21 @@ impl Run {
 }
 
 /// A stretch of the transcript as drawn: one item, or a run of calls.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Piece {
+#[derive(Clone, PartialEq, Eq)]
+pub enum Piece<A: Allocator> {
     Item(usize),
-    Run(Run),
+    Run(Run<A>),
 }
 
 /// The transcript's items as pieces.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Grouped {
-    pub pieces: Vec<Piece>,
+#[derive(Clone, PartialEq, Eq)]
+pub struct Grouped<A: Allocator> {
+    pub pieces: Vec<Piece<A>, A>,
 }
 
 /// An item that draws nothing (a block not yet written to, reasoning with no words) or only reasoning: it neither ends a
 /// run nor counts in one.
-fn quiet(it: &Item) -> bool {
+fn quiet<A: Allocator>(it: &Item<A>) -> bool {
     match it {
         Item::Text { text, .. } => text.trim().is_empty(),
         Item::Thinking { .. } => true,
@@ -459,48 +552,51 @@ fn quiet(it: &Item) -> bool {
     }
 }
 
-impl Grouped {
-    /// Group a transcript's items.
+/// The calls (and quiet items after each) gathered since the last thing that ends a run, as pieces: a run when there
+/// are two calls or more (the quiet items before its first call and after its last outside it: nothing came after
+/// those yet), else each an item. Leaves both lists empty.
+fn flush<B: Allocator + Copy>(pending: &mut Vec<usize, B>, calls: &mut Vec<(usize, Call<B>), B>, pieces: &mut Vec<Piece<B>, B>, alloc: B) {
+    if calls.len() >= 2 {
+        let (first, last) = (calls[0].0, calls[calls.len() - 1].0);
+        // `pending` is in item order, so it is the items before the run, the run's, then those after it.
+        pieces.extend(pending.iter().filter(|&&i| i < first).map(|&i| Piece::Item(i)));
+        let mut inside = Vec::new_in(alloc);
+        inside.extend(pending.iter().copied().filter(|&i| first <= i && i <= last));
+        let calls = core::mem::replace(calls, Vec::new_in(alloc));
+        pieces.push(Piece::Run(Run { items: inside, calls }));
+        pieces.extend(pending.iter().filter(|&&i| i > last).map(|&i| Piece::Item(i)));
+    } else {
+        pieces.extend(pending.iter().map(|&i| Piece::Item(i)));
+    }
+    pending.clear();
+    calls.clear();
+}
+
+impl<B: Allocator + Copy> Grouped<B> {
+    /// Group a transcript's items, in `alloc`.
     #[must_use]
-    pub fn of(t: &Transcript) -> Self {
-        let mut pieces = Vec::new();
-        // The calls (and quiet items after each) gathered since the last thing that ends a run.
-        let mut pending: Vec<usize> = Vec::new();
-        let mut calls: Vec<(usize, Call)> = Vec::new();
-        let flush = |pending: &mut Vec<usize>, calls: &mut Vec<(usize, Call)>, pieces: &mut Vec<Piece>| {
-            if calls.len() >= 2 {
-                // Quiet items after the last call stay outside the run: nothing came after them yet.
-                let last = calls.last().map_or(0, |(i, _)| *i);
-                let first = calls[0].0;
-                let (inside, after): (Vec<usize>, Vec<usize>) = pending.iter().partition(|&&i| i <= last);
-                let (before, inside): (Vec<usize>, Vec<usize>) = inside.into_iter().partition(|&i| i < first);
-                pieces.extend(before.into_iter().map(Piece::Item));
-                pieces.push(Piece::Run(Run { items: inside, calls: std::mem::take(calls) }));
-                pieces.extend(after.into_iter().map(Piece::Item));
-            } else {
-                pieces.extend(pending.iter().map(|&i| Piece::Item(i)));
-            }
-            pending.clear();
-            calls.clear();
-        };
+    pub fn of<A: Allocator + Copy>(t: &Transcript<A>, alloc: B) -> Self {
+        let mut pieces = Vec::new_in(alloc);
+        let mut pending = Vec::new_in(alloc);
+        let mut calls = Vec::new_in(alloc);
         for (i, it) in t.items.iter().enumerate() {
-            match call(t, i) {
+            match call(t, i, alloc) {
                 Some(c) if !c.draws => {
                     pending.push(i);
                     calls.push((i, c));
                 }
                 Some(_) => {
-                    flush(&mut pending, &mut calls, &mut pieces);
+                    flush(&mut pending, &mut calls, &mut pieces, alloc);
                     pieces.push(Piece::Item(i));
                 }
                 None if quiet(it) => pending.push(i),
                 None => {
-                    flush(&mut pending, &mut calls, &mut pieces);
+                    flush(&mut pending, &mut calls, &mut pieces, alloc);
                     pieces.push(Piece::Item(i));
                 }
             }
         }
-        flush(&mut pending, &mut calls, &mut pieces);
+        flush(&mut pending, &mut calls, &mut pieces, alloc);
         Grouped { pieces }
     }
 }
@@ -508,52 +604,58 @@ impl Grouped {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_data::value;
+    use blaze_own::testing::TestHeap;
     use harness_proto::event::Event;
 
-    fn transcript(lines: &[serde_json::Value]) -> Transcript {
-        let mut t = Transcript::default();
+    const H: TestHeap = TestHeap;
+
+    fn transcript(lines: &[Value<TestHeap>]) -> Transcript<TestHeap> {
+        let mut t = Transcript::new_in(H);
         for l in lines {
-            t.apply(&Event::from_json(l).unwrap());
+            t.apply(&Event::from_json(l, H).unwrap());
         }
         t
     }
 
-    fn tool(id: &str, name: &str, input: serde_json::Value, out: &str, error: bool) -> [serde_json::Value; 2] {
+    fn tool(id: &str, name: &str, input: Value<TestHeap>, out: &str, error: bool) -> [Value<TestHeap>; 2] {
         [
-            serde_json::json!({"ev": "tool_call", "block": id, "name": name, "input": input}),
-            serde_json::json!({"ev": "tool_result", "block": id, "text": out, "error": error}),
+            value!(in H; {"ev": "tool_call", "block": id, "name": name, "input": input}),
+            value!(in H; {"ev": "tool_result", "block": id, "text": out, "error": error}),
         ]
     }
 
-    fn runs(g: &Grouped) -> Vec<&Run> {
-        g.pieces.iter().filter_map(|p| if let Piece::Run(r) = p { Some(r) } else { None }).collect()
+    fn runs(g: &Grouped<TestHeap>) -> impl Iterator<Item = &Run<TestHeap>> {
+        g.pieces.iter().filter_map(|p| if let Piece::Run(r) = p { Some(r) } else { None })
     }
 
     /// Calls with only reasoning between them are one run, summed up in words by kind in the order each came, what
     /// failed said as what could not be done; prose ends a run; a lone call is no run.
     #[test]
     fn runs_group_and_say_what_failed() {
-        let mut lines = vec![serde_json::json!({"ev": "user", "text": "go"})];
-        lines.extend(tool("a", "Read", serde_json::json!({"file_path": "x"}), "x", false));
-        lines.push(serde_json::json!({"ev": "block", "block": "th", "kind": "thinking", "text": "hmm"}));
-        lines.extend(tool("b", "Bash", serde_json::json!({"command": "false"}), "boom. more", true));
-        lines.extend(tool("c", "Read", serde_json::json!({"file_path": "y"}), "y", false));
-        lines.push(serde_json::json!({"ev": "block", "block": "m", "kind": "text", "text": "Now searching."}));
-        lines.extend(tool("d", "Grep", serde_json::json!({"pattern": "p"}), "", false));
-        lines.push(serde_json::json!({"ev": "block", "block": "m2", "kind": "text", "text": "And:"}));
-        lines.extend(tool("e", "apply_patch", serde_json::json!({"paths": ["a", "b"]}), "completed", false));
-        lines.extend(tool("f", "shell", serde_json::json!({"command": "ls"}), "a b", false));
-        lines.push(serde_json::json!({"ev": "turn_end", "ok": true, "stop": "end_turn"}));
+        let mut lines = Vec::new_in(H);
+        lines.push(value!(in H; {"ev": "user", "text": "go"}));
+        lines.extend(tool("a", "Read", value!(in H; {"file_path": "x"}), "x", false));
+        lines.push(value!(in H; {"ev": "block", "block": "th", "kind": "thinking", "text": "hmm"}));
+        lines.extend(tool("b", "Bash", value!(in H; {"command": "false"}), "boom. more", true));
+        lines.extend(tool("c", "Read", value!(in H; {"file_path": "y"}), "y", false));
+        lines.push(value!(in H; {"ev": "block", "block": "m", "kind": "text", "text": "Now searching."}));
+        lines.extend(tool("d", "Grep", value!(in H; {"pattern": "p"}), "", false));
+        lines.push(value!(in H; {"ev": "block", "block": "m2", "kind": "text", "text": "And:"}));
+        lines.extend(tool("e", "apply_patch", value!(in H; {"paths": ["a", "b"]}), "completed", false));
+        lines.extend(tool("f", "shell", value!(in H; {"command": "ls"}), "a b", false));
+        lines.push(value!(in H; {"ev": "turn_end", "ok": true, "stop": "end_turn"}));
         let t = transcript(&lines);
-        let g = Grouped::of(&t);
-        let rs = runs(&g);
-        assert_eq!(rs.len(), 2);
-        assert_eq!(rs[0].summary(), "Read x and y, couldn't run 1 shell command", "what it was done to, by name");
-        assert_eq!(rs[0].why(), ["boom"]);
-        assert_eq!(rs[0].items, [1, 2, 3, 4], "the reasoning between its calls is inside it");
-        assert_eq!(rs[0].failed(), 1);
-        assert_eq!(rs[0].key(), "run:a");
-        assert_eq!(rs[1].summary(), "Edited a and b, ran ls");
+        let g = Grouped::of(&t, H);
+        let mut rs = runs(&g);
+        let (r0, r1) = (rs.next().unwrap(), rs.next().unwrap());
+        assert!(rs.next().is_none(), "two runs");
+        assert_eq!(r0.summary(H), "Read x and y, couldn't run 1 shell command", "what it was done to, by name");
+        assert!(r0.why(H) == ["boom"]);
+        assert!(r0.items == [1, 2, 3, 4], "the reasoning between its calls is inside it");
+        assert_eq!(r0.failed(), 1);
+        assert_eq!(r0.key(H), "run:a");
+        assert_eq!(r1.summary(H), "Edited a and b, ran ls");
         // The lone Grep between two prose blocks is an item of its own.
         assert!(g.pieces.contains(&Piece::Item(6)));
     }
@@ -562,40 +664,43 @@ mod tests {
     /// never folds into one; a wait is said only when it is all that was done.
     #[test]
     fn cells_count_steps_by_outcome_and_views_stand_alone() {
-        let cell = |id: &str, effects: serde_json::Value, ui: serde_json::Value| {
-            let mut v = tool(id, "ts", serde_json::json!({"code": "x"}), "", false).to_vec();
-            v.push(serde_json::json!({"ev": "tool_detail", "block": id, "status": "done", "ms": 3, "code": "x",
-                "effects": effects, "value": null, "ui": ui}));
-            v
+        let cell = |id: &str, effects: Value<TestHeap>, ui: Value<TestHeap>| {
+            let [made, returned] = tool(id, "ts", value!(in H; {"code": "x"}), "", false);
+            let detail = value!(in H; {"ev": "tool_detail", "block": id, "status": "done", "ms": 3, "code": "x",
+                "effects": effects, "value": null, "ui": ui});
+            [made, returned, detail]
         };
         let exec = |code: u8| {
-            serde_json::json!({"kind": "exec", "done": "Ran x", "status": if code == 0 { "ok" } else { "error" },
-                "detail": format!("exit {code}")})
+            let status = if code == 0 { "ok" } else { "error" };
+            let detail = text_in(H, |o| o.str("exit ").int(code));
+            value!(in H; {"kind": "exec", "done": "Ran x", "status": status, "detail": detail})
         };
-        let mut lines = vec![serde_json::json!({"ev": "user", "text": "go"})];
-        lines.extend(cell("a", serde_json::json!([exec(0), exec(0)]), serde_json::Value::Null));
-        lines.extend(cell("b", serde_json::json!([exec(1)]), serde_json::Value::Null));
-        lines.extend(cell("v", serde_json::json!([]), serde_json::json!({"type": "Text", "props": {}, "children": []})));
-        lines.extend(cell("c", serde_json::json!([]), serde_json::Value::Null));
+        let mut lines = Vec::new_in(H);
+        lines.push(value!(in H; {"ev": "user", "text": "go"}));
+        lines.extend(cell("a", value!(in H; [exec(0), exec(0)]), Value::Null));
+        lines.extend(cell("b", value!(in H; [exec(1)]), Value::Null));
+        lines.extend(cell("v", value!(in H; []), value!(in H; {"type": "Text", "props": {}, "children": []})));
+        lines.extend(cell("c", value!(in H; []), Value::Null));
         lines.extend(cell(
             "d",
-            serde_json::json!([
+            value!(in H; [
                 {"kind": "search", "done": "Searched", "status": "ok"},
                 {"kind": "net", "done": "Fetched localhost", "status": "error", "detail": "No browser is connected"},
                 {"kind": "wait", "done": "Waited", "status": "ok"}
             ]),
-            serde_json::Value::Null,
+            Value::Null,
         ));
         let t = transcript(&lines);
-        let g = Grouped::of(&t);
-        let rs = runs(&g);
-        assert_eq!(rs.len(), 2);
-        assert_eq!(rs[0].summary(), "Ran 2 shell commands, couldn't run 1 shell command");
-        assert_eq!(rs[0].why(), ["Exited with code 1"]);
+        let g = Grouped::of(&t, H);
+        let mut rs = runs(&g);
+        let (r0, r1) = (rs.next().unwrap(), rs.next().unwrap());
+        assert!(rs.next().is_none(), "two runs");
+        assert_eq!(r0.summary(H), "Ran 2 shell commands, couldn't run 1 shell command");
+        assert!(r0.why(H) == ["Exited with code 1"]);
         assert!(g.pieces.contains(&Piece::Item(3)), "the view stands alone");
-        assert_eq!(rs[1].summary(), "Searched once, ran 1 cell, couldn't fetch 1 page");
-        assert_eq!(rs[1].why(), ["No browser is connected"]);
-        assert_eq!(told([Act::Wait], []), "Waited for 1 cell");
+        assert_eq!(r1.summary(H), "Searched once, ran 1 cell, couldn't fetch 1 page");
+        assert!(r1.why(H) == ["No browser is connected"]);
+        assert_eq!(told([Act::Wait], [], H), "Waited for 1 cell");
     }
 
     /// The REPL's typed calls count as what they did: reads, searches, listings and builds, never shell commands; what
@@ -603,11 +708,20 @@ mod tests {
     #[test]
     fn typed_calls_sum_up_in_words() {
         let kinds = ["skill", "read", "read", "search", "read", "list", "search", "build"];
-        assert_eq!(summary(kinds.map(Act::of_effect)), "Ran 1 build, searched 2 times");
+        assert_eq!(summary(kinds.map(Act::of_effect), H), "Ran 1 build, searched 2 times");
         let looked = ["read", "list", "read", "skill"];
-        assert_eq!(summary(looked.map(Act::of_effect)), "Read 2 files, listed 1 folder, read 1 skill", "only looking is said when it is all");
-        let edits: Vec<(Act, String)> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"].map(|n| (Act::Edit, n.to_owned())).into();
-        assert_eq!(named_words(Act::Edit, 5, &edits), "edited a.rs, b.rs, c.rs and 2 more files", "past three, the rest counted");
-        assert_eq!(named_words(Act::Shell, 1, &[(Act::Shell, "cargo test".into())]), "ran cargo test");
+        assert_eq!(summary(looked.map(Act::of_effect), H), "Read 2 files, listed 1 folder, read 1 skill", "only looking is said when it is all");
+        let edits = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"].map(|n| (Act::Edit, n));
+        let said = text_in(H, |o| {
+            named_words(Act::Edit, 5, edits.into_iter(), o);
+            o
+        });
+        assert_eq!(said, "edited a.rs, b.rs, c.rs and 2 more files", "past three, the rest counted");
+        let said = text_in(H, |o| {
+            named_words(Act::Shell, 1, [(Act::Shell, "cargo test")].into_iter(), o);
+            o
+        });
+        assert_eq!(said, "ran cargo test");
+        assert_eq!(Act::of_tool("MultiEdit"), Act::Edit, "any case");
     }
 }

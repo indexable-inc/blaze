@@ -218,8 +218,27 @@ pub struct Chrome {
 
 pub struct App {
     pub world: World,
+    /// The heap `main` was granted (`bstd::mem::Heap::alloc`): what the app's long-lived state and caches are made in
+    /// ([`App::alloc`]); a frame's scratch takes a frame of its own.
+    alloc: blaze_own::Alloc<'static>,
+    /// The same heap's `Send` handle (`Heap::shared`): what a value that crosses a thread is made in (the daemon link's
+    /// and the world api's messages, src/proto.rs).
+    shared: blaze_own::SharedAlloc<'static>,
+    /// Every environment variable the app reads, read once by `main` ([`App::config`], src/config.rs).
+    config: crate::config::Config,
+    /// `$HOME` as `main` read it ("" when unset): chat's paths and `~` (src/app/chat.rs, peek.rs, mention.rs).
+    home_dir: String,
+    /// The wall clock in Unix milliseconds, set at the top of each [`App::frame`]: the one "now" the frame's cores read.
+    unix_ms: i64,
+    /// The formulas inline markdown has typeset (`markdown::inline`), remembered for the app's life in its heap.
+    formulas: core::cell::RefCell<harness_native_render::math::Formulas<'static>>,
+    /// The inline components' vocabulary (`inline::forms`), made once from the scene at start: what `markdown::inline`
+    /// reads chips by. Read-only after; src/app/chat.rs borrows it as `&self.forms`.
+    forms: harness_native_ui_inline::Forms,
+    /// Whether a chat shows every step of a turn (native.json `chat_steps` = `all`), read once at start.
+    steps_all: bool,
     /// Fonts, glyph atlas, layouts and pictures, and the paint pass shared with harness-video (harness-native-render).
-    paint: std::cell::RefCell<Painter>,
+    paint: core::cell::RefCell<Painter>,
     terms: model::Terms,
     /// The parsers of runs and stages being read, by entity id.
     run_terms: model::Terms,
@@ -229,15 +248,15 @@ pub struct App {
     sound_completions: crate::audio::CompletionTracker,
     library: library::Library,
     external: external::External,
-    chat: std::cell::RefCell<HashMap<u64, chat::ChatState>>,
+    chat: core::cell::RefCell<HashMap<u64, chat::ChatState>>,
     /// The cells' controls in use (chat/genui/control.rs): a field typed in, a slider dragged, a select open.
-    genui: std::cell::RefCell<chat::GenLive>,
+    genui: core::cell::RefCell<chat::GenLive>,
     /// A session's name being renamed in its sidebar row (cmd+R, chat/rename.rs).
     rename: Option<chat::Rename>,
     /// The live inline components' keys and the link's answers last written to the world (chat/peek.rs).
-    peek_live: std::cell::RefCell<chat::PeekLive>,
+    peek_live: core::cell::RefCell<chat::PeekLive>,
     /// The universal handlers' pointer, key and focus state (genui/common.rs).
-    gen_prims: std::cell::RefCell<chat::GenPrims>,
+    gen_prims: core::cell::RefCell<chat::GenPrims>,
     /// The runs and stages whose output the link follows (each shown by a pane), by entity: their run and stage.
     watching: HashMap<u64, (u64, Option<u32>)>,
     /// The sidebar's width (points) as last dragged, kept in native.json; None: the scene's.
@@ -254,7 +273,7 @@ pub struct App {
     shot_feed: HashMap<u64, Vec<u8>>,
     /// Chats attached for a look only (a sub-agent's chip over its parent's composer: its card says its step or last
     /// words), by session id: attached once each (chat.rs `watch_chat`); and those asked for and not attached yet.
-    watched: std::cell::RefCell<(std::collections::HashSet<u64>, Vec<u64>)>,
+    watched: core::cell::RefCell<(std::collections::HashSet<u64>, Vec<u64>)>,
     link: Link,
     grid: Grid,
     zoom: usize,
@@ -311,7 +330,7 @@ pub struct App {
     pub shot_working: bool,
     /// An offscreen shot's `HARNESS_NATIVE_SHOT_PLAN` (src/shot.rs, chat/plan.rs): every chat's status bar shows this plan;
     /// empty, each shows what its agent kind last reported.
-    pub shot_plan: Vec<harness_proto::event::PlanWindow>,
+    pub shot_plan: blaze_own::Vec<harness_proto::event::PlanWindow<crate::proto::H>, crate::proto::H>,
     pub focused: bool,
     pub title: String,
     /// The title-bar strip the window reports, and the (strip, zoom) last written into the view.
@@ -327,14 +346,14 @@ pub struct App {
     /// The Archive list's scroll (app/archive.rs).
     arch_scroll: archive::ListScroll,
     /// Learn, the home: its courses, what was learned, the lesson being walked (app/learn.rs).
-    learn: std::cell::RefCell<learn::Learn>,
+    learn: core::cell::RefCell<learn::Learn>,
     /// At home: nothing is selected on purpose, so the main card shows Learn and no session is selected in its place.
     /// True at launch and after the sidebar's Learn row; false once anything is selected.
     home: bool,
     /// What the start page asked, sent as the first message of the chat it started once that chat is up.
     first_message: Option<String>,
     /// The scroll of a lesson's step (app/learn.rs learn_wheel): the text areas' physics and overlay scroller.
-    learn_scroll: std::cell::RefCell<view::field::FieldScroll>,
+    learn_scroll: core::cell::RefCell<view::field::FieldScroll>,
     /// The sidebar tree's rows across frames, for folding rows in and away (src/app/fold.rs).
     fold: fold::TreeFold,
     /// The tree has the keyboard (a tree row was pressed): arrows move in it until a pane is pressed or another key typed.
@@ -404,7 +423,7 @@ fn script_error(e: EntityView<'_>) -> Option<String> {
     e.try_get::<&flecs::Script>(|s| {
         // SAFETY: `error` is null or a NUL-terminated string owned by the EcsScript component, alive for this call.
         (!s.error.is_null())
-            .then(|| unsafe { std::ffi::CStr::from_ptr(s.error) }.to_string_lossy().into_owned())
+            .then(|| unsafe { core::ffi::CStr::from_ptr(s.error) }.to_string_lossy().into_owned())
     })
     .flatten()
 }
@@ -424,18 +443,24 @@ fn clip_text(s: &str, n: usize) -> String {
     }
 }
 
-/// `~` for the home directory at the front of a path.
-fn tilde(p: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && p.starts_with(&h) => format!("~{}", &p[h.len()..]),
+/// `~` for the home directory `home` (`Config::home`) at the front of a path.
+fn tilde(home: &str, p: &str) -> String {
+    match p.strip_prefix(home) {
+        Some(rest) if !home.is_empty() => format!("~{rest}"),
         _ => p.to_owned(),
     }
 }
 
 /// The app's world before anything runs in it: every component registered, the tokens, the primitives and the harness
 /// scene (with its included widget files) loaded. Err names the first script that failed and flecs's error. No window,
-/// Metal or daemon: the `scenes_load` test builds it headless, and harness-video loads a video's scene into it.
+/// Metal or daemon: the `scenes_load` test builds it headless, and harness-video loads a video's scene into it. Without
+/// flecs's explorer; the app's own world is [`scene_world_with`] its configuration's choice.
 pub fn scene_world() -> Result<World, String> {
+    scene_world_with(script::Explorer::Off)
+}
+
+/// [`scene_world`], with flecs's REST explorer served when `explorer` says so (`HARNESS_NATIVE_EXPLORER=1`).
+pub(crate) fn scene_world_with(explorer: script::Explorer) -> Result<World, String> {
     harness_native_ecs::init_os_api();
     harness_native_flecs::set_message_source(harness_native_ecs::last_error);
     // SAFETY: the OS API is set, and this binary links flecs (harness-native-ecs).
@@ -459,7 +484,7 @@ pub fn scene_world() -> Result<World, String> {
     world.component::<crate::audio::RainOn>().writable();
     world.component::<crate::audio::Song>().writable();
     world.component::<chat::GenOn>();
-    script::install(&world);
+    script::install(&world, explorer);
     let _ = world.entity_named(APP);
     world.set(Clock::default());
     world.set(PointerState::default());
@@ -477,8 +502,17 @@ pub fn scene_world() -> Result<World, String> {
 }
 
 impl App {
-    pub fn new(wake: Wake) -> Result<Self, String> {
-        let world = scene_world()?;
+    /// The app on `main`'s `grants` (its heap and the configuration it read), waking its host through `wake`.
+    pub fn new(wake: Wake, grants: crate::Grants) -> Result<Self, String> {
+        let crate::Grants { alloc, shared, config } = grants;
+        let explorer = if config.is(crate::config::Var::Explorer, "1") {
+            script::Explorer::On
+        } else {
+            script::Explorer::Off
+        };
+        let world = scene_world_with(explorer)?;
+        // The live face chat's cards draw starts at its first (src/app/chat.rs `LiveFace`, a world singleton).
+        world.set(chat::LiveFace::first());
         let app = world.entity_named(APP);
         let w = world.world_ref();
         // The rule's delays for a finished run with no session and a past top-level session, from the scene's tokens
@@ -505,7 +539,7 @@ impl App {
                 e.has(Lit::id())
             } else {
                 w.entity_from_id(app_id).target(Hovered::id(), 0).is_some_and(|t| {
-                    std::iter::successors(Some(t), |n| n.parent()).take(HOVER_DEPTH).any(|n| n.id() == e.id())
+                    core::iter::successors(Some(t), |n| n.parent()).take(HOVER_DEPTH).any(|n| n.id() == e.id())
                 })
             };
             // Hover lands at once, never eased: a wash fading out on one row while it fades in on the next shows two
@@ -526,12 +560,14 @@ impl App {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "This Mac".into());
+        let look = ghostty::Look::new(wake.clone(), alloc, shared)?;
+        // The terminals start in the live Ghostty theme of the appearance the app starts in (dark, as `App::dark` does).
+        let term_look = model::TermLook { theme: look.live.config().theme(true), dark: true };
         let (terms, run_terms, chats) =
-            model::install(w, &host, &crate::link::sock().display().to_string(), rx);
-        let key_file = keys::KeyFile::watch(wake.clone());
-        let look = ghostty::Look::new(wake.clone());
+            model::install(w, &host, &crate::link::sock().display().to_string(), rx, shared, term_look);
+        let key_file = keys::KeyFile::watch(config.harness_home(), wake.clone());
         let browser_wake = wake.clone();
-        let link = Link::start(tx, wake);
+        let link = Link::start(tx, wake, shared, config.clone());
         // The view's fixed frame: the window row, the sidebar (device row over the tree), the main card.
         let root = View::root(w, "hn.Window");
         // The fold's clip holds the sidebar and, at its right edge, the hairline between it and the main card: folded to
@@ -541,7 +577,7 @@ impl App {
         let device = side.child("hn.DeviceRow");
         // Its count shows on its hover (scene/widgets/parts.flecs).
         device.set(HoverAmt::default());
-        let side_w = crate::prefs::get("sidebar_width")
+        let side_w = crate::prefs::get("sidebar_width", shared)
             .and_then(|v| v.as_f64())
             .map(|v| {
                 let t = crate::look::side_drag(w);
@@ -588,26 +624,49 @@ impl App {
             bar: bar.id(),
             row_menu: row_menu.id(),
         };
-        let mut paint = Painter::new(TypeLook { code_scale: 1.0, ..TypeLook::default() });
-        let grid = Grid::new(&mut paint.fonts, TERM_SIZE, 2.0);
+        // The inline components' vocabulary, made once from the scene: the painter keeps a copy, the app the other.
+        let forms = harness_native_render::inline::forms(w);
+        let mut paint = Painter::new(harness_native_render::paint::PainterOpts {
+            look: TypeLook { code_scale: 1.0, ..TypeLook::default() },
+            forms: forms.clone(),
+            alloc,
+        });
+        let grid = Grid::new(&mut paint.fonts, TERM_SIZE, 2.0, alloc);
+        // F3's overlay as it was left (native.json `stats`), or HARNESS_NATIVE_STATS=1|0 over that.
+        let stats_asked = match config.get(crate::config::Var::Stats) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        let home_dir = config.home().to_owned();
+        let steps_all =
+            crate::prefs::get("chat_steps", shared).and_then(|v| v.as_str().map(|s| s == "all")).unwrap_or(false);
         let mut app = Self {
             world,
-            paint: std::cell::RefCell::new(paint),
+            alloc,
+            shared,
+            config,
+            home_dir,
+            unix_ms: 0,
+            formulas: core::cell::RefCell::new(harness_native_render::math::Formulas::new(alloc)),
+            forms,
+            steps_all,
+            paint: core::cell::RefCell::new(paint),
             terms,
             run_terms,
             chats,
             sound_completions: crate::audio::CompletionTracker::default(),
             library: library::Library::default(),
             external: external::External::default(),
-            chat: std::cell::RefCell::default(),
-            genui: std::cell::RefCell::default(),
+            chat: core::cell::RefCell::default(),
+            genui: core::cell::RefCell::default(),
             rename: None,
-            peek_live: std::cell::RefCell::default(),
-            gen_prims: std::cell::RefCell::default(),
+            peek_live: core::cell::RefCell::new(chat::PeekLive::new(alloc)),
+            gen_prims: core::cell::RefCell::default(),
             watching: HashMap::new(),
             pending_run: None,
             shot_feed: HashMap::new(),
-            watched: std::cell::RefCell::default(),
+            watched: core::cell::RefCell::default(),
             side_w,
             drag: side_drag::SideDrag::default(),
             swiping: None,
@@ -628,17 +687,17 @@ impl App {
             refuse_spawned: None,
             last_kind: None,
             choices: std::collections::BTreeMap::new(),
-            restore: Some(crate::prefs::get("selected").and_then(|v| v.as_u64())),
+            restore: Some(crate::prefs::get("selected", shared).and_then(|v| v.as_u64())),
             saved: None,
             // The older `archived` (or `trashed`) session ids, read once (the next save writes `closed` and drops them).
-            closed: crate::prefs::keys("closed")
+            closed: crate::prefs::keys("closed", shared)
                 .or_else(|| {
-                    crate::prefs::ids("archived")
-                        .or_else(|| crate::prefs::ids("trashed"))
+                    crate::prefs::ids("archived", shared)
+                        .or_else(|| crate::prefs::ids("trashed", shared))
                         .map(|ids| ids.into_iter().map(|i| format!("s{i}")).collect())
                 })
                 .unwrap_or_default(),
-            pinned: crate::prefs::keys("pinned").unwrap_or_default(),
+            pinned: crate::prefs::keys("pinned", shared).unwrap_or_default(),
             pending_archive: false,
             pruned: false,
             relit: 0.0,
@@ -647,7 +706,7 @@ impl App {
             tuck: None,
             persist: true,
             shot_working: false,
-            shot_plan: Vec::new(), // alloc: empty but in a shot
+            shot_plan: blaze_own::Vec::new_in(shared), // empty but in a shot
             focused: true,
             title: "harness".into(),
             chrome: Chrome::default(),
@@ -656,9 +715,9 @@ impl App {
             headroom: harness_native_render::hdr::Headroom::SDR,
             tree: sidebar::TreeScroll::default(),
             arch_scroll: archive::ListScroll::default(),
-            learn: std::cell::RefCell::new(learn::Learn::default()),
+            learn: core::cell::RefCell::new(learn::Learn::new(shared)),
             home: true,
-            learn_scroll: std::cell::RefCell::new(view::field::FieldScroll::default()),
+            learn_scroll: core::cell::RefCell::new(view::field::FieldScroll::default()),
             first_message: None,
             fold: fold::TreeFold::default(),
             tree_focus: false,
@@ -675,21 +734,48 @@ impl App {
             floats: Vec::new(), // alloc: empty until an overlay's window shows
             hover_help: tooltip::HoverHelp::default(),
             maps: Vec::new(), // alloc: empty until a cell draws a Map
-            browser: browser::Browser::new(browser_wake, web_clip, web_pane),
+            browser: browser::Browser::new(browser_wake, web_clip, web_pane, alloc, shared),
             row_menu: None,
         };
         app.apply_ghostty();
         app.load_keys()?;
         // The browser pane's width as it was last dragged (native.json `web_width`).
         app.web_restore_width();
-        // F3's overlay as it was left (native.json `stats`), or HARNESS_NATIVE_STATS=1|0 over that.
-        let stats = match std::env::var("HARNESS_NATIVE_STATS").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => crate::prefs::get("stats").and_then(|v| v.as_bool()).unwrap_or(false),
-        };
+        let stats = stats_asked.unwrap_or_else(|| crate::prefs::get("stats", app.shared).and_then(|v| v.as_bool()).unwrap_or(false));
         app.set_stats(stats);
         Ok(app)
+    }
+
+    /// The heap `main` was granted, for what lives as long as the app (its tables, caches, a chat's state). The seam
+    /// every part of the app takes its allocator from (src/app/chat.rs included); a frame's scratch takes a frame.
+    #[must_use]
+    pub(crate) fn alloc(&self) -> blaze_own::Alloc<'static> {
+        self.alloc
+    }
+
+    /// [`App::alloc`]'s heap as a `Send` handle, for what a thread of the app's takes (src/proto.rs's `H`).
+    #[must_use]
+    pub(crate) fn shared(&self) -> blaze_own::SharedAlloc<'static> {
+        self.shared
+    }
+
+    /// Every environment variable the app reads, as `main` read them once (src/config.rs).
+    #[must_use]
+    pub(crate) fn config(&self) -> &crate::config::Config {
+        &self.config
+    }
+
+    /// The app's frame clock in nanoseconds (`App::time`, seconds since start, summed from each frame's `dt`): the one
+    /// monotonic clock the scrolls' springs and the Ghostty config's cadence are stepped on.
+    #[must_use]
+    pub(crate) fn now_ns(&self) -> u64 {
+        (f64::from(self.time) * 1e9) as u64
+    }
+
+    /// The wall clock in Unix milliseconds as this frame read it ([`App::frame`] sets it; 0 before the first frame).
+    #[must_use]
+    pub(crate) fn now_ms(&self) -> u64 {
+        u64::try_from(self.unix_ms).unwrap_or(0)
     }
 
     pub fn zoom(&self) -> f32 {
@@ -708,7 +794,7 @@ impl App {
     /// Something changed: draw a few frames (the line that asked is the reason F3's overlay shows).
     #[track_caller]
     pub fn poke(&mut self) {
-        self.poke_as(stats::Why::At(std::panic::Location::caller()));
+        self.poke_as(stats::Why::At(core::panic::Location::caller()));
     }
 
     /// [`poke`](Self::poke) with a reason tag (`daemon`, `key`, `layout`) for F3's overlay.
@@ -729,7 +815,7 @@ impl App {
     // ---- model helpers ----
 
     fn objects(&self) -> Vec<u64> {
-        model::tree(self.world.world_ref()).into_iter().map(|(e, _)| e).collect()
+        model::tree_in(self.world.world_ref(), self.alloc).iter().map(|&(e, _)| e).collect()
     }
 
     fn selected(&self) -> Option<u64> {
@@ -774,35 +860,45 @@ impl App {
     /// `started_ms`, `created_ms`, `ended_ms`, `start_ms`, `end_ms`) given as a negative number is that many ms before now,
     /// so a shot shows a turn that has run for minutes.
     pub fn shot_fixture(&mut self, path: &str) -> Result<(), String> {
-        fn rel(v: &mut serde_json::Value, now: i64) {
+        use crate::proto::Value;
+        fn rel(v: &mut Value, now: i64) {
             match v {
-                serde_json::Value::Object(m) => {
-                    for (k, x) in m.iter_mut() {
+                Value::Map(m) => {
+                    for (k, x) in m.values_mut() {
                         match x.as_i64() {
-                            Some(n) if n < 0 && ["ts", "started_ms", "created_ms", "ended_ms", "start_ms", "end_ms"].contains(&k.as_str()) => *x = (now + n).into(),
+                            Some(n) if n < 0 && ["ts", "started_ms", "created_ms", "ended_ms", "start_ms", "end_ms"].contains(&k) => {
+                                *x = Value::Int(blaze_data::Int::from_i64(now + n));
+                            }
                             _ => rel(x, now),
                         }
                     }
                 }
-                serde_json::Value::Array(a) => a.iter_mut().for_each(|x| rel(x, now)),
+                Value::List(a) => a.iter_mut().for_each(|x| rel(x, now)),
                 _ => {}
             }
         }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
-        let mut f: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
+        let a = self.shared;
+        let bytes = std::fs::read(path).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
+        let mut f = blaze_json::read_in(&bytes, blaze_json::Limits::SHIPPED, a).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         rel(&mut f, now);
         // No daemon comes up to restore a selection after: the shot's own (HARNESS_NATIVE_SHOT_SELECT) is the one.
         self.restore = None;
         let mail = self.link.mailbox();
-        mail.send(model::Msg::List(f["list"].as_array().cloned().unwrap_or_default()));
-        mail.send(model::Msg::Runs(f["runs"].as_array().cloned().unwrap_or_default()));
-        for (id, evs) in f["chats"].as_object().into_iter().flatten() {
+        let list = |k: &str| match f.get(k).filter(|v| v.as_list().is_some()) {
+            Some(v) => v.clone(),
+            None => Value::List(crate::proto::List::new_in(a)),
+        };
+        for (answer, k) in [(model::Answer::List, "list"), (model::Answer::Runs, "runs")] {
+            mail.send(model::Msg::rows(answer, list(k)).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {}", blaze_text::Shown(&e)))?);
+        }
+        for (id, evs) in f.get("chats").and_then(Value::as_map).into_iter().flat_map(|m| m.iter()) {
             let id: u64 = id.parse().map_err(|_| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number"))?;
             let mut bytes = Vec::new();
-            for e in evs.as_array().into_iter().flatten() {
-                let ev = harness_proto::event::Event::from_json(e).ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {e}"))?;
-                bytes.extend(ev.frame());
+            for v in evs.as_list().unwrap_or(&[]) {
+                let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a)
+                    .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {}", crate::proto::describe(v, a)))?;
+                bytes.extend_from_slice(&ev.frame(a));
             }
             self.shot_feed.insert(id, bytes);
         }
@@ -900,7 +996,7 @@ impl App {
             .is_some_and(|t| *t.id() == *w.component_id::<model::Up>());
         self.sync_marks(up);
         let w = self.world.world_ref();
-        let rows = model::tree(w);
+        let rows = model::tree_in(w, self.alloc);
         // Learn's tutor is plumbing, never a row: a session by the name the app gives its tutor (app/learn.rs) is closed
         // out of the tree, running or ended.
         // Closed as cmd+W closes (in `closed`, which the marks are kept from every frame): a tag alone would be taken off
@@ -1039,7 +1135,7 @@ impl App {
         let tree = View::of(w.entity_from_id(self.ids.tree));
         let hint: HashMap<u64, usize> =
             rows.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
-        let info: Vec<(String, &str, model::Row)> = model::rows(w)
+        let info: Vec<(String, &str, model::Row)> = model::rows_in(w, self.now_ms(), self.alloc)
             .into_iter()
             // A chat nothing was ever asked in is no row: it says nothing a person would come back to (only the one in
             // front shows).
@@ -1143,7 +1239,7 @@ impl App {
                 // it works and when it started or ended are the row's tooltip.
                 let doing = if busy { o.try_cloned::<&model::Object>().and_then(|ob| me.chats.borrow().get(&ob.id).and_then(doing_of)) } else { None };
                 let when = ago(now.saturating_sub(model::when(o)));
-                let folder = o.try_cloned::<&model::Cwd>().map(|c| folder_of(c.s.as_str())).unwrap_or_default();
+                let folder = o.try_cloned::<&model::Cwd>().map(|c| folder_of(me.config.home(), c.s.as_str())).unwrap_or_default();
                 // What it is (its icon on the row) and its number, which its name never carries: the tooltip's last words.
                 let kind = model::kind_name(o);
                 let number = o.try_cloned::<&model::Object>().map(|ob| format!(" \u{b7} {} s{}", capitalised(kind), ob.id)).unwrap_or_default();
@@ -1244,7 +1340,7 @@ impl App {
                     .map(|n| n.s.as_str().to_owned())
                     .unwrap_or_default();
                 let cwd =
-                    o.try_cloned::<&model::Cwd>().map(|n| tilde(n.s.as_str())).unwrap_or_default();
+                    o.try_cloned::<&model::Cwd>().map(|n| tilde(self.config.home(), n.s.as_str())).unwrap_or_default();
                 let code = o.try_cloned::<&model::ExitCode>().map(|c| c.code);
                 let join = |v: Vec<String>| {
                     v.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  \u{00B7}  ")
@@ -1301,7 +1397,7 @@ impl App {
             return;
         }
         if self.saved != Some(now) {
-            crate::prefs::set("selected", serde_json::json!(now));
+            crate::prefs::set("selected", blaze_data::value!(in self.shared; now), self.shared);
             self.saved = Some(now);
         }
     }
@@ -1361,9 +1457,9 @@ impl App {
     /// Write the closed and pinned keys to native.json (dropping the older Archive's and Trash's keys).
     fn save_marks(&self) {
         if self.persist {
-            crate::prefs::set("closed", serde_json::json!(self.closed));
-            crate::prefs::set("pinned", serde_json::json!(self.pinned));
-            crate::prefs::remove(&["archived", "trashed", "hidden"]);
+            crate::prefs::set_keys("closed", self.closed.iter(), self.shared);
+            crate::prefs::set_keys("pinned", self.pinned.iter(), self.shared);
+            crate::prefs::remove(&["archived", "trashed", "hidden"], self.shared);
         }
     }
 
@@ -1547,7 +1643,7 @@ impl App {
             String::new(),
             Do::Select(view),
         ));
-        for e in model::archived(w).into_iter().rev() {
+        for e in model::archived_in(w, self.alloc).iter().rev().copied() {
             let o = w.entity_from_id(e);
             let name = o
                 .try_cloned::<&model::Name>()
@@ -1791,7 +1887,7 @@ impl App {
     /// Open the new-object picker (File > New…), the kind picked last highlighted (native.json `new_kind`), its pill landing
     /// there rather than sliding from where it was last drawn.
     pub fn open_picker(&mut self) {
-        let last = crate::prefs::get("new_kind").and_then(|v| v.as_str().map(str::to_owned));
+        let last = crate::prefs::get("new_kind", self.shared).and_then(|v| v.as_str().map(str::to_owned));
         let at = last.and_then(|k| self.picks().iter().position(|p| p.kind == k)).unwrap_or(0);
         if let Some(m) = self.world.world_ref().try_lookup("ui_matched::hn_picker") {
             m.destruct();
@@ -1805,12 +1901,12 @@ impl App {
     /// offscreen shot); any overlay open closes.
     fn spawning(&mut self, kind: &str) {
         if self.picking() && self.persist {
-            crate::prefs::set("new_kind", serde_json::json!(kind));
+            crate::prefs::set("new_kind", blaze_data::value!(in self.shared; kind), self.shared);
         }
         if CHAT_KINDS.contains(&kind) {
             self.last_kind = Some(kind.to_owned());
             if self.persist {
-                crate::prefs::set("chat_kind", serde_json::json!(kind));
+                crate::prefs::set("chat_kind", blaze_data::value!(in self.shared; kind), self.shared);
             }
         }
         self.palette = None;
@@ -1826,10 +1922,11 @@ impl App {
         c.effort = effort.map(str::to_owned).or(c.effort);
         self.last_kind = Some(kind.to_owned());
         if self.persist {
-            crate::prefs::set("chat_kind", serde_json::json!(kind));
-            let mut all = crate::prefs::get("chat_choice").and_then(|v| v.as_object().cloned()).unwrap_or_default();
-            all.insert(kind.to_owned(), serde_json::json!({"model": c.model, "effort": c.effort}));
-            crate::prefs::set("chat_choice", serde_json::Value::Object(all));
+            let a = self.shared;
+            crate::prefs::set("chat_kind", blaze_data::value!(in a; kind), a);
+            let mut all = crate::prefs::object("chat_choice", a);
+            all.insert(crate::proto::text(kind, a), blaze_data::value!(in a; {"model": c.model, "effort": c.effort}));
+            crate::prefs::set("chat_choice", crate::proto::Value::Map(all), a);
         }
         self.choices.insert(kind.to_owned(), c);
     }
@@ -1838,7 +1935,7 @@ impl App {
     /// its [`FIRST_CHOICE`] when it has one.
     fn choice_of(&self, kind: &str) -> Choice {
         self.choices.get(kind).cloned().unwrap_or_else(|| {
-            let v = crate::prefs::get("chat_choice").and_then(|v| v.get(kind).cloned());
+            let v = crate::prefs::get("chat_choice", self.shared).and_then(|v| v.get(kind).cloned());
             let s = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_str()).map(str::to_owned);
             match (v.is_some(), FIRST_CHOICE.iter().find(|(k, ..)| *k == kind)) {
                 (false, Some(&(_, model, effort))) => Choice { model: Some(model.to_owned()), effort: Some(effort.to_owned()) },
@@ -1857,7 +1954,7 @@ impl App {
                 let bar = View::of(w.entity_from_id(self.ids.side_chat));
                 for slot in ["pick", "meter", "menu", "pop"] {
                     if let Some(s) = bar.part(slot) {
-                        view::for_each_of(s, std::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
+                        view::for_each_of(s, core::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
                     }
                 }
                 self.chat_kind()
@@ -1874,7 +1971,7 @@ impl App {
     /// # Errors
     /// The scene's sound is malformed (named), or the system refused the output.
     pub fn start_sound(&self) -> Result<(), String> {
-        let on = |k: &str| crate::prefs::get(k).and_then(|v| v.as_bool()).unwrap_or(k == "sound");
+        let on = |k: &str| crate::prefs::get(k, self.shared).and_then(|v| v.as_bool()).unwrap_or(k == "sound");
         if !on("sound") {
             return Ok(());
         }
@@ -1957,7 +2054,7 @@ impl App {
     /// The agent kind cmd+N starts a chat of: the one last used (here, else native.json `chat_kind`), else the picker's
     /// last pick when that is an agent (`new_kind`), else Claude.
     fn chat_kind(&self) -> String {
-        let pref = |k: &str| crate::prefs::get(k).and_then(|v| v.as_str().map(str::to_owned));
+        let pref = |k: &str| crate::prefs::get(k, self.shared).and_then(|v| v.as_str().map(str::to_owned));
         self.last_kind
             .clone()
             .into_iter()
@@ -1999,7 +2096,7 @@ impl App {
         let title = self.agent_titles().remove(&kind).unwrap_or_else(|| kind.clone());
         let why = match (&c.model, entry, &c.effort) {
             (Some(m), Some(None), _) => Some(format!("{m}, the model last used, is no longer offered by {title}. Pick one.")),
-            (Some(m), Some(Some(x)), Some(e)) if !x.efforts.contains(e) => {
+            (Some(m), Some(Some(x)), Some(e)) if !x.efforts.iter().any(|f| *f == e.as_str()) => {
                 Some(format!("{m} no longer takes effort {e}, the effort last used. Pick a model."))
             }
             _ => None,
@@ -2057,7 +2154,7 @@ impl App {
         let chats = self.chats.borrow();
         let Some(t) = chats.get(&sid) else { return ("done", false) };
         if t.busy {
-            return (harness_native_render::block::item(chat::live_face()), true);
+            return (chat::live_item(self.world.world_ref()), true);
         }
         let failed = t.items.iter().rev().find(|i| !matches!(i, model::chat::Item::TurnEnd { .. })).is_some_and(|i| matches!(i, model::chat::Item::Error { .. }));
         (if failed { "fail" } else { "done" }, false)
@@ -2074,6 +2171,10 @@ impl App {
         upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8]),
     ) -> Draw {
         self.time += dt;
+        // The wall clock, once a frame: what chat's cores read as "now" (src/app/chat.rs), never the clock itself.
+        self.unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         self.poll_chat_library();
         self.pending = self.pending.saturating_sub(1);
         self.stats_begin();
@@ -2085,7 +2186,7 @@ impl App {
         let scale = backing * z;
         if self.grid.scale != scale {
             // Cells are whole device pixels: new metrics at a new scale (the pane's grid may change size with them).
-            self.grid = Grid::new(&mut self.paint.get_mut().fonts, self.look.size, scale);
+            self.grid = Grid::new(&mut self.paint.get_mut().fonts, self.look.size, scale, self.alloc);
         }
         self.step_sidebar(dt);
         self.step_side_drag(dt);
@@ -2175,7 +2276,7 @@ impl App {
                 self.progress(0.0);
             }
         }
-        harness_native_ui_input::end_frame(self.world.world_ref());
+        harness_native_ui_input::end_frame_in(self.world.world_ref(), self.alloc);
         self.pointer.went_down = false;
         self.pointer.went_up = false;
         if self.world.try_get::<&Clock>(|c| c.moving).unwrap_or(false) {
@@ -2521,7 +2622,7 @@ impl App {
 
     fn emit(&mut self, main: &mut Draw, sc: f32, upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8])) {
         let held = self.world.lookup(APP).target(Pressed::id(), 0).map(|t| *t.id());
-        let painted = harness_native_ui_draw::painted(self.world.world_ref());
+        let painted = harness_native_ui_draw::painted_in(self.world.world_ref(), self.alloc);
         let dark = self.dark;
         // The windowed overlays' draws (src/app/floats.rs), by their node, in the order they first paint.
         let mut floats: Vec<(u64, Draw)> = Vec::new(); // alloc: none, or an overlay window's draw or two a frame
@@ -2684,7 +2785,7 @@ impl App {
     /// Command-[ / Command-]: the previous or next row the sidebar shows ([`model::rows`]); it stops at the ends, never wrapping round. Rows folded
     /// away (under a collapsed node, or a run that has finished and left) are not stepped to, as they cannot be seen.
     fn step_object(&mut self, by: i64) {
-        let objs: Vec<u64> = model::rows(self.world.world_ref()).into_iter().map(|r| r.e).collect();
+        let objs: Vec<u64> = model::rows_in(self.world.world_ref(), self.now_ms(), self.alloc).iter().map(|r| r.e).collect();
         if objs.is_empty() {
             return;
         }
@@ -2733,7 +2834,7 @@ impl App {
     /// A new object of `kind` in `cwd` (else home), its agent started on `model` at `effort` when given; selected once
     /// the list has it.
     fn spawn_on(&mut self, kind: &str, model: Option<String>, effort: Option<String>, cwd: Option<String>) {
-        let cwd = cwd.or_else(|| std::env::var("HOME").ok());
+        let cwd = cwd.or_else(|| self.config.get(crate::config::Var::Home).map(str::to_owned));
         let (cols, rows) = self.focused_cells().unwrap_or((120, 40));
         let slot = self.spawned.clone();
         let asked = (model.clone(), effort.clone());
@@ -2836,7 +2937,7 @@ fn row_status(status: &'static str, chat: bool, code: Option<i32>) -> &'static s
 
 /// The share of its work the running step of transcript `t` says it has done ("\u{2026} \u{b7} 132/388" in its words: a
 /// build's, a test's, a cell's `progress`): done, total and when the step began. None when no running step says.
-fn step_share(t: &model::chat::Transcript) -> Option<(u64, u64, Option<u64>)> {
+fn step_share(t: &model::chat::Transcript<crate::proto::H>) -> Option<(u64, u64, Option<u64>)> {
     use model::chat::Item;
     let block = t.items.iter().rev().find_map(|i| match i {
         Item::Tool { block, result: None, .. } => Some(block),
@@ -2879,7 +2980,7 @@ impl Doing {
 }
 
 /// [`Doing`] of transcript `t` while its agent works (None at rest or before it says anything).
-fn doing_of(t: &model::chat::Transcript) -> Option<Doing> {
+fn doing_of(t: &model::chat::Transcript<crate::proto::H>) -> Option<Doing> {
     use model::chat::Item;
     if !t.busy {
         return None;
@@ -2898,7 +2999,7 @@ fn doing_of(t: &model::chat::Transcript) -> Option<Doing> {
             }
         }
         Item::Tool { name, input, result: None, .. } => {
-            let s = |k: &str| input[k].as_str().unwrap_or("").to_owned();
+            let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
             let n = name.to_ascii_lowercase();
             if ["bash", "shell", "command", "exec"].iter().any(|k| n.contains(k)) {
                 Doing { what: "Running a command", detail: short_cmd(&s("command")) }
@@ -2922,9 +3023,8 @@ fn doing_of(t: &model::chat::Transcript) -> Option<Doing> {
     })
 }
 
-/// The last part of directory `cwd` (the home directory as `~`): where a session works, as its row trails it.
-fn folder_of(cwd: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
+/// The last part of directory `cwd` (the home directory `home` as `~`): where a session works, as its row trails it.
+fn folder_of(home: &str, cwd: &str) -> String {
     let cwd = cwd.trim_end_matches('/');
     if !home.is_empty() && cwd == home.trim_end_matches('/') {
         return "~".to_owned();
@@ -3095,14 +3195,16 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
         cues.push(crate::audio::Cue(c.name(), gain(c), notes));
     });
     let mut moods = HashMap::new(); // alloc: the scene's moods, read once
-    let bad = std::cell::RefCell::new(None);
+    let bad = core::cell::RefCell::new(None);
     // The parts under a mood or a song: each child that is a part (a `hn.sound.part` prefab's instance, its instrument
     // inherited with it), by name.
     let parts_of = |m: EntityView<'_>| {
         let mut parts = Vec::new(); // alloc: a mood's or song's parts, read once
         m.each_child(|c| {
             let (Some(part), Some(inst)) = (c.try_cloned::<&crate::audio::Part>(), c.try_cloned::<&crate::audio::Instrument>()) else { return };
-            match inst.read(&c.path()).and_then(|i| part.read(c.name(), i, gain(c), &c.path())) {
+            // The part's path, named in what a refusal says (EntityPath writes it; this read-once table keeps std's String).
+            let path = c.path().to_string();
+            match inst.read(&path).and_then(|i| part.read(c.name(), i, gain(c), &path)) {
                 Ok(p) => parts.push(p),
                 Err(e) => *bad.borrow_mut() = Some(e),
             }
@@ -3113,7 +3215,7 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
     let mut songs = Vec::new(); // alloc: the scene's songs, read once
     at("hn::sound::song")?.each_child(|s| {
         let Some(song) = s.try_cloned::<&crate::audio::Song>() else { return };
-        match song.read(s.name(), parts_of(s), &s.path()) {
+        match song.read(s.name(), parts_of(s), &s.path().to_string()) {
             Ok(read) => songs.push(read),
             Err(e) => *bad.borrow_mut() = Some(e),
         }
@@ -3125,7 +3227,7 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
     at("hn::sound::mood")?.each_child(|m| {
         let Some(mood) = m.try_cloned::<&crate::audio::Mood>() else { return };
         let parts = parts_of(m);
-        match mood.read(parts, &m.path()) {
+        match mood.read(parts, &m.path().to_string()) {
             Ok(read) => _ = moods.insert(m.name(), read),
             Err(e) => *bad.borrow_mut() = Some(e),
         }
@@ -3184,13 +3286,14 @@ mod tests {
         let agent = w.entity().child_of(session).set(model::Object { id: 2 }).add((model::Kind::id(), model::Codex::id())).add((model::Status::id(), model::Running::id()));
         model::set_folded(w, *session.id(), false);
         model::select(w, Some(*agent.id()));
-        let rows = model::rows(w);
-        let inventory = model::tree(w);
+        let rows = model::rows_in(w, model::now_ms(), blaze_own::testing::heap().alloc());
+        let inventory = model::tree_in(w, blaze_own::testing::heap().alloc());
         assert_eq!(rows.iter().map(|r| r.e).collect::<Vec<_>>(), [*session.id(), *agent.id()]);
         assert!(!model::folded(local) && !model::folded(other), "device groups start expanded");
         model::set_folded(w, *local.id(), true);
-        assert!(model::rows(w).is_empty(), "the selected agent cannot escape its collapsed device");
-        assert_eq!(model::tree(w), inventory, "folding affects presentation, not inventory");
+        let a = blaze_own::testing::heap().alloc();
+        assert!(model::rows_in(w, model::now_ms(), a).is_empty(), "the selected agent cannot escape its collapsed device");
+        assert_eq!(model::tree_in(w, a)[..], inventory[..], "folding affects presentation, not inventory");
         assert_eq!(model::selected(w).map(|e| *e.id()), Some(*agent.id()));
         assert!(!model::folded(session), "the session's own disclosure stays open");
         for e in [session, agent] {
@@ -3198,9 +3301,9 @@ mod tests {
         }
         assert!(!model::folded(other));
         model::set_folded(w, *local.id(), false);
-        assert_eq!(model::rows(w), rows);
+        assert_eq!(model::rows_in(w, model::now_ms(), a)[..], rows[..]);
         model::set_folded(w, *other.id(), true);
-        assert_eq!(model::rows(w), rows, "another device's fold leaves this group alone");
+        assert_eq!(model::rows_in(w, model::now_ms(), a)[..], rows[..], "another device's fold leaves this group alone");
         assert!(!model::folded(local));
     }
 
@@ -3209,7 +3312,7 @@ mod tests {
     fn list_context_updates_every_agent_without_transcript_subscriptions() {
         let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mail = model::Mailbox::default();
-        let (_, _, chats) = model::install(world.world_ref(), "test", "/nonexistent", mail.clone());
+        let (_, _, chats) = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), blaze_own::testing::heap().shared(), model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         let rows = |used: u64| vec![
             serde_json::json!({"id": 1, "kind": "claude", "mode": "chat", "status": "running", "context": {"used": used, "window": 200000, "updated_ms": 100}}),
             serde_json::json!({"id": 2, "kind": "codex", "mode": "chat", "status": "running", "context": {"used": 30000, "window": 160000, "updated_ms": 200}}),
@@ -3267,7 +3370,7 @@ mod tests {
     fn stalled_inbox_holds_one_tree() {
         let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mail = model::Mailbox::default();
-        let _ = model::install(world.world_ref(), "test", "/nonexistent", mail.clone());
+        let _ = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), blaze_own::testing::heap().shared(), model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail.send(model::Msg::Link(model::LinkState::Up));
         let changes = 20 * 600;
         for n in 0..changes {
@@ -3290,7 +3393,7 @@ mod tests {
         // The same changes, a frame after each: the world ends with as many entities.
         let world2 = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mail2 = model::Mailbox::default();
-        let _ = model::install(world2.world_ref(), "test", "/nonexistent", mail2.clone());
+        let _ = model::install(world2.world_ref(), "test", "/nonexistent", mail2.clone(), blaze_own::testing::heap().shared(), model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail2.send(model::Msg::Link(model::LinkState::Up));
         for n in 0..changes {
             let (sessions, runs) = tree(n);

@@ -4,11 +4,10 @@
 //! model's is taken as it is when a holder panicked), and a condition variable waits on the guard
 //! in place. The model sees the same operations as through `std`'s API in [`super`].
 
+use core::{fmt, panic::Location, time::Duration};
 use std::{
-    fmt,
-    panic::Location,
     sync::{PoisonError, TryLockError},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub use super::{MutexGuard, RwLockReadGuard, RwLockWriteGuard, WaitTimeoutResult};

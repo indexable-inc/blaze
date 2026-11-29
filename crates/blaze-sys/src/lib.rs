@@ -42,7 +42,7 @@
 //! honest floor (today set by blaze-core's wait ring, not by blaze-sys) are in
 //! `linux::probe`'s docs. macOS has the same shape in `macos_facts::MacFacts`.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 // `openat` and `ioctl` of macOS's table of calls found at first use are defined here (variadic).
 #![cfg_attr(target_os = "macos", feature(c_variadic))]
@@ -55,6 +55,13 @@
     unsafe_code,
     reason = "the one home of system calls: each `unsafe` block states the kernel contract it relies on"
 )]
+#![deny(blaze::std_use)]
+
+// Tests compare against std and libc (files, threads, processes, clocks) and print what they
+// saw; the crate itself sees `core` only.
+#[cfg(test)]
+#[macro_use]
+extern crate std;
 
 /// Implementation source bytes of OS process-launch and confinement syscalls, hashed into
 /// content-addressed runner keys (AGENTS.md rule 69).
@@ -128,6 +135,11 @@ pub mod seatbelt;
 
 /// bstd's sampler's memory and frame-pointer walk (D178): every `unsafe` of the sampler.
 pub mod sample;
+
+/// The calling thread's return addresses by its frame-pointer chain, the sampler's walk into
+/// the caller's slice: no allocation, no system call.
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub mod backtrace;
 
 /// The Mach thread calls of bstd's sampler (D178).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

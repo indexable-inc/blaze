@@ -32,7 +32,7 @@ use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::program::Front2Program;
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, build_survey, run_with};
+use blaze_ladder::run::{NewFront, build_survey, run};
 
 /// `main` makes a `move` closure capturing a `G`, which has a `Drop` impl, and never calls it:
 /// at `main`'s end the closure is dropped, so its drop glue is built, and that glue drops the
@@ -287,7 +287,7 @@ fn run_p8(body: &str) -> u8 {
     let (rows, counts) = survey(&files);
     assert!(rows.is_empty(), "P8 survey refused: {rows:?}");
     assert_eq!(counts.built, counts.tried, "P8 survey missed instances: {rows:?}");
-    run_with(&files, "src/main.rs", None, FrontChoice::New(new), blaze_own::testing::heap().shared())
+    run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("P8 run refused: {e}"))
 }
 

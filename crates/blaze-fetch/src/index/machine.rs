@@ -27,9 +27,9 @@
 //!    ([`FileEnd::Fetched`]), no such crate ([`FileEnd::Absent`]) or why not
 //!    ([`FileEnd::Failed`]).
 //!
-//! The answer is plain rows, read in place from the records ([`IndexView`]): blaze-resolve
-//! pulls in serde and url, which this crate does not take (D123), so the summaries its
-//! resolver takes are made from the rows by the driver that connects the two machines.
+//! The answer is plain rows, read in place from the records ([`IndexView`]). No resolver reads
+//! them today: blaze-resolve, which did, was deleted with the cargo layer (2544cddab3,
+//! docs/v2/plan/parked.md).
 
 #![blaze::sans_io]
 
@@ -45,7 +45,7 @@ use crate::fetch::{Limits, NetFailure, StoreFailure};
 /// on `UncanonicalizedIter`).
 pub const MOST_SPELLINGS: u32 = 1024;
 
-/// How an ask matches: blaze-resolve's `QueryKind`, variant for variant.
+/// How an ask matches: cargo's `QueryKind`, variant for variant.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum QueryKind {
     Exact,
@@ -55,8 +55,8 @@ pub enum QueryKind {
     Normalized,
 }
 
-/// One query of the registry: a crate's name and how it matches (blaze-resolve's
-/// `resolving::Ask`, its dependency named by `package_name()`).
+/// One query of the registry: a crate's name and how it matches (a resolver's ask, its
+/// dependency named by `package_name()`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct IndexAsk<'n> {
     pub name: &'n str,

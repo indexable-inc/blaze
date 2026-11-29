@@ -18,9 +18,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::fmt;
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
@@ -371,18 +368,10 @@ pub fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
     let bytes = hex.as_bytes();
     match bytes.len() {
         6 => {
-            let r = parse_hex_byte(bytes[0], bytes[1])?;
-            let g = parse_hex_byte(bytes[2], bytes[3])?;
-            let b = parse_hex_byte(bytes[4], bytes[5])?;
+            let [r, g, b] = blaze_hex::decode_array::<3>(bytes).ok()?;
             Some([r, g, b, 0xFF])
         }
-        8 => {
-            let r = parse_hex_byte(bytes[0], bytes[1])?;
-            let g = parse_hex_byte(bytes[2], bytes[3])?;
-            let b = parse_hex_byte(bytes[4], bytes[5])?;
-            let a = parse_hex_byte(bytes[6], bytes[7])?;
-            Some([r, g, b, a])
-        }
+        8 => blaze_hex::decode_array::<4>(bytes).ok(),
         _ => None,
     }
 }
@@ -404,19 +393,6 @@ pub fn encode_osc_7770_json<'a>(json: &str, alloc: Alloc<'a>) -> AString<'a> {
     let mut out = String::with_capacity_in(json.len().saturating_add(12), alloc);
     blaze_own::format_into!(&mut out, "\x1b]{OSC_CODE};{json}\x1b\\");
     out
-}
-
-pub(crate) fn parse_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-pub(crate) fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
-    Some((parse_hex_nibble(hi)? << 4) | parse_hex_nibble(lo)?)
 }
 
 pub(crate) fn parse_strict_u64(s: &str) -> Option<u64> {

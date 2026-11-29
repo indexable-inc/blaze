@@ -16,7 +16,7 @@ use crate::atlas::Packer;
 use crate::math::{Katex, PathSeg};
 use font::{Font, FontSource};
 use shaper::{SetLine, Typesetter};
-use std::cell::{Cell, OnceCell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -720,15 +720,6 @@ impl Default for Fonts {
     }
 }
 
-fn fnv(s: &str, size: f32) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.bytes().chain(size.to_bits().to_le_bytes()) {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
 impl Fonts {
     /// Fonts that set type in the proportions of `look`.
     #[must_use]
@@ -756,9 +747,13 @@ impl Fonts {
         // A variable font's instances share one PostScript name: where each is set on its axes tells them apart.
         let mut axes = f.variations();
         axes.sort_by_key(|a| a.0);
-        let id = axes.into_iter().fold(fnv(&f.post_script_name(), f.size()), |h, (tag, v)| {
-            (h ^ (u64::from(tag) << 32 | u64::from(v.to_bits()))).wrapping_mul(0x0100_0000_01b3)
-        });
+        // FNV-1a over the name, the size's bits, then each axis's tag and value (an in-process id: nothing persists it).
+        let id = axes
+            .into_iter()
+            .fold(blaze_hash::Fnv1a64::new().str(&f.post_script_name()).u32_le(f.size().to_bits()), |h, (tag, v)| {
+                h.u32_le(tag).u32_le(v.to_bits())
+            })
+            .get();
         self.by_id.entry(id).or_insert_with(|| f.clone());
         id
     }
@@ -1020,9 +1015,7 @@ fn is_mark(c: char) -> bool {
 }
 
 fn key_of(units: &[u16]) -> u64 {
-    units
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325, |h, &u| (h ^ u64::from(u)).wrapping_mul(0x0100_0000_01b3))
+    units.iter().fold(blaze_hash::Fnv1a64::new(), |h, &u| h.word(u64::from(u))).get()
 }
 
 impl Shaped {
@@ -1320,14 +1313,14 @@ impl Shaped {
     /// the bands it is broken in ([`Band`]).
     fn breaks_key(&self, at: usize, pc: &Piece, width: f64, bands: &[Band]) -> u64 {
         let z = at + pc.len;
-        let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x0100_0000_01b3);
+        let mix = |h: u64, v: u64| blaze_hash::Fnv1a64::from_state(h).word(v).get();
         let mut h = [
             width.to_bits(),
             u64::from(self.style.line.to_bits()),
             u64::from(self.code_line.to_bits()),
         ]
         .into_iter()
-        .fold(0xcbf2_9ce4_8422_2325, mix);
+        .fold(blaze_hash::fnv::FNV64_OFFSET, mix);
         for &(a, b) in self.code.iter().filter(|&&(a, b)| a < z && b > at) {
             h = mix(mix(h, (a.max(at) - at) as u64), (b.min(z) - at) as u64);
         }
@@ -1919,7 +1912,7 @@ impl Layout {
 
     /// The lines whose boxes reach into the band from `y0` to `y1` below the layout's top.
     #[must_use]
-    pub fn rows_within(&self, y0: f32, y1: f32) -> std::ops::Range<usize> {
+    pub fn rows_within(&self, y0: f32, y1: f32) -> core::ops::Range<usize> {
         let first = self.lines.partition_point(|l| l.top + l.height < y0);
         first..self.lines.partition_point(|l| l.top <= y1).max(first)
     }
@@ -2063,21 +2056,21 @@ mod wrap_tests {
         let t = std::time::Instant::now();
         for &w in &widths {
             for sh in &shaped {
-                std::hint::black_box(Layout::wrap(&mut fonts, sh, w));
+                core::hint::black_box(Layout::wrap(&mut fonts, sh, w));
             }
         }
         let first = per_width(t);
         let t = std::time::Instant::now();
         for &w in &widths {
             for sh in &shaped {
-                std::hint::black_box(Layout::wrap(&mut fonts, sh, w));
+                core::hint::black_box(Layout::wrap(&mut fonts, sh, w));
             }
         }
         let again = per_width(t);
         let t = std::time::Instant::now();
         for &w in &widths {
             for _ in 0..n {
-                std::hint::black_box(Layout::typeset(&mut fonts, PROSE, &BOLD, &[], &[], STYLE, 0.0, w));
+                core::hint::black_box(Layout::typeset(&mut fonts, PROSE, &BOLD, &[], &[], STYLE, 0.0, w));
             }
         }
         let typeset = per_width(t);
@@ -2109,7 +2102,7 @@ pub struct AtlasGlyph {
 #[derive(Default)]
 struct Quick(u64);
 
-impl std::hash::Hasher for Quick {
+impl core::hash::Hasher for Quick {
     fn finish(&self) -> u64 {
         // The multiply leaves its best bits at the top; the table picks a slot by the bottom ones.
         self.0 ^ (self.0 >> 32)
@@ -2137,7 +2130,7 @@ impl std::hash::Hasher for Quick {
 pub struct GlyphCache {
     pub size: u32,
     packer: Packer,
-    map: HashMap<(FontId, u16, u32, u32), Option<AtlasGlyph>, std::hash::BuildHasherDefault<Quick>>,
+    map: HashMap<(FontId, u16, u32, u32), Option<AtlasGlyph>, core::hash::BuildHasherDefault<Quick>>,
     /// A glyph found no room since the last [`GlyphCache::clear`]: it was left out, not remembered as missing.
     full: bool,
     /// Lookups found in the map and rasterised anew, since launch (F3's overlay, src/app/stats.rs, reads their rate).

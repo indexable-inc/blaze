@@ -14,7 +14,7 @@ resolver = "2"
 [workspace.metadata.blaze]
 experimental = ["sandboxed-tests"]
 
-# hir-ty-codegen's build script checks the pinned LLVM `nix develop` names (its `llvm` feature).
+# hir-ty-codegen's build script checks the pinned LLVM pins/llvm.json names (its `llvm` feature).
 [workspace.metadata.blaze.sandbox]
 build-script-env = ["LLVM_SYS_231_PREFIX"]
 
@@ -198,7 +198,6 @@ explicit_outlives_requirements = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(bootstrap)',
-    "cfg(no_async_drops)",
 ] }
 unused_extern_crates = "warn"
 unused_lifetimes = "warn"

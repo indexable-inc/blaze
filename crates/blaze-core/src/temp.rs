@@ -118,7 +118,7 @@ impl AsRef<std::ffi::OsStr> for TempDir {
 
 /// The guard reads as the directory's path (`&*dir`, `dir.display()`), so it is passed where a
 /// `&Path` is wanted and lives to the end of what made it.
-impl std::ops::Deref for TempDir {
+impl core::ops::Deref for TempDir {
     type Target = Path;
 
     fn deref(&self) -> &Path {

@@ -1208,9 +1208,15 @@ enum OutOp<'f> {
 /// system's "file too large".
 fn put(send: &mut AVec<'_, u8>, wire: WireLimits, answer: &Answer<'_>) {
     send.clear();
-    if let Err(WireError::Frame { .. }) = write_answer(answer, send, wire) {
-        send.clear();
-        // Two bytes of body: always within any frame cap of at least that.
-        let _ = write_answer(&Answer::Error(SysError::TooLarge), send, wire);
+    match write_answer(answer, send, wire) {
+        Ok(()) => {}
+        Err(WireError::Frame { .. }) => {
+            send.clear();
+            // Two bytes of body: an empty frame instead would read as a broken protocol.
+            write_answer(&Answer::Error(SysError::TooLarge), send, wire)
+                .expect("invariant put_error_fits: a two-byte error answer is within every frame cap");
+        }
+        // `write_answer` refuses only by the frame cap; any other refusal is a bug of the writer.
+        Err(other) => panic!("invariant put_writes_only_frame_errors: write_answer refused with {other:?}"),
     }
 }

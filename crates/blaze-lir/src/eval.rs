@@ -25,7 +25,7 @@
 //! with one. Fuel bounds every run.
 
 use alloc::vec::Vec;
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 
 pub use crate::arith::Trap;
 use crate::{

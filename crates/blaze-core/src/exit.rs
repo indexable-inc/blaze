@@ -9,7 +9,7 @@
 //!
 //! The numbers are observed by scripts and tests: a code, once given, keeps its number.
 
-use std::fmt;
+use core::fmt;
 
 /// Makes [`Exit`] and its tables from one list: `Variant = code, "NAME", "meaning";`.
 macro_rules! exits {

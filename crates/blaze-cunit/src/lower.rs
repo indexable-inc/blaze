@@ -37,7 +37,7 @@
 
 use core::fmt;
 
-use blaze_code::a64::{ADD64, ADRP, LDR64, read32, write32};
+use blaze_code::a64::{ADD64, ADRP, BR_X16, LDR64, read32, write32};
 use blaze_code::datum::{Datum, DatumError, OWN_DATUM, Place, SealedDatum};
 use blaze_code::record::{CodeRecord, LEAST_CODE_ALIGN, MOST_PART_ALIGN, RecordError, Sealed, Site, SiteKind, Space, Symbol, Target, Word};
 use blaze_own::Alloc;
@@ -45,8 +45,6 @@ use blaze_own::Alloc;
 use crate::key::{UnitKey, global_symbol, local_symbol};
 use crate::split::{Atom, AtomKind, AtomName, Ref, RefKind, RefTo, Shown, Split};
 
-/// `br x16`.
-const BR_X16: u32 = 0xD61F_0200;
 /// `adrp x16, 0`.
 const ADRP_X16: u32 = 0x9000_0010;
 /// `ldr x16, [x16]`.

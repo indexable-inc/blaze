@@ -84,7 +84,7 @@ fn history(tag: Tag, root: &Frame) -> Result<Walk, String> {
     let first = w.command(
         &puts,
         |store| {
-            store.put(look_alike(), Namespace::LOCAL, tag, &targets_as_keys()).map_err(|why| format!("the look-alike's put: {why:?}"))?;
+            store.put(look_alike(), Namespace::LOCAL, tag, &targets_as_keys()).map_err(|why| super::oracle_text("the look-alike's put", why))?;
             let own = store.index(&[key(OWNER)]).map_err(|why| format!("the owner's index: {why}"))?;
             store.root_through("answer", &[own, look_alike()], ROOT_LIFE_NS).map_err(|why| format!("the root: {why}"))?;
             Ok(())
@@ -178,7 +178,7 @@ fn every_reserved_tag_round_trips_through_the_store() {
         &[],
         |store| {
             for &(n, tag) in &tagged {
-                store.put(key(n), Namespace::LOCAL, tag.tag(), &value(n)).map_err(|why| format!("the put of {}: {why:?}", tag.name()))?;
+                store.put(key(n), Namespace::LOCAL, tag.tag(), &value(n)).map_err(|why| super::oracle_text(&format!("the put of {}", tag.name()), why))?;
             }
             Ok(())
         },

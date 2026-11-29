@@ -21,22 +21,31 @@
 //! object kind, so a signature over one kind of object is never valid for another. A statement
 //! is signed over [`Statement::body`] as it is: its magic `BLRT` and format are its domain, and
 //! no domain here starts with `B`, so no message of one kind is a message of the other.
+//!
+//! Verify once (decision 18) is counted in a [`Ledger`]: one client's value, handed to every
+//! check as its last parameter (or held by the verifier a trait calls, [`Bound`]), never a
+//! thread's or the process's.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::{collections::BTreeMap, fmt};
+use core::{
+    cell::{Cell, RefCell},
+    fmt,
+};
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
 pub use blaze_keyed::kind::Tier;
 use blaze_keyed::store::{Refused, SegmentRef, StoreError, Verifier, WireError};
 pub use blaze_keyed::store::Statement;
+use blaze_hex::Hex;
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Vec};
 #[cfg(feature = "sign")]
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
 use crate::{
-    name::Toolchain,
+    name::{BadName, ObjectName, Toolchain},
     wire::{Bounded, hex, key_at, sig_at, u32_at, u64_at},
 };
 #[cfg(feature = "sign")]
@@ -48,13 +57,13 @@ pub struct PublicKey(pub [u8; 32]);
 
 impl PublicKey {
     pub fn from_hex(text: &str) -> Option<PublicKey> {
-        blaze_format::hex::decode::<32>(text.trim()).map(PublicKey)
+        blaze_hex::decode_array::<32>(text.trim().as_bytes()).ok().map(PublicKey)
     }
 }
 
 impl fmt::Display for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&blaze_format::hex::encode(&self.0))
+        write!(f, "{}", Hex(&self.0))
     }
 }
 
@@ -101,9 +110,11 @@ impl Signer {
         Signer { pair, public }
     }
 
-    /// The signer of a seed in hex (64 digits). The error never holds the text.
-    pub fn from_hex(what: &str, text: &str) -> Result<Signer, String> {
-        let seed = blaze_format::hex::decode::<32>(text.trim()).ok_or_else(|| format!("{what} is not 64 hex digits (an Ed25519 seed); its value is not shown"))?;
+    /// The signer of a seed in hex (64 digits), `what` naming where it came from. The error
+    /// never holds the text.
+    pub fn from_hex(what: &'static str, text: &str) -> Result<Signer, BadSeed> {
+        // Not the `DecodeError`: it names a byte of the seed.
+        let seed = blaze_hex::decode_array::<32>(text.trim().as_bytes()).map_err(|_| BadSeed { what })?;
         Ok(Signer::from_seed(&seed))
     }
 
@@ -112,9 +123,9 @@ impl Signer {
     }
 
     /// Its signature over `domain || 0x00 || body`, the form every object of this crate but a
-    /// statement is signed in.
-    pub fn sign(&self, domain: &str, body: &[u8]) -> [u8; 64] {
-        let mut message = Vec::with_capacity(domain.len() + 1 + body.len());
+    /// statement is signed in; the message is put together in `alloc` (`ring` signs one slice).
+    pub fn sign(&self, domain: &str, body: &[u8], alloc: Alloc<'_>) -> [u8; 64] {
+        let mut message = Vec::with_capacity_in(domain.len() + 1 + body.len(), alloc);
         message.extend_from_slice(domain.as_bytes());
         message.push(0);
         message.extend_from_slice(body);
@@ -129,10 +140,27 @@ impl Signer {
     }
 }
 
+/// A seed that is not 64 hex digits: where it came from, never its text.
+#[cfg(feature = "sign")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BadSeed {
+    pub what: &'static str,
+}
+
+#[cfg(feature = "sign")]
+impl fmt::Display for BadSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} is not 64 hex digits (an Ed25519 seed); its value is not shown", self.what)
+    }
+}
+
+#[cfg(feature = "sign")]
+impl core::error::Error for BadSeed {}
+
 /// Whether `statement`'s signature holds over its body under the key it names, by
-/// blaze-ed25519: `Err` carries its reason. Counted once.
-fn statement_holds(statement: &Statement) -> Result<(), blaze_ed25519::Refused> {
-    note(Check::Signature, statement.signature[..32].try_into().expect("32 bytes"));
+/// blaze-ed25519: `Err` carries its reason. Counted once, in `ledger`.
+fn statement_holds(statement: &Statement, ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
+    ledger.note(Check::Signature, statement.signature[..32].try_into().expect("32 bytes"));
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -140,9 +168,9 @@ fn statement_holds(statement: &Statement) -> Result<(), blaze_ed25519::Refused> 
 }
 
 /// Whether `signature` is `key`'s over `domain || 0x00 || body`, by blaze-ed25519 (its parts
-/// hashed in turn, nothing copied): `Err` carries its reason. Counted once.
-pub(crate) fn verify_sig(key: &PublicKey, domain: &str, body: &[u8], signature: &[u8; 64]) -> Result<(), blaze_ed25519::Refused> {
-    note(Check::Signature, signature[..32].try_into().expect("32 bytes"));
+/// hashed in turn, nothing copied): `Err` carries its reason. Counted once, in `ledger`.
+pub(crate) fn verify_sig(key: &PublicKey, domain: &str, body: &[u8], signature: &[u8; 64], ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
+    ledger.note(Check::Signature, signature[..32].try_into().expect("32 bytes"));
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -151,9 +179,9 @@ pub(crate) fn verify_sig(key: &PublicKey, domain: &str, body: &[u8], signature: 
 
 /// Whether `signature` is `key`'s over `domain || 0x00 || bound || body`: a signature bound to
 /// what `bound` names (a published set's id, published/set.rs), so it stands for that alone.
-/// Counted once, as [`verify_sig`].
-pub(crate) fn verify_bound(key: &PublicKey, domain: &str, bound: &[u8], body: &[u8], signature: &[u8; 64]) -> Result<(), blaze_ed25519::Refused> {
-    note(Check::Signature, signature[..32].try_into().expect("32 bytes"));
+/// Counted once, in `ledger`, as [`verify_sig`].
+pub(crate) fn verify_bound(key: &PublicKey, domain: &str, bound: &[u8], body: &[u8], signature: &[u8; 64], ledger: &Ledger<'_>) -> Result<(), blaze_ed25519::Refused> {
+    ledger.note(Check::Signature, signature[..32].try_into().expect("32 bytes"));
     if crate::planted(crate::Plant::SkipSignature) {
         return Ok(());
     }
@@ -167,9 +195,9 @@ pub enum Check {
     Digest,
 }
 
-/// The checks made on this thread since [`reset_checks`] (decision 18: verify once, by
-/// construction). `twice` counts a check of one object (a signature, by its first 32 bytes; a
-/// digest, by its value) made again: the simulation's oracle requires zero.
+/// The checks a [`Ledger`] counted since it was made or [`Ledger::reset`] (decision 18: verify
+/// once, by construction). `twice` counts a check of one object (a signature, by its first 32
+/// bytes; a digest, by its value) made again: the simulation's oracle requires zero.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Checks {
     pub signatures: u64,
@@ -177,55 +205,48 @@ pub struct Checks {
     pub twice: u64,
 }
 
-thread_local! {
-    static CHECKS: std::cell::Cell<Checks> = const { std::cell::Cell::new(Checks { signatures: 0, digests: 0, twice: 0 }) };
-    static CHECKED: std::cell::RefCell<std::collections::BTreeSet<(Check, [u8; 32])>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+/// One client's count of the checks it made, and of which objects it checked: a value the
+/// client is handed, so two clients (two pushers a simulation steps in turn) are each held to
+/// once per object on their own. Observation only: nothing decides on it.
+pub struct Ledger<'a> {
+    checks: Cell<Checks>,
+    checked: RefCell<BTreeSet<(Check, [u8; 32]), Alloc<'a>>>,
 }
 
-/// Counts one check of `what`. The counters are observation only: nothing decides on them.
-pub(crate) fn note(check: Check, what: [u8; 32]) {
-    let again = CHECKED.with_borrow_mut(|it| !it.insert((check, what)));
-    let mut checks = CHECKS.get();
-    match check {
-        Check::Signature => checks.signatures += 1,
-        Check::Digest => checks.digests += 1,
+impl<'a> Ledger<'a> {
+    /// No checks yet; the objects checked are kept in `alloc`.
+    pub fn new(alloc: Alloc<'a>) -> Ledger<'a> {
+        Ledger { checks: Cell::new(Checks::default()), checked: RefCell::new(BTreeSet::new_in(alloc)) }
     }
-    checks.twice += u64::from(again);
-    CHECKS.set(checks);
-}
 
-/// The checks made on this thread since the last reset: one client's, as a test or a command
-/// runs one client a thread.
-pub fn checks() -> Checks {
-    CHECKS.get()
-}
-
-/// Starts the count again: a new client.
-pub fn reset_checks() {
-    CHECKS.set(Checks::default());
-    CHECKED.with_borrow_mut(std::collections::BTreeSet::clear);
-}
-
-/// One client's checks, set aside while another client runs on this thread (two clients
-/// stepped in turn on one thread, as the simulation steps two pushers): each is held to once
-/// per object on its own.
-#[derive(Clone, Default, Debug)]
-pub struct ClientChecks {
-    checks: Checks,
-    checked: std::collections::BTreeSet<(Check, [u8; 32])>,
-}
-
-impl ClientChecks {
+    /// The checks counted since it was made or reset.
     pub fn checks(&self) -> Checks {
-        self.checks
+        self.checks.get()
+    }
+
+    /// Starts the count again, as for a new client.
+    pub fn reset(&self) {
+        self.checks.set(Checks::default());
+        self.checked.borrow_mut().clear();
+    }
+
+    /// Counts one check of `what`.
+    pub(crate) fn note(&self, check: Check, what: [u8; 32]) {
+        let again = !self.checked.borrow_mut().insert((check, what));
+        let mut checks = self.checks.get();
+        match check {
+            Check::Signature => checks.signatures += 1,
+            Check::Digest => checks.digests += 1,
+        }
+        checks.twice += u64::from(again);
+        self.checks.set(checks);
     }
 }
 
-/// Makes `client` this thread's count, and hands back the one it replaces.
-pub fn swap_checks(client: ClientChecks) -> ClientChecks {
-    let checks = CHECKS.replace(client.checks);
-    let checked = CHECKED.replace(client.checked);
-    ClientChecks { checks, checked }
+impl fmt::Debug for Ledger<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ledger").field("checks", &self.checks.get()).field("objects", &self.checked.borrow().len()).finish()
+    }
 }
 
 /// Why an object was refused.
@@ -272,32 +293,55 @@ pub enum Why {
     /// The fast tier for a public namespace: what is shared is the top tier only.
     Tier,
     /// A name part is refused.
-    Name(String),
+    Name(BadName),
 }
 
-/// A refusal: the object, the key (a signer or a record key) it is about, and why.
+/// What a refusal is about beside its object: a signer, a record's key or a segment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum About {
+    Signer(PublicKey),
+    Record([u8; 32]),
+    Segment(ContentId),
+}
+
+impl fmt::Display for About {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            About::Signer(key) => write!(f, "key {key}"),
+            About::Record(key) => write!(f, "key {}", Hex(key)),
+            About::Segment(id) => write!(f, "segment {}", hex(id)),
+        }
+    }
+}
+
+/// A refusal: the object (its name, or what it is), what it is about, and why. Inline: an
+/// object's name is at most [`crate::name::NAME_MOST`] bytes.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Refusal {
-    pub object: String,
-    pub key: Option<String>,
+    pub object: ObjectName,
+    pub key: Option<About>,
     pub why: Why,
 }
 
 impl Refusal {
-    pub(crate) fn new(object: &str, key: Option<String>, why: Why) -> Refusal {
-        Refusal { object: object.to_owned(), key, why }
+    /// `object` is a name [`crate::name`] built (always whole) or words naming the object; a
+    /// longer text is kept cut, the cut shown ([`ObjectName::cut`]).
+    pub(crate) fn new(object: &str, key: Option<About>, why: Why) -> Refusal {
+        Refusal { object: ObjectName::cut(object), key, why }
     }
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} refused", self.object)?;
-        if let Some(key) = &self.key {
-            write!(f, " (key {key})")?;
+        if let Some(about) = &self.key {
+            write!(f, " ({about})")?;
         }
         write!(f, ": {}", self.why)
     }
 }
+
+impl core::error::Error for Refusal {}
 
 impl fmt::Display for Why {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -357,11 +401,11 @@ pub struct KeyEntry {
 /// count u32, zero u32, zero u64), then `count` entries of 56 bytes (key 32, roles u32,
 /// revoked u32, from u64, until u64), then the anchor's key (32) and signature (64).
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct KeyList {
+pub struct KeyList<'a> {
     pub namespace: Namespace,
     pub serial: u64,
     pub issued: u64,
-    pub keys: Bounded<KeyEntry, KEYS_MOST>,
+    pub keys: Bounded<KeyEntry, KEYS_MOST, Alloc<'a>>,
 }
 
 const KEYS_DOMAIN: &str = "blaze-remote key list 1";
@@ -372,10 +416,11 @@ pub const KEYS_MOST: usize = 1024;
 /// The most bytes a key list may be.
 pub const KEY_LIST_MOST: u64 = (KEYS_HEADER + KEYS_MOST * KEY_ENTRY + 96) as u64;
 
-impl KeyList {
+impl<'a> KeyList<'a> {
+    /// Its bytes in `alloc`, signed by `anchor`.
     #[cfg(feature = "sign")]
-    pub fn encode(&self, anchor: &Signer) -> Vec<u8> {
-        let mut out = Vec::with_capacity(KEYS_HEADER + self.keys.len() * KEY_ENTRY + 96);
+    pub fn encode<'o>(&self, anchor: &Signer, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+        let mut out = Vec::with_capacity_in(KEYS_HEADER + self.keys.len() * KEY_ENTRY + 96, alloc);
         out.extend_from_slice(b"BLRK");
         put_u32(&mut out, 1);
         put_u64(&mut out, self.namespace.0);
@@ -392,14 +437,14 @@ impl KeyList {
             put_u64(&mut out, key.until);
         }
         out.extend_from_slice(&anchor.public().0);
-        let signature = anchor.sign(KEYS_DOMAIN, &out);
+        let signature = anchor.sign(KEYS_DOMAIN, &out, alloc);
         out.extend_from_slice(&signature);
         out
     }
 
     /// The list in `bytes`, checked: its form, its namespace, and its signature by one of
-    /// `anchors`.
-    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, anchors: &[PublicKey]) -> Result<KeyList, Refusal> {
+    /// `anchors` (counted in `ledger`); its keys in `alloc`.
+    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, anchors: &[PublicKey], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<KeyList<'a>, Refusal> {
         let refuse = |why| Refusal::new(object, None, why);
         if bytes.len() as u64 > KEY_LIST_MOST {
             return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: KEY_LIST_MOST }));
@@ -414,16 +459,16 @@ impl KeyList {
         let body_len = bytes.len() - 64;
         let anchor = PublicKey(key_at(bytes, body_len - 32));
         if !anchors.contains(&anchor) {
-            return Err(Refusal::new(object, Some(anchor.to_string()), Why::UnknownSigner));
+            return Err(Refusal::new(object, Some(About::Signer(anchor)), Why::UnknownSigner));
         }
-        if let Err(why) = verify_sig(&anchor, KEYS_DOMAIN, &bytes[..body_len], &sig_at(bytes, body_len)) {
-            return Err(Refusal::new(object, Some(anchor.to_string()), Why::Signature(why)));
+        if let Err(why) = verify_sig(&anchor, KEYS_DOMAIN, &bytes[..body_len], &sig_at(bytes, body_len), ledger) {
+            return Err(Refusal::new(object, Some(About::Signer(anchor)), Why::Signature(why)));
         }
         let found = u64_at(bytes, 8);
         if found != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found, wanted: namespace.0 }));
         }
-        let mut keys = Vec::with_capacity(count);
+        let mut keys = Vec::with_capacity_in(count, alloc);
         for i in 0..count {
             let at = KEYS_HEADER + i * KEY_ENTRY;
             let revoked = match u32_at(bytes, at + 36) {
@@ -438,7 +483,7 @@ impl KeyList {
 
     /// Whether `key` may sign an object needing `role` issued at `at`.
     pub fn allows(&self, object: &str, key: &PublicKey, role: Roles, at: u64) -> Result<(), Refusal> {
-        self.entry_allows(key, role, at).map_err(|why| Refusal::new(object, Some(key.to_string()), why))
+        self.entry_allows(key, role, at).map_err(|why| Refusal::new(object, Some(About::Signer(*key)), why))
     }
 
     /// Whether `key` may sign an object needing `role` issued at `at`, and why not.
@@ -460,30 +505,45 @@ impl KeyList {
 /// The tier named `name` (`top` or `fast`), as `blaze cache push` takes it. What is shared
 /// publicly is the top tier only (the owner, 2026-11-13: everything pulled is maximally
 /// optimized; the fast tier is never pushed for dependencies): [`Why::Tier`].
-pub fn tier_named(name: &str) -> Result<Tier, String> {
+pub fn tier_named(name: &str) -> Result<Tier, NotATier> {
     match name {
         "top" => Ok(Tier::Top),
         "fast" => Ok(Tier::Fast),
-        other => Err(format!("tier {other:?} is not `top` or `fast`")),
+        _ => Err(NotATier),
     }
 }
 
-/// The verifier of one namespace's statements, under what a [`Trusted`] holds: what the store
-/// calls before a byte of a fetched segment is read ([`Verifier`]). Made by
-/// [`Trusted::verifier`].
+/// A tier's name that is neither `top` nor `fast`: the caller names the text it was given.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NotATier;
+
+impl fmt::Display for NotATier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a tier is `top` or `fast`")
+    }
+}
+
+impl core::error::Error for NotATier {}
+
+/// The verifier of one namespace's statements, under what a [`Trusted`] holds, counting its
+/// checks in the [`Ledger`] it was handed: what the store calls before a byte of a fetched
+/// segment is read ([`Verifier`]). Made by [`Trusted::verifier`]. `'t` is the borrow of both
+/// (the trusted set's own allocator is shortened to it), `'l` the ledger's allocator: kept apart
+/// because a `Ledger` is invariant in it.
 #[derive(Clone, Copy, Debug)]
-pub struct Bound<'a> {
-    trusted: &'a Trusted,
+pub struct Bound<'t, 'l> {
+    trusted: &'t Trusted<'t>,
+    ledger: &'t Ledger<'l>,
     namespace: Namespace,
 }
 
-impl Bound<'_> {
+impl Bound<'_, '_> {
     pub fn namespace(&self) -> Namespace {
         self.namespace
     }
 }
 
-impl Verifier for Bound<'_> {
+impl Verifier for Bound<'_, '_> {
     /// In order: the namespace is the one bound; the toolchain the one this machine reads; the
     /// segment and its length are `segment`'s; the signer is a builder of the namespace's key
     /// list (not revoked, with the build role) valid when the statement was issued; and the
@@ -512,7 +572,7 @@ impl Verifier for Bound<'_> {
             Err(_) => return Err(Refused::Untrusted { signer }),
         }
         // blaze-keyed's `Refused::Signature` has no field for blaze-ed25519's reason.
-        if statement_holds(statement).is_err() {
+        if statement_holds(statement, self.ledger).is_err() {
             return Err(Refused::Signature { signer });
         }
         Ok(())
@@ -521,21 +581,24 @@ impl Verifier for Bound<'_> {
 
 /// What this machine trusts: per namespace, the anchors from settings, the highest key list
 /// serial seen, and the key list verified for this session; and the one toolchain it reads.
+/// Its tables are in the allocator it was made with.
 #[derive(Clone, Debug)]
-pub struct Trusted {
+pub struct Trusted<'a> {
     pub toolchain: Toolchain,
-    anchors: BTreeMap<u64, Vec<PublicKey>>,
-    seen: BTreeMap<u64, u64>,
-    lists: BTreeMap<u64, KeyList>,
+    alloc: Alloc<'a>,
+    anchors: BTreeMap<u64, Vec<PublicKey, Alloc<'a>>, Alloc<'a>>,
+    seen: BTreeMap<u64, u64, Alloc<'a>>,
+    lists: BTreeMap<u64, KeyList<'a>, Alloc<'a>>,
 }
 
-impl Trusted {
-    pub fn new(toolchain: Toolchain) -> Trusted {
-        Trusted { toolchain, anchors: BTreeMap::new(), seen: BTreeMap::new(), lists: BTreeMap::new() }
+impl<'a> Trusted<'a> {
+    pub fn new(toolchain: Toolchain, alloc: Alloc<'a>) -> Trusted<'a> {
+        Trusted { toolchain, alloc, anchors: BTreeMap::new_in(alloc), seen: BTreeMap::new_in(alloc), lists: BTreeMap::new_in(alloc) }
     }
 
-    pub fn anchor(&mut self, namespace: Namespace, keys: Vec<PublicKey>) {
-        self.anchors.insert(namespace.0, keys);
+    /// Trusts `keys` as `namespace`'s anchors, in place of any before.
+    pub fn anchor(&mut self, namespace: Namespace, keys: &[PublicKey]) {
+        self.anchors.insert(namespace.0, Vec::from_slice_in(keys, self.alloc));
     }
 
     pub fn anchors(&self, namespace: Namespace) -> &[PublicKey] {
@@ -552,14 +615,14 @@ impl Trusted {
         self.seen.get(&namespace.0).copied().unwrap_or(0)
     }
 
-    pub fn list(&self, namespace: Namespace) -> Option<&KeyList> {
+    pub fn list(&self, namespace: Namespace) -> Option<&KeyList<'a>> {
         self.lists.get(&namespace.0)
     }
 
     /// Decodes and takes the key list in `bytes` for `namespace`, refusing one older than any
-    /// seen.
-    pub fn take_list(&mut self, object: &str, namespace: Namespace, bytes: &[u8]) -> Result<&KeyList, Refusal> {
-        let list = KeyList::decode(object, bytes, namespace, self.anchors(namespace))?;
+    /// seen; its signature counted in `ledger`.
+    pub fn take_list(&mut self, object: &str, namespace: Namespace, bytes: &[u8], ledger: &Ledger<'_>) -> Result<&KeyList<'a>, Refusal> {
+        let list = KeyList::decode(object, bytes, namespace, self.anchors(namespace), self.alloc, ledger)?;
         let seen = self.seen(namespace);
         if list.serial < seen {
             return Err(Refusal::new(object, None, Why::StaleKeyList { serial: list.serial, seen }));
@@ -570,16 +633,17 @@ impl Trusted {
     }
 
     /// The verifier of `namespace`'s statements under what this holds now (its key list for
-    /// `namespace`, taken before).
-    pub fn verifier(&self, namespace: Namespace) -> Bound<'_> {
-        Bound { trusted: self, namespace }
+    /// `namespace`, taken before), counting in `ledger`.
+    pub fn verifier<'t, 'l>(&'t self, namespace: Namespace, ledger: &'t Ledger<'l>) -> Bound<'t, 'l> {
+        Bound { trusted: self, ledger, namespace }
     }
 
     /// The statement in `bytes` (the object `object`) for `segment` in `namespace`: decoded by
-    /// the one layout ([`Statement::decode`]) and checked by `namespace`'s verifier.
-    pub fn statement(&self, object: &str, namespace: Namespace, segment: &SegmentRef, bytes: &[u8]) -> Result<Statement, Refusal> {
+    /// the one layout ([`Statement::decode`]) and checked by `namespace`'s verifier, counted in
+    /// `ledger`.
+    pub fn statement(&self, object: &str, namespace: Namespace, segment: &SegmentRef, bytes: &[u8], ledger: &Ledger<'_>) -> Result<Statement, Refusal> {
         let statement = Statement::decode(bytes).map_err(|why| Refusal::new(object, None, Why::Wire(why)))?;
-        self.verifier(namespace).verify(&statement, segment).map_err(|why| Refusal::new(object, Some(PublicKey(statement.signer).to_string()), Why::Statement(why)))?;
+        self.verifier(namespace, ledger).verify(&statement, segment).map_err(|why| Refusal::new(object, Some(About::Signer(PublicKey(statement.signer))), Why::Statement(why)))?;
         Ok(statement)
     }
 }

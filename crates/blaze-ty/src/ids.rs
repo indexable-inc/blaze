@@ -1,5 +1,5 @@
 //! The handles: each is 4 bytes, `Copy`, and means something only in the arena that made it
-//! (a record holds the portable form, `crate::portable`, never these).
+//! (a record holds blaze-typeck's portable form, `blaze_typeck::portable`, never these).
 //!
 //! A [`Node`] is any handle with its class in its two low bits: a type (or predicate), a
 //! region, a const, or a list. A generic argument ([`Arg`]) is a node of the first three

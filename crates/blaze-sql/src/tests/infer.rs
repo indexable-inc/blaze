@@ -3,7 +3,7 @@
 
 extern crate std;
 
-use alloc::alloc::Global;
+use blaze_own::testing::TestHeap;
 use core::any::TypeId;
 use std::format;
 use std::string::String;
@@ -76,20 +76,20 @@ fn col(name: &'static str, ty: Ty<'static>) -> ResultCol<'static> {
     ResultCol { name, ty }
 }
 
-fn describe(text: &'static str) -> Description<'static, Global> {
-    let statement = parse(text, Global).unwrap_or_else(|error| panic!("{text}: {error}"));
-    infer(&SCHEMA, &statement, Global).unwrap_or_else(|error| panic!("{text}: {error}"))
+fn describe(text: &'static str) -> Description<'static, TestHeap> {
+    let statement = parse(text, TestHeap).unwrap_or_else(|error| panic!("{text}: {error}"));
+    infer(&SCHEMA, &statement, TestHeap).unwrap_or_else(|error| panic!("{text}: {error}"))
 }
 
 fn refuse(text: &'static str) -> TypeError<'static> {
-    let statement = parse(text, Global).unwrap_or_else(|error| panic!("{text}: {error}"));
-    match infer(&SCHEMA, &statement, Global) {
+    let statement = parse(text, TestHeap).unwrap_or_else(|error| panic!("{text}: {error}"));
+    match infer(&SCHEMA, &statement, TestHeap) {
         Ok(description) => panic!("{text} typed, as {description:?}"),
         Err(error) => error,
     }
 }
 
-fn rows<'d>(description: &'d Description<'static, Global>) -> &'d [ResultCol<'static>] {
+fn rows<'d>(description: &'d Description<'static, TestHeap>) -> &'d [ResultCol<'static>] {
     match &description.returns {
         Returns::Rows(columns) => columns,
         Returns::Count => panic!("returns a count, not rows"),
@@ -884,8 +884,8 @@ fn the_oracle_catches_a_left_join_that_keeps_non_null() {
     use crate::infer::{Plant, infer_planted};
     let column = &ORDERS_COLUMNS[2];
     let text = left_join_text(column);
-    let statement = parse(text, Global).unwrap();
-    let planted = infer_planted(&SCHEMA, &statement, Plant::LeftJoinKeepsNonNull, Global).unwrap();
+    let statement = parse(text, TestHeap).unwrap();
+    let planted = infer_planted(&SCHEMA, &statement, Plant::LeftJoinKeepsNonNull, TestHeap).unwrap();
     assert!(!left_join_holds(rows(&planted), column));
     // The plant changes exactly the right side's nullability.
     assert_eq!(
@@ -903,8 +903,8 @@ fn rendered(
     lens: &[u32],
 ) -> Result<(String, Vec<Slot>), RenderError> {
     let checked =
-        crate::check(&SCHEMA, text, Global).unwrap_or_else(|error| panic!("{text}: {error}"));
-    let out = render(&checked, backend, lens, Global)?;
+        crate::check(&SCHEMA, text, TestHeap).unwrap_or_else(|error| panic!("{text}: {error}"));
+    let out = render(&checked, backend, lens, TestHeap)?;
     Ok((String::from_utf8(out.text.as_slice().to_vec()).unwrap(), out.slots.as_slice().to_vec()))
 }
 
@@ -1086,13 +1086,13 @@ fn order_by_and_offset_mean_one_thing_on_both_engines() {
     );
     // An `offset` without `limit` does not parse; one built by hand has no text.
     let mut checked =
-        crate::check(&SCHEMA, "select name from person limit 1 offset 2", Global).unwrap();
+        crate::check(&SCHEMA, "select name from person limit 1 offset 2", TestHeap).unwrap();
     let crate::ast::Statement::Select(select) = &mut checked.statement else {
         panic!("a select parsed as another statement");
     };
     select.limit = None;
     for backend in [Backend::Sqlite, Backend::Postgres] {
-        let error = render(&checked, backend, &[], Global).unwrap_err();
+        let error = render(&checked, backend, &[], TestHeap).unwrap_err();
         assert!(matches!(error, RenderError::OffsetWithoutLimit { .. }), "{error}");
     }
 }
@@ -1153,8 +1153,8 @@ fn numbered_in_order_for_any_lists(tape: &Tape) {
     let a = tape.int_in(0..=5u32, "a");
     let b = tape.int_in(0..=5u32, "b");
     let backend = *tape.one_of(&[Backend::Sqlite, Backend::Postgres], "backend");
-    let checked = crate::check(&SCHEMA, PLACEHOLDERS, Global).unwrap();
-    let out = render(&checked, backend, &[a, b], Global).unwrap();
+    let checked = crate::check(&SCHEMA, PLACEHOLDERS, TestHeap).unwrap();
+    let out = render(&checked, backend, &[a, b], TestHeap).unwrap();
     assert!(
         numbered_in_order(&out.text, &out.slots, backend),
         "{:?}",
@@ -1174,8 +1174,8 @@ fn numbered_in_order_for_any_lists(tape: &Tape) {
 
 #[test]
 fn the_oracle_catches_a_skipped_placeholder() {
-    let checked = crate::check(&SCHEMA, PLACEHOLDERS, Global).unwrap();
-    let out = render(&checked, Backend::Sqlite, &[1, 1], Global).unwrap();
+    let checked = crate::check(&SCHEMA, PLACEHOLDERS, TestHeap).unwrap();
+    let out = render(&checked, Backend::Sqlite, &[1, 1], TestHeap).unwrap();
     assert!(numbered_in_order(&out.text, &out.slots, Backend::Sqlite));
     // `?2` written as `?3`: a number skipped.
     let text = String::from_utf8(out.text.as_slice().to_vec()).unwrap().replacen("?2", "?3", 1);
@@ -1246,14 +1246,14 @@ fn inferring_and_rendering_at_the_bound_use_at_most_the_stack_bound() {
                 }
             };
             for (name, text) in statements_at_the_bound() {
-                let (checked, bytes) = stack::used(|| crate::check(&SCHEMA, &text, Global));
+                let (checked, bytes) = stack::used(|| crate::check(&SCHEMA, &text, TestHeap));
                 record(name, "check", bytes);
                 let checked =
                     checked.map_err(|error| format!("{name}: `{text}` did not check: {error}"))?;
                 for (backend, phase) in
                     [(Backend::Sqlite, "render-sqlite"), (Backend::Postgres, "render-postgres")]
                 {
-                    let (out, bytes) = stack::used(|| render(&checked, backend, &[], Global));
+                    let (out, bytes) = stack::used(|| render(&checked, backend, &[], TestHeap));
                     record(name, phase, bytes);
                     out.map_err(|error| {
                         format!("{name}: `{text}` did not render for {backend:?}: {error}")

@@ -9,15 +9,13 @@
 //! per-rule environment, bound left to right as [`crate::program::check_modes`] proved they can
 //! be.
 
-use std::alloc::Global;
-use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::fmt;
-use std::hash::Hash;
-use std::ops::Range;
-use std::rc::Rc;
-use std::sync::Arc;
+use alloc::alloc::Global;
+use alloc::{borrow::Cow, borrow::ToOwned, boxed::Box, collections::BTreeMap, format, rc::Rc, sync::Arc};
+use alloc::{string::String, string::ToString, vec, vec::Vec};
+use core::cell::{Cell, RefCell};
+use core::fmt;
+use core::hash::Hash;
+use core::ops::Range;
 
 use blaze_hash::{HashMap, HashSet};
 
@@ -402,7 +400,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     let args = args(&mut names, &count.inner.args, true);
                     let index = self.index_of(relation, &args);
                     let mut result =
-                        crate::eval::args(&mut names, std::slice::from_ref(&count.result), true);
+                        crate::eval::args(&mut names, core::slice::from_ref(&count.result), true);
                     let result = result.pop().ok_or_else(|| {
                         Error::Internal { what: "count without a result".to_owned() }
                     })?;
@@ -594,7 +592,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     }
                 }
                 let value = [Value::Int(count)];
-                if let Some(set) = unify(std::slice::from_ref(result), &value, env) {
+                if let Some(set) = unify(core::slice::from_ref(result), &value, env) {
                     self.solve(body, at + 1, windows, env, emit)?;
                     clear(env, &set);
                 }
@@ -915,7 +913,7 @@ fn candidates<'r, N: Clone + Eq + Hash>(
     let index = &relation.indexes[index];
     let key: Option<Vec<Value<N>>> = index.columns.iter().map(|&c| input(&args[c], env)).collect();
     let Some(ids) = key.and_then(|key| index.rows.get(&key)) else {
-        return Box::new(std::iter::empty());
+        return Box::new(core::iter::empty());
     };
     let start = ids.partition_point(|&id| (id as usize) < window.rows.start);
     let rows = &relation.rows;
@@ -994,7 +992,7 @@ pub(crate) fn recase(text: &str, case: &str) -> Option<String> {
                         || (b.is_ascii_uppercase() && after.is_some_and(char::is_ascii_lowercase))
                 });
             if boundary && !word.is_empty() {
-                words.push(std::mem::take(&mut word));
+                words.push(core::mem::take(&mut word));
             }
             word.push(c);
         }

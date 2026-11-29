@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::format;
 
-use blaze_own::{AVec, Alloc, Vec as Own};
+use blaze_own::{AVec, Vec as Own};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -33,21 +33,21 @@ fn fast(slot: SlotId) -> CodeRef {
 }
 
 fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let mut promote = Promote::new(SLOTS, HeatConfig { bound: BOUND }, HOT, Alloc::global()).map_err(harness)?;
+    let mut promote = Promote::new(SLOTS, HeatConfig { bound: BOUND }, HOT, blaze_own::testing::heap().alloc()).map_err(harness)?;
     promote.plant = plant;
-    let mut slots = Slots::new(SLOTS, 64, Alloc::global()).map_err(harness)?;
-    let mut writes: AVec<'_, Write> = Own::new_in(Alloc::global());
+    let mut slots = Slots::new(SLOTS, 64, blaze_own::testing::heap().alloc()).map_err(harness)?;
+    let mut writes: AVec<'_, Write> = Own::new_in(blaze_own::testing::heap().alloc());
     // Every slot runs fast code first, its slot word naming the fast body.
     for at in 0..SLOTS {
         slots.publish(SlotId(at), Tier::Fast, fast(SlotId(at)), &mut writes).map_err(harness)?;
     }
     writes.clear();
-    let mut hot: AVec<'_, SlotId> = Own::new_in(Alloc::global());
+    let mut hot: AVec<'_, SlotId> = Own::new_in(blaze_own::testing::heap().alloc());
     let mut optimizing: Vec<SlotId> = Vec::new();
     let mut made = BTreeSet::new();
     let mut laid: BTreeSet<SlotId> = BTreeSet::new();
     let mut spans: Vec<(u64, u64)> = Vec::new();
-    let mut placements: AVec<'_, Placement> = Own::new_in(Alloc::global());
+    let mut placements: AVec<'_, Placement> = Own::new_in(blaze_own::testing::heap().alloc());
     let steps = tape.range(1..120, "steps");
     let mut step = 0;
     while step < steps || !optimizing.is_empty() || !made.is_empty() {
@@ -145,8 +145,8 @@ fn the_oracle_catches_a_slot_promoted_twice() {
 #[test]
 fn a_hot_callee_follows_its_caller_in_the_hot_region() {
     for callee_first in [true, false] {
-        let mut promote = Promote::new(4, HeatConfig { bound: 1 }, HOT, Alloc::global()).expect("a promotion");
-        let mut hot: AVec<'_, SlotId> = Own::new_in(Alloc::global());
+        let mut promote = Promote::new(4, HeatConfig { bound: 1 }, HOT, blaze_own::testing::heap().alloc()).expect("a promotion");
+        let mut hot: AVec<'_, SlotId> = Own::new_in(blaze_own::testing::heap().alloc());
         let rows = [
             SlotSamples { slot: SlotId(0), samples: 10 },
             SlotSamples { slot: SlotId(1), samples: 50 },
@@ -166,7 +166,7 @@ fn a_hot_callee_follows_its_caller_in_the_hot_region() {
             ready(&mut promote, 2);
             ready(&mut promote, 1);
         }
-        let mut out: AVec<'_, Placement> = Own::new_in(Alloc::global());
+        let mut out: AVec<'_, Placement> = Own::new_in(blaze_own::testing::heap().alloc());
         promote.place(&mut out).expect("placed");
         let order: Vec<u32> = out.iter().map(|it| it.slot.0).collect();
         // Slot 1 (the densest, 50 over 64 bytes) joins its caller 0's cluster (a call of 30 is

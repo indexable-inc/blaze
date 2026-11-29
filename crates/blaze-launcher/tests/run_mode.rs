@@ -30,15 +30,6 @@ use blaze_launch::wire::run::{Declared, Down, Failure, Needed, Symbol, Up};
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Tier};
 
-fn hex32(text: &str) -> [u8; 32] {
-    assert_eq!(text.len(), 64, "`{text}` is not 64 hex digits");
-    let mut out = [0u8; 32];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).expect("hex digits");
-    }
-    out
-}
-
 /// The parent's side: answers each need from the index, numbering slots as symbols first come.
 struct Parent {
     records: BTreeMap<[u8; 32], [u8; 32]>,
@@ -81,6 +72,7 @@ fn hello_world_runs_from_first_calls() {
     let mut parent = Parent { records: BTreeMap::new(), slots: BTreeMap::new(), by_slot: BTreeMap::new(), next_id: 1 };
     for line in index.lines().filter(|line| !line.is_empty()) {
         let (symbol, record) = line.split_once(' ').expect("`<symbol hex> <record hex>`");
+        let hex32 = |text: &str| blaze_hex::decode_array::<32>(text.as_bytes()).unwrap_or_else(|e| panic!("`{text}`: {e}"));
         parent.records.insert(hex32(symbol), hex32(record));
     }
 
@@ -223,7 +215,7 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     let tmp = std::env::temp_dir().join(format!("blaze-launcher-telem-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("tmp dir");
-    let hex_of = |id: &[u8; 32]| -> String { id.iter().map(|b| format!("{b:02x}")).collect() };
+    let hex_of = |id: &[u8; 32]| -> String { blaze_hex::Hex(id).to_string() };
     std::fs::write(tmp.join(hex_of(&work_id)), &work_bytes).expect("write work record");
     std::fs::write(tmp.join(hex_of(&main_id)), &main_bytes).expect("write main record");
 

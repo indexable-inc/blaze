@@ -1,7 +1,7 @@
 //! Rust 2015 anonymous trait method parameters (RFC 1685, e.g. `fxhash 0.2.1`'s
 //! `trait HashWord { fn hash_word(&mut self, Self); }`), verified end-to-end through
 //! `Front2Program`, `LazyProgram`, `Store` heads, `fn_life` + `regions` (lifetime elision),
-//! dyn compatibility, and native execution via `run_with`.
+//! dyn compatibility, and native execution via `run::run`.
 //!
 //! Negative controls (Rule 23):
 //! - Rust 2018, 2021, and 2024 reject anonymous trait method parameters.
@@ -16,7 +16,7 @@ use blaze_ladder::front2::lifetimes::Region;
 use blaze_ladder::front2::program::Front2Program;
 use blaze_ladder::front2::program::lazy::LazyProgram;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 use blaze_ladder::seam::FrontEnd;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
@@ -343,7 +343,7 @@ fn rust_2015_anonymous_trait_params_run_end_to_end() {
         SourceFile { path: "src/main.rs", text: RUST_2015_PROGRAM },
         SourceFile { path: "src/prelude.rs", text: PRELUDE },
     ];
-    let got = run_with(&files, "src/main.rs", None, FrontChoice::New(new), blaze_own::testing::heap().shared())
+    let got = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("Rust 2015 anonymous trait params run failed: {e}"));
     assert_eq!(got, 78, "Rust 2015 anonymous trait params native execution");
 }

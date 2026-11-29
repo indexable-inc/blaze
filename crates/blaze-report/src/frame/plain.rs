@@ -178,10 +178,10 @@ fn json_str(out: &mut AString<'_>, s: &str) {
             '\r' => "\\r",
             '\t' => "\\t",
             c if (c as u32) < 0x20 => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let [high, low] = blaze_hex::byte(c as u8);
                 out.push_str("\\u00");
-                out.push(HEX[(c as usize) >> 4] as char);
-                out.push(HEX[(c as usize) & 15] as char);
+                out.push(char::from(high));
+                out.push(char::from(low));
                 continue;
             }
             c => {

@@ -100,19 +100,24 @@ impl Method {
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec;
+    use blaze_own::{AVec, Alloc};
 
     use super::{METHODS, Method};
 
     /// The pinned bridge's table, as the toolchain this tree builds with ships it.
     const MOD_RS: &str = include_str!("../../../library/proc_macro/src/bridge/mod.rs");
 
+    /// The test's root allocator capability (D102).
+    fn heap() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
     /// The names of `with_api!`'s methods, in order: each `fn name(` inside the macro's body.
-    fn pinned_names() -> Vec<&'static str> {
+    fn pinned_names() -> AVec<'static, &'static str> {
         let start = MOD_RS.find("macro_rules! with_api").expect("the pinned bridge has `with_api!`");
         let body = &MOD_RS[start..];
         let end = body.find("pub(crate) struct Methods").unwrap_or(body.len());
-        let mut names = Vec::new();
+        let mut names = AVec::new_in(heap());
         for line in body[..end].lines() {
             let line = line.trim_start();
             if let Some(rest) = line.strip_prefix("fn ") {
@@ -126,8 +131,9 @@ mod tests {
     #[test]
     fn the_table_is_the_pinned_bridges_in_order() {
         let pinned = pinned_names();
-        let ours: Vec<&str> = METHODS.iter().map(|(_, name)| *name).collect();
-        assert_eq!(ours, pinned);
+        let mut ours: AVec<'static, &str> = AVec::new_in(heap());
+        ours.extend(METHODS.iter().map(|(_, name)| *name));
+        assert_eq!(ours.as_slice(), pinned.as_slice());
     }
 
     #[test]

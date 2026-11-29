@@ -52,6 +52,21 @@ unsafe extern "C" {
     pub fn getloadavg(loadavg: *mut f64, nelem: c_int) -> c_int;
 }
 
+/// `sched_yield`: the CPU given to another runnable thread, if one is waiting; back at once
+/// otherwise. One path for both systems, the item each system's layer already has (rule 30):
+/// on Linux the raw system call (`crate::linux::sched_yield`), on macOS libSystem's through
+/// the cold table (`crate::macos::sched_yield`). Cost: one kernel entry, a few hundred
+/// nanoseconds with nothing else runnable. On failure (Linux: a seccomp filter that refuses
+/// it; macOS: the call said -1) the [`Errno`] is returned and nothing is retried.
+/// replaces libc::sched_yield
+/// replaces std::thread::yield_now (blaze_sys::posix::proc::sched_yield(); the result is the caller's to handle)
+#[cfg(target_os = "linux")]
+pub use crate::linux::sched_yield;
+/// `sched_yield` (macOS): as the Linux item above.
+/// replaces libc::sched_yield
+#[cfg(target_os = "macos")]
+pub use crate::macos::sched_yield;
+
 /// `setpriority(PRIO_PROCESS, 0, nice)`: this process's (on Linux, this thread's) nice value
 /// set. [`Errno::Acces`] for a lower value without privilege.
 #[blaze::noalloc]

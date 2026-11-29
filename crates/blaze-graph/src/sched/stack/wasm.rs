@@ -12,15 +12,10 @@
 //! Nothing here falls back: a module whose host has no `blaze_seed.fiber_*` calls (any host but
 //! the seed's runner, a wasm32 one) is refused at instantiation, naming them.
 
-use std::{
-    alloc::{self, Layout},
-    io,
-    marker::PhantomData,
-    mem::ManuallyDrop,
-    ptr::NonNull,
-};
+use core::{alloc::Layout, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull};
+use std::alloc;
 
-use super::Resumed;
+use super::{Resumed, StackError};
 
 // The seed's fiber calls (blaze-wasi `seed`): the host runs `entry(arg)` on a fiber of its own
 // with `__stack_pointer` at `stack_pointer`; `fiber_resume` answers 0 when the fiber suspended,
@@ -47,23 +42,15 @@ pub struct Stack {
 }
 
 impl Stack {
-    pub fn new(bytes: usize) -> io::Result<Stack> {
-        let layout = Layout::from_size_align(bytes.next_multiple_of(16), 16).map_err(|why| {
-            // alloc: the error of a fiber not made, once
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("a fiber's stack of {bytes} bytes: {why}"),
-            )
-        })?;
+    pub fn new(bytes: usize) -> Result<Stack, StackError> {
+        let layout = Layout::from_size_align(bytes.next_multiple_of(16), 16)
+            .map_err(|why| StackError::Layout { bytes, why })?;
         if layout.size() == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a fiber's stack of 0 bytes"));
+            return Err(StackError::Empty);
         }
         // SAFETY: `layout` has a nonzero size, checked above.
         let at = unsafe { alloc::alloc(layout) };
-        let at = NonNull::new(at).ok_or_else(|| {
-            // alloc: the error of a fiber not made, once
-            io::Error::new(io::ErrorKind::OutOfMemory, format!("a fiber's stack of {bytes} bytes"))
-        })?;
+        let at = NonNull::new(at).ok_or(StackError::OutOfMemory { bytes })?;
         Ok(Stack { at, layout })
     }
 
@@ -138,7 +125,7 @@ impl<I, O> Yielder<I, O> {
 /// The first frame of a fiber's body, which the host calls on the fiber's own stack with its
 /// `Inner` as `arg`.
 unsafe extern "C" fn entry<I, O>(arg: usize) {
-    let inner = std::ptr::with_exposed_provenance_mut::<Inner<I, O>>(arg);
+    let inner = core::ptr::with_exposed_provenance_mut::<Inner<I, O>>(arg);
     let yielder = Yielder { inner, _not_send: PhantomData };
     // SAFETY: as in `Yielder::suspend`; a fresh fiber holds its body and its first input.
     let (body, input) = unsafe {
@@ -182,7 +169,7 @@ impl<I, O> Stackful<I, O> {
             input: None,
             output: None,
         });
-        let arg = std::ptr::from_mut::<Inner<I, O>>(&mut *inner).expose_provenance();
+        let arg = core::ptr::from_mut::<Inner<I, O>>(&mut *inner).expose_provenance();
         // SAFETY: the host only records `entry`, `arg` and `top` here; it calls `entry(arg)`
         // at the first resume, while `inner` (boxed, never moved) is alive.
         inner.handle = unsafe { fiber_new(entry::<I, O>, arg, top) };

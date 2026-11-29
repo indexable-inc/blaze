@@ -60,7 +60,21 @@ use core::fmt;
 use blaze_build_script::OutputsRef;
 /// The root a crate sees (D96): its home is blaze-expand's `seen`, re-exported for the crates
 /// that make environments.
-pub use blaze_expand::seen::{MemberDirError, SeenRoot};
+pub use blaze_expand::seen::{MemberDirError, RepoDirError, SeenRoot};
+
+/// The root a crate of a FETCHED package at `dir` of its record sees (D96 (2), D230): a git
+/// dependency its repository, the package at `dir` (`/repo/<dir>`); a registry dependency
+/// `/package` (its record is its package, `dir` `""`). The one rule a crate's
+/// `env!("CARGO_MANIFEST_DIR")` takes (blaze-world list.rs); its build script's root is the
+/// same lock fact (blaze-proc-macro `script_sandbox::fetched_tree`, given the lock's commit
+/// for a git source), so a script's `DIR` and the crate's `include!` of it agree. A path
+/// package is never fetched (it is placed in the checkout): `/package` is never reached for it.
+pub fn fetched_seen<'d>(source: &blaze_manifest::lock::LockSource<'_>, dir: &'d str) -> Result<SeenRoot<'d>, RepoDirError<'d>> {
+    match source {
+        blaze_manifest::lock::LockSource::Git { .. } => SeenRoot::git(dir),
+        blaze_manifest::lock::LockSource::Registry { .. } | blaze_manifest::lock::LockSource::Path => Ok(SeenRoot::Package),
+    }
+}
 use blaze_own::{AString, AVec, Alloc, BString, Bump};
 use blaze_unit_graph::{PackageMetaVars, UnitGraph, UnitKind};
 
@@ -406,6 +420,7 @@ impl<'a> CrateEnv<'a> {
         unknown.extend(self.unknown.iter().copied());
         let seen = match self.seen {
             SeenRoot::Package => SeenRoot::Package,
+            SeenRoot::Git { dir } => SeenRoot::Git { dir: alloc.alloc_str(dir) },
             SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
@@ -462,6 +477,7 @@ impl<'a> CrateEnv<'a> {
         unknown.extend(self.unknown.iter().copied().filter(|name| *name != "OUT_DIR"));
         let seen = match self.seen {
             SeenRoot::Package => SeenRoot::Package,
+            SeenRoot::Git { dir } => SeenRoot::Git { dir: alloc.alloc_str(dir) },
             SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));

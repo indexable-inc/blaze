@@ -50,7 +50,7 @@ impl App {
 
     /// The windowed overlays the last frame drew, each with its draw (none: no overlay's window is shown).
     pub fn take_floats(&mut self) -> Vec<Float> {
-        std::mem::take(&mut self.floats)
+        core::mem::take(&mut self.floats)
     }
 
     /// The window lost the keyboard (another app or window took it): what floats lightly closes, as NSMenu and NSPopover

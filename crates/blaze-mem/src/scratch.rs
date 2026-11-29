@@ -17,12 +17,14 @@
 //! Cost: two thread-local accesses and a `clear`; an allocation only while a buffer grows past
 //! the most it ever held.
 
-use std::{
+use core::{
     cell::RefCell,
     fmt, mem,
     ops::{Deref, DerefMut},
-    path::PathBuf,
 };
+// The shelves are std's `Vec`, `String` and `PathBuf` on the process heap, per thread: the
+// per-worker slot that replaces them is D171's (see the crate's report), not a local rewrite.
+use std::path::PathBuf;
 
 /// Buffers kept per thread and kind: the nesting depth whose buffers stay warm. A reparse
 /// holds four lexings at once (a node's, and the text around it lexed joined and in parts),

@@ -1,4 +1,4 @@
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 use std::{collections::HashMap, panic::AssertUnwindSafe};
 
 use blaze_ids::rng::SplitMix64;
@@ -61,10 +61,10 @@ fn interning_agrees_with_a_map_model() {
     for seed in 0..3 {
         let mut rng = SplitMix64::new(0x5eed + seed);
         let table = Table::new(shape());
-        let mut model: blaze_hash::Map<Vec<u8>, u32, blaze_hash::FixedState, Global> =
+        let mut model: blaze_hash::Map<Vec<u8>, u32, blaze_hash::FixedState, TestHeap> =
             blaze_hash::Map::new(blaze_hash::MapOpts {
                 hasher: blaze_hash::FixedState,
-                alloc: Global,
+                alloc: TestHeap,
                 capacity: None,
             }); // alloc: a test's model
         let mut next = table.end();
@@ -81,7 +81,7 @@ fn interning_agrees_with_a_map_model() {
             }
         };
         let check = |table: &Table,
-                     model: &mut blaze_hash::Map<Vec<u8>, u32, blaze_hash::FixedState, Global>,
+                     model: &mut blaze_hash::Map<Vec<u8>, u32, blaze_hash::FixedState, TestHeap>,
                      next: &mut u32,
                      bytes: Vec<u8>| {
             // alloc: a test's model

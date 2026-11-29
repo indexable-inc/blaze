@@ -1,7 +1,7 @@
-//! A value's derived [`std::hash::Hash`] fed to a [`Hasher`] through
+//! A value's derived [`core::hash::Hash`] fed to a [`Hasher`] through
 //! [`blaze_hash::Blake3Hasher`], integers at a fixed width: [`Hasher::std`].
 
-use std::hash::Hash;
+use core::hash::Hash;
 
 use blaze_hash::{Blake3, Blake3Hasher};
 

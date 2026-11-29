@@ -16,7 +16,7 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::{
     machine::{FromMachine, MachineOs, SdkId},
-    pins::{self, Answers, PinsError, PinsFile, Pinned, Platform, Row, hex_of},
+    pins::{self, Answers, PinsError, PinsFile, Pinned, Platform, Row},
     sandbox::{GUEST_BIN, HostRoot},
 };
 
@@ -205,10 +205,9 @@ impl<'t, 'a> BaseSet<'t, 'a> {
     /// The set's folder's name on the toolchain shelf: `base-tools-<digest>`, so two sets never
     /// share one and the name says which bytes are in it.
     pub fn folder_name<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
-        let mut hex = [0u8; 64];
         let mut out: AString<'b> = String::new_in(alloc);
         out.push_str("base-tools-");
-        out.push_str(hex_of(&self.digest.0, &mut hex));
+        blaze_hex::encode_append(&self.digest.0, &mut out);
         out
     }
 

@@ -2,13 +2,22 @@
 //! quinn-proto client, for a peer that never speaks HTTP/3) handing each other their datagrams
 //! directly, on one fake clock that moves only when the test moves it. No socket, no thread,
 //! no sleep.
+//!
+//! Third-party boundary: rcgen and rustls read the wall clock (`SystemTime`) and take their
+//! names and DER in std's types; quinn-proto's clock is an `Instant`, and the bare client's
+//! config, buffers and transmits are quinn-proto's std ones. Everything of the tests' own is
+//! in the test heap's `SharedAlloc`.
 
-use std::{
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+use core::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
 };
+// Third-party boundary: rustls checks a certificate against `SystemTime`; quinn-proto counts
+// from an `Instant`.
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use blaze_own::{FixedVec, SharedAlloc, String, Vec, format_in, testing::heap};
 use bytes::BytesMut;
 use quinn_proto::{DatagramEvent, EndpointConfig};
 
@@ -19,50 +28,80 @@ use super::{
 
 mod requests;
 
-const SERVER: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4433);
-const CLIENT: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 50_000);
+/// The test heap: everything of the tests' own is in it.
+pub(super) type Shared = SharedAlloc<'static>;
+
+/// A test's finding, in words.
+pub(super) type Why = String<Shared>;
+
+pub(super) fn alloc() -> Shared {
+    heap().shared()
+}
+
+/// A finding from its words.
+pub(super) fn why(words: fmt::Arguments<'_>) -> Why {
+    format_in!(alloc(), "{words}")
+}
+
+/// A finding from an error.
+pub(super) fn shown(it: impl fmt::Display) -> Why {
+    format_in!(alloc(), "{it}")
+}
+
+const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
 const URL: &str = "https://localhost:4433/explore/v1?x=1";
 /// The most steps of the clock one wait takes before the test fails as stuck.
 const MOST_STEPS: usize = 10_000;
 
 /// A P-256 certificate valid from a minute ago for 13 days (rustls checks it against the wall
 /// clock), and its SHA-256.
-fn identity() -> (Identity, [u8; 32]) {
+pub(super) fn identity() -> (Identity, [u8; 32]) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    // Third-party boundary: rcgen takes its names as std strings.
+    let names = std::vec![std::string::String::from("localhost")];
+    let mut params = rcgen::CertificateParams::new(names).unwrap();
     let epoch = rcgen::date_time_ymd(1970, 1, 1);
     params.not_before = epoch + (now - Duration::from_secs(60));
     params.not_after = epoch + (now + Duration::from_secs(13 * 86_400));
     let cert = params.self_signed(&key).unwrap();
+    // Third-party boundary: an `Identity` is rustls's DER, in std vectors.
     let der = cert.der().to_vec();
     let hash = blaze_sha256::digest(&der);
     (Identity { cert_der: der, key_der: key.serialize_der() }, hash)
 }
 
+/// Trust in the one certificate whose SHA-256 is `pin`.
+pub(super) fn pinned(pin: [u8; 32]) -> Trust {
+    let mut pins = FixedVec::new();
+    assert!(pins.push(pin).is_ok(), "one pin fits");
+    Trust::Pinned(pins)
+}
+
 /// The server's endpoint, and what a client pins to take its certificate.
-fn server(epoch: Instant) -> (Endpoint, [u8; 32]) {
+fn server(epoch: Instant) -> (Endpoint<'static>, [u8; 32]) {
     let (identity, hash) = identity();
     let server = Endpoint::new(
         epoch,
         Some(ServerConfig { identity, transport: Transport::default(), requests: false }),
         None,
+        alloc(),
     )
     .unwrap();
     (server, hash)
 }
 
 /// Either end of the pair: the core, or a bare quinn-proto client that never speaks HTTP/3.
+/// A datagram is a std vector: a [`super::Transmit`]'s and quinn-proto's are.
 trait Peer {
     fn advance(&mut self, now: Duration);
     fn deadline(&mut self) -> Option<Duration>;
-    fn transmit(&mut self) -> Option<Vec<u8>>;
+    fn transmit(&mut self) -> Option<std::vec::Vec<u8>>;
     fn take(&mut self, from: SocketAddr, bytes: &[u8]);
 }
 
-impl Peer for Endpoint {
+impl Peer for Endpoint<'_> {
     fn advance(&mut self, now: Duration) {
         self.advance_clock(now);
     }
@@ -71,7 +110,7 @@ impl Peer for Endpoint {
         self.next_deadline()
     }
 
-    fn transmit(&mut self) -> Option<Vec<u8>> {
+    fn transmit(&mut self) -> Option<std::vec::Vec<u8>> {
         self.next_transmit().map(|it| it.bytes)
     }
 
@@ -93,14 +132,15 @@ struct Mute {
 
 impl Mute {
     fn new(epoch: Instant, pin: [u8; 32]) -> Mute {
-        let client = config::client(&ClientConfig {
-            trust: Trust::Pinned(vec![pin]),
-            transport: Transport::default(),
-        })
+        let client = config::client(
+            &ClientConfig { trust: pinned(pin), transport: Transport::default() },
+            alloc(),
+        )
         .unwrap()
         .quic;
-        let mut endpoint =
-            quinn_proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        // Third-party boundary: quinn-proto takes its config in a std `Arc`.
+        let config = std::sync::Arc::new(EndpointConfig::default());
+        let mut endpoint = quinn_proto::Endpoint::new(config, None, true, None);
         let (handle, conn) = endpoint.connect(epoch, client, SERVER, "localhost").unwrap();
         Mute { epoch, now: Duration::ZERO, endpoint, conn, handle, lost: None }
     }
@@ -128,15 +168,17 @@ impl Peer for Mute {
         self.conn.poll_timeout().map(|it| it.saturating_duration_since(self.epoch))
     }
 
-    fn transmit(&mut self) -> Option<Vec<u8>> {
-        let mut buf = Vec::new();
+    fn transmit(&mut self) -> Option<std::vec::Vec<u8>> {
+        // Third-party boundary: quinn-proto writes a transmit into a std vector.
+        let mut buf = std::vec::Vec::new();
         let transmit = self.conn.poll_transmit(self.epoch + self.now, 1, &mut buf)?;
         buf.truncate(transmit.size);
         Some(buf)
     }
 
     fn take(&mut self, from: SocketAddr, bytes: &[u8]) {
-        let mut buf = Vec::new();
+        // Third-party boundary: quinn-proto writes a response into a std vector.
+        let mut buf = std::vec::Vec::new();
         let at = self.epoch + self.now;
         if let Some(DatagramEvent::ConnectionEvent(_, event)) =
             self.endpoint.handle(at, from, None, None, BytesMut::from(bytes), &mut buf)
@@ -154,14 +196,25 @@ impl Peer for Mute {
 
 /// A server and a client on one fake clock, and the events each said.
 struct Pair<C: Peer> {
-    server: Endpoint,
+    server: Endpoint<'static>,
     client: C,
     now: Duration,
-    server_events: Vec<Event>,
-    client_events: Vec<Event>,
+    server_events: Vec<Event<'static>, Shared>,
+    client_events: Vec<Event<'static>, Shared>,
 }
 
 impl<C: Peer> Pair<C> {
+    /// A pair of `server` and `client` at time zero, no event said yet.
+    fn of(server: Endpoint<'static>, client: C) -> Pair<C> {
+        Pair {
+            server,
+            client,
+            now: Duration::ZERO,
+            server_events: Vec::new_in(alloc()),
+            client_events: Vec::new_in(alloc()),
+        }
+    }
+
     /// Moves datagrams both ways until neither side has one to send.
     fn pump(&mut self) {
         for _ in 0..MOST_STEPS {
@@ -184,7 +237,7 @@ impl<C: Peer> Pair<C> {
     }
 
     fn drain(&mut self) {
-        self.server_events.extend(std::iter::from_fn(|| self.server.next_event()));
+        self.server_events.extend(core::iter::from_fn(|| self.server.next_event()));
     }
 
     fn set(&mut self, now: Duration) {
@@ -209,28 +262,23 @@ impl<C: Peer> Pair<C> {
     }
 }
 
-impl Pair<Endpoint> {
-    fn new() -> Pair<Endpoint> {
+impl Pair<Endpoint<'static>> {
+    fn new() -> Pair<Endpoint<'static>> {
         let epoch = Instant::now();
         let (server, pin) = server(epoch);
         let client = Endpoint::new(
             epoch,
             None,
-            Some(ClientConfig { trust: Trust::Pinned(vec![pin]), transport: Transport::default() }),
+            Some(ClientConfig { trust: pinned(pin), transport: Transport::default() }),
+            alloc(),
         )
         .unwrap();
-        Pair {
-            server,
-            client,
-            now: Duration::ZERO,
-            server_events: Vec::new(),
-            client_events: Vec::new(),
-        }
+        Pair::of(server, client)
     }
 
     fn settle(&mut self) {
         self.pump();
-        self.client_events.extend(std::iter::from_fn(|| self.client.next_event()));
+        self.client_events.extend(core::iter::from_fn(|| self.client.next_event()));
     }
 
     /// A session the server accepted: its ID on each side.
@@ -256,8 +304,8 @@ impl Pair<Endpoint> {
     }
 }
 
-fn data_of(events: &[Event], stream: StreamRef) -> Vec<u8> {
-    let mut out = Vec::new();
+fn data_of(events: &[Event<'_>], stream: StreamRef) -> Vec<u8, Shared> {
+    let mut out = Vec::new_in(alloc());
     for event in events {
         if let Event::StreamData { stream: at, bytes } = event
             && *at == stream
@@ -268,11 +316,11 @@ fn data_of(events: &[Event], stream: StreamRef) -> Vec<u8> {
     out
 }
 
-fn finished(events: &[Event], stream: StreamRef) -> bool {
+fn finished(events: &[Event<'_>], stream: StreamRef) -> bool {
     events.iter().any(|it| matches!(it, Event::StreamFinished { stream: at } if *at == stream))
 }
 
-fn opened(events: &[Event], session: SessionId, direction: Direction) -> Option<StreamRef> {
+fn opened(events: &[Event<'_>], session: SessionId, direction: Direction) -> Option<StreamRef> {
     events.iter().find_map(|it| match it {
         Event::StreamOpened { session: at, stream }
             if *at == session && stream.direction() == direction =>
@@ -305,7 +353,7 @@ fn settings_are_exchanged_and_the_connect_is_accepted() {
 
     // Each side read the other's SETTINGS: the ones wtransport sent, which Chrome takes.
     for (side, conn) in [("server", 0), ("client", 0)] {
-        let endpoint = if side == "server" { &mut pair.server } else { &mut pair.client };
+        let endpoint = if side == "server" { &pair.server } else { &pair.client };
         let settings = endpoint
             .peer_settings(super::ConnId(conn))
             .unwrap_or_else(|| panic!("{side} has no SETTINGS"));
@@ -350,14 +398,14 @@ fn a_bidirectional_stream_is_echoed() {
     let at = opened(&pair.server_events, server, Direction::Bi)
         .unwrap_or_else(|| panic!("{:?}", pair.server_events));
     assert_eq!(at.stream, stream.stream, "one stream, seen from each side");
-    assert_eq!(data_of(&pair.server_events, at), b"ping");
+    assert_eq!(data_of(&pair.server_events, at).as_slice(), b"ping");
     assert!(finished(&pair.server_events, at));
     pair.server.consumed(at, 4);
 
     pair.server.send(at, b"ping").unwrap();
     pair.server.finish(at).unwrap();
     pair.settle();
-    assert_eq!(data_of(&pair.client_events, stream), b"ping");
+    assert_eq!(data_of(&pair.client_events, stream).as_slice(), b"ping");
     assert!(finished(&pair.client_events, stream));
 }
 
@@ -372,7 +420,7 @@ fn a_unidirectional_stream_is_echoed_on_one_the_server_opens() {
     pair.settle();
     let at = opened(&pair.server_events, server, Direction::Uni)
         .unwrap_or_else(|| panic!("{:?}", pair.server_events));
-    assert_eq!(data_of(&pair.server_events, at), b"one way");
+    assert_eq!(data_of(&pair.server_events, at).as_slice(), b"one way");
     assert!(finished(&pair.server_events, at));
     assert!(
         pair.server.send(at, b"x").is_err_and(|it| it.step == Step::Stream),
@@ -386,7 +434,7 @@ fn a_unidirectional_stream_is_echoed_on_one_the_server_opens() {
     pair.settle();
     let seen = opened(&pair.client_events, client, Direction::Uni)
         .unwrap_or_else(|| panic!("{:?}", pair.client_events));
-    assert_eq!(data_of(&pair.client_events, seen), b"one way");
+    assert_eq!(data_of(&pair.client_events, seen).as_slice(), b"one way");
     assert!(finished(&pair.client_events, seen));
 }
 
@@ -419,7 +467,10 @@ fn a_refused_session_ends_with_its_status() {
         _ => None,
     });
     assert_eq!(closed, Some(Closed::Refused { status: 404 }), "{:?}", pair.client_events);
-    assert_eq!(closed.unwrap().to_string(), "the server refused the session with status 404");
+    assert_eq!(
+        format_in!(alloc(), "{}", closed.unwrap()),
+        "the server refused the session with status 404"
+    );
     assert!(pair.server.refuse(session.unwrap(), 404).is_err(), "a session is answered once");
 }
 
@@ -430,16 +481,11 @@ fn a_certificate_not_pinned_fails_the_handshake_naming_the_server() {
     let client = Endpoint::new(
         epoch,
         None,
-        Some(ClientConfig { trust: Trust::Pinned(vec![[7; 32]]), transport: Transport::default() }),
+        Some(ClientConfig { trust: pinned([7; 32]), transport: Transport::default() }),
+        alloc(),
     )
     .unwrap();
-    let mut pair = Pair {
-        server,
-        client,
-        now: Duration::ZERO,
-        server_events: Vec::new(),
-        client_events: Vec::new(),
-    };
+    let mut pair = Pair::of(server, client);
     let session = pair.client.connect(SERVER, URL, &[]).unwrap();
     pair.settle();
     let closed = pair.client_events.iter().find_map(|it| match it {
@@ -450,7 +496,10 @@ fn a_certificate_not_pinned_fails_the_handshake_naming_the_server() {
     });
     let error = closed.unwrap_or_else(|| panic!("{:?}", pair.client_events));
     assert_eq!((error.peer, error.step), (Some(SERVER), Step::Handshake), "{error}");
-    assert!(error.to_string().starts_with("the QUIC handshake with 127.0.0.1:4433: "), "{error}");
+    assert!(
+        format_in!(alloc(), "{error}").starts_with("the QUIC handshake with 127.0.0.1:4433: "),
+        "{error}"
+    );
 }
 
 #[test]
@@ -459,25 +508,23 @@ fn a_closed_session_tells_the_peer_its_code_and_reason() {
     let (server, client) = pair.open();
     pair.server.close(server, 7, "bye").unwrap();
     pair.settle();
-    let closed = |events: &[Event], session: SessionId| {
+    let closed = |events: &[Event<'static>], session: SessionId| {
         events.iter().find_map(|it| match it {
             Event::SessionClosed { session: at, closed } if *at == session => Some(closed.clone()),
             _ => None,
         })
     };
+    let bye = String::from_str_in("bye", alloc());
     assert_eq!(
         closed(&pair.client_events, client),
-        Some(Closed::ByPeer { code: 7, reason: "bye".to_owned() })
+        Some(Closed::ByPeer { code: 7, reason: bye.clone() })
     );
-    assert_eq!(
-        closed(&pair.server_events, server),
-        Some(Closed::Local { code: 7, reason: "bye".to_owned() })
-    );
+    assert_eq!(closed(&pair.server_events, server), Some(Closed::Local { code: 7, reason: bye }));
     assert!(pair.client.open(client, Direction::Bi).is_err(), "a closed session opens no stream");
 
     // Then the connection closes, cleanly, and is forgotten by both.
     pair.run_until(pair.now + Duration::from_secs(5));
-    pair.client_events.extend(std::iter::from_fn(|| pair.client.next_event()));
+    pair.client_events.extend(core::iter::from_fn(|| pair.client.next_event()));
     for (side, events) in [("server", &pair.server_events), ("client", &pair.client_events)] {
         assert!(
             events.iter().any(|it| matches!(it, Event::ConnectionClosed { error: None, .. })),
@@ -491,13 +538,7 @@ fn a_peer_with_no_settings_fails_at_exactly_the_settings_wait() {
     let epoch = Instant::now();
     let (server, pin) = server(epoch);
     let client = Mute::new(epoch, pin);
-    let mut pair = Pair {
-        server,
-        client,
-        now: Duration::ZERO,
-        server_events: Vec::new(),
-        client_events: Vec::new(),
-    };
+    let mut pair = Pair::of(server, client);
     pair.pump();
     assert!(!pair.client.conn.is_handshaking(), "the handshake is done at {:?}", pair.now);
     let connected = pair.now;
@@ -509,8 +550,11 @@ fn a_peer_with_no_settings_fails_at_exactly_the_settings_wait() {
     match &pair.client.lost {
         Some(quinn_proto::ConnectionError::ApplicationClosed(close)) => {
             assert_eq!(close.error_code.into_inner(), frame::code::H3_MISSING_SETTINGS);
-            let reason = String::from_utf8_lossy(&close.reason);
-            assert!(reason.contains("no SETTINGS within 10 s"), "{reason}");
+            let reason = core::str::from_utf8(&close.reason);
+            assert!(
+                reason.is_ok_and(|it| it.contains("no SETTINGS within 10 s")),
+                "{reason:?}"
+            );
         }
         other => panic!("the server did not close for missing SETTINGS: {other:?}"),
     }
@@ -530,7 +574,7 @@ fn a_request_that_is_not_webtransport_is_answered_and_reported() {
     pair.open();
     // A second CONNECT on the same connection, for another protocol, written by hand.
     let conn = super::ConnId(0);
-    let mut head = Vec::new();
+    let mut head = Vec::new_in(alloc());
     super::qpack::encode(
         &[
             (":method", "CONNECT"),
@@ -541,7 +585,7 @@ fn a_request_that_is_not_webtransport_is_answered_and_reported() {
         ],
         &mut head,
     );
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::new_in(alloc());
     frame::put(&mut bytes, frame::HEADERS, &head);
     pair.client.raw_request(conn, &bytes);
     pair.settle();
@@ -554,13 +598,13 @@ fn a_request_that_is_not_webtransport_is_answered_and_reported() {
     assert!(error.why.contains("websocket"), "{error}");
 }
 
-fn acks_of(events: &[Event], stream: StreamRef) -> usize {
+fn acks_of(events: &[Event<'_>], stream: StreamRef) -> usize {
     events.iter().filter(|it| matches!(it, Event::StreamAcked { stream: at } if *at == stream)).count()
 }
 
 /// The server answers a request stream with bytes and its FIN, the packets held at each step:
 /// whether [`Event::StreamAcked`] kept its promise, with `plant` on the server's connection.
-fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), String> {
+fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
     pair.server.plant(server.conn, plant);
@@ -575,41 +619,53 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), String> {
     pair.server_events.clear();
     pair.client_events.clear();
     // More than one packet's worth, so the FIN rides behind data that must come first.
-    let answer: Vec<u8> = (0..5_000u32).map(|it| it as u8).collect();
+    let answer = Vec::from_iter_in((0..5_000u32).map(|it| it as u8), alloc());
     pair.server.send(at, &answer).unwrap();
     pair.server.finish(at).unwrap();
     pair.drain();
     if acks_of(&pair.server_events, at) > 0 {
-        return Err("acknowledged before any byte of it left the server".to_owned());
+        return Err(why(format_args!("acknowledged before any byte of it left the server")));
     }
     // The answer's packets leave the server and reach the client; the client's own packets
     // (its acknowledgements) are held.
-    let mut held = Vec::new();
+    let mut held = Vec::new_in(alloc());
     while let Some(transmit) = pair.server.next_transmit() {
         held.push(transmit.bytes);
     }
-    for bytes in &held {
+    for bytes in held.iter() {
         pair.client.received(SERVER, bytes);
     }
-    pair.client_events.extend(std::iter::from_fn(|| pair.client.next_event()));
+    pair.client_events.extend(core::iter::from_fn(|| pair.client.next_event()));
     if data_of(&pair.client_events, stream) != answer || !finished(&pair.client_events, stream) {
-        return Err(format!("the client did not read the whole answer and its FIN: {:?}", pair.client_events));
+        return Err(why(format_args!(
+            "the client did not read the whole answer and its FIN: {:?}",
+            pair.client_events
+        )));
     }
     pair.drain();
     if acks_of(&pair.server_events, at) > 0 {
-        return Err("acknowledged before the client's acknowledgement reached the server".to_owned());
+        return Err(why(format_args!(
+            "acknowledged before the client's acknowledgement reached the server"
+        )));
     }
     // The client's packets go; the clock runs past its acknowledgement delay.
     let until = pair.now + Duration::from_secs(1);
     pair.run_until(until);
     pair.drain();
     if acks_of(&pair.server_events, at) != 1 {
-        return Err(format!("acknowledged {} times, not once: {:?}", acks_of(&pair.server_events, at), pair.server_events));
+        return Err(why(format_args!(
+            "acknowledged {} times, not once: {:?}",
+            acks_of(&pair.server_events, at),
+            pair.server_events
+        )));
     }
     let sent = pair.server_events.iter().position(|it| matches!(it, Event::StreamSent { stream: s } if *s == at));
     let acked = pair.server_events.iter().position(|it| matches!(it, Event::StreamAcked { stream: s } if *s == at));
     if sent.is_none_or(|sent| acked.is_some_and(|acked| acked < sent)) {
-        return Err(format!("StreamAcked came before StreamSent: {:?}", pair.server_events));
+        return Err(why(format_args!(
+            "StreamAcked came before StreamSent: {:?}",
+            pair.server_events
+        )));
     }
     Ok(())
 }

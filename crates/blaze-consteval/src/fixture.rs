@@ -7,10 +7,8 @@
 //! `Def::Const` path by its item's `fn_sig` output). Layout is blaze-build's, one
 //! [`Layouts`](crate::Layouts) and ground table kept for every evaluation of the world.
 
-use std::string::String;
-use std::vec::Vec as StdVec;
-
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::{CollectIn, format_in, vec_in};
 use blaze_lower::form::{
     ExprId as LExprId, Field as LField, Param, SegKind, Segment, SelfKind, Shape, TypeId, TypeRef, Variant as LVariant,
 };
@@ -28,6 +26,21 @@ use crate::record::{ConstRecord, RecordKey};
 use crate::{ConstError, ConstWorld, FnKind, FnTraitMethod, IntRepr, Intrinsic, LayoutFacts, Layouts, Limits, ReprAttrs, Typed, ValidRange};
 use blaze_build::instance_key;
 use blaze_typeck::PTys;
+
+/// The fixture's owning types, in the test heap (it is test code: `blaze_own::testing`).
+type Vec<T> = blaze_own::Vec<T, Alloc<'static>>;
+type String = blaze_own::String<Alloc<'static>>;
+
+/// The test heap every table of the fixture lives in.
+fn heap() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+/// No where-clauses: the clause list `Fx::func` takes (blaze-typeck's fixture holds std's
+/// `Vec` there, its own crate's form), empty.
+fn no_clauses<T: Default>() -> T {
+    T::default()
+}
 
 struct NoCfg;
 
@@ -73,8 +86,9 @@ fn prim(name: &str) -> Option<PNode> {
 }
 
 fn int_text(s: &str) -> Option<u64> {
-    let s: String = s.trim().chars().filter(|&c| c != '_').collect();
-    let s = s.trim_end_matches("usize");
+    let mut digits = String::new_in(heap());
+    digits.extend(s.trim().chars().filter(|&c| c != '_'));
+    let s = digits.trim_end_matches("usize");
     s.parse().ok()
 }
 
@@ -89,8 +103,8 @@ impl Types for Names<'_> {
             FinishSlice,
             FinishFnPtr { count: usize, has_ret: bool },
         }
-        let mut work = StdVec::new();
-        let mut vals: StdVec<PTy> = StdVec::new();
+        let mut work = Vec::new_in(heap());
+        let mut vals: Vec<PTy> = Vec::new_in(heap());
         work.push(Step::Visit(t));
         while let Some(step) = work.pop() {
             match step {
@@ -236,18 +250,21 @@ struct Body {
 }
 
 /// A body's literals' written texts, owned; lent as [`crate::Lits`].
-#[derive(Default)]
 struct LitTable {
     text: String,
-    exprs: (StdVec<ExprId>, StdVec<Range>),
-    pats: (StdVec<PatId>, StdVec<Range>),
+    exprs: (Vec<ExprId>, Vec<Range>),
+    pats: (Vec<PatId>, Vec<Range>),
 }
 
 impl LitTable {
     /// Every literal of `body` read from `view`, where it was written: the item's text or an
     /// expansion's (`View::text_at`), never at the body's site ranges.
     fn of(view: &View<'_>, body: &TypeckBody<'_>) -> Result<LitTable, Skip> {
-        let mut t = LitTable::default();
+        let mut t = LitTable {
+            text: String::new_in(heap()),
+            exprs: (Vec::new_in(heap()), Vec::new_in(heap())),
+            pats: (Vec::new_in(heap()), Vec::new_in(heap())),
+        };
         let put = |text: &mut String, s: &str| {
             let start = text.len() as u32;
             text.push_str(s);
@@ -282,28 +299,28 @@ impl LitTable {
 struct AdtRow {
     key: ItemKey,
     kind: AdtKind,
-    variants: StdVec<Variant>,
-    fields: StdVec<Field>,
+    variants: Vec<Variant>,
+    fields: Vec<Field>,
 }
 
 /// The test world (see the module).
 pub struct World {
     pub fx: Fx,
     pub limits: Limits,
-    names: StdVec<(String, ItemKey)>,
-    adt_names: StdVec<(String, ItemKey)>,
-    adts: StdVec<AdtRow>,
-    reprs: StdVec<(ItemKey, PNode)>,
-    discs: StdVec<((ItemKey, u32), ItemKey)>,
-    kinds: StdVec<(ItemKey, FnKind)>,
-    texts: StdVec<(ItemKey, String)>,
-    bodies: StdVec<Body>,
-    store: StdVec<ConstRecord<Alloc<'static>>>,
+    names: Vec<(String, ItemKey)>,
+    adt_names: Vec<(String, ItemKey)>,
+    adts: Vec<AdtRow>,
+    reprs: Vec<(ItemKey, PNode)>,
+    discs: Vec<((ItemKey, u32), ItemKey)>,
+    kinds: Vec<(ItemKey, FnKind)>,
+    texts: Vec<(ItemKey, String)>,
+    bodies: Vec<Body>,
+    store: Vec<ConstRecord<Alloc<'static>>>,
     /// Lowered body records attached, not yet checked: key, record bytes, item text.
-    lowered: StdVec<(ItemKey, StdVec<u8>, String)>,
+    lowered: Vec<(ItemKey, Vec<u8>, String)>,
     anon: u32,
     /// ADTs declared with a `Drop` impl ([`World::drop_impl_on`]).
-    drop_impls: StdVec<ItemKey>,
+    drop_impls: Vec<ItemKey>,
     /// The ADT standing for core's `ManuallyDrop` ([`World::manually_drop_is`]).
     manually_drop: Option<ItemKey>,
     /// The fixture's answer for `FnOnce::call_once`.
@@ -312,13 +329,19 @@ pub struct World {
     pub(crate) deref: FnTraitMethod,
     pub(crate) deref_mut: FnTraitMethod,
     /// Trait-method resolution rows for [`ConstWorld::resolve`]: `(trait_fn, self_adt, impl_fn)`.
-    resolves: StdVec<(ItemKey, ItemKey, ItemKey)>,
+    resolves: Vec<(ItemKey, ItemKey, ItemKey)>,
     /// The unit's ground table and layouts, kept between evaluations.
     unit: Option<(PortableTys<'static>, Layouts<Alloc<'static>>, Codes<Alloc<'static>>)>,
     /// The statics declared ([`ConstWorld::is_static`]).
-    statics: StdVec<ItemKey>,
+    statics: Vec<ItemKey>,
     /// The ADTs standing for core's `UnsafeCell` ([`World::unsafe_cell_is`]).
-    cells: StdVec<ItemKey>,
+    cells: Vec<ItemKey>,
+    /// The text of each field and variant name declared by [`World::strukt`] and
+    /// [`World::enum_`]: what [`TypeNames`](blaze_build::type_name::TypeNames) gives.
+    name_texts: Vec<(Name, String)>,
+    /// Whether [`TypeNames::field_name`](blaze_build::type_name::TypeNames::field_name) answers
+    /// (default `true`); `false` stands for a world that holds no field text.
+    pub field_names_known: bool,
 }
 
 /// A const or a static.
@@ -366,26 +389,35 @@ impl World {
         World {
             fx: Fx::new(),
             limits: Limits::DEFAULT,
-            names: StdVec::new(),
-            adt_names: StdVec::new(),
-            adts: StdVec::new(),
-            reprs: StdVec::new(),
-            discs: StdVec::new(),
-            kinds: StdVec::new(),
-            texts: StdVec::new(),
-            bodies: StdVec::new(),
-            store: StdVec::new(),
-            lowered: StdVec::new(),
+            names: Vec::new_in(heap()),
+            adt_names: Vec::new_in(heap()),
+            adts: Vec::new_in(heap()),
+            reprs: Vec::new_in(heap()),
+            discs: Vec::new_in(heap()),
+            kinds: Vec::new_in(heap()),
+            texts: Vec::new_in(heap()),
+            bodies: Vec::new_in(heap()),
+            store: Vec::new_in(heap()),
+            lowered: Vec::new_in(heap()),
             anon: 0,
-            drop_impls: StdVec::new(),
+            drop_impls: Vec::new_in(heap()),
             manually_drop: None,
             fn_once: FnTraitMethod::Absent,
             deref: FnTraitMethod::Absent,
             deref_mut: FnTraitMethod::Absent,
-            resolves: StdVec::new(),
+            resolves: Vec::new_in(heap()),
             unit: None,
-            statics: StdVec::new(),
-            cells: StdVec::new(),
+            statics: Vec::new_in(heap()),
+            cells: Vec::new_in(heap()),
+            name_texts: Vec::new_in(heap()),
+            field_names_known: true,
+        }
+    }
+
+    fn name_text_known(&mut self, text: &str) {
+        let name = Name::of(text);
+        if !self.name_texts.iter().any(|(n, _)| *n == name) {
+            self.name_texts.push((name, String::from_str_in(text, heap())));
         }
     }
 
@@ -431,9 +463,9 @@ impl World {
 
     /// The type written `text` (`u8`, `[i32; 4]`, `&[u8]`, a declared ADT) in the world's table.
     pub fn ty(&mut self, text: &str) -> PTy {
-        let alloc = blaze_own::testing::heap().alloc();
+        let alloc = heap();
         // A written type is lowered in a body: a `let`'s.
-        let probe = std::format!("const T: () = {{ let _x: {text}; }};");
+        let probe = format_in!(alloc, "const T: () = {{ let _x: {text}; }};");
         let lowered = lower_body(&probe, Edition::E2024, &mut NoCfg, &mut blaze_lower::NoModule, alloc).unwrap_or_else(|_| panic!("`{text}`: cfg"));
         let view = lowered.view();
         let mut tys = PortableTys::new_in(alloc);
@@ -456,8 +488,8 @@ impl World {
             Visit(PTy),
             Finish { node: PNode, list_len: usize },
         }
-        let mut work = StdVec::new();
-        let mut vals = StdVec::new();
+        let mut work = Vec::new_in(heap());
+        let mut vals = Vec::new_in(heap());
         work.push(Step::Visit(t));
         while let Some(step) = work.pop() {
             match step {
@@ -532,17 +564,17 @@ impl World {
     }
 
     fn declare(&mut self, name: &str, k: ItemKey) {
-        self.names.push((String::from(name), k));
+        self.names.push((String::from_str_in(name, heap()), k));
     }
 
     /// `const NAME: TY = BODY;`
     pub fn konst(&mut self, name: &str, ty: &str, body: &str) -> ItemKey {
         let t = self.ty(ty);
-        let k = self.fx.func(&std::format!("const {name}"), 0, &[], t, StdVec::new());
+        let k = self.fx.func(&format_in!(heap(), "const {name}"), 0, &[], t, no_clauses());
         self.fx.use_path(name, Def::Const(k));
         self.declare(name, k);
         self.kinds.push((k, FnKind::NotConst));
-        self.texts.push((k, std::format!("const {name}: {ty} = {body};")));
+        self.texts.push((k, format_in!(heap(), "const {name}: {ty} = {body};")));
         k
     }
 
@@ -553,37 +585,37 @@ impl World {
     pub fn generic_konst(&mut self, name: &str, ty: &str, param: (&str, &str), body: &str) -> ItemKey {
         let t = self.ty(ty);
         let pt = self.ty(param.1);
-        let k = self.fx.func(&std::format!("const {name}"), 1, &[], t, StdVec::new());
+        let k = self.fx.func(&format_in!(heap(), "const {name}"), 1, &[], t, no_clauses());
         self.fx.const_param(k, 0, pt);
         self.fx.use_path(param.0, Def::TyParam(0));
         self.fx.use_path(name, Def::Const(k));
         self.declare(name, k);
         self.kinds.push((k, FnKind::NotConst));
-        self.texts.push((k, std::format!("const {name}: {ty} = {body};")));
+        self.texts.push((k, format_in!(heap(), "const {name}: {ty} = {body};")));
         k
     }
 
     /// `static NAME: TY = BODY;`
     pub fn stat(&mut self, name: &str, ty: &str, body: &str) -> ItemKey {
         let t = self.ty(ty);
-        let k = self.fx.func(&std::format!("static {name}"), 0, &[], t, StdVec::new());
+        let k = self.fx.func(&format_in!(heap(), "static {name}"), 0, &[], t, no_clauses());
         self.fx.use_path(name, Def::Static(k, Mutbl::Not));
         self.declare(name, k);
         self.statics.push(k);
         self.kinds.push((k, FnKind::NotConst));
-        self.texts.push((k, std::format!("static {name}: {ty} = {body};")));
+        self.texts.push((k, format_in!(heap(), "static {name}: {ty} = {body};")));
         k
     }
 
     /// `static mut NAME: TY = BODY;`
     pub fn stat_mut(&mut self, name: &str, ty: &str, body: &str) -> ItemKey {
         let t = self.ty(ty);
-        let k = self.fx.func(&std::format!("static mut {name}"), 0, &[], t, StdVec::new());
+        let k = self.fx.func(&format_in!(heap(), "static mut {name}"), 0, &[], t, no_clauses());
         self.fx.use_path(name, Def::Static(k, Mutbl::Mut));
         self.declare(name, k);
         self.statics.push(k);
         self.kinds.push((k, FnKind::NotConst));
-        self.texts.push((k, std::format!("static mut {name}: {ty} = {body};")));
+        self.texts.push((k, format_in!(heap(), "static mut {name}: {ty} = {body};")));
         k
     }
 
@@ -598,14 +630,19 @@ impl World {
     }
 
     fn any_fn(&mut self, name: &str, params: &[(&str, &str)], out: &str, body: &str, kind: FnKind) -> ItemKey {
-        let inputs: StdVec<PTy> = params.iter().map(|&(_, t)| self.ty(t)).collect();
+        let inputs: Vec<PTy> = params.iter().map(|&(_, t)| self.ty(t)).collect_in(heap());
         let o = self.ty(out);
-        let k = self.fx.func(name, 0, &inputs, o, StdVec::new());
+        let k = self.fx.func(name, 0, &inputs, o, no_clauses());
         self.declare(name, k);
         self.kinds.push((k, kind));
-        let ps: StdVec<String> = params.iter().map(|&(n, t)| std::format!("{n}: {t}")).collect();
         let c = if kind == FnKind::Const { "const " } else { "" };
-        self.texts.push((k, std::format!("{c}fn {name}({}) -> {out} {body}", ps.join(", "))));
+        let mut text = format_in!(heap(), "{c}fn {name}(");
+        for (i, &(n, t)) in params.iter().enumerate() {
+            let sep = if i == 0 { "" } else { ", " };
+            blaze_own::format_into!(&mut text, "{sep}{n}: {t}");
+        }
+        blaze_own::format_into!(&mut text, ") -> {out} {body}");
+        self.texts.push((k, text));
         k
     }
 
@@ -628,7 +665,7 @@ impl World {
 
     /// An intrinsic `name` with `own` type parameters (`size_of::<T>()`), its inputs and output.
     pub fn intrinsic(&mut self, name: &str, own: u32, inputs: &[PTy], out: PTy, what: Intrinsic) -> ItemKey {
-        let k = self.fx.func(name, own, inputs, out, StdVec::new());
+        let k = self.fx.func(name, own, inputs, out, no_clauses());
         self.declare(name, k);
         self.kinds.push((k, FnKind::Intrinsic(what)));
         k
@@ -636,7 +673,7 @@ impl World {
 
     /// A `#[rustc_intrinsic]` fn `name` the table does not hold (`FnKind::UnknownIntrinsic`).
     pub fn unknown_intrinsic(&mut self, name: &str, own: u32, inputs: &[PTy], out: PTy) -> ItemKey {
-        let k = self.fx.func(name, own, inputs, out, StdVec::new());
+        let k = self.fx.func(name, own, inputs, out, no_clauses());
         self.declare(name, k);
         self.kinds.push((k, FnKind::UnknownIntrinsic));
         k
@@ -647,7 +684,7 @@ impl World {
     pub fn panic_fn(&mut self, name: &str, arg: &str) -> ItemKey {
         let a = self.ty(arg);
         let never = self.fx.ty(PNode::Never);
-        let k = self.fx.func(name, 0, &[a], never, StdVec::new());
+        let k = self.fx.func(name, 0, &[a], never, no_clauses());
         self.declare(name, k);
         self.kinds.push((k, FnKind::Panic));
         k
@@ -655,16 +692,19 @@ impl World {
 
     /// `struct NAME { fields }`, fields as `(name, type)`.
     pub fn strukt(&mut self, name: &str, fields: &[(&str, &str)]) -> ItemKey {
-        let tys: StdVec<(&str, PTy)> = fields.iter().map(|&(n, t)| (n, self.ty(t))).collect();
+        let tys: Vec<(&str, PTy)> = fields.iter().map(|&(n, t)| (n, self.ty(t))).collect_in(heap());
         self.strukt_typed(name, &tys)
     }
 
     fn strukt_typed(&mut self, name: &str, tys: &[(&str, PTy)]) -> ItemKey {
         let k = self.fx.strukt(name, 0, tys);
-        let fs: StdVec<Field> = tys.iter().map(|&(n, ty)| Field { name: Name::of(n), ty }).collect();
+        for &(n, _) in tys {
+            self.name_text_known(n);
+        }
+        let fs: Vec<Field> = tys.iter().map(|&(n, ty)| Field { name: Name::of(n), ty }).collect_in(heap());
         let v = Variant { key: k, name: Name::of(name), ctor: CtorKind::Braces, fields: List { start: 0, len: fs.len() as u32 } };
-        self.adts.push(AdtRow { key: k, kind: AdtKind::Struct, variants: std::vec![v], fields: fs });
-        self.adt_names.push((String::from(name), k));
+        self.adts.push(AdtRow { key: k, kind: AdtKind::Struct, variants: vec_in![heap(); v], fields: fs });
+        self.adt_names.push((String::from_str_in(name, heap()), k));
         self.declare(name, k);
         k
     }
@@ -672,17 +712,17 @@ impl World {
     /// `#[repr(REPR)] enum NAME { V(fields) = DISC, .. }`: each variant `(name, field types,
     /// explicit discriminant text)`.
     pub fn enum_(&mut self, name: &str, repr: Option<&str>, variants: &[(&str, &[&str], Option<&str>)]) -> ItemKey {
-        let mut tys: StdVec<StdVec<PTy>> = StdVec::new();
+        let mut tys: Vec<Vec<PTy>> = Vec::new_in(heap());
         for (_, fs, _) in variants {
-            tys.push(fs.iter().map(|t| self.ty(t)).collect());
+            tys.push(fs.iter().map(|t| self.ty(t)).collect_in(heap()));
         }
-        let shaped: StdVec<(&str, StdVec<PTy>)> = variants.iter().zip(tys).map(|(&(n, _, _), t)| (n, t)).collect();
+        let shaped: Vec<(&str, Vec<PTy>)> = variants.iter().zip(tys).map(|(&(n, _, _), t)| (n, t)).collect_in(heap());
         let repr_node = repr.map(|r| prim(r).unwrap_or_else(|| panic!("repr `{r}`")));
-        let (k, _) = self.enum_typed(name, repr_node, &shaped);
+        let k = self.enum_typed(name, repr_node, &shaped);
         for (i, &(vname, _, disc)) in variants.iter().enumerate() {
             if let Some(d) = disc {
                 let rt = repr.unwrap_or("isize");
-                let dk = self.konst(&std::format!("{name}_{vname}_DISC"), rt, d);
+                let dk = self.konst(&format_in!(heap(), "{name}_{vname}_DISC"), rt, d);
                 self.discs.push(((k, i as u32), dk));
             }
         }
@@ -690,12 +730,13 @@ impl World {
     }
 
     /// An enum of variants `(name, field types)` (tuple variants), its `repr` integer.
-    fn enum_typed(&mut self, name: &str, repr: Option<PNode>, variants: &[(&str, StdVec<PTy>)]) -> (ItemKey, StdVec<ItemKey>) {
-        let shaped: StdVec<(&str, &[PTy])> = variants.iter().map(|(n, t)| (*n, t.as_slice())).collect();
+    fn enum_typed(&mut self, name: &str, repr: Option<PNode>, variants: &[(&str, Vec<PTy>)]) -> ItemKey {
+        let shaped: Vec<(&str, &[PTy])> = variants.iter().map(|(n, t)| (*n, t.as_slice())).collect_in(heap());
         let (k, vkeys) = self.fx.enum_(name, 0, &shaped);
-        let mut vs = StdVec::new();
-        let mut fields = StdVec::new();
+        let mut vs = Vec::new_in(heap());
+        let mut fields = Vec::new_in(heap());
         for (i, (vname, ts)) in variants.iter().enumerate() {
+            self.name_text_known(vname);
             let start = fields.len() as u32;
             for (j, &ty) in ts.iter().enumerate() {
                 fields.push(Field { name: Name::of_index(j as u32), ty });
@@ -710,9 +751,9 @@ impl World {
             self.reprs.push((k, r));
         }
         self.adts.push(AdtRow { key: k, kind: AdtKind::Enum, variants: vs, fields });
-        self.adt_names.push((String::from(name), k));
+        self.adt_names.push((String::from_str_in(name, heap()), k));
         self.declare(name, k);
-        (k, vkeys)
+        k
     }
 
     /// Lowers, converts and checks every body declared; panics naming the first that fails.
@@ -724,17 +765,17 @@ impl World {
 
     /// Converts and checks every body declared or attached: the bodies that failed, each with
     /// its cause; the rest join the world.
-    pub fn try_build(&mut self) -> StdVec<(ItemKey, Skip)> {
+    pub fn try_build(&mut self) -> Vec<(ItemKey, Skip)> {
         self.fx.finish();
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut failed = StdVec::new();
-        for (key, text) in core::mem::take(&mut self.texts) {
+        let alloc = heap();
+        let mut failed = Vec::new_in(alloc);
+        for (key, text) in core::mem::replace(&mut self.texts, Vec::new_in(alloc)) {
             let lowered = lower_body(&text, Edition::E2024, &mut NoCfg, &mut blaze_lower::NoModule, alloc).unwrap_or_else(|_| panic!("{text}: cfg"));
             if let Err(why) = self.check_body(key, &lowered.view()) {
                 failed.push((key, why));
             }
         }
-        for (key, bytes, text) in core::mem::take(&mut self.lowered) {
+        for (key, bytes, text) in core::mem::replace(&mut self.lowered, Vec::new_in(alloc)) {
             let Ok(view) = blaze_lower::open(&bytes, &text) else {
                 failed.push((key, Skip::Open));
                 continue;
@@ -747,8 +788,8 @@ impl World {
     }
 
     fn check_body(&mut self, key: ItemKey, view: &View<'_>) -> Result<(), Skip> {
-        let text = String::from(view.item());
-        let alloc = blaze_own::testing::heap().alloc();
+        let alloc = heap();
+        let text = String::from_str_in(view.item(), alloc);
         let mut tys = PortableTys::new_in(alloc);
         let body = to_typeck(view, key, &mut tys, &mut Names { adts: &self.adt_names }, alloc).map_err(Skip::Convert)?;
         let lits = LitTable::of(view, &body)?;
@@ -770,7 +811,7 @@ impl World {
 
     /// A type written in a lowered record, in the world's table.
     fn written(&mut self, v: &View<'_>, t: TypeId) -> Result<PTy, Skip> {
-        let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+        let mut tys = PortableTys::new_in(heap());
         let p = Names { adts: &self.adt_names }.ty(v, t, &mut tys).map_err(Skip::Convert)?;
         Ok(self.import(tys.view(), p))
     }
@@ -797,7 +838,7 @@ impl World {
             Value::Const => ("const", None),
             Value::Static(m) => ("static", Some(m)),
         };
-        let k = self.fx.func(&std::format!("{label} {name}"), 0, &[], t, StdVec::new());
+        let k = self.fx.func(&format_in!(heap(), "{label} {name}"), 0, &[], t, no_clauses());
         if def.is_some() {
             self.statics.push(k);
         }
@@ -814,7 +855,7 @@ impl World {
         let t = self.fx.ty(ty);
         let n = self.anon;
         self.anon += 1;
-        let k = self.fx.func(&std::format!("anon const {n}"), 0, &[], t, StdVec::new());
+        let k = self.fx.func(&format_in!(heap(), "anon const {n}"), 0, &[], t, no_clauses());
         self.kinds.push((k, FnKind::NotConst));
         k
     }
@@ -825,7 +866,7 @@ impl World {
             return Err(Skip::Generic);
         }
         self.fresh(name)?;
-        let mut inputs = StdVec::new();
+        let mut inputs = Vec::new_in(heap());
         for &row in sig.rows(sig.list(blaze_lower::head::PARAMS)).map_err(|_| Skip::Open)? {
             let p = Param::decode(row).map_err(|_| Skip::Open)?;
             if p.self_kind != SelfKind::No {
@@ -842,7 +883,7 @@ impl World {
             }
         };
         let konst = sig.head[blaze_lower::head::FLAGS] & blaze_lower::machine::sig::CONST != 0;
-        let k = self.fx.func(name, 0, &inputs, out, StdVec::new());
+        let k = self.fx.func(name, 0, &inputs, out, no_clauses());
         self.declare(name, k);
         self.kinds.push((k, if konst { FnKind::Const } else { FnKind::NotConst }));
         Ok(k)
@@ -851,7 +892,7 @@ impl World {
     /// Declares the struct or enum whose lowered signature is `sig`: for an enum, each
     /// explicit discriminant's range in the item's text and the constant declared for it, whose
     /// value is attached later.
-    pub fn declare_adt(&mut self, name: &str, is_enum: bool, sig: &View<'_>) -> Result<StdVec<(blaze_lower::Range, ItemKey)>, Skip> {
+    pub fn declare_adt(&mut self, name: &str, is_enum: bool, sig: &View<'_>) -> Result<Vec<(blaze_lower::Range, ItemKey)>, Skip> {
         if sig.list(blaze_lower::head::GENERICS).len != 0 {
             return Err(Skip::Generic);
         }
@@ -859,18 +900,18 @@ impl World {
         let bad = |_| Skip::Open;
         let rows = sig.rows(sig.list(blaze_lower::head::FIELDS)).map_err(bad)?;
         if !is_enum {
-            let mut fs: StdVec<(String, PTy)> = StdVec::new();
+            let mut fs: Vec<(String, PTy)> = Vec::new_in(heap());
             for (i, &row) in rows.iter().enumerate() {
                 let f = LField::decode(row).map_err(bad)?;
                 let n = match f.name {
-                    Some(n) => String::from(sig.name_text(n).map_err(|_| Skip::Open)?),
-                    None => std::format!("{i}"),
+                    Some(n) => String::from_str_in(sig.name_text(n).map_err(|_| Skip::Open)?, heap()),
+                    None => format_in!(heap(), "{i}"),
                 };
                 fs.push((n, self.written(sig, f.ty)?));
             }
-            let fs: StdVec<(&str, PTy)> = fs.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+            let fs: Vec<(&str, PTy)> = fs.iter().map(|(n, t)| (n.as_str(), *t)).collect_in(heap());
             self.strukt_typed(name, &fs);
-            return Ok(StdVec::new());
+            return Ok(Vec::new_in(heap()));
         }
         let repr = match sig.head_opt(blaze_lower::head::REPR) {
             None => None,
@@ -881,23 +922,23 @@ impl World {
                 Some(prim(inner).ok_or(Skip::Signature("a `repr` that is not one integer type"))?)
             }
         };
-        let mut variants: StdVec<(&str, StdVec<PTy>)> = StdVec::new();
-        let mut discs = StdVec::new();
+        let mut variants: Vec<(&str, Vec<PTy>)> = Vec::new_in(heap());
+        let mut discs = Vec::new_in(heap());
         for &row in rows {
             let v = LVariant::decode(row).map_err(bad)?;
             if v.shape == Shape::Record {
                 return Err(Skip::Signature("a variant with named fields"));
             }
-            let mut ts = StdVec::new();
+            let mut ts = Vec::new_in(heap());
             for &f in sig.rows(v.fields).map_err(bad)? {
                 ts.push(self.written(sig, LField::decode(f).map_err(bad)?.ty)?);
             }
             variants.push((sig.name_text(v.name).map_err(|_| Skip::Open)?, ts));
             discs.push(v.discriminant.map(|c| sig.const_range(c)));
         }
-        let (k, _) = self.enum_typed(name, repr, &variants);
+        let k = self.enum_typed(name, repr, &variants);
         let disc_ty = repr.unwrap_or(PNode::Int(IntTy::Isize));
-        let mut out = StdVec::new();
+        let mut out = Vec::new_in(heap());
         for (i, d) in discs.into_iter().enumerate() {
             let Some(r) = d else { continue };
             // The range is given to `lower_anon_const` with the item's text: one of it, never of
@@ -913,7 +954,9 @@ impl World {
     /// Attaches the lowered body record `bytes` of item text `text` as `key`'s value, checked
     /// by the next [`World::try_build`].
     pub fn attach(&mut self, key: ItemKey, bytes: &[u8], text: &str) {
-        self.lowered.push((key, bytes.to_vec(), String::from(text)));
+        let mut held = Vec::new_in(heap());
+        held.extend_from_slice(bytes);
+        self.lowered.push((key, held, String::from_str_in(text, heap())));
     }
 
     /// Evaluates `name` and everything it needs, storing each record: its record, or the
@@ -935,11 +978,11 @@ impl World {
     }
 
     fn eval_item_at(&mut self, item: ItemKey, usizes: &[u64]) -> Result<&ConstRecord<Alloc<'static>>, ConstError<'static>> {
-        let alloc = blaze_own::testing::heap().alloc();
+        let alloc = heap();
         // The unit's ground table and layouts: one for every evaluation of the world.
         let (mut ground, mut layout, mut codes) =
             self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), Layouts::new_in(alloc), Codes::new_in(alloc)));
-        let values: StdVec<PTy> = usizes.iter().map(|&n| ground.usize_value(n).expect("a const argument in the ground table")).collect();
+        let values: Vec<PTy> = usizes.iter().map(|&n| ground.usize_value(n).expect("a const argument in the ground table")).collect_in(alloc);
         let args = ground.intern_list(&values).expect("the arguments in the ground table");
         let mut settle = Settle::new(Need { kind: NeedKind::Value, item, args }, 64, alloc);
         let mut last = None;
@@ -972,8 +1015,8 @@ impl World {
     /// `read_back`): its record placed in memory, every scalar leaf of `ty` (a type of this
     /// world's table) loaded through the unit's `Layouts`, depth first.
     #[cfg(test)]
-    pub fn read_back(&mut self, name: &str, ty: PTy) -> Result<StdVec<u64>, blaze_build::read_back::ReadBackError> {
-        let alloc = blaze_own::testing::heap().alloc();
+    pub fn read_back(&mut self, name: &str, ty: PTy) -> Result<std::vec::Vec<u64>, blaze_build::read_back::ReadBackError> {
+        let alloc = heap();
         let key = self.eval(name).unwrap_or_else(|e| panic!("{name}: {e}")).key;
         let (mut ground, mut layouts, codes) = self.unit.take().expect("an evaluation made the unit");
         let g = blaze_build::ground(self.fx.t.view(), ty, &[], &mut ground, alloc, &*self).expect("a ground type");
@@ -1046,6 +1089,59 @@ impl LayoutFacts for World {
     }
 }
 
+/// The fixture's names: an item's path is its declared name (the world is one flat module),
+/// a variant's and a named field's text the one [`World::strukt`] or [`World::enum_`] wrote.
+impl blaze_build::type_name::TypeNames for World {
+    fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
+        match self.names.iter().find(|(_, k)| *k == item) {
+            Some((name, _)) => {
+                out(name);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        match self.name_texts.iter().find(|(n, _)| *n == name) {
+            Some((_, text)) => {
+                out(text);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
+        let Some(row) = self.adts.iter().find(|r| r.key == adt && r.kind == AdtKind::Enum) else {
+            return false;
+        };
+        let Some(v) = row.variants.get(variant as usize) else {
+            return false;
+        };
+        self.name_text(v.name, out)
+    }
+
+    fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
+        if !self.field_names_known {
+            return false;
+        }
+        let Some(row) = self.adts.iter().find(|r| r.key == adt) else {
+            return false;
+        };
+        let Some(v) = row.variants.get(variant as usize) else {
+            return false;
+        };
+        if v.ctor == CtorKind::Tuple || field >= v.fields.len {
+            return false;
+        }
+        let Some(f) = row.fields.get((v.fields.start + field) as usize) else {
+            return false;
+        };
+        self.name_text(f.name, out)
+    }
+}
+
 impl ConstWorld for World {
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
         Ok(self.bodies.iter().find(|b| b.key == item).map(|b| Typed::new(b.body.view(b.tys.view()), &b.checked, &b.text, b.lits.lend(), b.hash)))
@@ -1053,6 +1149,10 @@ impl ConstWorld for World {
 
     fn fn_kind(&self, item: ItemKey) -> FnKind {
         self.kinds.iter().find(|(k, _)| *k == item).map_or(FnKind::NotConst, |&(_, f)| f)
+    }
+
+    fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {
+        Some(self)
     }
 
     fn code_id(&self, item: ItemKey) -> ContentId {

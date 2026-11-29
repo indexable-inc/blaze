@@ -66,20 +66,20 @@ pub enum ClosureError {
     NotLocked { name: String, version: String },
     /// A path package in the closure: its sources are pinned by nothing in the lock.
     Unpinned { name: String, version: String },
-    /// The resolved `wasm64-blaze-wasip1` unit graph has no `ProcMacro` unit matching this
-    /// package and exact feature set.
+    /// The resolved `wasm64-blaze-wasip1` unit graph has no unique `ProcMacro` unit matching this
+    /// package and containing its requested feature set.
     WasmRootMissing { name: String, version: String },
 }
 
-impl std::fmt::Display for ClosureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ClosureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ClosureError::NotLocked { name, version } => write!(f, "the lock has no package {name} {version}"),
             ClosureError::Unpinned { name, version } => {
                 write!(f, "{name} {version} is a path package under a proc-macro crate: the lock pins nothing of its sources")
             }
             ClosureError::WasmRootMissing { name, version } => {
-                write!(f, "{name} {version}: no matching ProcMacro unit with exact features in the wasm64 unit graph")
+                write!(f, "{name} {version}: no unique matching ProcMacro unit containing requested features in the wasm64 unit graph")
             }
         }
     }
@@ -88,22 +88,36 @@ impl std::fmt::Display for ClosureError {
 /// A lock's packages as blaze-manifest read them ([`Lock::read`], read once a command), under
 /// the source corrections: what [`LockedPackages::closure`] walks for every macro crate of the
 /// lock.
-pub struct LockedPackages<'l, 'a> {
+///
+/// `A` is the allocator the corrections table and each walk's scratch live in, the caller's
+/// ([`LockedPackages::of_in`]). The default `A` only keeps the old [`LockedPackages::of`]'s
+/// outside callers compiling until they name theirs (`tools/switches.txt`).
+pub struct LockedPackages<'l, 'a, A: core::alloc::Allocator + Copy = std::alloc::Global> {
     lock: &'l Lock<'a>,
     /// The source corrections (D58): a package a row corrects is pinned by its checksum and
     /// the row's digest.
-    corrections: blaze_fetch::correct::Table<std::alloc::Global>,
+    corrections: blaze_fetch::correct::Table<A>,
+    /// Where a walk's scratch (the seen bits, the stack, the lines) is made.
+    alloc: A,
 }
 
 impl<'l, 'a> LockedPackages<'l, 'a> {
-    /// The packages of `lock`, under the checked-in source corrections.
+    /// The packages of `lock`, under the checked-in source corrections, in `Global`. The old
+    /// form: its callers move to [`LockedPackages::of_in`] with their allocator, then it goes.
     pub fn of(lock: &'l Lock<'a>) -> LockedPackages<'l, 'a> {
-        LockedPackages::of_with(lock, blaze_fetch::correct::Table::checked_in(std::alloc::Global))
+        LockedPackages::of_in(lock, std::alloc::Global)
+    }
+}
+
+impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
+    /// The packages of `lock`, under the checked-in source corrections read into `alloc`.
+    pub fn of_in(lock: &'l Lock<'a>, alloc: A) -> LockedPackages<'l, 'a, A> {
+        LockedPackages::of_with(lock, blaze_fetch::correct::Table::checked_in(alloc), alloc)
     }
 
-    /// [`LockedPackages::of`] under another table of corrections (a test's edited row).
-    pub fn of_with(lock: &'l Lock<'a>, corrections: blaze_fetch::correct::Table<std::alloc::Global>) -> LockedPackages<'l, 'a> {
-        LockedPackages { lock, corrections }
+    /// [`LockedPackages::of_in`] under another table of corrections (a test's edited row).
+    pub fn of_with(lock: &'l Lock<'a>, corrections: blaze_fetch::correct::Table<A>, alloc: A) -> LockedPackages<'l, 'a, A> {
+        LockedPackages { lock, corrections, alloc }
     }
 
     /// The digest of the macro crate `name` `version`'s dependency closure as the lock pins it
@@ -138,7 +152,7 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
         else {
             return Ok(Err(ClosureError::NotLocked { name: name.to_owned(), version: version.to_owned() }));
         };
-        let alloc = std::alloc::Global;
+        let alloc = self.alloc;
         let mut seen = blaze_own::Vec::with_capacity_in(lock.packages.len(), alloc);
         seen.resize(lock.packages.len(), false);
         if let Some(slot) = seen.get_mut(root.index()) {
@@ -170,13 +184,13 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
     /// (`dep_packages`, excluding `root`) rather than walking `Cargo.lock`'s `dependencies` lists
     /// (which include `dev-dependencies` and inactive optional/target dependencies of workspace
     /// path packages).
-    pub fn closure_of_packages<D: AsRef<str>, E, A: core::alloc::Allocator + Copy>(
+    pub fn closure_of_packages<D: AsRef<str>, E, B: core::alloc::Allocator + Copy>(
         &self,
         root: blaze_manifest::lock::LockId,
         dep_packages: impl IntoIterator<Item = blaze_manifest::lock::LockId>,
         mut path_pin: impl FnMut(blaze_manifest::lock::LockId) -> Result<Option<D>, E>,
-        alloc: A,
-    ) -> Result<Result<blaze_own::String<A>, ClosureError>, E> {
+        alloc: B,
+    ) -> Result<Result<blaze_own::String<B>, ClosureError>, E> {
         use core::fmt::Write as _;
         let lock = self.lock;
         let mut seen = blaze_own::Vec::with_capacity_in(lock.packages.len(), alloc);
@@ -186,7 +200,7 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
                 *slot = true;
             }
         }
-        let mut lines = blaze_own::Vec::<blaze_own::String<A>, A>::new_in(alloc);
+        let mut lines = blaze_own::Vec::<blaze_own::String<B>, B>::new_in(alloc);
         let mut version = blaze_own::String::new_in(alloc);
         let mut owned_path_pin = blaze_own::String::new_in(alloc);
         for (at, package) in lock.packages.iter().enumerate() {
@@ -231,11 +245,7 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
             joined.push_str(line.as_str());
         }
         let digest = blaze_sha256::digest(joined.as_bytes());
-        let mut out = blaze_own::String::with_capacity_in(digest.len() * 2, alloc);
-        for byte in digest {
-            let _ = write!(out, "{byte:02x}");
-        }
-        Ok(Ok(out))
+        Ok(Ok(blaze_hex::encode_in(&digest, alloc)))
     }
 }
 
@@ -312,13 +322,7 @@ impl FilesHasher {
     }
 
     pub fn finish_hex_in<A: core::alloc::Allocator>(self, alloc: A) -> blaze_own::String<A> {
-        use core::fmt::Write as _;
-        let digest = self.hasher.finish();
-        let mut out = blaze_own::String::with_capacity_in(digest.len() * 2, alloc);
-        for byte in digest {
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
+        blaze_hex::encode_in(&self.hasher.finish(), alloc)
     }
 }
 
@@ -334,7 +338,7 @@ pub fn files_digest(files: &mut [(String, Vec<u8>)]) -> String {
     for (path, bytes) in files.iter() {
         hasher.update_file(path.as_str(), bytes.as_slice());
     }
-    hex(&hasher.finish())
+    blaze_hex::Hex(&hasher.finish()).to_string()
 }
 
 /// Walks `dir` by the one package rule (`served::in_package`), collecting `(raw_rel_bytes, full_path)`
@@ -457,27 +461,72 @@ pub fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ModuleError> 
     Ok(out)
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use core::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 /// The SHA-256 of `bytes`, as hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&blaze_sha256::digest(bytes))
+    blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string()
 }
 
-/// Current proc-macro module identity header (`blaze proc-macro module wasm64 11`): target-bearing
+/// Current proc-macro module identity header (`blaze proc-macro module wasm64 12`): target-bearing
 /// so on-demand `wasm64-blaze-wasip1` self-compiled modules never share a write-once key with
-/// `wasm32-wasip1` bootstrap records (`blaze proc-macro module wasm32 7`) or pre-v11 records.
-/// Form 11 registers `blaze_wasm64_pm_shim` in `export_override_crates` so `libc::getenv` binds
-/// to `blaze_wasm64_pm_shim::getenv` -> `blaze_proc_macro_64::env_var` (Rule 21), invalidating
-/// stale form-10 wasm64 proc-macro modules whose `std::env::var` calls missed host env vars.
-pub const MODULE_HEADER: &str = "blaze proc-macro module wasm64 11";
+/// `wasm32-wasip1` bootstrap records (`blaze proc-macro module wasm32 7`) or older records.
+/// Form 10 enables target-level `getrandom_backend="custom"` for `wasm64-blaze-wasip1` (Rule 21).
+/// Form 11 links the shim's `getenv` (the host's keyed `env_var`) in place of `wasi_rt`'s: a
+/// form-10 module answered every `std::env::var` unset and recorded no read. It did not hold: std's
+/// call stayed bound to `wasi_rt`'s `getenv`, so form-11 modules answer the same.
+/// Form 12 names the shim's `host_getenv` as `wasi_rt`'s environment reader at `_initialize`
+/// (library/wasi_rt/src/rt/env.rs `__blaze_reactor_environment`): std's `env::var` asks the host.
+pub const MODULE_HEADER: &str = "blaze proc-macro module wasm64 12";
+
+/// Result of comparing a candidate `wasm_graph` unit's feature set against the requested
+/// `host_graph` feature set (`want_sorted_dedup`, sorted and deduplicated).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FeatureMatch {
+    /// Candidate is missing at least one requested feature.
+    Missing,
+    /// Candidate has the exact same feature set (`got == want`).
+    Exact,
+    /// Candidate contains every requested feature plus WASI-added features (`got ⊃ want`).
+    Superset,
+}
+
+/// Classifies `unit.features` against `want_sorted_dedup` without global heap allocation.
+pub fn classify_unit_features<A: core::alloc::Allocator + Copy>(
+    unit: &blaze_unit_graph::Unit<'_>,
+    want_sorted_dedup: &[&str],
+    alloc: A,
+) -> FeatureMatch {
+    if unit.features.len() < want_sorted_dedup.len() {
+        return FeatureMatch::Missing;
+    }
+    let mut got = blaze_own::Vec::with_capacity_in(unit.features.len(), alloc);
+    for f in unit.features.iter() {
+        got.push(f.as_str());
+    }
+    got.sort_unstable();
+    got.dedup();
+    if got.len() < want_sorted_dedup.len() {
+        return FeatureMatch::Missing;
+    }
+    let mut gi = 0usize;
+    for &want in want_sorted_dedup {
+        while let Some(&g) = got.get(gi) {
+            if g < want {
+                gi += 1;
+            } else {
+                break;
+            }
+        }
+        if got.get(gi).copied() != Some(want) {
+            return FeatureMatch::Missing;
+        }
+        gi += 1;
+    }
+    if got.len() == want_sorted_dedup.len() {
+        FeatureMatch::Exact
+    } else {
+        FeatureMatch::Superset
+    }
+}
 
 /// Folds the resolved `wasm64-blaze-wasip1` dependency closure's unified feature sets (bound to
 /// each package's source pin — registry checksum/source, git commit+URL, or path files digest)
@@ -485,9 +534,12 @@ pub const MODULE_HEADER: &str = "blaze proc-macro module wasm64 11";
 /// dependencies (including same-name/same-version packages from different sources and dependency
 /// build-script closures) invalidates the module key (rule 21).
 ///
-/// Requires an exact `(package, UnitKind::ProcMacro, features)` match in `wasm_graph` (returning
-/// [`ClosureError::WasmRootMissing`] otherwise) and refuses any reachable `LockSource::Path`
-/// dependency whose digest cannot be supplied ([`ClosureError::Unpinned`], rule 3).
+/// Prefers a unique exact `(package, UnitKind::ProcMacro, features)` match in `wasm_graph`, else
+/// accepts a unique feature superset when WASI target-gated dependencies unify extra features onto
+/// the proc-macro unit (folding those extra root features into the digest, rule 21). Returns
+/// [`ClosureError::WasmRootMissing`] when missing or ambiguous, and refuses any reachable
+/// `LockSource::Path` dependency whose digest cannot be supplied ([`ClosureError::Unpinned`],
+/// rule 3).
 pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     lock_deps: &str,
     lock: &Lock<'_>,
@@ -504,20 +556,39 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
     }
     want_feats.sort_unstable();
     want_feats.dedup();
-    let feats_match = |u: &blaze_unit_graph::Unit<'_>| -> bool {
-        let mut got = blaze_own::Vec::with_capacity_in(u.features.len(), alloc);
-        for f in u.features.iter() {
-            got.push(f.as_str());
+    let mut exact_idx: Option<usize> = None;
+    let mut exact_count: usize = 0;
+    let mut superset_idx: Option<usize> = None;
+    let mut superset_count: usize = 0;
+    for (i, u) in wasm_graph.units.iter().enumerate() {
+        if u.package != package || u.kind != blaze_unit_graph::UnitKind::ProcMacro {
+            continue;
         }
-        got.sort_unstable();
-        got.dedup();
-        got.as_slice() == want_feats.as_slice()
+        match classify_unit_features(u, want_feats.as_slice(), alloc) {
+            FeatureMatch::Missing => {}
+            FeatureMatch::Exact => {
+                exact_idx.get_or_insert(i);
+                exact_count += 1;
+            }
+            FeatureMatch::Superset => {
+                superset_idx.get_or_insert(i);
+                superset_count += 1;
+            }
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum MatchedWasmRoot {
+        Exact(usize),
+        Superset(usize),
+    }
+    let matched = if exact_count == 1 {
+        exact_idx.map(MatchedWasmRoot::Exact)
+    } else if exact_count == 0 && superset_count == 1 {
+        superset_idx.map(MatchedWasmRoot::Superset)
+    } else {
+        None
     };
-    let Some(root_idx) = wasm_graph
-        .units
-        .iter()
-        .position(|u| u.package == package && u.kind == blaze_unit_graph::UnitKind::ProcMacro && feats_match(u))
-    else {
+    let Some(matched_root) = matched else {
         let root_pkg = lock.package(package);
         let mut version = blaze_own::String::new_in(alloc);
         let _ = write!(version, "{}", root_pkg.version);
@@ -525,6 +596,9 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
             name: root_pkg.name.as_str().to_owned(),
             version: version.as_str().to_owned(),
         });
+    };
+    let root_idx = match matched_root {
+        MatchedWasmRoot::Exact(i) | MatchedWasmRoot::Superset(i) => i,
     };
     let mut visited = blaze_own::Vec::with_capacity_in(wasm_graph.units.len(), alloc);
     visited.resize(wasm_graph.units.len(), false);
@@ -572,6 +646,25 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         path_cache.push(None);
     }
     let mut rows = blaze_own::Vec::<blaze_own::String<A>, A>::new_in(alloc);
+    if matches!(matched_root, MatchedWasmRoot::Superset(_))
+        && let Some(root_u) = wasm_graph.units.get(root_idx)
+    {
+        let mut rfeats = blaze_own::Vec::with_capacity_in(root_u.features.len(), alloc);
+        for f in root_u.features.iter() {
+            rfeats.push(f.as_str());
+        }
+        rfeats.sort_unstable();
+        rfeats.dedup();
+        let mut row = blaze_own::String::new_in(alloc);
+        row.push_str("root-wasm-features ");
+        for (i, f) in rfeats.iter().enumerate() {
+            if i > 0 {
+                row.push(',');
+            }
+            row.push_str(f);
+        }
+        rows.push(row);
+    }
     while let Some(idx) = stack.pop() {
         let Some(u) = wasm_graph.units.get(idx) else { continue };
         push_deps(u, &mut visited, &mut stack);
@@ -644,11 +737,7 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         joined.push_str(row.as_str());
     }
     let digest = blaze_sha256::digest(joined.as_str().as_bytes());
-    let mut out = blaze_own::String::with_capacity_in(64, alloc);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    Ok(out)
+    Ok(blaze_hex::encode_in(&digest, alloc))
 }
 
 /// The crate's identity as text: what the module key is the digest of.
@@ -686,10 +775,14 @@ pub fn identity(id: &CrateId<'_>) -> String {
         // `&[T; N] -> &[T]`), invalidating stale form-8 wasm64 modules (e.g. `snafu-derive`).
         // Form 10 (2026-11-27): `wasm64-blaze-wasip1` target cfg includes `getrandom_backend="custom"`
         // matching `library/wasi_rt/src/rt/random.rs` and `.cargo/config.toml` (Rule 21).
-        // Form 11 (2026-11-28): `wasm64_compile` registers `blaze_wasm64_pm_shim` as an
-        // `export_override_crates` shim so `export_shim` binds `libc::getenv` to
-        // `blaze_wasm64_pm_shim::getenv` (`blaze_proc_macro_64::env_var`) instead of
-        // `wasi_rt::rt::env::getenv`, invalidating stale form-10 wasm64 proc-macro modules (Rule 21).
+        // Form 11 (2026-11-28): the reactor shim's `getenv` is a root and the module's export
+        // `getenv` (blaze-cli wasm64_compile.rs `emit_wasm64_from_records`), so `std::env::var`
+        // reaches the host's `env_var` and its read is recorded; form-10 modules linked
+        // `wasi_rt`'s `getenv` over an empty `environ` (every read unset, none recorded). (main's
+        // own form 11, an `export_override_crates` binding of `libc::getenv`, also misses here.)
+        // Form 12 (2026-11-28): form 11's exported shim `getenv` was never called (std's
+        // declaration is bound to `wasi_rt`'s definition in the front end); the shim now names
+        // `host_getenv` as `wasi_rt`'s reader at `_initialize`, and form-11 records miss.
         "{MODULE_HEADER}\nname {}\nversion {}\n{source}\ndeps {}\nfeatures {}\ntoolchain {}\ntarget {}\nshim {}\nprofile debug-assertions std-release ub-checks-off\nbuilder bootstrap\n",
         id.name,
         id.version,
@@ -742,9 +835,6 @@ pub struct ModuleRecord {
     /// the module's machine code, keyed by what it is made from (host.rs `Runtime::code_key`),
     /// not by this record's key.
     pub compiled: PathBuf,
-    /// When `Some`, this proc-macro module is a native host `.dylib`/`.so` executed directly
-    /// through `NativeServerPool` (zero Wasmtime, zero `-Zbuild-std`, D175 fast path).
-    pub native_dylib: Option<PathBuf>,
 }
 
 /// A store's folder of compiled module code, under the store (host.rs, "Compiled records").
@@ -800,28 +890,13 @@ impl core::fmt::Display for ModuleError {
 
 impl core::error::Error for ModuleError {}
 
-fn native_dylib_filename() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "native.dylib"
-    } else if cfg!(target_os = "windows") {
-        "native.dll"
-    } else {
-        "native.so"
-    }
-}
-
-/// Whether `store` holds `id`'s module, by its key: the native `.dylib`'s digest (zero Wasm!)
-/// when present, else the wasm's digest as the record states it.
+/// Whether `store` holds `id`'s module, by its key: the wasm's digest as the record states it,
+/// the module's bytes not read. What a command that expands nothing asks; a compile checks the
+/// bytes when it reads them ([`ModuleRecord::wasm`]). A module is wasm or it is missing: no other
+/// file in the record's folder makes one (rules 1 and 9: no host route).
 pub fn find_module(store: &Path, id: &CrateId<'_>) -> Result<(String, String), ModuleError> {
     let key = module_key(id);
-    let dir = store.join("proc-macro/modules").join(&key);
-    let dylib_digest = dir.join("dylib-sha256");
-    if let Ok(held) = std::fs::read(&dylib_digest) {
-        if dir.join(native_dylib_filename()).is_file() {
-            return Ok((key, String::from_utf8_lossy(&held).trim().to_owned()));
-        }
-    }
-    let path = dir.join("wasm-sha256");
+    let path = store.join("proc-macro/modules").join(&key).join("wasm-sha256");
     match std::fs::read(&path) {
         Ok(held) => Ok((key, String::from_utf8_lossy(&held).trim().to_owned())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ModuleError::Missing { name: id.name.to_owned(), version: id.version.to_owned(), key }),
@@ -829,19 +904,18 @@ pub fn find_module(store: &Path, id: &CrateId<'_>) -> Result<(String, String), M
     }
 }
 
-/// The record of `id` in `store` (prefers native `.dylib`/`.so` over `module.wasm` when present).
+/// The record of `id` in `store`.
 pub fn read_module(store: &Path, id: &CrateId<'_>) -> Result<ModuleRecord, ModuleError> {
     read_module_by_key(store, module_key(id), id.name, id.version)
 }
 
-/// The record for `key` (`name` `version`) in `store` (prefers native `.dylib`/`.so` over
-/// `module.wasm` when present). Used both on initial registration ([`read_module`]) and when
-/// a `MacroModule` task self-compiles and publishes the module later in the same command.
+/// The record for `key` (`name` `version`) in `store`. Used both on initial registration
+/// ([`read_module`]) and when a `MacroModule` task self-compiles and publishes the module later
+/// in the same command. The wasm is not read here: a compile reads and checks it
+/// ([`ModuleRecord::wasm`]).
 pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) -> Result<ModuleRecord, ModuleError> {
     let dir = store.join("proc-macro/modules").join(&key);
-    let native_path = dir.join(native_dylib_filename());
-    let is_native = dir.join("dylib-sha256").is_file() && native_path.is_file();
-    if !is_native && !dir.join("wasm-sha256").exists() {
+    if !dir.join("wasm-sha256").exists() {
         return Err(ModuleError::Missing { name: name.to_owned(), version: version.to_owned(), key });
     }
     let read = |file: &str| -> Result<Vec<u8>, ModuleError> {
@@ -849,7 +923,7 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
         std::fs::read(&path).map_err(|error| ModuleError::Io { path, error })
     };
     let text = |file: &str| -> Result<String, ModuleError> { Ok(String::from_utf8_lossy(&read(file)?).into_owned()) };
-    let held = text(if is_native { "dylib-sha256" } else { "wasm-sha256" })?.trim().to_owned();
+    let held = text("wasm-sha256")?.trim().to_owned();
     let mut macros = Vec::new();
     for line in text("macros")?.lines() {
         let bad = || ModuleError::Macros { key: key.clone(), line: line.to_owned() };
@@ -865,28 +939,8 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
         let helpers = parts.next().unwrap_or("").split(',').filter(|it| !it.is_empty()).map(str::to_owned).collect();
         macros.push(Exported { index, kind, name: macro_name, helpers });
     }
-    let decls = if is_native {
-        dir.join("decls")
-            .is_file()
-            .then(|| text("decls").ok())
-            .flatten()
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    } else {
-        text("decls")?.trim().to_owned()
-    };
-    Ok(ModuleRecord {
-        key,
-        name: name.to_owned(),
-        version: version.to_owned(),
-        wasm_sha256: held,
-        macros,
-        decls,
-        dir,
-        compiled: store.join(COMPILED_DIR),
-        native_dylib: is_native.then_some(native_path),
-    })
+    let decls = text("decls")?.trim().to_owned();
+    Ok(ModuleRecord { key, name: name.to_owned(), version: version.to_owned(), wasm_sha256: held, macros, decls, dir, compiled: store.join(COMPILED_DIR) })
 }
 
 #[cfg(test)]
@@ -898,7 +952,7 @@ mod header_tests {
     use super::*;
 
     #[test]
-    fn proc_macro_module_identity_uses_form_11_and_misses_stale_form_10_through_4_store_entries() {
+    fn proc_macro_module_identity_uses_form_12_and_misses_stale_form_11_through_4_store_entries() {
         let id = CrateId {
             name: "demo_derive",
             version: "0.1.0",
@@ -906,18 +960,22 @@ mod header_tests {
             deps: "deps-hash",
             features: &["default"],
         };
-        let v11_identity = identity(&id);
-        assert_eq!(MODULE_HEADER, "blaze proc-macro module wasm64 11");
-        assert_eq!(v11_identity.lines().next(), Some(MODULE_HEADER));
-        let v10_w64_identity = v11_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 10", 1);
-        let v9_w64_identity = v11_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 9", 1);
-        let v8_w64_identity = v11_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 8", 1);
-        let v7_w32_identity = v11_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm32 7", 1);
-        let v7_identity = v11_identity.replacen(MODULE_HEADER, "blaze proc-macro module 7", 1);
-        let v6_identity = v11_identity.replacen(MODULE_HEADER, "blaze proc-macro module 6", 1);
-        let v5_identity = v11_identity.replacen(MODULE_HEADER, "blaze proc-macro module 5", 1);
-        let v4_identity = v11_identity.replacen(MODULE_HEADER, "blaze proc-macro module 4", 1);
+        let cur_identity = identity(&id);
+        assert_eq!(MODULE_HEADER, "blaze proc-macro module wasm64 12");
+        let v11_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 11", 1);
+        let v11_w64_key = sha256_hex(v11_w64_identity.as_bytes());
+        assert_ne!(v11_w64_key, module_key(&id), "wasm64 form 12 key must differ from stale form 11 (uncalled shim getenv) key");
+        assert_eq!(cur_identity.lines().next(), Some(MODULE_HEADER));
+        let v10_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 10", 1);
         let v10_w64_key = sha256_hex(v10_w64_identity.as_bytes());
+        assert_ne!(v10_w64_key, module_key(&id), "wasm64 form 11 key must differ from stale form 10 (wasi_rt getenv) key");
+        let v9_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 9", 1);
+        let v8_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 8", 1);
+        let v7_w32_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm32 7", 1);
+        let v7_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module 7", 1);
+        let v6_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module 6", 1);
+        let v5_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module 5", 1);
+        let v4_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module 4", 1);
         let v9_w64_key = sha256_hex(v9_w64_identity.as_bytes());
         let v8_w64_key = sha256_hex(v8_w64_identity.as_bytes());
         let v7_w32_key = sha256_hex(v7_w32_identity.as_bytes());
@@ -925,15 +983,14 @@ mod header_tests {
         let v6_key = sha256_hex(v6_identity.as_bytes());
         let v5_key = sha256_hex(v5_identity.as_bytes());
         let v4_key = sha256_hex(v4_identity.as_bytes());
-        let v11_key = module_key(&id);
-        assert_ne!(v10_w64_key, v11_key, "wasm64 form 11 key must differ from stale wasm64 form 10 key");
-        assert_ne!(v9_w64_key, v11_key, "wasm64 form 11 key must differ from stale wasm64 form 9 key");
-        assert_ne!(v8_w64_key, v11_key, "wasm64 form 11 key must differ from stale wasm64 form 8 key");
-        assert_ne!(v7_w32_key, v11_key, "wasm64 form 11 key must differ from wasm32 bootstrap form 7 key");
-        assert_ne!(v7_key, v11_key, "form 11 key must differ from stale form 7 key");
-        assert_ne!(v6_key, v11_key, "form 11 key must differ from stale form 6 key");
-        assert_ne!(v5_key, v11_key, "form 11 key must differ from stale form 5 key");
-        assert_ne!(v4_key, v11_key, "form 11 key must differ from stale form 4 key");
+        let cur_key = module_key(&id);
+        assert_ne!(v9_w64_key, cur_key, "wasm64 form 10 key must differ from stale wasm64 form 9 key");
+        assert_ne!(v8_w64_key, cur_key, "wasm64 form 10 key must differ from stale wasm64 form 8 key");
+        assert_ne!(v7_w32_key, cur_key, "wasm64 form 10 key must differ from wasm32 bootstrap form 7 key");
+        assert_ne!(v7_key, cur_key, "form 10 key must differ from stale form 7 key");
+        assert_ne!(v6_key, cur_key, "form 10 key must differ from stale form 6 key");
+        assert_ne!(v5_key, cur_key, "form 10 key must differ from stale form 5 key");
+        assert_ne!(v4_key, cur_key, "form 10 key must differ from stale form 4 key");
 
         use std::{env, fs, process};
         let store = env::temp_dir().join(format!("blaze-pm-module-v11-test-{}", process::id()));
@@ -957,24 +1014,25 @@ mod header_tests {
             (&v7_w32_key, &v7_w32_identity, "76543210\n"),
             (&v8_w64_key, &v8_w64_identity, "89abcdef\n"),
             (&v9_w64_key, &v9_w64_identity, "fedcba98\n"),
-            (&v10_w64_key, &v10_w64_identity, "11223344\n"),
+            (&v10_w64_key, &v10_w64_identity, "0badf00d\n"),
+            (&v11_w64_key, &v11_w64_identity, "0ddba11e\n"),
         ] {
             write_entry(&store.join("proc-macro/modules").join(stale_key), stale_identity, stale_digest, "");
         }
 
-        // Lookup by current wasm64 form 11 misses stale wasm64 form 10..8, wasm32 form 7, and form 7..4 directories cleanly.
-        assert!(matches!(find_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &v11_key));
-        assert!(matches!(read_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &v11_key));
+        // Lookup by current wasm64 form 10 misses stale wasm64 form 9..8, wasm32 form 7, and form 7..4 directories cleanly.
+        assert!(matches!(find_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &cur_key));
+        assert!(matches!(read_module(&store, &id), Err(ModuleError::Missing { ref key, .. }) if key == &cur_key));
 
-        // Publishing form 11 alongside stale form 10..4 resolves uniquely to form 11.
-        let v11_dir = store.join("proc-macro/modules").join(&v11_key);
-        write_entry(&v11_dir, &v11_identity, "cafebabe\n", "0 derive Demo\n");
+        // Publishing form 10 alongside stale form 9..4 resolves uniquely to form 10.
+        let cur_dir = store.join("proc-macro/modules").join(&cur_key);
+        write_entry(&cur_dir, &cur_identity, "cafebabe\n", "0 derive Demo\n");
 
-        let (found_key, digest) = find_module(&store, &id).expect("find v11 module");
-        assert_eq!(found_key, v11_key);
+        let (found_key, digest) = find_module(&store, &id).expect("find v10 module");
+        assert_eq!(found_key, cur_key);
         assert_eq!(digest, "cafebabe");
-        let rec = read_module(&store, &id).expect("read v11 module");
-        assert_eq!(rec.key, v11_key);
+        let rec = read_module(&store, &id).expect("read v10 module");
+        assert_eq!(rec.key, cur_key);
         assert_eq!(rec.wasm_sha256, "cafebabe");
         assert_eq!(rec.macros.len(), 1);
         assert_eq!(rec.macros[0].name, "Demo");
@@ -1218,6 +1276,41 @@ mod header_tests {
         assert_eq!(
             err_unpinned,
             ClosureError::Unpinned { name: "wasi_bs_helper".to_owned(), version: "0.1.0".to_owned() }
+        );
+
+        // 4. WASI-added superset feature on ProcMacro root succeeds and invalidates the key (rule 21),
+        //    while missing requested features and ambiguous supersets still return `WasmRootMissing`.
+        let mut wg_sup_units = OwnVec::new_in(alloc);
+        wg_sup_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "wasi_extra"], &[("dep_lib", 1)], None));
+        wg_sup_units.push(mk_unit(1, "dep_lib", UnitKind::Lib, &[], &[], Some(2)));
+        wg_sup_units.push(mk_unit(1, "dep_lib", UnitKind::BuildScript, &[], &[("wasi_bs_helper", 3)], None));
+        wg_sup_units.push(mk_unit(2, "wasi_bs_helper", UnitKind::Lib, &[], &[], None));
+        let wg_sup = UnitGraph { units: wg_sup_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        let d_sup = deps_with_wasm_features("base", &lock, &wg_sup, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
+            .expect("unique WASI feature superset must succeed");
+        assert_ne!(
+            d_sup.as_str(),
+            d_v1.as_str(),
+            "WASI-added root feature on ProcMacro must invalidate the module key (rule 21)"
+        );
+
+        let err_sup_missing = deps_with_wasm_features("base", &lock, &wg_sup, LockId(0), &["feat_a", "missing"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
+            .expect_err("missing requested feature must still fail closed");
+        assert_eq!(
+            err_sup_missing,
+            ClosureError::WasmRootMissing { name: "demo_pm".to_owned(), version: "0.1.0".to_owned() }
+        );
+
+        let mut wg_ambig_units = OwnVec::new_in(alloc);
+        wg_ambig_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "wasi_x"], &[], None));
+        wg_ambig_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "wasi_y"], &[], None));
+        let wg_ambig = UnitGraph { units: wg_ambig_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let err_ambig = deps_with_wasm_features("base", &lock, &wg_ambig, LockId(0), &["feat_a"], |_| None::<&str>, alloc)
+            .expect_err("ambiguous superset units must fail closed");
+        assert_eq!(
+            err_ambig,
+            ClosureError::WasmRootMissing { name: "demo_pm".to_owned(), version: "0.1.0".to_owned() }
         );
     }
 

@@ -133,6 +133,365 @@ pub fn bump() -> crate::Bump<'static> {
     BUMP.bump()
 }
 
+/// A `'static` [`Arena`](crate::Arena) over [`bump`]: what a test of arena-lived code passes
+/// (`UNMANAGED-RULES.md` section 3).
+pub fn arena() -> crate::Arena<'static> {
+    crate::Arena::of(bump())
+}
+
+/// Runs `body` with a fresh [`TestArena`], freed when `body` returns (or unwinds): what a test
+/// of arena-lived code, and each case of a `blaze_sim::check`, takes instead of [`arena`],
+/// whose blocks are never freed and add up over thousands of cases. Nothing `body` returns can
+/// borrow the arena (`R` is chosen outside `'a`).
+pub fn with_arena<R>(body: impl for<'a> FnOnce(crate::Arena<'a>) -> R) -> R {
+    let arena = TestArena::new(TestArenaOpts { .. });
+    body(arena.arena())
+}
+
+/// How a [`TestArena`] takes its memory.
+#[derive(Clone, Copy, Debug)]
+pub struct TestArenaOpts {
+    /// Bytes of its first chunk; each later chunk is twice the last, or what one request
+    /// needs.
+    pub chunk: usize = 16 << 10,
+}
+
+/// The most chunks a [`TestArena`] holds (rule 18: a table a cap). Doubling from 16 KB, the
+/// last reaches past any test's memory; a request past it is refused, never untracked.
+pub const TEST_ARENA_CHUNKS: usize = 40;
+
+/// The alignment of every chunk, so a request aligned up to it costs no more than its padding.
+const CHUNK_ALIGN: usize = 16;
+
+/// A bump arena of a test's own: chunks of the test heap, handed out by a cursor, never freed
+/// one block at a time; [`TestArena::reset`] (through `&mut`) frees all but the first, and
+/// dropping it frees all. Its arena (`arena.arena()`) grows its newest block in place
+/// ([`ExtendTop`](crate::ExtendTop)), as blaze-mem's `Frame` does, and it counts what it hands
+/// out ([`TestArena::used`]) and holds ([`TestArena::held`]): the footprint a test of an arena
+/// container measures.
+///
+/// Invariants: `chunks[..count]` are the live chunks, each a block of the test heap made with
+/// the layout recorded beside it; `floor..end` is the current chunk's (the last one's) bytes,
+/// `cursor` in it with that chunk's provenance; bytes `floor..cursor` are handed out, the rest
+/// free. With no chunk, `cursor` is null and `floor == end == 0`.
+#[repr(C)]
+pub struct TestArena {
+    /// First: the handles' table, made by `Header::of::<TestArena>()` in `new`, never written
+    /// after.
+    header: crate::Header,
+    chunks: [core::cell::Cell<(*mut u8, usize)>; TEST_ARENA_CHUNKS],
+    count: core::cell::Cell<usize>,
+    cursor: core::cell::Cell<*mut u8>,
+    floor: core::cell::Cell<usize>,
+    end: core::cell::Cell<usize>,
+    /// Bytes handed out in chunks before the current one (each up to where it stopped).
+    before: core::cell::Cell<usize>,
+    held: core::cell::Cell<usize>,
+    first: usize,
+}
+
+impl TestArena {
+    /// An arena holding no chunk yet.
+    pub fn new(opts: TestArenaOpts) -> TestArena {
+        TestArena {
+            header: crate::Header::of::<TestArena>(),
+            chunks: [const { core::cell::Cell::new((core::ptr::null_mut(), 0)) }; TEST_ARENA_CHUNKS],
+            count: core::cell::Cell::new(0),
+            cursor: core::cell::Cell::new(core::ptr::null_mut()),
+            floor: core::cell::Cell::new(0),
+            end: core::cell::Cell::new(0),
+            before: core::cell::Cell::new(0),
+            held: core::cell::Cell::new(0),
+            first: opts.chunk.max(CHUNK_ALIGN),
+        }
+    }
+
+    /// The arena, borrowed for `'_`: what a test hands the code under test.
+    #[inline]
+    pub fn arena(&self) -> crate::Arena<'_> {
+        crate::Arena::of_frame(self)
+    }
+
+    /// Bytes handed out since it was made or last reset, alignment padding included: what the
+    /// containers over it took.
+    pub fn used(&self) -> usize {
+        self.before.get() + (self.cursor.get().addr() - self.floor.get())
+    }
+
+    /// Bytes of the chunks it holds.
+    pub fn held(&self) -> usize {
+        self.held.get()
+    }
+
+    /// Takes everything back: every chunk but the first freed, the first's bytes free again.
+    /// `&mut self` shows no block is live.
+    pub fn reset(&mut self) {
+        let count = self.count.get();
+        for at in (1..count).rev() {
+            self.free_chunk(at);
+        }
+        self.count.set(count.min(1));
+        self.before.set(0);
+        if count == 0 {
+            return;
+        }
+        let (base, size) = self.chunks[0].get();
+        self.held.set(size);
+        self.cursor.set(base);
+        self.floor.set(base.addr());
+        self.end.set(base.addr() + size);
+    }
+
+    /// Gives chunk `at` back to the test heap and forgets it.
+    fn free_chunk(&self, at: usize) {
+        let (base, size) = self.chunks[at].replace((core::ptr::null_mut(), 0));
+        // SAFETY: chunk `at` was allocated from the test heap with this layout (`chunk_for`),
+        // and no block of it is live: the caller holds `&mut self` (or is the drop).
+        unsafe {
+            let layout = Layout::from_size_align_unchecked(size, CHUNK_ALIGN);
+            heap().alloc().deallocate(NonNull::new_unchecked(base), layout);
+        }
+        self.held.set(self.held.get() - size);
+    }
+
+    /// A fresh chunk with room for `layout`, made current; `AllocError` when the table is
+    /// full or the heap refuses.
+    #[cold]
+    fn chunk_for(&self, layout: Layout) -> Result<(), AllocError> {
+        let count = self.count.get();
+        if count == TEST_ARENA_CHUNKS {
+            return Err(AllocError);
+        }
+        let last = if count == 0 { self.first / 2 } else { self.chunks[count - 1].get().1 };
+        let need = layout.size().checked_add(layout.align()).ok_or(AllocError)?;
+        let size = last.saturating_mul(2).max(self.first).max(need).next_multiple_of(CHUNK_ALIGN);
+        let chunk_layout = Layout::from_size_align(size, CHUNK_ALIGN).map_err(|_| AllocError)?;
+        let base = heap().alloc().allocate(chunk_layout)?.cast::<u8>().as_ptr();
+        self.chunks[count].set((base, size));
+        self.count.set(count + 1);
+        self.held.set(self.held.get() + size);
+        self.before.set(self.used());
+        self.cursor.set(base);
+        self.floor.set(base.addr());
+        self.end.set(base.addr() + size);
+        Ok(())
+    }
+}
+
+impl Drop for TestArena {
+    fn drop(&mut self) {
+        for at in 0..self.count.get() {
+            self.free_chunk(at);
+        }
+    }
+}
+
+impl fmt::Debug for TestArena {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestArena").field("used", &self.used()).field("held", &self.held()).finish()
+    }
+}
+
+// SAFETY: a block is a range of the current chunk at or past the cursor, handed out once, the
+// cursor moved past it; chunks are disjoint heap blocks, freed only through `&mut self`
+// (`reset`) or by the drop. `deallocate` gives nothing back; the default `grow` and `shrink`
+// take a fresh block and copy.
+unsafe impl Allocator for TestArena {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            // A zero-sized block is any aligned non-null address.
+            let ptr = core::ptr::without_provenance_mut::<u8>(layout.align());
+            // SAFETY: an alignment is never zero.
+            return Ok(NonNull::slice_from_raw_parts(unsafe { NonNull::new_unchecked(ptr) }, 0));
+        }
+        let fits = |cursor: *mut u8| {
+            let at = cursor.addr().checked_next_multiple_of(layout.align())?;
+            let end = at.checked_add(layout.size())?;
+            (end <= self.end.get() && !cursor.is_null()).then_some((at, end))
+        };
+        let (at, end) = match fits(self.cursor.get()) {
+            Some(span) => span,
+            None => {
+                self.chunk_for(layout)?;
+                fits(self.cursor.get()).ok_or(AllocError)?
+            }
+        };
+        let cursor = self.cursor.get();
+        self.cursor.set(cursor.with_addr(end));
+        // SAFETY: `at` is in the current chunk (`floor <= cursor <= at < end <= chunk end`), so
+        // not null.
+        let ptr = unsafe { NonNull::new_unchecked(cursor.with_addr(at)) };
+        Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
+    }
+
+    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {}
+}
+
+// SAFETY: `#[repr(C)]`, its first field `Header::of::<TestArena>()`, made in `new` (the one
+// constructor) and never written after (the field is private).
+unsafe impl crate::Headed for TestArena {}
+
+// SAFETY: what `&TestArena` hands out stays live and in place for the borrow: nothing through a
+// shared borrow frees, rewinds or reuses a block (`deallocate` does nothing; the in-place
+// growth below takes only free bytes past the cursor); `reset` takes `&mut self`, and the drop
+// ownership. No lifetime in the type.
+unsafe impl crate::BumpAlloc for TestArena {}
+
+// Sound under `min_specialization`: a concrete type with no lifetime.
+impl crate::ExtendTop for TestArena {
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::Extension {
+        let (addr, cursor) = (ptr.addr().get(), self.cursor.get());
+        // The newest block ends at the cursor, inside the current chunk; any other block,
+        // this arena's or another's, does not (blocks never overlap).
+        let newest = old.size() > 0
+            && addr >= self.floor.get()
+            && addr.checked_add(old.size()) == Some(cursor.addr())
+            && addr.is_multiple_of(new.align());
+        let Some(end) = addr.checked_add(new.size()).filter(|&end| newest && end <= self.end.get()) else {
+            return Ok(None);
+        };
+        self.cursor.set(cursor.with_addr(end));
+        // The chunk's pointer, so the block's provenance covers its new bytes.
+        // SAFETY: `addr >= floor`, inside the current chunk, so not null.
+        let block = unsafe { NonNull::new_unchecked(cursor.with_addr(addr)) };
+        Ok(Some(NonNull::slice_from_raw_parts(block, new.size())))
+    }
+}
+
+/// A bump arena over another one that counts the calls an arena container must never make:
+/// `deallocate`, `grow` and `shrink` (none is passed on: a free is dropped, a resize is a fresh
+/// block and a copy). The evidence for [`Arena`](crate::Arena)'s point 1, for `FrameVec`,
+/// `FrameString`, `FrameDeque` and blaze-hash's `FrameMap`: a test runs a container over
+/// `Arena::of_frame(&Erased::new(CountingBump::new(&inline)))` and asserts
+/// [`CountingBump::assert_never_freed`]. Over an [`Inline`](crate::Inline) it also refuses when
+/// the buffer is full, for the failure paths, and passes on the one resize an arena container
+/// may ask for, growing the newest block in place ([`ExtendTop`](crate::ExtendTop)), counted in
+/// [`CountingBump::extends`].
+pub struct CountingBump<A> {
+    inner: A,
+    frees: AtomicUsize,
+    grows: AtomicUsize,
+    shrinks: AtomicUsize,
+    extends: AtomicUsize,
+}
+
+impl<A> CountingBump<A> {
+    /// Counts the calls made of `inner`, none yet.
+    pub const fn new(inner: A) -> CountingBump<A> {
+        CountingBump {
+            inner,
+            frees: AtomicUsize::new(0),
+            grows: AtomicUsize::new(0),
+            shrinks: AtomicUsize::new(0),
+            extends: AtomicUsize::new(0),
+        }
+    }
+
+    /// The blocks grown in place through [`ExtendTop`](crate::ExtendTop) (asked and granted).
+    pub fn extends(&self) -> usize {
+        self.extends.load(Relaxed)
+    }
+
+    /// The `deallocate` calls made.
+    pub fn frees(&self) -> usize {
+        self.frees.load(Relaxed)
+    }
+
+    /// The `grow` and `grow_zeroed` calls made.
+    pub fn grows(&self) -> usize {
+        self.grows.load(Relaxed)
+    }
+
+    /// The `shrink` calls made.
+    pub fn shrinks(&self) -> usize {
+        self.shrinks.load(Relaxed)
+    }
+
+    /// Panics, naming the count, unless no `deallocate`, `grow` or `shrink` was made.
+    #[track_caller]
+    pub fn assert_never_freed(&self) {
+        let (frees, grows, shrinks) = (self.frees(), self.grows(), self.shrinks());
+        assert!(
+            frees == 0 && grows == 0 && shrinks == 0,
+            "an arena container called the arena back: {frees} deallocate, {grows} grow, {shrinks} shrink"
+        );
+    }
+}
+
+impl<A> CountingBump<A> {
+    /// A fresh block of `new` with the first `old.size()` bytes of `ptr`'s block: a resize
+    /// without a free.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is a live block of `old` from this allocator and `new.size() >= copy`.
+    unsafe fn moved(&self, ptr: NonNull<u8>, copy: usize, new: Layout) -> Result<NonNull<[u8]>, AllocError>
+    where
+        A: Allocator,
+    {
+        let block = self.inner.allocate(new)?;
+        // SAFETY: the caller's contract: `copy` bytes of the old block are live, and the fresh
+        // block has room for them and does not overlap a live block.
+        unsafe { core::ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast::<u8>().as_ptr(), copy) };
+        Ok(block)
+    }
+}
+
+// SAFETY: a block is the inner allocator's, handed out once and never given back (a free is
+// counted and dropped), so blocks never overlap; a resize is a fresh block of the inner one
+// with the bytes copied, the old block left as it was.
+unsafe impl<A: Allocator> Allocator for CountingBump<A> {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.inner.allocate(layout)
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {
+        self.frees.fetch_add(1, Relaxed);
+    }
+
+    unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.grows.fetch_add(1, Relaxed);
+        // SAFETY: the caller's contract for `grow`: `new` is at least `old`.
+        unsafe { self.moved(ptr, old.size(), new) }
+    }
+
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.grows.fetch_add(1, Relaxed);
+        // SAFETY: as `grow`.
+        let block = unsafe { self.moved(ptr, old.size(), new)? };
+        // SAFETY: the bytes past `old.size()` are the fresh block's own.
+        unsafe { block.cast::<u8>().as_ptr().add(old.size()).write_bytes(0, block.len() - old.size()) };
+        Ok(block)
+    }
+
+    unsafe fn shrink(&self, ptr: NonNull<u8>, _old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.shrinks.fetch_add(1, Relaxed);
+        // SAFETY: the caller's contract for `shrink`: `new` is at most `old`, so its size of
+        // bytes are live.
+        unsafe { self.moved(ptr, new.size(), new) }
+    }
+}
+
+// SAFETY: nothing is given back to the inner arena (above), so a block lives as long as the
+// inner one keeps it: for a borrow of `self`, since `A: BumpAlloc` keeps it for the borrow of
+// `A` that `self` holds or is. Holds for every lifetime in `A`.
+unsafe impl<A: crate::BumpAlloc> crate::BumpAlloc for CountingBump<A> {}
+
+// Sound under `min_specialization`: a concrete type (a generic `CountingBump<A: Allocator>`
+// would add a bound the struct does not have). The one inner arena the tests count over.
+impl<const BYTES: usize> crate::ExtendTop for CountingBump<&crate::Inline<BYTES>> {
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::Extension {
+        // SAFETY: the caller's contract, passed on.
+        let grown = unsafe { crate::ExtendTop::extend_top(&self.inner, ptr, old, new) };
+        if matches!(grown, Ok(Some(_))) {
+            self.extends.fetch_add(1, Relaxed);
+        }
+        grown
+    }
+}
+
 /// The byte a fresh block is filled with.
 pub const POISON: u8 = 0xA5;
 

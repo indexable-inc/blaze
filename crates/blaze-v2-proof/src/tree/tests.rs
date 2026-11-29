@@ -36,13 +36,9 @@ fn model(root: &Path, skip: &[String]) -> [u8; 32] {
                 visit(&path, &child, skip, files, links);
             } else if meta.is_file() {
                 let bytes = fs::read(&path).unwrap();
-                let mut digest = Vec::new();
-                hex(&b3::hash(&bytes), &mut digest);
+                let digest = b3::hash(&bytes);
                 let executable = u8::from(super::executable(&path, &meta));
-                files.push(format!(
-                    "f\0{child}\0{executable}\0{}\n",
-                    String::from_utf8(digest).unwrap()
-                ));
+                files.push(format!("f\0{child}\0{executable}\0{}\n", blaze_hex::Hex(&digest)));
             }
         }
     }

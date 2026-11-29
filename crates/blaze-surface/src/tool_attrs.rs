@@ -73,10 +73,11 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// Every `blaze::` attribute this build knows, sorted by name: the extensions ledger's section 3
 /// (2026-11-16), every one known and unchecked today but `args` (rule 83, 2026-11-17),
 /// `capability` and `handle` (two-tier sans-IO firewall, 2026-11-27), `cost` (checked complexity
-/// contracts, 2026-11-27), and `max_state_bytes` and `syscalls` (sans-IO machine state budget and
-/// syscall policy, 2026-11-28). A stage that starts to check one, or the verdict that removes
-/// one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 57] = {
+/// contracts, 2026-11-27), `linear`, `consumes`, `holds`, `must_handle` (the linearity pass,
+/// 2026-11-27), and `max_state_bytes` and `syscalls` (sans-IO machine state budget and syscall
+/// policy, 2026-11-28). A stage that starts to check one, or the verdict that removes one,
+/// changes its `state` here and nowhere else.
+pub const KNOWN: [KnownAttr; 63] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -86,6 +87,9 @@ pub const KNOWN: [KnownAttr; 57] = {
         KnownAttr { name: "args", state: State::Checked(Syntax), planned: Syntax },
         known("attr", Comptime),
         known("bits", Syntax),
+        // `#![blaze::bound_root = "<why>"]`: a file that makes root allocators by design (the
+        // scheduler's task frames); blaze-lint `freestanding-bound` reads it (rules.rs FILE_MARKS).
+        known("bound_root", Effects),
         known("bounded_turn", Effects),
         known("cache", Comptime),
         known("canonical_cbor", Comptime),
@@ -94,7 +98,13 @@ pub const KNOWN: [KnownAttr; 57] = {
         // `capability-in-sans-io` (blaze-typeck rules/capability.rs), read from `AdtRow::capability`.
         KnownAttr { name: "capability", state: State::Checked(Ownership), planned: Ownership },
         known("checkfree", Proofs),
-        known("consumes", Ownership),
+        // `linear`, `consumes`, `holds` and `must_handle` (linear.md, errors-must-be-handled.md
+        // phase 2): checked by the borrow check's linearity pass (front2 borrow_linear.rs over
+        // blaze-flow-lower linear.rs), read from `AdtRow::linear` and `FnQualifiers::consumes`.
+        // Not checked yet, by name in linear.md "Status": rule 4's generic instantiation (a
+        // marked value moved into a call is consumed, whatever the callee does), rule 6's
+        // abandonment, rule 7's impl exemption, closure and `async` bodies (refused).
+        KnownAttr { name: "consumes", state: State::Checked(Ownership), planned: Ownership },
         known("contract_test", Proofs),
         // Opt-in checked complexity contract (`#[blaze::cost(...)]` on fns and loops): checked by
         // the body check's `cost-contract` (blaze-typeck rules/cost.rs), read from `FnHead::cost`.
@@ -104,6 +114,9 @@ pub const KNOWN: [KnownAttr; 57] = {
         // does the IO the core asks for (D170 C5; blaze-lint `RootMarks`, `sans-io-core`).
         known("driver", Effects),
         known("drop", Ownership),
+        // `#[blaze::drop_with]` on blaze-own's `DropWith` trait (drop-with.md): the trait the
+        // implicit teardown elaborates; that elaboration is not built, so no stage reads it.
+        known("drop_with", Ownership),
         known("early_drop", Ownership),
         known("edition", Syntax),
         known("effects", Effects),
@@ -114,9 +127,12 @@ pub const KNOWN: [KnownAttr; 57] = {
         // `#[blaze::capability]` fields (blaze-typeck rules/capability.rs, `AdtRow::handle`).
         KnownAttr { name: "handle", state: State::Checked(Ownership), planned: Ownership },
         known("handles", Ownership),
-        known("holds", Ownership),
+        KnownAttr { name: "holds", state: State::Checked(Ownership), planned: Ownership },
+        // `#![blaze::host_glue]`: a file that selects the host's own system calls; blaze-lint
+        // `host-target-fact` reads it (rules.rs FILE_MARKS).
+        known("host_glue", Effects),
         known("invariant", Proofs),
-        known("linear", Ownership),
+        KnownAttr { name: "linear", state: State::Checked(Ownership), planned: Ownership },
         known("lock_checked", Effects),
         // `#[blaze::lock_exception(tried = "published"|"gathered"|"claimed", why = "..")]` on
         // the statement, field, static, const or item that constructs a lock: which D179 shape
@@ -130,6 +146,7 @@ pub const KNOWN: [KnownAttr; 57] = {
         known("may_suspend", Effects),
         known("memo", Comptime),
         known("multiversion", Codegen),
+        KnownAttr { name: "must_handle", state: State::Checked(Ownership), planned: Ownership },
         known("noalloc", Effects),
         known("nonblocking", Effects),
         known("nopanic", Effects),
@@ -139,6 +156,7 @@ pub const KNOWN: [KnownAttr; 57] = {
         known("policy", Effects),
         known("program_lifetime", Effects),
         known("pure", Effects),
+        known("query", Proofs),
         known("records", Syntax),
         known("reflect", Comptime),
         known("renders_positions", Effects),
@@ -147,6 +165,9 @@ pub const KNOWN: [KnownAttr; 57] = {
         known("simd", Codegen),
         known("specialization", Traits),
         known("specialization_trait", Traits),
+        // `#![blaze::spelling_table = "<why>"]`: a file of spellings the language itself defines;
+        // blaze-lint `path-by-spelling` reads it (rules.rs FILE_MARKS).
+        known("spelling_table", Syntax),
         // Declared syscall set (`#[blaze::syscalls(...)]` on driver/capability items): checked
         // against inferred syscall effects (`blaze-typeck` capability/syscall policy).
         KnownAttr { name: "syscalls", state: State::Checked(Effects), planned: Effects },

@@ -65,7 +65,7 @@ pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<
             continue;
         }
         let next = input.kind(at + 1);
-        let attribute_before = std::mem::replace(&mut after_attribute, false);
+        let attribute_before = core::mem::replace(&mut after_attribute, false);
         match kind {
             EOF => return None,
             T!['{'] => depth += 1,
@@ -119,7 +119,7 @@ mod tests {
         let mut at = start;
         loop {
             let (kind, next) = (input.kind(at), input.kind(at + 1));
-            let attribute_before = std::mem::replace(&mut after_attribute, false);
+            let attribute_before = core::mem::replace(&mut after_attribute, false);
             match kind {
                 EOF => return None,
                 T!['{'] => depth += 1,

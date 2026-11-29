@@ -2,8 +2,8 @@
 
 //! Format list-like expressions and items.
 
-use std::cmp;
-use std::iter::Peekable;
+use core::cmp;
+use core::iter::Peekable;
 
 use crate::span::{BytePos, Span};
 
@@ -243,7 +243,7 @@ where
         _ if pre_line_comments => return DefinitiveListTactic::Vertical,
         ListTactic::Horizontal => return DefinitiveListTactic::Horizontal,
         ListTactic::Vertical => return DefinitiveListTactic::Vertical,
-        ListTactic::LimitedHorizontalVertical(limit) => ::std::cmp::min(width, limit),
+        ListTactic::LimitedHorizontalVertical(limit) => ::core::cmp::min(width, limit),
         ListTactic::Mixed | ListTactic::HorizontalVertical => width,
     };
 

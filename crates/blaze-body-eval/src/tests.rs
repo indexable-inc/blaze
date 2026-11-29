@@ -170,7 +170,7 @@ impl Tw {
             vt_vec.push(v);
         }
         vt_vec.sort_by_key(|v| v.key);
-        let rec = ConstRecord { key, data, reads: OwnVec::new_in(alloc), fns: fn_vec, vtables: vt_vec };
+        let rec = ConstRecord { key, data, reads: OwnVec::new_in(alloc), fns: fn_vec, vtables: vt_vec, type_ids: OwnVec::new_in(alloc) };
         self.extra_records.push((key, rec));
         self
     }
@@ -417,6 +417,7 @@ fn make_u32_record(val: u32) -> ConstRecord<Alloc<'static>> {
         reads: OwnVec::new_in(alloc),
         fns: OwnVec::new_in(alloc),
         vtables: OwnVec::new_in(alloc),
+        type_ids: OwnVec::new_in(alloc),
     }
 }
 

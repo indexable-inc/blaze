@@ -48,7 +48,6 @@
 //! - Strings that share nothing (hashes, random keys): the saving is only the 4-byte end down
 //!   to 1 or 2 length bytes; FSST or a dictionary may do better where bytes repeat inside.
 
-use blaze_int::Int;
 use blaze_own::AVec;
 
 use super::{EncError, len32, patch32, put, read8, read32};
@@ -103,67 +102,38 @@ fn lcp(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// `v` as minimal LEB128: the bytes and how many.
-fn varint(v: u32) -> ([u8; VARINT], usize) {
-    let mut out = [0u8; VARINT];
-    let mut v = v;
-    let mut n = 0;
-    while n < VARINT {
-        let low = (v & 0x7f).truncate_to::<u8>();
-        v >>= 7;
-        if v == 0 {
-            out[n] = low;
-            n += 1;
-            break;
-        }
-        out[n] = low | 0x80;
-        n += 1;
-    }
-    (out, n)
-}
-
+/// `v` as minimal LEB128 (blaze-leb128, the one home).
 fn put_varint(out: &mut AVec<'_, u8>, v: u32) -> Result<(), EncError> {
-    let (bytes, n) = varint(v);
+    let (bytes, n) = blaze_leb128::encode_u64(u64::from(v));
     put(out, &bytes[..n])
 }
 
 /// The LEB128 length at `*at`, before `end`: minimal, at most 5 bytes, a `u32`; else the
 /// corruption, at `base + ` its byte.
 fn read_varint(data: &[u8], at: &mut usize, end: usize, base: usize) -> Result<u32, EncError> {
+    use blaze_leb128::LebError;
     let corrupt = |what, off: usize| EncError::Corrupt { what, at: base + off };
-    let mut v = 0u32;
-    for i in 0..VARINT {
-        if *at >= end {
-            return Err(corrupt("a length past its bucket's end", *at));
-        }
-        let byte = data[*at];
-        *at += 1;
-        if i == VARINT - 1 && byte & 0xf0 != 0 {
-            return Err(corrupt("a length past u32", *at - 1));
-        }
-        v |= u32::from(byte & 0x7f) << (7 * i);
-        if byte & 0x80 == 0 {
-            if i > 0 && byte == 0 {
-                return Err(corrupt("a length not in its fewest bytes", *at - 1));
-            }
-            return Ok(v);
-        }
-    }
-    Err(corrupt("a length past u32", *at))
+    let start = *at;
+    // At most five bytes, none at or past `end`: a fifth byte that goes on, or holds bits past
+    // 32, is past u32 at that byte.
+    let window = data.get(start..end.min(start + VARINT)).unwrap_or(&[]);
+    let mut read = 0;
+    let past = || corrupt("a length past u32", start + VARINT - 1);
+    let wide = blaze_leb128::read_u64_shortest(window, &mut read).map_err(|error| match error {
+        LebError::Truncated if window.len() == VARINT => past(),
+        LebError::Truncated => corrupt("a length past its bucket's end", start + window.len()),
+        LebError::NotShortest { len, .. } => corrupt("a length not in its fewest bytes", start + len - 1),
+        LebError::Overflow | LebError::PlaceTooSmall { .. } => past(),
+    })?;
+    let v = u32::try_from(wide).map_err(|_| past())?;
+    *at = start + read;
+    Ok(v)
 }
 
 /// The LEB128 length at `*at` of a column [`FrontView::open`] checked.
 #[inline]
 fn varint_at(data: &[u8], at: &mut usize) -> usize {
-    let mut v = 0u32;
-    for i in 0..VARINT {
-        let byte = data[*at];
-        *at += 1;
-        v |= u32::from(byte & 0x7f) << (7 * i);
-        if byte & 0x80 == 0 {
-            break;
-        }
-    }
+    let v = blaze_leb128::read_u32(data, at).expect("a length `FrontView::open` checked");
     blaze_int::idx(v)
 }
 
@@ -481,6 +451,8 @@ mod tests {
     //! the strings for present and absent keys, equal input writes equal bytes, the writer
     //! refuses an unsorted or repeated string by index, `open` refuses damage by name, a short
     //! buffer is `EncError::Buffer`, and a path corpus codes under half of the plain column.
+
+    use std::{format, println, string::String, vec, vec::Vec};
 
     use blaze_own::{AVec, Alloc};
     use blaze_sim::{Config, Tape};

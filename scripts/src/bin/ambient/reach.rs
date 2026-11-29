@@ -13,7 +13,7 @@
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "reach-sites"}'
 
 use super::heap::{
-    ColumnSpec, RatchetCounts, RatchetSite, TableListError, TablePolicy, added_since, check_table_problems, entry_file, load_table_rows,
+    ColumnSpec, RatchetCounts, RatchetSite, TableListError, TablePolicy, check_table_problems, entry_file, load_table_rows, table_base,
     parse_table_rows, render_table, report_problems, row_text, tally_table, write_table,
 };
 use super::*;
@@ -52,7 +52,10 @@ and called bare is not seen.
                             lowered by `reach-write`
               reach-write   writes the list from the tree; refuses when a crate is over its
                             row (the list only falls; a new program's entry is the one reason
-                            to raise `world`, by hand, saying so in the change)
+                            to raise `world`, by hand, saying so in the change); given `base`,
+                            a crate files moved into whole from other crates is first held at
+                            what they held there (a split), and a moved file that grew is
+                            refused, by the check too
               reach-report  each crate's calls outside test code and in it, by column, the
                             largest first: the migration's table
               reach-sites   each call outside test code: crate, path:line, column, call
@@ -65,7 +68,7 @@ const REACH_HEADER: &str = "# The calls that reach an ambient authority with no 
                             # D104), outside test code, by crate (its directory under crates/): the clock, the\n\
                             # environment and process facts, randomness, the process's exit, a whole world (`Io::native`,\n\
                             # `Os::process` outside an entry's `fn main`, `Io` in a `main` signature) and a test's root.\n\
-                            # Only falls; a crate with no row is held to 0 in every column.\n\
+                            # Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base.\n\
                             # Written by scripts/src/bin/ambient.rs (`{\"command\": \"reach-write\"}`), checked by\n\
                             # `{\"command\": \"reach-check\"}`.\n\
                             # crate\tclock\tenv\trandom\texit\tworld\ttest_root\n";
@@ -563,16 +566,22 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         println!("{SCRIPT}: outside tests {}; in tests {}", summary(totals(|it| &it.0)), summary(totals(|it| &it.1)));
         return;
     }
-    let (listed, rows) = load_table_rows(&REACH_POLICY, root, command == "reach-write");
+    let (listed, mut rows) = load_table_rows(&REACH_POLICY, root, command == "reach-write");
+    let at_base = base.map(|base| table_base(&REACH_POLICY, root, base, &counts, |it: &ReachUse| it.column().at(), count_reach));
+    let grown = || at_base.as_ref().map_or(Vec::new(), |at| at.moves.grown(REACH_LIST, &REACH_POLICY.columns.map(|it| it.name), REACH_POLICY.rule));
     if command == "reach-write" {
-        // The first write takes the tree as it stands; after it, rows only fall.
-        let over = if listed.is_some() { reach_problems(&counts, &rows, None).0 } else { Vec::new() };
+        // The first write takes the tree as it stands; after it, rows only fall, but for a crate
+        // files moved into whole, given `base` (`TableBase::raise`).
+        if let Some(at) = &at_base {
+            at.raise(&mut rows);
+        }
+        let over = if listed.is_some() { [reach_problems(&counts, &rows, None).0, grown()].concat() } else { Vec::new() };
         write_table(REACH_LIST, root, &over, &render_reach(&counts));
         println!("{SCRIPT}: wrote {REACH_LIST}: outside tests {}", summary(totals(|it| &it.0)));
         return;
     }
-    let added = base.map(|base| added_since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())));
-    let (over, under) = reach_problems(&counts, &rows, added.as_ref());
+    let (mut over, under) = reach_problems(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
+    over.extend(grown());
     report_problems(&over, &under);
     println!("{SCRIPT}: outside tests {}, each crate at or under its row in {REACH_LIST}", summary(totals(|it| &it.0)));
 }

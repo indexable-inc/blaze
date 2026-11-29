@@ -16,7 +16,7 @@ impl<'a> VersionChunkIter<'a> {
 
     fn parse_numeric_chunk(
         &mut self,
-        mut chars: std::str::CharIndices<'a>,
+        mut chars: core::str::CharIndices<'a>,
     ) -> Option<VersionChunk<'a>> {
         let mut end = self.start;
         let mut is_end_of_chunk = false;
@@ -54,7 +54,7 @@ impl<'a> VersionChunkIter<'a> {
 
     fn parse_str_chunk(
         &mut self,
-        mut chars: std::str::CharIndices<'a>,
+        mut chars: core::str::CharIndices<'a>,
     ) -> Option<VersionChunk<'a>> {
         let mut end = self.start;
         let mut is_end_of_chunk = false;
@@ -135,26 +135,26 @@ enum MoreLeadingZeros {
 /// Compare two identifiers based on the version sorting algorithm described in [the style guide]
 ///
 /// [the style guide]: https://doc.rust-lang.org/nightly/style-guide/#sorting
-pub(crate) fn version_sort(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn version_sort(a: &str, b: &str) -> core::cmp::Ordering {
     let iter_a = VersionChunkIter::new(a);
     let iter_b = VersionChunkIter::new(b);
     let mut more_leading_zeros = MoreLeadingZeros::Equal;
 
     for either_or_both in iter_a.zip_longest(iter_b) {
         match either_or_both {
-            EitherOrBoth::Left(_) => return std::cmp::Ordering::Greater,
-            EitherOrBoth::Right(_) => return std::cmp::Ordering::Less,
+            EitherOrBoth::Left(_) => return core::cmp::Ordering::Greater,
+            EitherOrBoth::Right(_) => return core::cmp::Ordering::Less,
             EitherOrBoth::Both(a, b) => match (a, b) {
                 (VersionChunk::Underscore, VersionChunk::Underscore) => {
                     continue;
                 }
-                (VersionChunk::Underscore, _) => return std::cmp::Ordering::Less,
-                (_, VersionChunk::Underscore) => return std::cmp::Ordering::Greater,
+                (VersionChunk::Underscore, _) => return core::cmp::Ordering::Less,
+                (_, VersionChunk::Underscore) => return core::cmp::Ordering::Greater,
                 (VersionChunk::Str(ca), VersionChunk::Str(cb))
                 | (VersionChunk::Str(ca), VersionChunk::Number { source: cb, .. })
                 | (VersionChunk::Number { source: ca, .. }, VersionChunk::Str(cb)) => {
                     match ca.cmp(&cb) {
-                        std::cmp::Ordering::Equal => {
+                        core::cmp::Ordering::Equal => {
                             continue;
                         }
                         order @ _ => return order,
@@ -172,7 +172,7 @@ pub(crate) fn version_sort(a: &str, b: &str) -> std::cmp::Ordering {
                         ..
                     },
                 ) => match va.cmp(&vb) {
-                    std::cmp::Ordering::Equal => {
+                    core::cmp::Ordering::Equal => {
                         if lza == lzb {
                             continue;
                         }
@@ -191,8 +191,8 @@ pub(crate) fn version_sort(a: &str, b: &str) -> std::cmp::Ordering {
     }
 
     match more_leading_zeros {
-        MoreLeadingZeros::Equal => std::cmp::Ordering::Equal,
-        MoreLeadingZeros::Left => std::cmp::Ordering::Less,
-        MoreLeadingZeros::Right => std::cmp::Ordering::Greater,
+        MoreLeadingZeros::Equal => core::cmp::Ordering::Equal,
+        MoreLeadingZeros::Left => core::cmp::Ordering::Less,
+        MoreLeadingZeros::Right => core::cmp::Ordering::Greater,
     }
 }

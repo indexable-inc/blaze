@@ -25,7 +25,8 @@
 //! checks and are not a tree this wrote can make a read of the tree panic on an index out of
 //! bounds, never read outside the bytes.
 
-use std::{ops::Range, sync::OnceLock};
+use core::ops::Range;
+use std::sync::OnceLock;
 
 use blaze_bytes::{
     le::{get_u32 as u32_at, get_u64 as u64_at},
@@ -84,13 +85,13 @@ pub struct ImageError {
     pub what: &'static str,
 }
 
-impl std::fmt::Display for ImageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ImageError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{} (the tree record at byte {})", self.what, self.at)
     }
 }
 
-impl std::error::Error for ImageError {}
+impl core::error::Error for ImageError {}
 
 impl FlatTree {
     /// Appends the tree, with the lazy parts parsed so far and their errors, to `out` as a
@@ -398,7 +399,7 @@ impl Record<'_> {
                 let at = errors_at + ERROR * 4 * error;
                 let (start, end) = (row(at, 0), row(at, 1));
                 let message = messages.get(row(at, 2)..row(at, 2).saturating_add(row(at, 3)));
-                let message = message.and_then(|it| std::str::from_utf8(it).ok());
+                let message = message.and_then(|it| core::str::from_utf8(it).ok());
                 let (Some(message), true) = (message, start <= end) else {
                     return Err(self.wrong("an error of a part that is not one"));
                 };

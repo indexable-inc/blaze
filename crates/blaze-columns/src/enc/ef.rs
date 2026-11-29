@@ -726,6 +726,8 @@ mod tests {
     //! take (sparse, dense, clustered, runs, ids at 0 and at the bound); the bytes `open`
     //! refuses, each by name; the builder's refusals; the module doc's size table.
 
+    use std::{format, string::String};
+
     use blaze_int::Int;
     use blaze_own::{AVec, Alloc, Vec};
     use blaze_sim::{Broke, Config, Tape};

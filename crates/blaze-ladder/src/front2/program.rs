@@ -38,7 +38,7 @@ use super::test_entry::{EntryShape, TestEntryRefusal};
 use super::spell::Spelling;
 use super::types::Why;
 use super::world_items::BodyWorld;
-use crate::front::{At, FnKind, FnLang, HOSTED_START, LitTexts, int_value, string_bytes};
+use crate::front_words::{At, FnKind, FnLang, HOSTED_START, LitTexts, int_value, string_bytes};
 use blaze_hash::HashMap;
 use blaze_lower::head;
 use std::boxed::Box;
@@ -56,6 +56,9 @@ mod left_out;
 /// `symbols_of` and the link table on ring's in-body `prefixed_extern!`: one symbol.
 #[cfg(test)]
 mod ring_in_body_tests;
+/// `#[linkage = ".."]` read once (`linkage_of`), honoured or refused by name, never absent.
+#[cfg(test)]
+mod linkage_tests;
 pub use left_out::{LeftAt, LeftOut};
 pub mod lazy;
 pub mod walk_report;
@@ -109,6 +112,9 @@ pub enum Front2Refusal {
     NoHead { function: Box<str> },
     /// A fn's attributes could not be read from its signature's lowering.
     Attrs { function: Box<str>, why: Box<str> },
+    /// Fn `item`'s `#[linkage = ".."]` is one blaze does not build as Rust does, or no linkage
+    /// ([`linkage_of`]): never read as absent.
+    Linkage { item: Box<str>, refused: LinkageRefused },
     /// The names source did not list crate `krate`'s items (over records: its items record
     /// did not read; the error is in the source's log).
     Unlisted { krate: usize },
@@ -204,6 +210,7 @@ impl core::fmt::Display for Front2Refusal {
             }
             Front2Refusal::NoHead { function } => write!(f, "front2: `{function}` has no head in the store (front2's)"),
             Front2Refusal::Attrs { function, why } => write!(f, "front2: `{function}`'s attributes: {why}"),
+            Front2Refusal::Linkage { item, refused } => write!(f, "front2: `{item}`: {refused}"),
             Front2Refusal::Unlisted { krate } => write!(f, "front2: the items of crate {krate} were not listed by the names source"),
             Front2Refusal::Unplaced { function } => write!(f, "front2: whether an `extern` block declares `{function}` was not answered by the names source"),
             Front2Refusal::Abi { function, abi } => write!(f, "front2: `{function}`'s ABI {abi:?} is neither Rust nor C"),
@@ -261,21 +268,37 @@ struct Tabled<'n> {
 }
 
 /// A body's literals as the back half reads them: each value by its id, sorted, and their
-/// texts (as the old front's `BodyRow`).
-#[derive(Default)]
+/// texts (as the old front's `BodyRow`). The values are in the allocator the program keeps
+/// them in for as long as it holds the body ([`Literals::new`]: the store's `tys.alloc()`).
 struct Literals {
     texts: LitTexts,
-    ints: Vec<(ExprId, u128), Global>,
-    int_pats: Vec<(PatId, u128), Global>,
-    strings: Vec<(ExprId, Box<[u8], Global>), Global>,
+    ints: Vec<(ExprId, u128), Alloc<'static>>,
+    int_pats: Vec<(PatId, u128), Alloc<'static>>,
+    strings: Vec<(ExprId, Box<[u8], Alloc<'static>>), Alloc<'static>>,
     /// Each float literal: its text rounded to the nearest `f64` and `f32` ([`float_bits`]).
-    floats: Vec<(ExprId, (u64, u32)), Global>,
+    floats: Vec<(ExprId, (u64, u32)), Alloc<'static>>,
     /// Each float literal pattern's magnitude (the `-` of a `NegLit` dropped), as `floats`.
-    float_pats: Vec<(PatId, (u64, u32)), Global>,
+    float_pats: Vec<(PatId, (u64, u32)), Alloc<'static>>,
     /// Each string or byte string literal pattern's bytes, unescaped.
-    str_pats: Vec<(PatId, Box<[u8], Global>), Global>,
+    str_pats: Vec<(PatId, Box<[u8], Alloc<'static>>), Alloc<'static>>,
     /// Each `format_args!` template the builder reads (fmt_template.rs), by expression, sorted.
-    templates: Vec<(ExprId, super::fmt_template::Template), Global>,
+    templates: Vec<(ExprId, super::fmt_template::Template), Alloc<'static>>,
+}
+
+impl Literals {
+    /// No literal, its tables in `alloc`.
+    fn new(alloc: Alloc<'static>) -> Literals {
+        Literals {
+            texts: LitTexts::default(),
+            ints: Vec::new_in(alloc),
+            int_pats: Vec::new_in(alloc),
+            strings: Vec::new_in(alloc),
+            floats: Vec::new_in(alloc),
+            float_pats: Vec::new_in(alloc),
+            str_pats: Vec::new_in(alloc),
+            templates: Vec::new_in(alloc),
+        }
+    }
 }
 
 /// A float literal's text (`1.5`, `2e-3_f32`, `1_000.0`) rounded once to the nearest `f64`
@@ -405,12 +428,13 @@ impl Front2Program<'_> {
 }
 
 /// One trait as a trait object sees it (blaze-build's `vtable::ObjectTrait`, owned).
+/// Its rows live in the program's type table's allocator (`store.tys.alloc()`), as `super_tys`.
 struct ObjectTable {
-    supers: Vec<blaze_build::vtable::ObjectSuper, Global>,
+    supers: Vec<blaze_build::vtable::ObjectSuper, Alloc<'static>>,
     /// The portable type table holding `supers`' argument trees (`None` when no supertrait
     /// carries generic arguments).
     super_tys: Option<PortableTys<'static>>,
-    methods: Vec<blaze_build::vtable::ObjectMethod, Global>,
+    methods: Vec<blaze_build::vtable::ObjectMethod, Alloc<'static>>,
     shape: ContentId,
 }
 
@@ -586,14 +610,16 @@ pub(super) fn ensure_want<'n, S: super::source::NamesSource<'n>>(
 }
 
 /// `tables` (the whole program passes an empty map once; the lazy program its own map, per
-/// body, so a trait is made once per command).
-fn object_tables<'n, S: super::source::NamesSource<'n>>(
+/// body, so a trait is made once per command). `asked` and `tables` are in their owner's
+/// allocator (`A`, `M`); the tables' rows in `store.tys.alloc()`, the walk's scratch in
+/// `store.work_alloc()`.
+fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocator, M: core::alloc::Allocator + Clone>(
     r: &mut Records<'_, 'n, S>,
-    mut asked: Vec<ItemKey, Global>,
-    tables: &mut HashMap<ItemKey, ObjectTable, Global>,
+    mut asked: Vec<ItemKey, A>,
+    tables: &mut HashMap<ItemKey, ObjectTable, M>,
     mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
 ) -> Result<(), Front2Refusal> {
-    let mut refused: HashMap<ItemKey, (), Global> = HashMap::new_in(Global);
+    let mut refused: HashMap<ItemKey, (), Alloc<'static>> = HashMap::new_in(r.store.work_alloc());
     let mut steps = 0;
     while let Some(&k) = asked.last() {
         steps += 1;
@@ -620,9 +646,9 @@ fn object_tables<'n, S: super::source::NamesSource<'n>>(
             let supers_written = r.store.maps.supers.get(&lib).ok_or_else(|| String::from("made, but no supertraits filed under its key"))?;
             let view = r.store.tys.view();
             let err_super = |sk: ItemKey, detail: core::fmt::Arguments<'_>| format!("its supertrait {}: {detail}", fn_shown(r, sk));
-            let mut supers = Vec::with_capacity_in(supers_written.len(), Global);
+            let mut supers = Vec::with_capacity_in(supers_written.len(), r.store.tys.alloc());
             let mut super_tys: Option<PortableTys<'static>> = None;
-            let mut copied: Vec<PTy, Global> = Vec::new_in(Global);
+            let mut copied: Vec<PTy, Alloc<'static>> = Vec::new_in(r.store.work_alloc());
             let mut waiting = false;
             for &(s, args) in supers_written.iter() {
                 let sk = checker_of(s);
@@ -661,7 +687,7 @@ fn object_tables<'n, S: super::source::NamesSource<'n>>(
             }
             let allow_by_value_self = r.index.lang("fn_once").is_some_and(|l| checker_of(l) == k)
                 || r.index.lang("async_fn_once").is_some_and(|l| checker_of(l) == k);
-            let mut methods = Vec::with_capacity_in(head.members.len(), Global);
+            let mut methods = Vec::with_capacity_in(head.members.len(), r.store.tys.alloc());
             for m in head.members.iter() {
                 let dispatch = match &m.shape {
                     tc::dyn_compat::MemberShape::Fn(f) => method_dispatch(m, f, allow_by_value_self),
@@ -687,7 +713,7 @@ fn object_tables<'n, S: super::source::NamesSource<'n>>(
                 h.update(&s.trait_.0.to_le_bytes()).update(&below).update(&s.args.len.to_le_bytes());
                 let list = super_view.list(s.args).map_err(|e| err_super(s.trait_, format_args!("arguments: {e:?}")))?;
                 for &a in list {
-                    crate::code_records::reads::term(&mut h, a, super_view)
+                    crate::code_records::reads::term(&mut h, a, super_view, r.store.work_alloc())
                         .map_err(|e| err_super(s.trait_, format_args!("argument digest: {e:?}")))?;
                 }
             }
@@ -1364,7 +1390,7 @@ fn table_program_fns<'n>(
         by_key.insert(key, fns.len());
         let at = head_abi::placed_ctor(names, front.keys.library_in(names, key));
         let none = Box::<str>::from("");
-        fns.push(Tabled { key, body: None, checked: None, kind: FnKind::Ctor, path: path.into_text(), at, abi: Abi::Rust, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), symbol: none, export: None, lits: Literals::default(), intrinsic: None });
+        fns.push(Tabled { key, body: None, checked: None, kind: FnKind::Ctor, path: path.into_text(), at, abi: Abi::Rust, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), symbol: none, export: None, lits: Literals::new(alloc), intrinsic: None });
     }
     let mut langs = [(LangItem::Drop, None); SEAM_LANGS.len()];
     for (slot, item) in langs.iter_mut().zip(SEAM_LANGS) {
@@ -1443,7 +1469,7 @@ impl<'n> Front2Program<'n> {
     /// Of a program made by [`Front2Program::survey`]: the left-out fn or item of the
     /// program's OWN crate (index 0 of the names) with the smallest key, named, and its cause;
     /// `None` when every left-out key is a library's. A run refuses such a program before it
-    /// starts ([`crate::run::run_program`]): a finding in the program's own text is its
+    /// starts ([`crate::run::build_stubbed`]): a finding in the program's own text is its
     /// writer's to fix, while a library fn blaze cannot check yet stops only the program that
     /// calls it. A member's crate is its container's (an impl's or a trait's).
     pub fn own_left_out(&self) -> Option<(Box<str>, Box<str>)> {
@@ -1508,7 +1534,7 @@ impl<'n> Front2Program<'n> {
             Starts::Tests(keys) | Starts::Within { roots: keys, .. } => super::linked::Linked::of_keys(names, keys, alloc),
         }
         .map_err(|e| Front2Refusal::Front(super::FrontError::Roots(e)))?;
-        let mut front = Front2::for_program(names, frame, user, &linked).map_err(Front2Refusal::Front)?;
+        let mut front = Front2::for_program_in(names, frame, user, &linked, alloc).map_err(Front2Refusal::Front)?;
         // Made before the roots: a Rust program's start reads `main`'s head (start.rs).
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
         store.pointers = super::receiver::Pointers::find(&front.index, front.resolver);
@@ -1521,8 +1547,11 @@ impl<'n> Front2Program<'n> {
         // The records, with the program's one constant evaluator, are made BEFORE the roots
         // are lowered: a root's written type may name a constant (`size_of::<[u32;
         // BUFFER_SIZE]>()` in `main`: the Reference, "Array types": the length is a constant
-        // expression, a const context), which its lowering asks for as `Why::NeedConst`.
-        let mut consts = Consts::default();
+        // expression, a const context), which its lowering asks for as `Why::NeedConst`. A
+        // root is lowered by the one loop that evaluates what a lowering needs and lowers
+        // again (front2/lower_made.rs), as every reached fn is (reach.rs); a bare `lower_fn`
+        // here returned the need as `main`'s refusal.
+        let mut consts = Consts::new_in(store.tys.alloc());
         let mut records = Records {
             names,
             keys: &mut front.keys,
@@ -1653,14 +1682,15 @@ pub enum StartOf {
 /// shelf-less program), which `RootStart` does not read. Reads crate 0's items and the linked
 /// crates' lang rows; no head, no body. [`Front2Program`]'s walk and `blaze run`'s choice of
 /// process (run.rs `entry_start`) both take it, so the two cannot disagree. `alloc` holds the
-/// link walk's lists for the call.
+/// link walk's and the entry rule's lists for the call (`'n`: the block exports' walk,
+/// nested_exports.rs `nested_entries`, reads the names in it).
 ///
 /// Generic over the names source (D124): over the solved names as the solved front asks it,
 /// and over the names RECORDS as `blaze run` asks it before anything is solved. The two give
 /// one answer by construction (tests/run_special.rs asserts it). A fact the source does not
 /// answer is [`Front2Refusal::StartFact`] naming it.
-pub fn start_of<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'_>) -> Result<StartOf, Front2Refusal> {
-    if let Some(e) = exported_entry(names)? {
+pub fn start_of<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'n>) -> Result<StartOf, Front2Refusal> {
+    if let Some(e) = exported_entry(names, alloc)? {
         return Ok(StartOf::Exported(e));
     }
     if names.crate_count() == 0 {
@@ -1682,9 +1712,10 @@ pub fn start_of<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'_
 /// each fn's attribute rows through its signature's lowering ([`symbols_of`]), the fns listed by
 /// the names library ([`Names::items`]); two fns under one symbol is [`Front2Refusal::TwoEntries`].
 /// The answer is a function of the program: candidates are ordered by key, never by the map.
-fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S) -> Result<Option<super::start::Entry2>, Front2Refusal> {
+/// `alloc` holds the candidate lists and each signature's lowering for the call.
+fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'n>) -> Result<Option<super::start::Entry2>, Front2Refusal> {
     // Crate 0's fn rows, in key order (both sources list by key).
-    let mut fns: Vec<LibKey, Global> = Vec::new_in(Global);
+    let mut fns: Vec<LibKey, Alloc<'n>> = Vec::new_in(alloc);
     let listed = names.each_item(0, &mut |key, _module| {
         if names.kind_of_item(key) == Some(blaze_surface::ItemKind::Function) {
             fns.push(key);
@@ -1693,7 +1724,7 @@ fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S) -> Result<Opt
     if !listed {
         return Err(Front2Refusal::Unlisted { krate: 0 });
     }
-    let mut found: Vec<(u8, LibKey, Box<str>), Global> = Vec::new_in(Global);
+    let mut found: Vec<(u8, LibKey, Box<str>), Alloc<'n>> = Vec::new_in(alloc);
     for &key in fns.iter() {
         // A free fn: never a member of a trait or an impl.
         if names.member_owner(key).is_some() {
@@ -1704,7 +1735,7 @@ fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S) -> Result<Opt
         // `symbols_of` reads a `#[no_mangle]` fn's export from the NAME it is given: the bare
         // name here, never `shown` (which appends the place for the TwoEntries message).
         // A module-level free fn: its own key holds its value rows.
-        let export = symbols_of(names, key, key, it.text, name)?.export;
+        let export = symbols_of(names, key, key, it.text, name, alloc)?.export;
         let rank = match export.as_deref() {
             Some(HOSTED_START) => 0,
             Some("main") => 1,
@@ -1724,7 +1755,7 @@ fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S) -> Result<Opt
     // Exports declared inside bodies (super::nested_exports; the Reference, "Items": "Items
     // may be declared in a block", and `no_mangle` exports one wherever it is written): D104's
     // `bstd::main` expansion declares `bstd_hosted_start` in the process's `main` body.
-    super::nested_exports::nested_entries(names, Alloc::global(), &mut found)?;
+    super::nested_exports::nested_entries(names, alloc, &mut found)?;
     found.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     match found.as_slice() {
         [] => Ok(None),
@@ -1760,6 +1791,119 @@ struct Symbols {
     extern_weak: bool,
 }
 
+/// A `#[linkage = ".."]` value: the nine LLVM linkages the pinned nightly reads
+/// (`feature(linkage)`; rustc_attr_parsing link_attrs.rs `LinkageParser`; any other string is
+/// "invalid linkage specified"). Read once by [`linkage_of`], for fns ([`symbols_of`]) and
+/// statics (statics.rs `static_attrs_of`) alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Linkage {
+    AvailableExternally,
+    Common,
+    ExternWeak,
+    External,
+    Internal,
+    LinkOnce,
+    LinkOnceOdr,
+    Weak,
+    WeakOdr,
+}
+
+impl Linkage {
+    /// Every value, in rustc's order.
+    pub const ALL: [Linkage; 9] = [
+        Linkage::AvailableExternally,
+        Linkage::Common,
+        Linkage::ExternWeak,
+        Linkage::External,
+        Linkage::Internal,
+        Linkage::LinkOnce,
+        Linkage::LinkOnceOdr,
+        Linkage::Weak,
+        Linkage::WeakOdr,
+    ];
+
+    /// The string the attribute writes.
+    pub const fn written(self) -> &'static str {
+        match self {
+            Linkage::AvailableExternally => "available_externally",
+            Linkage::Common => "common",
+            Linkage::ExternWeak => "extern_weak",
+            Linkage::External => "external",
+            Linkage::Internal => "internal",
+            Linkage::LinkOnce => "linkonce",
+            Linkage::LinkOnceOdr => "linkonce_odr",
+            Linkage::Weak => "weak",
+            Linkage::WeakOdr => "weak_odr",
+        }
+    }
+
+    /// Whether blaze's code and link model carries this linkage, so an item that writes it is
+    /// built as Rust builds it. blaze-code's records carry two bindings: a strong external
+    /// definition (every fn and static blaze makes) and a weak UNDEFINED reference
+    /// (`Space::WeakOutside`, null when nothing defines it). `external` is the first (what an
+    /// item without the attribute already is: visible by its symbol); `extern_weak` the second
+    /// (a foreign static's only; the item forms refuse it elsewhere). The seven others bind a
+    /// DEFINITION weakly, once per program, locally or not at all (`weak`, `weak_odr`,
+    /// `linkonce`, `linkonce_odr`, `common`, `internal`, `available_externally`): no record
+    /// carries that (blaze-export writes every definition `STB_GLOBAL`/`N_EXT`), so building one
+    /// would be a different program (a `weak` definition that must lose to a strong one would
+    /// clash or win instead).
+    pub const fn carried(self) -> bool {
+        matches!(self, Linkage::External | Linkage::ExternWeak)
+    }
+}
+
+/// Why a `#[linkage]` attribute is refused: never read as absent (rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkageRefused {
+    /// A value Rust reads that blaze's records cannot carry yet ([`Linkage::carried`]).
+    Unsupported { value: Linkage },
+    /// A string that is none of the nine values: Rust refuses it too ("invalid linkage
+    /// specified").
+    Unknown { written: Box<str> },
+    /// The attribute is not `#[linkage = "<string>"]`: its arguments as written.
+    Malformed { written: Box<str> },
+}
+
+impl core::fmt::Display for LinkageRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            LinkageRefused::Unsupported { value } => write!(
+                f,
+                "`#[linkage = \"{}\"]` is not supported yet: blaze's code records carry a strong external definition and a weak undefined reference only (program.rs `Linkage::carried`)",
+                value.written()
+            ),
+            LinkageRefused::Unknown { written } => write!(f, "`#[linkage = \"{written}\"]`: invalid linkage specified (not one of the nine values Rust reads)"),
+            LinkageRefused::Malformed { written } => write!(f, "`#[linkage{written}]`: the attribute takes one string, `#[linkage = \"..\"]`"),
+        }
+    }
+}
+
+/// Reads a `#[linkage]` attribute's arguments (`args`: the text after the path, `= "weak"`)
+/// into a value blaze builds as Rust does, or refuses it: an unknown or malformed value, or one
+/// blaze's records cannot carry ([`Linkage::carried`]).
+pub fn linkage_of(args: &str) -> Result<Linkage, LinkageRefused> {
+    let malformed = || LinkageRefused::Malformed { written: Box::from(args) };
+    let lit = args.trim().strip_prefix('=').ok_or_else(malformed)?.trim();
+    // A plain string, or a raw one (`r"weak"`, `r#"weak"#`); a value with escapes is no linkage
+    // name, so it is Unknown below once unquoted, never stripped of its backslashes.
+    let quoted = match lit.strip_prefix('r') {
+        Some(raw) => {
+            let opened = raw.trim_start_matches('#');
+            let hashes = raw.len() - opened.len();
+            let body_len = opened.len().checked_sub(hashes).ok_or_else(malformed)?;
+            if !opened.as_bytes()[body_len..].iter().all(|&b| b == b'#') {
+                return Err(malformed());
+            }
+            &opened[..body_len]
+        }
+        None => lit,
+    };
+    let inner = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or_else(malformed)?;
+    let value = Linkage::ALL.into_iter().find(|l| l.written() == inner).ok_or_else(|| LinkageRefused::Unknown { written: Box::from(inner) })?;
+    if value.carried() { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
+}
+
 /// The identifier a signature's lowering declares, `r#` dropped: the symbol `#[no_mangle]`
 /// gives a fn (the Reference, [abi.no_mangle]: "the symbol name for the function ... will be
 /// the same as the item's name"), wherever the fn is declared, in a block too.
@@ -1771,13 +1915,14 @@ fn declared_identifier<'b>(v: &blaze_lower::View<'b>) -> Option<&'b str> {
 
 /// `values_at`: the key whose value rows a `link_name`/`export_name` written as a macro call
 /// reads (links.rs `values_key`: `lib` itself, or a body's foreign declaration's library twin).
-fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, values_at: LibKey, text: &str, path: &str) -> Result<Symbols, Front2Refusal> {
+/// `scratch` holds the signature's lowering for the call.
+fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, values_at: LibKey, text: &str, path: &str, scratch: Alloc<'_>) -> Result<Symbols, Front2Refusal> {
     let refuse = |why: String| Front2Refusal::Attrs { function: path.into(), why: why.into_boxed_str() };
     let krate = names.crate_of(lib).ok_or_else(|| refuse(format!("no crate holds {:x}", lib)))?;
     let atoms = names.cfg_atoms(krate).ok_or_else(|| refuse(format!("crate {krate}'s cfg atoms are not read")))?;
     let edition = names.edition_of(krate).ok_or_else(|| refuse(format!("crate {krate}'s edition is not read")))?;
     let extensions = names.blaze_extensions(krate);
-    let sig = blaze_lower::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), Alloc::global())
+    let sig = blaze_lower::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), scratch)
         .map_err(|_| refuse(String::from("its signature needs a `cfg` the crate does not answer")))?;
     let v = sig.view();
     // A body (`{ .. }`, not `;`) is the signature lowering's own flag (blaze-lower machine.rs
@@ -1813,10 +1958,15 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "track_caller" => out.track_caller = true,
             "cold" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::COLD,
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
+            // Every value read, none taken as absent: `external` is what the fn already is,
+            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), the
+            // rest are refused here ([`Linkage::carried`]).
             "linkage" => {
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
-                if t.trim().trim_start_matches('=').trim().trim_matches('"') == "extern_weak" {
-                    out.extern_weak = true;
+                match linkage_of(t).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
+                    Linkage::ExternWeak => out.extern_weak = true,
+                    Linkage::External => {}
+                    other => return Err(Front2Refusal::Linkage { item: path.into(), refused: LinkageRefused::Unsupported { value: other } }),
                 }
             }
             "inline" => {
@@ -1880,7 +2030,7 @@ pub(super) fn foreign_static_symbol<'n, S: super::source::NamesSource<'n>>(names
     let (lib, text) = (head.lib, head.text);
     let row_path = super::row_path::RowPath::of(names, keys, store, k).map_err(|no| said(Front2Refusal::NoRowPath(no)))?;
     let values_at = super::links::values_key(names, store, lib);
-    let symbols = symbols_of(names, lib, values_at, text, row_path.text()).map_err(said)?;
+    let symbols = symbols_of(names, lib, values_at, text, row_path.text(), store.work_alloc()).map_err(said)?;
     let declared = super::panic_entry::local_name(store, k).map_err(|why| Box::<str>::from(why.form()))?;
     Ok(Some(Box::from(symbols.link_name.as_deref().or(declared).unwrap_or(row_path.ident()))))
 }
@@ -1932,11 +2082,18 @@ pub struct Unplaced {
 }
 
 /// Every literal's text and value of `body`, read through its lowering's view (the checker's
-/// ids are the view's), as the old front's `bodies` reads them.
-fn literals(body: &Body<'_>, path: &str) -> Result<Literals, Front2Refusal> {
+/// ids are the view's), as the old front's `bodies` reads them. The values are in `alloc`,
+/// which the program keeps them in while it holds the body (the store's `tys.alloc()`).
+fn literals(body: &Body<'_>, path: &str, alloc: Alloc<'static>) -> Result<Literals, Front2Refusal> {
     let view = body.lowered.view();
     let t = &body.typeck;
-    let mut out = Literals { templates: super::fmt_template::templates(body), ..Literals::default() };
+    let templates = super::fmt_template::templates(body, alloc).map_err(|u| Front2Refusal::Literal {
+        function: path.into(),
+        what: "a `format_args!` whose lowering's rows (expression, `FormatArgs`, pieces or their text) the view does not hold",
+        // `u.expr` is an index of `t.exprs`, which `expr_ranges` parallels (as below).
+        range: t.expr_ranges[u.expr.0 as usize],
+    })?;
+    let mut out = Literals { templates, ..Literals::new(alloc) };
     for (e, x) in t.exprs.iter().enumerate() {
         let tc::Expr::Lit(lit) = x else { continue };
         let id = ExprId(e as u32);
@@ -1949,12 +2106,12 @@ fn literals(body: &Body<'_>, path: &str) -> Result<Literals, Front2Refusal> {
         out.texts.expr_ranges.push(tc::Range { start, end: out.texts.text.len() as u32 });
         match lit {
             tc::Lit::Str | tc::Lit::ByteStr(_) => {
-                let bytes = string_bytes(text).ok_or_else(|| refuse("this escape in a string literal"))?;
+                let bytes = string_bytes(text, alloc).ok_or_else(|| refuse("this escape in a string literal"))?;
                 out.strings.push((id, bytes.into_boxed_slice()));
             }
             // `c".."` / `cr".."`: the bytes without the nul the builder adds (its `byte_str`).
             tc::Lit::CStr => {
-                let bytes = string_bytes(text).ok_or_else(|| refuse("this escape in a C string literal"))?;
+                let bytes = string_bytes(text, alloc).ok_or_else(|| refuse("this escape in a C string literal"))?;
                 out.strings.push((id, bytes.into_boxed_slice()));
             }
             tc::Lit::Int(_) | tc::Lit::Char => out.ints.push((id, int_value(text).ok_or_else(|| refuse("this integer or char literal"))?)),
@@ -1994,7 +2151,7 @@ fn literals(body: &Body<'_>, path: &str) -> Result<Literals, Front2Refusal> {
             }
             // `".."` and `b".."` alike (`string_bytes` reads both forms, as for expressions).
             tc::Lit::Str | tc::Lit::ByteStr(_) => {
-                let bytes = string_bytes(text).ok_or_else(|| refuse("this escape in a string literal pattern"))?;
+                let bytes = string_bytes(text, alloc).ok_or_else(|| refuse("this escape in a string literal pattern"))?;
                 out.str_pats.push((id, bytes.into_boxed_slice()));
             }
             // The builder asks no other literal pattern's value (a C string's, a `bool`'s).
@@ -2486,6 +2643,8 @@ impl FrontEnd for Front2Program<'_> {
         Some(self.fns.get(*self.by_key.get(&key)?)?.nounwind)
     }
 
+    /// KNOWN FALLBACK, the lazy front end's (lazy/front_end.rs `fn_attrs`): no row answers no
+    /// attributes until blaze-build's `Adts::fn_attrs` can say "not tabled".
     fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
         self.by_key.get(&key).and_then(|&i| self.fns.get(i)).map_or_else(blaze_lir::func::FnAttrs::default, |r| r.fn_attrs)
     }
@@ -2579,6 +2738,10 @@ impl blaze_build::type_name::TypeNames for Front2Program<'_> {
 
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
         super::type_name::variant_name(self.front.names, &self.front.keys, adt, variant, out)
+    }
+
+    fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
+        super::type_name::field_name(self.front.names, &self.front.keys, adt, variant, field, out)
     }
 }
 

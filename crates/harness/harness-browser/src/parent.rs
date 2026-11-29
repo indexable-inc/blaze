@@ -1,17 +1,43 @@
 //! The host lives only as long as its daemon: a kqueue `EVFILT_PROC` / `NOTE_EXIT` on `HARNESS_DAEMON_PID`, waited on by
 //! one named thread, which asks the UI thread to quit when it fires.
-use crate::host::{self, Cmd};
+//!
+//! A thin driver over libc's kqueue: bstd has no process watch (the gap in the report).
+use blaze_text::{Put, PutDisplay, Show, Writes};
+
+use crate::host::{Al, Cmd, Poster};
+
+/// What the watch refused, naming the pid.
+pub enum WatchError {
+    Kqueue { pid: i32, error: std::io::Error },
+    Register { pid: i32, error: std::io::Error },
+    Spawn { pid: i32, error: std::io::Error },
+}
+
+impl Show for WatchError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::Kqueue { pid, error } => out.str("kqueue() for watching the daemon (pid ").int(*pid).str("): ").put_display(error),
+            Self::Register { pid, error } => out
+                .str("watching the daemon HARNESS_DAEMON_PID=")
+                .int(*pid)
+                .str(" (kevent EVFILT_PROC NOTE_EXIT): ")
+                .put_display(error)
+                .str(" (ESRCH: that process is gone)"),
+            Self::Spawn { pid, error } => out.str("spawning the thread that watches the daemon (pid ").int(*pid).str("): ").put_display(error),
+        };
+    }
+}
 
 /// Register the watch now (so a pid already gone is a startup error, not a silent host that never exits) and start the
-/// thread that waits on it.
+/// thread that waits on it; its quit goes to `poster`.
 ///
 /// # Errors
-/// kqueue or kevent refused, naming the pid.
-pub fn watch(pid: i32) -> Result<(), String> {
+/// kqueue or kevent refused, or the thread could not be spawned, naming the pid.
+pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
     // SAFETY: plain syscalls on values we own.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
-        return Err(format!("kqueue() for watching the daemon (pid {pid}): {}", std::io::Error::last_os_error()));
+        return Err(WatchError::Kqueue { pid, error: std::io::Error::last_os_error() });
     }
     let change = libc::kevent {
         ident: pid as libc::uintptr_t,
@@ -19,40 +45,43 @@ pub fn watch(pid: i32) -> Result<(), String> {
         flags: libc::EV_ADD | libc::EV_ONESHOT,
         fflags: libc::NOTE_EXIT,
         data: 0,
-        udata: std::ptr::null_mut(),
+        udata: core::ptr::null_mut(),
     };
     // SAFETY: one change, no events out, no timeout (registration does not wait).
-    let r = unsafe { libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    let r = unsafe { libc::kevent(kq, &change, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
     if r < 0 {
-        let e = std::io::Error::last_os_error();
+        let error = std::io::Error::last_os_error();
         // SAFETY: our descriptor.
         unsafe { libc::close(kq) };
-        return Err(format!("watching the daemon HARNESS_DAEMON_PID={pid} (kevent EVFILT_PROC NOTE_EXIT): {e} (ESRCH: that process is gone)"));
+        return Err(WatchError::Register { pid, error });
     }
     std::thread::Builder::new()
         .name("harness-browser.parent-watch".into())
         .spawn(move || {
             // Waits for: the daemon (pid) to exit. Ends when it does, or when kevent fails (which also quits: a host
-            // that cannot tell when its daemon is gone must not outlive it). EINTR retries are bounded.
-            let mut out = libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+            // that cannot tell when its daemon is gone must not outlive it). EINTR passes are bounded.
+            const MAX_INTERRUPTS: u32 = 10_000;
+            let mut out = libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: core::ptr::null_mut() };
             let why = 'wait: {
-                for _ in 0..10_000 {
+                for _ in 0..MAX_INTERRUPTS {
                     // SAFETY: one event out into a local, no timeout.
-                    let n = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, std::ptr::null()) };
+                    let n = unsafe { libc::kevent(kq, core::ptr::null(), 0, &mut out, 1, core::ptr::null()) };
                     if n == 1 {
-                        break 'wait format!("the daemon (pid {pid}) exited");
+                        break 'wait blaze_text::text_in(alloc, |o| o.str("the daemon (pid ").int(pid).str(") exited"));
                     }
                     let e = std::io::Error::last_os_error();
                     if n < 0 && e.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
-                    break 'wait format!("waiting on the daemon (pid {pid}) failed: kevent returned {n}: {e}");
+                    break 'wait blaze_text::text_in(alloc, |o| {
+                        o.str("waiting on the daemon (pid ").int(pid).str(") failed: kevent returned ").int(n).str(": ").put_display(&e)
+                    });
                 }
-                format!("waiting on the daemon (pid {pid}) was interrupted 10000 times")
+                blaze_text::text_in(alloc, |o| o.str("waiting on the daemon (pid ").int(pid).str(") was interrupted ").int(MAX_INTERRUPTS).str(" times"))
             };
-            eprintln!("harness-browser: quitting: {why}");
-            host::post(Cmd::Quit { why });
+            eprintln!("harness-browser: quitting: {}", why.as_str());
+            poster.post(Cmd::Quit { why });
         })
-        .map_err(|e| format!("spawning the thread that watches the daemon (pid {pid}): {e}"))?;
-    Ok(())
+        .map(drop)
+        .map_err(|error| WatchError::Spawn { pid, error })
 }

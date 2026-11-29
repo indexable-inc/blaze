@@ -137,9 +137,9 @@ fn ids_after(toolchain: ToolchainId, table: &Table, outs: &[(Name, ContentId)], 
     let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
     let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
     let tools = tools();
-    let today = SortedToday::new(outs).unwrap_or_else(|e| panic!("{e}"));
+    let today = bstd::test::expect_ok(SortedToday::new(outs));
     let tree = [Edge::Walked(Name::units()), Edge::Part { parent: Name::units(), child: main_body().file }];
-    RunIds::new(&cx, toolchain, table, &tools, &[main_body()], &tree, &mut Looked(today), previous, Most::USUAL, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{e}"))
+    bstd::test::expect_ok(RunIds::new(&cx, toolchain, table, &tools, &[main_body()], &tree, &mut Looked(today), previous, Most::USUAL, blaze_own::testing::bump()))
 }
 
 /// `RunIds` of `table` under `toolchain`, the store empty, the graph and main's owners known.
@@ -255,7 +255,7 @@ fn an_errors_row_with_no_error_is_refused() {
     bytes[row + 60..row + 64].copy_from_slice(&0u32.to_le_bytes());
     assert!(matches!(RunIds::read(&bytes, blaze_own::testing::bump()), Err(TableError::NoErrors { at: 0 })), "no error: refused");
     bytes[row + 60..row + 64].copy_from_slice(&1u32.to_le_bytes());
-    let read = RunIds::read(&bytes, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{e}"));
+    let read = bstd::test::expect_ok(RunIds::read(&bytes, blaze_own::testing::bump()));
     assert_eq!(read.checked(main_body().item), Some(Checked::Errors { errors: NonZeroU32::MIN, first: 0 }), "control: one error");
 }
 
@@ -313,8 +313,10 @@ fn a_scoped_run_ids_skips_out_of_scope_locked_crate_on_the_checkout() {
     let tools = tools();
     let heap = blaze_own::testing::heap();
     let out_of_scope = crate::engine_check::ScopedUnits::from_allowed(&[true, true, true, false, true], heap.alloc());
-    let ids = RunIds::new_scoped(&cx, ToolchainId([7; 32]), &t, Some(&out_of_scope), &tools, &[], &[], &mut Looked(SortedToday::EMPTY), None, Most::USUAL, blaze_own::testing::bump())
-        .unwrap_or_else(|e| panic!("out-of-scope locked crate blocked scoped RunIds: {e}"));
+    let ids = match RunIds::new_scoped(&cx, ToolchainId([7; 32]), &t, Some(&out_of_scope), &tools, &[], &[], &mut Looked(SortedToday::EMPTY), None, Most::USUAL, blaze_own::testing::bump()) {
+        Ok(value) => value,
+        Err(e) => panic!("out-of-scope locked crate blocked scoped RunIds: {e}"),
+    };
     assert_eq!(ids.grain(item(DEP_A, 1)), Some(Grain::Dependency), "in-scope locked crate is keyed");
     assert_eq!(ids.grain(item(APP, 1)), Some(Grain::Workspace), "in-scope checkout crate is keyed");
     assert_eq!(ids.grain(item(DEP_B, 1)), None, "out-of-scope locked crate is omitted from the scoped table");
@@ -370,15 +372,26 @@ fn a_locked_crate_on_a_checkout_dep_is_keyed_and_moves_with_it() {
         let mut ans = DepAnswer { scope, digest };
         RunIds::new(&cx, ToolchainId([7; 32]), &t, &tools, &[], &[], &mut ans, None, Most::USUAL, blaze_own::testing::bump())
     };
-    let before = run(Some([0x11; 32])).unwrap_or_else(|e| panic!("before: {e}"));
-    let after = run(Some([0x22; 32])).unwrap_or_else(|e| panic!("after: {e}"));
+    let before = match run(Some([0x11; 32])) {
+        Ok(value) => value,
+        Err(e) => panic!("before: {e}"),
+    };
+    let after = match run(Some([0x22; 32])) {
+        Ok(value) => value,
+        Err(e) => panic!("after: {e}"),
+    };
     assert_eq!(before.grain(item(VENDOR, 1)), Some(Grain::Dependency));
     assert_eq!(before.grain(item(DEP_B, 1)), Some(Grain::Dependency));
     let b_before = before.body_check(item(DEP_B, 1)).expect("b before");
     let b_after = after.body_check(item(DEP_B, 1)).expect("b after");
     assert_ne!(b_before.reads[0].digest, b_after.reads[0].digest, "checkout dep change must move locked crate digest");
     // Control: missing checkout dep digest is refused by name, never guessed.
-    assert!(matches!(run(None), Err(RunIdsError::Unplaced { krate: "vendor_dep", .. })));
+    // Matched by variant with the rest bound: `matches!`'s `_` arm drops a must-handle error unread.
+    match run(None) {
+        Err(RunIdsError::Unplaced { krate: "vendor_dep", .. }) => {}
+        Err(other) => panic!("refused otherwise: {other}"),
+        Ok(_) => panic!("a missing checkout dep digest was guessed"),
+    }
 }
 
 /// A body whose file's `Owners` out (or the `UnitGraph`'s) the command does not know today is
@@ -449,7 +462,7 @@ fn a_written_table_reads_back_equal() {
     let built = tables();
     for ids in built.iter() {
         let bytes = ids.write(heap.alloc());
-        let back = RunIds::read(&bytes, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{e}"));
+        let back = bstd::test::expect_ok(RunIds::read(&bytes, blaze_own::testing::bump()));
         assert_eq!(answers(&back), answers(ids), "the record answers as the built table does");
         assert_eq!(&back.write(heap.alloc())[..], &bytes[..], "a rewrite is the same bytes");
     }
@@ -504,7 +517,7 @@ fn a_table_is_put_at_its_certificate_and_absent_is_none() {
     let ids = ids(ToolchainId([7; 32]), &table([1; 32]));
     let cert = Key(ContentId([0x77; 32]));
     let mut store = Puts(std::vec::Vec::new());
-    ids.put(&cx, &mut store, cert, &tools, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    bstd::test::expect_ok(ids.put(&cx, &mut store, cert, &tools, heap.alloc()));
     assert_eq!(store.0.len(), 1, "one put");
     assert_eq!(store.0[0].0, table_key(cert, ToolchainId([7; 32]), &tools));
     assert_eq!(&store.0[0].1[..], &ids.write(heap.alloc())[..]);
@@ -726,7 +739,7 @@ fn a_nested_fn_is_keyed_by_the_check_that_covered_it() {
     let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
     let heap = blaze_own::testing::heap();
     let mut f = fixture();
-    let walk = workspace_of(&cx, &mut f.answer, tools()[Kind::BodyCheck.index()], &[], None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let walk = bstd::test::expect_ok(workspace_of(&cx, &mut f.answer, tools()[Kind::BodyCheck.index()], &[], None, heap.alloc()));
     let (outer_text, helper_text) = (ContentId([0x81; 32]), ContentId([0x82; 32]));
     assert_eq!(
         rows_of(&walk),
@@ -741,16 +754,16 @@ fn a_nested_fn_is_keyed_by_the_check_that_covered_it() {
 
     let mut outs = std::vec![(Name::unit_graph(), GRAPH_OUT), (blaze_drive::key::owners_of(f.main_rs), OWNERS_OUT), (blaze_drive::key::owners_of(f.util_rs), OWNERS_OUT)];
     outs.sort_by_key(|(name, _)| *name);
-    let today = SortedToday::new(&outs).unwrap_or_else(|e| panic!("{e}"));
+    let today = bstd::test::expect_ok(SortedToday::new(&outs));
     let tools = tools();
-    let ids = RunIds::new(&cx, ToolchainId([7; 32]), &table([1; 32]), &tools, &walk.bodies, &walk.edges, &mut Looked(today), None, Most::USUAL, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{e}"));
+    let ids = bstd::test::expect_ok(RunIds::new(&cx, ToolchainId([7; 32]), &table([1; 32]), &tools, &walk.bodies, &walk.edges, &mut Looked(today), None, Most::USUAL, blaze_own::testing::bump()));
     let key = |low: u64| ids.body_check(item(APP, low)).map(|b| b.key);
     let tool = tools[Kind::BodyCheck.index()];
     let outer_key = looked_key(tool, f.outer_check, outer_text, f.main_rs, GRAPH_OUT, OWNERS_OUT);
     assert_eq!((key(OUTER), key(INNER)), (Some(outer_key), Some(outer_key)), "the nested fn is keyed by the check that covered it");
     assert_ne!(key(HELPER), Some(outer_key), "another check, another key");
     assert!(key(HELPER).is_some());
-    let back = RunIds::read(&ids.write(heap.alloc()), blaze_own::testing::bump()).map(|t| t.workspace_rows(heap.alloc()).to_vec()).unwrap_or_else(|e| panic!("{e}"));
+    let back = bstd::test::expect_ok(RunIds::read(&ids.write(heap.alloc()), blaze_own::testing::bump()).map(|t| t.workspace_rows(heap.alloc()).to_vec()));
     assert_eq!(back, rows_of(&walk), "the table names each row's check, text and file");
     assert_eq!(key(13), None, "control: a fn no record covers has no row");
 }
@@ -766,12 +779,12 @@ fn a_forward_walk_crosses_what_it_did_not_reach_by_the_last_table() {
     let tools = tools();
     let mut f = fixture();
     let tool = tools[Kind::BodyCheck.index()];
-    let full = workspace_of(&cx, &mut f.answer, tool, &[], None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let full = bstd::test::expect_ok(workspace_of(&cx, &mut f.answer, tool, &[], None, heap.alloc()));
     let known = outs(false);
-    let today = SortedToday::new(&known).unwrap_or_else(|e| panic!("{e}"));
-    let last = RunIds::new(&cx, ToolchainId([7; 32]), &table([1; 32]), &tools, &full.bodies, &full.edges, &mut Looked(today), None, Most::USUAL, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{e}"));
+    let today = bstd::test::expect_ok(SortedToday::new(&known));
+    let last = bstd::test::expect_ok(RunIds::new(&cx, ToolchainId([7; 32]), &table([1; 32]), &tools, &full.bodies, &full.edges, &mut Looked(today), None, Most::USUAL, blaze_own::testing::bump()));
     let mut forward = Held(f.answer.0.into_iter().filter(|(name, _, _)| *name == f.main_rs || *name == f.outer_check).collect());
-    let walk = workspace_of(&cx, &mut forward, tool, &[], Some(&last), heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let walk = bstd::test::expect_ok(workspace_of(&cx, &mut forward, tool, &[], Some(&last), heap.alloc()));
     assert_eq!(rows_of(&walk), rows_of(&full), "the same bodies");
     let mut edges = walk.edges.to_vec();
     edges.sort_unstable();
@@ -827,7 +840,7 @@ fn a_features_skipped_targets_bodies_are_not_walked() {
     let heap = blaze_own::testing::heap();
     let tool = tools()[Kind::BodyCheck.index()];
     let mut plain = fixture();
-    let full = workspace_of(&cx, &mut plain.answer, tool, &[], None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let full = bstd::test::expect_ok(workspace_of(&cx, &mut plain.answer, tool, &[], None, heap.alloc()));
     // The fixture again, its units listing a skipped bin root whose one body has no row.
     let app = Name::manifest(b"app/Cargo.toml");
     let extra = Name::file(b"app/src/bin/extra.rs");
@@ -844,7 +857,10 @@ fn a_features_skipped_targets_bodies_are_not_walked() {
         f.answer
     };
     let mut skipping = Skipping { held: with_bin(), skipped: std::vec![extra] };
-    let walk = workspace_of(&cx, &mut skipping, tool, &[], None, heap.alloc()).unwrap_or_else(|e| panic!("the skipped bin stopped the walk: {e}"));
+    let walk = match workspace_of(&cx, &mut skipping, tool, &[], None, heap.alloc()) {
+        Ok(value) => value,
+        Err(e) => panic!("the skipped bin stopped the walk: {e}"),
+    };
     assert_eq!(rows_of(&walk), rows_of(&full), "the bodies are the checked targets' alone");
     assert!(walk.edges.contains(&Edge::Part { parent: app, child: extra }), "the skipped root stays a part of its units");
     assert!(!walk.edges.contains(&Edge::Walked(extra)), "the skipped root is not walked");
@@ -935,7 +951,7 @@ fn each_unit_that_holds_a_body_has_its_own_row_at_its_view() {
     let heap = blaze_own::testing::heap();
     let tool = tools()[Kind::BodyCheck.index()];
     let mut v = views(true);
-    let walk = workspace_of(&cx, &mut v.answer, tool, &v.units, None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let walk = bstd::test::expect_ok(workspace_of(&cx, &mut v.answer, tool, &v.units, None, heap.alloc()));
     let rows = rows_of(&walk);
     let row = |key: ItemKey| rows.iter().find(|row| row.item == key).map(|row| row.check);
     let at = view_name;
@@ -956,7 +972,7 @@ fn each_unit_that_holds_a_body_has_its_own_row_at_its_view() {
     // PLANTED: the first holder checks alone. The test build's and the bin's keys have no row;
     // nothing of the library's is taken for them.
     let mut old = views(false);
-    let walk = workspace_of(&cx, &mut old.answer, tool, &old.units, None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let walk = bstd::test::expect_ok(workspace_of(&cx, &mut old.answer, tool, &old.units, None, heap.alloc()));
     let rows = rows_of(&walk);
     for key in [item(LIB_TEST, 1), item(LIB_TEST, 2), item(BIN, 2)] {
         assert!(rows.iter().all(|row| row.item != key), "planted: {key:?} has a row under the old rule");
@@ -967,9 +983,9 @@ fn each_unit_that_holds_a_body_has_its_own_row_at_its_view() {
     held.0.push(Row { byte: LIB, name: "pkg", place: Place::Checkout, deps: &[] });
     held.0.push(Row { byte: LIB_TEST, name: "pkg (test)", place: Place::Checkout, deps: &[] });
     held.0.push(Row { byte: BIN, name: "pkg (bin)", place: Place::Checkout, deps: &[] });
-    let today = SortedToday::new(&[]).unwrap_or_else(|e| panic!("{e}"));
+    let today = bstd::test::expect_ok(SortedToday::new(&[]));
     let tools = tools();
-    let ids = RunIds::new(&cx, ToolchainId([7; 32]), &held, &tools, &walk.bodies, &walk.edges, &mut Looked(today), None, Most::USUAL, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{e}"));
+    let ids = bstd::test::expect_ok(RunIds::new(&cx, ToolchainId([7; 32]), &held, &tools, &walk.bodies, &walk.edges, &mut Looked(today), None, Most::USUAL, blaze_own::testing::bump()));
     match ids.runnable(item(LIB_TEST, 1)) {
         Err(NotRunnable::NoRow(no_row)) => assert!(std::format!("{no_row}").contains("no row at this unit's view"), "{no_row}"),
         other => panic!("planted: the test build's f was {other:?}"),
@@ -977,7 +993,7 @@ fn each_unit_that_holds_a_body_has_its_own_row_at_its_view() {
 
     // CONTROL: without the units, the planned answer gives the plain rows alone.
     let mut plain = views(true);
-    let walk = workspace_of(&cx, &mut plain.answer, tool, &[], None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let walk = bstd::test::expect_ok(workspace_of(&cx, &mut plain.answer, tool, &[], None, heap.alloc()));
     assert_eq!(rows_of(&walk).len(), 3, "the plain rows alone");
 }
 
@@ -1004,7 +1020,8 @@ fn a_view_row_of_another_units_keys_is_refused() {
         Ok(_) => panic!("a view row of the library's keys was taken for the test build"),
     }
     let mut ok = views(true);
-    assert!(workspace_of(&cx, &mut ok.answer, tool, &ok.units, None, heap.alloc()).is_ok(), "control");
+    // The control: the same views over the test build's own keys are taken.
+    bstd::test::expect_ok(workspace_of(&cx, &mut ok.answer, tool, &ok.units, None, heap.alloc()));
 }
 
 // --- A workspace body's reads, BY NEED (the module doc, case 3) ---
@@ -1111,9 +1128,9 @@ fn members_ids(n: usize, most: Most) -> Result<RunIds<'static>, RunIdsError<'sta
 /// What a run that reaches members 0 and 1 sees, by `R`: each one's gate, its id (key and
 /// reads) and today's digest of its one read; and the checks the source was asked.
 fn reach_two<R: Reading>(n: usize) -> (std::vec::Vec<(ContentId, std::vec::Vec<Read>)>, u32, usize) {
-    let ids = members_ids(n, Most::USUAL).unwrap_or_else(|e| panic!("{e}"));
+    let ids = bstd::test::expect_ok(members_ids(n, Most::USUAL));
     let (source, asked) = (Counted::new(None), Asked::default());
-    let ids = ids.reading::<R>(ReadsFrom::new(&source, &asked, Most::USUAL)).unwrap_or_else(|e| panic!("{e}"));
+    let ids = bstd::test::expect_ok(ids.reading::<R>(ReadsFrom::new(&source, &asked, Most::USUAL)));
     let mut seen = std::vec::Vec::new();
     for at in 0..2 {
         let body = item(member(at), 1);
@@ -1149,25 +1166,25 @@ fn a_run_reads_only_the_bodies_it_reaches() {
 #[test]
 fn a_dropped_row_refuses_its_call_only() {
     let dropped = member_body(member(1), 1).check;
-    let ids = members_ids(8, Most::USUAL).unwrap_or_else(|e| panic!("{e}"));
+    let ids = bstd::test::expect_ok(members_ids(8, Most::USUAL));
     let (source, asked) = (Counted::new(Some(dropped)), Asked::default());
-    let ids = ids.reading::<ByNeed>(ReadsFrom::new(&source, &asked, Most::USUAL)).unwrap_or_else(|e| panic!("{e}"));
+    let ids = bstd::test::expect_ok(ids.reading::<ByNeed>(ReadsFrom::new(&source, &asked, Most::USUAL)));
     let gone = item(member(1), 1);
     assert_eq!(ids.runnable(gone).err(), Some(NotRunnable::Unread(Unread::NoRow { check: dropped })), "refused by name");
     assert_eq!(ids.runnable(gone).err(), Some(NotRunnable::Unread(Unread::NoRow { check: dropped })), "the same refusal again");
     assert!(ids.body_check(gone).is_none(), "no id for a body whose reads cannot be read");
     assert_eq!(source.asked.borrow().iter().filter(|check| **check == dropped).count(), 1, "asked once, never retried");
     assert!(ids.runnable(item(member(0), 1)).is_ok(), "the other body runs");
-    let whole = members_ids(8, Most::USUAL).unwrap_or_else(|e| panic!("{e}"));
+    let whole = bstd::test::expect_ok(members_ids(8, Most::USUAL));
     let (source, asked) = (Counted::new(None), Asked::default());
-    let whole = whole.reading::<ByNeed>(ReadsFrom::new(&source, &asked, Most::USUAL)).unwrap_or_else(|e| panic!("{e}"));
+    let whole = bstd::test::expect_ok(whole.reading::<ByNeed>(ReadsFrom::new(&source, &asked, Most::USUAL)));
     assert!(whole.runnable(gone).is_ok(), "control: with its row it runs");
 }
 
 /// A table handed no source refuses a body whose check runs with `NoSource`, never a guess.
 #[test]
 fn a_table_with_no_source_reads_nothing() {
-    let ids = members_ids(2, Most::USUAL).unwrap_or_else(|e| panic!("{e}"));
+    let ids = bstd::test::expect_ok(members_ids(2, Most::USUAL));
     let check = member_body(member(0), 1).check;
     assert_eq!(ids.runnable(item(member(0), 1)).err(), Some(NotRunnable::Unread(Unread::NoSource { check })));
 }
@@ -1190,15 +1207,17 @@ fn a_planted_cap_is_a_typed_error() {
         Err(other) => panic!("refused otherwise: {other}"),
         Ok(_) => panic!("10 bodies past a cap of 4 were taken"),
     }
-    let ids = RunIds::new(&cx, ToolchainId([7; 32]), &table, &tools(), &bodies, &[], &mut Cleanly, None, Most::USUAL, blaze_own::testing::bump())
-        .unwrap_or_else(|e| panic!("control: {e}"));
+    let ids = match RunIds::new(&cx, ToolchainId([7; 32]), &table, &tools(), &bodies, &[], &mut Cleanly, None, Most::USUAL, blaze_own::testing::bump()) {
+        Ok(value) => value,
+        Err(e) => panic!("control: {e}"),
+    };
     let (source, asked) = (Counted::new(None), Asked::default());
     let few = Most { bodies: Most::USUAL.bodies, reads: 2 };
-    let capped = ids.reading::<ByNeed>(ReadsFrom::new(&source, &asked, few)).unwrap_or_else(|e| panic!("{e}"));
+    let capped = bstd::test::expect_ok(ids.reading::<ByNeed>(ReadsFrom::new(&source, &asked, few)));
     let check = member_body(member(0), 1).check;
     assert_eq!(capped.runnable(item(member(0), 1)).err(), Some(NotRunnable::Unread(Unread::TooManyReads { check, count: 3, most: 2 })));
-    let ids = members_ids(8, Most::USUAL).unwrap_or_else(|e| panic!("{e}"));
-    let usual = ids.reading::<ByNeed>(ReadsFrom::new(&source, &asked, Most::USUAL)).unwrap_or_else(|e| panic!("{e}"));
+    let ids = bstd::test::expect_ok(members_ids(8, Most::USUAL));
+    let usual = bstd::test::expect_ok(ids.reading::<ByNeed>(ReadsFrom::new(&source, &asked, Most::USUAL)));
     assert!(usual.runnable(item(member(0), 1)).is_ok(), "control: the usual cap folds 3 reads");
 }
 
@@ -1281,25 +1300,25 @@ fn a_constructor_is_keyed_and_gated_by_its_adts_head_task() {
         }
     }
     listed.answer.0.push((head, std::vec::Vec::new(), payload(main_rs, head_text, &[ctor])));
-    let walk = workspace_of(&cx, &mut listed.answer, tool, &[], None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let walk = bstd::test::expect_ok(workspace_of(&cx, &mut listed.answer, tool, &[], None, heap.alloc()));
     let rows = rows_of(&walk);
     assert!(rows.contains(&WorkspaceBody { item: ctor, check: head, text: head_text, file: main_rs }), "the constructor's row is its ADT's head task's: {rows:?}");
 
     let mut plain = fixture();
-    let without = workspace_of(&cx, &mut plain.answer, tool, &[], None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let without = bstd::test::expect_ok(workspace_of(&cx, &mut plain.answer, tool, &[], None, heap.alloc()));
     let plain_rows = rows_of(&without);
     assert!(plain_rows.iter().all(|row| row.item != ctor), "control: with no `Signature` part the constructor has no row");
     assert_eq!(rows.iter().filter(|row| row.item != ctor).copied().collect::<std::vec::Vec<_>>(), plain_rows, "control: the bodies' rows are as they were");
 
     let tools = tools();
     let ids_of = |bodies: &[WorkspaceBody], edges: &[Edge], checked: Checked| {
-        RunIds::new(&cx, ToolchainId([7; 32]), &table([1; 32]), &tools, bodies, edges, &mut HeadFacts { head, checked }, None, Most::USUAL, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{e}"))
+        bstd::test::expect_ok(RunIds::new(&cx, ToolchainId([7; 32]), &table([1; 32]), &tools, bodies, edges, &mut HeadFacts { head, checked }, None, Most::USUAL, blaze_own::testing::bump()))
     };
     let clean = ids_of(&walk.bodies, &walk.edges, Checked::Clean);
-    let back = RunIds::read(&clean.write(heap.alloc()), blaze_own::testing::bump()).map(|t| t.workspace_rows(heap.alloc()).to_vec()).unwrap_or_else(|e| panic!("{e}"));
+    let back = bstd::test::expect_ok(RunIds::read(&clean.write(heap.alloc()), blaze_own::testing::bump()).map(|t| t.workspace_rows(heap.alloc()).to_vec()));
     assert_eq!(back.iter().find(|row| row.item == ctor).map(|row| row.check), Some(head), "the table read back names the head task, its kind with it");
     let (source, asked) = (Counted::new(None), Asked::default());
-    let clean = clean.reading::<ByNeed>(ReadsFrom::new(&source, &asked, Most::USUAL)).unwrap_or_else(|e| panic!("{e}"));
+    let clean = bstd::test::expect_ok(clean.reading::<ByNeed>(ReadsFrom::new(&source, &asked, Most::USUAL)));
     assert!(clean.runnable(ctor).is_ok(), "a constructor of a head that froze runs");
     assert!(source.asked.borrow().contains(&head), "on the head row's proof");
 
@@ -1312,7 +1331,7 @@ fn a_constructor_is_keyed_and_gated_by_its_adts_head_task() {
 }
 
 /// Regression test for D191 `ViewOfAnotherUnit` when a workspace library is compiled on BOTH
-/// `Side::Target` and `Side::Macro` (e.g. `blaze-int` reached by `blaze-memo-macros`) as well as
+/// `Side::Target` and `Side::Macro` (a library a workspace proc-macro crate depends on) as well as
 /// `test = true`, plus the residual collision path where two member units share every `MemberView`
 /// field (e.g. a lib and an example on the same root/name/package).
 ///
@@ -1414,10 +1433,10 @@ fn target_and_macro_side_member_units_get_distinct_views_and_walk_without_clash(
         RowSpec { key_byte: 0x44, name: "dup", pkg: "dup", dir: "crates/dup", root: "/0/crates/dup/src/lib.rs", side: Side::Target, is_test: false },
         RowSpec { key_byte: 0x55, name: "dup", pkg: "dup", dir: "crates/dup", root: "/0/crates/dup/src/lib.rs", side: Side::Target, is_test: false },
     ]);
-    let list = CrateList::open(&encoded).unwrap_or_else(|e| panic!("{e}"));
+    let list = bstd::test::expect_ok(CrateList::open(&encoded));
 
     // 1. All five member units receive strictly distinct ViewKeys via `unit_roots` -> `unit_view`.
-    let roots = unit_roots(&list, alloc).unwrap_or_else(|e| panic!("{e}"));
+    let roots = bstd::test::expect_ok(unit_roots(&list, alloc));
     assert_eq!(roots.len(), 5);
     let [u_target, u_macro, u_test, u_dup0, u_dup1] = [roots[0], roots[1], roots[2], roots[3], roots[4]];
     assert_ne!(u_target.view, u_macro.view, "Target and Macro side units sharing (root, name, test) must have distinct ViewKeys");
@@ -1454,7 +1473,10 @@ fn target_and_macro_side_member_units_get_distinct_views_and_walk_without_clash(
     let mut answer = mk_held(row_target, row_macro, row_test);
     let tool = tools()[Kind::BodyCheck.index()];
     let active = [u_target, u_macro, u_test];
-    let walk = workspace_of(&cx, &mut answer, tool, &active, None, alloc).unwrap_or_else(|e| panic!("expected clean walk: {e}"));
+    let walk = match workspace_of(&cx, &mut answer, tool, &active, None, alloc) {
+        Ok(value) => value,
+        Err(e) => panic!("expected clean walk: {e}"),
+    };
     let rows = rows_of(&walk);
     assert_eq!(rows.len(), 3, "every holder (Target, Macro, Test) resolves its own body row: {rows:?}");
     assert_eq!(rows.iter().find(|r| r.item == item(0x11, 1)).map(|r| r.check), Some(row_target));

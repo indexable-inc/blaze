@@ -29,8 +29,8 @@
 //! The values are `Send + Sync + 'static`: a reader on any thread borrows one, and the thread
 //! that frees it is whichever publishes after its grace.
 
+use core::alloc::AllocatorClone;
 use core::{
-    alloc::AllocatorClone,
     fmt,
     sync::atomic::{AtomicPtr, Ordering},
 };

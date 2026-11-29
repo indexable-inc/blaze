@@ -4,9 +4,10 @@
 //! A character that has no part for a role is simply not moved there, so a plugin's creature with no antennae or no arms
 //! still walks, blinks and looks. Every other part rides on its parent.
 use super::model::{MAX_PARTS, Model};
+use blaze_own::FixedVec;
 
 /// What a part is to the animation, and its name in a model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Body,
     EyeL,
@@ -42,7 +43,7 @@ impl Role {
 
 /// A part's motion over its rest: moved by `t` (cells, in its parent), turned by `r` (radians about X, Y, Z, after its
 /// rest turn) and scaled by `s` about its pivot.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Joint {
     pub t: [f32; 3],
     pub r: [f32; 3],
@@ -67,7 +68,7 @@ impl Joint {
 }
 
 /// A whole pose: every role's joint and the root's own motion.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Pose {
     pub joints: [Joint; 10],
     /// Height of the feet over the ground, cells.
@@ -164,11 +165,11 @@ pub fn rot(r: [f32; 3]) -> Affine {
 }
 
 /// A model with its parts' roles found.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Rig {
     pub model: Model,
     /// Each part's role, if the animation drives it.
-    pub roles: Vec<Option<Role>>,
+    pub roles: FixedVec<Option<Role>, MAX_PARTS>,
     /// Where each role is in `model.parts`.
     pub of: [Option<usize>; 10],
     /// Height of the character at rest, cells: from the ground to its highest cell.
@@ -180,7 +181,13 @@ pub struct Rig {
 impl Rig {
     #[must_use]
     pub fn new(model: Model) -> Self {
-        let roles: Vec<Option<Role>> = model.parts.iter().map(|p| Role::ALL.into_iter().find(|r| r.name() == p.name)).collect();
+        // A model has at most MAX_PARTS parts (`Model::parse` refuses more); `take` keeps that a fact of this code too.
+        let mut roles = FixedVec::new();
+        for p in model.parts.iter().take(MAX_PARTS) {
+            if roles.push(Role::ALL.into_iter().find(|r| r.name() == p.name)).is_err() {
+                unreachable!("take(MAX_PARTS) leaves room");
+            }
+        }
         let mut of = [None; 10];
         for (i, r) in roles.iter().enumerate() {
             if let Some(r) = r {
@@ -208,14 +215,16 @@ impl Rig {
     /// Each part's transform from its own cells to the character's space (the ground point between its feet at the
     /// origin, before its root motion's lift, turn and squash, which [`Self::root`] adds).
     #[must_use]
-    pub fn compose(&self, pose: &Pose) -> Vec<Affine> {
-        let mut out: Vec<Affine> = Vec::with_capacity(self.model.parts.len().min(MAX_PARTS));
+    pub fn compose(&self, pose: &Pose) -> FixedVec<Affine, MAX_PARTS> {
+        let mut out = FixedVec::new();
         for (i, p) in self.model.parts.iter().enumerate().take(MAX_PARTS) {
             let j = self.roles[i].map_or(Joint::default(), |r| *pose.joint(r));
             let at = [p.at[0] + j.t[0], p.at[1] + j.t[1], p.at[2] + j.t[2]];
             let local = mul(&translate(at), &mul(&rot(p.rest), &mul(&rot(j.r), &scale(j.s))));
             let parent = p.parent.map_or(IDENTITY, |q| out[q]);
-            out.push(mul(&parent, &local));
+            if out.push(mul(&parent, &local)).is_err() {
+                unreachable!("take(MAX_PARTS) leaves room");
+            }
         }
         out
     }

@@ -11,7 +11,6 @@
 
 use core::alloc::Allocator;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::alloc::Global;
 
 use blaze_own::Vec;
 use blaze_solve::{Certainty, Def};
@@ -63,7 +62,7 @@ fn read_is_body_local(read: &Read) -> bool {
     }
 }
 
-/// [`GoalTable::new`]'s options.
+/// [`GoalTable::new_in`]'s options.
 #[derive(Clone, Copy, Debug)]
 pub struct GoalTableOpts {
     /// The request's sharing options: the audit, the planted bug (blaze-solve `ShareOpts`).
@@ -83,19 +82,14 @@ struct Row<A: Allocator> {
     reads_digest: u64,
 }
 
-/// The request's table (module docs), backed by one [`blaze_core::SharedMap`] in `A` (`Global`
-/// or `SharedAlloc<'static>` in `engine_bodies.rs`) and dropped when `Bodies` ends (rule 70).
-pub struct GoalTable<A: Allocator + Clone = Global> {
+/// The request's table (module docs), backed by one [`blaze_core::SharedMap`] in the allocator
+/// its maker hands it (`SharedAlloc<'static>` in `engine_bodies.rs`; a test's
+/// `blaze_own::testing::heap().shared()`) and dropped when `Bodies` ends (rule 70).
+pub struct GoalTable<A: Allocator + Clone> {
     opts: GoalTableOpts,
     len: AtomicUsize,
     rows: blaze_core::SharedMap<u128, Row<A>, A>,
     alloc: A,
-}
-
-impl GoalTable<Global> {
-    pub fn new(opts: GoalTableOpts) -> GoalTable<Global> {
-        GoalTable::new_in(opts, Global)
-    }
 }
 
 impl<A: Allocator + Copy + Send + Sync + 'static> GoalTable<A> {

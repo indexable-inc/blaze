@@ -1,0 +1,75 @@
+# Key digests fed by hand outside test code, by crate (its directory under crates/): the
+# `raw-key-bytes` shapes of crates/blaze-lint/src/rules/raw_key_bytes.rs, a `.update(`/`.part(` of
+# `to_le_bytes`/`to_ne_bytes`/`as_bytes`, or `u32::MAX`/`u64::MAX`/`usize::MAX`, inside a function
+# that names a digest type. Only shrinks; a crate with no row is held to 0. The fix is
+# blaze_ids::key::KeyWriter (docs/v2/plan/design/key-parts.md, D229). SEEDED 2026-11-27 BY rg
+# (per file naming a digest type, not per function; nested crates under crates/harness folded
+# into one row): the first `{"command": "write"}` with the scanner replaces these counts.
+# crate	sites
+blaze-answer	13
+blaze-blake3	1
+blaze-body	2
+blaze-build	10
+blaze-build-script	81
+blaze-c	21
+blaze-cad-field	4
+blaze-cad-mesh	10
+blaze-cas	44
+blaze-cc	5
+blaze-check	2
+blaze-cli	531
+blaze-code	6
+blaze-columns	4
+blaze-comptime	9
+blaze-comptime-sys	1
+blaze-consteval	43
+blaze-core	3
+blaze-cunit	7
+blaze-drive	14
+blaze-emit	16
+blaze-engine	152
+blaze-expand	19
+blaze-export	49
+blaze-fetch	14
+blaze-file-items	13
+blaze-git	6
+blaze-graph	5
+blaze-hash	3
+blaze-ids	16
+blaze-inproc	5
+blaze-keyed	35
+blaze-kit	9
+blaze-ladder	246
+blaze-launch-rt	6
+blaze-lint	35
+blaze-lir	26
+blaze-lower	12
+blaze-mem	5
+blaze-meter	6
+blaze-own	33
+blaze-proc-macro	43
+blaze-producers	11
+blaze-record	5
+blaze-remote	93
+blaze-rng	1
+blaze-roots	8
+blaze-run	4
+blaze-scope	157
+blaze-spawn	2
+blaze-std	16
+blaze-store-check	1
+blaze-surface	15
+blaze-tier	3
+blaze-tokens	8
+blaze-ty	2
+blaze-typeck	30
+blaze-unit-graph	15
+blaze-vt	12
+blaze-world	14
+harness	5
+intern	3
+parser	7
+syntax	6
+syntax-tree	8
+target-features	4
+test-utils	1

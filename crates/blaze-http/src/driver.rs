@@ -1,17 +1,30 @@
-//! The driver of [`Client`] on blaze-core's effects: sockets, names and timers, nothing else,
-//! and no runtime of its own.
+//! Driver: the driver of [`Client`] on blaze-core's effects: sockets, names and timers, nothing
+//! else, and no runtime of its own. It names `std` by path where blaze-core's effects force it
+//! and nowhere else: the vectors an [`Effect`] carries and a [`Driver`] takes (`std::vec::Vec`
+//! of effects and completions, a receive's and a send's byte buffer, a name to resolve), and
+//! [`Handle`]'s thread (`std::thread`, whose refusal is a `std::io::Error`). Everything the
+//! driver keeps itself (its effects in flight, connections, queued requests, askers, sleeps,
+//! the inbox it shares with its handle) is blaze-own's, in the client's allocator
+//! ([`Client::alloc`], a `SharedAlloc`: the tables cross to the driver's thread with it).
+//!
+//! What it reads that is not handed to it: [`Loop`] reads nothing; its time comes from its
+//! caller ([`Loop::step`], [`Loop::advance`]). [`Handle`]'s thread reads the clock of the
+//! blaze-core native driver it makes (over `/`, asking no file effect) and nothing else: no
+//! environment, no wall clock.
 //!
 //! [`Loop`] is the driver, a synchronous state machine over the client: it turns the client's
 //! [`Io`] into blaze-core [`Effect`]s (a connect is [`Effect::Resolve`], then
 //! [`Effect::Connect`] to each address the name gave in turn; a send [`Effect::Send`]; a
 //! receive [`Effect::Recv`] of at most [`RECV_MOST`]; a close [`Effect::Hangup`]), turns their
-//! completions back into the client's [`Completion`]s, and arms the client's next deadline as
-//! an [`Effect::Timer`], so a driver (the native one, or [`blaze_core::sim::Sim`]) reaches it
-//! on its own clock. It names its effects with tags from a base the caller gives
-//! ([`Loop::new`], [`Loop::owns`]), so one driver can carry it beside other machines: a test's
-//! scripted server on the same simulation, or the daemon's loop. It holds at most `most`
-//! requests in the client at once and queues the rest in order, and ends a request whose asker
-//! gave it a deadline of its own ([`Told::TimedOut`]).
+//! completions back into the client's [`Completion`]s (and a receive's bytes into
+//! [`Client::received`], lent from the connection's one receive buffer, which goes back to its
+//! next receive: no allocation per receive once it has grown), and arms the client's next
+//! deadline as an [`Effect::Timer`], so a driver (the native one, or
+//! [`blaze_core::sim::Sim`]) reaches it on its own clock. It names its effects with tags from a
+//! base the caller gives ([`Loop::new`], [`Loop::owns`]), so one driver can carry it beside
+//! other machines: a test's scripted server on the same simulation, or the daemon's loop. It
+//! holds at most `most` requests in the client at once and queues the rest in order, and ends a
+//! request whose asker gave it a deadline of its own ([`Told::TimedOut`]).
 //!
 //! [`Handle`] runs one [`Loop`] on blaze-core's native driver on a thread of its own, for
 //! callers that have no loop: askers on any thread post to its inbox and wake its driver
@@ -25,6 +38,13 @@
 //! ([`Client::cancel`]), closing its connection.
 //!
 //! TLS stays the client's: the driver moves bytes.
+//!
+//! The client's one retry (a request of an idempotent method whose pooled connection closed
+//! before any byte of its answer, RFC 9110 section 9.2.2) is counted by the client
+//! ([`Client::retries`]); the driver hands the count on ([`Loop::retries`],
+//! [`Handle::retries`]). blaze-core offers a driver no span or counter of its own to record it
+//! in (`spans.rs` is the registry of memory spans effects read into, `wait.rs` the waits), so
+//! the count is a value its caller reads.
 //!
 //! # The floor, and what this costs against it
 //!
@@ -47,31 +67,29 @@
 //! The driver's one wait is [`Driver::poll`], to the client's next deadline (armed as a timer)
 //! or the next completion or wake. An asker's wait on a [`Handle`] is a receive on blaze-core's
 //! channel that takes how long it may wait and ends in [`Unanswered::TimedOut`] naming what
-//! it waited for; every request also ends by the client's deadlines (its timeout).
+//! it waited for; every request also ends by the client's deadlines (its timeout). The LAN
+//! probe socket's bind ([`Handle::spawn_with_peer`]) is waited for on the thread to
+//! [`BIND_WAIT`], and the spawn to [`START_WAIT`].
 
-use std::{
-    alloc::Global,
-    collections::{BTreeMap, VecDeque},
-    fmt::Write as _,
+use core::{
+    fmt::{self, Write as _},
+    mem,
     net::{IpAddr, SocketAddr},
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use blaze_core::{
-    self as effects, Address, Conn, Dgram, Done, Driver, Effect, Tag,
+    self as effects, Address, Conn, Dgram, Done, Driver, Effect, IoError, Tag,
     chan::{self, Receiver, Sender},
-    dgram::{Batch, Ecn, Options as DgramOptions, Slots},
+    dgram::{Batch, DgramError, Ecn, Options as DgramOptions, Slots},
     sockopt::{Ask as SockAsk, UdpOptions},
 };
-use blaze_own::{Alloc, Heap, SortedMap, Vec as OwnVec};
+use blaze_own::{Arc, BTreeMap, CollectIn, SharedAlloc, SortedMap, String, Vec, VecDeque};
 
 use crate::{
     Client, Completion, ConnId, Error, Event, Io, Kind, Request, RequestId,
+    client::Retries,
     mailbox::{self, Unanswered},
 };
 
@@ -79,7 +97,7 @@ use crate::{
 pub const NEXT_EVENT: &str = "the next event of an HTTP request";
 
 /// The most bytes one receive reads: enough for a TLS record's worth of an answer many times
-/// over, and the bound of the buffer each receive holds.
+/// over, and the bound of the buffer each connection's receives reuse.
 pub const RECV_MOST: usize = 64 << 10;
 
 /// How many tags one [`Loop`] names its effects with, from its base: far more than one process
@@ -92,7 +110,12 @@ pub const IN_FLIGHT_MOST: usize = 64;
 
 /// How long [`Handle::spawn`] waits for its thread to make its driver: the native driver is
 /// made in a few milliseconds; past this the thread is stuck and the spawn says so.
-const START_WAIT: Duration = Duration::from_secs(10);
+pub const START_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the thread of [`Handle::spawn_with_peer`] waits for its probe socket's bind: a
+/// bind completes at once on every native driver; under [`START_WAIT`], so the spawn hears
+/// why rather than its own timeout.
+pub const BIND_WAIT: Duration = Duration::from_secs(5);
 
 /// A test-only switch in [`Loop`]: a safeguard removed, which the simulation's oracle must
 /// catch (`the_oracle_catches_*` in the tests).
@@ -112,12 +135,12 @@ pub(crate) enum Plant {
 
 /// What an effect in flight was asked for.
 #[derive(Debug)]
-enum Op {
+enum Op<'a> {
     /// The name of `conn`'s connect (`connect`), or of a proxy's [`Io::Resolve`].
     Resolve { conn: ConnId, connect: bool },
     /// `conn`'s connect to `at`, then to each of `rest` while they fail; `tried` says how each
     /// tried before failed.
-    Connect { conn: ConnId, at: SocketAddr, rest: VecDeque<SocketAddr, Global>, tried: String },
+    Connect { conn: ConnId, at: SocketAddr, rest: VecDeque<SocketAddr, SharedAlloc<'a>>, tried: String<SharedAlloc<'a>> },
     Send { conn: ConnId },
     Recv { conn: ConnId },
     /// The socket of a connection let go of.
@@ -129,18 +152,23 @@ enum Op {
 }
 
 /// A connection the client asked for, as the driver holds it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Slot {
     /// Being resolved or connected.
     Opening,
-    Open(Conn),
+    /// Open on `socket`. `recv` and `send` are the byte buffers of its next receive and send:
+    /// blaze-core's effects take a buffer and hand it back as they complete (a receive's
+    /// holding the bytes, a send's cleared), so each connection grows one of each once and
+    /// reuses them. Empty (and allocating nothing) while the effect that holds it is in flight.
+    /// `std` vectors: [`Effect::Recv`] and [`Effect::Send`] carry `std::vec::Vec<u8>`.
+    Open { socket: Conn, recv: std::vec::Vec<u8>, send: std::vec::Vec<u8> },
 }
 
 /// What a [`Loop`] tells its caller, in order.
 #[derive(Debug)]
-pub enum Told {
+pub enum Told<'a> {
     /// One of a request's events, from the client.
-    Event(Event),
+    Event(Event<'a>),
     /// A request's asker's own deadline ([`Loop::ask`]'s `until`) passed first: it is
     /// cancelled, and tells nothing more.
     TimedOut(RequestId),
@@ -149,22 +177,25 @@ pub enum Told {
 }
 
 /// The driver of one [`Client`], on whichever blaze-core [`Driver`] its caller polls.
-pub struct Loop {
-    client: Client,
+pub struct Loop<'a> {
+    client: Client<'a>,
+    /// The client's: every table of the loop's, and every text it tells the client.
+    alloc: SharedAlloc<'a>,
     /// Its tags are `base..base + TAGS`.
     base: u64,
     /// The next tag, from `base`.
     next: u64,
-    flying: BTreeMap<u64, Op>,
-    conns: BTreeMap<ConnId, Slot>,
-    effects: Vec<Effect, Global>,
-    told: VecDeque<Told, Global>,
+    flying: BTreeMap<u64, Op<'a>, SharedAlloc<'a>>,
+    conns: BTreeMap<ConnId, Slot, SharedAlloc<'a>>,
+    /// What [`Loop::step`] moves to its caller: a `std` vector, as [`Driver::submit`] takes one.
+    effects: std::vec::Vec<Effect>,
+    told: VecDeque<Told<'a>, SharedAlloc<'a>>,
     /// At most this many requests in the client at once.
     most: usize,
     /// The requests in the client, each with its asker's deadline, if it gave one.
-    running: BTreeMap<RequestId, Option<Duration>>,
+    running: BTreeMap<RequestId, Option<Duration>, SharedAlloc<'a>>,
     /// The requests past `most`, in the order asked.
-    queued: VecDeque<(RequestId, Request, Option<Duration>), Global>,
+    queued: VecDeque<(RequestId, Request<'a>, Option<Duration>), SharedAlloc<'a>>,
     /// The deadline of the timer in flight, if one is.
     armed: Option<Duration>,
     now: Duration,
@@ -174,21 +205,24 @@ pub struct Loop {
     reads: u64,
 }
 
-impl Loop {
+impl<'a> Loop<'a> {
     /// The driver of `client`, naming its effects with tags from `base` ([`TAGS`] of them),
-    /// holding at most `most` requests in the client at once (at least one).
-    pub fn new(client: Client, base: u64, most: usize) -> Loop {
+    /// holding at most `most` requests in the client at once (at least one). Its tables are in
+    /// the client's allocator.
+    pub fn new(client: Client<'a>, base: u64, most: usize) -> Loop<'a> {
+        let alloc = client.alloc();
         Loop {
             client,
+            alloc,
             base,
             next: 0,
-            flying: BTreeMap::new_in(Global),
-            conns: BTreeMap::new_in(Global),
-            effects: Vec::new_in(Global),
-            told: VecDeque::new_in(Global),
+            flying: BTreeMap::new_in(alloc),
+            conns: BTreeMap::new_in(alloc),
+            effects: std::vec::Vec::new(),
+            told: VecDeque::new_in(alloc),
             most: most.max(1),
-            running: BTreeMap::new_in(Global),
-            queued: VecDeque::new_in(Global),
+            running: BTreeMap::new_in(alloc),
+            queued: VecDeque::new_in(alloc),
             armed: None,
             now: Duration::ZERO,
             #[cfg(test)]
@@ -209,8 +243,14 @@ impl Loop {
     }
 
     /// The client, for what it says (its pool, its config).
-    pub fn client(&self) -> &Client {
+    pub fn client(&self) -> &Client<'a> {
         &self.client
+    }
+
+    /// How many requests the client has asked again ([`Client::retries`]): a driver with no
+    /// recorder of its own reads it here.
+    pub fn retries(&self) -> Retries {
+        self.client.retries()
     }
 
     /// Requests in the client or queued.
@@ -218,7 +258,7 @@ impl Loop {
         self.running.len() + self.queued.len()
     }
 
-    fn tag(&mut self, op: Op) -> Tag {
+    fn tag(&mut self, op: Op<'a>) -> Tag {
         assert!(
             self.next < TAGS,
             "blaze-http's driver named {TAGS} effects from base {}: its tags are spent",
@@ -230,6 +270,19 @@ impl Loop {
         Tag(tag)
     }
 
+    /// `what`, in the client's allocator.
+    fn text(&self, what: &str) -> String<SharedAlloc<'a>> {
+        String::from_str_in(what, self.alloc)
+    }
+
+    /// `what` as it displays, in the client's allocator.
+    fn said(&self, what: impl fmt::Display) -> String<SharedAlloc<'a>> {
+        let mut it = String::new_in(self.alloc);
+        // Writing to a `String` never fails.
+        _ = write!(it, "{what}");
+        it
+    }
+
     /// Queues `request` as `id`, unique among this loop's requests; with `until`, a deadline of
     /// its asker's on the driver's clock, past which it ends in [`Told::TimedOut`]. An id in
     /// use ends it at once in [`Event::Failed`] ([`Kind::InUse`]), leaving the other be.
@@ -239,7 +292,7 @@ impl Loop {
     /// stands where the last step left it, and a driver that waited since (to its deadline, or
     /// until an asker woke it) would start the request already late by that wait, its timeout
     /// spent before it asked anything.
-    pub fn ask(&mut self, id: RequestId, request: Request, until: Option<Duration>) {
+    pub fn ask(&mut self, id: RequestId, request: Request<'a>, until: Option<Duration>) {
         if self.running.contains_key(&id) || self.queued.iter().any(|(it, ..)| *it == id) {
             let error = Error { url: request.url, kind: Kind::InUse };
             self.told.push_back(Told::Event(Event::Failed { request: id, error }));
@@ -302,16 +355,15 @@ impl Loop {
         self.now = self.now.max(now);
         self.client.advance_clock(self.now);
         let now = self.now;
-        let expired: Vec<RequestId, Global> = {
-            let mut it = Vec::new_in(Global);
-            it.extend(self.running.iter().filter(|(_, until)| until.is_some_and(|at| at <= now)).map(|(id, _)| *id));
-            it
-        };
-        for id in expired {
-            self.running.remove(&id);
-            self.client.cancel(id);
-            self.told.push_back(Told::TimedOut(id));
-        }
+        let (client, told) = (&mut self.client, &mut self.told);
+        self.running.retain(|id, until| {
+            let over = until.is_some_and(|at| at <= now);
+            if over {
+                client.cancel(*id);
+                told.push_back(Told::TimedOut(*id));
+            }
+            !over
+        });
         self.queued.retain(|(id, _, until)| {
             let over = until.is_some_and(|at| at <= now);
             if over {
@@ -323,8 +375,9 @@ impl Loop {
 
     /// The time is `now` on the driver's clock: what was due happens ([`Loop::advance`]),
     /// queued requests start on the client's clock as it now stands, the client's IO is turned
-    /// into effects and moved to `out` (with this loop's own), and its deadline is armed.
-    pub fn step(&mut self, now: Duration, out: &mut Vec<Effect>) {
+    /// into effects and moved to `out` (with this loop's own), and its deadline is armed. `out`
+    /// is a `std` vector: [`Driver::submit`] takes one.
+    pub fn step(&mut self, now: Duration, out: &mut std::vec::Vec<Effect>) {
         self.advance(now);
         // Each pass drains what the client asked; doing it may tell the client more (a send on
         // a connection not open is broken at once), and an end lets a queued request start.
@@ -385,7 +438,7 @@ impl Loop {
     }
 
     /// What it has to tell, in order.
-    pub fn next_told(&mut self) -> Option<Told> {
+    pub fn next_told(&mut self) -> Option<Told<'a>> {
         self.told.pop_front()
     }
 
@@ -395,19 +448,51 @@ impl Loop {
     }
 
     fn opening(&self, conn: ConnId) -> bool {
-        self.conns.get(&conn) == Some(&Slot::Opening)
+        matches!(self.conns.get(&conn), Some(Slot::Opening))
     }
 
     fn open(&self, conn: ConnId) -> Option<Conn> {
         match self.conns.get(&conn) {
-            Some(Slot::Open(it)) => Some(*it),
+            Some(Slot::Open { socket, .. }) => Some(*socket),
             _ => None,
+        }
+    }
+
+    /// `conn`'s receive buffer, taken for its next receive (empty while one is in flight).
+    fn take_recv(&mut self, conn: ConnId) -> Option<(Conn, std::vec::Vec<u8>)> {
+        match self.conns.get_mut(&conn) {
+            Some(Slot::Open { socket, recv, .. }) => Some((*socket, mem::take(recv))),
+            _ => None,
+        }
+    }
+
+    /// `conn`'s send buffer, taken for its next send.
+    fn take_send(&mut self, conn: ConnId) -> Option<(Conn, std::vec::Vec<u8>)> {
+        match self.conns.get_mut(&conn) {
+            Some(Slot::Open { socket, send, .. }) => Some((*socket, mem::take(send))),
+            _ => None,
+        }
+    }
+
+    /// `buffer`, cleared, back as `conn`'s next receive's; dropped when `conn` is gone.
+    fn keep_recv(&mut self, conn: ConnId, mut buffer: std::vec::Vec<u8>) {
+        if let Some(Slot::Open { recv, .. }) = self.conns.get_mut(&conn) {
+            buffer.clear();
+            *recv = buffer;
+        }
+    }
+
+    /// `buffer`, cleared, back as `conn`'s next send's; dropped when `conn` is gone.
+    fn keep_send(&mut self, conn: ConnId, mut buffer: std::vec::Vec<u8>) {
+        if let Some(Slot::Open { send, .. }) = self.conns.get_mut(&conn) {
+            buffer.clear();
+            *send = buffer;
         }
     }
 
     /// Connects `conn` to the first of `rest`, the rest after it while it fails; with none
     /// left, the connect failed, saying how each tried.
-    fn connect(&mut self, conn: ConnId, mut rest: VecDeque<SocketAddr, Global>, tried: String) {
+    fn connect(&mut self, conn: ConnId, mut rest: VecDeque<SocketAddr, SharedAlloc<'a>>, tried: String<SharedAlloc<'a>>) {
         match rest.pop_front() {
             Some(at) => {
                 let tag = self.tag(Op::Connect { conn, at, rest, tried });
@@ -420,45 +505,65 @@ impl Loop {
         }
     }
 
+    /// Why `what` on `conn` was not asked of the system.
+    fn not_open(&self, conn: ConnId, what: &str) -> String<SharedAlloc<'a>> {
+        self.said(format_args!(
+            "{conn:?} is not open in blaze-http's driver: a {what} asked before its connect completed or after its close (the client's driver contract)"
+        ))
+    }
+
     /// Does `io`, the client's ask.
-    fn io(&mut self, io: Io) {
+    fn io(&mut self, io: Io<'a>) {
         match io {
             Io::Connect { conn, host, port } => {
                 self.conns.insert(conn, Slot::Opening);
                 match host.parse::<IpAddr>() {
                     Ok(ip) => {
-                        let mut at = VecDeque::new_in(Global);
+                        let mut at = VecDeque::new_in(self.alloc);
                         at.push_back(SocketAddr::new(ip, port));
-                        self.connect(conn, at, String::new());
+                        self.connect(conn, at, String::new_in(self.alloc));
                     }
                     Err(_) => {
                         let tag = self.tag(Op::Resolve { conn, connect: true });
-                        self.effects.push(Effect::Resolve { name: host, port, tag });
+                        // A copy into the `std` string `Effect::Resolve` carries: it goes when
+                        // blaze-core's effects take a named allocator.
+                        self.effects.push(Effect::Resolve { name: std::string::String::from(host.as_str()), port, tag });
                     }
                 }
             }
             Io::Resolve { conn, host } => {
                 self.conns.entry(conn).or_insert(Slot::Opening);
                 let tag = self.tag(Op::Resolve { conn, connect: false });
-                self.effects.push(Effect::Resolve { name: host, port: 0, tag });
+                // The copy into `std`, as for a connect's name above.
+                self.effects.push(Effect::Resolve { name: std::string::String::from(host.as_str()), port: 0, tag });
             }
-            Io::Send { conn, bytes } => match self.open(conn) {
-                Some(socket) => {
+            Io::Send { conn, bytes } => match self.take_send(conn) {
+                Some((socket, mut out)) => {
+                    // A copy of the client's bytes into the connection's `std` send buffer, which
+                    // `Effect::Send` carries (grown once, reused): it goes when blaze-core's
+                    // effects take a named allocator.
+                    out.extend_from_slice(&bytes);
                     let tag = self.tag(Op::Send { conn });
-                    self.effects.push(Effect::Send { conn: socket, bytes, tag });
+                    self.effects.push(Effect::Send { conn: socket, bytes: out, tag });
                 }
-                None => self.client.complete(Completion::Broken { conn, why: not_open(conn, "send") }),
+                None => {
+                    let why = self.not_open(conn, "send");
+                    self.client.complete(Completion::Broken { conn, why });
+                }
             },
-            Io::Recv { conn } => match self.open(conn) {
-                Some(socket) => {
+            Io::Recv { conn } => match self.take_recv(conn) {
+                Some((socket, into)) => {
                     let tag = self.tag(Op::Recv { conn });
-                    self.effects.push(Effect::Recv { conn: socket, most: RECV_MOST, into: Vec::new_in(Global), tag });
+                    self.effects.push(Effect::Recv { conn: socket, most: RECV_MOST, into, tag });
                 }
-                None => self.client.complete(Completion::Broken { conn, why: not_open(conn, "receive") }),
+                None => {
+                    let why = self.not_open(conn, "receive");
+                    self.client.complete(Completion::Broken { conn, why });
+                }
             },
             Io::Close { conn } => {
                 // What is in flight on it completes later, into nothing: its id is not reused.
-                if let Some(Slot::Open(socket)) = self.conns.remove(&conn) {
+                if let Some(Slot::Open { socket, .. }) = self.conns.remove(&conn) {
                     self.hangup(socket);
                 }
             }
@@ -488,13 +593,13 @@ impl Loop {
                 }
                 let why = match done {
                     Done::Resolved(at) if !at.is_empty() => {
-                        let mut rest = VecDeque::with_capacity_in(at.len(), Global);
+                        let mut rest = VecDeque::with_capacity_in(at.len(), self.alloc);
                         rest.extend(at);
-                        return self.connect(conn, rest, String::new());
+                        return self.connect(conn, rest, String::new_in(self.alloc));
                     }
-                    Done::Resolved(_) => "the name resolved to no address".to_owned(),
-                    Done::Unresolved(unresolved) => unresolved.to_string(),
-                    Done::Failed(error) => error.0,
+                    Done::Resolved(_) => self.text("the name resolved to no address"),
+                    Done::Unresolved(unresolved) => self.said(&unresolved),
+                    Done::Failed(error) => self.text(&error.0),
                     done => unexpected("a connect's resolve", &done),
                 };
                 self.conns.remove(&conn);
@@ -505,9 +610,9 @@ impl Loop {
                     return;
                 }
                 let completion = match done {
-                    Done::Resolved(at) => Completion::Resolved { conn, addresses: at.iter().map(SocketAddr::ip).collect() },
-                    Done::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: unresolved.to_string() },
-                    Done::Failed(error) => Completion::ResolveFailed { conn, why: error.0 },
+                    Done::Resolved(at) => Completion::Resolved { conn, addresses: at.iter().map(SocketAddr::ip).collect_in(self.alloc) },
+                    Done::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: self.said(&unresolved) },
+                    Done::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
                     done => unexpected("a proxy's resolve", &done),
                 };
                 self.client.complete(completion);
@@ -515,7 +620,8 @@ impl Loop {
             (Op::Connect { conn, at, rest, mut tried }, done) => match done {
                 Done::Connected { conn: socket } => {
                     if self.opening(conn) {
-                        self.conns.insert(conn, Slot::Open(socket));
+                        let open = Slot::Open { socket, recv: std::vec::Vec::new(), send: std::vec::Vec::new() };
+                        self.conns.insert(conn, open);
                         self.client.complete(Completion::Connected { conn });
                     } else {
                         // Closed while it connected: the socket goes.
@@ -540,8 +646,11 @@ impl Loop {
                     return;
                 }
                 let completion = match done {
-                    Done::Sent(_) => Completion::Sent { conn },
-                    Done::Broken { error, .. } | Done::Failed(error) => Completion::Broken { conn, why: error.0 },
+                    Done::Sent(spent) => {
+                        self.keep_send(conn, spent);
+                        Completion::Sent { conn }
+                    }
+                    Done::Broken { error, .. } | Done::Failed(error) => Completion::Broken { conn, why: self.text(&error.0) },
                     done => unexpected("a send", &done),
                 };
                 self.client.complete(completion);
@@ -550,12 +659,19 @@ impl Loop {
                 if self.open(conn).is_none() {
                     return;
                 }
-                let completion = match done {
-                    Done::Read(bytes) => Completion::Received { conn, bytes },
-                    Done::Broken { error, .. } | Done::Failed(error) => Completion::Broken { conn, why: error.0 },
+                match done {
+                    // Lent to the client, then back as the connection's next receive's buffer:
+                    // empty means the peer closed.
+                    Done::Read(bytes) => {
+                        self.client.received(conn, &bytes);
+                        self.keep_recv(conn, bytes);
+                    }
+                    Done::Broken { error, .. } | Done::Failed(error) => {
+                        let why = self.text(&error.0);
+                        self.client.complete(Completion::Broken { conn, why });
+                    }
                     done => unexpected("a receive", &done),
-                };
-                self.client.complete(completion);
+                }
             }
             // A hangup's one failure is a socket already gone, which is what it asked.
             (Op::Hangup, Done::HungUp | Done::Failed(_)) => {}
@@ -568,12 +684,6 @@ impl Loop {
             (op, done) => panic!("blaze-http's driver: {op:?} completed with {done:?}, which blaze-core's effect never gives"),
         }
     }
-}
-
-fn not_open(conn: ConnId, what: &str) -> String {
-    format!(
-        "{conn:?} is not open in blaze-http's driver: a {what} asked before its connect completed or after its close (the client's driver contract)"
-    )
 }
 
 fn unexpected(what: &str, done: &Done) -> ! {
@@ -591,13 +701,20 @@ const UDP_BASE: u64 = 2 * TAGS;
 const TAG_UDP_BIND: Tag = Tag(UDP_BASE);
 const TAG_UDP_RECV: Tag = Tag(UDP_BASE + 1);
 const TAG_UDP_SEND_BASE: u64 = UDP_BASE + 2;
+/// What one receive on the probe socket takes at once.
+const PROBE_SLOTS: Slots = Slots { most: 16, size: 64 };
 
 /// One request's answer, collected whole on the driver's thread ([`Handle::fetch`]).
 #[derive(Debug)]
-pub enum Fetched {
+pub enum Fetched<'a> {
     /// `url` answered (after redirects) with `status`, `headers` and all of `body`.
-    Answered { url: String, status: u16, headers: Vec<(String, String)>, body: Vec<u8> },
-    Failed(Error),
+    Answered {
+        url: String<SharedAlloc<'a>>,
+        status: u16,
+        headers: Vec<(String<SharedAlloc<'a>>, String<SharedAlloc<'a>>), SharedAlloc<'a>>,
+        body: Vec<u8, SharedAlloc<'a>>,
+    },
+    Failed(Error<'a>),
     /// The asker's deadline passed first.
     TimedOut,
 }
@@ -606,23 +723,101 @@ pub enum Fetched {
 #[derive(Debug)]
 pub enum FetchEvent {
     /// An HTTP answer (from either WAN or LAN peer) for `key`.
-    Http { key: u64, fetched: Fetched },
+    Http { key: u64, fetched: Fetched<'static> },
     /// A fixed-size UDP reply datagram received on the shared probe socket.
     Datagram { from: SocketAddr, bytes: [u8; MAX_UDP_REPLY] },
+    /// The probe socket failed, told once: from now on nothing is sent or received on it
+    /// ([`Handle::send_udp`] sends nothing). Whether to go on without LAN probing, and to say
+    /// so, is the receiver's to decide; the driver never turns probing off unsaid.
+    ProbeStopped { why: ProbeStopped },
 }
 
+/// Why the probe socket stopped ([`FetchEvent::ProbeStopped`]): blaze-core's error, naming the
+/// socket, its address, the peer where one was asked and the error number.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub enum ProbeStopped {
+    /// A receive on it failed.
+    Recv(DgramError),
+    /// A probe's send from it failed.
+    Send(DgramError),
+}
+
+impl fmt::Display for ProbeStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProbeStopped::Recv(error) => write!(f, "the LAN probe socket's receive failed: {error}"),
+            ProbeStopped::Send(error) => write!(f, "a LAN probe's send failed: {error}"),
+        }
+    }
+}
+
+impl core::error::Error for ProbeStopped {}
+
 /// Optional LAN peer HTTP client + shared UDP probe socket driven on the same `blaze-core`
-/// native driver thread as the primary WAN [`Loop`].
+/// native driver thread as the primary WAN [`Loop`]. The peer's tables are in its client's
+/// allocator.
 pub struct PeerDriver {
-    /// Plain-HTTP LAN peer client (caller configures `redirects: 0` and `Proxies::none()`).
-    pub client: Client,
-    /// Local UDP address to bind for non-blocking peer probes (`None` disables UDP probing).
+    /// Plain-HTTP LAN peer client (caller configures `redirects: 0` and `Proxies::none(..)`).
+    pub client: Client<'static>,
+    /// Local UDP address to bind for non-blocking peer probes; `None` is the caller's "no
+    /// probing". A bind that fails fails the spawn ([`SpawnError::UdpBind`]).
     pub udp_bind: Option<SocketAddr>,
     /// Unified unbounded channel receiving both WAN/peer HTTP answers and UDP datagrams.
     pub events: Sender<FetchEvent>,
-    /// Explicit heap capability for the peer driver's internal tables (no global heap).
-    pub heap: &'static Heap,
 }
+
+/// Why [`Handle::spawn`] or [`Handle::spawn_with_peer`] did not start its driver thread.
+#[derive(Debug)]
+pub enum SpawnError {
+    /// The system refused the thread.
+    Thread(std::io::Error),
+    /// blaze-core's native driver could not be made on the thread.
+    Driver(std::io::Error),
+    /// blaze-core's native driver gives no waker: an asker could not end its wait.
+    NoWaker,
+    /// The thread ended before it made its driver.
+    Ended,
+    /// The thread said nothing within [`START_WAIT`].
+    TimedOut(Unanswered),
+    /// The LAN probe socket could not be bound at `at` ([`PeerDriver::udp_bind`]). The caller
+    /// decides: it may spawn again with `udp_bind: None`, and say that LAN probing is off and
+    /// why.
+    UdpBind { at: SocketAddr, why: UdpBindWhy },
+}
+
+/// Why the probe socket's bind failed ([`SpawnError::UdpBind`]).
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub enum UdpBindWhy {
+    /// The system refused it, as blaze-core said (an address in use, an option refused, no UDP
+    /// in this sandbox).
+    Refused(IoError),
+    /// blaze-core's driver told no completion of the bind within `within`.
+    Unanswered { within: Duration },
+}
+
+impl fmt::Display for UdpBindWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UdpBindWhy::Refused(error) => write!(f, "{error}"),
+            UdpBindWhy::Unanswered { within } => write!(f, "blaze-core's driver told no completion of the bind in {within:?}"),
+        }
+    }
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SpawnError::Thread(error) => write!(f, "starting blaze-http's driver thread: {error}"),
+            SpawnError::Driver(error) => write!(f, "making blaze-core's native driver on blaze-http's driver thread: {error}"),
+            SpawnError::NoWaker => f.write_str("blaze-core's native driver gives no waker: an asker could not end its wait"),
+            SpawnError::Ended => f.write_str("blaze-http's driver thread ended before it made its driver"),
+            SpawnError::TimedOut(unanswered) => write!(f, "{unanswered}"),
+            SpawnError::UdpBind { at, why } => write!(f, "binding blaze-http's LAN probe socket at {at}: {why}"),
+        }
+    }
+}
+
+impl core::error::Error for SpawnError {}
 
 /// Inline UDP send packet (no heap allocation per probe).
 struct UdpOut {
@@ -633,22 +828,25 @@ struct UdpOut {
 
 /// Where a collected request's [`Fetched`] answer goes.
 enum CollectTo {
-    Direct(Sender<(u64, Fetched)>),
+    Direct(Sender<(u64, Fetched<'static>)>),
     Unified,
 }
 
+/// The head of a collected answer: its url, status and headers.
+type Head = (String<SharedAlloc<'static>>, u16, Vec<(String<SharedAlloc<'static>>, String<SharedAlloc<'static>>), SharedAlloc<'static>>);
+
 /// What an asker of a [`Handle`] gets its request's events by.
 enum Asker {
-    Events(Sender<Event>),
-    Collect { key: u64, to: CollectTo, head: Option<(String, u16, Vec<(String, String)>)>, body: Vec<u8> },
+    Events(Sender<Event<'static>>),
+    Collect { key: u64, to: CollectTo, head: Option<Head>, body: Vec<u8, SharedAlloc<'static>> },
 }
 
 /// What a [`Handle`]'s askers post to its thread.
 enum Message {
     /// `within`: from when the thread takes it, on the driver's clock, so it is never early.
-    Ask { id: RequestId, request: Request, within: Option<Duration>, asker: Asker },
+    Ask { id: RequestId, request: Request<'static>, within: Option<Duration>, asker: Asker },
     /// Unified WAN or LAN peer fetch tracked by `key` so it can be cancelled via [`Message::CancelKey`].
-    AskPeer { id: RequestId, key: u64, peer: bool, request: Request, within: Duration },
+    AskPeer { id: RequestId, key: u64, peer: bool, request: Request<'static>, within: Duration },
     Consumed { id: RequestId, bytes: usize },
     Cancel { id: RequestId },
     CancelKey { key: u64 },
@@ -658,17 +856,26 @@ enum Message {
 }
 
 type Inbox = mailbox::Inbox<Message>;
-type SpawnResult = std::io::Result<Handle>;
+
+/// What a [`Handle`]'s askers and its thread share: the inbox, and the client's retry count as
+/// the thread last read it ([`Handle::retries`]).
+struct Shared {
+    inbox: Inbox,
+    /// [`Retries::idempotent`], of the WAN client and the LAN peer's together.
+    retries: AtomicU64,
+}
 
 /// The askers' side of a [`Handle`]; its drop stops the thread.
 struct Owner {
-    inbox: Arc<Inbox, Global>,
+    shared: Arc<Shared, SharedAlloc<'static>>,
     ids: AtomicU64,
+    /// The client's: what the handle makes for an asker (a collected body) is in it.
+    alloc: SharedAlloc<'static>,
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.inbox.post(Message::Stop);
+        self.shared.inbox.post(Message::Stop);
     }
 }
 
@@ -676,91 +883,118 @@ impl Drop for Owner {
 /// clone. The last clone dropped stops it, and every answer still waiting reads its end.
 #[derive(Clone)] // clone: a handle on the one thread, once per asker
 pub struct Handle {
-    owner: Arc<Owner, Global>,
+    owner: Arc<Owner, SharedAlloc<'static>>,
 }
 
 impl Handle {
-    /// Starts the thread driving `client`, at most `most` requests in it at once.
-    pub fn spawn(client: Client, most: usize) -> SpawnResult {
+    /// Starts the thread driving `client`, at most `most` requests in it at once. The handle's
+    /// own tables are in the client's allocator.
+    pub fn spawn(client: Client<'static>, most: usize) -> Result<Handle, SpawnError> {
         Self::spawn_inner(client, most, None)
     }
 
-    /// Starts the thread driving `wan`, a second LAN peer [`Loop`], and an optional non-blocking
-    /// UDP probe socket on the same single `blaze-core` native driver.
-    pub fn spawn_with_peer(wan: Client, most: usize, peer: PeerDriver) -> SpawnResult {
+    /// Starts the thread driving `wan`, a second LAN peer [`Loop`], and, with
+    /// [`PeerDriver::udp_bind`], a non-blocking UDP probe socket on the same single
+    /// `blaze-core` native driver. The socket is bound on the thread before this returns: a
+    /// bind that fails is [`SpawnError::UdpBind`], and a receive that fails later is
+    /// [`FetchEvent::ProbeStopped`].
+    pub fn spawn_with_peer(wan: Client<'static>, most: usize, peer: PeerDriver) -> Result<Handle, SpawnError> {
         Self::spawn_inner(wan, most, Some(peer))
     }
 
-    fn spawn_inner(client: Client, most: usize, peer: Option<PeerDriver>) -> SpawnResult {
-        let (ready_to, ready) = chan::bounded::<std::io::Result<Arc<Inbox, Global>>>(1);
-        std::thread::Builder::new().name("blaze-http h1".to_owned()).spawn(move || {
+    fn spawn_inner(client: Client<'static>, most: usize, peer: Option<PeerDriver>) -> Result<Handle, SpawnError> {
+        let alloc = client.alloc();
+        let (ready_to, ready) = chan::bounded::<Result<Arc<Shared, SharedAlloc<'static>>, SpawnError>>(1);
+        // `send`s to `ready_to` below that fail find the spawner gone: it stopped waiting
+        // (`START_WAIT`) and returned its own error.
+        let thread = std::thread::Builder::new().name(std::string::String::from("blaze-http h1")).spawn(move || {
             // No file effect is asked: the root is never read.
-            let mut driver = match effects::native(Path::new("/"), 1) {
+            let mut driver = match effects::native(std::path::Path::new("/"), 1) {
                 Ok(it) => it,
                 Err(error) => {
-                    _ = ready_to.send(Err(error));
+                    _ = ready_to.send(Err(SpawnError::Driver(error)));
                     return;
                 }
             };
             let Some(waker) = driver.waker() else {
-                _ = ready_to.send(Err(std::io::Error::other("blaze-core's native driver gives no waker: an asker could not end its wait")));
+                _ = ready_to.send(Err(SpawnError::NoWaker));
                 return;
             };
-            let inbox = Arc::new_in(Inbox::new(waker), Global);
-            if ready_to.send(Ok(Arc::clone(&inbox))).is_err() {
+            let peer = match peer {
+                None => None,
+                Some(cfg) => match PeerState::new(&mut driver, cfg, most) {
+                    Ok(it) => Some(it),
+                    Err(error) => {
+                        _ = ready_to.send(Err(error));
+                        return;
+                    }
+                },
+            };
+            let shared = Arc::new_in(Shared { inbox: Inbox::new(waker), retries: AtomicU64::new(0) }, alloc);
+            if ready_to.send(Ok(Arc::clone(&shared))).is_err() {
                 return;
             }
             drop(ready_to);
-            let peer_state = peer.map(|cfg| PeerState::new(cfg, most));
-            serve_with_peer(&mut driver, Loop::new(client, 0, most), peer_state, &inbox);
-        })?;
-        let inbox = match mailbox::answer("blaze-http's driver thread to make its driver", &ready, START_WAIT) {
+            serve_with_peer(&mut driver, Loop::new(client, 0, most), peer, &shared);
+        });
+        if let Err(error) = thread {
+            return Err(SpawnError::Thread(error));
+        }
+        let shared = match mailbox::answer("blaze-http's driver thread to make its driver", &ready, START_WAIT) {
             Ok(Some(made)) => made?,
-            Ok(None) => return Err(std::io::Error::other("blaze-http's driver thread ended before it made its driver")),
-            Err(unanswered) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, unanswered)),
+            Ok(None) => return Err(SpawnError::Ended),
+            Err(unanswered) => return Err(SpawnError::TimedOut(unanswered)),
         };
-        let owner = Owner { inbox, ids: AtomicU64::new(0) };
-        Ok(Handle { owner: Arc::new_in(owner, Global) })
+        let owner = Owner { shared, ids: AtomicU64::new(0), alloc };
+        Ok(Handle { owner: Arc::new_in(owner, alloc) })
     }
 
     fn id(&self) -> RequestId {
         RequestId(self.owner.ids.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// How many requests the thread's clients have asked again (the WAN client's and the LAN
+    /// peer's together), as of the thread's last turn.
+    pub fn retries(&self) -> Retries {
+        Retries { idempotent: self.owner.shared.retries.load(Ordering::Relaxed) }
+    }
+
     /// Starts `request`: its events come from the [`Answer`].
-    pub fn ask(&self, request: Request) -> Answer {
+    pub fn ask(&self, request: Request<'static>) -> Answer {
         let id = self.id();
         // Not bounded: the body's pieces in it are held to the client's window
         // ([`crate::WINDOW`]) ahead of what the asker took.
         let (events, from_loop) = chan::unbounded();
-        self.owner.inbox.post(Message::Ask { id, request, within: None, asker: Asker::Events(events) });
-        Answer { id, from_loop, inbox: Arc::clone(&self.owner.inbox), taken: 0, over: false }
+        self.owner.shared.inbox.post(Message::Ask { id, request, within: None, asker: Asker::Events(events) });
+        Answer { id, from_loop, shared: Arc::clone(&self.owner.shared), taken: 0, over: false }
     }
 
     /// Starts `request`, collected whole on the driver's thread and handed to `to` as `key`'s
     /// [`Fetched`], [`Fetched::TimedOut`] once `within` passes first. `to` is an unbounded
     /// channel (`blaze_core::chan::unbounded`): the driver's thread never waits to hand over.
-    pub fn fetch(&self, request: Request, within: Duration, key: u64, to: &Sender<(u64, Fetched)>) {
+    pub fn fetch(&self, request: Request<'static>, within: Duration, key: u64, to: &Sender<(u64, Fetched<'static>)>) {
         let id = self.id();
-        let asker = Asker::Collect { key, to: CollectTo::Direct(to.clone()), head: None, body: Vec::new_in(Global) };
-        self.owner.inbox.post(Message::Ask { id, request, within: Some(within), asker });
+        let asker = Asker::Collect { key, to: CollectTo::Direct(to.clone()), head: None, body: Vec::new_in(self.owner.alloc) };
+        self.owner.shared.inbox.post(Message::Ask { id, request, within: Some(within), asker });
     }
 
     /// Starts a WAN or LAN peer request on a [`Handle`] spawned with [`Handle::spawn_with_peer`],
     /// delivering [`FetchEvent::Http`] to the unified event channel and enabling cancellation via
     /// [`Handle::cancel_fetch`].
-    pub fn fetch_for_race(&self, request: Request, within: Duration, key: u64, peer: bool) {
+    pub fn fetch_for_race(&self, request: Request<'static>, within: Duration, key: u64, peer: bool) {
         let id = self.id();
-        self.owner.inbox.post(Message::AskPeer { id, key, peer, request, within });
+        self.owner.shared.inbox.post(Message::AskPeer { id, key, peer, request, within });
     }
 
     /// Cancels an in-flight request previously started with [`Handle::fetch_for_race`].
     pub fn cancel_fetch(&self, key: u64) {
-        self.owner.inbox.post(Message::CancelKey { key });
+        self.owner.shared.inbox.post(Message::CancelKey { key });
     }
 
     /// Sends `payload` (at most [`MAX_UDP_PAYLOAD`] bytes) to up to two UDP destinations on the
-    /// shared probe socket. Silently ignored if UDP probing is disabled or unavailable.
+    /// shared probe socket. Sends nothing on a handle with no probe socket (`udp_bind: None`,
+    /// or [`Handle::spawn`]) or one whose socket stopped ([`FetchEvent::ProbeStopped`], told
+    /// once), and nothing for an empty or too long payload or no target.
     pub fn send_udp(&self, targets: &[SocketAddr], payload: &[u8]) {
         let Ok(len) = u16::try_from(payload.len()) else { return };
         if payload.is_empty() || payload.len() > MAX_UDP_PAYLOAD {
@@ -775,7 +1009,7 @@ impl Handle {
         if t0.is_none() {
             return;
         }
-        self.owner.inbox.post(Message::SendUdp(UdpOut { targets: [t0, t1], len, bytes }));
+        self.owner.shared.inbox.post(Message::SendUdp(UdpOut { targets: [t0, t1], len, bytes }));
     }
 
     /// A timer on the driver's clock: the receiver gets `()` once `after` has passed there, and
@@ -783,7 +1017,7 @@ impl Handle {
     /// caller's receive on it takes its own bound, as every wait does.
     pub fn sleep(&self, after: Duration) -> Receiver<()> {
         let (woke, waking) = chan::bounded(1);
-        self.owner.inbox.post(Message::Sleep { after, woke });
+        self.owner.shared.inbox.post(Message::Sleep { after, woke });
         waking
     }
 }
@@ -791,8 +1025,8 @@ impl Handle {
 /// One request's events, as they come.
 pub struct Answer {
     id: RequestId,
-    from_loop: Receiver<Event>,
-    inbox: Arc<Inbox, Global>,
+    from_loop: Receiver<Event<'static>>,
+    shared: Arc<Shared, SharedAlloc<'static>>,
     /// The bytes of the last piece of the body handed out, said taken at the next ask.
     taken: usize,
     /// Whether its last event (`Done` or `Failed`) came.
@@ -804,10 +1038,10 @@ impl Answer {
     /// [`Unanswered::TimedOut`] once it passes; the request goes on, and the next call waits
     /// again); `Ok(None)` when the driver stopped first (its handle dropped, or its thread
     /// panicked), which no deadline of the client's can then end.
-    pub fn next(&mut self, within: Duration) -> Result<Option<Event>, Unanswered> {
+    pub fn next(&mut self, within: Duration) -> Result<Option<Event<'static>>, Unanswered> {
         if self.taken > 0 {
-            let bytes = std::mem::take(&mut self.taken);
-            self.inbox.post(Message::Consumed { id: self.id, bytes });
+            let bytes = mem::take(&mut self.taken);
+            self.shared.inbox.post(Message::Consumed { id: self.id, bytes });
         }
         let Some(event) = mailbox::answer(NEXT_EVENT, &self.from_loop, within)? else { return Ok(None) };
         match &event {
@@ -822,52 +1056,102 @@ impl Answer {
 impl Drop for Answer {
     fn drop(&mut self) {
         if !self.over {
-            self.inbox.post(Message::Cancel { id: self.id });
+            self.shared.inbox.post(Message::Cancel { id: self.id });
         }
     }
 }
 
+/// The probe socket, as the thread holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UdpState {
-    Disabled,
-    Binding { at: SocketAddr, pending: OwnVec<UdpOut, Alloc<'static>> },
+    /// None was asked (`udp_bind: None`).
+    Off,
     Ready { sock: Dgram },
+    /// It failed, and [`FetchEvent::ProbeStopped`] was told; still bound until the thread stops.
+    Stopped { sock: Dgram },
 }
 
 struct PeerState {
-    peer_loop: Loop,
+    peer_loop: Loop<'static>,
     events: Sender<FetchEvent>,
-    key_to_req: SortedMap<u64, (bool, RequestId), Alloc<'static>>,
+    key_to_req: SortedMap<u64, (bool, RequestId), SharedAlloc<'static>>,
     udp: UdpState,
-    udp_bind_sent: bool,
     next_send_tag: u64,
 }
 
 impl PeerState {
-    fn new(cfg: PeerDriver, most: usize) -> PeerState {
-        let alloc = cfg.heap.alloc();
+    /// The peer's loop, and its probe socket bound on `driver` ([`bind_probe`]) when `cfg` asks
+    /// for one: a bind that fails is [`SpawnError::UdpBind`].
+    fn new(driver: &mut impl Driver, cfg: PeerDriver, most: usize) -> Result<PeerState, SpawnError> {
+        let alloc = cfg.client.alloc();
         let udp = match cfg.udp_bind {
-            Some(at) => UdpState::Binding { at, pending: OwnVec::new_in(alloc) },
-            None => UdpState::Disabled,
+            Some(at) => UdpState::Ready { sock: bind_probe(driver, at).map_err(|why| SpawnError::UdpBind { at, why })? },
+            None => UdpState::Off,
         };
-        PeerState {
+        Ok(PeerState {
             peer_loop: Loop::new(cfg.client, TAGS, most),
             events: cfg.events,
             key_to_req: SortedMap::new_in(alloc),
             udp,
-            udp_bind_sent: false,
             next_send_tag: TAG_UDP_SEND_BASE,
+        })
+    }
+
+    /// The probe socket's first receive, when it has one.
+    fn first_recv(&self, effects: &mut std::vec::Vec<Effect>) {
+        if let UdpState::Ready { sock } = self.udp {
+            effects.push(Effect::RecvFrom { sock, into: Batch::new(), slots: PROBE_SLOTS, tag: TAG_UDP_RECV });
         }
     }
 
-    fn push_udp_sends(sock: Dgram, out: &UdpOut, next_send_tag: &mut u64, effects: &mut impl Extend<Effect>) {
+    /// `out` sent from the probe socket while it is ready; nothing once it stopped or with none.
+    fn send(&mut self, out: &UdpOut, effects: &mut std::vec::Vec<Effect>) {
+        let UdpState::Ready { sock } = self.udp else { return };
         let len = usize::from(out.len);
         let Some(payload) = out.bytes.get(..len) else { return };
         for dest in out.targets.into_iter().flatten() {
             let mut batch = Batch::new();
             batch.push(dest, Ecn::NotEct, payload);
-            let tag = Tag(*next_send_tag);
-            *next_send_tag = next_send_tag.saturating_add(1);
-            effects.extend([Effect::SendTo { sock, batch, tag }]);
+            let tag = Tag(self.next_send_tag);
+            self.next_send_tag = self.next_send_tag.saturating_add(1);
+            effects.push(Effect::SendTo { sock, batch, tag });
+        }
+    }
+
+    /// Takes a completion of the probe socket's (a tag from `UDP_BASE`): a receive's
+    /// datagrams go to `events` and the next receive is asked; a failed receive or send stops
+    /// probing, told once ([`FetchEvent::ProbeStopped`]).
+    fn udp_done(&mut self, completion: effects::Completion, effects: &mut std::vec::Vec<Effect>) {
+        let effects::Completion { tag, done } = completion;
+        let why = match (tag == TAG_UDP_RECV, done) {
+            (true, Done::Datagrams(mut batch)) => {
+                for (head, raw) in batch.each() {
+                    // A datagram of another size is no `HAS` reply: not this probe's answer.
+                    if let Ok(arr) = <&[u8; MAX_UDP_REPLY]>::try_from(raw) {
+                        // Unbounded: never full; a receiver gone wants nothing more.
+                        _ = self.events.try_send(FetchEvent::Datagram { from: head.peer, bytes: *arr });
+                    }
+                }
+                batch.clear();
+                if let UdpState::Ready { sock } = self.udp {
+                    effects.push(Effect::RecvFrom { sock, into: batch, slots: PROBE_SLOTS, tag: TAG_UDP_RECV });
+                }
+                return;
+            }
+            (true, Done::DatagramsFailed { error, .. }) => ProbeStopped::Recv(*error),
+            (false, Done::SentDatagrams(_)) => return,
+            (false, Done::DatagramsFailed { error, .. }) => ProbeStopped::Send(*error),
+            (_, done) => unexpected("the LAN probe socket's effect", &done),
+        };
+        self.stop_probing(why);
+    }
+
+    /// Probing stops for `why`, told once on `events`.
+    fn stop_probing(&mut self, why: ProbeStopped) {
+        if let UdpState::Ready { sock } = self.udp {
+            self.udp = UdpState::Stopped { sock };
+            // Unbounded: never full; a receiver gone wants nothing more.
+            _ = self.events.try_send(FetchEvent::ProbeStopped { why });
         }
     }
 }
@@ -884,29 +1168,55 @@ fn udp_probe_options() -> DgramOptions {
     }
 }
 
+/// The probe socket bound at `at` on `driver`, its completion waited for to [`BIND_WAIT`] on
+/// the driver's clock, before anything else is asked of the driver.
+fn bind_probe(driver: &mut impl Driver, at: SocketAddr) -> Result<Dgram, UdpBindWhy> {
+    // `std` vectors: `Driver::submit` and `Driver::poll` take them.
+    let mut asked = std::vec::Vec::new();
+    asked.push(Effect::Bind { at, options: udp_probe_options(), tag: TAG_UDP_BIND });
+    driver.submit(&mut asked);
+    let until = effects::wait::Deadline::after(driver.now(), BIND_WAIT);
+    let mut done = std::vec::Vec::new();
+    loop {
+        driver.poll(&mut done, until);
+        if let Some(completion) = done.pop() {
+            assert!(
+                done.is_empty() && completion.tag == TAG_UDP_BIND,
+                "blaze-http's driver: {completion:?} came for the probe socket's bind, the one effect asked"
+            );
+            return match completion.done {
+                Done::Bound { sock, .. } => Ok(sock),
+                Done::Failed(error) => Err(UdpBindWhy::Refused(error)),
+                done => unexpected("the LAN probe socket's bind", &done),
+            };
+        }
+        if until.passed(driver.now()) {
+            return Err(UdpBindWhy::Unanswered { within: BIND_WAIT });
+        }
+    }
+}
+
 /// The thread's loop: the askers' messages in, the loop's effects out, its tellings to their
 /// askers, until the handle is dropped.
 #[cfg(test)]
-fn serve(driver: &mut impl Driver, core: Loop, inbox: &Inbox) {
-    serve_with_peer(driver, core, None, inbox);
+fn serve(driver: &mut impl Driver, core: Loop<'static>, shared: &Shared) {
+    serve_with_peer(driver, core, None, shared);
 }
 
-fn serve_with_peer(driver: &mut impl Driver, mut core: Loop, mut peer: Option<PeerState>, inbox: &Inbox) {
-    let mut askers: BTreeMap<RequestId, Asker> = BTreeMap::new_in(Global);
-    let mut sleeps: BTreeMap<u64, Sender<()>> = BTreeMap::new_in(Global);
+fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: Option<PeerState>, shared: &Shared) {
+    let alloc = core.alloc;
+    let mut askers: BTreeMap<RequestId, Asker, SharedAlloc<'static>> = BTreeMap::new_in(alloc);
+    let mut sleeps: BTreeMap<u64, Sender<()>, SharedAlloc<'static>> = BTreeMap::new_in(alloc);
     let mut next_sleep = 0u64;
-    let mut messages = Vec::new_in(Global);
-    let mut effects = Vec::new_in(Global);
-    let mut done = Vec::new_in(Global);
-    if let Some(ps) = peer.as_mut()
-        && let UdpState::Binding { at, .. } = ps.udp
-        && !ps.udp_bind_sent
-    {
-        ps.udp_bind_sent = true;
-        effects.push(Effect::Bind { at, options: udp_probe_options(), tag: TAG_UDP_BIND });
+    let mut messages = Vec::new_in(alloc);
+    // `std` vectors: `Driver::submit` and `Driver::poll` take them.
+    let mut effects = std::vec::Vec::new();
+    let mut done = std::vec::Vec::new();
+    if let Some(ps) = peer.as_ref() {
+        ps.first_recv(&mut effects);
     }
     loop {
-        inbox.take(&mut messages);
+        shared.inbox.take(&mut messages);
         for message in messages.drain(..) {
             match message {
                 Message::Ask { id, request, within, asker } => {
@@ -915,7 +1225,7 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop, mut peer: Option<Pe
                 }
                 Message::AskPeer { id, key, peer: is_peer, request, within } => {
                     let until = Some(driver.now().saturating_add(within));
-                    askers.insert(id, Asker::Collect { key, to: CollectTo::Unified, head: None, body: Default::default() });
+                    askers.insert(id, Asker::Collect { key, to: CollectTo::Unified, head: None, body: Vec::new_in(alloc) });
                     if let Some(ps) = peer.as_mut() {
                         ps.key_to_req.insert(key, (is_peer, id));
                         if is_peer {
@@ -944,15 +1254,11 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop, mut peer: Option<Pe
                         }
                     }
                 }
+                // With no probe socket, or one stopped (told once), nothing is sent: as
+                // `Handle::send_udp` says.
                 Message::SendUdp(out) => {
                     if let Some(ps) = peer.as_mut() {
-                        match &mut ps.udp {
-                            UdpState::Disabled => {}
-                            UdpState::Binding { pending, .. } => pending.push(out),
-                            UdpState::Ready { sock } => {
-                                PeerState::push_udp_sends(*sock, &out, &mut ps.next_send_tag, &mut effects);
-                            }
-                        }
+                        ps.send(&out, &mut effects);
                     }
                 }
                 Message::Sleep { after, woke } => {
@@ -962,7 +1268,7 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop, mut peer: Option<Pe
                 }
                 Message::Stop => {
                     if let Some(ps) = peer.as_ref()
-                        && let UdpState::Ready { sock } = ps.udp
+                        && let UdpState::Ready { sock } | UdpState::Stopped { sock } = ps.udp
                     {
                         effects.push(Effect::Unbind { sock, tag: Tag(ps.next_send_tag) });
                         driver.submit(&mut effects);
@@ -980,12 +1286,15 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop, mut peer: Option<Pe
             };
             tell(&mut core, &mut askers, &mut sleeps, unified, keys, told);
         }
+        let mut retries = core.retries().idempotent;
         if let Some(ps) = peer.as_mut() {
             ps.peer_loop.step(now, &mut effects);
             while let Some(told) = ps.peer_loop.next_told() {
                 tell(&mut ps.peer_loop, &mut askers, &mut sleeps, Some(&ps.events), Some(&mut ps.key_to_req), told);
             }
+            retries = retries.saturating_add(ps.peer_loop.retries().idempotent);
         }
+        shared.retries.store(retries, Ordering::Relaxed);
         driver.submit(&mut effects);
         let deadline = match peer.as_ref() {
             Some(ps) => core.deadline().min(ps.peer_loop.deadline()),
@@ -1008,53 +1317,12 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop, mut peer: Option<Pe
         for completion in done.drain(..) {
             if core.owns(completion.tag) {
                 core.complete(completion);
-            } else if let Some(ps) = peer.as_mut() {
-                if ps.peer_loop.owns(completion.tag) {
-                    ps.peer_loop.complete(completion);
-                } else if completion.tag == TAG_UDP_BIND {
-                    match completion.done {
-                        Done::Bound { sock, .. } => {
-                            let prev = core::mem::replace(&mut ps.udp, UdpState::Ready { sock });
-                            effects.push(Effect::RecvFrom {
-                                sock,
-                                into: Batch::new(),
-                                slots: Slots { most: 16, size: 64 },
-                                tag: TAG_UDP_RECV,
-                            });
-                            if let UdpState::Binding { pending, .. } = prev {
-                                for out in pending.iter() {
-                                    PeerState::push_udp_sends(sock, out, &mut ps.next_send_tag, &mut effects);
-                                }
-                            }
-                        }
-                        _ => {
-                            // Restricted sandbox or network without UDP: silently disable LAN probing.
-                            ps.udp = UdpState::Disabled;
-                        }
-                    }
-                } else if completion.tag == TAG_UDP_RECV {
-                    match completion.done {
-                        Done::Datagrams(mut batch) => {
-                            for (head, raw) in batch.each() {
-                                if let Ok(arr) = <&[u8; MAX_UDP_REPLY]>::try_from(raw) {
-                                    _ = ps.events.try_send(FetchEvent::Datagram { from: head.peer, bytes: *arr });
-                                }
-                            }
-                            batch.clear();
-                            if let UdpState::Ready { sock } = ps.udp {
-                                effects.push(Effect::RecvFrom {
-                                    sock,
-                                    into: batch,
-                                    slots: Slots { most: 16, size: 64 },
-                                    tag: TAG_UDP_RECV,
-                                });
-                            }
-                        }
-                        _ => {
-                            ps.udp = UdpState::Disabled;
-                        }
-                    }
-                }
+                continue;
+            }
+            match peer.as_mut() {
+                Some(ps) if ps.peer_loop.owns(completion.tag) => ps.peer_loop.complete(completion),
+                Some(ps) if completion.tag.0 >= UDP_BASE => ps.udp_done(completion, &mut effects),
+                _ => panic!("blaze-http's driver thread: {completion:?} names no effect it asked"),
             }
         }
     }
@@ -1062,12 +1330,14 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop, mut peer: Option<Pe
 
 /// Hands `told` to whoever waits for it.
 fn tell(
-    core: &mut Loop,
-    askers: &mut BTreeMap<RequestId, Asker>, sleeps: &mut BTreeMap<u64, Sender<()>>,
+    core: &mut Loop<'static>,
+    askers: &mut BTreeMap<RequestId, Asker, SharedAlloc<'static>>,
+    sleeps: &mut BTreeMap<u64, Sender<()>, SharedAlloc<'static>>,
     unified: Option<&Sender<FetchEvent>>,
-    key_to_req: Option<&mut SortedMap<u64, (bool, RequestId), Alloc<'static>>>,
-    told: Told,
+    key_to_req: Option<&mut SortedMap<u64, (bool, RequestId), SharedAlloc<'static>>>,
+    told: Told<'static>,
 ) {
+    let alloc = core.alloc;
     let id = match &told {
         Told::Event(event) => event.request(),
         Told::TimedOut(id) => *id,
@@ -1093,13 +1363,16 @@ fn tell(
                     *head = Some((url, status, headers));
                     None
                 }
-                Told::Event(Event::Body { bytes, .. }) => {
-                    body.extend_from_slice(&bytes);
-                    core.consumed(id, bytes.len());
+                Told::Event(Event::Body { mut bytes, .. }) => {
+                    let len = bytes.len();
+                    body.append(&mut bytes);
+                    core.consumed(id, len);
                     None
                 }
                 Told::Event(Event::Done { .. }) => match head.take() {
-                    Some((url, status, headers)) => Some(Fetched::Answered { url, status, headers, body: std::mem::take(body) }),
+                    Some((url, status, headers)) => {
+                        Some(Fetched::Answered { url, status, headers, body: mem::replace(body, Vec::new_in(alloc)) })
+                    }
                     None => panic!("blaze-http's client ended {id:?} with no head: its event order is Head, Body..., Done"),
                 },
                 Told::Event(Event::Failed { error, .. }) => Some(Fetched::Failed(error)),
@@ -1117,6 +1390,7 @@ fn tell(
                     },
                     CollectTo::Unified => {
                         if let Some(events) = unified {
+                            // Unbounded: never full; a receiver gone wants nothing more.
                             _ = events.try_send(FetchEvent::Http { key: *key, fetched });
                         }
                     }

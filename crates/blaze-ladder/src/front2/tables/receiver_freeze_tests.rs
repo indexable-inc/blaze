@@ -37,14 +37,14 @@ const APP_AT: usize = 0;
 /// them (engine_heads.rs `heads_of`), or with none looked up (the control).
 fn verdict(looked_up: bool) -> Result<(), MemberVerdict> {
     let (names, sized, frame) = world_of(APP);
-    let index = Index::from_source(names, &[APP_AT, CORE_AT]).unwrap_or_else(|_| panic!("the fixture's lang index"));
+    let index = Index::from_source_in(names, &[APP_AT, CORE_AT], a()).unwrap_or_else(|_| panic!("the fixture's lang index"));
     let pointers = match looked_up {
         true => Pointers::find(&index, Paths { names }),
         false => Pointers::NOT_LOOKED_UP,
     };
     let tys = Store::new(sized, frame, a());
     let mut today = Store::new(sized, frame, a());
-    let mut keys = crate::front2::keys::Keys::new();
+    let mut keys = crate::front2::keys::Keys::new_in(a());
     let mut found = None;
     // Why each head that did not freeze or import did not: named when no trait head is found
     // (first run, 2026-11-18: "froze no trait head" with nothing said).

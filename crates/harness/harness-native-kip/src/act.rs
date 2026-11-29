@@ -2,6 +2,8 @@
 //! or a few in turn (`"wave then idle"`, `"thinking, celebrate"`), read by [`moods`] into the character's own [`Mood`]s;
 //! an [`Act`] plays them, each for its clip's length (a mood that holds, for [`HOLD`]), and the last one stays.
 use super::anim::{Mascot, Mood};
+use blaze_own::FixedVec;
+use blaze_text::{Put, Show, Writes};
 
 /// The most moods one act plays in turn.
 pub const MAX_STEPS: usize = 6;
@@ -29,41 +31,68 @@ pub fn named(word: &str) -> Option<&'static [Mood]> {
 /// The moods `words` asks for, in turn: words apart by spaces, commas, `then` or arrows, any case. Words it does not know
 /// are passed over; with none it knows (or none at all) Kip waves, which is what showing up is.
 #[must_use]
-pub fn moods(words: &str) -> Vec<Mood> {
-    let mut out = Vec::new();
+pub fn moods(words: &str) -> Steps {
+    let mut out = Steps::new();
     for w in words.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '>' | '\u{2192}' | '+')).filter(|w| !w.is_empty()) {
-        let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-').to_ascii_lowercase();
-        for &m in named(&w).unwrap_or_default() {
-            if out.len() < MAX_STEPS {
-                out.push(m);
+        let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        let mut buf = [0u8; LONGEST_WORD];
+        for &m in lowered(w, &mut buf).and_then(named).unwrap_or_default() {
+            // Past MAX_STEPS the rest are passed over, as the doc says.
+            if out.push(m).is_err() {
+                break;
             }
         }
     }
-    if out.is_empty() {
-        out.push(Mood::Wave);
+    if out.is_empty() && out.push(Mood::Wave).is_err() {
+        unreachable!("an empty run has room");
     }
     out
 }
 
-/// What VoiceOver says of a Kip asked for `words`: who it is and what it does first.
+/// The moods of one act, at most [`MAX_STEPS`], held inline.
+pub type Steps = FixedVec<Mood, MAX_STEPS>;
+
+/// Longer than any word [`named`] knows, so a longer word is passed over without being read.
+const LONGEST_WORD: usize = 16;
+
+/// `w` in ASCII lower case, in `buf`; `None` when it is longer than any word [`named`] knows.
+fn lowered<'b>(w: &str, buf: &'b mut [u8; LONGEST_WORD]) -> Option<&'b str> {
+    let out = buf.get_mut(..w.len())?;
+    out.copy_from_slice(w.as_bytes());
+    out.make_ascii_lowercase();
+    // Only ASCII bytes changed, so it is the UTF-8 it was.
+    core::str::from_utf8(out).ok()
+}
+
+/// What VoiceOver says of a Kip asked for `words`: who it is and what it does first (`Kip, waving`).
 #[must_use]
-pub fn spoken(words: &str) -> String {
-    let doing = match moods(words)[0] {
-        Mood::Wave => "waving",
-        Mood::Happy => "hopping for joy",
-        Mood::Thinking => "thinking",
-        Mood::Working => "busy",
-        Mood::Confused => "puzzled",
-        Mood::Sleeping => "asleep",
-        Mood::Idle => "standing",
-    };
-    format!("Kip, {doing}")
+pub fn spoken(words: &str) -> Spoken {
+    Spoken(moods(words)[0])
+}
+
+/// [`spoken`]'s words, written by [`Show`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Spoken(pub Mood);
+
+impl Show for Spoken {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let doing = match self.0 {
+            Mood::Wave => "waving",
+            Mood::Happy => "hopping for joy",
+            Mood::Thinking => "thinking",
+            Mood::Working => "busy",
+            Mood::Confused => "puzzled",
+            Mood::Sleeping => "asleep",
+            Mood::Idle => "standing",
+        };
+        out.str("Kip, ").str(doing);
+    }
 }
 
 /// A run of moods being played on one character.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Act {
-    steps: Vec<Mood>,
+    steps: Steps,
     /// The step playing, and until when (the character's clock) before the next.
     at: usize,
     until: f64,
@@ -72,8 +101,11 @@ pub struct Act {
 
 impl Act {
     #[must_use]
-    pub fn new(steps: Vec<Mood>) -> Self {
-        Self { steps: if steps.is_empty() { vec![Mood::Idle] } else { steps }, at: 0, until: 0.0, started: false }
+    pub fn new(mut steps: Steps) -> Self {
+        if steps.is_empty() && steps.push(Mood::Idle).is_err() {
+            unreachable!("an empty run has room");
+        }
+        Self { steps, at: 0, until: 0.0, started: false }
     }
 
     #[must_use]
@@ -140,15 +172,18 @@ mod tests {
 
     #[test]
     fn words_read_as_kips_moods_in_turn() {
-        assert_eq!(moods("wave"), [Mood::Wave]);
-        assert_eq!(moods("Hello"), [Mood::Wave], "any case, and the words an agent reaches for");
-        assert_eq!(moods("wave then idle"), [Mood::Wave, Mood::Idle]);
-        assert_eq!(moods("thinking, celebrate"), [Mood::Thinking, Mood::Happy, Mood::Happy], "celebrate is two hops");
-        assert_eq!(moods("oops \u{2192} sleepy"), [Mood::Confused, Mood::Sleeping]);
-        assert_eq!(moods("sorry."), [Mood::Confused], "punctuation round a word");
-        assert_eq!(moods("dance wave"), [Mood::Wave], "a word it does not know is passed over");
-        assert_eq!(moods("dance"), [Mood::Wave], "with none it knows, it waves");
-        assert_eq!(moods(""), [Mood::Wave]);
-        assert_eq!(moods(&"happy ".repeat(20)).len(), MAX_STEPS);
+        assert_eq!(moods("wave").as_slice(), [Mood::Wave]);
+        assert_eq!(moods("Hello").as_slice(), [Mood::Wave], "any case, and the words an agent reaches for");
+        assert_eq!(moods("wave then idle").as_slice(), [Mood::Wave, Mood::Idle]);
+        assert_eq!(moods("thinking, celebrate").as_slice(), [Mood::Thinking, Mood::Happy, Mood::Happy], "celebrate is two hops");
+        assert_eq!(moods("oops \u{2192} sleepy").as_slice(), [Mood::Confused, Mood::Sleeping]);
+        assert_eq!(moods("sorry.").as_slice(), [Mood::Confused], "punctuation round a word");
+        assert_eq!(moods("dance wave").as_slice(), [Mood::Wave], "a word it does not know is passed over");
+        assert_eq!(moods("dance").as_slice(), [Mood::Wave], "with none it knows, it waves");
+        assert_eq!(moods("").as_slice(), [Mood::Wave]);
+        assert_eq!(moods("happy happy happy happy happy happy happy happy happy").len(), MAX_STEPS);
+        assert_eq!(moods("supercalifragilistic wave").as_slice(), [Mood::Wave], "a word longer than any known is passed over");
+        let said = blaze_text::text_in(blaze_own::testing::heap().alloc(), |out| out.show(&spoken("oops")));
+        assert!(said == "Kip, puzzled");
     }
 }

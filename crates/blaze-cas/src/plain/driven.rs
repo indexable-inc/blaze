@@ -2,15 +2,15 @@
 //! one, or the simulation in tests), reads into a caller's buffer by `pread`, the fetch-on-miss
 //! seam (blaze-keyed's [`Source`] and [`Verifier`]: one home, rule 30).
 
-use std::alloc::Allocator;
+use core::{alloc::Allocator, ops::Range, time::Duration};
+// Rust std's, each a bstd gap of the native driver (the report of 2026-11-27's wave): the
+// effect queues' process heap (blaze-core's `Driver`), the pread files, the paths, the pid.
 use std::{
     alloc::Global,
     collections::BTreeMap,
     io::Error as IoError,
-    ops::Range,
     path::{Path, PathBuf},
     process,
-    time::Duration,
 };
 
 use blaze_core::{Completion, Driver, Done, Effect, FileName, LockMode, Native, Tag as EffectTag, wait::Deadline};
@@ -58,7 +58,8 @@ impl LocalDir {
     }
 
     fn path(&self, digest: &ContentId, ext: &str) -> PathBuf {
-        self.dir.join(format!("{}.{ext}", hex(digest)))
+        // `{:x}`: ContentId's LowerHex, all 64 digits (blaze-ids, the id's own home).
+        self.dir.join(format!("{digest:x}.{ext}"))
     }
 
     /// Puts a segment's bytes and its statement in the directory, unchanged; the segment it is.
@@ -78,25 +79,6 @@ impl LocalDir {
     }
 }
 
-fn hex(id: &ContentId) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(64);
-    for byte in id.0 {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-fn unhex(text: &str) -> Option<ContentId> {
-    if text.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(ContentId(out))
-}
 
 impl Source for LocalDir {
     fn find(&mut self, namespace: Namespace, keys: &[RecordRef], found: &mut [Option<Located>]) -> Result<(), StoreError> {
@@ -113,7 +95,7 @@ impl Source for LocalDir {
         for entry in entries {
             let entry = entry.map_err(|e| os("readdir", "a local source's directory", &e))?;
             let name = entry.file_name();
-            if let Some(digest) = name.to_str().and_then(|it| it.strip_suffix(".seg")).and_then(unhex) {
+            if let Some(digest) = name.to_str().and_then(|it| it.strip_suffix(".seg")).and_then(|it| blaze_format::hex::decode::<32>(it).map(ContentId)) {
                 digests.push((digest, entry.metadata().map_err(|e| os("stat", "a local source's segment", &e))?.len()));
             }
         }
@@ -193,6 +175,9 @@ pub struct Driven<D: Driver, A: Allocator + Clone> {
     own: Vec<Completion>,
     /// Each mapped segment opened once more for `pread` ([`Driven::get_into`]), native only.
     files: BTreeMap<FileName, std::fs::File>,
+    /// Commits whose targeted commit-root mapping did not settle in its four rounds and so
+    /// mapped every segment ([`Driven::unsettled_root_maps`]).
+    unsettled_root_maps: u32,
     /// The test's power cut ([`Driven::cut`]).
     #[cfg(test)]
     cut: Option<Cut>,
@@ -240,8 +225,9 @@ impl<A: Allocator + Clone> Driven<Native, A> {
             dir,
             tags: STORE_TAGS,
             cap_bytes: settings.cap_bytes(),
-            // No boot id known: every open checks every segment, never none.
-            boot: boot().unwrap_or(nonce),
+            // No boot id on this OS: every open checks every segment, never none. A boot id
+            // that could not be read is the open's error (`boot`).
+            boot: boot()?.unwrap_or(nonce),
             nonce,
             durable: settings.durable,
             // The store's own root, in the spelling it was opened by; the caller adds the
@@ -348,6 +334,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             done: Vec::new_in(Global),
             own: Vec::new_in(Global),
             files: BTreeMap::new(),
+            unsettled_root_maps: 0,
             #[cfg(test)]
             cut: None,
             #[cfg(test)]
@@ -509,6 +496,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     pub fn report(&self) -> &Report {
         self.core.report()
+    }
+
+    /// [`Plain::bloom_corrupt`]: the `bloom` records whose CRC failed, so their segments are
+    /// probed instead.
+    pub fn bloom_corrupt(&self) -> u32 {
+        self.core.bloom_corrupt()
     }
 
     /// The record under `key` in the namespaces read, found by [`Plain::find`]: a segment
@@ -754,7 +747,17 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 }
             }
         }
+        // Not settled in four rounds: the whole map is the slower route, taken as before, and
+        // said by a span of its own and a count (`--stats` can print it), never silently.
+        self.unsettled_root_maps = self.unsettled_root_maps.saturating_add(1);
+        let _span = blaze_trace::info_span!("plain.commit_roots_unsettled", rounds = 4u32).entered();
         self.map_all_par(par)
+    }
+
+    /// How many commits' targeted commit-root mapping did not settle in its four rounds, so
+    /// that the commit mapped every segment (slower; the result is the same).
+    pub fn unsettled_root_maps(&self) -> u32 {
+        self.unsettled_root_maps
     }
 
     /// [`Driven::commit_with`] with `records` lent where they lie (core.rs
@@ -804,7 +807,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.stamp_commit_write_start(self.driver.wall_ns());
         self.run_with_par("committing", batches, records, par)?;
         if auto_folded {
-            let _ = self.core.take_sliced();
+            drop(self.core.take_sliced());
         }
         match self.core.take_committed() {
             Some(outcome) => outcome,
@@ -1071,7 +1074,15 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// put into a shared namespace is scanned for ([`super::PlainConfig::machine`]).
     pub fn machine(&mut self, paths: &[&Path]) {
         for path in paths {
-            self.core.machine(path.as_os_str().as_encoded_bytes());
+            self.machine_spelled(&[path.as_os_str().as_encoded_bytes()]);
+        }
+    }
+
+    /// [`Driven::machine`] of paths as their bytes, in each spelling the caller knows: no
+    /// `Path` (Rust std's) is named.
+    pub fn machine_spelled(&mut self, spellings: &[&[u8]]) {
+        for spelled in spellings {
+            self.core.machine(spelled);
         }
     }
 
@@ -1277,9 +1288,10 @@ impl PidCheck for OsPidCheck {
 pub fn lower_this_thread() -> Result<(), StoreError> {
     #[cfg(target_vendor = "apple")]
     {
-        if let Ok((current, _)) = blaze_core::threads::qos::this_thread()
-            && !current.above(blaze_core::threads::qos::Qos::Utility)
-        {
+        // A class that cannot be read is an error, not "lower it anyway": that could raise a
+        // thread already below utility (background) to utility.
+        let (current, _) = blaze_core::threads::qos::this_thread().map_err(|e| StoreError::Os { call: e.call, what: "the calling thread's QoS class", errno: e.errno })?;
+        if !current.above(blaze_core::threads::qos::Qos::Utility) {
             return Ok(());
         }
         // SAFETY: one call about the calling thread, no memory passed.
@@ -1311,7 +1323,7 @@ fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
     #[cfg(target_vendor = "apple")]
     {
         use std::os::unix::ffi::OsStrExt;
-        const NAME: &std::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
+        const NAME: &core::ffi::CStr =c"com.apple.metadata:com_apple_backup_excludeItem";
         const VALUE: &[u8] = b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
         // A path the system gave holds no NUL; one that does is refused as the kernel would.
         let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StoreError::Os { call: "setxattr", what: "the plain store's directory (a path with a NUL)", errno: libc::EINVAL })?;
@@ -1327,25 +1339,40 @@ fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// The machine's boot as a number: Linux's `boot_id`, macOS's `kern.bootsessionuuid`, hashed.
-fn boot() -> Option<u64> {
+///
+/// `Ok(None)` only where this OS has no boot id to give (no `/proc` boot id file on Linux, no
+/// `kern.bootsessionuuid` name on macOS, any other OS): the documented case for the per-process
+/// nonce, under which every earlier segment is checked whole. A read that fails for any other
+/// reason (EACCES, EIO) is the open's error, never that slower route taken silently.
+fn boot() -> Result<Option<u64>, StoreError> {
     #[cfg(target_os = "linux")]
-    let id: Option<Vec<u8>> = std::fs::read("/proc/sys/kernel/random/boot_id").ok();
+    let id: Option<Vec<u8>> = match std::fs::read("/proc/sys/kernel/random/boot_id") {
+        Ok(id) => Some(id),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(os("read", "the machine's boot id (/proc/sys/kernel/random/boot_id)", &error)),
+    };
     #[cfg(target_vendor = "apple")]
     let id: Option<Vec<u8>> = {
         let mut buf = [0u8; 64];
         let mut len = buf.len();
         // SAFETY: the name is NUL-terminated, `buf` is `len` bytes to write, no new value is set.
-        let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
-        (rc == 0).then(|| {
+        let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, core::ptr::null_mut(), 0) };
+        if rc == 0 {
             let mut out = Vec::with_capacity_in(len, Global);
             out.extend_from_slice(&buf[..len]);
-            out
-        })
+            Some(out)
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(os("sysctlbyname(kern.bootsessionuuid)", "the machine's boot id", &error));
+            }
+            None
+        }
     };
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     let id: Option<Vec<u8>> = None;
-    let id = id?;
-    (!id.is_empty()).then(|| format::id_of("blaze plain store boot 1", &[&id]))
+    let Some(id) = id else { return Ok(None) };
+    Ok((!id.is_empty()).then(|| format::id_of("blaze plain store boot 1", &[&id])))
 }
 
 /// This process's: its pid, the wall clock and an address, hashed.

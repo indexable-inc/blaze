@@ -1,4 +1,4 @@
-//! lean_gate: blaze's Lean proofs, held by the gate. The port of `harness/v2/lean_gate.py`, line
+//! lean_gate: blaze's Lean proofs, held by the gate. The port of the deleted `lean_gate.py`, line
 //! for line: the same one JSON argument, `selftest`, text printed, exit status and bytes written
 //! (docs/v2/plan/design/scripts.md, "Ports and their parity"); it runs the same `lake` commands.
 //! `DOC` below is the Python's docstring, which its usage error prints.
@@ -7,11 +7,10 @@
 //!     blaze run -q -p scripts --bin lean_gate -- '{"command": "check"}'
 //!     blaze run -q -p scripts --bin lean_gate -- selftest
 //!
-//! `docs/v2/plan/proofs.md` keeps naming `harness/v2/lean_gate.py` until the switch, so both
-//! write the same bytes. A refusal from finding `lake` keeps the prefix `mir_semantics.py:`, as
+//! The Python is deleted; `docs/v2/plan/proofs.md` names this file as its generator. A refusal from finding `lake` keeps the prefix `mir_semantics.py:`, as
 //! the Python's `lake_of` (imported from mir_semantics.py) printed it.
 
-/// harness/v2/lean_gate.py's docstring, as its usage error prints it.
+/// The deleted lean_gate.py's docstring, as its usage error prints it.
 const DOC: &str = r#"lean_gate.py: blaze's Lean proofs, held by the gate (rule verified-compiler;
 docs/v2/plan/design/formal-verification.md). A proof nothing rebuilds is a claim: this builds both
 Lake packages with the pinned Lean, asks Lean which axioms each named theorem rests on, and holds
@@ -66,8 +65,9 @@ use std::{
 };
 
 use blaze_script::{
-    TempDir, fail,
+    TempDir, Value, fail,
     input::{self, Fields, Input, InputError},
+    json,
     pyfmt::{py_str, repr_str, repr_strs},
     pyjson::dumps,
     pystr::{is_space, is_word, rstrip, splitlines, strip},
@@ -75,7 +75,6 @@ use blaze_script::{
     regex::Regex,
     run, toml, universal_newlines,
 };
-use serde_json::{Value, json};
 
 const SCRIPT: &str = "lean_gate.py";
 const LIST: &str = "lean/theorems.json";
@@ -374,20 +373,22 @@ fn py_type(value: &Value) -> &'static str {
     match value {
         Value::Null => "NoneType",
         Value::Bool(_) => "bool",
-        Value::Number(n) if n.is_f64() => "float",
-        Value::Number(_) => "int",
-        Value::String(_) => "str",
-        Value::Array(_) => "list",
-        Value::Object(_) => "dict",
+        Value::Float(_) => "float",
+        Value::Int(_) => "int",
+        Value::Text(_) => "str",
+        Value::List(_) => "list",
+        Value::Map(_) => "dict",
+        // JSON reads no bytes.
+        Value::Bytes(_) => "bytes",
     }
 }
 
 /// `value[key]` as Python indexes what `json.loads` gave: its `KeyError` or `TypeError` words.
 fn py_index<'v>(value: &'v Value, key: &str) -> Result<&'v Value, String> {
     match value {
-        Value::Object(map) => map.get(key).ok_or_else(|| repr_str(key)),
-        Value::Array(_) => Err("list indices must be integers or slices, not str".to_owned()),
-        Value::String(_) => Err("string indices must be integers, not 'str'".to_owned()),
+        Value::Map(map) => map.get(key).ok_or_else(|| repr_str(key)),
+        Value::List(_) => Err("list indices must be integers or slices, not str".to_owned()),
+        Value::Text(_) => Err("string indices must be integers, not 'str'".to_owned()),
         other => Err(format!("'{}' object is not subscriptable", py_type(other))),
     }
 }
@@ -397,31 +398,34 @@ fn falsy(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::Bool(b) => !b,
-        Value::Number(n) => n.as_f64() == Some(0.0),
-        Value::String(s) => s.is_empty(),
-        Value::Array(items) => items.is_empty(),
-        Value::Object(map) => map.is_empty(),
+        Value::Int(n) => n.as_i64() == Some(0) || n.as_u64() == Some(0),
+        Value::Float(f) => *f == 0.0,
+        Value::Text(s) => s.is_empty(),
+        Value::Bytes(b) => b.is_empty(),
+        Value::List(items) => items.is_empty(),
+        Value::Map(map) => map.is_empty(),
     }
 }
 
 /// `{p["name"]: p.get("rev", "") for p in json.loads(manifest)["packages"]}`, or the words of
-/// the exception it raised.
+/// the exception it raised. Stricter than `json.loads`: a key given twice is refused (Python
+/// kept the last); Lake writes none.
 fn pinned_of(manifest: &str) -> Result<Vec<(Value, Value)>, String> {
-    let data: Value = serde_json::from_str(manifest).map_err(|e| e.to_string())?;
+    let data: Value = json::parse(manifest).map_err(|e| e.to_string())?;
     let packages = py_index(&data, "packages")?;
     let items: Vec<Value> = match packages {
-        Value::Array(items) => items.clone(),
-        Value::Object(map) => map.keys().map(|k| Value::String(k.clone())).collect(),
-        Value::String(s) => s.chars().map(|c| Value::String(c.to_string())).collect(),
+        Value::List(items) => items.iter().cloned().collect(),
+        Value::Map(map) => map.iter().map(|(k, _)| json::text(k)).collect(),
+        Value::Text(s) => s.chars().map(|c| json::text(c.encode_utf8(&mut [0; 4]))).collect(),
         other => return Err(format!("'{}' object is not iterable", py_type(other))),
     };
     let mut pinned: Vec<(Value, Value)> = Vec::new();
     for item in &items {
         let name = py_index(item, "name")?.clone();
-        if matches!(name, Value::Array(_) | Value::Object(_)) {
+        if matches!(name, Value::List(_) | Value::Map(_)) {
             return Err(format!("unhashable type: '{}'", py_type(&name)));
         }
-        let rev = item.get("rev").cloned().unwrap_or_else(|| Value::String(String::new()));
+        let rev = item.get("rev").cloned().unwrap_or_else(|| json::text(""));
         match pinned.iter_mut().find(|(it, _)| *it == name) {
             Some(slot) => slot.1 = rev,
             None => pinned.push((name, rev)),
@@ -506,16 +510,16 @@ fn page(listed: &Listed, statements: &[(String, String)]) -> String {
         "---".to_owned(),
         "status: current".to_owned(),
         "summary: Every theorem blaze claims is proved in Lean, with its statement as its module states it and its \
-         group (its `row` in lean/theorems.json); generated by harness/v2/lean_gate.py from lean/theorems.json, and held by the gate to the axioms listed."
+         group (its `row` in lean/theorems.json); generated by scripts/src/bin/lean_gate.rs from lean/theorems.json, and held by the gate to the axioms listed."
             .to_owned(),
         "---".to_owned(),
         "# Proofs".to_owned(),
         String::new(),
-        "<!-- Generated by harness/v2/lean_gate.py from lean/theorems.json and the Lean sources: edit those, then run `write`. -->"
+        "<!-- Generated by scripts/src/bin/lean_gate.rs from lean/theorems.json and the Lean sources: edit those, then run `write`. -->"
             .to_owned(),
         String::new(),
         "What blaze has proved in Lean, grouped by each theorem's `row` in lean/theorems.json. The gate".to_owned(),
-        "(`harness/v2/lean_gate.py`, command `check`) builds `lean/` and `lean/analysis` with the pinned Lean,".to_owned(),
+        "(`scripts/src/bin/lean_gate.rs`, command `check`) builds `lean/` and `lean/analysis` with the pinned Lean,".to_owned(),
         "refuses a `sorry` anywhere, and requires each theorem here to exist and to rest on no axiom but".to_owned(),
         format!("{}. What each proof still trusts is in", axioms.join(", ")),
         "[formal-verification.md](design/formal-verification.md) (\"The trusted base\"). A change to this file".to_owned(),
@@ -770,8 +774,7 @@ fn main_with(p: &Patterns, it: &Args) {
     if !it.out.is_empty() {
         let detail = wrong.first().map_or("", |w| splitlines(w).first().copied().unwrap_or(""));
         let verdict = if wrong.is_empty() { "pass" } else { "fail" };
-        let value = json!({"outcomes": [{"name": "lean-gate", "verdict": verdict, "detail": detail}]});
-        if let Err(e) = std::fs::write(&it.out, dumps(&value) + "\n") {
+        if let Err(e) = std::fs::write(&it.out, outcomes(verdict, detail)) {
             fail(SCRIPT, &blaze_script::os_error(&e, &it.out));
         }
     }
@@ -786,6 +789,12 @@ fn main_with(p: &Patterns, it: &Args) {
         format!("{} theorems rest on the allowed axioms alone", said.len())
     };
     println!("{SCRIPT}: ok: {asked}");
+}
+
+/// The `out` file: `json.dumps` of the one outcome and a newline (`pyjson`, the bytes the Python
+/// script wrote).
+fn outcomes(verdict: &str, detail: &str) -> String {
+    dumps(&json!({"outcomes": [{"name": "lean-gate", "verdict": verdict, "detail": detail}]})) + "\n"
 }
 
 // The self-test.
@@ -961,6 +970,16 @@ fn selftest(p: &Patterns) {
             repr_str(&given.lake),
             repr_str(&given.out)
         ),
+    );
+    let extra = input::read(r#"{"command": "check", "packges": ["core"]}"#).and_then(|it| input::of::<Args>(&it, ""));
+    expect(
+        extra.as_ref().is_err_and(|e| e.0.starts_with("no field packges ")),
+        &format!("an unknown field is refused naming it: {:?}", extra.err()),
+    );
+    let written = outcomes("fail", "lean/A.lean:2: `sorry` \"é\"");
+    expect(
+        written == "{\"outcomes\": [{\"name\": \"lean-gate\", \"verdict\": \"fail\", \"detail\": \"lean/A.lean:2: `sorry` \\\"\\u00e9\\\"\"}]}\n",
+        &format!("the out file is json.dumps's bytes: {}", repr_str(&written)),
     );
     println!("{SCRIPT} selftest: ok");
 }

@@ -24,8 +24,6 @@ pub(crate) enum Plant {
     IntervalMissesAdjacent,
     /// `ChunkedBitSet::insert` writes into a shared chunk without copying it first.
     ChunkWritesShared,
-    /// `Heap4`'s sift-down compares only the first three children.
-    HeapSkipsFourthChild,
     /// `TimerWheel` moves its time to the poll's `now` instead of the slot's start when it
     /// cascades, so a slot between the two is skipped.
     WheelCascadesLate,

@@ -1,10 +1,10 @@
 use std::mem::offset_of;
 
 use blaze_ids::ContentId;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, SharedAlloc};
 
 use crate::{
-    AlignedIn, FormatError, HEADER_LEN, Own, Persist, Record, Rel, Slice, SpanRef, Spans, Str,
+    AlignedIn, FormatError, HEADER_LEN, Own, Persist, Record, Rel, Slice, SpanRef, Str,
     Writer, WriterOpts, buffer_id, header, open, open_as, open_verified, read_verified, record,
     schema, to_bytes,
 };
@@ -13,6 +13,14 @@ use crate::{
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
+
+/// The test's allocator that may cross threads: a [`Persist`] value's (`Spans`).
+fn shared() -> SharedAlloc<'static> {
+    blaze_own::testing::heap().shared()
+}
+
+/// A span table on the test's heap.
+type Spans = crate::Spans<SharedAlloc<'static>>;
 
 /// A buffer this file writes: in blaze's own vector, on the test's heap.
 type Bytes = blaze_own::Vec<u8, Alloc<'static>>;
@@ -66,11 +74,11 @@ fn a_verified_open_reads_only_the_buffer_its_key_names() {
         Err(FormatError::Schema { .. })
     ));
 
-    let mut spans = Spans::new(ContentId::of("blaze v2 test 1", b"fn main"));
+    let mut spans = Spans::new_in(ContentId::of("blaze v2 test 1", b"fn main"), shared());
     spans.push(3, 4);
     let bytes = aligned(&to_bytes(&spans, Own(heap())));
     let read = read_verified::<Spans>(&bytes, buffer_id(&bytes)).unwrap();
-    assert_eq!(read.to_spans(), spans);
+    assert_eq!(read.to_spans_in(shared()), spans);
     assert!(matches!(read_verified::<Spans>(&bytes, key), Err(FormatError::Hash { .. })));
 }
 
@@ -352,7 +360,7 @@ fn following_into_another_buffer_panics() {
 #[test]
 fn spans_round_trip() {
     let anchor = ContentId::of("blaze v2 test 1", b"fn main");
-    let mut spans = Spans::new(anchor);
+    let mut spans = Spans::new_in(anchor, shared());
     let a = spans.push(0, 7);
     let b = spans.push(3, 2);
     assert_eq!(b, SpanRef { anchor, index: 1 });
@@ -363,8 +371,8 @@ fn spans_round_trip() {
     assert_eq!(read.get(b).map(|it| (it.start, it.len)), Some((3, 2)));
     let other = SpanRef { anchor: ContentId::of("blaze v2 test 1", b"fn other"), index: 0 };
     assert_eq!(read.get(other), None);
-    assert_eq!(read.to_spans(), spans);
-    let empty = Spans::new(anchor);
+    assert_eq!(read.to_spans_in(shared()), spans);
+    let empty = Spans::new_in(anchor, shared());
     let bytes = aligned(&to_bytes(&empty, Own(heap())));
     assert_eq!(Spans::read(&bytes).unwrap().spans, &[]);
 }

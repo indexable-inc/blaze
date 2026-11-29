@@ -87,7 +87,7 @@ pub fn digest(root: &Path, skip: &[String]) -> io::Result<[u8; 32]> {
                 line.extend_from_slice(b"f\0");
                 line.extend_from_slice(rel.as_bytes());
                 line.extend_from_slice(if *executable { b"\x001\0" } else { b"\x000\0" });
-                hex(hash, &mut line);
+                line.extend_from_slice(&blaze_hex::encode_array::<32, 64>(hash));
             }
             Entry::Link { rel, to } => {
                 line.extend_from_slice(b"l\0");
@@ -100,15 +100,6 @@ pub fn digest(root: &Path, skip: &[String]) -> io::Result<[u8; 32]> {
         hasher.update(&line);
     }
     Ok(hasher.finalize())
-}
-
-/// `hash` as 64 lowercase hex digits, pushed to `out`.
-pub fn hex(hash: &[u8; 32], out: &mut Vec<u8>) {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for &byte in hash {
-        out.push(DIGITS[usize::from(byte >> 4)]);
-        out.push(DIGITS[usize::from(byte & 15)]);
-    }
 }
 
 fn list(dir: &Path, rel: &str, skip: &[String]) -> io::Result<Listed> {
@@ -154,7 +145,7 @@ fn list(dir: &Path, rel: &str, skip: &[String]) -> io::Result<Listed> {
         } else if kind.is_file() {
             files.push((path, child));
             if files.len() == FILES_A_TASK {
-                listed.files.push(std::mem::take(&mut files));
+                listed.files.push(core::mem::take(&mut files));
             }
         }
     }

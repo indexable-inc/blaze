@@ -15,7 +15,6 @@
 
 use std::vec::Vec;
 
-use blaze_own::Alloc;
 use blaze_ty::pat_ty::ConstPatMember;
 
 use super::check_body;
@@ -67,7 +66,7 @@ fn ranges_are_canonical() {
 /// the base itself, are not.
 #[test]
 fn pattern_types_are_equal_by_base_and_ranges() {
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let u32_ = TyView::Uint(UintTy::U32);
     let a = pat(&mut cx, u32_, &[(1, 0xffff_ffff)], 32);
     let b = pat(&mut cx, u32_, &[(1, 10), (11, 0xffff_ffff)], 32);
@@ -164,7 +163,7 @@ fn const_set_canonical_sorting_dedup_and_bounds() {
 /// itself, and range patterns over the same `u128` bits do NOT unify.
 #[test]
 fn const_set_pattern_types_unify_by_base_and_canonical_set() {
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let empty = cx.mk_list(&[]).expect("interns");
     let semver = cx.mk(TyView::Adt(ItemKey(0x5345_4d56_4552_0001), empty)).expect("interns");
     let other_ver = cx.mk(TyView::Adt(ItemKey(0x5345_4d56_4552_0002), empty)).expect("interns");
@@ -211,7 +210,7 @@ fn const_set_subset_checks_in_portable_and_infer() {
     let v9_9_9 = semver_digest(9, 9, 9);
 
     // 1. Portable table (`PortableTys::pattern_const_set` + `PTys::const_set_is_subset`).
-    let mut pt = PortableTys::new_in(Alloc::global());
+    let mut pt = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let empty_list = pt.intern_list(&[]).expect("interns");
     let semver_p = pt.intern(PNode::Adt(ItemKey(0x5345_4d56_4552_0001), empty_list)).expect("interns");
     let other_p = pt.intern(PNode::Adt(ItemKey(0x5345_4d56_4552_0002), empty_list)).expect("interns");
@@ -236,7 +235,7 @@ fn const_set_subset_checks_in_portable_and_infer() {
     assert!(!view.const_set_is_subset(range_p, range_p), "range pattern is not a const-set");
 
     // 2. Inference context (`InferCtx::mk_pattern_const_set` + `InferCtx::const_set_is_subset`).
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let empty = cx.mk_list(&[]).expect("interns");
     let semver = cx.mk(TyView::Adt(ItemKey(0x5345_4d56_4552_0001), empty)).expect("interns");
     let other = cx.mk(TyView::Adt(ItemKey(0x5345_4d56_4552_0002), empty)).expect("interns");

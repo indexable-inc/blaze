@@ -21,7 +21,9 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;
@@ -133,6 +135,30 @@ pub enum Construct {
     CapturedPlace,
     /// The builder refused a row (blaze-body's [`BuildError`]).
     Build(BuildError),
+    /// A `become` (RFC 3407 explicit tail call) of a shape not lowered to a tail call yet.
+    Become(BecomeShape),
+}
+
+/// A `become` shape the lowering does not make a `StmtKind::TailCall` of (expr.rs `become_`).
+/// Never lowered as `return f(x)` instead: that keeps the caller's frame across the call (its
+/// locals dropped after the callee runs, borrows of them still live, recursion growing the
+/// stack). blaze-build's `BecomeRefusal` names the same shapes for its walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BecomeShape {
+    /// The operand is no call, after its parentheses.
+    NotACall,
+    /// More than 16 parentheses around the call.
+    Parens,
+    /// The operand or the call has an adjustment (a deref, an autoref, a coercion) on its value.
+    Adjusted,
+    /// The callee is a tuple struct or variant constructor.
+    Ctor,
+    /// The callee is no fn item and no fn pointer (a closure, a `dyn Fn`, an `F: Fn`).
+    CalleeNotFn,
+    /// The callee is a fn pointer of the `"rust-call"` ABI.
+    RustCallPointer,
+    /// The `become` is in a coroutine (`async`) body, whose frame is its state.
+    Coroutine,
 }
 
 /// Why a body was not lowered: the construct and where.

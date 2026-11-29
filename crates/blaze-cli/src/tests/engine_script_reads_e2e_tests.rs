@@ -976,7 +976,10 @@ mod same_wave_given_conflict {
         let Err(err) = run_check(&io, &RUNNER) else {
             panic!("diverging same-wave Given must fail with Changed");
         };
-        assert!(matches!(err, crate::CliError::Changed { .. }), "expected CliError::Changed, got: {err:?}");
+        match err {
+            crate::CliError::Changed { .. } => {}
+            other => panic!("expected CliError::Changed, got: {other:?}"),
+        }
     }
 
     #[test]

@@ -546,7 +546,7 @@ fn hex(digits: &[u8]) -> Option<u64> {
     if digits.is_empty() || digits.len() > 16 {
         return None;
     }
-    digits.iter().try_fold(0u64, |value, &digit| Some(value << 4 | u64::from(char::from(digit).to_digit(16)?)))
+    digits.iter().try_fold(0u64, |value, &digit| Some(value << 4 | u64::from(blaze_hex::nibble(digit)?)))
 }
 
 /// Decimal digits, at least one, that fit a `u64`.

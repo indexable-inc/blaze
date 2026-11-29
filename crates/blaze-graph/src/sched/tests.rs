@@ -159,7 +159,7 @@ impl Sim {
             }
         }
         self.sched.audit();
-        let steals = std::mem::take(self.sched.steals());
+        let steals = core::mem::take(self.sched.steals());
         for steal in &steals {
             if self.sched.cores().info(steal.thief).node
                 != self.sched.cores().info(steal.victim).node

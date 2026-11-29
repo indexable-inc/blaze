@@ -3,14 +3,15 @@
 //! This module contains types and functions to support formatting specific line ranges.
 
 use stdx::iter::IterExt;
+use std::alloc::{Allocator, Global};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::{cmp, fmt, iter, str};
+use core::{cmp, fmt, iter, str};
+
+use blaze_data::{Cursor, FromValue, ShapeError};
 
 use crate::span::SourceFile;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser};
-use serde_json as json;
 
 /// A range of lines in a file, inclusive of both ends.
 pub struct LineRange {
@@ -53,33 +54,13 @@ impl fmt::Display for FileName {
     }
 }
 
-impl<'de> Deserialize<'de> for FileName {
-    fn deserialize<D>(deserializer: D) -> Result<FileName, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        if s == "stdin" {
-            Ok(FileName::Stdin)
-        } else {
-            Ok(FileName::Real(s.into()))
-        }
-    }
-}
-
-impl Serialize for FileName {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let s = match self {
-            FileName::Stdin => Ok("stdin"),
-            FileName::Real(path) => path
-                .to_str()
-                .ok_or_else(|| ser::Error::custom("path can't be serialized as UTF-8 string")),
-        };
-
-        s.and_then(|s| serializer.serialize_str(s))
+/// A `--file-lines` span's `file`: the text `stdin`, or a path.
+impl<A: Allocator + Clone> FromValue<A> for FileName {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<FileName, ShapeError<A>> {
+        Ok(match c.text()? {
+            "stdin" => FileName::Stdin,
+            path => FileName::Real(PathBuf::from(path)),
+        })
     }
 }
 
@@ -90,7 +71,7 @@ impl LineRange {
 }
 
 /// A range that is inclusive of both ends.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub struct Range {
     lo: usize,
     hi: usize,
@@ -224,21 +205,6 @@ impl FileLines {
         Files(self.0.as_ref().map(HashMap::keys))
     }
 
-    /// Returns JSON representation as accepted by the `--file-lines JSON` arg.
-    pub fn to_json_spans(&self) -> Vec<JsonSpan> {
-        match &self.0 {
-            None => vec![],
-            Some(file_ranges) => file_ranges
-                .iter()
-                .flat_map(|(file, ranges)| ranges.iter().map(move |r| (file, r)))
-                .map(|(file, range)| JsonSpan {
-                    file: file.to_owned(),
-                    range: (range.lo, range.hi),
-                })
-                .collect(),
-        }
-    }
-
     /// Returns `true` if `self` includes all lines in all files. Otherwise runs `f` on all ranges
     /// in the designated file (if any) and returns true if `f` ever does.
     fn file_range_matches<F>(&self, file_name: &FileName, f: F) -> bool
@@ -297,9 +263,11 @@ fn canonicalize_path_string(file: &FileName) -> Option<FileName> {
     }
 }
 
+/// Why `--file-lines` is refused: its text is not JSON, or not a list of `{"file", "range"}`
+/// spans (the path in it named), or a file it names has no canonical path.
 #[derive(Debug)]
 pub enum FileLinesError {
-    Json(json::Error),
+    Json(blaze_json::FromJsonError<Global>),
     CannotCanonicalize(FileName),
 }
 
@@ -319,7 +287,11 @@ impl str::FromStr for FileLines {
     type Err = FileLinesError;
 
     fn from_str(s: &str) -> Result<FileLines, Self::Err> {
-        let v: Vec<JsonSpan> = json::from_str(s).map_err(FileLinesError::Json)?;
+        // The crate's allocator is still the global one (config/mod.rs reads rustfmt.toml in
+        // it too); `FromStr` has no allocator to take.
+        let v: Vec<JsonSpan> =
+            blaze_json::from_slice_in(s.as_bytes(), blaze_json::Limits::SHIPPED, Global)
+                .map_err(FileLinesError::Json)?;
         let mut m = HashMap::new();
         for js in v {
             let (s, r) = JsonSpan::into_tuple(js)?;
@@ -329,11 +301,31 @@ impl str::FromStr for FileLines {
     }
 }
 
-// For JSON decoding.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
+/// One span of `--file-lines`: `{"file": "src/lib.rs", "range": [7, 13]}`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct JsonSpan {
     file: FileName,
     range: (usize, usize),
+}
+
+/// What `range` holds that is not two line numbers.
+const TWO_LINES: &str = "a list of exactly two line numbers, the first and the last";
+
+/// Strict, as serde's derive with a tuple was and more: a key other than `file` and `range` is
+/// refused, naming it (serde's derive let one through).
+impl<A: Allocator + Clone> FromValue<A> for JsonSpan {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<JsonSpan, ShapeError<A>> {
+        c.fields(|f| {
+            let file = f.take("file")?;
+            let range = f.cursor("range")?;
+            if range.list()?.len() != 2 {
+                return Err(range.invalid("line range", &TWO_LINES));
+            }
+            let lo = range.index(0)?.get()?;
+            let hi = range.index(1)?.get()?;
+            Ok(JsonSpan { file, range: (lo, hi) })
+        })
+    }
 }
 
 impl JsonSpan {
@@ -345,27 +337,29 @@ impl JsonSpan {
     }
 }
 
-// This impl is needed for inclusion in the `Config` struct. We don't have a toml representation
-// for `FileLines`, so it will just panic instead.
-impl<'de> ::serde::de::Deserialize<'de> for FileLines {
-    fn deserialize<D>(_: D) -> Result<Self, D::Error>
-    where
-        D: ::serde::de::Deserializer<'de>,
-    {
-        panic!(
-            "FileLines cannot be deserialized from a project rustfmt.toml file: please \
-             specify it via the `--file-lines` option instead"
-        );
-    }
-}
+// rustfmt's serde impls of `FileLines` (a panic and an `unreachable!`, there only so `Config`
+// derived serde) are gone: `ConfigType for FileLines` refuses it in rustfmt.toml by name
+// (`Refusal::CliOnly`) and has no TOML form (`NoTomlForm::CliOnly`).
 
-// We also want to avoid attempting to serialize a FileLines to toml. The
-// `Config` struct should ensure this impl is never reached.
-impl ::serde::ser::Serialize for FileLines {
-    fn serialize<S>(&self, _: S) -> Result<S::Ok, S::Error>
-    where
-        S: ::serde::ser::Serializer,
-    {
-        unreachable!("FileLines cannot be serialized. This is a rustfmt bug.");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spans_read_from_json_merge_per_file() {
+        let read: FileLines =
+            r#"[{"file":"stdin","range":[1,3]},{"file":"stdin","range":[4,6]}]"#.parse().unwrap();
+        assert_eq!(read, FileLines::from_ranges(HashMap::from([(FileName::Stdin, vec![Range::new(1, 6)])])));
+    }
+
+    /// The strict read refuses a key no field takes and a range of three numbers, each at
+    /// its path.
+    #[test]
+    fn a_span_of_another_shape_is_refused_at_its_path() {
+        let refused = |text: &str| text.parse::<FileLines>().unwrap_err().to_string();
+        let extra = refused(r#"[{"file":"stdin","range":[1,2],"rnage":3}]"#);
+        assert!(extra.starts_with(r#"[0]: unknown field "rnage""#), "{extra}");
+        let three = refused(r#"[{"file":"stdin","range":[1,2,3]}]"#);
+        assert_eq!(three, format!("[0].range: not a line range: {TWO_LINES}"));
     }
 }

@@ -9,7 +9,7 @@
 //! still reads. A ring or frame of an older generation than the view's newest ring is dropped: its surfaces are gone.
 //!
 //! Threading: the main thread only, like the rest of Media (the app's Mach source drains on the main queue).
-use std::cell::Cell;
+use core::cell::Cell;
 use std::collections::HashMap;
 use std::time::Instant;
 

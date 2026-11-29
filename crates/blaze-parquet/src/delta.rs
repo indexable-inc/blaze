@@ -88,16 +88,10 @@ pub(crate) enum DeltaError {
 }
 
 fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64, DeltaError> {
-    let mut value = 0u64;
-    for shift in (0..70).step_by(7) {
-        let byte = *bytes.get(*at).ok_or(DeltaError::Truncated)?;
-        *at += 1;
-        value |= u64::from(byte & 0x7F) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-    }
-    Err(DeltaError::Corrupt("a varint past ten bytes"))
+    blaze_leb128::read_u64(bytes, at).map_err(|error| match error {
+        blaze_leb128::LebError::Truncated => DeltaError::Truncated,
+        _ => DeltaError::Corrupt("a varint past ten bytes or 64 bits"),
+    })
 }
 
 fn unzigzag(raw: u64) -> i64 {

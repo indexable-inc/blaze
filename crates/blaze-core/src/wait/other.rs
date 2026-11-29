@@ -27,6 +27,6 @@ pub fn sleep_until(
     clippy::disallowed_methods,
     reason = "the one sleep of `wait::sleep_until`, its length recomputed from the deadline"
 )]
-fn sleep(left: std::time::Duration) {
+fn sleep(left: core::time::Duration) {
     std::thread::sleep(left);
 }

@@ -104,39 +104,6 @@ impl fmt::Display for EhError {
 
 impl core::error::Error for EhError {}
 
-pub fn uleb(out: &mut AVec<'_, u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        out.push(if value == 0 { byte } else { byte | 0x80 });
-        if value == 0 {
-            return;
-        }
-    }
-}
-
-pub fn sleb(out: &mut AVec<'_, u8>, mut value: i64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
-        out.push(if done { byte } else { byte | 0x80 });
-        if done {
-            return;
-        }
-    }
-}
-
-/// The bytes `uleb` writes for `value`.
-fn uleb_len(mut value: u64) -> usize {
-    let mut n = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        n += 1;
-    }
-    n
-}
-
 /// Ends the CIE or FDE that began at `start`: pads it with `DW_CFA_nop` to a multiple of 8
 /// bytes (the address size, DWARF 5 section 6.4.1) and writes its length, which counts what
 /// follows the length field.
@@ -155,10 +122,10 @@ fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
         true => out.push(CFA_OFFSET | reg as u8),
         false => {
             out.push(CFA_OFFSET_EXTENDED);
-            uleb(out, u64::from(reg));
+            blaze_leb128::write_u64_in(out, u64::from(reg));
         }
     }
-    uleb(out, words);
+    blaze_leb128::write_u64_in(out, words);
 }
 
 /// The FDE's instructions for `frame` (unwind.rs, "The frame word"): after instruction 0 the
@@ -168,12 +135,12 @@ fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
 pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_OFFSET);
-    uleb(out, 16);
+    blaze_leb128::write_u64_in(out, 16);
     offset(out, reg::FP, 2);
     offset(out, reg::LR, 1);
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_REGISTER);
-    uleb(out, u64::from(reg::FP));
+    blaze_leb128::write_u64_in(out, u64::from(reg::FP));
     for (k, (at_lower, at_higher)) in frame.pairs().enumerate() {
         let below = 16 + 16 * (k as u64 + 1);
         out.push(CFA_ADVANCE_LOC | 1);
@@ -197,25 +164,25 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     out.extend_from_slice(&[0; 8]);
     out.push(1);
     out.extend_from_slice(if personality.is_some() { b"zPLR\0" } else { b"zR\0" });
-    uleb(out, CODE_ALIGN);
-    sleb(out, DATA_ALIGN);
-    uleb(out, u64::from(reg::LR));
+    blaze_leb128::write_u64_in(out, CODE_ALIGN);
+    blaze_leb128::write_i64_in(out, DATA_ALIGN);
+    blaze_leb128::write_u64_in(out, u64::from(reg::LR));
     match personality {
         Some(routine) => {
-            uleb(out, 1 + 8 + 1 + 1);
+            blaze_leb128::write_u64_in(out, 1 + 8 + 1 + 1);
             out.push(ABSPTR);
             out.extend_from_slice(&routine.to_le_bytes());
             out.push(ABSPTR);
             out.push(ABSPTR);
         }
         None => {
-            uleb(out, 1);
+            blaze_leb128::write_u64_in(out, 1);
             out.push(ABSPTR);
         }
     }
     out.push(CFA_DEF_CFA);
-    uleb(out, u64::from(reg::SP));
-    uleb(out, 0);
+    blaze_leb128::write_u64_in(out, u64::from(reg::SP));
+    blaze_leb128::write_u64_in(out, 0);
     finish(out, 0)?;
     // The FDE: its length, then how far back its CIE begins, counted from this field.
     let fde = out.len();
@@ -226,13 +193,13 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     out.extend_from_slice(&u64::from(unwind.code_len()).to_le_bytes());
     let lsda_word = match personality {
         Some(_) => {
-            uleb(out, 8);
+            blaze_leb128::write_u64_in(out, 8);
             let word = out.len();
             out.extend_from_slice(&[0; 8]);
             Some(word)
         }
         None => {
-            uleb(out, 0);
+            blaze_leb128::write_u64_in(out, 0);
             None
         }
     };
@@ -281,7 +248,7 @@ pub fn lsda_table(unwind: &Unwind<'_>, out: &mut AVec<'_, u8>) -> Result<(), EhE
             Action::Terminate => terminate,
             Action::Continue | Action::Cleanup => 0,
         };
-        table += 12 + uleb_len(entry);
+        table += 12 + blaze_leb128::len_u64(entry);
     }
     let actions = 2 * usize::from(catch != 0) + 2 * usize::from(terminate != 0);
     // One 4-byte type entry (index 1, the catch-all) just below the type table's base.
@@ -290,12 +257,12 @@ pub fn lsda_table(unwind: &Unwind<'_>, out: &mut AVec<'_, u8>) -> Result<(), EhE
     match typed {
         true => {
             out.push(UDATA4);
-            uleb(out, (1 + uleb_len(table as u64) + table + actions + types) as u64);
+            blaze_leb128::write_u64_in(out, (1 + blaze_leb128::len_u64(table as u64) + table + actions + types) as u64);
         }
         false => out.push(OMIT),
     }
     out.push(UDATA4);
-    uleb(out, table as u64);
+    blaze_leb128::write_u64_in(out, table as u64);
     for i in 0..unwind.rows() {
         let row = unwind.row(i);
         let (lpad, entry) = match row.action {
@@ -307,15 +274,15 @@ pub fn lsda_table(unwind: &Unwind<'_>, out: &mut AVec<'_, u8>) -> Result<(), EhE
         out.extend_from_slice(&row.start.to_le_bytes());
         out.extend_from_slice(&row.len.to_le_bytes());
         out.extend_from_slice(&lpad.to_le_bytes());
-        uleb(out, entry);
+        blaze_leb128::write_u64_in(out, entry);
     }
     if catch != 0 {
-        sleb(out, 1);
-        sleb(out, 0);
+        blaze_leb128::write_i64_in(out, 1);
+        blaze_leb128::write_i64_in(out, 0);
     }
     if terminate != 0 {
-        sleb(out, -1);
-        sleb(out, 0);
+        blaze_leb128::write_i64_in(out, -1);
+        blaze_leb128::write_i64_in(out, 0);
     }
     if typed {
         // Type 1: the catch-all (a null type), the 4 bytes before the base.

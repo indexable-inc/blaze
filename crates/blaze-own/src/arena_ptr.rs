@@ -322,7 +322,11 @@ impl<'id, T> Ref32<'id, T> {
 ///
 /// Does not store a pointer or allocator. For `Drop` element types, call [`ArenaVec::clear`] or
 /// [`DropWith::drop_with`] with `&arena` to run element destructors before the arena drops.
-pub struct ArenaVec<'id, T, I: LenIdx = u16> {
+///
+/// Written [`ArenaVec`] at the default `u16` width (an alias, so `ArenaVec::new()` infers the
+/// width: a defaulted parameter would not in a value path); `ArenaVecIdx<'id, T, u32>` names
+/// another.
+pub struct ArenaVecIdx<'id, T, I: LenIdx> {
     /// `0` when unallocated or ZST; otherwise a non-zero 8-byte slot index in `ArenaBase<'id, _>`.
     off: u32,
     len: I,
@@ -331,13 +335,16 @@ pub struct ArenaVec<'id, T, I: LenIdx = u16> {
     _owns: PhantomData<T>,
 }
 
+/// The 8-byte `u16`-width [`ArenaVecIdx`].
+pub type ArenaVec<'id, T> = ArenaVecIdx<'id, T, u16>;
+
 // SAFETY: `ArenaVec` uniquely owns its initialized `T` elements (`T: Send`) and stores only an
 // offset + lengths (dereferencing still requires `&ArenaBase<'id, A>`).
-unsafe impl<T: Send, I: LenIdx> Send for ArenaVec<'_, T, I> {}
+unsafe impl<T: Send, I: LenIdx> Send for ArenaVecIdx<'_, T, I> {}
 // SAFETY: a shared `&ArenaVec` exposes only `&[T]` (`T: Sync`).
-unsafe impl<T: Sync, I: LenIdx> Sync for ArenaVec<'_, T, I> {}
+unsafe impl<T: Sync, I: LenIdx> Sync for ArenaVecIdx<'_, T, I> {}
 
-impl<'id, T, I: LenIdx> ArenaVec<'id, T, I> {
+impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
     /// Creates an empty `ArenaVec` with zero allocations.
     #[inline]
     pub const fn new() -> Self {
@@ -659,7 +666,7 @@ impl<'id, T, I: LenIdx> ArenaVec<'id, T, I> {
     }
 }
 
-impl<T, I: LenIdx> fmt::Debug for ArenaVec<'_, T, I> {
+impl<T, I: LenIdx> fmt::Debug for ArenaVecIdx<'_, T, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ArenaVec")
             .field("off", &self.off)
@@ -669,7 +676,7 @@ impl<T, I: LenIdx> fmt::Debug for ArenaVec<'_, T, I> {
     }
 }
 
-impl<'id, T, I: LenIdx> Default for ArenaVec<'id, T, I> {
+impl<'id, T, I: LenIdx> Default for ArenaVecIdx<'id, T, I> {
     #[inline]
     fn default() -> Self {
         Self::new()
@@ -677,7 +684,7 @@ impl<'id, T, I: LenIdx> Default for ArenaVec<'id, T, I> {
 }
 
 impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a ArenaBase<'id, A>>
-    for ArenaVec<'id, T, I>
+    for ArenaVecIdx<'id, T, I>
 {
     #[inline]
     #[blaze::consumes]
@@ -695,8 +702,8 @@ const _: () = {
     assert!(size_of::<Option<Ref32<'_, [u64; 16]>>>() == 4);
     // ArenaVec: 8 bytes default (I = u16, 1 register!), 12 bytes for I = u32.
     assert!(size_of::<ArenaVec<'_, u64>>() == 8);
-    assert!(size_of::<ArenaVec<'_, u64, u16>>() == 8);
-    assert!(size_of::<ArenaVec<'_, u64, u32>>() == 12);
+    assert!(size_of::<ArenaVecIdx<'_, u64, u16>>() == 8);
+    assert!(size_of::<ArenaVecIdx<'_, u64, u32>>() == 12);
     assert!(align_of::<ArenaVec<'_, u64>>() == 4);
 };
 
@@ -726,7 +733,7 @@ mod tests {
         assert_eq!(size_of::<Ref32<'_, u64>>(), 4);
         assert_eq!(size_of::<Option<Ref32<'_, u64>>>(), 4);
         assert_eq!(size_of::<ArenaVec<'_, u64>>(), 8);
-        assert_eq!(size_of::<ArenaVec<'_, u64, u32>>(), 12);
+        assert_eq!(size_of::<ArenaVecIdx<'_, u64, u32>>(), 12);
     }
 
     #[test]
@@ -772,7 +779,7 @@ mod tests {
 
             // Two independent 8-byte ArenaVecs mutated simultaneously via disjoint `&mut v1`, `&mut v2`.
             let mut v1 = ArenaVec::<u64>::new();
-            let mut v2 = ArenaVec::<u32, u32>::with_capacity_in(8, &arena);
+            let mut v2 = ArenaVecIdx::<u32, u32>::with_capacity_in(8, &arena);
 
             for i in 0..40u64 {
                 v1.push(&arena, i * 3);

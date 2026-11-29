@@ -1891,6 +1891,7 @@ impl core::fmt::Display for KernelFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::string::ToString;
 
     #[test]
     fn the_probes_answer_and_round_trip() {

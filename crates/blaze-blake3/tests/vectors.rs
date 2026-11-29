@@ -1,10 +1,11 @@
 //! The official BLAKE3 test vectors, every mode and the 131 bytes of extended output each.
 //!
 //! `test_vectors.json` is a byte-for-byte copy of `test_vectors/test_vectors.json` of the
-//! BLAKE3 repository (github.com/BLAKE3-team/BLAKE3), taken from this tree's
-//! `vendor/blake3-servil/test_vectors/test_vectors.json` (the fork keeps upstream's file
-//! unchanged; SHA-256 dcb91ea8accc77e6d6e632af7cdc1a99a9f3ae78cf648da595c7d064db32f624). No
-//! digest here was written by hand.
+//! BLAKE3 repository (github.com/BLAKE3-team/BLAKE3), taken from the vendored fork
+//! blake3-servil (which kept upstream's file unchanged) before that fork was deleted in
+//! 162f3617cd; this copy is now the tree's only one (SHA-256
+//! dcb91ea8accc77e6d6e632af7cdc1a99a9f3ae78cf648da595c7d064db32f624). No digest here was
+//! written by hand.
 
 const VECTORS: &str = include_str!("test_vectors.json");
 
@@ -17,11 +18,9 @@ struct Case {
 }
 
 fn hex(text: &str) -> Vec<u8> {
-    assert!(text.len() % 2 == 0, "hex of odd length: {text:?}");
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("a hex byte"))
-        .collect()
+    let mut out = vec![0; text.len() / 2];
+    blaze_hex::decode_into(text.as_bytes(), &mut out).unwrap_or_else(|why| panic!("{text:?} is not hex: {why:?}"));
+    out
 }
 
 /// The quoted value of a `"name": "value",` line.

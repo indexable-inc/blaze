@@ -1,55 +1,63 @@
 [package]
 name = "harness-video"
 description = "Renders a video from a flecs scene: the native stack's UI (prims, layout, motion, draw) on a fixed frame clock, a timeline of Cues as data, Metal offscreen, encoded by VideoToolbox (HEVC Main 10, HDR10) into an mp4 by AVAssetWriter"
-version = "0.1.0"
-edition = "2024"
 license = "Apache-2.0"
 publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "harness-video"
 path = "src/main.rs"
 
 [dependencies]
+blaze-own.workspace = true
+# `image`: `bstd::image`'s PNG encoder, for a still and the look-over frames (`write_png`).
+blaze-std = { workspace = true, features = ["image"] }
+blaze-text.workspace = true
 # The app, as a library: its scene world (tokens, prims, hn.* widgets) is what a video's scene loads into.
-harness-native = { path = "../harness-native" }
-harness-native-flecs = { path = "../harness-native-flecs", features = ["json"] }
-harness-native-ecs = { path = "../harness-native-ecs" }
-harness-native-api = { path = "../harness-native-api" }
-harness-native-render = { path = "../harness-native-render" }
-harness-native-blaze = { path = "../harness-native-blaze" }
-harness-native-ui-text-api = { path = "../harness-native-ui-text-api" }
-harness-native-ui-node-api = { path = "../harness-native-ui-node-api" }
-harness-native-ui-layout-api = { path = "../harness-native-ui-layout-api" }
-harness-native-ui-layout = { path = "../harness-native-ui-layout" }
-harness-native-ui-input-api = { path = "../harness-native-ui-input-api" }
-harness-native-ui-input = { path = "../harness-native-ui-input" }
-harness-native-ui-motion = { path = "../harness-native-ui-motion" }
-harness-native-ui-draw-api = { path = "../harness-native-ui-draw-api" }
-harness-native-ui-draw = { path = "../harness-native-ui-draw" }
-harness-native-ui-timeline-api = { path = "../harness-native-ui-timeline-api" }
-harness-native-ui-timeline = { path = "../harness-native-ui-timeline" }
-hyperion-ecs = { path = "../vendor/hyperion-ecs", features = ["pipeline", "meta"] }
-hyperion-flecs-c = { path = "../vendor/hyperion-flecs-c", features = ["prefab", "constraint_traits", "pipeline", "script", "script_input"] }
-png = "0.17"
+harness-native.workspace = true
+harness-native-flecs = { workspace = true, features = ["json"] }
+harness-native-ecs.workspace = true
+harness-native-api.workspace = true
+harness-native-render.workspace = true
+harness-native-blaze.workspace = true
+harness-native-ui-text-api.workspace = true
+harness-native-ui-node-api.workspace = true
+harness-native-ui-layout-api.workspace = true
+harness-native-ui-layout.workspace = true
+harness-native-ui-input-api.workspace = true
+harness-native-ui-input.workspace = true
+harness-native-ui-motion.workspace = true
+harness-native-ui-draw-api.workspace = true
+harness-native-ui-draw.workspace = true
+harness-native-ui-timeline-api.workspace = true
+harness-native-ui-timeline.workspace = true
+hyperion-ecs = { workspace = true, features = ["pipeline", "meta"] }
+hyperion-flecs-c = { workspace = true, features = ["prefab", "constraint_traits", "pipeline", "script", "script_input"] }
 
 [dev-dependencies]
-harness-native-ui-motion-api = { path = "../harness-native-ui-motion-api" }
+blaze-own = { workspace = true, features = ["testing"] }
+harness-native-ui-motion-api.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-foundation = "0.3"
-objc2-metal = "0.3"
-objc2-core-foundation = "0.3"
-block2 = "0.6"
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true
+objc2-core-foundation.workspace = true
+block2.workspace = true
 # The mp4 (src/encode.rs): VideoToolbox's hardware HEVC session, CoreVideo's pool buffers mapped into Metal, AVAssetWriter.
 # Default features off: their defaults pull in frameworks the encoder never uses.
-objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
-objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-metal", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVMetalTexture", "CVMetalTextureCache", "CVReturn"] }
-objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CMBase", "CMTime", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "objc2-core-audio-types"] }
-objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
-objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "block2", "objc2-core-media"] }
-objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioSettings"] }
+objc2-video-toolbox.workspace = true
+objc2-core-video = { workspace = true, features = ["objc2-metal", "CVMetalTexture", "CVMetalTextureCache"] }
+objc2-core-media.workspace = true
+objc2-core-audio-types = { workspace = true, features = ["std", "CoreAudioBaseTypes"] }
+objc2-av-foundation = { workspace = true, features = ["AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "block2", "objc2-core-media"] }
+objc2-avf-audio = { workspace = true, features = ["std", "AVAudioSettings"] }
 
 [lints.rust]
 unsafe_code = "allow"

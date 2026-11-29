@@ -1,0 +1,55 @@
+//! The effect summary and the checks on it (docs/v2/plan/design/effect-check.md).
+//!
+//! One summary per body instance says which of the five effect words
+//! ([`EffectSet`]: `panic`, `alloc`, `block`, `diverge`, `state`) the body can have through
+//! every call it makes, each with a witness: the site that has it, and for a call the callee
+//! whose summary has it, so a refusal prints the chain down to the primitive.
+//!
+//! - [`facts`]: the seam, what the walk asks of the type table and the resolver (a pointer
+//!   type's kind, a static's mutability, what a call calls, a parameter's declared row).
+//! - [`scan`]: one body to a [`scan::Scan`]: what the body does itself, and for each call what
+//!   memory each argument reaches, from which parameter of the body, by which hops.
+//! - [`solve`]: scans to [`solve::Summary`]s, bottom-up over the call graph's strongly
+//!   connected components, a cycle settled as one fixpoint (recursion is `diverge`).
+//! - [`check`]: a summary judged at its root (its parameters' types decide whether memory
+//!   reached through them is held exclusively), against a declared row or a bound, and a
+//!   closure argument against the row its parameter demands; each refusal with its chain.
+//! - [`marks`]: an item's `blaze::` effect attributes read to the row its head keeps
+//!   ([`marks::ItemRow`], two bytes of the head record), a wrong form an error, never unmarked.
+//!
+//! `state` is decided by one primitive, not by type names: a pointer made mutable from a shared
+//! one (`*const T as *mut T`, a transmute to `&mut`), which is the only way any `Cell`,
+//! `RefCell`, atomic or lock reaches its interior (`UnsafeCell::get`), plus a `static mut` or
+//! interior-mutable `static`, a thread-local and a pointer made from an integer. Memory the body
+//! owns, or reached only through `&mut` and `Box` from a parameter, is not `state`: the
+//! signature already says so. An `Allocator` method's own bookkeeping (a frame's bump pointer in
+//! a `Cell`) is the allocator's, not its caller's `state`.
+//!
+//! Every function is sans-IO and takes the allocator it allocates in.
+
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod check;
+pub mod facts;
+pub mod marks;
+pub mod scan;
+pub mod solve;
+
+#[cfg(test)]
+mod tests;
+
+pub use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet};
+pub use check::{
+    ArgViolation, Declared, Judged, Step, Violation, chain, check_bound_args, check_declared, judge,
+};
+pub use facts::{Answer, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen};
+pub use marks::{Args, ItemRow, MarkError, MarksReader};
+pub use scan::{BoundArg, Call, Cause, Op, Region, Root, Scan, ScanError, Sub, Via, Witness, scan};
+pub use solve::{Known, SolveError, Solver, Source, Summary};

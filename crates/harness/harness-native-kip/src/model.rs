@@ -21,7 +21,11 @@
 //! three cells in front of it (Lysenko's voxel AO, fed1eb428d:docs/research/mascot.md): two triangles per face, split along the
 //! brighter diagonal so the shade stays in the corners. Faces are not merged (greedy meshing would merge faces whose
 //! corners shade differently, and a character is a couple of thousand triangles anyway).
+use blaze_own::FixedVec;
+use blaze_text::{Put, Show, Writes};
 use bytemuck::{Pod, Zeroable};
+// Not yet on blaze-own: `Model` is held in a process static (`Character::kip`) with no allocator to name; it moves with
+// that static (the harness-bstd report).
 use std::collections::BTreeMap;
 
 /// The most inks and parts a character has: what the shader's tables hold.
@@ -29,7 +33,7 @@ pub const MAX_INKS: usize = 16;
 pub const MAX_PARTS: usize = 24;
 
 /// One rigid part: its cells, its pivot in its parent and its rest rotation.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Part {
     pub name: String,
     /// None: hung on the root (the ground point between the feet).
@@ -42,7 +46,7 @@ pub struct Part {
     pub cells: BTreeMap<[i32; 3], u8>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Model {
     /// Each ink's name and its colour as the file gives it (sRGB, 0 to 1).
     pub inks: Vec<(String, [f32; 3])>,
@@ -117,9 +121,86 @@ impl Shape {
     }
 }
 
+/// What [`Model::parse`] refused, and on which line (1-based; 0 for the file as a whole). The words it names are
+/// borrowed from the text.
+#[derive(Clone, Copy, PartialEq)]
+pub struct VoxelsError<'a> {
+    pub line: usize,
+    pub what: VoxelsWhat<'a>,
+}
+
+/// The ways a `.voxels` file is wrong.
+#[derive(Clone, Copy, PartialEq)]
+pub enum VoxelsWhat<'a> {
+    /// The first line is not `voxels 1`.
+    NoHeader,
+    /// `op` ran out of numbers.
+    NeedsNumbers { op: &'a str },
+    NotANumber { word: &'a str },
+    NotWholeCells { word: &'a str },
+    NoSuchInk { name: &'a str },
+    /// `ink` without a name and a colour.
+    InkLine,
+    NotAColour { word: &'a str },
+    TwoInks { name: &'a str },
+    TooManyInks,
+    PartNeedsName,
+    TwoParts { name: &'a str },
+    TooManyParts,
+    ParentNeedsPart,
+    NotAPartAbove { name: &'a str },
+    /// A word a `part` line does not take.
+    PartLine { word: &'a str },
+    /// `rest` before any part.
+    RestOutsidePart,
+    /// `op` with a shape other than `ellipsoid` or `box`.
+    ShapeWord { op: &'a str },
+    NeedsInk { op: &'a str },
+    OutsidePart { op: &'a str },
+    NotALine { word: &'a str },
+    /// The first word past the most a line has.
+    TooManyWords { word: &'a str },
+    NoCells,
+}
+
+impl Show for VoxelsError<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        if self.line > 0 {
+            out.str("line ").int(self.line).str(": ");
+        }
+        match self.what {
+            VoxelsWhat::NoHeader => out.str("a voxels file starts with `voxels 1`"),
+            VoxelsWhat::NeedsNumbers { op } => out.byte(b'`').str(op).str("` needs more numbers"),
+            VoxelsWhat::NotANumber { word } => out.byte(b'`').str(word).str("` is not a number"),
+            VoxelsWhat::NotWholeCells { word } => out.byte(b'`').str(word).str("` is not a whole number of cells"),
+            VoxelsWhat::NoSuchInk { name } => out.str("no ink is called `").str(name).byte(b'`'),
+            VoxelsWhat::InkLine => out.str("`ink` is a name and a #rrggbb colour"),
+            VoxelsWhat::NotAColour { word } => out.byte(b'`').str(word).str("` is not a #rrggbb colour"),
+            VoxelsWhat::TwoInks { name } => out.str("two inks are called `").str(name).byte(b'`'),
+            VoxelsWhat::TooManyInks => out.str("a character has at most ").int(MAX_INKS).str(" inks"),
+            VoxelsWhat::PartNeedsName => out.str("`part` needs a name"),
+            VoxelsWhat::TwoParts { name } => out.str("two parts are called `").str(name).byte(b'`'),
+            VoxelsWhat::TooManyParts => out.str("a character has at most ").int(MAX_PARTS).str(" parts"),
+            VoxelsWhat::ParentNeedsPart => out.str("`parent` needs a part"),
+            VoxelsWhat::NotAPartAbove { name } => out.byte(b'`').str(name).str("` is not a part above this one"),
+            VoxelsWhat::PartLine { word } => out.byte(b'`').str(word).str("`: a part line is `part <name> parent <part> at <x> <y> <z>`"),
+            VoxelsWhat::RestOutsidePart => out.str("`rest` belongs to a part"),
+            VoxelsWhat::ShapeWord { op } => out.byte(b'`').str(op).str("` takes `ellipsoid` or `box`"),
+            VoxelsWhat::NeedsInk { op } => out.byte(b'`').str(op).str("` needs an ink"),
+            VoxelsWhat::OutsidePart { op } => out.byte(b'`').str(op).str("` belongs to a part"),
+            VoxelsWhat::NotALine { word } => out.byte(b'`').str(word).str("` is not a line of a voxels file (ink, part, rest, fill, paint, cut, cell)"),
+            VoxelsWhat::TooManyWords { word } => out.byte(b'`').str(word).str("`: a line has at most ").int(MAX_WORDS).str(" words"),
+            VoxelsWhat::NoCells => out.str("the character has no cells"),
+        };
+    }
+}
+
+/// The most words a `.voxels` line has (`fill ellipsoid` with six numbers and an ink is nine; a `part` line seven).
+const MAX_WORDS: usize = 16;
+
 impl Model {
     /// Read a `.voxels` file. The error names the line and what is wrong with it.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    pub fn parse<'a>(text: &'a str) -> Result<Self, VoxelsError<'a>> {
         let mut inks: Vec<(String, [f32; 3])> = Vec::new();
         let mut parts: Vec<Part> = Vec::new();
         let mut header = false;
@@ -128,83 +209,89 @@ impl Model {
             if line.is_empty() {
                 continue;
             }
-            let at = |why: String| format!("line {}: {why}", n + 1);
-            let words: Vec<&str> = line.split_whitespace().collect();
-            let num = |i: usize| -> Result<f32, String> {
-                let w = words.get(i).ok_or_else(|| at(format!("`{}` needs more numbers", words[0])))?;
-                w.parse::<f32>().map_err(|_| at(format!("`{w}` is not a number")))
+            let at = |what: VoxelsWhat<'a>| VoxelsError { line: n + 1, what };
+            // The words a line's grammar reads; a word past MAX_WORDS is one no line takes, so it is refused by name.
+            let mut words: FixedVec<&'a str, MAX_WORDS> = FixedVec::new();
+            for w in line.split_whitespace() {
+                if let Err(full) = words.push(w) {
+                    return Err(at(VoxelsWhat::TooManyWords { word: full.value }));
+                }
+            }
+            let op = words[0];
+            let num = |i: usize| -> Result<f32, VoxelsError<'a>> {
+                let &w = words.get(i).ok_or_else(|| at(VoxelsWhat::NeedsNumbers { op }))?;
+                w.parse::<f32>().map_err(|_| at(VoxelsWhat::NotANumber { word: w }))
             };
-            let int = |i: usize| -> Result<i32, String> {
-                let w = words.get(i).ok_or_else(|| at(format!("`{}` needs more numbers", words[0])))?;
-                w.parse::<i32>().map_err(|_| at(format!("`{w}` is not a whole number of cells")))
+            let int = |i: usize| -> Result<i32, VoxelsError<'a>> {
+                let &w = words.get(i).ok_or_else(|| at(VoxelsWhat::NeedsNumbers { op }))?;
+                w.parse::<i32>().map_err(|_| at(VoxelsWhat::NotWholeCells { word: w }))
             };
             if !header {
-                if words != ["voxels", "1"] {
-                    return Err(at("a voxels file starts with `voxels 1`".into()));
+                if words.as_slice() != ["voxels", "1"] {
+                    return Err(at(VoxelsWhat::NoHeader));
                 }
                 header = true;
                 continue;
             }
-            let ink_of =
-                |name: &str, inks: &[(String, [f32; 3])]| -> Result<u8, String> { inks.iter().position(|(i, _)| i == name).map(|i| i as u8).ok_or_else(|| at(format!("no ink is called `{name}`"))) };
-            match words[0] {
+            let ink_of = |name: &str, inks: &[(String, [f32; 3])]| inks.iter().position(|(i, _)| i == name).map(|i| i as u8);
+            match op {
                 "ink" => {
-                    let (Some(name), Some(hex)) = (words.get(1), words.get(2)) else { return Err(at("`ink` is a name and a #rrggbb colour".into())) };
-                    let rgb = hex_colour(hex).ok_or_else(|| at(format!("`{hex}` is not a #rrggbb colour")))?;
+                    let (Some(&name), Some(&hex)) = (words.get(1), words.get(2)) else { return Err(at(VoxelsWhat::InkLine)) };
+                    let rgb = hex_colour(hex).ok_or_else(|| at(VoxelsWhat::NotAColour { word: hex }))?;
                     if inks.iter().any(|(i, _)| i == name) {
-                        return Err(at(format!("two inks are called `{name}`")));
+                        return Err(at(VoxelsWhat::TwoInks { name }));
                     }
                     if inks.len() == MAX_INKS {
-                        return Err(at(format!("a character has at most {MAX_INKS} inks")));
+                        return Err(at(VoxelsWhat::TooManyInks));
                     }
-                    inks.push(((*name).to_owned(), rgb));
+                    inks.push((name.to_owned(), rgb));
                 }
                 "part" => {
-                    let name = words.get(1).ok_or_else(|| at("`part` needs a name".into()))?;
-                    if parts.iter().any(|p| p.name == *name) || *name == "root" {
-                        return Err(at(format!("two parts are called `{name}`")));
+                    let &name = words.get(1).ok_or_else(|| at(VoxelsWhat::PartNeedsName))?;
+                    if parts.iter().any(|p| p.name == name) || name == "root" {
+                        return Err(at(VoxelsWhat::TwoParts { name }));
                     }
                     if parts.len() == MAX_PARTS {
-                        return Err(at(format!("a character has at most {MAX_PARTS} parts")));
+                        return Err(at(VoxelsWhat::TooManyParts));
                     }
                     let (mut parent, mut pivot, mut i) = (None, [0.0; 3], 2);
                     while i < words.len() {
                         match words[i] {
                             "parent" => {
-                                let p = words.get(i + 1).ok_or_else(|| at("`parent` needs a part".into()))?;
-                                parent = if *p == "root" { None } else { Some(parts.iter().position(|q| q.name == *p).ok_or_else(|| at(format!("`{p}` is not a part above this one")))?) };
+                                let &p = words.get(i + 1).ok_or_else(|| at(VoxelsWhat::ParentNeedsPart))?;
+                                parent = if p == "root" { None } else { Some(parts.iter().position(|q| q.name == p).ok_or_else(|| at(VoxelsWhat::NotAPartAbove { name: p }))?) };
                                 i += 2;
                             }
                             "at" => {
                                 pivot = [num(i + 1)?, num(i + 2)?, num(i + 3)?];
                                 i += 4;
                             }
-                            w => return Err(at(format!("`{w}`: a part line is `part <name> parent <part> at <x> <y> <z>`"))),
+                            word => return Err(at(VoxelsWhat::PartLine { word })),
                         }
                     }
-                    parts.push(Part { name: (*name).to_owned(), parent, at: pivot, rest: [0.0; 3], cells: BTreeMap::new() });
+                    parts.push(Part { name: name.to_owned(), parent, at: pivot, rest: [0.0; 3], cells: BTreeMap::new() });
                 }
                 "rest" => {
-                    let p = parts.last_mut().ok_or_else(|| at("`rest` belongs to a part".into()))?;
+                    let p = parts.last_mut().ok_or_else(|| at(VoxelsWhat::RestOutsidePart))?;
                     p.rest = [num(1)?.to_radians(), num(2)?.to_radians(), num(3)?.to_radians()];
                 }
                 op @ ("fill" | "paint" | "cut" | "cell") => {
                     let (shape, ink_word) = if op == "cell" {
                         let c = [int(1)?, int(2)?, int(3)?];
-                        (Shape::Box(c, c), words.get(4))
+                        (Shape::Box(c, c), words.get(4).copied())
                     } else {
                         match words.get(1).copied() {
-                            Some("ellipsoid") => (Shape::Ellipsoid([num(2)?, num(3)?, num(4)?], [num(5)?, num(6)?, num(7)?]), words.get(8)),
-                            Some("box") => (Shape::Box([int(2)?, int(3)?, int(4)?], [int(5)?, int(6)?, int(7)?]), words.get(8)),
-                            _ => return Err(at(format!("`{op}` takes `ellipsoid` or `box`"))),
+                            Some("ellipsoid") => (Shape::Ellipsoid([num(2)?, num(3)?, num(4)?], [num(5)?, num(6)?, num(7)?]), words.get(8).copied()),
+                            Some("box") => (Shape::Box([int(2)?, int(3)?, int(4)?], [int(5)?, int(6)?, int(7)?]), words.get(8).copied()),
+                            _ => return Err(at(VoxelsWhat::ShapeWord { op })),
                         }
                     };
                     let ink = match (op, ink_word) {
                         ("cut", _) => None,
-                        (_, Some(w)) => Some(ink_of(w, &inks)?),
-                        (_, None) => return Err(at(format!("`{op}` needs an ink"))),
+                        (_, Some(name)) => Some(ink_of(name, &inks).ok_or_else(|| at(VoxelsWhat::NoSuchInk { name }))?),
+                        (_, None) => return Err(at(VoxelsWhat::NeedsInk { op })),
                     };
-                    let part = parts.last_mut().ok_or_else(|| at(format!("`{op}` belongs to a part")))?;
+                    let part = parts.last_mut().ok_or_else(|| at(VoxelsWhat::OutsidePart { op }))?;
                     for c in shape.cells() {
                         match (op, ink) {
                             ("cut", _) => {
@@ -222,14 +309,14 @@ impl Model {
                         }
                     }
                 }
-                w => return Err(at(format!("`{w}` is not a line of a voxels file (ink, part, rest, fill, paint, cut, cell)"))),
+                word => return Err(at(VoxelsWhat::NotALine { word })),
             }
         }
         if !header {
-            return Err("a voxels file starts with `voxels 1`".into());
+            return Err(VoxelsError { line: 0, what: VoxelsWhat::NoHeader });
         }
         if parts.iter().all(|p| p.cells.is_empty()) {
-            return Err("the character has no cells".into());
+            return Err(VoxelsError { line: 0, what: VoxelsWhat::NoCells });
         }
         Ok(Self { inks, parts })
     }
@@ -282,4 +369,34 @@ fn hex_colour(s: &str) -> Option<[f32; 3]> {
     }
     let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok().map(|b| f32::from(b) / 255.0);
     Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Model, VoxelsError, VoxelsWhat};
+
+    fn said(e: VoxelsError<'_>) -> blaze_own::AString<'static> {
+        blaze_text::text_in(blaze_own::testing::heap().alloc(), |out| blaze_text::Writes::show(out, &e))
+    }
+
+    /// The refusal names the line and the word, with the text the String form had.
+    #[test]
+    fn a_refusal_names_its_line_and_word() {
+        let Err(e) = Model::parse("voxels 1\nink body #8ea2ff\npart body parent root at 0 1 0\n  fill ellipsoid 0 4.5 0  4.6 4.9 3.8 belly\n") else {
+            panic!("an unknown ink parsed");
+        };
+        assert!(e == VoxelsError { line: 4, what: VoxelsWhat::NoSuchInk { name: "belly" } });
+        assert!(said(e) == "line 4: no ink is called `belly`");
+        let Err(e) = Model::parse("voxels 2\n") else { panic!("a second version parsed") };
+        assert!(said(e) == "line 1: a voxels file starts with `voxels 1`");
+        let Err(e) = Model::parse("// nothing\n") else { panic!("an empty file parsed") };
+        assert!(e == VoxelsError { line: 0, what: VoxelsWhat::NoHeader });
+        let Err(e) = Model::parse("voxels 1\npart body at x 0 0\n") else { panic!("a word for a number parsed") };
+        assert!(said(e) == "line 2: `x` is not a number");
+    }
+
+    #[test]
+    fn kip_parses() {
+        assert!(Model::parse(crate::KIP).is_ok_and(|m| m.cell_count() > 0));
+    }
 }

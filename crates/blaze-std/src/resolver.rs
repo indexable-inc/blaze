@@ -11,11 +11,12 @@
 //! [`Net`]: crate::net::Net
 //! [`Net::resolver`]: crate::net::Net::resolver
 
-use alloc::{format, string::ToString, vec::Vec};
+use alloc::{format, string::ToString};
 use core::{fmt, net::SocketAddr};
 
 use blaze_core::{Done, Effect};
 use blaze_mem::Frame;
+use blaze_own::Vec;
 
 use crate::{
     cx::Cx,

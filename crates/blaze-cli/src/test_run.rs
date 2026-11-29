@@ -178,8 +178,10 @@ pub(crate) enum Heard<'e> {
     /// The suite is placed; it forks from now on.
     Ready,
     Ended(ChildEnd<'e>),
-    /// The child was reaped after a first call whose instance the parent could not build.
-    CannotBuild { row: u32, test: TestId, why: &'e crate::test_drive::InstanceRefusal },
+    /// blaze could not finish the child's run (its process was stopped and reaped): a first call
+    /// whose instance the parent could not build, or a workspace binary it started that blaze
+    /// could not serve. The test's own NOT RUN (rule 20), never a pass, never the suite's stop.
+    NotRun { row: u32, test: TestId, why: crate::test_drive::NotRunCause<'e> },
     /// The zygote's channel reached its end.
     Closed,
     /// The zygote process was reaped.
@@ -292,9 +294,26 @@ pub(crate) enum RunPlant {
     ExitBeforeDrain,
 }
 
+/// Why test_run.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The kill a due stop asked of the zygote failed; the stop's own cause is returned.
+    KillForDue,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::KillForDue => "kill-for-due: the zygote was due a kill for a cause the runner returns (silent, not ready, channel held), which stops the suite and names the row or test due; the kill's own failure came of that stop, second to it",
+        }
+    }
+}
+
 /// Why the runner stopped the command. Each names the suite and the row or test where there is
 /// one, and the bound that was passed.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// Not `PartialEq`: [`RunError::ResultStore`] carries the store's `LentError`, which is not; a
+/// test matches a `RunError` by variant.
+#[derive(Clone, Debug)]
 pub(crate) enum RunError {
     Loop(LoopError),
     /// An effect of the loop that is not the runner's was handed to it.
@@ -333,6 +352,13 @@ pub(crate) enum RunError {
     ZygoteStayed { suite: SuiteId, waited: Nanos },
     /// A call of the process seam failed.
     Seam { call: &'static str, errno: i32, suite: Option<SuiteId> },
+    /// The store failed to read `test`'s result record in `slot` (test_cache.rs `answer`): the
+    /// store's error by name, never "no result here" (which would run the test again over it).
+    ResultStore { test: TestId, slot: blaze_run::result::Slot, why: blaze_cas::plain::LentError },
+    /// `test`'s result record in `slot` does not read as a result record.
+    ResultRecord { test: TestId, slot: blaze_run::result::Slot, why: blaze_run::result::ResultError },
+    /// The record under `test`'s `slot` key is not a test result, or is the other slot's verdict.
+    ResultMisfiled { test: TestId, slot: blaze_run::result::Slot },
 }
 
 impl RunError {
@@ -351,10 +377,7 @@ struct Short(TestId);
 
 impl fmt::Display for Short {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in &self.0.0[..6] {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0.0[..6]), f)
     }
 }
 
@@ -419,6 +442,9 @@ impl fmt::Display for RunError {
             }
             RunError::Seam { call, errno, suite: Some(suite) } => write!(f, "suite {}: the test zygote's `{call}` failed: errno {errno}", suite.0),
             RunError::Seam { call, errno, suite: None } => write!(f, "the test zygote's `{call}` failed: errno {errno}"),
+            RunError::ResultStore { test, slot, why } => write!(f, "test {}: the store failed to read its {slot:?} result record: {why} (test_cache.rs `answer`)", Short(*test)),
+            RunError::ResultRecord { test, slot, why } => write!(f, "test {}: its {slot:?} result record does not read: {why} (test_cache.rs `answer`)", Short(*test)),
+            RunError::ResultMisfiled { test, slot } => write!(f, "test {}: the record under its {slot:?} result key is not a {slot:?} test result (test_cache.rs `answer`)", Short(*test)),
         }
     }
 }
@@ -761,7 +787,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                     }
                     _ => (1, 0, end.row),
                 },
-                Heard::CannotBuild { row, .. } => (1, 0, row),
+                Heard::NotRun { row, .. } => (1, 0, row),
                 Heard::Closed => (3, 0, 0),
                 Heard::Exited(_) => (4, 0, 0),
             };
@@ -797,9 +823,9 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                     ended(&end, &mut self.flights, &mut self.asks, &mut self.digests, suite, machine, answers, out, now, self.alloc)?;
                     self.answered += 1;
                 }
-                Heard::CannotBuild { row, test, why } => {
+                Heard::NotRun { row, test, why } => {
                     take_flight(&mut self.flights, suite, row, test)?;
-                    machine.step(Event::CannotBuild { suite, test, why }, now, out)?;
+                    machine.step(Event::NotRun { suite, test, why }, now, out)?;
                     self.answered += 1;
                 }
                 Heard::Closed => {
@@ -865,7 +891,11 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
         }
         match due {
             Some(error) => {
-                self.zygotes.kill()?;
+                // The cause is returned when the kill fails too (a `?` here dropped it).
+                if let Err(kill) = self.zygotes.kill() {
+                    bstd::error::ignored(kill, Ignore::KillForDue);
+                    return Err(error);
+                }
                 self.reset();
                 Err(error)
             }
@@ -917,7 +947,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                     Some(Heard::Closed) => self.closed = true,
                     Some(Heard::Exited(status)) => self.exited = Some((status, now)),
                     Some(Heard::Ended(end)) => heard_end = Some(RunError::Unasked { suite, row: end.row }),
-                    Some(Heard::CannotBuild { row, .. }) => heard_end = Some(RunError::Unasked { suite, row }),
+                    Some(Heard::NotRun { row, .. }) => heard_end = Some(RunError::Unasked { suite, row }),
                     None => heard_end = Some(RunError::HeardPast { at }),
                 }
             }

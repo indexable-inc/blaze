@@ -173,8 +173,8 @@ impl Decisions {
     }
 
     /// Serialize `Decisions` to strict deterministic pretty JSON using `blaze-json`.
-    pub fn to_json(&self) -> Result<String, crate::ConvertError> {
-        let alloc = Alloc::global();
+    /// The JSON tree is built in `alloc` (scratch: nothing made in it outlives the call).
+    pub fn to_json(&self, alloc: Alloc<'_>) -> Result<String, crate::ConvertError> {
         let mut root = Map::new_in(alloc);
         root.insert(
             OwnString::from_str_in("version", alloc),
@@ -206,8 +206,8 @@ impl Decisions {
     }
 
     /// Deserialize `Decisions` from strict RFC 8259 JSON using `blaze-json`.
-    pub fn from_json(text: &str) -> Result<Self, crate::ConvertError> {
-        let alloc = Alloc::global();
+    /// The JSON tree is read into `alloc` (scratch: nothing made in it outlives the call).
+    pub fn from_json(text: &str, alloc: Alloc<'_>) -> Result<Self, crate::ConvertError> {
         let val = read_in(text.as_bytes(), Limits::SHIPPED, alloc)
             .map_err(|e| crate::ConvertError::JsonParse { detail: format!("{e}") })?;
         let Value::Map(ref root) = val else {

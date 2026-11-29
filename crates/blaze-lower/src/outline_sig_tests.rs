@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! [`lower_signature`] from the outline lexer ([`parser::LexedStr::new_outline`]: a member
 //! `fn`'s body one token) and the word-range column ([`crate::feed::feed_input`]) lowers every
 //! item form to the record the whole lex and the lexer-walking feed made

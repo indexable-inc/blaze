@@ -21,7 +21,7 @@ fn sh(script: &str) -> Box<Command> {
 }
 
 /// `pid` as the list says it now. Other tests' children are listed too: only `pid` is looked at.
-fn listed(pid: libc::pid_t) -> Option<Unreaped> {
+fn listed(pid: blaze_sys::posix::types::pid_t) -> Option<Unreaped> {
     unreaped().into_iter().find(|it| it.pid == pid)
 }
 

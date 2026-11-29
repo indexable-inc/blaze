@@ -18,6 +18,9 @@
 //! record keys' inputs ([`key`]).
 
 #![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 pub mod features;
 pub mod key;

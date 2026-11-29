@@ -338,12 +338,15 @@ impl Writer<'_> {
         let spare_state = unsafe { &mut *registry.spare_state.get() };
         match *spare_state {
             SpareState::Synced => {}
+            // Invariant `spare-is-live-minus-one-edit`: `spare` held what `live` held before its
+            // last edit, and that edit succeeded on `live`, so replaying it here cannot be
+            // refused; a refusal means the two sides drifted apart, a registry bug.
             SpareState::Behind(PendingEdit::Add(span)) => {
-                // This span was already validated when applied to `live`.
-                let _ = insert(next, span);
+                insert(next, span).expect("unwind_reg spare-is-live-minus-one-edit: replaying an add the live side took");
             }
             SpareState::Behind(PendingEdit::Remove(prev_lo)) => {
-                let _ = remove(next, prev_lo);
+                remove(next, prev_lo)
+                    .expect("unwind_reg spare-is-live-minus-one-edit: replaying a remove the live side took");
             }
             SpareState::Desynced => {
                 next.clear();

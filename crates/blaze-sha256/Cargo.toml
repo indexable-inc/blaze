@@ -19,6 +19,8 @@ doctest = false
 blaze-alloc-count.workspace = true
 blaze-ids.workspace = true
 blaze-sim.workspace = true
+# The tests' digests compared as hex.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

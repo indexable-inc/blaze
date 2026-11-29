@@ -35,7 +35,7 @@ impl Handle {
 /// # Safety
 /// `ptr..ptr+len` must be readable (or `len` zero).
 unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
-    if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
+    if len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(ptr, len) } }
 }
 
 #[unsafe(no_mangle)]
@@ -47,7 +47,7 @@ pub extern "C" fn site_alloc(len: usize) -> *mut u8 {
 /// `ptr` and `len` from one `site_alloc`, freed once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_free(ptr: *mut u8, len: usize) {
-    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
+    drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) });
 }
 
 #[unsafe(no_mangle)]
@@ -96,7 +96,7 @@ pub unsafe extern "C" fn site_pages(h: *mut Handle) -> i32 {
 pub unsafe extern "C" fn site_render(h: *mut Handle, url: *const u8, url_len: usize) -> i32 {
     let h = unsafe { &mut *h };
     let url = unsafe { bytes(url, url_len) };
-    let r = match (h.site.as_ref(), std::str::from_utf8(url)) {
+    let r = match (h.site.as_ref(), core::str::from_utf8(url)) {
         (None, _) => Err("no site loaded".to_string()),
         (_, Err(e)) => Err(format!("url: {e}")),
         (Some(s), Ok(url)) => s.render(url).map(String::into_bytes),

@@ -41,7 +41,7 @@ pub fn shapes(seed: u64) -> Vec<(&'static str, Vec<u32>)> {
         let mut runs = Vec::with_capacity(n);
         while runs.len() < n {
             let (tag, len) = (random(1, 16)[0], random(1, 40)[0] as usize + 1);
-            runs.extend(std::iter::repeat_n(tag, len.min(n - runs.len())));
+            runs.extend(core::iter::repeat_n(tag, len.min(n - runs.len())));
         }
         out.push(("runs", runs));
         let mut sorted = random(n, 1 << 20);
@@ -101,7 +101,7 @@ pub fn round_trips<E, D, Bytes, Error>(encode: E, decode: D, seed: u64) -> Resul
 where
     E: Fn(&[u32]) -> Bytes,
     D: Fn(&Bytes) -> Result<Vec<u32>, Error>,
-    Error: std::fmt::Display,
+    Error: core::fmt::Display,
 {
     let all = shapes(seed);
     for (name, column) in &all {

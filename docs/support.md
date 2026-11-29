@@ -71,7 +71,8 @@ another blaze ([toolchain.md](toolchain.md)).
    generation. `wasm32-wasip1` under wasmtime, 2026-10-27, arm64 ix VMs, pinned nightly,
    main fdc1c53f15: corpus MATCH with 957 of 959 functions from blaze (964 of 966 with
    simd128 and relaxed-simd), stress 100 of 100, splices 71 of 71. With nothing of rustc's,
-   wasip1 programs, a program over blaze-manifest and blaze-resolve, wasm-host's `no_std`
+   wasip1 programs, a program over blaze-manifest and blaze-resolve (both cargo layers since
+   deleted, 2544cddab3), wasm-host's `no_std`
    simd128 guests and two Cloudflare Workers (workers-rs, wasm-bindgen) build, link and answer
    as rustc's builds ([platforms.md](platforms.md), wasm32); `blaze build --target
    wasm32-wasip1` built the second by hand, its build scripts and proc macros blaze's too,

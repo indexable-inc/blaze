@@ -15,7 +15,9 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;
@@ -38,6 +40,11 @@ pub mod sig;
 mod generic_call;
 /// Closure captures as places (RFC 2229 disjoint fields and `&*self`).
 mod capture_places;
+/// An inline `const { .. }` block's body as its own flow ([`lower_const_block`]); the owner
+/// takes its value as a constant only when the caller checks every such body
+/// ([`Facts::const_block_bodies_checked`]), else refuses it (`Form::ConstBlockBodyUnchecked`).
+mod const_block;
+pub use const_block::lower_const_block;
 /// Step 1 of an `.await` whose future is not its operand: `into_future` by its recorded head.
 mod await_call;
 #[cfg(test)]
@@ -90,6 +97,9 @@ mod field_regions_tests;
 /// A `Copy` impl bounds only the arguments it names (lane RB10).
 #[cfg(test)]
 mod copy_args_tests;
+/// An unanswered drop fact is the stricter reading, noted; a misaligned one is refused.
+#[cfg(test)]
+mod drop_facts_tests;
 /// A reference argument's loan through `unify_call`'s hub (lane RB10's repro for RB8).
 #[cfg(test)]
 mod hub_call_tests;
@@ -111,6 +121,8 @@ mod text_reader_ban_tests;
 
 pub mod coroutine;
 pub mod identity;
+/// The linearity check (`#[blaze::linear]`, `#[blaze::must_handle]`; docs/v2/plan/design/linear.md).
+pub mod linear;
 pub mod state_recipe;
 #[cfg(test)]
 mod coroutine_tests;
@@ -333,8 +345,8 @@ pub trait Facts {
     /// Whether the caller checks each closure's BODY on its own (its captures as inputs of
     /// their modes). The lowering makes a closure expression the borrows and moves of its
     /// captures and does not descend into its body; while nothing checks that body, a body
-    /// holding a closure is refused (`Form::Closure`: not checked, never accepted), which is
-    /// what `false` says.
+    /// holding a closure is refused (`Form::Closure { why: ClosureRefused::BodiesUnchecked }`:
+    /// not checked, never accepted), which is what `false` says.
     fn closure_bodies_checked(&self) -> bool;
     /// The requirements closure `closure`'s own check put on the flow that makes it
     /// ([`Requirement`]: relations among the closure value's regions its body needs; closure.rs
@@ -351,6 +363,17 @@ pub trait Facts {
     /// closure's) and does not descend into its body; while nothing checks that body, a body
     /// holding an async block is refused (`Form::AsyncBlock`), which is what `false` says.
     fn async_bodies_checked(&self) -> bool;
+    /// Whether the caller checks each inline `const { .. }` block's BODY as a flow of its own
+    /// ([`lower_const_block`]). The owner's flow takes the block's value as a constant and does
+    /// not descend into it (the Reference, "Const blocks": the block is an anonymous constant,
+    /// so it names none of the owner's locals and its value borrows nothing of the owner's);
+    /// while nothing checks that body, a body holding one is refused
+    /// (`Form::ConstBlockBodyUnchecked`: not checked, never accepted), which is what `false`
+    /// says. The default is that refusing answer: only a caller that checks those bodies says
+    /// `true` (front2 borrows_nested.rs `NestedFacts`).
+    fn const_block_bodies_checked(&self) -> bool {
+        false
+    }
     /// Whether `ty` (a type of the body's record, `Checked::types`) implements `Future`. An
     /// `.await`'s operand must: the future it holds is then the operand itself (the library's
     /// `impl<F: Future> IntoFuture for F`, core/src/future/into_future.rs). `None`: not known,
@@ -519,7 +542,9 @@ pub trait Facts {
     /// [`Facts::copy_args`] counts it), whether `adt`'s drop glue drops a value of that
     /// argument: `[false]` for `slice::Iter<'a, T>` (holds `NonNull<T>`, `*const T`,
     /// `PhantomData<&'a T>`), `[true]` for `Option<T>`. Read only when
-    /// [`AdtFacts::needs_drop`] is `false`. `None`: every argument may be dropped.
+    /// [`AdtFacts::needs_drop`] is `false`. `None`: not read; every argument is taken as
+    /// dropped and the step noted ([`Form::DropFactUnread`], [`Lowered::coarse`]). A row of
+    /// another length than the type's arguments is refused ([`Form::DropFactUnaligned`]).
     fn drop_args(&self, _adt: ItemKey) -> Option<&[bool]> {
         None
     }
@@ -527,7 +552,8 @@ pub trait Facts {
     /// overriding an ADT's uninstantiated structural `needs_drop: true` (e.g. `Flatten<I>` or
     /// `Split<'a, P>` whose generic `PNode::Alias` field resolves to a non-dropping type at this
     /// concrete instantiation). Only consulted when `f.needs_drop && !f.drop_impl`.
-    /// `None`: conservative (falls back to `true`).
+    /// `None`: not known; taken as `true` and the step noted ([`Form::DropFactUnread`],
+    /// [`Lowered::coarse`]).
     fn inst_needs_drop(&self, _ty: PTy) -> Option<bool> {
         None
     }
@@ -535,15 +561,21 @@ pub trait Facts {
     /// lifetimes inside that argument via a non-`#[may_dangle]` `Drop` impl (RFC 1327):
     /// `[true]` for `BufWriter<W>` (and `struct Outer<W>(BufWriter<W>)`), `[false, true]` for
     /// `Arc<T, A>` / `Vec<T, A>` / `Box<T, A>` (`#[may_dangle] T`), `[false, false]` for
-    /// `Map<S, F>` (holds `Arc<F>`). `None`: conservative (`true` when `drop_impl`, `false` when
-    /// structural).
+    /// `Map<S, F>` (holds `Arc<F>`). `None`: not read; every dropped argument is taken as
+    /// strict (but a `Box`'s `#[may_dangle] T`) and the step noted ([`Form::DropFactUnread`],
+    /// [`Lowered::coarse`]): taking it as glue could accept an invalid drop. A row of another
+    /// length than the type's arguments is refused ([`Form::DropFactUnaligned`]).
     fn drop_strict(&self, _adt: ItemKey) -> Option<&[bool]> {
         None
     }
     /// For each declared lifetime parameter `0..lifetimes` of `adt`, whether dropping `adt` may
     /// observe that lifetime (via a `Drop` impl, a dropping field whose drop observes it, a
-    /// strict `Drop` arg, or a trait object/opaque/alias in a dropping field). `None`:
-    /// conservative (`true` whenever `drop_impl || needs_drop`).
+    /// strict `Drop` arg, or a trait object/opaque/alias in a dropping field). `None` for an ADT
+    /// with a `Drop` impl: every lifetime observed, RFC 1327's rule for a lifetime that is not
+    /// `#[may_dangle]` (the answerer does not read `#[may_dangle]` on lifetimes yet). `None` for
+    /// structural drop glue: not read; every lifetime taken as observed and the step noted
+    /// ([`Form::DropFactUnread`], [`Lowered::coarse`]). A row of another length than the ADT's
+    /// lifetimes is refused ([`Form::DropFactUnaligned`]).
     fn drop_lifetimes(&self, _adt: ItemKey) -> Option<&[bool]> {
         None
     }
@@ -666,10 +698,42 @@ pub enum ClosureSigWhy {
     CountsDiffer,
 }
 
+/// Which condition refused a closure expression ([`Form::Closure`]), so a run's notes say it
+/// themselves (each a different fix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClosureRefused {
+    /// The facts this lowering was given say no closure body is checked
+    /// ([`Facts::closure_bodies_checked`] `false`): a lowering of the owner alone (front2
+    /// borrows.rs `ReadBy`), whose caller checks no nested body. The fix is the caller's: it
+    /// lowers with facts that say its nested bodies are checked (borrows_nested.rs
+    /// `NestedFacts`) once it checks them.
+    BodiesUnchecked,
+    /// A closure's or async block's capture by reference (`by`: `Not` shared, `Mut` unique or
+    /// mutable; closure_value, the one condition both share) of a place the
+    /// lowering holds as a reference it made itself (`TyD`'s `wrap`: an enclosing closure's
+    /// by-reference capture of `*x` reached from a nested closure, capture_places.rs
+    /// `capture_source`): the borrow would be a reference to that reference, a type the
+    /// lowering does not hold.
+    CaptureOfLaidReference { by: Mutbl },
+}
+
 /// A form the lowering does not take yet, or a fact it lacks: named, never guessed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Form {
-    Closure,
+    /// A closure expression the lowering did not lay, `why` first (the class a run's notes are
+    /// counted by).
+    Closure { why: ClosureRefused },
+    /// An inline `const { .. }` block in a flow whose facts say no const block body is checked
+    /// ([`Facts::const_block_bodies_checked`] `false`): its value is a constant here, its body
+    /// not lowered (const_block.rs), so it is not taken. The fix is the caller's: check each
+    /// body ([`lower_const_block`]) and say so.
+    ConstBlockBodyUnchecked,
+    /// STRICTER, named as [`Lowered::coarse`] (const_block.rs): an inline const block's result
+    /// positions are laid `'static` in its own flow, while Rust lays them as regions its owner
+    /// chooses (proven by requirements). The same wherever only `'static` data can reach them;
+    /// stricter only where a lifetime or type parameter of the enclosing item met in the flow
+    /// may flow into them, and named then, so a region finding refuses the body by this name.
+    ConstBlockResultStatic,
     AsyncBlock,
     Await,
     Coroutine,
@@ -855,6 +919,15 @@ pub enum Form {
     /// an opaque return type), whose calls may bind a region per call (closure.rs
     /// `closure_sig_kept`).
     ClosureSigErased,
+    /// A closure whose signature a trait object expected (`SigFrom::Object`: `let f: &dyn
+    /// Fn(&S<'a>) = &|s| ..`, through a type alias or not) whose expecting object's regions were
+    /// not read (closure.rs `object_expectation` searches struct fields, call and method
+    /// arguments and the owner's signature, never a `let`'s written type): which positions the
+    /// object's `for<..>` binds and which name the owner's lifetimes (`'a` above) is not
+    /// known, so every input position was laid per call, the stricter reading. Made only as
+    /// [`Lowered::coarse`]: the body is refused by it only if it has a finding, never reported
+    /// as the "borrowed data escapes" the stricter reading may have made.
+    ClosureObjectSigUnread,
     /// The one call rule (one_call.rs, D156) did not relate the call of `callee`: why, by name.
     /// Made only under `one_call::OneRule`, never in production until the flip.
     OneRule { callee: ItemKey, why: one_call::OneRuleWhy },
@@ -870,6 +943,29 @@ pub enum Form {
     /// relates them one way or through one of them only. `why` says which relation. Made only
     /// as [`Lowered::coarse`]: the body is refused by it only if it has a finding.
     Unified { why: Unified },
+    /// A drop fact of `adt` ([`DropFact`]) was not answered where a value of it drops: the drop
+    /// was related by the stricter reading (every argument dropped, every dropped argument
+    /// strict, every lifetime observed, the instance dropping). Made only as
+    /// [`Lowered::coarse`]: the body is refused by it only if it has a finding, never reported
+    /// as an error the stricter reading may have made.
+    DropFactUnread { adt: ItemKey, fact: DropFact },
+    /// A drop fact row of `adt` whose length `row` is not the type's count `args` (its
+    /// arguments, or for [`DropFact::Lifetimes`] its lifetime parameters): a malformed record,
+    /// never guessed.
+    DropFactUnaligned { adt: ItemKey, fact: DropFact, row: u32, args: u32 },
+}
+
+/// Which drop fact of an ADT ([`Form::DropFactUnread`], [`Form::DropFactUnaligned`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DropFact {
+    /// [`Facts::drop_args`].
+    Args,
+    /// [`Facts::drop_strict`].
+    Strict,
+    /// [`Facts::drop_lifetimes`].
+    Lifetimes,
+    /// [`Facts::inst_needs_drop`] of a type of the ADT.
+    Instance,
 }
 
 /// Which relation of the lowering made positions equal that Rust's rule does not
@@ -1747,7 +1843,11 @@ fn collect_break_targets<A: Allocator + Copy>(body: &BodyView<'_>, nested_root: 
                             stack.push(el);
                         }
                     }
-                    Expr::Block { stmts, tail, .. } => {
+                    // An inline const block inside the walked body is a flow of its own
+                    // (const_block.rs): its loops are its targets, not this flow's. The root,
+                    // when the flow IS a const block's body, is walked as a block.
+                    Expr::ConstBlock { .. } if e != root => {}
+                    Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
                         if let Some(t) = tail {
                             stack.push(t);
                         }
@@ -1832,8 +1932,7 @@ fn collect_break_targets<A: Allocator + Copy>(body: &BodyView<'_>, nested_root: 
                     | Expr::Closure { .. }
                     | Expr::AsyncBlock { .. }
                     | Expr::Underscore
-                    | Expr::OffsetOf { .. }
-                    | Expr::ConstBlock { .. } => {}
+                    | Expr::OffsetOf { .. } => {}
                 }
             }
         }
@@ -2123,7 +2222,11 @@ pub struct DropWalk<'a, 'c, F: Facts, A: Allocator + Copy> {
 }
 
 /// Whether dropping a value of `root` may run code, memoized in `walk.drop_memo`
-/// (`0` = unknown, `1` = false, `2` = true).
+/// (`0` = unknown, `1` = false, `2` = true). A drop fact not answered
+/// ([`Facts::drop_args`], [`Facts::inst_needs_drop`]) is taken as "drops", unnoted: this is
+/// drop elaboration's question (blaze-body-lower), where a drop of a value that needs none runs
+/// empty glue and changes no program's behaviour. The borrow lowering, where "drops" reads
+/// regions, asks [`pty_needs_drop_noting`].
 pub fn pty_needs_drop<'a, 'c, F: Facts, A: Allocator + Copy, E>(
     walk: DropWalk<'a, 'c, F, A>,
     root: PTy,
@@ -2131,6 +2234,21 @@ pub fn pty_needs_drop<'a, 'c, F: Facts, A: Allocator + Copy, E>(
     node: impl Fn(PTy) -> Option<PNode>,
     list: impl Fn(List) -> Option<&'a [PTy]>,
     on_err: impl Fn(DropWalkError) -> E,
+) -> Result<bool, E> {
+    pty_needs_drop_noting(walk, root, is_copy, node, list, on_err, |_, _| {})
+}
+
+/// [`pty_needs_drop`], calling `unread(adt, fact)` each time an unanswered drop fact of `adt`
+/// is taken as "drops" (the stricter reading), so the caller can note it. A [`Facts::drop_args`]
+/// row of another length than the ADT's arguments is [`DropWalkError::Malformed`].
+pub fn pty_needs_drop_noting<'a, 'c, F: Facts, A: Allocator + Copy, E>(
+    walk: DropWalk<'a, 'c, F, A>,
+    root: PTy,
+    is_copy: impl FnOnce() -> Result<bool, E>,
+    node: impl Fn(PTy) -> Option<PNode>,
+    list: impl Fn(List) -> Option<&'a [PTy]>,
+    on_err: impl Fn(DropWalkError) -> E,
+    unread: impl Fn(ItemKey, DropFact),
 ) -> Result<bool, E> {
     let root_ix = root.0 as usize;
     if let Some(cell) = walk.drop_memo.get(root_ix) {
@@ -2203,8 +2321,12 @@ pub fn pty_needs_drop<'a, 'c, F: Facts, A: Allocator + Copy, E>(
             PNode::Adt(k, l) => {
                 let f = walk.facts.adt(k).ok_or_else(|| on_err(DropWalkError::UnknownAdt))?;
                 if f.needs_drop {
-                    if !f.drop_impl && walk.facts.inst_needs_drop(t) == Some(false) {
-                        continue;
+                    if !f.drop_impl {
+                        match walk.facts.inst_needs_drop(t) {
+                            Some(false) => continue,
+                            Some(true) => {}
+                            None => unread(k, DropFact::Instance),
+                        }
                     }
                     if let Some(rc) = walk.drop_memo.get(root_ix) {
                         rc.set(2);
@@ -2223,7 +2345,13 @@ pub fn pty_needs_drop<'a, 'c, F: Facts, A: Allocator + Copy, E>(
                             }
                         }
                     }
-                    _ => stack.extend_from_slice(s),
+                    Some(_) => return Err(on_err(DropWalkError::Malformed)),
+                    None => {
+                        if !s.is_empty() {
+                            unread(k, DropFact::Args);
+                        }
+                        stack.extend_from_slice(s);
+                    }
                 }
             }
             // A future holds its captures and its saved values: dropping it may run code.
@@ -2337,6 +2465,9 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     call_scratch: Option<one_call::CallOneScratch<'b, A>>,
     /// The signature's regions and their placeholder origins (`'static` among them once met).
     uni: Vec<(Region, Origin), A>,
+    /// Closure parameter/return origins allocated for inner higher-ranked binder slots
+    /// (`SigSlot::InnerBound` in `new_closure_sig_local`), recognized as bound fn-pointer origins.
+    inner_bound_origs: Vec<Origin, A>,
     /// The placeholders of the body's type parameters met so far (param_outlives.rs).
     param_origs: Vec<ParamOrigin, A>,
     /// `(param, reference placeholder)`: the signature's `&'x U` implies `U: 'x`.
@@ -2387,6 +2518,9 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     /// Per local: what it stands for (identity.rs): the one table of identities, emitted in
     /// `LoweredAsync::identity`.
     identity: Vec<Identity, A>,
+    /// The linearity check's tables (linear.rs [`linear::Hooks`]): `Some` only when the check
+    /// lowers the body ([`linear::check_linear`]); every other lowering writes none.
+    lin: Option<linear::Hooks<A>>,
     /// Per `.await` being lowered, innermost last: `(operand, await)`, so the call that is the
     /// operand knows it is awaited (await_call.rs `awaited_shadow`).
     awaiting: Vec<(ExprId, ExprId), A>,
@@ -2499,6 +2633,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             call_done_scratch: None,
             call_scratch: None,
             uni: Vec::new_in(alloc),
+            inner_bound_origs: Vec::new_in(alloc),
             param_origs: Vec::new_in(alloc),
             param_implied: Vec::new_in(alloc),
             param_unsure: Vec::new_in(alloc),
@@ -2520,6 +2655,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             field_places: Vec::new_in(alloc),
             points: Vec::new_in(alloc),
             identity: Vec::new_in(alloc),
+            lin: None,
             awaiting: Vec::new_in(alloc),
             awaited: Vec::new_in(alloc),
             coarse: core::cell::Cell::new(None),
@@ -2580,6 +2716,39 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     fn coarse_step(&self, form: Form, e: ExprId) {
         if self.coarse.get().is_none() {
             self.coarse.set(Some(Refusal { form, range: range_of(self.body, e) }));
+        }
+    }
+
+    /// A drop fact row of `adt` read for a value of `count` arguments (or, for
+    /// [`DropFact::Lifetimes`], lifetimes): `Some` when answered, `None` when not read (the
+    /// caller takes the stricter reading and notes it, [`Form::DropFactUnread`]). A row of
+    /// another length is a malformed record, refused by name ([`Form::DropFactUnaligned`]).
+    fn drop_row<'f>(&self, row: Option<&'f [bool]>, count: usize, adt: ItemKey, fact: DropFact, e: ExprId) -> Result<Option<&'f [bool]>, Refusal> {
+        match row {
+            Some(r) if r.len() == count => Ok(Some(r)),
+            Some(r) => self.refuse(
+                Form::DropFactUnaligned {
+                    adt,
+                    fact,
+                    row: u32::try_from(r.len()).unwrap_or(u32::MAX),
+                    args: u32::try_from(count).unwrap_or(u32::MAX),
+                },
+                e,
+            ),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the instantiated type `ty` of ADT `adt` (structural glue, no `Drop` impl)
+    /// drops ([`Facts::inst_needs_drop`]). Not known: it drops (the stricter reading), noted
+    /// ([`Form::DropFactUnread`]).
+    fn inst_drops(&self, ty: PTy, adt: ItemKey, e: ExprId) -> bool {
+        match self.facts.inst_needs_drop(ty) {
+            Some(drops) => drops,
+            None => {
+                self.coarse_step(Form::DropFactUnread { adt, fact: DropFact::Instance }, e);
+                true
+            }
         }
     }
 
@@ -2875,66 +3044,38 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         // start in the closure's, how many, and its type.
         let mut rel: Vec<(Place, u32, u32, TyD), A> = Vec::new_in(self.alloc);
         let mut at = ci.start;
-        if matches!(self.expr(e)?, Expr::Closure { .. } | Expr::AsyncBlock { .. }) {
-            let mut fields: Vec<blaze_typeck::EnvField, A> = Vec::new_in(self.alloc);
-            for f in ck.env_fields_by::<blaze_typeck::Places>(e) {
-                fields.push(f);
-            }
-            for f in fields {
-                let (pl, lt) = self.capture_source(f, e)?;
-                let (src, st) = match f.how {
-                    blaze_typeck::CaptureKind::ByValue => (pl, lt),
-                    kind => {
-                        let (m, bk) = if kind == blaze_typeck::CaptureKind::ByRef { (Mutbl::Not, BorrowKind::Shared) } else { (Mutbl::Mut, BorrowKind::Mut) };
-                        if lt.wrap.is_some() {
-                            return self.refuse(Form::Closure, e);
-                        }
-                        let rt = TyD { ty: lt.ty, wrap: Some(m) };
-                        let t = self.temp(rt, e)?;
-                        if self.plant != Plant::NoCaptures {
-                            self.borrow(pl, lt, bk, t, e)?;
-                        }
-                        (self.place_of(t), rt)
+        // Only a closure or an async block is made here (`eval`'s two arms): its environment's
+        // fields, as the type check decided them (env_fields.rs, `Places`).
+        if !matches!(self.expr(e)?, Expr::Closure { .. } | Expr::AsyncBlock { .. }) {
+            return self.refuse(Form::Malformed, e);
+        }
+        let mut fields: Vec<blaze_typeck::EnvField, A> = Vec::new_in(self.alloc);
+        for f in ck.env_fields_by::<blaze_typeck::Places>(e) {
+            fields.push(f);
+        }
+        for f in fields {
+            let (pl, lt) = self.capture_source(f, e)?;
+            let (src, st) = match f.how {
+                blaze_typeck::CaptureKind::ByValue => (pl, lt),
+                kind => {
+                    let (m, bk) = if kind == blaze_typeck::CaptureKind::ByRef { (Mutbl::Not, BorrowKind::Shared) } else { (Mutbl::Mut, BorrowKind::Mut) };
+                    if lt.wrap.is_some() {
+                        return self.refuse(Form::Closure { why: ClosureRefused::CaptureOfLaidReference { by: m } }, e);
                     }
-                };
-                let n = self.npos_d(st, e)?;
-                if self.plant != Plant::NoCaptures {
-                    ops.push(self.operand(Val { at: At::Place(src), ty: st }, e)?);
-                    rel.push((src, at, n, st));
-                }
-                at += n;
-            }
-        } else {
-            let cap_exprs = ck.captures.column::<0>();
-            for (i, &ce) in cap_exprs.iter().enumerate() {
-                if ce != e {
-                    continue;
-                }
-                let p = ck.captures.column::<1>()[i];
-                // In an async block's body, a variable the block captures by reference is `*arg`.
-                let (pl, lt) = self.binding_place(p, e)?;
-                let (src, st) = match ck.captures.column::<2>()[i] {
-                    blaze_typeck::CaptureKind::ByValue => (pl, lt),
-                    kind => {
-                        let (m, bk) = if kind == blaze_typeck::CaptureKind::ByRef { (Mutbl::Not, BorrowKind::Shared) } else { (Mutbl::Mut, BorrowKind::Mut) };
-                        if lt.wrap.is_some() {
-                            return self.refuse(Form::Closure, e);
-                        }
-                        let rt = TyD { ty: lt.ty, wrap: Some(m) };
-                        let t = self.temp(rt, e)?;
-                        if self.plant != Plant::NoCaptures {
-                            self.borrow(pl, lt, bk, t, e)?;
-                        }
-                        (self.place_of(t), rt)
+                    let rt = TyD { ty: lt.ty, wrap: Some(m) };
+                    let t = self.temp(rt, e)?;
+                    if self.plant != Plant::NoCaptures {
+                        self.borrow(pl, lt, bk, t, e)?;
                     }
-                };
-                let n = self.npos_d(st, e)?;
-                if self.plant != Plant::NoCaptures {
-                    ops.push(self.operand(Val { at: At::Place(src), ty: st }, e)?);
-                    rel.push((src, at, n, st));
+                    (self.place_of(t), rt)
                 }
-                at += n;
+            };
+            let n = self.npos_d(st, e)?;
+            if self.plant != Plant::NoCaptures {
+                ops.push(self.operand(Val { at: At::Place(src), ty: st }, e)?);
+                rel.push((src, at, n, st));
             }
+            at += n;
         }
         // After the captures', the signature positions the owner binds (closure.rs
         // `sig_slots`): no operand fills them; the calls and the requirements relate them.
@@ -3074,7 +3215,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         } else {
             None
         };
-        let ans = pty_needs_drop(
+        // An unanswered drop fact taken as "drops" reads regions a drop may not: noted, so a
+        // finding it makes is refused by its name, never reported (`Form::DropFactUnread`).
+        let ans = pty_needs_drop_noting(
             DropWalk {
                 facts: self.facts,
                 copy_memo: &self.copy_memo,
@@ -3091,6 +3234,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 DropWalkError::UnknownAdt => Refusal { form: Form::UnknownAdt, range: range_of(self.body, e) },
                 DropWalkError::Bound => Refusal { form: Form::Bound, range: range_of(self.body, e) },
             },
+            |adt, fact| self.coarse_step(Form::DropFactUnread { adt, fact }, e),
         )?;
         if let Some(slot) = inline_slot {
             slot.set((root.0, if ans { 2 } else { 1 }));
@@ -3213,10 +3357,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         for _ in 0..af.lifetimes {
                             todo.push(Step::Pos(OriginLive::Full));
                         }
-                    } else if mode == DropMode::None
-                        || af.union
-                        || (af.needs_drop && !af.drop_impl && self.facts.inst_needs_drop(ty) == Some(false))
-                    {
+                    } else if mode == DropMode::None || af.union || (af.needs_drop && !af.drop_impl && !self.inst_drops(ty, k, e)) {
                         for &x in args.iter().rev() {
                             todo.push(Step::Ty(x, DropMode::None));
                         }
@@ -3224,33 +3365,57 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             todo.push(Step::Pos(OriginLive::NoDrop));
                         }
                     } else if af.drop_impl || af.needs_drop {
-                        let strict = self.facts.drop_strict(k);
+                        // Not read: every argument strict but a `Box`'s `#[may_dangle] T`
+                        // (the stricter reading), noted (`Form::DropFactUnread`).
+                        let strict = self.drop_row(self.facts.drop_strict(k), args.len(), k, DropFact::Strict, e)?;
+                        if strict.is_none() && !args.is_empty() {
+                            self.coarse_step(Form::DropFactUnread { adt: k, fact: DropFact::Strict }, e);
+                        }
                         for (j, &x) in args.iter().enumerate().rev() {
+                            // The row's length is the arguments' (`drop_row`).
                             let is_strict = match strict {
-                                Some(s) if s.len() == args.len() => s.get(j).copied().unwrap_or(true),
-                                _ => af.drop_impl && !(af.is_box && j == 0),
+                                Some(s) => s.get(j).copied().unwrap_or(true),
+                                None => !(af.is_box && j == 0),
                             };
                             todo.push(Step::Ty(x, if is_strict { DropMode::Strict } else { DropMode::Glue }));
                         }
-                        let drop_lts = self.facts.drop_lifetimes(k);
-                        for j in (0..af.lifetimes).rev() {
+                        let lts = usize::try_from(af.lifetimes).map_err(|_| Refusal { form: Form::Bound, range: range_of(self.body, e) })?;
+                        let drop_lts = self.drop_row(self.facts.drop_lifetimes(k), lts, k, DropFact::Lifetimes, e)?;
+                        // A `Drop` impl's lifetimes are each observed (RFC 1327) unless
+                        // `#[may_dangle]`, which the answerer does not read on lifetimes; for
+                        // structural glue an unread row is the stricter reading, noted.
+                        if drop_lts.is_none() && lts > 0 && !af.drop_impl {
+                            self.coarse_step(Form::DropFactUnread { adt: k, fact: DropFact::Lifetimes }, e);
+                        }
+                        for j in (0..lts).rev() {
                             let live_lt = match drop_lts {
-                                Some(d) if usize::try_from(af.lifetimes) == Ok(d.len()) => {
-                                    usize::try_from(j).ok().and_then(|ix| d.get(ix).copied()).unwrap_or(true)
-                                }
-                                _ => true,
+                                // The row's length is the lifetimes' (`drop_row`).
+                                Some(d) => d.get(j).copied().unwrap_or(true),
+                                None => true,
                             };
                             todo.push(Step::Pos(if live_lt { OriginLive::Full } else { OriginLive::NoDrop }));
                         }
                     } else {
-                        let drop_args = self.facts.drop_args(k);
-                        let strict = self.facts.drop_strict(k);
+                        let drop_args = self.drop_row(self.facts.drop_args(k), args.len(), k, DropFact::Args, e)?;
+                        let strict = self.drop_row(self.facts.drop_strict(k), args.len(), k, DropFact::Strict, e)?;
                         for (j, &x) in args.iter().enumerate().rev() {
+                            // Rows' lengths are the arguments' (`drop_row`). Not read: the
+                            // argument dropped, and strict (the stricter readings), noted.
                             let arg_drops = match drop_args {
-                                Some(d) if d.len() == args.len() => d.get(j).copied().unwrap_or(true),
-                                _ => true,
+                                Some(d) => d.get(j).copied().unwrap_or(true),
+                                None => {
+                                    self.coarse_step(Form::DropFactUnread { adt: k, fact: DropFact::Args }, e);
+                                    true
+                                }
                             };
-                            let arg_strict = strict.is_some_and(|s| s.len() == args.len() && s.get(j).copied().unwrap_or(false));
+                            let arg_strict = arg_drops
+                                && match strict {
+                                    Some(s) => s.get(j).copied().unwrap_or(true),
+                                    None => {
+                                        self.coarse_step(Form::DropFactUnread { adt: k, fact: DropFact::Strict }, e);
+                                        true
+                                    }
+                                };
                             let next = if !arg_drops {
                                 DropMode::None
                             } else if arg_strict {
@@ -3401,6 +3566,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         self.local_ty[i] = t;
         self.local_origs[i] = (start, n);
         let p = self.b.local(l.0);
+        if let Some(h) = self.lin.as_mut() {
+            h.place_ty(p, t.wrap.is_none().then_some(t.ty));
+        }
         self.ensure_pinfo(p, PInfo { start, len: n, exact: true, deref: 0, union_field: 0, parent: u32::MAX, local: l.0 });
     }
 
@@ -3439,6 +3607,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             mark
         };
         let p = self.b.project_in(parent, proj, mark);
+        if let Some(h) = self.lin.as_mut() {
+            h.place_ty(p, child.wrap.is_none().then_some(child.ty));
+        }
         let pi = self.info(parent);
         let union_field = if parent_ty.wrap.is_none()
             && let (Proj::Subslice { from, to, from_end: false }, PNode::Adt(k, _)) = (proj, self.node(parent_ty.ty, e)?)
@@ -3815,7 +3986,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             return false;
         }
         let is_uni_late = |x: Origin| {
-            self.uni.iter().any(|&(r, uo)| uo == x && matches!(r, Region::Late { .. }))
+            self.inner_bound_origs.scan_for(&x).is_some()
+                || self.uni.iter().any(|&(r, uo)| uo == x && matches!(r, Region::Late { .. }))
         };
         if is_uni_late(o) {
             return true;
@@ -4879,10 +5051,30 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return self.refuse(unaligned(SigSite::Count { input }), root);
             }
             let start = self.origs.len() as u32;
+            // The return value's slots an opaque output relates (each into its region below):
+            // its outlives components, never a `dyn`'s predicate slots, which hold the object's
+            // own `for<..>` regions (a rigid `dyn_bound_placeholders` entry once the body calls
+            // through it or hands it to a generic callee). Rust's hidden-type check reads the
+            // type's FREE regions; a region its binder binds is none. Before, every slot was
+            // related: `fn granted<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Iterator
+            // + 's { self.inputs.iter().filter(move |i| i.granted(on)) }` (blaze-manifest
+            // native.rs) was "a lifetime must outlive another" at the body: the captured `on`'s
+            // predicate placeholder into the opaque's region. KNOWN LOOSENESS (diagnostic only,
+            // not soundness: `dyn Tr<'r> + 'o: 'x` iff `'o: 'x`): a NAMED region in a dyn's
+            // predicate that the opaque does not capture (`use<..>`) is not reported (E0700).
+            let mut free: Vec<bool, A> = Vec::new_in(self.alloc);
+            if rpit_opaque || !rpit_laid.slots.is_empty() {
+                let walked = self.outlives_slots(t.ty, n, false, &mut free, root)?;
+                if walked != n {
+                    return self.refuse(unaligned(SigSite::Count { input }), root);
+                }
+            }
             if rpit_opaque {
                 let out_o = self.future_region(regions);
                 for k in 0..n {
-                    self.rpit_outs.push((k, out_o));
+                    if free.get(k as usize).copied() == Some(true) {
+                        self.rpit_outs.push((k, out_o));
+                    }
                 }
             }
             let mut rpit_group_origins: Vec<Origin, A> = Vec::new_in(self.alloc);
@@ -4910,7 +5102,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     && let Some(&(_, gid)) = rpit_laid.slots.iter().find(|&&(slot, _)| slot == k32)
                     && let Some(&out_o) = usize::try_from(gid).ok().and_then(|gi| rpit_group_origins.get(gi))
                 {
-                    self.rpit_outs.push((k32, out_o));
+                    // A slot under a nested opaque: related into its group's region when it
+                    // is an outlives component (`free`, above), as the whole opaque's are.
+                    if free.get(k).copied() == Some(true) {
+                        self.rpit_outs.push((k32, out_o));
+                    }
                     self.b.origin(false)
                 } else {
                     match laid.get(k) {
@@ -5858,7 +6054,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let v = self.pop(e)?;
                 let p = self.as_place(v, e)?;
                 let bind = self.b.block();
-                self.b.switch(p, &[bind, f], self.span(e));
+                let switch = self.b.switch(p, &[bind, f], self.span(e));
+                if let Some(h) = self.lin.as_mut() {
+                    h.let_branch(switch, pat);
+                }
                 self.b.start(bind);
                 self.bind_pattern(pat, Val { at: At::Place(p), ty: v.ty })?;
                 self.b.goto(t, self.span(e));
@@ -6284,6 +6483,47 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
     }
 
+    /// The tasks of block `e` (`stmts`, then `tail`): a scope of its own, its value left on
+    /// `vals` by `BlockEnd`. A block expression's (`eval`), and an inline const block's body at
+    /// the root of its own flow (const_block.rs `run_const_block`), whose expression's
+    /// adjustments are its owner's, not its body's.
+    pub(crate) fn eval_block(&mut self, e: ExprId, stmts: List, tail: Option<ExprId>) -> Result<(), Refusal> {
+        let body = self.body;
+        let target = self.is_break_target(e);
+        let dest = match tail {
+            Some(_) => self.dest_for(e)?,
+            None => None,
+        };
+        if target {
+            let exit = self.b.block();
+            self.targets.push(Target { e, head: None, exit, dest, scopes: self.scope_marks.len() as u32, temps: self.temps.len() as u32 });
+        }
+        self.tasks.push(Task::BlockEnd(e, dest, target));
+        if let Some(t) = tail {
+            // The edition of the block's own `{` (rustc `resolve_block`: the block
+            // span's edition): a macro's block is in its defining crate's edition,
+            // whatever the body's (tracing's `valueset!`, 2018, in a 2024 body).
+            let own_temps = body.expr_edition(e) >= Edition::E2024;
+            if own_temps {
+                self.tasks.push(Task::CloseTemps(t));
+            }
+            self.tasks.push(Task::TailStore(dest, t));
+            self.tasks.push(Task::Eval(t, false));
+            if own_temps {
+                self.tasks.push(Task::OpenTemps);
+            }
+        }
+        let ss = match body.stmt_lists.get(stmts.range()) {
+            Some(s) => s,
+            None => return self.refuse(Form::Malformed, e),
+        };
+        for &s in ss.iter().rev() {
+            self.tasks.push(Task::Stmt(s));
+        }
+        self.tasks.push(Task::OpenScope);
+        Ok(())
+    }
+
     fn eval(&mut self, e: ExprId, m: bool) -> Result<(), Refusal> {
         if let Some(skip) = self.place_capture_use(e)? {
             self.tasks.push(Task::Adjust(e, m, skip));
@@ -6294,7 +6534,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let body = self.body;
         match self.expr(e)? {
             Expr::Missing => return self.refuse(Form::Missing, e),
-            Expr::Lit(_) | Expr::OffsetOf { .. } | Expr::ConstBlock { .. } => self.vals.push(Val { at: At::Const, ty }),
+            Expr::Lit(_) | Expr::OffsetOf { .. } => self.vals.push(Val { at: At::Const, ty }),
+            // An anonymous constant (the Reference, "Const blocks"): its body is a flow of its
+            // own (const_block.rs `lower_const_block`), checked by the caller, and its value a
+            // constant here, as a path to a `const` item is: it names none of this flow's locals
+            // and borrows nothing of them. Taken only when the facts say each such body is
+            // checked. The witness lowering (`R::RELATES` false: which locals a future stores
+            // across a suspension) needs none of it: a const block holds no local of the owner's.
+            Expr::ConstBlock { .. } => {
+                if R::RELATES && !self.facts.const_block_bodies_checked() {
+                    return self.refuse(Form::ConstBlockBodyUnchecked, e);
+                }
+                self.vals.push(Val { at: At::Const, ty });
+            }
             Expr::Local(p) => {
                 let (pl, lt) = self.binding_place(p, e)?;
                 self.push_place(pl, lt);
@@ -6303,40 +6555,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.vals.push(Val { at: At::Const, ty });
             }
             Expr::Paren(i) => self.tasks.push(Task::Eval(i, m)),
-            Expr::Block { stmts, tail, .. } => {
-                let target = self.is_break_target(e);
-                let dest = match tail {
-                    Some(_) => self.dest_for(e)?,
-                    None => None,
-                };
-                if target {
-                    let exit = self.b.block();
-                    self.targets.push(Target { e, head: None, exit, dest, scopes: self.scope_marks.len() as u32, temps: self.temps.len() as u32 });
-                }
-                self.tasks.push(Task::BlockEnd(e, dest, target));
-                if let Some(t) = tail {
-                    // The edition of the block's own `{` (rustc `resolve_block`: the block
-                    // span's edition): a macro's block is in its defining crate's edition,
-                    // whatever the body's (tracing's `valueset!`, 2018, in a 2024 body).
-                    let own_temps = body.expr_edition(e) >= Edition::E2024;
-                    if own_temps {
-                        self.tasks.push(Task::CloseTemps(t));
-                    }
-                    self.tasks.push(Task::TailStore(dest, t));
-                    self.tasks.push(Task::Eval(t, false));
-                    if own_temps {
-                        self.tasks.push(Task::OpenTemps);
-                    }
-                }
-                let ss = match body.stmt_lists.get(stmts.range()) {
-                    Some(s) => s,
-                    None => return self.refuse(Form::Malformed, e),
-                };
-                for &s in ss.iter().rev() {
-                    self.tasks.push(Task::Stmt(s));
-                }
-                self.tasks.push(Task::OpenScope);
-            }
+            Expr::Block { stmts, tail, .. } => self.eval_block(e, stmts, tail)?,
             Expr::If { cond, then, else_ } => {
                 let dest = self.dest_for(e)?;
                 let (tb, eb, join) = (self.b.block(), self.b.block(), self.b.block());
@@ -6745,7 +6964,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Expr::Closure { is_async: true, .. } => return self.refuse(Form::AsyncClosure, e),
             Expr::Closure { .. } => {
                 if !self.facts.closure_bodies_checked() {
-                    return self.refuse(Form::Closure, e);
+                    return self.refuse(Form::Closure { why: ClosureRefused::BodiesUnchecked }, e);
                 }
                 self.closure_value(e)?;
             }
@@ -7014,7 +7233,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 | AdjustKind::UnsafeFnPointer
                 | AdjustKind::MutToConstPointer
                 | AdjustKind::Unsize => {
-                    if kind == AdjustKind::ClosureFnPointer {
+                    // A closure whose signature was laid from the very fn pointer it is coerced
+                    // to (closure.rs `sig_laid_from_fn_ptr`): its owner positions are that fn
+                    // pointer's free regions and its per-call ones its binder's, so tying them
+                    // slot by slot below (`relate_closure_fn_ptr`) erases nothing; any other
+                    // closure is held to `closure_sig_kept` first.
+                    let fn_ptr_laid = kind == AdjustKind::ClosureFnPointer && self.sig_laid_from_fn_ptr(v.ty.ty, e)?;
+                    if kind == AdjustKind::ClosureFnPointer && !fn_ptr_laid {
                         self.closure_sig_kept(v.ty.ty, e)?;
                     }
                     let op = self.operand(v, e)?;
@@ -7044,8 +7269,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                         } else if kind == AdjustKind::ClosureFnPointer && self.relate_closure_fn_ptr(p, v.ty.ty, tp, e)? {
                         } else {
+                            if fn_ptr_laid {
+                                // Laid from the fn pointer yet not tied slot by slot: the
+                                // erasure `closure_sig_kept` guards is possible again.
+                                self.closure_sig_kept(v.ty.ty, e)?;
+                            }
                             self.relate(p, tp, out, e)?;
                         }
+                    } else if fn_ptr_laid {
+                        self.closure_sig_kept(v.ty.ty, e)?;
                     }
                     if kind == AdjustKind::Unsize && !closure_sig_tied {
                         self.closure_sig_kept(v.ty.ty, e)?;
@@ -7535,11 +7767,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     /// Emits `origin: target` for every RFC 1214 outlives-component origin of `root` laid in
-    /// `self.origs[start..start + len]` (exact `npos` pre-order): for `dyn Tr + 'o`, only the
-    /// object lifetime `'o` (slot 0) must outlive `target`, NEVER the `dyn`'s higher-ranked
-    /// predicate slots `1..` (which hold rigid `dyn_bound_placeholders`; `blaze-borrow/src/relate.rs`
-    /// "`dyn Tr + 'o: 'r` iff `'o: 'r`"). When `captures_only` is true on a top-level `Closure`,
-    /// only its `len` capture slots are walked (excluding trailing owner-signature slots).
+    /// `self.origs[start..start + len]` (exact `npos` pre-order; which slots those are:
+    /// [`Lower::outlives_slots`]). When `captures_only` is true on a top-level `Closure`, only
+    /// its `len` capture slots are walked (excluding trailing owner-signature slots).
     fn emit_outlives_origins(
         &mut self,
         root: PTy,
@@ -7552,6 +7782,31 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if len == 0 {
             return Ok(());
         }
+        let mut mask: Vec<bool, A> = Vec::new_in(self.alloc);
+        self.outlives_slots(root, len, captures_only, &mut mask, e)?;
+        for (k, &component) in mask.iter().enumerate() {
+            if component {
+                let idx = (start as usize).saturating_add(k);
+                self.b.subset(self.origs[idx], target);
+            }
+        }
+        Ok(())
+    }
+
+    /// Which of the first `len` slots of a value of type `root` (exact `npos` pre-order) are its
+    /// RFC 1214 outlives components, into `out` (exactly `len` entries; `true`: a component).
+    /// For `dyn Tr + 'o` only the object lifetime `'o` (slot 0) is one, NEVER the `dyn`'s
+    /// predicate slots `1..`: they hold the object's own `for<..>` regions (rigid
+    /// `dyn_bound_placeholders`; blaze-borrow relate.rs "`dyn Tr + 'o: 'r` iff `'o: 'r`"), no
+    /// region of the value an outlives relation reaches. `captures_only` on a top-level
+    /// `Closure` or async block: only its captures' slots are walked. Returns how many slots the
+    /// walk counted (components or not, past `len` too), so a caller can require it to be the
+    /// value's whole count. The ONE home of the walk: [`Lower::emit_outlives_origins`] and the
+    /// return relation of a body whose output is an opaque type ([`Lower::signature`]).
+    fn outlives_slots(&self, root: PTy, len: u32, captures_only: bool, out: &mut Vec<bool, A>, e: ExprId) -> Result<u32, Refusal> {
+        out.clear();
+        let want = len as usize;
+        let mut walked = 0u32;
         enum Item {
             Ty(PTy),
             Emit(u32),
@@ -7559,8 +7814,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         let mut stack: Vec<Item, A> = Vec::new_in(self.alloc);
         stack.push(Item::Ty(root));
-        let mut cursor = start;
-        let end = start + len;
         let mut steps = 0u32;
         let mut top = true;
         while let Some(item) = stack.pop() {
@@ -7570,14 +7823,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             match item {
                 Item::Emit(n) => {
-                    let hi = cursor.saturating_add(n).min(end);
-                    for idx in cursor..hi {
-                        self.b.subset(self.origs[idx as usize], target);
+                    walked = walked.saturating_add(n);
+                    for _ in 0..n {
+                        if out.len() >= want {
+                            break;
+                        }
+                        out.push(true);
                     }
-                    cursor = hi;
                 }
                 Item::Skip(n) => {
-                    cursor = cursor.saturating_add(n).min(end);
+                    walked = walked.saturating_add(n);
+                    for _ in 0..n {
+                        if out.len() >= want {
+                            break;
+                        }
+                        out.push(false);
+                    }
                 }
                 Item::Ty(t) => {
                     let is_top = top;
@@ -7669,7 +7930,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
         }
-        Ok(())
+        // Slots the walk did not reach are no component (as the emitter before the split left
+        // them unrelated).
+        while out.len() < want {
+            out.push(false);
+        }
+        Ok(walked)
     }
 
     /// Whether type `t` contains a `PNode::Dynamic` anywhere inside its structural wrappers.
@@ -8629,7 +8895,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         let t = self.temp(ty, e)?;
         let tp = self.place_of(t);
-        self.b.aggregate(tp, &ops, self.span(e));
+        let made = self.b.aggregate(tp, &ops, self.span(e));
+        if let Some(h) = self.lin.as_mut() {
+            h.aggregate(made, e, fmt);
+        }
         let d = self.info(tp);
         // A tuple's element goes into its own field: related as an assignment to
         // that field is (the type of `(a, b)` is `(A, B)`: nothing relates `A`'s lifetimes to
@@ -11723,7 +11992,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         let join = self.b.block();
         let unreachable = self.b.block();
-        self.b.switch(p, &binds, self.span(e));
+        let switch = self.b.switch(p, &binds, self.span(e));
+        if let Some(h) = self.lin.as_mut() {
+            h.match_arms(switch, e);
+        }
         let val = Val { at: At::Place(p), ty: v.ty };
         // Exec order per arm: start, scope, bindings, guard, body, arm end; then the join.
         let push = match dest {
@@ -12933,7 +13205,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                 }
                 let (bind, eb) = (self.b.block(), self.b.block());
-                self.b.switch(p, &[bind, eb], self.span(x));
+                let switch = self.b.switch(p, &[bind, eb], self.span(x));
+                if let Some(h) = self.lin.as_mut() {
+                    h.let_branch(switch, pat);
+                }
                 self.b.start(eb);
                 // Exec: the else block (it diverges), then the bindings in `bind`.
                 self.tasks.push(Task::BindPat(pat, Val { at: At::Place(p), ty: v.ty }));

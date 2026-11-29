@@ -7,8 +7,8 @@
 //! the look is all scene data.
 use super::pick::tokens;
 use super::*;
-use harness_proto::event::{ContextCall, ContextPart, ContextUse};
-use std::fmt::Write as _;
+use super::wire::{ContextCall, ContextPart, ContextUse};
+use core::fmt::Write as _;
 
 /// The scene's ink slots for the parts of the whole, in order (hn.ChatContextInk); a part past the last takes the first
 /// again.
@@ -26,7 +26,7 @@ pub(super) fn fill_context_pop(
     let on = |m: View<'_>| {
         let (m, p) = (m.id(), pop.id());
         let hovered = w.entity_named(APP).target(Hovered::id(), 0);
-        hovered.is_some_and(|h| std::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == m || *n.id() == p))
+        hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == m || *n.id() == p))
             // Open, it stays open while the pointer crosses the gap from the ring onto its window.
             || pop.part("plate").is_some_and(|plate| view::bridged(w.entity_from_id(m), plate.entity()))
     };
@@ -82,7 +82,7 @@ fn lines(plate: View<'_>, c: &ContextUse, agent: &str, open: bool, pointer: (f32
                 let under = under_pointer(chart, &slices, pointer);
                 // In its middle: how full the window is, or the part under the pointer and its share.
                 let (big, small) = match under.and_then(|i| slices.get(i)) {
-                    Some(s) => (share(s.part.tokens, c.window), s.part.name.clone()),
+                    Some(s) => (share(s.part.tokens, c.window), s.part.name.as_str().to_owned()),
                     None => (share(c.used, c.window), "used".to_owned()),
                 };
                 if let Some(mid) = chart.part("mid") {
@@ -161,7 +161,7 @@ fn under_pointer(chart: View<'_>, slices: &[Slice<'_>], (x, y): (f32, f32)) -> O
     if !(30.0..=50.0).contains(&r) {
         return None;
     }
-    let turn = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+    let turn = dx.atan2(-dy).rem_euclid(core::f64::consts::TAU) / core::f64::consts::TAU;
     slices.iter().position(|s| (s.from..s.to).contains(&turn))
 }
 
@@ -189,7 +189,7 @@ fn ring_path(a: f64, b: f64) -> String {
         return format!("{} {}", ring_path(0.0, 0.5), ring_path(0.5, 1.0));
     }
     let p = |t: f64, r: f64| {
-        let th = t * std::f64::consts::TAU;
+        let th = t * core::f64::consts::TAU;
         (50.0 + r * th.sin(), 50.0 - r * th.cos())
     };
     let large = u8::from(b - a > 0.5);

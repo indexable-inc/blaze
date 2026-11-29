@@ -6,9 +6,8 @@
 //! The generator draws a plan of plain numbers first and builds it after, so one plan builds
 //! the same function into either sink.
 
-use std::alloc::Global;
-
 use blaze_format::{Aligned, SpanRef};
+use blaze_own::testing::TestHeap;
 use blaze_ids::ContentId;
 use blaze_sim::{Config, Tape};
 
@@ -23,7 +22,7 @@ use crate::{
         ParamFactsRec, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind, Value,
     },
     op::Op,
-    parse, persist, print,
+    parse_in, persist, print,
     ty::{Scalar, Ty},
     verify::{self, verify},
 };
@@ -116,7 +115,7 @@ struct Tables {
 
 /// Builds a plan into a sink.
 struct Gen<S: Sink> {
-    b: Builder<Global, S>,
+    b: Builder<TestHeap, S>,
     pool: Vec<(Value, Ty)>,
     /// How many of `pool` are the entry block's, which dominate every block.
     entry: usize,
@@ -128,7 +127,7 @@ struct Gen<S: Sink> {
 
 impl<S: Sink> Gen<S> {
     fn new(plan: &Plan) -> Gen<S> {
-        let mut b = Builder::<Global, S>::new_in(plan.ptr_bits, Global);
+        let mut b = Builder::<TestHeap, S>::new_in(plan.ptr_bits, TestHeap);
         let params: Vec<Param> = plan.params.iter().map(|&w| param(pick(&TYS, w), w)).collect();
         let rets: Vec<Ty> = plan.rets.iter().map(|&w| pick(&TYS, w)).collect();
         let ret_params: Vec<Param> = rets.iter().map(|&ty| Param::of(ty)).collect();
@@ -590,7 +589,7 @@ fn param(ty: Ty, word: u32) -> Param {
     param
 }
 
-fn build<S: Sink>(plan: &Plan) -> Builder<Global, S> {
+fn build<S: Sink>(plan: &Plan) -> Builder<TestHeap, S> {
     let mut made = Gen::<S>::new(plan);
     for i in 0..plan.blocks.len() {
         made.block(plan, i);
@@ -598,7 +597,7 @@ fn build<S: Sink>(plan: &Plan) -> Builder<Global, S> {
     made.b
 }
 
-fn generated(plan: &Plan) -> Func<Global> {
+fn generated(plan: &Plan) -> Func<TestHeap> {
     match build::<Full>(plan).finish_checked() {
         Ok(func) => func,
         Err(error) => panic!("the generator made LIR the builder refuses: {error}"),
@@ -624,7 +623,7 @@ fn the_text_form_reads_back_as_the_function() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let func = generated(&plan(tape));
         let text = print(func.view());
-        let parsed = match parse(&text) {
+        let parsed = match parse_in(&text, TestHeap) {
             Ok(parsed) => parsed,
             Err(error) => panic!("{error}\n{text}"),
         };
@@ -665,7 +664,7 @@ fn corrupted_bytes_are_refused_without_a_panic() {
             && verify(view).is_ok()
         {
             let text = print(view);
-            assert_eq!(parse(&text).map(|it| print(it.view())).as_deref(), Ok(text.as_str()));
+            assert_eq!(parse_in(&text, TestHeap).map(|it| print(it.view())).as_deref(), Ok(text.as_str()));
         }
     });
 }
@@ -695,8 +694,8 @@ fn corrupted_columns_case(tape: &Tape) {
 }
 
 /// The function of the text form's example, built by hand.
-fn example() -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn example() -> Func<TestHeap> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     b.set_attrs(FnAttrs(FnAttrs::NOUNWIND));
@@ -739,12 +738,12 @@ block2 normal:
 fn the_example_prints_as_written_and_parses_as_built() {
     let built = example();
     assert_eq!(print(built.view()), EXAMPLE);
-    let parsed = parse(EXAMPLE).expect("the example parses");
+    let parsed = parse_in(EXAMPLE, TestHeap).expect("the example parses");
     assert_eq!(parsed.view(), built.view());
 }
 
 /// The rule `verify` refuses `func` by.
-fn refused(func: &Func<Global>) -> &'static str {
+fn refused(func: &Func<TestHeap>) -> &'static str {
     match verify(func.view()) {
         Ok(_) => panic!("LIR that breaks a rule verified:\n{}", print(func.view())),
         Err(error) => error.rule,
@@ -753,7 +752,7 @@ fn refused(func: &Func<Global>) -> &'static str {
 
 #[test]
 fn a_use_its_value_does_not_dominate_is_refused() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     let [entry, left, right, join] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
@@ -779,7 +778,7 @@ fn each_broken_rule_is_refused() {
     let base = example();
     verify(base.view()).expect("the control verifies");
     // The last instruction of an operation.
-    let at = |func: &Func<Global>, op: Op| func.ops.iter().rposition(|&it| it == op as u8).expect("the operation");
+    let at = |func: &Func<TestHeap>, op: Op| func.ops.iter().rposition(|&it| it == op as u8).expect("the operation");
 
     let mut func = base.clone();
     let br = at(&func, Op::Br);
@@ -837,7 +836,7 @@ fn each_broken_rule_is_refused() {
 
 #[test]
 fn a_jump_to_a_landing_block_is_refused() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     b.set_signature(sig);
     let (entry, landing) = (b.create_block(BlockKind::Normal), b.create_block(BlockKind::Cleanup));
@@ -857,7 +856,7 @@ fn a_jump_to_a_landing_block_is_refused() {
 
 #[test]
 fn atomics_refuse_orderings_their_operation_cannot_have() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -873,7 +872,7 @@ fn atomics_refuse_orderings_their_operation_cannot_have() {
 
 #[test]
 fn the_builder_names_its_misuse() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -883,7 +882,7 @@ fn the_builder_names_its_misuse() {
     b.ret(&[]);
     assert_eq!(b.finish().map(|_| ()), Err(BuildError::LateParam { block: Block(0) }));
 
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     b.set_signature(sig);
     let (entry, never) = (b.create_block(BlockKind::Normal), b.create_block(BlockKind::Normal));
@@ -894,7 +893,7 @@ fn the_builder_names_its_misuse() {
 
 #[test]
 fn constants_take_the_narrowest_form() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -921,7 +920,7 @@ fn constants_take_the_narrowest_form() {
 /// after it print `!m0` (`align 2`) and the test fails.
 #[test]
 fn the_access_cap_lowers_later_accesses_only() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);

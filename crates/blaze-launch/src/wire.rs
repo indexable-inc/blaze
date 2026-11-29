@@ -1,11 +1,11 @@
 //! The patch protocol: what the launcher and the daemon say to each other over the launcher's
 //! Unix socket (docs/v2/plan/design/launcher.md, section 2; rule `no-mcp`).
 //!
-//! One versioned schema ([`SCHEMA`]) in CBOR's core deterministic encoding, framed as
-//! blaze-protocol frames its own: a four-byte big-endian length, then one item, the message
-//! `{id, body, schema}`. A body is a map of the variant's name to its fields, a struct a map
-//! keyed by its field names (blaze-protocol's shapes for serde), so the daemon may read these
-//! with a derive and a person with any CBOR tool. One value has one encoding: the keys of a
+//! One versioned schema ([`SCHEMA`]) in CBOR's core deterministic encoding (blaze-cbor's,
+//! whose `check` the tests hold every message to), framed by a four-byte big-endian length,
+//! then one item, the message `{id, body, schema}`. A body is a map of the variant's name to
+//! its fields, a struct a map keyed by its field names, so a person may read these with any
+//! CBOR tool. One value has one encoding: the keys of a
 //! map come in the order of their encodings, which this module writes by hand and reads by
 //! expecting exactly that order. Anything else is refused, naming the first offence and its
 //! offset: a schema that is not this one, an unknown variant or key, an integer not in its
@@ -28,12 +28,11 @@ mod personality;
 pub mod run;
 mod thread_locals;
 
-use alloc::vec::Vec;
-use core::alloc::Allocator;
 use core::fmt;
 
 use cbor::{Reader, Writer};
 
+use crate::sink::Bytes;
 use crate::{CodeId, Slot, Thread, Tier, Txn};
 
 /// The version of the schema of every body. A reader of another refuses the message by name
@@ -41,7 +40,7 @@ use crate::{CodeId, Slot, Thread, Tier, Txn};
 /// program (launcher.md, section 4).
 pub const SCHEMA: u32 = 3;
 
-/// The longest item a frame carries, as blaze-protocol's.
+/// The longest item a frame carries: 16 MiB.
 pub const LONGEST_FRAME: u32 = 16 << 20;
 
 /// How deep a body's items nest at most: a list of structs inside a variant inside a message.
@@ -161,7 +160,7 @@ pub struct StaticDef<'a> {
 /// What a list of a message holds: an item written and read as one CBOR item, which may
 /// borrow from the frame it is read out of.
 pub trait Listed<'a>: Copy + PartialEq + fmt::Debug {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>);
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>);
     fn read(from: &mut Reader<'a>) -> Result<Self, WireError>;
 }
 
@@ -204,7 +203,7 @@ impl<'a, T: Listed<'a>> List<'a, T> {
         }
     }
 
-    pub(crate) fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    pub(crate) fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.array(self.len());
         for item in self.iter() {
             item.write(to);
@@ -257,7 +256,7 @@ impl<'a, T: Listed<'a>> Iterator for ListIter<'a, T> {
 }
 
 impl Listed<'_> for Slot {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.uint(u64::from(self.0));
     }
 
@@ -267,7 +266,7 @@ impl Listed<'_> for Slot {
 }
 
 impl Listed<'_> for u32 {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.uint(u64::from(*self));
     }
 
@@ -277,7 +276,7 @@ impl Listed<'_> for u32 {
 }
 
 impl<'a> Listed<'a> for StaticDef<'a> {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.map(3);
         to.text("refs");
         self.refs.write(to);
@@ -300,7 +299,7 @@ impl<'a> Listed<'a> for StaticDef<'a> {
 }
 
 impl<'a> Listed<'a> for Bind<'a> {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.map(7);
         to.text("len");
         to.uint(self.len);
@@ -422,7 +421,7 @@ pub enum Tell<'a> {
 impl<'a> Ask<'a> {
     /// Writes the message as one frame onto the end of `out`. A message too long for a frame
     /// leaves `out` as it was.
-    pub fn encode<A: Allocator>(&self, id: u64, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+    pub fn encode<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
         frame(id, out, |to| match *self {
             Ask::Hello { program, pid, arch, os, page, holds, running } => {
                 // The keys in the order of their encodings: by length, then by bytes.
@@ -611,7 +610,7 @@ impl<'a> Ask<'a> {
 impl<'a> Tell<'a> {
     /// Writes the message as one frame onto the end of `out`. A message too long for a frame
     /// leaves `out` as it was.
-    pub fn encode<A: Allocator>(&self, id: u64, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+    pub fn encode<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
         frame(id, out, |to| match *self {
             Tell::Welcome { slots } => {
                 variant(to, "Welcome", 1);
@@ -784,10 +783,10 @@ pub fn split(bytes: &[u8]) -> Result<Option<(&[u8], usize)>, WireError> {
 
 /// One frame onto the end of `out`: the length, then `{id, body, schema}` with `body` writing
 /// the body.
-fn frame<A: Allocator>(
+fn frame<O: Bytes>(
     id: u64,
-    out: &mut Vec<u8, A>,
-    body: impl FnOnce(&mut Writer<'_, A>),
+    out: &mut O,
+    body: impl FnOnce(&mut Writer<'_, O>),
 ) -> Result<(), WireError> {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
@@ -809,7 +808,7 @@ fn frame<A: Allocator>(
 }
 
 /// A body's head: the map of one variant, its name, and the map of its `fields` fields.
-fn variant<A: Allocator>(to: &mut Writer<'_, A>, name: &str, fields: usize) {
+fn variant<O: Bytes>(to: &mut Writer<'_, O>, name: &str, fields: usize) {
     to.map(1);
     to.text(name);
     to.map(fields);

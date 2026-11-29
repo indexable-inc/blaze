@@ -337,7 +337,7 @@ fn build_records() -> (&'static Names<'static>, &'static Records<'static>) {
         crate_names: AVec::new_in(g),
     };
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, g).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name)), bump));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name)), bump));
         kept.items.push(aligned(&items_record::encode(c, g).unwrap_or_else(|e| panic!("items record of `{}`: {e:?}", c.name)), bump));
         let mut files = AVec::new_in(g);
         for f in c.files.iter() {

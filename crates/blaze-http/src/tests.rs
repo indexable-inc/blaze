@@ -1,37 +1,79 @@
 //! The core driven by hand: scripted bytes in, a clock the test sets, and what it asks and
-//! tells checked. No socket, runtime or real clock.
+//! tells checked. No socket, runtime or real clock. Everything is in the tests' heap
+//! (`blaze_own::testing::heap()`); std is named only for the in-memory rustls server and its
+//! certificate (rcgen's and rustls's own types).
 
-use std::{
-    io::{Read as _, Write as _},
-    sync::Arc,
-    time::Duration,
-};
+use core::{fmt, time::Duration};
+use std::io::{Read as _, Write as _};
+
+use blaze_own::{SharedAlloc, String, Vec, format_in, testing::heap};
 
 use crate::{
-    Client, Completion, Config, ConnId, Error, Event, IDLE_FOR, Io, Kind, Proxies, Proxy,
-    ProxyKind, Request, RequestId, Step, client::redirect_to, proxy::Credentials,
+    Client, Completion, Config, ConfigOpts, ConnId, Error, Event, IDLE_FOR, Io, IoWhy, Kind,
+    Method, Proxies, Proxy, ProxyKind, Request, RequestId, Step, Tls, Var, client::redirect_to,
+    proxy::Credentials,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The tests' allocator.
+type A = SharedAlloc<'static>;
+
+fn alloc() -> A {
+    heap().shared()
+}
+
+fn s(text: &str) -> String<A> {
+    String::from_str_in(text, alloc())
+}
+
+/// `it` as its `Display` says it.
+fn said(it: &impl fmt::Display) -> String<A> {
+    format_in!(alloc(), "{it}")
+}
+
+/// Bytes that are ASCII, as text.
+fn text(bytes: &[u8]) -> &str {
+    core::str::from_utf8(bytes).unwrap()
+}
+
+fn config(tls: Tls) -> Config<'static> {
+    Config::new(ConfigOpts { tls, user_agent: "blaze-test", timeout: TIMEOUT, alloc: alloc() })
+}
+
+fn no_roots() -> Tls {
+    crate::roots::with_roots(rustls::RootCertStore::empty()).unwrap()
+}
+
 /// A client for plain HTTP: its TLS has no roots, and no test of it reaches TLS.
-fn client() -> Client {
-    let tls = crate::roots::with_roots(rustls::RootCertStore::empty()).unwrap();
-    Client::new(Config::new(tls, "blaze-test", TIMEOUT))
+fn client() -> Client<'static> {
+    Client::new(config(no_roots()))
 }
 
-fn ios(client: &mut Client) -> Vec<Io> {
-    std::iter::from_fn(|| client.next_io()).collect()
+fn get(url: &str) -> Request<'static> {
+    Request::get(url, alloc())
 }
 
-fn events(client: &mut Client) -> Vec<Event> {
-    std::iter::from_fn(|| client.next_event()).collect()
+fn ios(client: &mut Client<'static>) -> Vec<Io<'static>, A> {
+    let mut out = Vec::new_in(alloc());
+    while let Some(io) = client.next_io() {
+        out.push(io);
+    }
+    out
+}
+
+fn events(client: &mut Client<'static>) -> Vec<Event<'static>, A> {
+    let mut out = Vec::new_in(alloc());
+    while let Some(event) = client.next_event() {
+        out.push(event);
+    }
+    out
 }
 
 /// Every send the client asks of `conn` until it asks none, each completed: their bytes. The
 /// other IO it asks meanwhile is dropped.
-fn sent(client: &mut Client, conn: ConnId) -> Vec<u8> {
-    let mut written = Vec::new();
+fn sent(client: &mut Client<'static>, conn: ConnId) -> Vec<u8, A> {
+    let mut written = Vec::new_in(alloc());
     for _ in 0..16 {
         let mut any = false;
         for io in ios(client) {
@@ -51,7 +93,7 @@ fn sent(client: &mut Client, conn: ConnId) -> Vec<u8> {
 
 /// Starts `request` as `id` on a new plain connection, connected and its request sent: the
 /// connection, and the request as written.
-fn open(client: &mut Client, id: u64, request: Request) -> (ConnId, Vec<u8>) {
+fn open(client: &mut Client<'static>, id: u64, request: Request<'static>) -> (ConnId, Vec<u8, A>) {
     client.request(RequestId(id), request).unwrap();
     let Some(Io::Connect { conn, .. }) = client.next_io() else { panic!("no connect asked") };
     client.complete(Completion::Connected { conn });
@@ -59,14 +101,14 @@ fn open(client: &mut Client, id: u64, request: Request) -> (ConnId, Vec<u8>) {
     (conn, written)
 }
 
-fn received(client: &mut Client, conn: ConnId, bytes: &[u8]) {
-    client.complete(Completion::Received { conn, bytes: bytes.to_vec() });
+fn received(client: &mut Client<'static>, conn: ConnId, bytes: &[u8]) {
+    client.received(conn, bytes);
 }
 
 /// `events` as status, body and whether they ended in `Done`, for a request that did not fail.
-fn answer(events: &[Event]) -> (u16, Vec<u8>, bool) {
+fn answer(events: &[Event<'static>]) -> (u16, Vec<u8, A>, bool) {
     let mut status = 0;
-    let mut body = Vec::new();
+    let mut body = Vec::new_in(alloc());
     let mut done = false;
     for event in events {
         match event {
@@ -79,11 +121,23 @@ fn answer(events: &[Event]) -> (u16, Vec<u8>, bool) {
     (status, body, done)
 }
 
-fn failed(events: &[Event]) -> &Error {
+/// `events` answered `status` with `body`, whole.
+fn assert_answer(events: &[Event<'static>], status: u16, body: &[u8]) {
+    let (got_status, got_body, done) = answer(events);
+    assert_eq!(got_status, status, "{events:?}");
+    assert_eq!(got_body.as_slice(), body, "{events:?}");
+    assert!(done, "{events:?}");
+}
+
+fn failed<'e>(events: &'e [Event<'static>]) -> &'e Error<'static> {
     match events.last() {
         Some(Event::Failed { error, .. }) => error,
         other => panic!("not a failure: {other:?}"),
     }
+}
+
+fn any_connect(asked: &[Io<'static>]) -> bool {
+    asked.iter().any(|it| matches!(it, Io::Connect { .. }))
 }
 
 /// A chunked body, with an extension and a trailer, reads whole however its bytes are cut on
@@ -94,31 +148,22 @@ fn a_chunked_body_is_read_whole_however_it_is_cut() {
         4;ext=1\r\nWiki\r\n6\r\npedia \r\nE\r\nin \r\n\r\nchunks.\r\n0\r\nTrailer: x\r\n\r\n";
     for cut in 1..=answer_bytes.len() {
         let mut client = client();
-        let (conn, _) = open(&mut client, 1, Request::get("http://example.test/a"));
+        let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
         for piece in answer_bytes.chunks(cut) {
             received(&mut client, conn, piece);
         }
-        let got = answer(&events(&mut client));
-        assert_eq!(
-            got,
-            (200, b"Wikipedia in \r\n\r\nchunks.".to_vec(), true),
-            "cut every {cut} bytes"
-        );
+        let (status, body, done) = answer(&events(&mut client));
+        assert_eq!((status, body.as_slice(), done), (200, &b"Wikipedia in \r\n\r\nchunks."[..], true), "cut every {cut} bytes");
     }
 
     let mut client = client();
-    let (conn, _) = open(&mut client, 1, Request::get("http://example.test/a"));
-    received(
-        &mut client,
-        conn,
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n",
-    );
+    let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
+    received(&mut client, conn, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n");
     let got = events(&mut client);
     let error = failed(&got);
-    let Kind::Io { step: Step::Body, host, port: 80, why } = &error.kind else {
-        panic!("{error:?}")
-    };
+    let Kind::Io { step: Step::Body, host, port: 80, why } = &error.kind else { panic!("{error:?}") };
     assert_eq!(host, "example.test");
+    let why = said(why);
     assert!(why.contains("no hex"), "{why}");
     assert!(ios(&mut client).contains(&Io::Close { conn }));
 }
@@ -129,33 +174,31 @@ fn a_chunked_body_is_read_whole_however_it_is_cut() {
 #[test]
 fn a_kept_alive_connection_is_reused_until_it_idles_out() {
     let mut client = client();
-    let (conn, written) = open(&mut client, 1, Request::get("http://example.test/a?x=1"));
+    let (conn, written) = open(&mut client, 1, get("http://example.test/a?x=1"));
     assert_eq!(
-        String::from_utf8(written).unwrap(),
+        text(&written),
         "GET /a?x=1 HTTP/1.1\r\nHost: example.test\r\nuser-agent: blaze-test\r\naccept-encoding: gzip\r\n\r\n"
     );
     received(&mut client, conn, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-    assert_eq!(answer(&events(&mut client)), (200, b"ok".to_vec(), true));
+    assert_answer(&events(&mut client), 200, b"ok");
     ios(&mut client);
 
     let at = Duration::from_secs(1);
     client.advance_clock(at);
-    client.request(RequestId(2), Request::get("http://example.test/b")).unwrap();
+    client.request(RequestId(2), get("http://example.test/b")).unwrap();
     let asked = ios(&mut client);
-    assert!(!asked.iter().any(|it| matches!(it, Io::Connect { .. })), "{asked:?}");
+    assert!(!any_connect(&asked), "{asked:?}");
     let Some(Io::Send { conn: on, bytes }) = asked.first() else { panic!("{asked:?}") };
     assert_eq!(*on, conn);
     assert!(bytes.starts_with(b"GET /b HTTP/1.1\r\n"));
     client.complete(Completion::Sent { conn });
     received(&mut client, conn, b"HTTP/1.1 204 No Content\r\n\r\n");
-    assert_eq!(answer(&events(&mut client)), (204, Vec::new(), true));
+    assert_answer(&events(&mut client), 204, b"");
 
-    client.request(RequestId(3), Request::get("http://other.test:8080/")).unwrap();
+    client.request(RequestId(3), get("http://other.test:8080/")).unwrap();
     let asked = ios(&mut client);
     assert!(
-        asked
-            .iter()
-            .any(|it| matches!(it, Io::Connect { host, port: 8080, .. } if host == "other.test")),
+        asked.iter().any(|it| matches!(it, Io::Connect { host, port: 8080, .. } if host == "other.test")),
         "{asked:?}"
     );
     client.cancel(RequestId(3));
@@ -169,34 +212,86 @@ fn a_kept_alive_connection_is_reused_until_it_idles_out() {
     assert_eq!(client.next_deadline(), None);
 }
 
-/// A pooled connection the server closed as it was taken (no byte of the answer came) gets
-/// the request asked once more, on a new connection; `Connection: close` keeps a connection
-/// out of the pool.
-#[test]
-fn a_request_its_pooled_connection_closed_under_is_asked_again() {
+/// A client with one request answered on `first`, kept, and `request` sent on it (taken from
+/// the pool), its bytes as written.
+fn on_a_pooled_connection(request: Request<'static>) -> (Client<'static>, ConnId, Vec<u8, A>) {
     let mut client = client();
-    let (first, _) = open(&mut client, 1, Request::get("http://example.test/a"));
+    let (first, _) = open(&mut client, 1, get("http://example.test/a"));
     received(&mut client, first, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     events(&mut client);
-    client.request(RequestId(2), Request::get("http://example.test/b")).unwrap();
-    sent(&mut client, first);
+    client.request(RequestId(2), request).unwrap();
+    let written = sent(&mut client, first);
+    (client, first, written)
+}
+
+/// A pooled connection the server closed as it was taken (no byte of the answer came) gets
+/// the request asked once more, on a new connection, and counted; `Connection: close` keeps a
+/// connection out of the pool.
+#[test]
+fn a_request_its_pooled_connection_closed_under_is_asked_again() {
+    let (mut client, first, written) = on_a_pooled_connection(get("http://example.test/b"));
+    assert!(written.starts_with(b"GET /b HTTP/1.1\r\n"));
+    assert_eq!(client.retries().idempotent, 0);
     received(&mut client, first, b"");
     let asked = ios(&mut client);
     assert!(asked.contains(&Io::Close { conn: first }), "{asked:?}");
-    let Some(Io::Connect { conn: second, .. }) =
-        asked.iter().find(|it| matches!(it, Io::Connect { .. })).cloned()
-    else {
+    let Some(Io::Connect { conn: second, .. }) = asked.iter().find(|it| matches!(it, Io::Connect { .. })).cloned() else {
         panic!("{asked:?}")
     };
+    assert_eq!(client.retries().idempotent, 1);
     client.complete(Completion::Connected { conn: second });
     assert!(sent(&mut client, second).starts_with(b"GET /b HTTP/1.1\r\n"));
-    received(
-        &mut client,
-        second,
-        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nk",
-    );
-    assert_eq!(answer(&events(&mut client)), (200, b"k".to_vec(), true));
+    received(&mut client, second, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nk");
+    assert_answer(&events(&mut client), 200, b"k");
     assert!(ios(&mut client).contains(&Io::Close { conn: second }));
+    assert_eq!(client.retries().idempotent, 1);
+}
+
+/// The one retry is once: a GET whose new connection closes too, before any answer, fails
+/// there, counted once.
+#[test]
+fn a_get_is_retried_once_and_counted() {
+    let (mut client, first, _) = on_a_pooled_connection(get("http://example.test/b"));
+    received(&mut client, first, b"");
+    let asked = ios(&mut client);
+    let Some(Io::Connect { conn: second, .. }) = asked.iter().find(|it| matches!(it, Io::Connect { .. })).cloned() else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(client.retries().idempotent, 1);
+    client.complete(Completion::Connected { conn: second });
+    sent(&mut client, second);
+    received(&mut client, second, b"");
+    let got = events(&mut client);
+    let error = failed(&got);
+    assert!(
+        matches!(&error.kind, Kind::Io { step: Step::Head, why: IoWhy::ClosedBeforeAnswer, .. }),
+        "{error:?}"
+    );
+    let asked = ios(&mut client);
+    assert!(asked.contains(&Io::Close { conn: second }) && !any_connect(&asked), "{asked:?}");
+    assert_eq!(client.retries().idempotent, 1);
+}
+
+/// A POST is never sent twice: its pooled connection closing under it before any answer fails
+/// it, with no new connection, and nothing is counted.
+#[test]
+fn a_post_its_pooled_connection_closed_under_is_not_asked_again() {
+    let mut body = Vec::new_in(alloc());
+    body.extend_from_slice(b"x");
+    let post = Request { method: Method::Post, body, ..get("http://example.test/b") };
+    let (mut client, first, written) = on_a_pooled_connection(post);
+    assert!(written.starts_with(b"POST /b HTTP/1.1\r\n"), "{}", text(&written));
+    received(&mut client, first, b"");
+    let asked = ios(&mut client);
+    assert!(asked.contains(&Io::Close { conn: first }) && !any_connect(&asked), "{asked:?}");
+    let got = events(&mut client);
+    let error = failed(&got);
+    assert!(
+        matches!(&error.kind, Kind::Io { step: Step::Head, why: IoWhy::ClosedBeforeAnswer, .. }),
+        "{error:?}"
+    );
+    assert!(error.kind.transient(), "a closed connection is worth asking again, by the asker");
+    assert_eq!(client.retries().idempotent, 0);
 }
 
 /// A redirect is followed to its new origin, the address that answered is told with the head,
@@ -204,13 +299,11 @@ fn a_request_its_pooled_connection_closed_under_is_asked_again() {
 #[test]
 fn a_redirect_is_followed_and_its_connection_kept() {
     let mut client = client();
-    let (one, _) = open(&mut client, 1, Request::get("http://one.test/a"));
+    let (one, _) = open(&mut client, 1, get("http://one.test/a"));
     received(&mut client, one, b"HTTP/1.1 302 Found\r\nLocation: http://two.test/b?sig=1\r\nContent-Length: 5\r\n\r\nmoved");
-    assert_eq!(events(&mut client), []);
+    assert!(events(&mut client).is_empty());
     let asked = ios(&mut client);
-    let Some(Io::Connect { conn: two, host, port: 80 }) =
-        asked.iter().find(|it| matches!(it, Io::Connect { .. })).cloned()
-    else {
+    let Some(Io::Connect { conn: two, host, port: 80 }) = asked.iter().find(|it| matches!(it, Io::Connect { .. })).cloned() else {
         panic!("{asked:?}")
     };
     assert_eq!(host, "two.test");
@@ -220,32 +313,24 @@ fn a_redirect_is_followed_and_its_connection_kept() {
     let got = events(&mut client);
     let Some(Event::Head { url, .. }) = got.first() else { panic!("{got:?}") };
     assert_eq!(url, "http://two.test/b?sig=1");
-    assert_eq!(answer(&got), (200, b"done".to_vec(), true));
+    assert_answer(&got, 200, b"done");
 
-    client.request(RequestId(2), Request::get("http://one.test/c")).unwrap();
+    client.request(RequestId(2), get("http://one.test/c")).unwrap();
     let asked = ios(&mut client);
-    assert!(
-        asked.iter().any(|it| matches!(it, Io::Send { conn, .. } if *conn == one)),
-        "{asked:?}"
-    );
-    assert!(!asked.iter().any(|it| matches!(it, Io::Connect { .. })), "{asked:?}");
+    assert!(asked.iter().any(|it| matches!(it, Io::Send { conn, .. } if *conn == one)), "{asked:?}");
+    assert!(!any_connect(&asked), "{asked:?}");
 }
 
 /// More redirects than the client follows fail the request, naming how many.
 #[test]
 fn a_request_past_its_redirects_fails() {
-    let tls = crate::roots::with_roots(rustls::RootCertStore::empty()).unwrap();
-    let mut client =
-        Client::new(Config { redirects: 1, ..Config::new(tls, "blaze-test", TIMEOUT) });
-    let (one, _) = open(&mut client, 1, Request::get("http://one.test/a"));
+    let mut client = Client::new(Config { redirects: 1, ..config(no_roots()) });
+    let (one, _) = open(&mut client, 1, get("http://one.test/a"));
     received(&mut client, one, b"HTTP/1.1 301 Moved\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n");
     sent(&mut client, one);
     received(&mut client, one, b"HTTP/1.1 301 Moved\r\nLocation: /c\r\nContent-Length: 0\r\n\r\n");
     let got = events(&mut client);
-    assert_eq!(
-        *failed(&got),
-        Error { url: "http://one.test/b".to_owned(), kind: Kind::Redirects { most: 1 } }
-    );
+    assert_eq!(*failed(&got), Error { url: s("http://one.test/b"), kind: Kind::Redirects { most: 1 } });
 }
 
 /// With HTTPS only a redirect may move within HTTPS but never off it, to an absolute or a
@@ -254,25 +339,22 @@ fn a_request_past_its_redirects_fails() {
 fn an_https_only_redirect_to_plain_http_is_refused() {
     let from = blaze_url::Url::parse("https://github.com/o/r/releases/download/v1/a.tar.gz").unwrap();
     let to = |location: &str, https_only: bool| {
-        redirect_to(&from, location, https_only).map(|it| it.as_str().to_owned())
+        redirect_to(&from, location, https_only, alloc()).map(|it| s(it.as_str()))
     };
     // A relative path is not followed; a user part is refused like any address naming one.
     assert!(matches!(to("b", true), Err(Kind::Url(_))));
     assert!(matches!(to("https://u:p@objects.example/a", true), Err(Kind::Url(_))));
-    assert_eq!(to("//objects.example/a", true), Ok("https://objects.example/a".to_owned()));
-    assert_eq!(
-        to("https://objects.example/a?sig=1", true),
-        Ok("https://objects.example/a?sig=1".to_owned())
-    );
-    assert_eq!(to("/b", true), Ok("https://github.com/b".to_owned()));
+    assert_eq!(to("//objects.example/a", true), Ok(s("https://objects.example/a")));
+    assert_eq!(to("https://objects.example/a?sig=1", true), Ok(s("https://objects.example/a?sig=1")));
+    assert_eq!(to("/b", true), Ok(s("https://github.com/b")));
     for location in ["http://objects.example/a", "HTTP://objects.example/a"] {
         assert_eq!(
             to(location, true),
-            Err(Kind::Downgraded { to: "http://objects.example/a".to_owned() }),
+            Err(Kind::Downgraded { to: s("http://objects.example/a") }),
             "{location}"
         );
     }
-    assert_eq!(to("http://objects.example/a", false), Ok("http://objects.example/a".to_owned()));
+    assert_eq!(to("http://objects.example/a", false), Ok(s("http://objects.example/a")));
 }
 
 /// No answer within the timeout fails the request at its deadline, naming the host; a body
@@ -280,36 +362,31 @@ fn an_https_only_redirect_to_plain_http_is_refused() {
 #[test]
 fn a_request_with_no_answer_fails_at_its_deadline() {
     let mut client = client();
-    let (conn, _) = open(&mut client, 1, Request::get("http://example.test/a"));
+    let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
     assert_eq!(client.next_deadline(), Some(TIMEOUT));
     client.advance_clock(TIMEOUT - Duration::from_millis(1));
-    assert_eq!(events(&mut client), []);
+    assert!(events(&mut client).is_empty());
     client.advance_clock(TIMEOUT);
     let got = events(&mut client);
-    let kind = Kind::NoAnswer { after: TIMEOUT, host: "example.test".to_owned(), port: 80 };
-    assert_eq!(*failed(&got), Error { url: "http://example.test/a".to_owned(), kind });
+    let kind = Kind::NoAnswer { after: TIMEOUT, host: s("example.test"), port: 80 };
+    assert_eq!(*failed(&got), Error { url: s("http://example.test/a"), kind });
     assert!(ios(&mut client).contains(&Io::Close { conn }));
 
-    let (conn, _) = open(&mut client, 2, Request::get("http://example.test/b"));
+    let (conn, _) = open(&mut client, 2, get("http://example.test/b"));
     received(&mut client, conn, b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
     let at = TIMEOUT + Duration::from_secs(5);
     client.advance_clock(at);
     received(&mut client, conn, b"de");
     client.advance_clock(at + TIMEOUT);
     let got = events(&mut client);
-    assert!(
-        matches!(&failed(&got).kind, Kind::Stalled { after, .. } if *after == TIMEOUT),
-        "{got:?}"
-    );
-    let bodies: Vec<u8> = got
-        .iter()
-        .filter_map(|it| match it {
-            Event::Body { bytes, .. } => Some(bytes.clone()),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    assert_eq!(bodies, b"abcde");
+    assert!(matches!(&failed(&got).kind, Kind::Stalled { after, .. } if *after == TIMEOUT), "{got:?}");
+    let mut bodies = Vec::new_in(alloc());
+    for event in got.iter() {
+        if let Event::Body { bytes, .. } = event {
+            bodies.extend_from_slice(bytes);
+        }
+    }
+    assert_eq!(bodies.as_slice(), b"abcde");
     assert!(ios(&mut client).contains(&Io::Close { conn }));
 }
 
@@ -318,23 +395,19 @@ fn a_request_with_no_answer_fails_at_its_deadline() {
 #[test]
 fn a_malformed_answer_fails_naming_the_host_and_step() {
     let mut client = client();
-    let (conn, _) = open(&mut client, 1, Request::get("http://example.test/a"));
+    let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
     received(&mut client, conn, b"HTTP/1.1 2x0 OK\r\n\r\n");
     let got = events(&mut client);
     let error = failed(&got);
     assert!(matches!(&error.kind, Kind::Io { step: Step::Head, .. }), "{error:?}");
-    let said = error.to_string();
+    let said = said(error);
     assert!(
         said.starts_with("reading the answer's head from example.test:80: blaze_h1:") && said.contains("status line"),
         "{said}"
     );
     assert!(!said.contains("/a"), "the message names no path: {said}");
     let asked = ios(&mut client);
-    assert!(
-        asked.contains(&Io::Close { conn })
-            && !asked.iter().any(|it| matches!(it, Io::Connect { .. })),
-        "{asked:?}"
-    );
+    assert!(asked.contains(&Io::Close { conn }) && !any_connect(&asked), "{asked:?}");
 }
 
 /// A gzip body is decoded when gzip was asked for, held to the bound once decoded, and comes
@@ -342,31 +415,32 @@ fn a_malformed_answer_fails_naming_the_host_and_step() {
 /// of the body is read.
 #[test]
 fn gzip_is_decoded_where_asked_and_bodies_are_held_to_their_bound() {
-    let plain = b"hello ".repeat(100);
-    let mut zipped = blaze_own::Vec::new_in(std::alloc::Global);
-    blaze_deflate::gzip(&plain, blaze_deflate::Level::Default, std::alloc::Global, &mut zipped).unwrap();
-    let zipped = zipped.as_slice().to_vec();
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
-        zipped.len()
-    );
-    let answered = [head.as_bytes(), &zipped[..]].concat();
+    let mut plain = Vec::new_in(alloc());
+    for _ in 0..100 {
+        plain.extend_from_slice(b"hello ");
+    }
+    let mut zipped = Vec::new_in(alloc());
+    blaze_deflate::gzip(&plain, blaze_deflate::Level::Default, alloc(), &mut zipped).unwrap();
+    let head = format_in!(alloc(), "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", zipped.len());
+    let mut answered = Vec::new_in(alloc());
+    answered.extend_from_slice(head.as_bytes());
+    answered.extend_from_slice(&zipped);
 
     let mut client = client();
-    let (conn, _) = open(&mut client, 1, Request::get("http://example.test/a"));
+    let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
     for piece in answered.chunks(7) {
         received(&mut client, conn, piece);
     }
-    assert_eq!(answer(&events(&mut client)), (200, plain.clone(), true));
+    assert_answer(&events(&mut client), 200, &plain);
 
-    let raw = Request { gzip: false, ..Request::get("http://example.test/a") };
+    let raw = Request { gzip: false, ..get("http://example.test/a") };
     client.request(RequestId(2), raw).unwrap();
     let written = sent(&mut client, conn);
-    assert!(!String::from_utf8_lossy(&written).contains("accept-encoding"));
+    assert!(!text(&written).contains("accept-encoding"));
     received(&mut client, conn, &answered);
-    assert_eq!(answer(&events(&mut client)), (200, zipped.clone(), true));
+    assert_answer(&events(&mut client), 200, &zipped);
 
-    let bounded = Request { most: 100, ..Request::get("http://example.test/a") };
+    let bounded = Request { most: 100, ..get("http://example.test/a") };
     client.request(RequestId(3), bounded).unwrap();
     sent(&mut client, conn);
     received(&mut client, conn, &answered);
@@ -374,8 +448,7 @@ fn gzip_is_decoded_where_asked_and_bodies_are_held_to_their_bound() {
     assert_eq!(failed(&got).kind, Kind::TooBig { most: 100, said: None, decoded: true });
 
     let mut client = self::client();
-    let (conn, _) =
-        open(&mut client, 1, Request { most: 3, ..Request::get("http://example.test/a") });
+    let (conn, _) = open(&mut client, 1, Request { most: 3, ..get("http://example.test/a") });
     received(&mut client, conn, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n");
     let got = events(&mut client);
     assert_eq!(failed(&got).kind, Kind::TooBig { most: 3, said: Some(4), decoded: false });
@@ -386,9 +459,10 @@ fn gzip_is_decoded_where_asked_and_bodies_are_held_to_their_bound() {
 #[test]
 fn a_slow_asker_holds_the_transfer_back() {
     let mut client = client();
-    let (conn, _) = open(&mut client, 1, Request::get("http://example.test/big"));
-    let piece = vec![b'x'; crate::WINDOW];
-    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 2 * crate::WINDOW);
+    let (conn, _) = open(&mut client, 1, get("http://example.test/big"));
+    let mut piece = Vec::new_in(alloc());
+    piece.resize(crate::WINDOW, b'x');
+    let head = format_in!(alloc(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 2 * crate::WINDOW);
     received(&mut client, conn, head.as_bytes());
     ios(&mut client);
     received(&mut client, conn, &piece);
@@ -406,14 +480,14 @@ fn a_slow_asker_holds_the_transfer_back() {
 
 /// The answer's events, and what the server read, for `url` asked of an in-memory rustls server
 /// holding a self-signed certificate for `localhost` that the client trusts as its one root.
-fn tls_exchange(url: &str) -> (Vec<Event>, Vec<u8>) {
+fn tls_exchange(url: &str) -> (Vec<Event<'static>, A>, Vec<u8, A>) {
     tls_exchange_trusting(url, true)
 }
 
-/// A self-signed certificate for `localhost` and its key.
+/// A self-signed certificate for `localhost` and its key (rcgen's types, on std's heap).
 fn throwaway_root() -> (rcgen::KeyPair, rustls::pki_types::CertificateDer<'static>) {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+    let cert = rcgen::CertificateParams::new(std::vec![std::string::String::from("localhost")])
         .unwrap()
         .self_signed(&key)
         .unwrap();
@@ -423,32 +497,26 @@ fn throwaway_root() -> (rcgen::KeyPair, rustls::pki_types::CertificateDer<'stati
 
 /// [`tls_exchange`], the client's one root given as DER ([`crate::roots::with_der`]): the
 /// server's own when `trusted`, else another throwaway root.
-fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event>, Vec<u8>) {
+fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, Vec<u8, A>) {
     let (key, der) = throwaway_root();
     let other = throwaway_root().1;
     let root: &[u8] = if trusted { &der } else { &other };
-    let mut client =
-        Client::new(Config::new(crate::roots::with_der([root].into_iter()).unwrap(), "blaze-test", TIMEOUT));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut client = Client::new(config(crate::roots::with_der([root].into_iter()).unwrap()));
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(
-            vec![der],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        )
+        .with_single_cert(std::vec![der], rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()))
         .unwrap();
-    let mut server = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+    let mut server = rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap();
 
-    client.request(RequestId(1), Request::get(url)).unwrap();
-    let Some(Io::Connect { conn, port: 443, .. }) = client.next_io() else {
-        panic!("no connect to port 443")
-    };
+    client.request(RequestId(1), get(url)).unwrap();
+    let Some(Io::Connect { conn, port: 443, .. }) = client.next_io() else { panic!("no connect to port 443") };
     client.complete(Completion::Connected { conn });
-    let mut asked = Vec::new();
+    let mut asked: Vec<u8, A> = Vec::new_in(alloc());
     let mut answered = false;
-    let mut got = Vec::new();
+    let mut got: Vec<Event<'static>, A> = Vec::new_in(alloc());
     for _ in 0..64 {
         for io in ios(&mut client) {
             match io {
@@ -471,18 +539,16 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event>, Vec<u8>) {
             Err(e) => panic!("{e}"),
         }
         if !answered && asked.windows(4).any(|it| it == b"\r\n\r\n") {
-            server
-                .writer()
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
-                .unwrap();
+            server.writer().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret").unwrap();
             answered = true;
         }
-        let mut out = Vec::new();
+        // rustls's server writes through `std::io::Write`: std's vector, the test's one.
+        let mut out = std::vec::Vec::new();
         while server.wants_write() {
             server.write_tls(&mut out).unwrap();
         }
         if !out.is_empty() {
-            client.complete(Completion::Received { conn, bytes: out });
+            client.received(conn, &out);
         }
         got.extend(events(&mut client));
         if got.iter().any(Event::ends) {
@@ -498,19 +564,14 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event>, Vec<u8>) {
 #[test]
 fn tls_is_spoken_through_rustls_sans_io() {
     let (got, asked) = tls_exchange("https://localhost/secret");
-    assert!(
-        asked.starts_with(b"GET /secret HTTP/1.1\r\nHost: localhost\r\n"),
-        "{}",
-        String::from_utf8_lossy(&asked)
-    );
-    assert_eq!(answer(&got), (200, b"secret".to_vec(), true));
+    assert!(asked.starts_with(b"GET /secret HTTP/1.1\r\nHost: localhost\r\n"), "{}", text(&asked));
+    assert_answer(&got, 200, b"secret");
 
     let (got, _) = tls_exchange("https://other.test/secret");
     let error = failed(&got);
-    let Kind::Io { step: Step::Tls, host, port: 443, why } = &error.kind else {
-        panic!("{error:?}")
-    };
+    let Kind::Io { step: Step::Tls, host, port: 443, why } = &error.kind else { panic!("{error:?}") };
     assert_eq!(host, "other.test");
+    let why = said(why);
     assert!(why.contains("certificate"), "{why}");
 }
 
@@ -520,12 +581,13 @@ fn tls_is_spoken_through_rustls_sans_io() {
 #[test]
 fn only_the_roots_given_are_trusted() {
     let (got, _) = tls_exchange_trusting("https://localhost/secret", true);
-    assert_eq!(answer(&got), (200, b"secret".to_vec(), true));
+    assert_answer(&got, 200, b"secret");
     let (got, _) = tls_exchange_trusting("https://localhost/secret", false);
     let error = failed(&got);
     let Kind::Io { step: Step::Tls, why, .. } = &error.kind else { panic!("{error:?}") };
+    let why = said(why);
     assert!(why.contains("certificate"), "{why}");
-    assert!(matches!(crate::roots::with_der(std::iter::empty()), Err(crate::roots::TlsSetup::NoRoots)));
+    assert!(matches!(crate::roots::with_der(core::iter::empty()), Err(crate::roots::TlsSetup::NoRoots)));
     assert!(matches!(
         crate::roots::with_der([&b"not a certificate"[..]].into_iter()),
         Err(crate::roots::TlsSetup::BadRoot { at: 0, .. })
@@ -534,21 +596,17 @@ fn only_the_roots_given_are_trusted() {
 
 /// A client whose connections go through `proxies`; its TLS has no roots, and no test of it
 /// gets past TLS's first message.
-fn proxied(proxies: Proxies) -> Client {
-    let tls = crate::roots::with_roots(rustls::RootCertStore::empty()).unwrap();
-    Client::new(Config { proxies, ..Config::new(tls, "blaze-test", TIMEOUT) })
+fn proxied(proxies: Proxies<'static>) -> Client<'static> {
+    Client::new(Config { proxies, ..config(no_roots()) })
 }
 
-fn proxy(kind: ProxyKind, host: &str, port: u16, auth: Option<(&str, &str)>) -> Proxy {
-    let auth = auth.map(|(user, password)| Credentials {
-        user: user.to_owned(),
-        password: Some(password.to_owned()),
-    });
-    Proxy { kind, host: host.to_owned(), port, auth }
+fn proxy(kind: ProxyKind, host: &str, port: u16, auth: Option<(&str, &str)>) -> Proxy<'static> {
+    let auth = auth.map(|(user, password)| Credentials { user: s(user), password: Some(s(password)) });
+    Proxy { kind, host: s(host), port, auth }
 }
 
 /// The connect `client` asks first, to `host:port`: its connection, connected.
-fn connected(client: &mut Client, host: &str, port: u16) -> ConnId {
+fn connected(client: &mut Client<'static>, host: &str, port: u16) -> ConnId {
     let asked = ios(client);
     let Some(Io::Connect { conn, host: to, port: at }) = asked.first().cloned() else {
         panic!("no connect first: {asked:?}")
@@ -563,18 +621,19 @@ fn connected(client: &mut Client, host: &str, port: u16) -> ConnId {
 #[test]
 fn an_http_origin_through_an_http_proxy_is_asked_in_absolute_form() {
     let through = proxy(ProxyKind::Http, "proxy.test", 3128, Some(("u", "p")));
-    let mut client = proxied(Proxies { http: Some(through), ..Proxies::none() });
-    client.request(RequestId(1), Request::get("http://example.test/a?x=1#frag")).unwrap();
+    let mut client = proxied(Proxies { http: Some(through), ..Proxies::none(alloc()) });
+    client.request(RequestId(1), get("http://example.test/a?x=1#frag")).unwrap();
     let conn = connected(&mut client, "proxy.test", 3128);
-    let written = String::from_utf8(sent(&mut client, conn)).unwrap();
+    let written = sent(&mut client, conn);
     assert!(
-        written.starts_with(
+        text(&written).starts_with(
             "GET http://example.test/a?x=1 HTTP/1.1\r\nHost: example.test\r\nproxy-authorization: Basic dTpw\r\n"
         ),
-        "{written}"
+        "{}",
+        text(&written)
     );
     received(&mut client, conn, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-    assert_eq!(answer(&events(&mut client)), (200, b"ok".to_vec(), true));
+    assert_answer(&events(&mut client), 200, b"ok");
 }
 
 /// An address the client does not ask fails at once, before any IO, by name: a user part
@@ -583,20 +642,21 @@ fn an_http_origin_through_an_http_proxy_is_asked_in_absolute_form() {
 #[test]
 fn an_address_the_client_does_not_ask_fails_by_name_before_any_io() {
     let mut client = client();
-    let refused = |client: &mut Client, request: Request| {
+    let refused = |client: &mut Client<'static>, request: Request<'static>| {
         client.request(RequestId(1), request).unwrap();
         let got = events(client);
         assert!(ios(client).is_empty(), "no IO for a refused address");
         failed(&got).clone()
     };
-    let error = refused(&mut client, Request::get("https://user:hunter2@example.test/a"));
+    let error = refused(&mut client, get("https://user:hunter2@example.test/a"));
     assert!(matches!(error.kind, Kind::Url(_)), "{error:?}");
-    assert!(!error.to_string().contains("hunter2"), "{error}");
+    let message = said(&error);
+    assert!(!message.contains("hunter2") && !error.url.contains("hunter2"), "{message}");
     for url in ["https://example.test\\@evil.test/", "https://bücher.test/", "https://example.test/ä", "ftp://example.test/"] {
-        let error = refused(&mut client, Request::get(url));
+        let error = refused(&mut client, get(url));
         assert!(matches!(error.kind, Kind::Url(_)), "{url}: {error:?}");
     }
-    let error = refused(&mut client, Request { https_only: true, ..Request::get("http://example.test/a") });
+    let error = refused(&mut client, Request { https_only: true, ..get("http://example.test/a") });
     assert_eq!(error.kind, Kind::NotHttps);
 }
 
@@ -606,32 +666,27 @@ fn an_address_the_client_does_not_ask_fails_by_name_before_any_io() {
 #[test]
 fn an_https_origin_tunnels_through_connect() {
     let through = proxy(ProxyKind::Http, "proxy.test", 3128, None);
-    let mut client = proxied(Proxies { https: Some(through.clone()), ..Proxies::none() });
-    client.request(RequestId(1), Request::get("https://example.test/a")).unwrap();
+    let mut client = proxied(Proxies { https: Some(through.clone()), ..Proxies::none(alloc()) });
+    client.request(RequestId(1), get("https://example.test/a")).unwrap();
     let conn = connected(&mut client, "proxy.test", 3128);
     assert_eq!(
-        String::from_utf8(sent(&mut client, conn)).unwrap(),
+        text(&sent(&mut client, conn)),
         "CONNECT example.test:443 HTTP/1.1\r\nhost: example.test:443\r\n\r\n"
     );
     received(&mut client, conn, b"HTTP/1.1 200 Connection established\r\n\r\n");
     let hello = sent(&mut client, conn);
     assert_eq!(hello.first(), Some(&0x16), "TLS's first record, a handshake: {hello:?}");
 
-    let mut client = proxied(Proxies { https: Some(through), ..Proxies::none() });
-    client.request(RequestId(1), Request::get("https://example.test/a")).unwrap();
+    let mut client = proxied(Proxies { https: Some(through), ..Proxies::none(alloc()) });
+    client.request(RequestId(1), get("https://example.test/a")).unwrap();
     let conn = connected(&mut client, "proxy.test", 3128);
     sent(&mut client, conn);
-    received(
-        &mut client,
-        conn,
-        b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
-    );
+    received(&mut client, conn, b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
     let got = events(&mut client);
     let error = failed(&got);
-    let Kind::Io { step: Step::Proxy, host, port: 443, why } = &error.kind else {
-        panic!("{error:?}")
-    };
+    let Kind::Io { step: Step::Proxy, host, port: 443, why } = &error.kind else { panic!("{error:?}") };
     assert_eq!(host, "example.test");
+    let why = said(why);
     assert!(why.contains("proxy.test:3128") && why.contains("407"), "{why}");
     assert!(ios(&mut client).contains(&Io::Close { conn }));
 }
@@ -641,54 +696,55 @@ fn an_https_origin_tunnels_through_connect() {
 /// go direct.
 #[test]
 fn socks5_opens_a_tunnel_by_name_or_by_address() {
-    let through =
-        proxy(ProxyKind::Socks5 { remote_dns: true }, "127.0.0.1", 1080, Some(("u", "p")));
-    let mut client = proxied(Proxies { http: Some(through), ..Proxies::none() });
-    client.request(RequestId(1), Request::get("http://example.test/a")).unwrap();
+    let through = proxy(ProxyKind::Socks5 { remote_dns: true }, "127.0.0.1", 1080, Some(("u", "p")));
+    let mut client = proxied(Proxies { http: Some(through), ..Proxies::none(alloc()) });
+    client.request(RequestId(1), get("http://example.test/a")).unwrap();
     let conn = connected(&mut client, "127.0.0.1", 1080);
-    assert_eq!(sent(&mut client, conn), [5u8, 2, 0, 2]);
+    assert_eq!(sent(&mut client, conn).as_slice(), [5u8, 2, 0, 2]);
     received(&mut client, conn, &[5, 2]);
-    assert_eq!(sent(&mut client, conn), [1, 1, b'u', 1, b'p']);
+    assert_eq!(sent(&mut client, conn).as_slice(), [1, 1, b'u', 1, b'p']);
     received(&mut client, conn, &[1, 0]);
-    let mut asked = vec![5, 1, 0, 3, 12];
+    let mut asked = Vec::new_in(alloc());
+    asked.extend_from_slice(&[5, 1, 0, 3, 12]);
     asked.extend_from_slice(b"example.test");
     asked.extend_from_slice(&[0, 80]);
     assert_eq!(sent(&mut client, conn), asked);
     received(&mut client, conn, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     assert!(sent(&mut client, conn).starts_with(b"GET /a HTTP/1.1\r\nHost: example.test\r\n"));
     received(&mut client, conn, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-    assert_eq!(answer(&events(&mut client)), (200, b"ok".to_vec(), true));
+    assert_answer(&events(&mut client), 200, b"ok");
 
     let through = proxy(ProxyKind::Socks5 { remote_dns: false }, "127.0.0.1", 1080, None);
-    let mut client = proxied(Proxies { http: Some(through), ..Proxies::none() });
-    client.request(RequestId(1), Request::get("http://example.test/a")).unwrap();
+    let mut client = proxied(Proxies { http: Some(through), ..Proxies::none(alloc()) });
+    client.request(RequestId(1), get("http://example.test/a")).unwrap();
     let asked = ios(&mut client);
     let Some(Io::Resolve { conn, host }) = asked.first().cloned() else { panic!("{asked:?}") };
     assert_eq!(host, "example.test");
-    let addresses = vec!["10.0.0.1".parse().unwrap()];
+    let mut addresses = Vec::new_in(alloc());
+    addresses.push("10.0.0.1".parse().unwrap());
     client.complete(Completion::Resolved { conn, addresses });
     assert_eq!(connected(&mut client, "127.0.0.1", 1080), conn);
-    assert_eq!(sent(&mut client, conn), [5u8, 1, 0]);
+    assert_eq!(sent(&mut client, conn).as_slice(), [5u8, 1, 0]);
     received(&mut client, conn, &[5, 0]);
-    assert_eq!(sent(&mut client, conn), [5u8, 1, 0, 1, 10, 0, 0, 1, 0, 80]);
+    assert_eq!(sent(&mut client, conn).as_slice(), [5u8, 1, 0, 1, 10, 0, 0, 1, 0, 80]);
 }
 
 /// `vars` as the environment, names matched exactly, or ignoring case as on Windows.
-fn from_vars(vars: &[(&str, &str)], windows: bool) -> Result<Proxies, crate::ProxyError> {
+fn from_vars(vars: &[(&str, &str)], windows: bool) -> Result<Proxies<'static>, crate::ProxyError> {
     Proxies::from_vars(
-        |name| {
-            vars.iter()
-                .find(
-                    |(key, _)| if windows { key.eq_ignore_ascii_case(name) } else { *key == name },
-                )
-                .map(|(_, value)| (*value).into())
+        |name: &str, put: &mut dyn FnMut(Option<Var<'_>>)| {
+            let found = vars
+                .iter()
+                .find(|(key, _)| if windows { key.eq_ignore_ascii_case(name) } else { *key == name });
+            put(found.map(|(_, value)| Var::Text(value)));
         },
         windows,
+        alloc(),
     )
 }
 
 /// The host of the proxy an origin goes through, if any.
-fn via(proxies: &Proxies, https: bool, host: &str) -> Option<String> {
+fn via(proxies: &Proxies<'static>, https: bool, host: &str) -> Option<String<A>> {
     proxies.of(https, host).map(|it| it.host.clone())
 }
 
@@ -699,52 +755,30 @@ fn via(proxies: &Proxies, https: bool, host: &str) -> Option<String> {
 fn proxy_variables_are_read_as_curl_and_cargo_read_them() {
     for windows in [false, true] {
         let off = from_vars(
-            &[
-                ("CARGO_HTTP_PROXY", ""),
-                ("HTTPS_PROXY", "http://inherited.test"),
-                ("ALL_PROXY", "ftp://not-a-proxy.test"),
-            ],
+            &[("CARGO_HTTP_PROXY", ""), ("HTTPS_PROXY", "http://inherited.test"), ("ALL_PROXY", "ftp://not-a-proxy.test")],
             windows,
         )
         .unwrap();
         assert_eq!((via(&off, true, "o.test"), via(&off, false, "o.test")), (None, None));
-        let cargo = from_vars(
-            &[("CARGO_HTTP_PROXY", "cargo.test:8080"), ("https_proxy", "ftp://x.test")],
-            windows,
-        )
-        .unwrap();
+        let cargo = from_vars(&[("CARGO_HTTP_PROXY", "cargo.test:8080"), ("https_proxy", "ftp://x.test")], windows).unwrap();
         assert_eq!(via(&cargo, true, "o.test").as_deref(), Some("cargo.test"));
-        assert_eq!(
-            cargo.https.as_ref().map(|it| (it.kind, it.port)),
-            Some((ProxyKind::Http, 8080))
-        );
+        assert_eq!(cargo.https.as_ref().map(|it| (it.kind, it.port)), Some((ProxyKind::Http, 8080)));
     }
 
-    let lower = from_vars(
-        &[("https_proxy", "http://lower.test"), ("HTTPS_PROXY", "ftp://upper.test")],
-        false,
-    )
-    .unwrap();
+    let lower = from_vars(&[("https_proxy", "http://lower.test"), ("HTTPS_PROXY", "ftp://upper.test")], false).unwrap();
     assert_eq!(via(&lower, true, "o.test").as_deref(), Some("lower.test"));
-    let all = from_vars(&[("ALL_PROXY", "socks5h://all.test"), ("http_proxy", "own.test")], false)
-        .unwrap();
+    let all = from_vars(&[("ALL_PROXY", "socks5h://all.test"), ("http_proxy", "own.test")], false).unwrap();
     assert_eq!(via(&all, true, "o.test").as_deref(), Some("all.test"));
     assert_eq!(via(&all, false, "o.test").as_deref(), Some("own.test"));
 
     let upper = [("HTTP_PROXY", "http://upper.test")];
-    assert_eq!(
-        via(&from_vars(&upper, false).unwrap(), false, "o.test").as_deref(),
-        Some("upper.test")
-    );
+    assert_eq!(via(&from_vars(&upper, false).unwrap(), false, "o.test").as_deref(), Some("upper.test"));
     let cgi = [("REQUEST_METHOD", "GET"), ("HTTP_PROXY", "http://untrusted.test")];
     assert_eq!(via(&from_vars(&cgi, false).unwrap(), false, "o.test"), None);
     let cgi = [("REQUEST_METHOD", "GET"), ("Http_Proxy", "http://untrusted.test")];
     assert_eq!(via(&from_vars(&cgi, true).unwrap(), false, "o.test"), None);
     let cgi = [("REQUEST_METHOD", "GET"), ("http_proxy", "http://trusted.test")];
-    assert_eq!(
-        via(&from_vars(&cgi, false).unwrap(), false, "o.test").as_deref(),
-        Some("trusted.test")
-    );
+    assert_eq!(via(&from_vars(&cgi, false).unwrap(), false, "o.test").as_deref(), Some("trusted.test"));
 }
 
 /// `no_proxy` takes names with their subdomains, addresses and ranges; `*` is everything.
@@ -759,9 +793,7 @@ fn no_proxy_takes_names_addresses_and_ranges() {
         false,
     )
     .unwrap();
-    for direct in
-        ["internal.test", "a.b.internal.test", "LOCALHOST", "10.1.2.3", "::1", "x.corp.test"]
-    {
+    for direct in ["internal.test", "a.b.internal.test", "LOCALHOST", "10.1.2.3", "::1", "x.corp.test"] {
         assert_eq!(via(&proxies, true, direct), None, "{direct}");
     }
     for proxied in ["xinternal.test", "upper.test", "11.0.0.1", "::2", "example.test"] {
@@ -779,10 +811,7 @@ fn a_proxy_address_is_read_as_curl_reads_it() {
     assert_eq!(read("proxy.test").port, 1080);
     assert_eq!(read("http://proxy.test:80").port, 80);
     let socks = read("SOCKS5H://us%40er:p%3Ass@[::1]:9050");
-    assert_eq!(
-        (socks.kind, socks.host.as_str(), socks.port),
-        (ProxyKind::Socks5 { remote_dns: true }, "::1", 9050)
-    );
+    assert_eq!((socks.kind, socks.host.as_str(), socks.port), (ProxyKind::Socks5 { remote_dns: true }, "::1", 9050));
     let auth = socks.auth.unwrap();
     assert_eq!((auth.user.as_str(), auth.password.as_deref()), ("us@er", Some("p:ss")));
     assert_eq!(read("socks4a://user@proxy.test").kind, ProxyKind::Socks4 { remote_dns: true });
@@ -800,7 +829,7 @@ fn a_proxy_that_cannot_be_used_is_refused_naming_its_variable() {
     ] {
         let error = from_vars(&[("HTTPS_PROXY", value)], false).unwrap_err();
         assert_eq!(error.var, "HTTPS_PROXY", "{value}");
-        let said = error.to_string();
+        let said = said(&error);
         assert!(said.contains("HTTPS_PROXY"), "{said}");
         assert!(!said.contains("private-user") && !said.contains("private-password"), "{said}");
     }

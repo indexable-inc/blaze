@@ -11,7 +11,6 @@
 //! the radix sort's single pass with the digit as wide as the rows.
 
 use core::{alloc::Allocator, fmt};
-use std::alloc::Global;
 
 #[cfg(test)]
 mod tests;
@@ -50,16 +49,6 @@ impl<T, A: Allocator + Clone> Csr<T, A> {
     /// No rows, its columns to be in `alloc`, allocating nothing yet.
     pub fn new_in(alloc: A) -> Csr<T, A> {
         Csr { starts: Vec::new_in(alloc.clone()), items: Vec::new_in(alloc) }
-    }
-}
-
-impl<T> Csr<T, Global> {
-    /// No rows on the global heap, allocating nothing.
-    ///
-    /// Deprecated: names no allocator; use [`Csr::new_in`]. Goes with its last caller,
-    /// blaze-ids' many.rs.
-    pub const fn new() -> Csr<T, Global> {
-        Csr { starts: Vec::new_in(Global), items: Vec::new_in(Global) }
     }
 }
 

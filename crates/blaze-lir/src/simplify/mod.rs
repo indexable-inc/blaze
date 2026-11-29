@@ -83,7 +83,7 @@ pub use memssa::{
     AliasAnalysis, MemLoc, MemNodeKind, MemSsaGraph, MemSsaOutput, MemSsaStats, MemVersion,
     SlotEscape, compact_dead_slots, optimize_memssa,
 };
-pub use modulo_sched::{ModuloSchedOpts, ModuloSchedOutput, ModuloSchedStats, swing_modulo_schedule};
+pub use modulo_sched::{ModuloSchedOpts, ModuloSchedOutput, ModuloSchedStats, NotPipelined, swing_modulo_schedule};
 pub use prefetch::{
     PREFETCH_READ_L1_INTRINSIC, PrefetchOutput, PrefetchStats, build_fast_utoa_u64, build_swisstable_probe_16b,
     insert_software_prefetch,
@@ -108,7 +108,10 @@ pub use sroa::scalar_replace;
 pub use stage::simplify;
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
 pub use taildup::{TailDupOutput, TailDupStats, tail_duplicate_dispatch};
-pub use unroll::{RotateOutput, RotateStats, UnrollOutput, UnrollStats, rotate_loops, unroll_scalar_loops};
+pub use unroll::{
+    NotRotated, RotateDeclines, RotateOutput, RotateStats, UnrollOutput, UnrollStats, rotate_loops,
+    unroll_scalar_loops,
+};
 pub use unswitch::{UnswitchOutput, UnswitchStats, unswitch_loops};
 #[cfg(any(test, feature = "eval"))]
 pub use validate::{
@@ -119,10 +122,15 @@ pub use vectorize::{VectorizeOutput, VectorizeStats, auto_vectorize_loops, auto_
 #[cfg(test)]
 mod prop_tests;
 #[cfg(test)]
+mod sound_tests;
+#[cfg(test)]
 mod sroa_tests;
 
-/// Why a simplify pass made no function.
-#[derive(Debug)]
+/// Why a simplify pass made no function. Every variant is a failure (a bug of the pass, or a form
+/// or size it does not take); "the pass does not apply" is never an `Err`: a pass says it with
+/// `Ok` and its stats at zero. `Copy`, so the tiers' errors can carry it whole (blaze-emit
+/// `EmitError::Pass`, blaze-tier `TierError::Pass`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SimplifyError {
     /// A builder the pass drove refused what it was given.
     Build(BuildError),

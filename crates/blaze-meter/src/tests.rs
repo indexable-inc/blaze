@@ -3,6 +3,7 @@
 //! counter through the real global allocator is blaze-mem's `tests/meter.rs`.
 
 use super::*;
+use std::format;
 
 /// Two threads add at once, each its own known amounts, each between its own two snapshots:
 /// each sees exactly its own, and a difference of two threads' snapshots is refused.

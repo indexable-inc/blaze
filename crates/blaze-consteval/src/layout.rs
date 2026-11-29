@@ -72,6 +72,11 @@ fn stop(e: &blaze_build::layout::LayoutError) -> Stop {
         L::Malformed(what) => Refusal::Malformed { what },
         L::Recursive => Refusal::Malformed { what: "a type that holds itself by value" },
         L::TooLarge => Refusal::Unsupported { what: "a type larger than `isize::MAX` bytes" },
+        // The evaluator's refusals name no layout bound of their own; the text names this one
+        // (blaze-build layout.rs `MOST_UNSIZE_TAILS`, 16).
+        L::UnsizeTailsPast { .. } => Refusal::Unsupported {
+            what: "a struct whose last field nests more than 16 structs by their last fields (blaze-build layout's bound on unsizing tails)",
+        },
         L::NoAdt(item) => Refusal::Missing { what: "ADT definition", item },
         L::NoClosure { owner, .. } => Refusal::Missing { what: "closure facts", item: owner },
         L::NoCoroutine { owner, .. } => Refusal::Missing { what: "coroutine facts", item: owner },

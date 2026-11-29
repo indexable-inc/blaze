@@ -37,10 +37,11 @@ use core::fmt;
 use blaze_cas::plain::{Entry, Namespace};
 use blaze_ids::ContentId;
 use blaze_ids::fuse::Fuse8;
+use blaze_hex::Hex;
 use blaze_keyed::store::{ENTRY, FOOTER, HEADER, SEGMENT_MOST};
 use blaze_own::{Alloc, Vec};
 
-use crate::trust::PublicKey;
+use crate::trust::{Ledger, PublicKey};
 use crate::wire::{id_at, key_at, sig_at, u32_at, u64_at};
 use crate::wire_segment::{WIRE_MIN_LEN, WIRE_MOST};
 
@@ -181,7 +182,7 @@ impl fmt::Display for Refused {
             Refused::TooLarge { object, what, len, most } => write!(f, "{object}: {what} is {len}, past the {most} this reader takes"),
             Refused::Namespace { found, wanted } => write!(f, "head: of namespace {:#x}, {:#x} was asked", found.0, wanted.0),
             Refused::Signature { signer, why } => {
-                write!(f, "head: signed by {}: {why}", blaze_format::hex::encode(&signer.0[..6]))
+                write!(f, "head: signed by {}: {why}", Hex(&signer.0[..6]))
             }
         }
     }
@@ -220,17 +221,20 @@ pub trait HeadCheck {
 
 /// Ed25519 over the keys given for one namespace, by blaze-ed25519 (remote-read.md, "Ed25519,
 /// written here"): RFC 8032's strict check, no third-party code, in every shape of this crate.
-pub struct Ed25519Keys<'k> {
+/// Each check is counted in `ledger`, the reader's (`'l` is its allocator, apart from the
+/// borrow `'k`: a `Ledger` is invariant in it).
+pub struct Ed25519Keys<'k, 'l> {
     pub namespace: Namespace,
     pub keys: &'k [PublicKey],
+    pub ledger: &'k Ledger<'l>,
 }
 
-impl HeadCheck for Ed25519Keys<'_> {
+impl HeadCheck for Ed25519Keys<'_, '_> {
     fn check(&self, namespace: Namespace, signer: &PublicKey, domain: &'static str, message: &[u8], signature: &[u8; 64]) -> Result<(), SignatureWhy> {
         if namespace != self.namespace || !self.keys.contains(signer) {
             return Err(SignatureWhy::UnknownSigner);
         }
-        if let Err(why) = crate::trust::verify_sig(signer, domain, message, signature) {
+        if let Err(why) = crate::trust::verify_sig(signer, domain, message, signature, self.ledger) {
             return Err(SignatureWhy::Invalid(why));
         }
         Ok(())
@@ -427,7 +431,7 @@ pub fn decode_manifest(bytes: &[u8], head: &Head, into: &mut Vec<Row, Alloc<'_>>
 /// What the read path keeps of a segment's summary: its filter and its pages' fences.
 pub struct Summary<'a> {
     /// `None` for a segment of no records: it holds nothing.
-    filter: Option<Fuse8>,
+    filter: Option<Fuse8<Alloc<'a>>>,
     /// Per page: its first key, its digest.
     fences: Vec<u8, Alloc<'a>>,
 }
@@ -438,23 +442,26 @@ pub fn filter_word(key: &ContentId) -> u64 {
 }
 
 /// A summary's bytes for the segment `segment` of `entries` (each its key), cut in pages of
-/// `page_entries`, whose page digests are `pages`.
+/// `page_entries`, whose page digests are `pages`. The filter is built in `out`'s allocator.
 pub fn encode_summary(segment: ContentId, keys: &[ContentId], page_entries: u32, pages: &[ContentId], out: &mut Vec<u8, Alloc<'_>>) {
     out.clear();
-    let mut filter: std::vec::Vec<u8> = std::vec::Vec::new();
-    if !keys.is_empty() {
-        // alloc: Fuse8 takes and builds in std's heap, once per segment sealed
-        Fuse8::of(keys.iter().map(filter_word).collect()).encode(&mut filter);
-    }
+    let alloc = *out.allocator();
+    let filter = (!keys.is_empty()).then(|| {
+        let words = Vec::from_iter_in(keys.iter().map(filter_word), alloc);
+        Fuse8::of_in(&words, alloc)
+    });
+    let filter_len = filter.as_ref().map_or(0, |filter| filter.encoded_len());
     out.extend_from_slice(&SUMMARY_MAGIC);
     out.extend_from_slice(&FORMAT.to_le_bytes());
     out.extend_from_slice(&segment.0);
     out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
     out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
     out.extend_from_slice(&page_entries.to_le_bytes());
-    out.extend_from_slice(&(filter.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(filter_len as u32).to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&filter);
+    if let Some(filter) = &filter {
+        filter.encode_into(out);
+    }
     out.resize(out.len().next_multiple_of(8), 0);
     for (page, digest) in pages.iter().enumerate() {
         out.extend_from_slice(&keys[page * page_entries as usize].0);
@@ -490,7 +497,7 @@ impl<'a> Summary<'a> {
         let filter = match (row.count, filter_len) {
             (0, 0) => None,
             (0, _) | (_, 0) => return Err(bad("a filter for no records, or none for some", 52)),
-            _ => Some(Fuse8::decode(&bytes[SUMMARY_HEADER..SUMMARY_HEADER + filter_len as usize]).map_err(|what| bad(what, SUMMARY_HEADER as u64))?),
+            _ => Some(Fuse8::decode_in(&bytes[SUMMARY_HEADER..SUMMARY_HEADER + filter_len as usize], alloc).map_err(|why| bad(why.what(), SUMMARY_HEADER as u64))?),
         };
         let fences = &bytes[fences_at as usize..];
         for page in 1..row.pages as usize {
@@ -545,8 +552,10 @@ pub fn page_digest(bytes: &[u8]) -> ContentId {
 pub fn lookup(page: &[u8], row: &Row, page_no: u32, key: &ContentId) -> Result<Option<(Entry, ContentId)>, Refused> {
     let object = Object::Index(row.segment);
     let n = page.len() / REMOTE_ENTRY;
-    let found = blaze_cas::plain::find_many(n, core::slice::from_ref(key), |i| &page[i * REMOTE_ENTRY..i * REMOTE_ENTRY + 32]);
-    let Some(i) = found[0] else { return Ok(None) };
+    // One key: the store's seek itself (blaze-cas `find_many` is its batch form, on the global
+    // heap), from the page's first row.
+    let found = blaze_format::rows::Seeker::new().seek(n, &key.0, |i| &page[i * REMOTE_ENTRY..i * REMOTE_ENTRY + 32]);
+    let Ok(i) = found else { return Ok(None) };
     let at = (u64::from(page_no) * u64::from(row.page_entries) + i as u64) * REMOTE_ENTRY as u64;
     let bytes = &page[i * REMOTE_ENTRY..(i + 1) * REMOTE_ENTRY];
     let entry = Entry::decode(&bytes[..ENTRY]).map_err(|what| Refused::Malformed { object, what, at })?;

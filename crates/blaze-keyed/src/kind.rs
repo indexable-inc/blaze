@@ -1115,6 +1115,19 @@ kind! {
     }
 }
 
+kind! {
+    /// One body instance's effect summary (blaze-effects, docs/v2/plan/design/effect-check.md):
+    /// its row of the five words with the first site of each, and `state` reached through each
+    /// parameter with the hops taken. Its key is the body's result digest and, in `beyond`, the
+    /// keys of its callees' summaries, so a callee whose summary did not change moves nothing;
+    /// the bodies of one cycle of calls are settled together and each keyed with the others'
+    /// bodies. The version is blaze-effects' payload format.
+    EffectSummary {
+        tag: 29, version: 1, layout: Flat, grain: Instance, trace: Key, keep: Disk, root: Traced,
+        inputs: PerBody,
+    }
+}
+
 /// What a per-body findings record's key ([`BodyFindings`], [`ItemRows`]) is made of: all known
 /// once the body's own check is held.
 #[derive(Clone, Copy, Debug)]
@@ -1196,13 +1209,14 @@ impl DeferredInputs<'_> {
 }
 
 kind! {
-    /// One session-memo entry of the crate being built, in its crate's own image
-    /// (blaze-memo's `image`): the entry's read list and its value's bytes, filed when the
-    /// entry is computed and read back after the crate's arena is dropped by an edit. Filed by
-    /// key; on a hit blaze-memo checks the entry's read list once against its own facts now
-    /// (all equal: the value is the entry, with no further check in that snapshot; else the
-    /// query runs again): the read list is blaze-memo's, not the driver's. The value is a plain
-    /// record (`blaze_format::Record::PLAIN`), so the bytes are the value.
+    /// One session-memo entry of the crate being built, in its crate's own image: the entry's
+    /// read list and its value's bytes, filed when the entry is computed and read back after
+    /// the crate's arena is dropped by an edit. Filed by key; on a hit the memo checks the
+    /// entry's read list once against its own facts now (all equal: the value is the entry,
+    /// with no further check in that snapshot; else the query runs again): the read list is
+    /// the memo's, not the driver's. The value is a plain record
+    /// (`blaze_format::Record::PLAIN`), so the bytes are the value. Its one user, blaze-memo,
+    /// was deleted (6add9be9ab); nothing files this kind now.
     MemoEntry {
         tag: 25, version: 1, layout: Flat, grain: Item, trace: Key, keep: DiskAndResident,
         root: Traced, inputs: MemoEntryInputs,
@@ -1210,8 +1224,8 @@ kind! {
 }
 
 /// A memo entry's key: the toolchain, the query (its kind's id, a hash of its path and name)
-/// and the key's stable bytes (blaze-memo's `Stable`: an input by its fact id, data by its
-/// bytes), which mean the same item in every snapshot and process.
+/// and the key's stable bytes (an input by its fact id, data by its bytes), which mean the
+/// same item in every snapshot and process.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoEntryInputs<'a> {
     pub tool: ToolId,
@@ -1352,6 +1366,7 @@ tags![
     PlanRecord,
     CodeRecord,
     SpanTable,
+    EffectSummary,
 ];
 
 const fn same_name(a: &str, b: &str) -> bool {

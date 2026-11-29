@@ -38,7 +38,7 @@ impl App {
 
     /// The width kept from the last launch, onto `hn.web`.
     pub(in crate::app) fn web_restore_width(&mut self) {
-        let Some(v) = crate::prefs::get("web_width").and_then(|v| v.as_f64()) else { return };
+        let Some(v) = crate::prefs::get("web_width", self.shared).and_then(|v| v.as_f64()) else { return };
         let s = self.web();
         self.set_web(WebState { width: v as f32, ..s });
     }
@@ -97,7 +97,7 @@ impl App {
         }
         let width = self.web().width;
         if self.persist && width > 0.0 {
-            crate::prefs::set("web_width", serde_json::json!(width));
+            crate::prefs::set("web_width", blaze_data::value!(in self.shared; width), self.shared);
         }
         self.poke();
     }

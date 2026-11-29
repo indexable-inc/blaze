@@ -193,7 +193,7 @@ fn main() {
     let mut queue: std::collections::VecDeque<CallAt> = calls.into_iter().collect();
     let top_calls = queue.len();
     let (mut pairs, mut expanded, mut diagnosed, mut refused, mut unresolved, mut cut) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-    let mut digest = compare::FNV_START;
+    let mut digest = blaze_hash::Fnv1a64::new();
     while let Some(call) = queue.pop_front() {
         let Some(&idx) = by_name.get(call.name.as_str()) else {
             unresolved += 1;
@@ -207,8 +207,7 @@ fn main() {
         let fn_call = Call::fn_like(call.input, site());
         let result = expand_prepared(&def.prepared, &fn_call, &NoCx, alloc);
         pairs += 1;
-        digest = compare::fnv(digest, def.name.as_bytes());
-        digest = compare::fnv(digest, compare::render(&result).as_bytes());
+        digest = digest.bytes(def.name.as_bytes()).bytes(compare::render(&result).as_bytes());
         rows[idx].calls.push((idx, call.input));
         rows[idx].input += call.input.len();
         match &result {
@@ -247,7 +246,8 @@ fn main() {
         defs.len()
     );
     println!(
-        "rules_libc: {pairs} calls expanded (nested to depth {DEPTH}; {cut} cut): {expanded} expanded, {diagnosed} gave a diagnostic, {refused} refused; digest {digest:016x}"
+        "rules_libc: {pairs} calls expanded (nested to depth {DEPTH}; {cut} cut): {expanded} expanded, {diagnosed} gave a diagnostic, {refused} refused; digest {:016x}",
+        digest.get()
     );
 
     // The macros measured: the ones named, else the eight with the most input.

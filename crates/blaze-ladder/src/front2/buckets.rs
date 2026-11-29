@@ -1,7 +1,7 @@
 //! Impl selection by need: `World::impls_of(trait, shape)` and `World::inherent(shape, name)`
 //! lower only the impls that can answer them.
 //!
-//! [`Buckets::new`] reads every impl header of the program's [`Index`] as written, lowering
+//! [`Buckets::new_in`] reads every impl header of the program's [`Index`] as written, lowering
 //! none: the header is parsed, its trait path and the outermost constructor of its self type
 //! are resolved through the names library, and the impl is filed under (trait, [`Shape`]).
 //! An impl whose self type's head is no constructor read here (a parameter: a blanket impl; an
@@ -468,6 +468,12 @@ fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name,
                     _ => None,
                 },
                 Ok(_) => None,
+                // Legitimate best-effort (FALLBACK-RULES 6): a self path the names library
+                // cannot read here (NotRead, Refused, ..) files the impl under NO shape, a
+                // candidate of every question of its trait, so no answer loses it; the impl's
+                // head, made when a question selects it (heads.rs `impl_`), resolves the same
+                // path and refuses it there by name. Filing it `Unread` instead would make it a
+                // candidate of every TRAIT's questions as well, losing nothing but costing more.
                 Err(_) => None,
             }
         }
@@ -583,10 +589,6 @@ enum PathSelf {
 /// With it, whether the impl is a BLANKET trait impl: its self type as written is one name that
 /// is one of its own generic parameters (`impl<T> Tr<..> for T`), read from the same tokens
 /// ([`Homes::blanket`] says which questions such an impl can answer).
-fn default_alloc() -> blaze_own::Alloc<'static> {
-    blaze_own::Alloc::global()
-}
-
 fn written_trait<'n, S: NamesSource<'n>>(names: S, at: &super::index::ImplAt<'n>, alloc: blaze_own::Alloc<'_>) -> (Option<&'n str>, bool) {
     // A crate with no edition (over records: no items record, filed by the source) reads as a
     // header that does not read.
@@ -898,18 +900,22 @@ pub struct FileCounts {
 /// A function of the rows and the names: in the record's order (trait path, module, key)
 /// `file_row` resolves each run of equal (trait path, module) once, and the impls read from
 /// text are filed by key. Every impl of `rows` is handed over exactly once.
-pub(crate) fn file_rows<'n, S: NamesSource<'n>>(names: S, krate: usize, rows: &[ImplRow<'n>], each: &mut dyn FnMut(Filing)) -> FileCounts {
-    file_rows_in(names, krate, rows, None, default_alloc(), each)
+/// `alloc` holds the filing's scratch (each run's resolved self types and path segments).
+pub(crate) fn file_rows<'n, S: NamesSource<'n>>(names: S, krate: usize, rows: &[ImplRow<'n>], each: &mut dyn FnMut(Filing), alloc: blaze_own::Alloc<'_>) -> FileCounts {
+    file_rows_in(names, krate, rows, None, alloc, each)
 }
 
+/// As [`file_rows`] with the alias cache; the scratch is in the cache's allocator where there
+/// is a cache, else in `alloc` (the index's).
 fn file_rows_with_aliases<'n, S: NamesSource<'n>>(
     names: S,
     krate: usize,
     rows: &[ImplRow<'n>],
     aliases: Option<&mut AliasShapes>,
+    alloc: blaze_own::Alloc<'static>,
     each: &mut dyn FnMut(Filing),
 ) -> FileCounts {
-    let alloc = aliases.as_ref().map_or_else(default_alloc, |cache| *cache.allocator());
+    let alloc = aliases.as_ref().map_or(alloc, |cache| *cache.allocator());
     file_rows_in(names, krate, rows, aliases, alloc, each)
 }
 
@@ -1422,7 +1428,7 @@ pub struct BucketIndex {
     /// header did not name their trait: each is a defect of the lowering or of the block's
     /// module to remove at its home, counted here so it is seen. A set: [`Buckets::answer`]
     /// asks it of each candidate (it was a vector searched by halves that, over
-    /// [`Buckets::lazy`], was never sorted across crates, so a search could miss a member).
+    /// [`Buckets::lazy_in`], was never sorted across crates, so a search could miss a member).
     pub by_text: HashSet<LibKey, blaze_own::Alloc<'static>>,
     /// The blanket trait impls (`impl<T> Tr<..> for T`, by their header's tokens:
     /// [`written_trait`]), read or unread: each is judged by [`Homes::blanket`], so an
@@ -1434,13 +1440,13 @@ pub struct BucketIndex {
     /// so a refused one is no gap of a question at a primitive, a parameter or a type of
     /// another crate.
     bounded: HashMap<LibKey, usize, blaze_own::Alloc<'static>>,
-    /// Over [`Buckets::lazy`]: per crate, whether its impls were filed ([`Buckets::admit`]).
-    /// Empty over [`Buckets::new`], which files every crate's.
+    /// Over [`Buckets::lazy_in`]: per crate, whether its impls were filed ([`Buckets::admit`]).
+    /// Empty over [`Buckets::new_in`], which files every crate's.
     lazy_filed: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
-    /// Over [`Buckets::lazy`]: how many impls [`Buckets::admit`] filed from their rows of the
+    /// Over [`Buckets::lazy_in`]: how many impls [`Buckets::admit`] filed from their rows of the
     /// items record, no text opened ([`file_row`]).
     pub filed_from_rows: u32,
-    /// Over [`Buckets::lazy`]: how many impls [`Buckets::admit`] filed from their header's
+    /// Over [`Buckets::lazy_in`]: how many impls [`Buckets::admit`] filed from their header's
     /// text (every impl of a source with no impl rows; else those a row does not file).
     pub filed_from_text: u32,
     /// Why each impl a row did not file was read from text, counted by class ([`RowMiss`] as
@@ -1490,14 +1496,9 @@ impl Buckets {
     }
 
     /// The impl index the names source `names` is answered from: over the solved names every
-    /// impl filed now ([`Buckets::new`]), over records none ([`Buckets::lazy`]). The one maker
-    /// both paths call: check.rs `make_once` on the first impl fill, and `check_rounds_as`
-    /// before round 0 of a seeded body.
-    pub fn for_source<'n, S: NamesSource<'n>>(names: S, index: &Index<'_>) -> Buckets {
-        Self::for_source_in(names, index, default_alloc())
-    }
-
-    /// As [`Buckets::for_source`], backing the bucket tables and answers in `alloc`.
+    /// impl filed now ([`Buckets::new_in`]), over records none ([`Buckets::lazy_in`]). The one
+    /// maker both paths call: check.rs `make_once` on the first impl fill, and `check_rounds_as`
+    /// before round 0 of a seeded body. The bucket tables and answers are backed in `alloc`.
     pub fn for_source_in<'n, S: NamesSource<'n>>(names: S, index: &Index<'_>, alloc: blaze_own::Alloc<'static>) -> Buckets {
         match names.solved() {
             Some(solved) => Buckets::new_in(solved, index, alloc),
@@ -1510,12 +1511,8 @@ impl Buckets {
         self.alloc
     }
 
-    /// Files every impl of `index` by its header as written.
-    pub fn new(names: &Names<'_>, index: &Index<'_>) -> Buckets {
-        Self::new_in(names, index, default_alloc())
-    }
-
-    /// As [`Buckets::new`], backing the bucket tables and answers in `alloc`.
+    /// Files every impl of `index` by its header as written, backing the bucket tables and
+    /// answers in `alloc`.
     pub fn new_in(names: &Names<'_>, index: &Index<'_>, alloc: blaze_own::Alloc<'static>) -> Buckets {
         let mut b = BucketIndex::empty_in(alloc);
         b.krates.extend(index.impls.iter().map(|at| (at.key, at.krate)));
@@ -1544,12 +1541,8 @@ impl Buckets {
 
     /// The front end over records: no impl is filed when this is made. Before each question,
     /// [`Buckets::admit`] files the impls of the crates the question's home admits, from the
-    /// source's impl rows ([`NamesSource::each_impl`]); a crate is filed once.
-    pub fn lazy<'n, S: NamesSource<'n>>(names: S) -> Buckets {
-        Self::lazy_in(names, default_alloc())
-    }
-
-    /// As [`Buckets::lazy`], backing the bucket tables and answers in `alloc`.
+    /// source's impl rows ([`NamesSource::each_impl`]); a crate is filed once. The bucket tables
+    /// and answers are backed in `alloc`.
     pub fn lazy_in<'n, S: NamesSource<'n>>(names: S, alloc: blaze_own::Alloc<'static>) -> Buckets {
         let mut b = BucketIndex::empty_in(alloc);
         let crates = names.crate_count();
@@ -1698,7 +1691,7 @@ impl Buckets {
         out
     }
 
-    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> blaze_own::Vec<BucketRead, Global> {
+    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> blaze_own::Vec<BucketRead, blaze_own::Alloc<'static>> {
         self.index().trait_reads(trait_, shape)
     }
 
@@ -1730,7 +1723,7 @@ impl Buckets {
         self.index().crates_asked()
     }
 
-    pub fn crates_asked_sorted(&self) -> blaze_own::Vec<usize, Global> {
+    pub fn crates_asked_sorted(&self) -> blaze_own::Vec<usize, blaze_own::Alloc<'static>> {
         self.index().crates_asked_sorted()
     }
 
@@ -1803,14 +1796,14 @@ impl BucketIndex {
         self.no_rows = true;
     }
 
-    /// Whether this was made by [`Buckets::lazy`] (a caller then calls [`Buckets::admit`]
-    /// before each question; over [`Buckets::new`] every impl is filed already).
+    /// Whether this was made by [`Buckets::lazy_in`] (a caller then calls [`Buckets::admit`]
+    /// before each question; over [`Buckets::new_in`] every impl is filed already).
     pub fn is_lazy(&self) -> bool {
         !self.lazy_filed.is_empty()
     }
 
     /// Files the impls of every crate `home` admits that is not filed yet (nothing over
-    /// [`Buckets::new`]). The crates a question could involve are the ones its home names: the
+    /// [`Buckets::new_in`]). The crates a question could involve are the ones its home names: the
     /// trait's crate and the self type's (`trait_home`), the type's (`inherent_home`); a home
     /// that does not narrow (`Home::Any`) files every crate, and `Home::Incoherent` first asks
     /// each crate whether it may write incoherent impls (its items record's header).
@@ -2308,8 +2301,8 @@ impl Buckets {
 
     /// Every trait question answered so far, with its answer, in a stable order (for a work
     /// list naming what selection was asked and what it found).
-    pub fn answered(&self) -> Vec<(ItemKey, Shape, &[ItemKey]), Global> {
-        let mut out = Vec::new_in(Global);
+    pub fn answered(&self) -> Vec<(ItemKey, Shape, &[ItemKey]), blaze_own::Alloc<'static>> {
+        let mut out = Vec::new_in(self.alloc);
         // One row per question and sight ([`Seen`]): two rows of one question differ in their
         // impls, which order them too (equal rows print the same, in whichever order).
         out.extend(self.answers.iter().map(|(&(t, s, _), v)| (t, s, v.as_slice())));

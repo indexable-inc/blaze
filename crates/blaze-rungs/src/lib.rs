@@ -14,6 +14,9 @@
 //! reads it; a file of another form is refused by name ([`ExpectedError`]), never guessed.
 
 #![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 use core::fmt;
 

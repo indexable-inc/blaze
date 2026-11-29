@@ -33,11 +33,13 @@ use blaze_own::{Alloc, Arc, Share};
 use blaze_remote::PublicKey;
 use blaze_remote::published::set::SetCheck;
 use blaze_remote::read::{Answer, BatchError, BatchOutcome, BatchRead, Ed25519Keys, HeadCheck, Limits, Namespace, Object, Origin, OriginError, Reader, SignatureWhy, Unfetched, fetch};
+use blaze_remote::trust::Ledger;
 use bstd::Stopped;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, Fs, FsError, FsKind, ReadWrite};
-use std::alloc::{Allocator, Global};
+use core::alloc::Allocator;
+use std::alloc::Global;
 use bstd::mem::Bytes;
 use bstd::out::Out;
 use bstd::path::Path;
@@ -449,6 +451,9 @@ pub enum StoreFailure {
     TwoValues { key: Key, lent: blaze_cas::plain::LentError, clash: Clash },
     /// A class root of store/roots.rs could not be set (the toolchain's, from the engine's answer).
     Root(roots::RootError),
+    /// The committed snapshot refused a read (never read as absent, rule 3): `reading` says what
+    /// record, `of` the crate it belongs to, `key` where it is, `why` the snapshot's own error.
+    SnapshotRead { reading: &'static str, of: &'static str, key: Key, why: blaze_cas::plain::SnapshotError },
     /// The published set (store/published.rs): its walk, its floor, or its folder's write.
     Published(published::PublishedError),
     /// A published set named by `--origin` could not be taken (store/take.rs): the command
@@ -739,6 +744,9 @@ impl fmt::Display for StoreFailure {
             StoreFailure::Copy(stopped) => write!(f, "a record read from the store: {stopped}"),
             StoreFailure::Look { folder, error } => write!(f, "looking for the old store folder {folder}: {error}"),
             StoreFailure::Root(error) => write!(f, "{error}"),
+            StoreFailure::SnapshotRead { reading, of, key, why } => {
+                write!(f, "`{of}`: its {reading} (record {key}) does not read from the store's snapshot: {why}")
+            }
             StoreFailure::Published(error) => write!(f, "{error}"),
             StoreFailure::Take(error) => write!(f, "{error}"),
             StoreFailure::TwoValues { key, lent, clash } => {
@@ -866,11 +874,10 @@ const fn default_local_durability(settings: &Settings) -> blaze_cas::plain::Comm
 pub fn old_home<D: Driver>(cx: &Cx, home: &Home, root: &Dir<ReadWrite>, checkout: &str, lent: &Lent<D, StoreAlloc>, err: &Out) -> Result<u32, CliError> {
     let mut checkout_root = std::string::String::with_capacity(OLD_CHECKOUT_LOOKED.len() + 16);
     checkout_root.push_str(OLD_CHECKOUT_LOOKED);
-    for byte in &ContentId::of("blaze-cli old packs look", checkout.as_bytes()).0[..8] {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        checkout_root.push(HEX[usize::from(byte >> 4)] as char);
-        checkout_root.push(HEX[usize::from(byte & 15)] as char);
-    }
+    let look = ContentId::of("blaze-cli old packs look", checkout.as_bytes());
+    let mut digits = [0u8; 16];
+    let Ok(digits) = blaze_hex::encode_into(&look.0[..8], &mut digits) else { unreachable!("16 digits hold 8 bytes") };
+    checkout_root.push_str(digits);
     let mut found = 0u32;
     let mut items: std::vec::Vec<std::string::String, Global> = std::vec::Vec::new_in(Global);
     if !lent.has_root(OLD_HOME_LOOKED) {
@@ -1071,13 +1078,7 @@ pub fn open_for_command(
 ) -> Result<Opened, CliError> {
     let mut home = Home::of(cx, fs, home_str)?;
     home.bg_gc = crate::gc::BgGc::detached(cx, host, home_str, max_store_bytes, heap.alloc());
-    let boot = match host.boot() {
-        Ok(boot) => Some(boot_fact(&boot)),
-        Err(why) => {
-            err.line(cx, format_args!("blaze: no boot fact ({why}): each segment an earlier command wrote is checked once"))?;
-            None
-        }
-    };
+    let boot = boot_or_said(cx, host, err)?;
     let nonce = nonce(rng);
     let ns = |clock: &Clock| u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
     let began = ns(clock);
@@ -1103,6 +1104,19 @@ pub(crate) fn boot_fact(boot: &blaze_core::Boot) -> u64 {
     let mut first = [0u8; 8];
     first.copy_from_slice(&boot.0[..8]);
     u64::from_le_bytes(first)
+}
+
+/// The machine's boot fact for a store open ([`Facts::boot`]), the one reader of it (rule 30):
+/// `None` when the host gives none, said on `said` with its cause (each segment an earlier
+/// command wrote is then checked once), never dropped unsaid.
+pub(crate) fn boot_or_said(cx: &Cx, host: &bstd::host::Host, said: &Out) -> Result<Option<u64>, CliError> {
+    match host.boot() {
+        Ok(boot) => Ok(Some(boot_fact(&boot))),
+        Err(why) => {
+            said.line(cx, format_args!("blaze: no boot fact ({why}): each segment an earlier command wrote is checked once"))?;
+            Ok(None)
+        }
+    }
 }
 
 /// How [`after_answer_printed_with`] disposes of the closed store once commits and lease release
@@ -1644,6 +1658,9 @@ enum OriginAt {
 struct PooledHttp {
     handle: blaze_http::driver::Handle,
     https_only: bool,
+    /// The client's allocator (the process's heap, shared): each request's text and the
+    /// answers the driver's thread collects are in it.
+    alloc: blaze_own::SharedAlloc<'static>,
 }
 
 /// An `http://` or `https://` origin: the base it was given, the network narrowed to that one
@@ -1662,6 +1679,9 @@ pub struct HttpAt {
 struct OneKey {
     keys: [PublicKey; 1],
     set: Option<PublishedSet>,
+    /// The origin's count of the checks made (blaze-remote trust.rs, verify once): one client's,
+    /// made with the origin on the process's heap.
+    ledger: Ledger<'static>,
 }
 
 /// A published set a named origin is read as (blaze-remote published/set.rs): its id, the
@@ -1689,27 +1709,28 @@ impl OneKey {
 impl HeadCheck for OneKey {
     fn check(&self, namespace: Namespace, signer: &PublicKey, domain: &'static str, message: &[u8], signature: &[u8; 64]) -> Result<(), SignatureWhy> {
         match self.set {
-            None => Ed25519Keys { namespace: Namespace::PUBLIC, keys: &self.keys }.check(namespace, signer, domain, message, signature),
-            Some(set) => SetCheck { set: set.id, keys: self.named_keys(), seen: set.seen }.check(namespace, signer, domain, message, signature),
+            None => Ed25519Keys { namespace: Namespace::PUBLIC, keys: &self.keys, ledger: &self.ledger }.check(namespace, signer, domain, message, signature),
+            Some(set) => SetCheck { set: set.id, keys: self.named_keys(), seen: set.seen, ledger: &self.ledger }.check(namespace, signer, domain, message, signature),
         }
     }
 }
 
 impl NamedOrigin {
     /// The origin the arguments name (main.rs reads them): `--origin` and `--origin-key`
-    /// together or neither.
-    pub fn of(cx: &Cx, fs: &Fs, net: Option<&Net>, folder: Option<&str>, key: Option<&str>) -> Result<Option<NamedOrigin>, CliError> {
+    /// together or neither. What it keeps for the command (its ledger, an `https://` origin's
+    /// client) is on `heap`, the process's heap `main` was handed.
+    pub fn of(cx: &Cx, fs: &Fs, net: Option<&Net>, folder: Option<&str>, key: Option<&str>, heap: &'static blaze_own::Heap) -> Result<Option<NamedOrigin>, CliError> {
         match (folder, key) {
             (None, None) => Ok(None),
             (Some(folder), Some(key)) => {
                 let key = PublicKey::from_hex(key).ok_or(CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?;
                 let at = if folder.starts_with("https://") || folder.starts_with("http://") {
                     let net = net.ok_or(CliError::Usage("--origin http(s)://: this host offers no network"))?;
-                    OriginAt::Http(HttpAt::of(folder, net)?)
+                    OriginAt::Http(HttpAt::of(folder, net, heap)?)
                 } else {
                     OriginAt::Folder(fs.open_dir(cx, &Path::new(folder)?)?)
                 };
-                Ok(Some(NamedOrigin { at, check: OneKey { keys: [key], set: None } }))
+                Ok(Some(NamedOrigin { at, check: OneKey { keys: [key], set: None, ledger: Ledger::new(heap.alloc()) } }))
             }
             _ => Err(CliError::Usage("--origin and --origin-key are named together")),
         }
@@ -1720,8 +1741,19 @@ impl NamedOrigin {
     /// one ranged GET of `<base>/public/<toolchain>/<target>/<name>`). Believed when its head is
     /// signed over the set's id by a key trusted for the origin (blaze-remote trust.rs
     /// `trusted_for`: the compiled-in published keys, or `key`, the `--origin-key` named for it),
-    /// at a generation no lower than the floor `lent` holds for it.
-    pub fn published<D: Driver>(cx: &Cx, fs: &Fs, net: Option<&Net>, origin: &str, key: Option<&str>, set: blaze_remote::published::set::SetName<'_>, lent: &Lent<D, StoreAlloc>) -> Result<NamedOrigin, CliError> {
+    /// at a generation no lower than the floor `lent` holds for it. What it keeps for the command
+    /// (its ledger, an `https://` origin's client) is on `heap`.
+    #[expect(clippy::too_many_arguments, reason = "the origin's edge: each argument one handle or fact of it")]
+    pub fn published<D: Driver>(
+        cx: &Cx,
+        fs: &Fs,
+        net: Option<&Net>,
+        origin: &str,
+        key: Option<&str>,
+        set: blaze_remote::published::set::SetName<'_>,
+        lent: &Lent<D, StoreAlloc>,
+        heap: &'static blaze_own::Heap,
+    ) -> Result<NamedOrigin, CliError> {
         let named = match key {
             Some(key) => Some(PublicKey::from_hex(key).ok_or(CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?),
             None => None,
@@ -1731,7 +1763,7 @@ impl NamedOrigin {
             let [public, toolchain, target] = set.dir();
             // Each part a checked set name (`[0-9a-z._-]`): nothing joined here leaves the base.
             let joined = bstd::mem::format_in!(cx.frame(), "{}/{}/{}/{}", origin.trim_end_matches('/'), public, toolchain, target);
-            OriginAt::Http(HttpAt::of(joined.as_str(), net)?)
+            OriginAt::Http(HttpAt::of(joined.as_str(), net, heap)?)
         } else {
             let mut dir = fs.open_dir(cx, &Path::new(origin)?)?;
             for part in set.dir() {
@@ -1743,7 +1775,7 @@ impl NamedOrigin {
         let seen = published::floor(lent, &id)?;
         // With no key named, the one slot is never consulted (`OneKey::named_keys`).
         let keys = [named.unwrap_or(PublicKey([0; 32]))];
-        Ok(NamedOrigin { at, check: OneKey { keys, set: Some(PublishedSet { id, seen, named: named.is_some() }) } })
+        Ok(NamedOrigin { at, check: OneKey { keys, set: Some(PublishedSet { id, seen, named: named.is_some() }), ledger: Ledger::new(heap.alloc()) } })
     }
 }
 
@@ -1755,11 +1787,14 @@ pub enum RemoteError {
     /// A fetched record could not be copied into the request's buffer.
     Copy(Stopped),
     /// System TLS root certificates could not be loaded for an `https://` origin.
-    Tls(blaze_own::String<blaze_mem::Kept>),
+    #[cfg(feature = "fetch")]
+    Tls(blaze_http::roots::TlsSetup),
     /// Proxy settings for an `https://` origin were invalid.
-    Proxy(blaze_own::String<blaze_mem::Kept>),
+    #[cfg(feature = "fetch")]
+    Proxy(blaze_http::ProxyError),
     /// The pooled HTTP/HTTPS driver thread could not be started.
-    Driver(blaze_own::String<blaze_mem::Kept>),
+    #[cfg(feature = "fetch")]
+    Driver(blaze_http::driver::SpawnError),
 }
 
 impl core::fmt::Display for RemoteError {
@@ -1767,8 +1802,11 @@ impl core::fmt::Display for RemoteError {
         match self {
             RemoteError::Batch(error) => write!(f, "the origin's read path: {error}"),
             RemoteError::Copy(stopped) => write!(f, "a record fetched from the origin: {stopped}"),
+            #[cfg(feature = "fetch")]
             RemoteError::Tls(why) => write!(f, "the origin's HTTPS TLS roots: {why}"),
+            #[cfg(feature = "fetch")]
             RemoteError::Proxy(why) => write!(f, "the origin's HTTP proxy settings: {why}"),
+            #[cfg(feature = "fetch")]
             RemoteError::Driver(why) => write!(f, "starting the origin's pooled HTTPS driver: {why}"),
         }
     }
@@ -1800,19 +1838,12 @@ const ORIGIN_IN_FLIGHT: usize = 16;
 #[cfg(feature = "fetch")]
 const ORIGIN_ANSWER_SLACK: Duration = Duration::from_secs(1);
 
-#[cfg(feature = "fetch")]
-fn own_msg(display: impl core::fmt::Display) -> blaze_own::String<blaze_mem::Kept> {
-    let mut msg = blaze_own::String::new_in(blaze_mem::Kept(blaze_mem::Tag::Store));
-    let _ = core::fmt::write(&mut msg, format_args!("{display}"));
-    msg
-}
-
 impl HttpAt {
     /// The origin at `base` (`http://host:port[/prefix]` or `https://host[:port][/prefix]`),
     /// the network narrowed to its address. For `https://` (R2/S3/static HTTPS origins), builds a
     /// pooled keep-alive `blaze-http` client with verified system TLS roots (no fallback on TLS
-    /// setup or handshake failure, rule 3).
-    fn of(base: &str, net: &Net) -> Result<HttpAt, CliError> {
+    /// setup or handshake failure, rule 3), everything it keeps and hands out on `heap`.
+    fn of(base: &str, net: &Net, heap: &'static blaze_own::Heap) -> Result<HttpAt, CliError> {
         let trimmed = base.trim_end_matches('/');
         let is_https = trimmed.starts_with("https://");
         let parsed = Url::parse(trimmed).map_err(|_| CliError::Usage("--origin http(s)://: not a URL"))?;
@@ -1824,23 +1855,33 @@ impl HttpAt {
             if is_https {
                 return Err(CliError::Usage("--origin https:// requires blaze built with the `fetch` (HTTPS/TLS) feature"));
             }
+            let _ = heap;
             Ok(HttpAt { base: parsed, net })
         }
         #[cfg(feature = "fetch")]
         {
             let pooled = if is_https {
                 let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
-                let tls = blaze_http::roots::system(places).map_err(|e| CliError::Remote(RemoteError::Tls(own_msg(e))))?;
-                let proxies = blaze_http::proxy_env::from_env().map_err(|e| CliError::Remote(RemoteError::Proxy(own_msg(e))))?;
+                let tls = blaze_http::roots::system(places, heap.alloc()).map_err(|e| CliError::Remote(RemoteError::Tls(e)))?;
+                let alloc = heap.shared();
+                // NOTE: blaze-http's driver reads the proxy variables itself (proxy_env.rs, one
+                // `std::env::var_os` each), not through the command's one reader (main.rs
+                // `env_var`, rule 75): no `Env` reaches here (engine_check.rs `checking`).
+                let proxies = blaze_http::proxy_env::from_env(alloc).map_err(|e| CliError::Remote(RemoteError::Proxy(e)))?;
                 let config = blaze_http::Config {
                     idle_most: ORIGIN_IN_FLIGHT,
                     proxies,
                     redirects: 0,
-                    ..blaze_http::Config::new(tls, ORIGIN_WIRE.user_agent, ORIGIN_WIRE.wait_most)
+                    ..blaze_http::Config::new(blaze_http::ConfigOpts {
+                        tls,
+                        user_agent: ORIGIN_WIRE.user_agent,
+                        timeout: ORIGIN_WIRE.wait_most,
+                        alloc,
+                    })
                 };
                 let handle = blaze_http::driver::Handle::spawn(blaze_http::Client::new(config), ORIGIN_IN_FLIGHT)
-                    .map_err(|e| CliError::Remote(RemoteError::Driver(own_msg(e))))?;
-                Some(PooledHttp { handle, https_only: true })
+                    .map_err(|e| CliError::Remote(RemoteError::Driver(e)))?;
+                Some(PooledHttp { handle, https_only: true, alloc })
             } else {
                 None
             };
@@ -1894,15 +1935,15 @@ impl<'o> HttpOrigin<'o> {
 }
 
 #[cfg(feature = "fetch")]
-fn apply_ranged_fetched(at: u64, into: &mut [u8], fetched: blaze_http::driver::Fetched) -> Result<usize, OriginError> {
+fn apply_ranged_fetched(at: u64, into: &mut [u8], fetched: blaze_http::driver::Fetched<'static>) -> Result<usize, OriginError> {
     match fetched {
         blaze_http::driver::Fetched::Answered { status: 206, headers, body, .. } => {
             // Verify `Content-Range: bytes <at>-...` starts at the exact offset requested so a
             // misbehaving origin or proxy cannot silently shift the returned slice.
             let range_ok = headers
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
-                .and_then(|(_, v)| v.trim().strip_prefix("bytes "))
+                .find(|(k, _)| k.as_str().eq_ignore_ascii_case("content-range"))
+                .and_then(|(_, v)| v.as_str().trim().strip_prefix("bytes "))
                 .and_then(|v| v.split_once('-'))
                 .and_then(|(first, _)| first.parse::<u64>().ok())
                 .is_some_and(|first| first == at);
@@ -1940,7 +1981,8 @@ impl HttpOrigin<'_> {
         at: u64,
         len: usize,
         https_only: bool,
-    ) -> Result<blaze_http::Request, OriginError> {
+        alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Result<blaze_http::Request<'static>, OriginError> {
         let name = object.name();
         url_buf.clear();
         for part in [base.as_str().as_bytes(), b"/", name.as_str().as_bytes()] {
@@ -1951,10 +1993,10 @@ impl HttpOrigin<'_> {
         let last = at.checked_add(len_u64.saturating_sub(1)).ok_or(OriginError::Unreadable)?;
         Ok(blaze_http::Request {
             method: blaze_http::Method::Get,
-            url: text.into(),
+            url: blaze_own::String::from_str_in(text, alloc),
             range: Some(blaze_http::Range { first: at, last: Some(last) }),
-            headers: Default::default(),
-            body: Default::default(),
+            headers: blaze_own::Vec::new_in(alloc),
+            body: blaze_own::Vec::new_in(alloc),
             gzip: false,
             most: len_u64,
             https_only,
@@ -1966,7 +2008,7 @@ impl HttpOrigin<'_> {
         if into.is_empty() {
             return Ok(0);
         }
-        let req = Self::build_pooled_request(&self.at.base, &mut self.url, object, at, into.len(), pooled.https_only)?;
+        let req = Self::build_pooled_request(&self.at.base, &mut self.url, object, at, into.len(), pooled.https_only, pooled.alloc)?;
         let now = self.now_ns();
         let allowed = Duration::from_nanos(deadline_ns.saturating_sub(now));
         let (tx, rx) = blaze_core::chan::bounded(1);
@@ -2006,7 +2048,7 @@ impl HttpOrigin<'_> {
                     }
                     continue;
                 }
-                match Self::build_pooled_request(&self.at.base, &mut self.url, &req.object, req.at, req.into.len(), pooled.https_only) {
+                match Self::build_pooled_request(&self.at.base, &mut self.url, &req.object, req.at, req.into.len(), pooled.https_only, pooled.alloc) {
                     Ok(http_req) => {
                         let allowed = Duration::from_nanos(req.deadline_ns.saturating_sub(now));
                         let key = u64::try_from(i).unwrap_or(0);
@@ -2129,7 +2171,16 @@ impl HttpOrigin<'_> {
                     Ok(Finished::Answered(response)) => Ok(response),
                     // `NO_REDIRECTS` makes a redirect an error; a hop is never begun.
                     Ok(Finished::Redirected(next)) => {
-                        let _ = next.finish(&cx, &mut body);
+                        // The hop is finished only to close it, each further hop too (the
+                        // `Exchange` is linear); bounded as `Http::request` is, by the wire's
+                        // `Follow`, which refuses the hop past its most.
+                        let mut hop = next;
+                        loop {
+                            match hop.finish(&cx, &mut body) {
+                                Ok(Finished::Redirected(again)) => hop = again,
+                                Ok(Finished::Answered(_)) | Err(_) => break,
+                            }
+                        }
                         return Err(OriginError::Unreadable);
                     }
                     Err(error) => Err(error),
@@ -2190,13 +2241,8 @@ impl Remote<'_> {
             return Ok(());
         }
         self.said |= 1 << kind;
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut short = [0u8; 12];
-        for (at, byte) in key.0.0[..6].iter().enumerate() {
-            short[at * 2] = HEX[usize::from(byte >> 4)];
-            short[at * 2 + 1] = HEX[usize::from(byte & 15)];
-        }
-        let short = core::str::from_utf8(&short).map_err(|_| CliError::Text { what: "a key's hex" })?;
+        let short = blaze_hex::encode_into(&key.0.0[..6], &mut short).map_err(|_| CliError::Text { what: "a key's hex" })?;
         self.err.line(cx, format_args!("blaze: origin: record {short}… not fetched, computed here: {why}"))?;
         Ok(())
     }

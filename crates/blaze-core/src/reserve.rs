@@ -23,7 +23,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::fmt;
+use core::fmt;
 
 use blaze_own::Share;
 
@@ -126,7 +126,7 @@ impl fmt::Display for ReserveError {
     }
 }
 
-impl std::error::Error for ReserveError {}
+impl core::error::Error for ReserveError {}
 
 /// The planted bug the crash simulation must catch: the rename asked before the bytes are
 /// synced, so a crash after it can leave a torn record under the key.

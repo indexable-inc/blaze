@@ -13,8 +13,7 @@
 //! - Refusals name the sample: a first packet that is not a key frame, decode times that do not
 //!   rise, another timescale, a presentation before the first; and an empty file, a bad `hvcC`.
 
-use std::alloc::Global;
-
+use blaze_own::{Alloc, Vec as OwnVec, testing::heap};
 use blaze_sim::{Config, Tape};
 
 use crate::video::{Colour, ContentLight, Layout, Mastering, MuxError, Muxer, Packet, Track};
@@ -28,14 +27,19 @@ fn track(colour: Colour) -> Track<'static> {
     Track { width: 1920, height: 1080, timescale: TIMESCALE, hvcc: &HVCC, colour }
 }
 
-fn packet(data: Vec<u8>, dts: i64, pts: i64, duration: u32, key: bool) -> Packet<Global> {
-    Packet { data, pts, dts, duration, timescale: TIMESCALE, key }
+/// The test heap's allocator: what every packet and muxer here is made in.
+fn alloc() -> Alloc<'static> {
+    heap().alloc()
+}
+
+fn packet(data: Vec<u8>, dts: i64, pts: i64, duration: u32, key: bool) -> Packet<Alloc<'static>> {
+    Packet { data: OwnVec::from_slice_in(&data, alloc()), pts, dts, duration, timescale: TIMESCALE, key }
 }
 
 /// A run of packets as an encoder with B-frames gives them, in decode order: decode times
 /// rising by 1 to 3 ticks of `unit`, presentation at decode plus one or two units (so never
 /// before the first's), a key frame every `gop`, bytes random.
-fn draw_packets(tape: &Tape) -> Vec<Packet<Global>> {
+fn draw_packets(tape: &Tape) -> Vec<Packet<Alloc<'static>>> {
     let count = tape.int_in(1..=40u64, "packets") as usize;
     let gop = tape.int_in(1..=12u64, "gop") as usize;
     let unit = *tape.one_of(&[1i64, 1001, 3000], "unit");
@@ -138,13 +142,13 @@ struct Got {
 }
 
 /// The samples the packets should read back as.
-fn expected(packets: &[Packet<Global>]) -> Vec<Got> {
+fn expected(packets: &[Packet<Alloc<'static>>]) -> Vec<Got> {
     let d0 = packets[0].dts;
     packets
         .iter()
         .enumerate()
         .map(|(i, p)| Got {
-            data: p.data.clone(),
+            data: p.data.as_slice().to_vec(),
             dt: p.dts - d0,
             offset: p.pts - p.dts,
             duration: match packets.get(i + 1) {
@@ -272,8 +276,8 @@ fn read_fragmented(file: &[u8]) -> (Vec<Got>, u64) {
 }
 
 /// The whole file, taking the fragmented muxer's bytes as they come when `pieces`.
-fn mux(packets: &[Packet<Global>], layout: Layout, colour: Colour, pieces: bool) -> Result<Vec<u8>, MuxError> {
-    let mut muxer = Muxer::new(&track(colour), layout, Global)?;
+fn mux(packets: &[Packet<Alloc<'static>>], layout: Layout, colour: Colour, pieces: bool) -> Result<Vec<u8>, MuxError> {
+    let mut muxer = Muxer::new(&track(colour), layout, alloc())?;
     let mut file = Vec::new();
     for p in packets {
         muxer.push(p)?;
@@ -356,7 +360,7 @@ fn the_track_holds_its_hvcc_and_hdr10_colour() {
 fn refusals_name_the_sample() {
     let key = |dts, pts| packet(vec![1], dts, pts, 10, true);
     let other = |dts, pts| packet(vec![1], dts, pts, 10, false);
-    let run = |packets: &[Packet<Global>]| mux(packets, Layout::Progressive, Colour::BT709, false);
+    let run = |packets: &[Packet<Alloc<'static>>]| mux(packets, Layout::Progressive, Colour::BT709, false);
     assert!(matches!(run(&[other(0, 0)]), Err(MuxError::Order { sample: 0, .. })), "the first is not a key frame");
     assert!(
         matches!(run(&[key(0, 0), other(10, 10), other(10, 20)]), Err(MuxError::Order { sample: 2, .. })),
@@ -379,7 +383,7 @@ fn refusals_name_the_sample() {
     );
     assert_eq!(run(&[]), Err(MuxError::Empty), "an mp4 needs a packet");
     let short = Track { hvcc: &HVCC[..10], ..track(Colour::BT709) };
-    assert!(matches!(Muxer::new(&short, Layout::Fragmented, Global), Err(MuxError::Config { field: "hvcc", .. })));
+    assert!(matches!(Muxer::new(&short, Layout::Fragmented, alloc()), Err(MuxError::Config { field: "hvcc", .. })));
     let wide = Track { width: 70_000, ..track(Colour::BT709) };
-    assert!(matches!(Muxer::new(&wide, Layout::Progressive, Global), Err(MuxError::Config { field: "width", .. })));
+    assert!(matches!(Muxer::new(&wide, Layout::Progressive, alloc()), Err(MuxError::Config { field: "width", .. })));
 }

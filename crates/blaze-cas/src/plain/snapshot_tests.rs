@@ -16,13 +16,15 @@
 //! or none (read through the `Lent`, the model's independent source), and the model takes what
 //! the store kept.
 //!
-//! The planted controls, each caught by the oracle in its own words: a snapshot that commits the
-//! arena first (sees a put not yet committed), a lookup by the key's first eight bytes alone
-//! (keys here share their first eight bytes in four groups, so it returns another key's bytes),
-//! and a snapshot taken without making the store whole (a lazy reopen's rows not mapped).
+//! The planted controls, each caught by the oracle as its own [`SnapBroken`] variant (D165): a
+//! snapshot that commits the arena first (sees a put not yet committed), a lookup by the key's
+//! first eight bytes alone (keys here share their first eight bytes in four groups, so it
+//! returns another key's bytes), and a snapshot taken without making the store whole (a lazy
+//! reopen's rows not mapped).
 //!
 //! The model is `value(n)` under `key(n)`, never another store's answer.
 
+use core::fmt;
 use std::{collections::BTreeSet, path::Path};
 
 use blaze_core::{
@@ -30,18 +32,109 @@ use blaze_core::{
     sim::{Faults, Sim},
 };
 use blaze_ids::ContentId;
-use blaze_keyed::kind::{Namespace, Tag};
+use blaze_keyed::{
+    kind::{Namespace, Tag},
+    store::StoreError,
+};
 use blaze_mem::Frame;
-use blaze_sim::{Broke, Config as SimConfig, Tape};
+use blaze_sim::{Broken, Config as SimConfig, Tape};
 
 use super::super::{
     core::{Liveness, PlainConfig, TAGS, TIER_SEGMENTS_MOST},
     driven::{Cut, Driven},
-    lent::Lent,
+    lent::{Lent, LentError},
     test_root,
 };
-use super::{Snapshot, SnapshotPlant};
+use super::{Snapshot, SnapshotError, SnapshotPlant};
 use crate::Key;
+
+/// Where a read that broke the invariant was made.
+#[derive(Clone, Copy, Debug)]
+enum Through {
+    Snapshot,
+    AfterCutCommit,
+}
+
+/// What broke a history (D165): one variant per invariant, so a control names the one it must
+/// trip as a pattern, and the store's own refusals carried as their typed errors (moved in, so
+/// nothing is dropped: errors-must-be-handled.md). `Display` is only what a person reads.
+#[derive(Debug)]
+enum SnapBroken {
+    /// A read gave another key's bytes, or bytes no key was put with.
+    OtherBytes { key: u32, through: Through },
+    /// A key not committed when the snapshot was taken read through it.
+    Uncommitted { key: u32, generation: u64, segments: usize },
+    /// A committed key was absent through the snapshot.
+    Absent { key: u32, generation: u64, segments: usize },
+    /// A cut commit left `kept` of its `of` records: a commit is all or nothing.
+    CutPartial { kept: usize, of: usize },
+    /// A commit that returned lost its `of` records to a power cut (durable).
+    ReturnedLost { of: usize },
+    /// The store did not open in process `process`.
+    Open { process: u64, why: StoreError },
+    /// The `Lent` refused a step of the history (`doing`, of key `key` where it has one).
+    Refused { doing: &'static str, key: Option<u32>, why: LentError },
+    /// A snapshot could not be taken (`key` `None`), or a read of key `key` through it was refused.
+    Snapshot { key: Option<u32>, why: SnapshotError },
+}
+
+impl fmt::Display for SnapBroken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SnapBroken::OtherBytes { key, through } => write!(f, "{through:?}: key {key} read another key's bytes, or bytes no key was put with"),
+            SnapBroken::Uncommitted { key, generation, segments } => {
+                write!(f, "a key not committed when the snapshot was taken read through it (key {key}, snapshot of generation {generation}, {segments} segments)")
+            }
+            SnapBroken::Absent { key, generation, segments } => write!(f, "a committed key was absent through the snapshot (key {key}, snapshot of generation {generation}, {segments} segments)"),
+            SnapBroken::CutPartial { kept, of } => write!(f, "a cut commit left {kept} of its {of} records: a commit is all or nothing"),
+            SnapBroken::ReturnedLost { of } => write!(f, "a commit that returned lost its {of} records to a power cut (durable)"),
+            SnapBroken::Open { process, why } => write!(f, "the store did not open in process {process}: {why}"),
+            SnapBroken::Refused { doing, key: None, why } => write!(f, "{doing} was refused: {why}"),
+            SnapBroken::Refused { doing, key: Some(key), why } => write!(f, "{doing} of key {key} was refused: {why}"),
+            SnapBroken::Snapshot { key: None, why } => write!(f, "a snapshot could not be taken: {why}"),
+            SnapBroken::Snapshot { key: Some(key), why } => write!(f, "a snapshot read of key {key} was refused: {why}"),
+        }
+    }
+}
+
+/// The oracle's finding.
+type Broke = Broken<SnapBroken>;
+
+/// The `Lent`'s refusal of `doing` (of key `key`), as the oracle's finding: the error moved in.
+fn refused(doing: &'static str, key: Option<u32>, why: LentError) -> Broke {
+    Broken::Oracle(SnapBroken::Refused { doing, key, why })
+}
+
+/// A finding of the oracle's own.
+fn oracle(broken: SnapBroken) -> Broke {
+    Broken::Oracle(broken)
+}
+
+blaze_sim::plants! {
+    /// The bugs of [`SnapshotPlant`] a history over `Visibility::AfterCommit` can have (the
+    /// shared arena's two are arena_tests.rs's: [`blaze_sim::controls`] runs every plant of the
+    /// enum it is given, and these histories never read the shared arena).
+    enum SnapPlant breaks SnapBroken {
+        None,
+        /// [`SnapshotPlant::CommitsFirst`].
+        CommitsFirst => SnapBroken::Uncommitted { .. },
+        /// [`SnapshotPlant::ShortPrefix`].
+        ShortPrefix => SnapBroken::OtherBytes { .. },
+        /// [`SnapshotPlant::SkipsMapAll`].
+        SkipsMapAll => SnapBroken::Absent { .. },
+    }
+}
+
+impl SnapPlant {
+    fn snapshot(self) -> SnapshotPlant {
+        match self {
+            SnapPlant::None => SnapshotPlant::None,
+            SnapPlant::CommitsFirst => SnapshotPlant::CommitsFirst,
+            SnapPlant::ShortPrefix => SnapshotPlant::ShortPrefix,
+            SnapPlant::SkipsMapAll => SnapshotPlant::SkipsMapAll,
+        }
+    }
+}
 
 /// A process's store, its arena in the run's frame.
 type Store<'f> = Lent<Sim, &'f Frame>;
@@ -60,11 +153,6 @@ const ALL: u32 = KEYS + FILL * FILLS_MOST;
 const PREFIXES: u32 = 4;
 /// Readers, each holding at most one snapshot.
 const READERS: usize = 4;
-
-/// The oracle's words, one per way the invariant breaks (each control names its own).
-const OTHER_BYTES: &str = "read another key's bytes, or bytes no key was put with";
-const UNCOMMITTED: &str = "a key not committed when the snapshot was taken read through it";
-const ABSENT: &str = "a committed key was absent through the snapshot";
 
 /// What a passing run has to have reached at least once.
 const REACH: &[&str] = &[
@@ -113,7 +201,7 @@ fn value(n: u32) -> Vec<u8> {
 }
 
 fn open(sim: Sim, process: u64, boot: u64, root: &Frame) -> Result<Store<'_>, Broke> {
-    let store = Driven::with(sim, Path::new("/sim"), cfg(process, boot, root), root).map_err(|why| Broke::Oracle(format!("the store did not open in process {process}: {why}")))?;
+    let store = Driven::with(sim, Path::new("/sim"), cfg(process, boot, root), root).map_err(|why| oracle(SnapBroken::Open { process, why }))?;
     Ok(Lent::new(store, root))
 }
 
@@ -165,16 +253,14 @@ struct Reader<'f> {
 /// absent. `now`: what is committed now, to mark a key committed since that it does not see.
 fn sweep(tape: &Tape, reader: &Reader<'_>, now: &BTreeSet<u32>) -> Result<(), Broke> {
     for n in 0..=ALL {
-        let got = reader.snapshot.get(&key(n)).map_err(|why| Broke::Oracle(format!("a snapshot read of key {n} was refused: {why}")))?;
+        let got = reader.snapshot.get(&key(n)).map_err(|why| oracle(SnapBroken::Snapshot { key: Some(n), why }))?;
         let was = reader.committed.contains(&n);
-        let why = match got {
-            Some(bytes) if bytes != value(n).as_slice() => Some(OTHER_BYTES),
-            Some(_) if !was => Some(UNCOMMITTED),
-            None if was => Some(ABSENT),
-            _ => None,
-        };
-        if let Some(why) = why {
-            return Err(Broke::Oracle(format!("{why} (key {n}, snapshot of generation {}, {} segments)", reader.snapshot.generation(), reader.snapshot.segments())));
+        let (generation, segments) = (reader.snapshot.generation(), reader.snapshot.segments());
+        match got {
+            Some(bytes) if bytes != value(n).as_slice() => return Err(oracle(SnapBroken::OtherBytes { key: n, through: Through::Snapshot })),
+            Some(_) if !was => return Err(oracle(SnapBroken::Uncommitted { key: n, generation, segments })),
+            None if was => return Err(oracle(SnapBroken::Absent { key: n, generation, segments })),
+            _ => {}
         }
         if got.is_none() && !was && now.contains(&n) {
             tape.reached("a key committed after a live snapshot was taken was absent through it");
@@ -185,7 +271,7 @@ fn sweep(tape: &Tape, reader: &Reader<'_>, now: &BTreeSet<u32>) -> Result<(), Br
 
 /// A snapshot of `lent`, its list in the same frame as the store's arena.
 fn take<'f>(lent: &Store<'f>, plant: SnapshotPlant) -> Result<Snapshot<&'f Frame>, Broke> {
-    lent.snapshot_planted(*lent.alloc(), plant).map_err(|why| Broke::Oracle(format!("a snapshot could not be taken: {why}")))
+    lent.snapshot_planted(*lent.alloc(), plant).map_err(|why| oracle(SnapBroken::Snapshot { key: None, why }))
 }
 
 /// The process gone (every snapshot with it), the machine after `power`, the next process.
@@ -205,7 +291,8 @@ fn reopen<'f>(lent: Store<'f>, power: bool, process: &mut u64, boot: &mut u64) -
 
 /// One history under `plant`: see the module's docs. Each history is a run of its own: its
 /// processes' arenas and its snapshots in a frame of that run, given back before the next.
-fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
+fn history(tape: &Tape, plant: SnapPlant) -> Result<(), Broke> {
+    let plant = plant.snapshot();
     let seed = tape.next_u64("sim seed");
     let ops = tape.vec(1..=80, "ops", op);
     let (mut process, mut boot) = (1u64, 1u64);
@@ -218,7 +305,7 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
     let mut fresh = false;
     let mut fills = 0u32;
     let put = |lent: &Store<'_>, n: u32, committed: &BTreeSet<u32>, pending: &mut BTreeSet<u32>| -> Result<(), Broke> {
-        lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| Broke::Oracle(format!("a put of key {n} was refused: {why}")))?;
+        lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| refused("a put", Some(n), why))?;
         if !committed.contains(&n) {
             pending.insert(n);
         }
@@ -230,7 +317,7 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
                 for n in keys {
                     put(&lent, n, &committed, &mut pending)?;
                 }
-                lent.commit().map_err(|why| Broke::Oracle(format!("a phase's commit failed: {why}")))?;
+                lent.commit().map_err(|why| refused("a phase's commit", None, why))?;
                 committed.append(&mut pending);
                 fresh = false;
             }
@@ -239,7 +326,7 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
                 fresh = false;
             }
             Op::Commit => {
-                lent.commit().map_err(|why| Broke::Oracle(format!("a commit failed: {why}")))?;
+                lent.commit().map_err(|why| refused("a commit", None, why))?;
                 committed.append(&mut pending);
                 fresh = false;
             }
@@ -254,7 +341,7 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
             Op::Fill if fills < FILLS_MOST => {
                 for i in 0..FILL {
                     put(&lent, KEYS + fills * FILL + i, &committed, &mut pending)?;
-                    lent.commit().map_err(|why| Broke::Oracle(format!("a fill's commit failed: {why}")))?;
+                    lent.commit().map_err(|why| refused("a fill's commit", None, why))?;
                     committed.append(&mut pending);
                 }
                 fills += 1;
@@ -262,7 +349,7 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
             }
             Op::Fill => {}
             Op::Compact => {
-                let slices = lent.compact(8).map_err(|why| Broke::Oracle(format!("compaction failed: {why}")))?;
+                let slices = lent.compact(8).map_err(|why| refused("a compaction", None, why))?;
                 let merged = slices.iter().any(|it| it.segments > 0 && !it.aborted);
                 if merged && readers.iter().any(Option::is_some) {
                     tape.reached("a compaction merged segments while a snapshot lived");
@@ -279,24 +366,24 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
                 readers.iter_mut().for_each(|reader| *reader = None);
                 let cut: BTreeSet<u32> = core::mem::take(&mut pending);
                 lent.cut(Some(Cut::After(after)));
-                let returned = lent.commit().is_ok();
+                let returned = super::super::lent::reached_or_cut(lent.commit()).map_err(|why| refused("a cut commit (by more than the cut)", None, why))?;
                 lent = reopen(lent, true, &mut process, &mut boot)?;
                 fresh = true;
                 // What the store kept of the cut commit, read through the `Lent` (not a
                 // snapshot): all of it, or none, and all of it when the commit returned (durable).
                 let mut kept = 0usize;
                 for &n in &cut {
-                    match lent.get(&key(n)).map_err(|why| Broke::Oracle(format!("a read after a cut commit was refused: {why}")))? {
-                        Some(got) if got.bytes != value(n).as_slice() => return Err(Broke::Oracle(format!("after a cut commit, key {n} {OTHER_BYTES}"))),
+                    match lent.get(&key(n)).map_err(|why| refused("a read after a cut commit", Some(n), why))? {
+                        Some(got) if got.bytes != value(n).as_slice() => return Err(oracle(SnapBroken::OtherBytes { key: n, through: Through::AfterCutCommit })),
                         Some(_) => kept += 1,
                         None => {}
                     }
                 }
                 if kept != 0 && kept != cut.len() {
-                    return Err(Broke::Oracle(format!("a cut commit left {kept} of its {} records: a commit is all or nothing", cut.len())));
+                    return Err(oracle(SnapBroken::CutPartial { kept, of: cut.len() }));
                 }
                 if returned && kept != cut.len() {
-                    return Err(Broke::Oracle(format!("a commit that returned lost its {} records to a power cut (durable)", cut.len())));
+                    return Err(oracle(SnapBroken::ReturnedLost { of: cut.len() }));
                 }
                 if kept == cut.len() {
                     committed.extend(cut);
@@ -310,9 +397,9 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
     }
     // Every snapshot dropped; a later commit and a compaction; a NEW snapshot reads everything.
     readers.clear();
-    lent.commit().map_err(|why| Broke::Oracle(format!("the last commit failed: {why}")))?;
+    lent.commit().map_err(|why| refused("the last commit", None, why))?;
     committed.append(&mut pending);
-    lent.compact(8).map_err(|why| Broke::Oracle(format!("the last compaction failed: {why}")))?;
+    lent.compact(8).map_err(|why| refused("the last compaction", None, why))?;
     let last = Reader { snapshot: take(&lent, plant)?, committed: committed.clone() };
     sweep(tape, &last, &committed)
 }
@@ -323,27 +410,17 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
 /// snapshot after a commit and a compaction reads everything committed.
 #[test]
 fn a_snapshot_reads_what_was_committed_before_it_through_commits_compactions_and_crashes() {
-    blaze_sim::check(SimConfig::DEFAULT.must_reach(REACH), |tape| history(tape, SnapshotPlant::None));
+    blaze_sim::check(SimConfig::DEFAULT.must_reach(REACH), |tape| history(tape, SnapPlant::None));
 }
 
-/// Control: a snapshot that commits the arena first sees a put not committed when it was asked.
+/// Controls: a snapshot that commits the arena first sees a put not committed when it was asked
+/// ([`SnapBroken::Uncommitted`]); a lookup by the first eight bytes of the key returns another
+/// key's bytes when two keys share them ([`SnapBroken::OtherBytes`]); a snapshot taken without
+/// making the store whole (a lazy reopen maps a segment at its first probe) misses committed
+/// keys of the rows not mapped yet ([`SnapBroken::Absent`]).
 #[test]
-fn the_oracle_catches_a_snapshot_that_sees_an_uncommitted_put() {
-    blaze_sim::control(SimConfig::cases(256), SnapshotPlant::None, SnapshotPlant::CommitsFirst, UNCOMMITTED, history);
-}
-
-/// Control: a lookup by the first eight bytes of the key returns another key's bytes when two
-/// keys share them.
-#[test]
-fn the_oracle_catches_a_lookup_by_the_short_prefix() {
-    blaze_sim::control(SimConfig::cases(256), SnapshotPlant::None, SnapshotPlant::ShortPrefix, OTHER_BYTES, history);
-}
-
-/// Control: a snapshot taken without making the store whole (a lazy reopen maps a segment at
-/// its first probe) misses committed keys of the rows not mapped yet.
-#[test]
-fn the_oracle_catches_a_snapshot_over_a_lazy_store() {
-    blaze_sim::control(SimConfig::cases(256), SnapshotPlant::None, SnapshotPlant::SkipsMapAll, ABSENT, history);
+fn the_oracle_catches_every_snapshot_plant() {
+    blaze_sim::controls(SimConfig::cases(256), history);
 }
 
 /// `Snapshot` is read from eight threads at once (std's scoped threads: the `Lent` stays on this

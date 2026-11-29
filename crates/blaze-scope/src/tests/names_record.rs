@@ -65,7 +65,7 @@ fn case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).map_err(|e| Broke::Harness(format!("names: {e:?}")))?;
     PLANT.with(|p| p.set(plant));
-    let records: Result<Vec<&'static [u8]>, _> = all.iter().map(|n| encode(n, g).map(|b| aligned(&b, bump))).collect();
+    let records: Result<Vec<&'static [u8]>, _> = all.iter().map(|n| encode(blaze_own::Arena::of(bump), n).map(|b| aligned(&b, bump))).collect();
     PLANT.with(|p| p.set(Plant::None));
     let records = records.map_err(|e| Broke::Harness(format!("encode: {e:?}")))?;
     let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();

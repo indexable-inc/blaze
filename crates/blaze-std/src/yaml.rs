@@ -1268,10 +1268,10 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
             let Some(b) = self.cur.bump_byte() else {
                 return Err(err_pos.err(YamlWhy::InvalidUnicodeEscape));
             };
-            let Some(nibble) = hex_nibble(b) else {
+            let Some(nibble) = blaze_hex::nibble(b) else {
                 return Err(err_pos.err(YamlWhy::InvalidUnicodeEscape));
             };
-            val = (val << 4) | nibble;
+            val = (val << 4) | u32::from(nibble);
         }
         char::from_u32(val).ok_or_else(|| err_pos.err(YamlWhy::InvalidUnicodeEscape))
     }
@@ -1580,16 +1580,6 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
 // ================================================================================================
 // YAML 1.2 Core Schema Scalar Resolution
 // ================================================================================================
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u32> {
-    match b {
-        b'0'..=b'9' => Some(u32::from(b - b'0')),
-        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
-        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
-        _ => None,
-    }
-}
 
 fn resolve_core_scalar<A: Allocator>(s: &str, alloc: A) -> Result<Value<A>, AllocFailure> {
     if matches!(s, "" | "null" | "Null" | "NULL" | "~") {

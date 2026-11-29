@@ -1,6 +1,11 @@
 //! The window: raw AppKit (NSApplication, one NSWindow, one flipped layer-hosting NSView over a CAMetalLayer), after
 //! den-native's window.rs. Frames come from a `CAMetalDisplayLink`, paused whenever the app is idle; the daemon's threads
 //! wake it through the main queue.
+//!
+//! A driver over AppKit, Core Animation and Metal (objc2): it owns the OS handles, turns AppKit's callbacks into calls on
+//! the app, and decides nothing. AppKit's callbacks (the view's methods, the delegate's, run-loop timers) give no place
+//! to pass state, so the window's state is the one main-thread `STATE` cell ([`with`]) and the wake counters are atomics
+//! shared with the daemon's threads; the launch's grants ride in the delegate's ivars.
 use crate::app::{App, Chrome, KeyMods, MenuLine, Outcome};
 use crate::gpu::{self, Dest, Renderer};
 use crate::single::{self, Ask};
@@ -8,7 +13,7 @@ use crate::term::{self, Button, KeyAction};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
@@ -31,9 +36,9 @@ use objc2_quartz_core::{
     CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
     CAMetalLayer, kCAGravityTopLeft,
 };
-use std::cell::{OnceCell, RefCell};
+use core::cell::{OnceCell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const INITIAL: (f64, f64) = (1180.0, 760.0);
 /// Frame rates: while anything moves, and while only a breath moves.
@@ -72,6 +77,8 @@ struct State {
     maps: maps::Maps,
     /// The window is tucked away: its turn's item floating at the screen's corner (mini.rs).
     mini: Option<mini::Mini>,
+    /// `HARNESS_NATIVE_FRAMELOG`'s log, when it asked for one ([`framelog`]).
+    framelog: Option<framelog::FrameLog>,
 }
 
 /// Tuck the window away for chat `sid`: it is ordered out and the chat's item floats until a press on it (or the Dock
@@ -81,7 +88,7 @@ fn tuck(st: &mut State, sid: u64) {
     if let Some(old) = st.mini.take() {
         old.close();
     }
-    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| {
         let now = objc2_quartz_core::CACurrentMediaTime();
         with(|st| {
             let Some(m) = st.mini.as_mut() else { return };
@@ -127,8 +134,14 @@ thread_local! {
     /// The key event the input method is interpreting, and whether text was being composed when it came: the
     /// NSTextInputClient calls during `interpretKeyEvents` take it when they consume it.
     static IME_KEY: RefCell<Option<(Retained<NSEvent>, bool)>> = const { RefCell::new(None) };
-    /// The session `HARNESS_NATIVE_SELECT` asked for, for the window to show once it is made.
-    static SELECT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [`run`] hands the window it makes once AppKit has finished launching: `main`'s grants, and the session
+/// `HARNESS_NATIVE_SELECT` asked for. The app delegate holds it (its ivars) until `applicationDidFinishLaunching:`,
+/// the callback AppKit gives no other place to pass it to.
+struct Launch {
+    grants: crate::Grants,
+    select: Option<u64>,
 }
 
 fn composing() -> bool {
@@ -188,7 +201,7 @@ fn wake() {
 static UNSEEN: AtomicBool = AtomicBool::new(false);
 
 /// How long a wake out of sight waits before its step, so a burst of messages is one step.
-const UNSEEN_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+const UNSEEN_STEP: core::time::Duration = core::time::Duration::from_millis(100);
 
 fn step_unseen_soon() {
     let when = dispatch2::DispatchTime::try_from(UNSEEN_STEP).expect("a short delay");
@@ -242,12 +255,14 @@ fn wake_from_any_thread() -> Arc<dyn Fn() + Send + Sync> {
         // Only unpause: the frame drains the message and draws on if it changed anything (`daemon`), else sleeps again.
         DispatchQueue::main().exec_async(move || {
             with(|st| {
-                framelog::wake(
-                    st.link.isPaused(),
-                    st.window
-                        .occlusionState()
-                        .contains(objc2_app_kit::NSWindowOcclusionState::Visible),
-                );
+                if let Some(log) = st.framelog.as_mut() {
+                    log.wake(
+                        st.link.isPaused(),
+                        st.window
+                            .occlusionState()
+                            .contains(objc2_app_kit::NSWindowOcclusionState::Visible),
+                    );
+                }
                 st.link.setPaused(false);
             });
         });
@@ -261,7 +276,7 @@ static FRAMES_DRAWN: AtomicU64 = AtomicU64::new(0);
 /// on by the time slept (den-native's `mascot_rest`), unless a frame was drawn meanwhile (their clocks ran with it).
 fn arm_kip_nap(secs: f64) {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    let Ok(when) = dispatch2::DispatchTime::try_from(std::time::Duration::from_secs_f64(secs.clamp(0.05, 60.0))) else {
+    let Ok(when) = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs.clamp(0.05, 60.0))) else {
         return;
     };
     let _ = DispatchQueue::main().after(when, move || {
@@ -279,7 +294,7 @@ fn arm_kip_nap(secs: f64) {
 /// away, unless a frame was drawn meanwhile (that frame armed the next wake itself, if one is still due).
 fn arm_linger(secs: f64) {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    let Ok(when) = dispatch2::DispatchTime::try_from(std::time::Duration::from_secs_f64(secs.clamp(0.02, 60.0))) else {
+    let Ok(when) = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs.clamp(0.02, 60.0))) else {
         return;
     };
     let _ = DispatchQueue::main().after(when, move || {
@@ -308,7 +323,7 @@ fn screen_headroom(view: &NSView) -> Headroom {
 /// How often an idle app on an HDR-capable screen looks at the headroom again: AppKit posts nothing when it moves (with
 /// brightness, or as other HDR content comes and goes; no public notification exists and CoreDisplay's private
 /// `CDNotificationRegisterCallback` is undocumented), and a drawn frame reads it anyway.
-const HEADROOM_WATCH: std::time::Duration = std::time::Duration::from_millis(500);
+const HEADROOM_WATCH: core::time::Duration = core::time::Duration::from_millis(500);
 
 /// The app went idle on a screen with room past white: look at the headroom once in [`HEADROOM_WATCH`] and draw again
 /// only if it moved (the frame re-arms this when it idles again), unless a frame was drawn meanwhile.
@@ -350,7 +365,7 @@ fn arm_stats_tick() {
 
 /// Hover help owns one short deadline while the view is idle. A generation makes a late callback inert.
 fn arm_tooltip(generation: u64, secs: f64) {
-    let when = dispatch2::DispatchTime::try_from(std::time::Duration::from_secs_f64(secs))
+    let when = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs))
         .expect("hover help's bounded dwell");
     let _ = DispatchQueue::main().after(when, move || {
         if with(|st| st.app.tooltip_woke(generation)).unwrap_or(false) { wake(); }
@@ -951,7 +966,7 @@ impl HarnessView {
     /// title bar, the title past them on the same line), re-centring the lights when AppKit has put them elsewhere.
     fn sync_chrome(&self) {
         with(|st| {
-            let c = chrome(&st.window);
+            let c = chrome(&st.window, st.app.config().is_set(crate::config::Var::ChromeLog));
             st.app.set_chrome(c);
             st.link.setPaused(false);
         });
@@ -1047,14 +1062,16 @@ impl HarnessView {
             // The Map cards the frame painted, each under its live map (maps.rs).
             let cards = st.app.take_maps();
             st.maps.sync(&st.window, &cards, st.app.zoom());
-            framelog::note(
-                entered,
-                t,
-                present,
-                built,
-                objc2_quartz_core::CACurrentMediaTime(),
-                f32::from_bits(st.renderer.gpu_clock().load(Ordering::Relaxed)),
-            );
+            if let Some(log) = st.framelog.as_mut() {
+                log.note(
+                    entered,
+                    t,
+                    present,
+                    built,
+                    objc2_quartz_core::CACurrentMediaTime(),
+                    f32::from_bits(st.renderer.gpu_clock().load(Ordering::Relaxed)),
+                );
+            }
             if st.app.title != st.title {
                 st.title.clone_from(&st.app.title);
                 st.window.setTitle(&NSString::from_str(&st.title));
@@ -1123,8 +1140,8 @@ impl HarnessView {
 fn bench_clock(view: &Retained<HarnessView>, hz: f64) {
     let view = view.clone();
     let tex: RefCell<Option<gpu::Tex>> = RefCell::new(None);
-    let last = std::cell::Cell::new(0.0f64);
-    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+    let last = core::cell::Cell::new(0.0f64);
+    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| {
         let Some((paused, texture)) = with(|st| {
             let size = st.layer.drawableSize();
             let (w, h) = (size.width.max(1.0) as usize, size.height.max(1.0) as usize);
@@ -1162,37 +1179,37 @@ fn bench_clock(view: &Retained<HarnessView>, hz: f64) {
 
 /// `HARNESS_NATIVE_FRAMELOG=<path>`: one line a display-link callback (media-time seconds: entered, target, target
 /// presentation, app frame built, render returned; then the last GPU time in ms), for measuring the frame clock against real timestamps.
+/// A driver over the file system (std's `File` until bstd's `Dir` grant reaches the app: a stated gap).
 mod framelog {
     use std::io::Write;
-    use std::sync::{Mutex, OnceLock};
-    static LOG: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
-    static WAKES: Mutex<(f64, u32)> = Mutex::new((0.0, 0));
-    /// A daemon wake reached the main thread: once a second, how many came, whether the link was paused, and whether the
-    /// window is visible (an occluded window's display link stops calling).
-    pub fn wake(paused: bool, visible: bool) {
-        if std::env::var_os("HARNESS_NATIVE_FRAMELOG").is_none() {
-            return;
-        }
-        let now = objc2_quartz_core::CACurrentMediaTime();
-        let mut w = WAKES.lock().unwrap();
-        w.1 += 1;
-        if now - w.0 >= 1.0 {
-            eprintln!("framelog: {now:.3} wakes={} paused={paused} visible={visible}", w.1);
-            *w = (now, 0);
-        }
+
+    /// The log the window's state owns (its field, made once when the window is): the file, and the wakes counted
+    /// since the last line about them.
+    pub struct FrameLog {
+        file: std::io::BufWriter<std::fs::File>,
+        wakes: (f64, u32),
     }
-    pub fn note(entered: f64, target: f64, present: f64, built: f64, rendered: f64, gpu_ms: f32) {
-        let log = LOG.get_or_init(|| {
-            std::env::var_os("HARNESS_NATIVE_FRAMELOG")
-                .and_then(|p| std::fs::File::create(p).ok())
-                .map(|f| Mutex::new(std::io::BufWriter::new(f)))
-        });
-        if let Some(l) = log {
-            let mut w = l.lock().unwrap();
-            let _ = writeln!(
-                w,
-                "{entered:.6} {target:.6} {present:.6} {built:.6} {rendered:.6} {gpu_ms:.3}"
-            );
+
+    impl FrameLog {
+        /// The log at `path` (`HARNESS_NATIVE_FRAMELOG`), made anew; the file system's refusal named.
+        pub fn create(path: &str) -> std::io::Result<FrameLog> {
+            Ok(FrameLog { file: std::io::BufWriter::new(std::fs::File::create(path)?), wakes: (0.0, 0) })
+        }
+
+        /// A daemon wake reached the main thread: once a second, how many came, whether the link was paused, and
+        /// whether the window is visible (an occluded window's display link stops calling).
+        pub fn wake(&mut self, paused: bool, visible: bool) {
+            let now = objc2_quartz_core::CACurrentMediaTime();
+            self.wakes.1 += 1;
+            if now - self.wakes.0 >= 1.0 {
+                eprintln!("framelog: {now:.3} wakes={} paused={paused} visible={visible}", self.wakes.1);
+                self.wakes = (now, 0);
+            }
+        }
+
+        pub fn note(&mut self, entered: f64, target: f64, present: f64, built: f64, rendered: f64, gpu_ms: f32) {
+            let w = &mut self.file;
+            let _ = writeln!(w, "{entered:.6} {target:.6} {present:.6} {built:.6} {rendered:.6} {gpu_ms:.3}");
             let _ = w.flush();
         }
     }
@@ -1300,18 +1317,19 @@ fn set_lights(window: &NSWindow, alpha: f32) {
 }
 
 /// `HARNESS_NATIVE_APPEARANCE=light|dark`: this app's appearance (NSApp.appearance), not the system's; for captures.
-fn force_appearance(app: &NSApplication) {
-    let name = match std::env::var("HARNESS_NATIVE_APPEARANCE").as_deref() {
+fn force_appearance(app: &NSApplication, config: &crate::config::Config) {
+    let name = match config.get(crate::config::Var::Appearance) {
         // SAFETY: the appearance names are valid static strings.
-        Ok("light") => unsafe { NSAppearanceNameAqua },
-        Ok("dark") => unsafe { NSAppearanceNameDarkAqua },
+        Some("light") => unsafe { NSAppearanceNameAqua },
+        Some("dark") => unsafe { NSAppearanceNameDarkAqua },
         _ => return,
     };
     app.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
 }
 
-/// The title-bar strip of `window` (none in fullscreen, where AppKit hides it), its traffic lights moved to its centre line.
-fn chrome(window: &NSWindow) -> Chrome {
+/// The title-bar strip of `window` (none in fullscreen, where AppKit hides it), its traffic lights moved to its centre line;
+/// told on standard error when `log` (`HARNESS_NATIVE_CHROME_LOG`).
+fn chrome(window: &NSWindow, log: bool) -> Chrome {
     if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
         return Chrome::default();
     }
@@ -1335,7 +1353,7 @@ fn chrome(window: &NSWindow) -> Chrome {
         }
         right = right.max(r.origin.x + r.size.width);
     }
-    if std::env::var_os("HARNESS_NATIVE_CHROME_LOG").is_some() {
+    if log {
         eprintln!("harness-native: chrome strip={strip} lights_right={right}");
     }
     Chrome {
@@ -1349,13 +1367,13 @@ fn chrome(window: &NSWindow) -> Chrome {
 /// a Space (and the screen); `windowChromeChanged:` handles its exit the same way.
 fn chrome_test(_window: &NSWindow) {
     fn later(secs: f64, f: fn(&NSWindow)) {
-        let when = dispatch2::DispatchTime::try_from(std::time::Duration::from_secs_f64(secs))
+        let when = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs))
             .expect("a short delay");
         let _ = DispatchQueue::main().after(when, move || {
-            let w = with(|st| st.window.clone());
-            if let Some(w) = w {
+            let w = with(|st| (st.window.clone(), st.app.config().is_set(crate::config::Var::ChromeLog)));
+            if let Some((w, log)) = w {
                 f(&w);
-                eprintln!("harness-native: chrome test step at {secs}s: {:?}", chrome(&w));
+                eprintln!("harness-native: chrome test step at {secs}s: {:?}", chrome(&w, log));
             }
         });
     }
@@ -1368,11 +1386,35 @@ fn chrome_test(_window: &NSWindow) {
 
 /// `HARNESS_NATIVE_NO_ACTIVATE`: show the window behind whatever has focus, without activating the app or taking the
 /// keyboard (for captures while someone is using the Mac).
-fn no_activate() -> bool {
-    std::env::var_os("HARNESS_NATIVE_NO_ACTIVATE").is_some()
+fn no_activate(config: &crate::config::Config) -> bool {
+    config.is_set(crate::config::Var::NoActivate)
 }
 
-fn make_window(mtm: MainThreadMarker) -> Result<(), String> {
+fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
+    let Launch { grants, select } = launch;
+    use crate::config::Var;
+    let config = &grants.config;
+    let framelog = match config.get(Var::FrameLog) {
+        Some(path) => Some(
+            framelog::FrameLog::create(path)
+                .map_err(|e| format!("HARNESS_NATIVE_FRAMELOG={path}: {e}"))?,
+        ),
+        None => None,
+    };
+    let no_activate = no_activate(config);
+    let fold_sidebar = config.is(Var::Sidebar, "0");
+    let material = match config.get(Var::Material) {
+        Some("sidebar") => NSVisualEffectMaterial::Sidebar,
+        Some("hud") => NSVisualEffectMaterial::HUDWindow,
+        _ => NSVisualEffectMaterial::UnderWindowBackground,
+    };
+    let vibrancy_active = config.is(Var::Vibrancy, "active");
+    let frame = config
+        .get(Var::Frame)
+        .and_then(|v| v.split(',').map(|p| p.trim().parse::<f64>().ok()).collect::<Option<Vec<_>>>())
+        .and_then(|v| <[f64; 4]>::try_from(v).ok());
+    let chrome_test_on = config.is_set(Var::ChromeTest);
+    let bench = config.parsed::<f64>(Var::BenchHz).filter(|hz| *hz > 0.0);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(INITIAL.0, INITIAL.1));
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -1403,7 +1445,8 @@ fn make_window(mtm: MainThreadMarker) -> Result<(), String> {
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
 
-    let renderer = Renderer::new(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?);
+    let renderer = Renderer::compiled(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, grants.alloc)
+        .map_err(|e| format!("{}", blaze_text::Shown(&e)))?;
     let layer = CAMetalLayer::new();
     layer.setDevice(Some(&**renderer.device()));
     layer.setPixelFormat(gpu::PIXEL_FORMAT);
@@ -1449,10 +1492,6 @@ fn make_window(mtm: MainThreadMarker) -> Result<(), String> {
     link.setDelegate(Some(ProtocolObject::from_ref(&*view)));
     link.setPreferredFrameRateRange(LIVE);
     link.setPreferredFrameLatency(1.0);
-    let bench = std::env::var("HARNESS_NATIVE_BENCH_HZ")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|hz| *hz > 0.0);
     if let Some(hz) = bench {
         bench_clock(&view, hz);
     } else {
@@ -1460,7 +1499,7 @@ fn make_window(mtm: MainThreadMarker) -> Result<(), String> {
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
     }
 
-    let mut app = App::new(wake_from_any_thread())?;
+    let mut app = App::new(wake_from_any_thread(), grants)?;
     app.set_gpu_clock(renderer.gpu_clock());
     app.set_media(renderer.media());
     // The world served to agents, and the edits saved from it replayed (src/world_api.rs): the window's only.
@@ -1469,10 +1508,10 @@ fn make_window(mtm: MainThreadMarker) -> Result<(), String> {
     if let Err(e) = app.start_sound() {
         eprintln!("harness-native: sound: {e}");
     }
-    if std::env::var("HARNESS_NATIVE_SIDEBAR").as_deref() == Ok("0") {
+    if fold_sidebar {
         app.fold_sidebar_now();
     }
-    if let Some(sid) = SELECT.with(std::cell::Cell::get) {
+    if let Some(sid) = select {
         app.select_session(sid);
     }
     // The menu bar, from the keys' actions and bindings (rebuilt in `frame` when they are loaded again).
@@ -1504,6 +1543,7 @@ fn make_window(mtm: MainThreadMarker) -> Result<(), String> {
             overlays,
             maps,
             mini: None,
+            framelog,
         })
     });
     // The sidebar's material behind the whole window (Finder's, Zed's): the main card covers it with an opaque plate,
@@ -1511,14 +1551,10 @@ fn make_window(mtm: MainThreadMarker) -> Result<(), String> {
     // shows blurred through the sidebar only. It follows the window's appearance, as the scene's fills do (`is_dark`).
     let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), rect);
     // HARNESS_NATIVE_MATERIAL=sidebar|under|hud: the vibrancy material under the sidebar's tint plate.
-    effect.setMaterial(match std::env::var("HARNESS_NATIVE_MATERIAL").as_deref() {
-        Ok("sidebar") => NSVisualEffectMaterial::Sidebar,
-        Ok("hud") => NSVisualEffectMaterial::HUDWindow,
-        _ => NSVisualEffectMaterial::UnderWindowBackground,
-    });
+    effect.setMaterial(material);
     effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     // HARNESS_NATIVE_VIBRANCY=active: always the active material (captures of a window that never takes the keyboard).
-    effect.setState(if std::env::var("HARNESS_NATIVE_VIBRANCY").as_deref() == Ok("active") {
+    effect.setState(if vibrancy_active {
         NSVisualEffectState::Active
     } else {
         NSVisualEffectState::FollowsWindowActiveState
@@ -1602,35 +1638,30 @@ fn make_window(mtm: MainThreadMarker) -> Result<(), String> {
     window.center();
     // `HARNESS_NATIVE_FRAME=x,y,w,h` (points, from the main screen's top left): where the window goes, for measuring the
     // frame clock in a corner no other window covers (an occluded window's display link stops calling).
-    if let Some([x, y, w, h]) = std::env::var("HARNESS_NATIVE_FRAME")
-        .ok()
-        .and_then(|v| {
-            v.split(',').map(|p| p.trim().parse::<f64>().ok()).collect::<Option<Vec<_>>>()
-        })
-        .and_then(|v| <[f64; 4]>::try_from(v).ok())
-    {
+    if let Some([x, y, w, h]) = frame {
         let top = objc2_app_kit::NSScreen::mainScreen(mtm).map_or(0.0, |s| s.frame().size.height);
         window
             .setFrame_display(NSRect::new(NSPoint::new(x, top - y - h), NSSize::new(w, h)), false);
     }
     window.makeFirstResponder(Some(&view));
-    if no_activate() {
+    if no_activate {
         window.orderBack(None);
     } else {
         window.makeKeyAndOrderFront(None);
     }
     view.sync_size();
-    if std::env::var_os("HARNESS_NATIVE_CHROME_TEST").is_some() {
+    if chrome_test_on {
         chrome_test(&window);
     }
     Ok(())
 }
 
 define_class!(
-    // SAFETY: NSObject has no subclassing requirements; no Drop.
+    // SAFETY: NSObject has no subclassing requirements; the ivars (a RefCell of the launch) drop as Rust values.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "HarnessAppDelegate"]
+    #[ivars = AppDelegateIvars]
     struct AppDelegate;
 
     unsafe impl NSObjectProtocol for AppDelegate {}
@@ -1639,11 +1670,16 @@ define_class!(
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _note: &NSNotification) {
             let mtm = self.mtm();
-            if let Err(e) = make_window(mtm) {
+            let Some(launch) = self.ivars().launch.borrow_mut().take() else {
+                eprintln!("harness-native: AppKit finished launching twice; the window was made the first time");
+                std::process::exit(1);
+            };
+            let activate = !no_activate(&launch.grants.config);
+            if let Err(e) = make_window(mtm, launch) {
                 eprintln!("harness-native: {e}");
                 std::process::exit(1);
             }
-            if !no_activate() {
+            if activate {
                 NSApplication::sharedApplication(mtm).activate();
             }
         }
@@ -1651,8 +1687,10 @@ define_class!(
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _note: &NSNotification) {
             // What was typed since the last pause is kept too.
-            with(|st| st.app.flush_drafts());
-            single::release();
+            with(|st| {
+                st.app.flush_drafts();
+                single::release(st.app.config().harness_home());
+            });
         }
 
         /// The Dock icon pressed: a tucked-away window comes back.
@@ -1669,9 +1707,14 @@ define_class!(
     }
 );
 
+/// The delegate's own state: the launch [`run`] handed it, taken once AppKit has finished launching.
+struct AppDelegateIvars {
+    launch: RefCell<Option<Launch>>,
+}
+
 impl AppDelegate {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(());
+    fn new(mtm: MainThreadMarker, launch: Launch) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(AppDelegateIvars { launch: RefCell::new(Some(launch)) });
         // SAFETY: init is NSObject's designated initialiser.
         unsafe { msg_send![super(this), init] }
     }
@@ -1883,21 +1926,21 @@ fn asked(ask: Ask) {
     });
 }
 
-/// The app, holding the single-instance `listener` (when it has one) and showing session `select` first.
-pub fn run(listener: Option<std::os::unix::net::UnixListener>, select: Option<u64>) {
+/// The app on `main`'s `grants`, holding the single-instance `listener` (when it has one) and showing session `select`
+/// first.
+pub fn run(listener: Option<std::os::unix::net::UnixListener>, select: Option<u64>, grants: crate::Grants) {
     let mtm = MainThreadMarker::new().expect("harness-native runs on the main thread");
-    SELECT.with(|s| s.set(select));
     if let Some(l) = listener {
         single::serve(l, asked);
     }
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(if no_activate() {
+    app.setActivationPolicy(if no_activate(&grants.config) {
         NSApplicationActivationPolicy::Accessory
     } else {
         NSApplicationActivationPolicy::Regular
     });
-    force_appearance(&app);
-    let delegate = AppDelegate::new(mtm);
+    force_appearance(&app, &grants.config);
+    let delegate = AppDelegate::new(mtm, Launch { grants, select });
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     DELEGATE.with(|d| {
         let _ = d.set(delegate.clone());

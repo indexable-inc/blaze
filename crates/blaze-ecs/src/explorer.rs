@@ -704,15 +704,6 @@ fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn percent_decode<A: Allocator + Copy>(
     input: &str,
     alloc: A,
@@ -725,7 +716,7 @@ fn percent_decode<A: Allocator + Copy>(
             if let (Some(&h), Some(&l)) =
                 (bytes.get(i.saturating_add(1)), bytes.get(i.saturating_add(2)))
             {
-                if let (Some(hi), Some(lo)) = (hex_nibble(h), hex_nibble(l)) {
+                if let (Some(hi), Some(lo)) = (blaze_hex::nibble(h), blaze_hex::nibble(l)) {
                     raw.try_push((hi << 4) | lo).map_err(|r| r.why)?;
                     i = i.saturating_add(3);
                     continue;

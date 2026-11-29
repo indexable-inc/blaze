@@ -1,8 +1,8 @@
-//! The run wire's `Up::Fault` (wire/fault.rs): deterministic CBOR (blaze-protocol's
-//! `cbor::check`, the oracle), read back as written with every optional part present and
-//! absent, every cut refused, an unknown signal refused by name.
+//! The run wire's `Up::Fault` (wire/fault.rs): deterministic CBOR (blaze-cbor's `check`, the
+//! oracle), read back as written with every optional part present and absent, every cut
+//! refused, an unknown signal refused by name.
 
-use blaze_protocol::cbor;
+use crate::tests::deterministic;
 
 use super::run_wire::{Message, encoded};
 use crate::wire::fault::{Fault, Placed, Signal, Spot};
@@ -40,7 +40,7 @@ fn a_fault_round_trips_and_a_cut_is_refused() {
                 let frame = encoded(&Message::Up(up), 0);
                 let (item, took) = split(&frame).expect("a frame").expect("a whole frame");
                 assert_eq!(took, frame.len(), "one frame: {fault:?}");
-                if let Err(why) = cbor::check(item) {
+                if let Err(why) = deterministic(item) {
                     panic!("{fault:?} is not deterministic CBOR: {why}");
                 }
                 assert_eq!(Up::decode(item), Ok((0, up)));

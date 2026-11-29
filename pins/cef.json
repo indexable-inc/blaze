@@ -1,0 +1,18 @@
+{
+  "about": "The Chromium Embedded Framework's minimal macOS arm64 distribution that crates/harness/vendor/cef-dll-sys builds its wrapper against: the pinned native input `cef` of the root Cargo.toml (docs/v2/plan/design/native-inputs.md). Taken from crates/harness/scripts/cef.py's PIN; size from the CDN's Content-Length on 2026-11-27. `tree` is PENDING until the first fetch prints the unpacked tree's digest.",
+  "version": "156.0.15+gcf671c0+chromium-156.0.8078.80",
+  "release": "https://cef-builds.spotifycdn.com/",
+  "targets": {
+    "aarch64-apple-darwin": {
+      "name": "cef_binary_156.0.15+gcf671c0+chromium-156.0.8078.80_macosarm64_minimal.tar.bz2",
+      "size": 135024501,
+      "sha256": "a27f1d856e84047657ed2a14caf355fb04480c4fe1963f04249a8a3184af1c30",
+      "top": "cef_binary_156.0.15+gcf671c0+chromium-156.0.8078.80_macosarm64_minimal",
+      "tree": "PENDING"
+    }
+  },
+  "source": {
+    "index": "https://cef-builds.spotifycdn.com/index.json",
+    "sha1": "bcdd1877edb300b0fb91d8f71c0b14aae256cd0f"
+  }
+}

@@ -5,9 +5,10 @@
 //!   commands (`build`, `check`, `test`, `run`) use it and exit.
 //! - [`Resident`]: a table per crate arena kept by a process that stays alive (`watch`,
 //!   `run --live`), filled from and backed by the same records, bounded, safe to drop at any
-//!   time. This is the reference form the simulation holds the driver to; blaze-memo builds the
-//!   production one (entries pointing into mapped segments, an arena a bump region freed at
-//!   once) against the same trait and the same refinement test.
+//!   time. This is the reference form the simulation holds the driver to; a production form
+//!   (entries pointing into mapped segments, an arena a bump region freed at once) is built
+//!   against the same trait and the same refinement test (blaze-memo, which built one, was
+//!   deleted in 6add9be9ab).
 //! - [`Audit`]: as `RecordsOnly`, and the driver redoes every hit and compares bytes.
 //!
 //! Dispatch is static: [`with_policy`] matches the policy once per process and runs the work

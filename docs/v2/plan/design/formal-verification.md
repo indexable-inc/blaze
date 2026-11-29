@@ -1,7 +1,8 @@
 ---
 status: plan
-summary: The verifier: blaze translates its own borrow-checked MIR to Lean 4 and the pinned Lean checks proofs of specs written once in blaze's extensions. v0 (safe Rust by functional translation) is not built on the new layer: its goldens (lean/BlazeModel) and first proof are in the tree, its translator is not; built: the theorem gate (lean/theorems.json, lean_gate), the no_std Lean kernel checker in blaze-cert and #[blaze::theorem] proofs; lean/Blaze/Mir is the executable Lean semantics of MIR for a first subset that models, passes and the evaluator are held to, with its trusted base listed; the Verus tier was retired on 2026-11-10. Planned: v1 unsafe and interior mutability in an Iris-style logic, v2 atomics (SC, then RC11), v3 crashes on files and mmap (Perennial-style, sharing the DST's kernel model), v4 compiler correctness. A proof is extra evidence on top of the simulation test and never replaces it (rule 43; proofs-for-sans-io.md). A second package, lean/analysis, proves blaze-diff's derivative rules and fast_math rewrites over the reals with Mathlib, from the rule table the Rust differentiator runs.
+summary: The verifier: blaze translates its own borrow-checked MIR to Lean 4 and the pinned Lean checks proofs of specs written once in blaze's extensions. v0 (safe Rust by functional translation) is not built on the new layer: its goldens (lean/BlazeModel) and first proof are in the tree, its translator is not; built: the theorem gate (lean/theorems.json, lean_gate), the no_std Lean kernel checker in blaze-cert and #[blaze::theorem] proofs; lean/Blaze/Mir is the executable Lean semantics of MIR for a first subset that models, passes and the evaluator are held to, with its trusted base listed; the Verus tier was retired on 2026-11-10. Planned: v1 unsafe and interior mutability in an Iris-style logic, v2 atomics (SC, then RC11), v3 crashes on files and mmap (Perennial-style, sharing the DST's kernel model), v4 compiler correctness. A proof is extra evidence on top of the simulation test and never replaces it (rule 43; proofs-for-sans-io.md). A second package, lean/analysis, proves blaze-diff's derivative rules and fast_math rewrites over the reals with Mathlib, from the rule table the Rust differentiator runs (blaze-diff is not on main: commit d12e99d15a holds it).
 date: 2026-11-10
+unbuilt: [crates/blaze-diff, crates/blaze-diff-mir]
 ---
 # Formal verification: blaze's MIR to Lean
 
@@ -107,7 +108,7 @@ function run as its Lean model and as built code).
 Andrew decided on 2026-11-10 that Lean is the prover and the Verus tier goes now, not when v0
 proves every clause it proved: two provers are two trust bases and two lowerings of one spec.
 
-- **Deleted:** `crates/hir-ty-verus` (the VIR lowering and the Z3 driver), `vendor/verus`,
+- **Deleted:** hir-ty-verus (the VIR lowering and the Z3 driver), `vendor/verus`,
   `tools/v2/verus_strip.py`, the pinned Z3 and `BLAZE_Z3`. `.clippy.toml` bans the removed
   names with their replacements. [verus.md](verus.md) is the record.
 - **One home for specs.** The clauses are in the Rust source; the front end lowers them to
@@ -898,8 +899,8 @@ programs; it is the specification of the Rust pass of the same name.
   kernel decides. `RemoveStorageMarkers` does exactly its specification. The Rust
   `SimplifyConstCondition` also takes a condition that reads a place the statement before
   assigned a constant; there `after ≠ spec before` and the build says so.
-**The gate holds the proofs** (`harness/v2/lean_gate.py`; written 2026-11-10, its first run
-in CI pending). What is claimed proved is one list, `lean/theorems.json` (each theorem's name,
+**The gate holds the proofs** (`scripts/src/bin/lean_gate.rs`, the port of the Python of
+2026-11-10). What is claimed proved is one list, `lean/theorems.json` (each theorem's name,
 module, what it says and the group proofs.md lists it under), and [proofs.md](../proofs.md) is generated from it
 with each statement as its module states it. The `lean` job of `blaze.yaml` runs the gate's
 `check` on every change, with the Lean `lean/lean-toolchain` pins:
@@ -960,7 +961,10 @@ relation can be written: values carry no layout, and nothing in the semantics re
 
 `crates/blaze-diff` takes symbolic derivatives by a table of rules and simplifies them by a
 table of rewrites ([autodiff.md](../../../future/autodiff.md)). Both tables are proved, over
-the reals, in a second Lake package, `lean/analysis`.
+the reals, in a second Lake package, `lean/analysis`. **Not on main:** `crates/blaze-diff` and
+`crates/blaze-diff-mir` are in commit d12e99d15a only, and the generator `diff_rules.rs` was
+deleted with the old layers in 8e87a017ff; what is in the tree is `lean/analysis`. The Rust
+side below is the design to land again.
 
 **What Lean has checked and what nothing has compiled.** `lake build` of `lean/analysis`
 passes with Lean 4.20.0 at commit a36c7907ae: every theorem below is checked by Lean (their
@@ -983,7 +987,7 @@ generated table's wiring into `diff::RULES` and `simplify::REWRITES`, the fix of
 **One source for the rules.** `crates/blaze-diff/rules.json` lists the operations, each
 derivative rule (its tangent as a template, its kink, its domain, its IEEE condition) and each
 rewrite (both sides, its class, and for a `fast_math` one the condition its theorem assumes).
-`scripts/src/bin/diff_rules.rs` writes from it:
+The generator (`diff_rules.rs`, a script) writes from it:
 - `crates/blaze-diff/src/rules_gen.rs`, which `lib.rs` includes: `diff::RULES` and
   `simplify::REWRITES` are these tables, and the Rust types (`Rule`, `P`, `Rewrite`, `Pat`)
   are unchanged;
@@ -1079,7 +1083,7 @@ check and four planted bugs, one of them too small for finite differences to see
 
 **Trusted, beyond what is proved** (added to the list above):
 - **Mathlib** at the pinned commit, with Lean's three axioms, which its real analysis uses.
-- **The generator** (`scripts/src/bin/diff_rules.rs`): that the Rust table and the Lean table it writes say
+- **The generator** (`diff_rules.rs`): that the Rust table and the Lean table it writes say
   the same thing. Its selftest and the dual-number test are the evidence; it is not proved.
 - **The link from the Lean `diff` to the Rust `Differentiator`.** The Lean one recurses over a
   term and builds every zero; the Rust one walks a hash-consed DAG once, never builds a

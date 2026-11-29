@@ -92,6 +92,11 @@ pub enum TreeRefused {
         line: usize,
         why: &'static str,
     },
+    /// A listing's line `line` (from 1) has no BLAKE3 of 64 lowercase hex digits.
+    Blake3 {
+        line: usize,
+        error: blaze_hex::DecodeError,
+    },
     NoHeader,
 }
 
@@ -109,6 +114,9 @@ impl fmt::Display for TreeRefused {
                 write!(f, "the tree's {under:?} is under {path:?}, which is a file")
             }
             TreeRefused::Line { line, why } => write!(f, "line {line} of the tree's listing {why}"),
+            TreeRefused::Blake3 { line, error } => {
+                write!(f, "line {line} of the tree's listing has no lower-case BLAKE3 of 64 digits: {error}")
+            }
             TreeRefused::NoHeader => {
                 write!(f, "the listing does not start `{}`", HEADER.trim_end())
             }
@@ -238,8 +246,8 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, TreeRefused> {
             .and_then(Kind::named)
             .ok_or(refused("has no kind of file, exec, link or submodule"))?;
         let hex = parts.next().ok_or(refused("has no BLAKE3"))?;
-        let blake3 = blaze_format::hex::decode_lower::<32>(hex)
-            .ok_or(refused("has no lower-case BLAKE3 of 64 digits"))?;
+        let blake3 = blaze_hex::decode_lower_array::<32>(hex.as_bytes())
+            .map_err(|error| TreeRefused::Blake3 { line: line_no, error })?;
         let rest = parts.next().ok_or(refused("has no length"))?;
         let (len, path) = rest.split_once(' ').ok_or(refused("has no path"))?;
         if len.is_empty()

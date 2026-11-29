@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn the_commands_walk_back_by_cmdsize_and_a_short_room_is_refused_by_type() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let install = "x".repeat(300);
         let cmds = list(&install, alloc);
         let need = HEADER + cmds.size();
@@ -376,7 +376,7 @@ mod tests {
         let none = macho::command_room(None);
         assert_eq!(none, HEADER + 1080 + 312);
         assert_eq!(macho::plan().text_at, 0x590);
-        let mut install: blaze_own::AString<'static> = blaze_own::String::new_in(Alloc::global());
+        let mut install: blaze_own::AString<'static> = blaze_own::String::new_in(blaze_own::testing::heap().alloc());
         install.push_str(&"/".repeat(300));
         let libraries = [install];
         let with = macho::command_room(Some(&libraries[..]));

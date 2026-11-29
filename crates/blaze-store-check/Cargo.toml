@@ -1,6 +1,6 @@
 [package]
 name = "blaze-store-check"
-description = "blaze v2's store check: BLAZE_VERIFY_STORE recomputes a sampled fraction of store hits and compares their bytes"
+description = "blaze v2's store check: BLAZE_VERIFY_STORE recomputes a sampled fraction of store hits and compares their bytes; `no_std`, the CPU's vector paths handed in"
 publish = false
 
 version.workspace = true
@@ -17,9 +17,15 @@ doctest = false
 blaze-data.workspace = true
 blaze-ids.workspace = true
 blaze-json.workspace = true
+# `CpuFeatures`: the CPU's features a `bytes::Paths` is made from, found by the driver.
+blaze-sys.workspace = true
 
 [dev-dependencies]
+# A test's allocator (`blaze_own::testing::heap()`), in place of the global heap.
+blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
+# A refusal's `Display` form and an identity's hex, in the test heap (`text_in`).
+blaze-text.workspace = true
 
 [lints]
 workspace = true

@@ -39,7 +39,7 @@ fn func(name: &str) -> Target {
 
 /// A sealed, encoded record of `code` with sites `(at, kind, target)` and calls of C names.
 fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut r = CodeRecord::new_in(alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -80,8 +80,8 @@ fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [Function<'r>; 2] {
 }
 
 fn exported(program: &ProgramIn<'_>, platform: Platform) -> AVec<'static, u8> {
-    let mut out = Vec::new_in(Alloc::global());
-    export(program, platform, &mut out, Alloc::global()).unwrap();
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    export(program, platform, &mut out, blaze_own::testing::heap().alloc()).unwrap();
     out
 }
 
@@ -91,7 +91,7 @@ fn calls_in_reach_are_direct() {
     let (main, second) = tiny();
     let fs = functions(&main, &second);
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
-    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
     let (m, s) = (home("main"), home("second"));
     assert_eq!(laid.entry, m);
@@ -122,9 +122,9 @@ fn macho_is_deterministic_and_valid() {
     let facts = check::macho(&one).unwrap();
     assert_eq!((facts.binds, facts.rebases), (1, 0));
     assert_eq!(facts.entry % 16, 0);
-    let mut out = Vec::new_in(Alloc::global());
-    let summary = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
-    let mut report = blaze_own::String::new_in(Alloc::global());
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    let summary = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+    let mut report = blaze_own::String::new_in(blaze_own::testing::heap().alloc());
     summary.report(&mut report).unwrap();
     let first = report.lines().next().unwrap();
     assert_eq!(first, "exported at the fast tier: 2 functions; the optimized tier is not built yet");
@@ -189,8 +189,8 @@ fn signing_before_the_last_fixup_is_caught() {
 fn a_call_out_of_reach_is_refused() {
     let (main, _) = tiny();
     let fs = [Function { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Tier::Fast }];
-    let mut out = Vec::new_in(Alloc::global());
-    let Err(error) = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, Alloc::global()) else {
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    let Err(error) = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()) else {
         panic!("a call of a function not given was exported");
     };
     assert_eq!(error, ExportError::OutOfReach { from: sym("main"), target: func("second") });
@@ -211,7 +211,7 @@ fn equal_records_are_placed_once() {
         Member { symbol: sym("f"), record: CodeView::read(&a).unwrap(), tier: Some(Tier::Fast) },
         Member { symbol: sym("g"), record: CodeView::read(&a).unwrap(), tier: Some(Tier::Fast) },
     ];
-    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let home = |name: &str| *laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap();
     assert_eq!(home("f").at, home("g").at);
     assert_eq!(laid.placed.iter().filter(|p| p.folded).count(), 1);
@@ -226,11 +226,11 @@ fn the_profile_orders_and_is_in_the_identity() {
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
     let hot = [sym("second")];
     let profile = Profile { digest: [7; 32], hot: &hot };
-    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     assert_eq!(laid.placed[0].symbol, sym("second"));
-    let mut out = Vec::new_in(Alloc::global());
-    let with = export(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
-    let without = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    let with = export(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+    let without = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
     assert_ne!(with.identity, without.identity);
     assert_eq!(with.profile, Some([7; 32]));
     println!("profile: second placed first; the identity moves with the profile's digest");
@@ -251,7 +251,7 @@ fn statics_and_vtables_are_placed_and_fixed() {
         Data { target: vt, bytes: &table, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
     ];
     let members = [Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) }];
-    let laid = lay_out(&members, &data, sym("main"), None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &data, sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let m = laid.entry;
     let x = |pc: u64| read32(&laid.text, pc - laid.text_at);
     let to = adrp_add_target(x(m), x(m + 4), m).unwrap();
@@ -293,10 +293,10 @@ fn wasm64_export_is_deterministic_and_valid_memory64() {
         profile_digest: Some([0xAB; 32]),
         opts: Wasm64Opts::DEFAULT,
     };
-    let mut out1 = Vec::new_in(Alloc::global());
-    let mut out2 = Vec::new_in(Alloc::global());
-    let meta1 = export_wasm64(&prog, &mut out1, Alloc::global()).expect("wasm64 exports");
-    let meta2 = export_wasm64(&prog, &mut out2, Alloc::global()).expect("wasm64 exports");
+    let mut out1 = Vec::new_in(blaze_own::testing::heap().alloc());
+    let mut out2 = Vec::new_in(blaze_own::testing::heap().alloc());
+    let meta1 = export_wasm64(&prog, &mut out1, blaze_own::testing::heap().alloc()).expect("wasm64 exports");
+    let meta2 = export_wasm64(&prog, &mut out2, blaze_own::testing::heap().alloc()).expect("wasm64 exports");
     assert_eq!(out1.as_slice(), out2.as_slice(), "wasm64 export must be byte-deterministic");
     assert_eq!(meta1.identity, meta2.identity);
 
@@ -369,8 +369,8 @@ fn wasm64_indirect_table_and_extra_types_validate() {
         Some(prog.extra_type_index(0))
     );
 
-    let mut out = Vec::new_in(Alloc::global());
-    export_wasm64(&prog, &mut out, Alloc::global()).expect("exports with table + elem");
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    export_wasm64(&prog, &mut out, blaze_own::testing::heap().alloc()).expect("exports with table + elem");
     let checked = check_wasm64(&out).expect("check_wasm64 accepts table + elem sections");
     assert!(checked.has_blaze_host_v1);
     assert_eq!(checked.table_size, 2);
@@ -380,7 +380,7 @@ fn wasm64_indirect_table_and_extra_types_validate() {
     let bad_table = [HOST_IMPORT_COUNT + 99];
     let bad_prog = Wasm64Program { indirect_table: &bad_table, ..prog };
     assert!(matches!(
-        export_wasm64(&bad_prog, &mut out, Alloc::global()),
+        export_wasm64(&bad_prog, &mut out, blaze_own::testing::heap().alloc()),
         Err(Wasm64Error::InvalidTableFunc { .. })
     ));
 }
@@ -458,8 +458,8 @@ fn wasm64_reactor_extra_imports_and_extra_globals_validate() {
     );
     assert_eq!(prog.extra_type_index(0), 3);
 
-    let mut out = Vec::new_in(Alloc::global());
-    export_wasm64(&prog, &mut out, Alloc::global()).expect("reactor wasm64 exports");
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    export_wasm64(&prog, &mut out, blaze_own::testing::heap().alloc()).expect("reactor wasm64 exports");
     let checked = check_wasm64(&out).expect("check_wasm64 accepts reactor module");
     assert!(checked.memory64);
     assert!(!checked.has_blaze_host_v1);
@@ -482,7 +482,7 @@ fn wasm64_reactor_extra_imports_and_extra_globals_validate() {
     }];
     let dup_prog = Wasm64Program { extra_globals: &dup_globals, ..prog };
     assert_eq!(
-        export_wasm64(&dup_prog, &mut out, Alloc::global()),
+        export_wasm64(&dup_prog, &mut out, blaze_own::testing::heap().alloc()),
         Err(Wasm64Error::DuplicateExport)
     );
 }
@@ -1322,11 +1322,11 @@ fn macho_emits_local_n_sect_function_symbols() {
         };
         let indirect_off = usize::try_from(dysym[12]).unwrap();
         let indirect_n = usize::try_from(dysym[13]).unwrap();
-        let mut indirect = Vec::with_capacity_in(indirect_n, Alloc::global());
+        let mut indirect = Vec::with_capacity_in(indirect_n, blaze_own::testing::heap().alloc());
         for k in 0..indirect_n {
             indirect.push(u32_at(indirect_off + 4 * k));
         }
-        let mut entries = Vec::with_capacity_in(nsyms, Alloc::global());
+        let mut entries = Vec::with_capacity_in(nsyms, blaze_own::testing::heap().alloc());
         for i in 0..nsyms {
             entries.push(nlist(i));
         }
@@ -1341,7 +1341,7 @@ fn macho_emits_local_n_sect_function_symbols() {
     assert_eq!((facts.binds, facts.rebases), (1, 0));
 
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
-    let laid = lay_out(&members, &[], main_sym, None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], main_sym, None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let main_placed = laid.placed.iter().find(|p| p.symbol == main_sym).unwrap();
     let second_placed = laid.placed.iter().find(|p| p.symbol == second_sym).unwrap();
     let fn_off = main_placed.at - laid.text_at;
@@ -1415,7 +1415,7 @@ fn macho_emits_local_n_sect_function_symbols() {
 ///    and across Code + Data references!
 #[test]
 fn extern_weak_elf_macho_and_strong_overrides_weak() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let make_load_rec = |strong: &[&str], weak: &[&str]| -> AVec<'static, u8> {
         let mut r = CodeRecord::new_in(alloc);
         let mut at = 0u32;
@@ -1690,7 +1690,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
 
 #[test]
 fn unused_strong_outside_target_does_not_override_weak_import() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     // Build a record with a USED `WeakOutside("opt_sym")` load site and an UNUSED strong
     // `Outside("opt_sym")` target retained in the target table by `CodeRecord::seal`.
     let make_rec = |use_strong: bool| {
@@ -1751,7 +1751,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
 
 #[test]
 fn macho_refuses_out_of_range_chained_import_index() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let (main, second) = tiny();
     let members = [
         Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) },
@@ -1946,7 +1946,7 @@ fn make_synthetic_export_records(
 
 #[test]
 fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     // 400 functions × ~12 KiB (~4.8 MiB text) crosses multiple 2 MiB parallel reloc partitions,
     // parallel BLAKE3 fold chunks, parallel Mach-O/ELF __text writes, and >1,200 4 KiB sign pages!
     let (records, owned_names) = make_synthetic_export_records(400, 3000, alloc);
@@ -2019,7 +2019,7 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
 #[test]
 #[ignore]
 fn export_par_scaling_benchmark() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     // 8,000 functions × ~8 KiB = ~64 MiB Mach-O binary (~16,400 4 KiB sign pages, 32 reloc splits).
     let num_fns = 8_000usize;
     let (records, owned_names) = make_synthetic_export_records(num_fns, 2040, alloc);

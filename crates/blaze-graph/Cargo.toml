@@ -15,7 +15,13 @@ doctest = false
 
 [dependencies]
 blaze-core.workspace = true
+# A trace's lines (src/trace.rs): hand data forms written and read as JSON.
+blaze-data = { workspace = true, features = ["std"] }
+blaze-json.workspace = true
+blaze-own.workspace = true
 blaze-hash.workspace = true
+# A key's digits in a stall's, a give-way's and a panic's words.
+blaze-hex.workspace = true
 blaze-kit.workspace = true
 blaze-mem.workspace = true
 blaze-radix.workspace = true
@@ -25,8 +31,6 @@ blaze-rng.workspace = true
 blaze-spin.workspace = true
 blaze-queue.workspace = true
 crossbeam-deque.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 stdx.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -43,6 +47,8 @@ blaze-check.workspace = true
 [dev-dependencies]
 blaze-alloc-count.workspace = true
 blaze-ids.workspace = true
+# A test's allocator for a trace's JSON (`blaze_own::testing::heap()`).
+blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 test-utils.workspace = true
 

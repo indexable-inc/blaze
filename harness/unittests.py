@@ -37,8 +37,8 @@ build job hands it (.github/workflows/blaze-platform.yaml). Only the crates buil
 
 `at_least` is the fewest tests the run has to have run (1 without it; the gate may say more): a
 run that ran fewer fails whatever its exit status and whatever the list says, since a run of no
-test has no failing test either (agents.json A39, vacuous success). With `args` that select
-tests, say how many they select.
+test has no failing test either (vacuous success, agents/kb/facts.jsonl vac-2). With `args`
+that select tests, say how many they select.
 
 `max_mb`, when not 0, fails the run when the machine had more than that many megabytes of memory
 and swap in use at once while it ran (the check in CI).

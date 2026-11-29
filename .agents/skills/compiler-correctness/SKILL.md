@@ -56,20 +56,24 @@ builds through a rustc soundness bug.
 blaze's own source uses blaze's extensions (`#[blaze::pure]`, `nopanic`/`noalloc`/`nonblocking`,
 `#[blaze::linear]`, contracts, comptime, sealed traits) wherever they make blaze more correct or
 more incremental, and relies on them being checked when blaze builds blaze (`blaze-builds-blaze`).
-While the gate's workspace check still runs through cargo (a gap), an extension is used in a form
-rustc ignores (an attribute, a tool attribute), and code only blaze accepts waits for that gap to
-close. No `cfg_attr` guard, no rustc-compatible copy, no inert-under-rustc fallback: an extension
-blaze can't check yet is an error to fix in blaze. The one limit is stage 0: an extension blaze's
-source uses must be one the stage-0 blaze (`.github/blaze-version`) already reads, so a new
-extension lands in a release before blaze's source depends on it.
+The merge gate checks and tests the workspace with `blaze check` and `blaze test`
+(`.github/workflows/blaze.yaml`); the `scripts` crate is still built by cargo for `just lint` and
+the smoke (a gap), so code there uses an extension only in a form rustc ignores (an attribute, a
+tool attribute) until that gap closes. No `cfg_attr` guard, no rustc-compatible copy, no
+inert-under-rustc fallback: an extension blaze can't check yet is an error to fix in blaze. The one
+limit is stage 0: an extension blaze's source uses must be one the stage-0 blaze
+(`.github/blaze-version`) already reads, so a new extension lands in a release before blaze's source
+depends on it.
 
 See [docs/future/bootstrap.md](../../../docs/future/bootstrap.md).
 
 ## sandbox-everything (rule 9)
 
 Build scripts and proc macros always run sandboxed, on every platform; where no sandbox can be made,
-blaze stops. Sandboxed tests are an opt-in experiment. The only ways out are the documented manifest
-opt-outs and `BLAZE_SANDBOX=off`; nothing new that runs user code runs outside by default.
+blaze stops. Sandboxed tests are an opt-in experiment. There is no way out: a library or tool from
+outside the package is a pinned native input (`[workspace.metadata.blaze.native.<name>]`,
+docs/v2/plan/design/native-inputs.md) mounted read-only at `/native/<name>`, and a spawn is answered
+from the pinned tool's facts or refused by name.
 
 See [docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../../docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key).
 

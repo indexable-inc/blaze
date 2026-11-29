@@ -23,7 +23,7 @@ use blaze_code::record::Symbol;
 use blaze_lir::{
     Op, Verified, View,
     body::{Bodies, BodyId, DatumId, Target},
-    func::{FnAttrs, Func, RefId, RefKind},
+    func::{FnAttrs, RefId, RefKind},
     inline::{InlinePolicy, SiteWeights},
     lto::{ModuleBody, OptimizedBody, lto_optimize_module, tarjan_sccs},
     superopt::SuperoptOpts,
@@ -33,7 +33,7 @@ use blaze_lir::{
 use blaze_lir::verify;
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{
-    Arch, CallClobbers, Emitted, Machine, Named, Names, Outside, Reg, RegSet, RoutinePlaces, Tier,
+    Arch, CallClobbers, Emitted, Machine, Named, Names, Outside, Reg, RegSet, RoutinePlaces,
     TierError, TierName,
 };
 
@@ -41,7 +41,7 @@ use super::{
     CallMode, Sota,
     abi::{AbiFnInput, CallConvKind, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
     bolt::{BoltCallEdge, BoltFn, BoltLayoutStats, BoltOpts, PlacedFn, pack_module_pages},
-    isel, optimize_sota_midend,
+    MidendError, MidendPass, Plant, Staged, isel, optimize_sota_midend,
     regalloc::ScratchOrder,
 };
 
@@ -114,7 +114,6 @@ pub struct CompiledModuleFn<'a> {
     pub emitted: Emitted<'a>,
     pub clobbers: CallClobbers,
     pub inlined_bodies: usize,
-    pub used_fallback: bool,
 }
 
 /// Whole-module compilation summary & emitted records from [`compile_module_a64`].
@@ -344,13 +343,13 @@ fn direct_callee_idx(
 /// Compiles a whole module of verified LIR functions through `ThinLTO` cross-function inlining,
 /// `Sota`'s full mid-end optimization pipeline, and bottom-up IPRA AArch64 code generation.
 ///
-/// If a function contains ops outside `Sota`'s subset (e.g. inline `asm!` or `f128`) and
-/// `fallback` is `Some`, it compiles the already inlined & SOTA-optimized LIR via `fallback`.
-pub fn compile_module_a64<'a, 'f, F: Tier>(
+/// No fallback (rule 3): a failed inlining, a mid-end pass that fails or breaks verify, and a
+/// function `isel` refuses (inline `asm!`, `f128`, ...) are each the module's error, naming the
+/// pass or the selector; no other tier compiles the function instead.
+pub fn compile_module_a64<'a, 'f>(
     fns: &[ModuleFn<'f>],
     weights: &dyn SiteWeights,
     opts: SotaModuleOpts,
-    fallback: Option<&F>,
     alloc: Alloc<'a>,
 ) -> Result<SotaModuleOut<'a>, TierError> {
     if opts.machine.arch != Arch::Arm64 {
@@ -372,26 +371,35 @@ pub fn compile_module_a64<'a, 'f, F: Tier>(
             func: f.func.view().to_func_in(alloc),
         });
     }
-    let lto = lto_optimize_module(mod_bodies, &input_bodies, weights, opts.policy, alloc).map_err(|_| {
-        TierError::Refused {
+    let lto = lto_optimize_module(mod_bodies, &input_bodies, weights, opts.policy, alloc).map_err(|error| {
+        TierError::Pass {
             tier: TierName::Sota,
-            inst: None,
-            what: "ThinLTO module inlining failed",
+            pass: MidendPass::LtoOptimizeModule.as_str(),
+            error,
         }
     })?;
 
-    // 2. Run full Sota per-function mid-end optimization pipeline on every post-inline body.
-    let mut opt_funcs: Vec<Func<Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
+    // 2. Run full Sota per-function mid-end optimization pipeline on every post-inline body,
+    //    each verified once here (an inlined body that is not LIR is the inliner's miscompile)
+    //    and once per pass output taken; emission reads that proof.
+    let mut opt_funcs: Vec<Staged<'_, 'a>, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
     for body in lto.bodies.iter() {
-        let opt_f = optimize_sota_midend(
-            body.func.view(),
+        let inlined = verify_in(body.func.view(), alloc).map_err(|why| TierError::PassBrokeVerify {
+            tier: TierName::Sota,
+            pass: MidendPass::LtoOptimizeModule.as_str(),
+            why,
+        })?;
+        let staged = optimize_sota_midend(
+            inlined,
             opts.machine,
             opts.max_rounds,
             opts.auto_vectorize,
             opts.superopt,
+            Plant::None,
             alloc,
-        )?;
-        opt_funcs.push(opt_f);
+        )
+        .map_err(MidendError::into_tier)?;
+        opt_funcs.push(staged);
     }
 
     // 3. Build post-inline direct call graph for bottom-up IPRA emission order.
@@ -553,11 +561,7 @@ pub fn compile_module_a64<'a, 'f, F: Tier>(
                 inst: None,
                 what: "missing module function",
             })?;
-            let verified = verify_in(opt_func.view(), alloc).map_err(|_| TierError::Refused {
-                tier: TierName::Sota,
-                inst: None,
-                what: "post-LTO optimized LIR failed verify",
-            })?;
+            let verified = opt_func.verified();
 
             // Count & feed IPRA call-clobber masks for direct `Op::Call` / `Op::Invoke` sites
             // targeting already-compiled callees with strictly narrower clobber sets than C ABI.
@@ -594,25 +598,14 @@ pub fn compile_module_a64<'a, 'f, F: Tier>(
                 alloc,
             );
 
-            let (emitted, mut clobbers, used_fallback) = match emit_res {
-                Ok((em, clob)) => {
-                    ipra_calls_narrowed += narrowed_here;
-                    (em, clob, false)
-                }
-                Err(err) => {
-                    if let Some(fb) = fallback {
-                        let em = fb.emit(verified, &names, opts.machine, alloc)?;
-                        (em, CallClobbers::C_ABI_ARM64, true)
-                    } else {
-                        return Err(err);
-                    }
-                }
-            };
+            // `isel` is the module path's one selector: its refusal is the module's error.
+            let (emitted, mut clobbers) = emit_res?;
+            ipra_calls_narrowed += narrowed_here;
 
             // Soundly union callee clobbers for tail-called `Op::Call`/`Op::CallIndirect` sites
             // (which `regalloc` excludes from `call_positions` since they do not clobber locals).
             // `preserve_all_cold` disables TCO and saves/restores all callee-clobbered scratch regs.
-            if !used_fallback && !preserve_all_cold {
+            if !preserve_all_cold {
                 for inst in 0..view.len() {
                     match view.op(inst) {
                         Op::Call | Op::Invoke | Op::TailCall => {
@@ -645,7 +638,6 @@ pub fn compile_module_a64<'a, 'f, F: Tier>(
                     emitted,
                     clobbers,
                     inlined_bodies,
-                    used_fallback,
                 });
             }
         }
@@ -738,7 +730,7 @@ pub fn compile_module_a64<'a, 'f, F: Tier>(
     })
 }
 
-impl<F: Tier> Sota<F> {
+impl Sota {
     /// Whole-program / crate optimizing compilation: runs bottom-up ThinLTO cross-function
     /// inlining + full `Sota` mid-end optimization + IPRA native AArch64 emission across `fns`.
     pub fn compile_module_a64<'a, 'f>(
@@ -757,7 +749,7 @@ impl<F: Tier> Sota<F> {
             auto_vectorize: self.auto_vectorize,
             max_rounds: self.max_rounds,
         };
-        compile_module_a64(fns, weights, opts, self.fallback.as_ref(), alloc)
+        compile_module_a64(fns, weights, opts, alloc)
     }
 }
 
@@ -921,13 +913,12 @@ mod tests {
             },
         ];
 
-        let out = compile_module_a64(&fns, &NoWeights, opts, Option::<&crate::Reference>::None, alloc)
+        let out = compile_module_a64(&fns, &NoWeights, opts, alloc)
             .expect("whole-module SOTA export compilation succeeds");
         assert_eq!(out.functions.len(), 3);
         assert!(out.total_inlined_bodies >= 2, "expected both helper layers to inline");
 
         let main_out = &out.functions[0];
-        assert!(!main_out.used_fallback);
         assert!(main_out.inlined_bodies >= 1, "main_loop should inline helper_combine");
         assert!(
             main_out.emitted.relocs.is_empty(),
@@ -1034,14 +1025,13 @@ mod tests {
         ];
 
         let opts = SotaModuleOpts::for_export(MAC_ARM64);
-        let out = compile_module_a64(&fns, &NoWeights, opts, Option::<&crate::Reference>::None, alloc)
+        let out = compile_module_a64(&fns, &NoWeights, opts, alloc)
             .expect("whole-module IPRA compilation succeeds");
         assert_eq!(out.functions.len(), 2);
         assert!(out.ipra_calls_narrowed >= 1, "expected IPRA to narrow direct call to noinline_leaf");
 
         let caller_out = &out.functions[0];
         let leaf_out = &out.functions[1];
-        assert!(!caller_out.used_fallback && !leaf_out.used_fallback);
         assert_eq!(caller_out.inlined_bodies, 0, "Inline::Never callee must not be inlined");
         assert!(leaf_out.emitted.unwind_frame.is_none(), "noinline_leaf should be frameless");
         assert!(
@@ -1164,7 +1154,7 @@ mod tests {
         ];
 
         let opts = SotaModuleOpts::for_export(MAC_ARM64);
-        let out = compile_module_a64(&fns, &NoWeights, opts, Option::<&crate::Reference>::None, alloc)
+        let out = compile_module_a64(&fns, &NoWeights, opts, alloc)
             .expect("module compilation with Zero-ABI + BOLT succeeds");
 
         assert_eq!(out.functions.len(), 3);
@@ -1303,7 +1293,7 @@ mod tests {
         ];
 
         let opts = SotaModuleOpts::for_export(MAC_ARM64);
-        let out = compile_module_a64(&fns, &NoWeights, opts, Option::<&crate::Reference>::None, alloc)
+        let out = compile_module_a64(&fns, &NoWeights, opts, alloc)
             .expect("ColdPreserveAll module compilation succeeds");
 
         assert_eq!(out.abi_stats.cold_preserve_all_fns, 1);
@@ -1311,7 +1301,6 @@ mod tests {
 
         let hot_out = &out.functions[0];
         let cold_out = &out.functions[1];
-        assert!(!hot_out.used_fallback && !cold_out.used_fallback);
 
         // Cold helper preserves every caller-saved GPR outside its `x0` return slot and every scratch FP.
         for r in 1..=15u8 {

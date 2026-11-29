@@ -2,7 +2,7 @@
 //! cells, the replies and the effects. Ported tests name ghostty's test and its file:line
 //! (stream_terminal.zig, Terminal.zig); the rest check one wire each.
 
-use std::vec::Vec as StdVec;
+use alloc::vec::Vec as StdVec;
 
 use crate::input::mouse::Pixels;
 use crate::kitty::exec::ScreenKey;
@@ -86,7 +86,7 @@ fn sgr_style_refs_stay_exact() {
 fn osc4_query_reply() {
     let mut t = fed(10, 3, b"\x1b]4;1;?\x07");
     let c = crate::color::DEFAULT_PALETTE[1];
-    let want = std::format!(
+    let want = alloc::format!(
         "\x1b]4;1;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x07",
         c.r,
         c.r,
@@ -597,7 +597,7 @@ fn xtgettcap_reply() {
     let mut t = fed(10, 3, b"\x1bP+q544e\x1b\\");
     let mut want = StdVec::from(&b"\x1bP1+r544E="[..]);
     for b in b"xterm-ghostty" {
-        want.extend(std::format!("{b:02X}").into_bytes());
+        want.extend(alloc::format!("{b:02X}").into_bytes());
     }
     want.extend_from_slice(b"\x1b\\");
     assert_eq!(replies(&mut t), want);
@@ -768,7 +768,7 @@ fn kitty_file_load_waits_on_host() {
         t.kitty_answer(crate::kitty::exec::Answer::Failed(crate::kitty::image::IoFailed)).is_ok()
     );
     let r = replies(&mut t);
-    assert!(r.starts_with(b"\x1b_Gi=5;EINVAL"), "{:?}", std::string::String::from_utf8_lossy(&r));
+    assert!(r.starts_with(b"\x1b_Gi=5;EINVAL"), "{:?}", alloc::string::String::from_utf8_lossy(&r));
     assert!(t.kitty_pending().is_none());
 }
 

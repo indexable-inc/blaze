@@ -28,8 +28,10 @@ pub mod mp4;
 )]
 mod videotoolbox;
 
-use alloc::vec::Vec;
-use core::{alloc::Allocator, fmt};
+use core::alloc::Allocator;
+use core::fmt;
+
+use blaze_own::Vec;
 
 pub use mp4::{Layout, MuxError, Muxer, Track};
 

@@ -155,8 +155,8 @@ pub enum NativeScriptError {
     NotAFile { folder: std::string::String, name: std::string::String, kind: bstd::fs::EntryKind },
 }
 
-impl std::fmt::Display for NativeScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NativeScriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NativeScriptError::Refused { program, fault: Fault::Stopped(stop) } => write!(
                 f,
@@ -175,9 +175,7 @@ impl std::fmt::Display for NativeScriptError {
                     Exit::Signaled(signal) => write!(f, "was killed by signal {signal} ({})", signal_name(signal))?,
                 }
                 write!(f, " (not retried as wasm, rule 3); it ran confined by ")?;
-                for byte in &confinement.0[..8] {
-                    write!(f, "{byte:02x}")?;
-                }
+                write!(f, "{}", blaze_hex::Hex(&confinement.0[..8]))?;
                 if stderr.is_empty() {
                     write!(f, "; its standard error is empty")?;
                 } else {
@@ -205,7 +203,7 @@ impl std::fmt::Display for NativeScriptError {
     }
 }
 
-impl std::error::Error for NativeScriptError {}
+impl core::error::Error for NativeScriptError {}
 
 /// The name of `signal` on this host, for a killed script's message.
 fn signal_name(signal: i32) -> &'static str {
@@ -236,14 +234,15 @@ fn shown_folders<'e>(env: &'e Env<'_>, program: &str) -> Result<(&'e str, &'e st
 #[cfg(test)]
 mod d96_tests {
     use blaze_build_script::Env;
-    use blaze_own::{AString, AVec, Alloc};
+    use blaze_own::{AString, AVec};
 
     use super::{NativeScriptError, shown_folders};
 
     fn env(pairs: &[(&str, &str)]) -> Env<'static> {
-        let mut vars = AVec::new_in(Alloc::global());
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut vars = AVec::new_in(alloc);
         for (n, v) in pairs {
-            vars.push((AString::from_str_in(n, Alloc::global()), AString::from_str_in(v, Alloc::global())));
+            vars.push((AString::from_str_in(n, alloc), AString::from_str_in(v, alloc)));
         }
         vars.sort_by(|a: &(AString<'static>, AString<'static>), b| a.0.as_str().cmp(b.0.as_str()));
         Env { vars }
@@ -378,17 +377,6 @@ fn common_folder<'p>(a: &'p str, b: &str) -> &'p str {
     best
 }
 
-/// The lowercase hex of a digest: a stored file's name in the area.
-fn hex64(digest: &[u8; 32]) -> std::string::String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = std::string::String::with_capacity(64);
-    for byte in digest {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    out
-}
-
 /// Each file of `listed` (as [`listed_under`] gave them for `out_dir`) taken into `outputs`
 /// as a stored file (name, length, mode, SHA-256), its bytes put in the home's file area
 /// `area` at `<area>/<sha256 hex>` (`blaze_build_script::outputs::FILE_AREA` under the
@@ -441,7 +429,7 @@ pub fn store_out_dir<'a>(out_dir: &str, area: &str, listed: &[Listed], outputs: 
             return Err(named(format!("it was listed with {} bytes and read with {at}: it changed after its script ended", file.len)));
         }
         let sha256 = sha.finish();
-        let to_text = joined(&area_rel, &hex64(&sha256));
+        let to_text = joined(&area_rel, &blaze_hex::Hex(&sha256).to_string());
         let to = bstd::path::Path::new(&to_text).map_err(|_| named(format!("{to_text}: not a relative path")))?;
         match root.stat(&cx, &to).map_err(|e| named(e.to_string()))? {
             Some(meta) if !meta.dir && meta.len == file.len => stored.present += 1,
@@ -464,7 +452,7 @@ mod stored_tests {
     use blaze_build_script::outputs::{FileLimits, FileMode, Outputs, OutputsRef};
     use blaze_own::AVec;
 
-    use super::{DIGEST_ARENA, NativeScriptError, StoredOutputs, common_folder, hex64, listed_under, store_out_dir};
+    use super::{DIGEST_ARENA, NativeScriptError, StoredOutputs, common_folder, listed_under, store_out_dir};
 
     /// A fresh `<temp>/blaze-scr-<test>-<pid>` with `out` and `files` folders, canonical (the
     /// Mac's temp folder is behind a link), removed by the caller.
@@ -513,7 +501,7 @@ mod stored_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut outputs = Outputs::new_in("/target/debug/build/librocksdb-sys-0/out", alloc);
         let stored = store(&out, &files, &mut outputs);
-        let in_area = std::fs::metadata(format!("{files}/{}", hex64(&expected))).map(|m| m.len());
+        let in_area = std::fs::metadata(format!("{files}/{}", blaze_hex::Hex(&expected))).map(|m| m.len());
         let left = std::path::Path::new(&format!("{out}/librocksdb.a")).exists();
         _ = std::fs::remove_dir_all(&root);
         let stored = stored.unwrap_or_else(|e| panic!("{e}"));
@@ -555,7 +543,7 @@ mod stored_tests {
         let (first, bytes) = record(&out);
         let opened = OutputsRef::open(&bytes).expect("the record opens");
         let listed: std::vec::Vec<(std::string::String, u64, FileMode, [u8; 32])> = opened.stored().map(|f| (f.name.to_owned(), f.len, f.mode, *f.sha256)).collect();
-        let area = |sha: &[u8; 32]| std::fs::read(format!("{files}/{}", hex64(sha))).expect("the stored file in the area");
+        let area = |sha: &[u8; 32]| std::fs::read(format!("{files}/{}", blaze_hex::Hex(sha))).expect("the stored file in the area");
         let read_back: std::vec::Vec<std::vec::Vec<u8>> = listed.iter().map(|f| area(&f.3)).collect();
 
         // The same files from a second folder: the same record.
@@ -715,33 +703,6 @@ impl RootFiles for OutDir<'_> {
     }
 }
 
-/// Resolves and caches the pinned nightly toolchain's canonical `(sysroot, rustc_bin)` once so
-/// native build scripts (`serde_core`, `serde_json`, `thiserror`, `libc`, `autocfg`, etc.) can
-/// invoke the pinned `rustc` inside `bstd::procs::hermetic` read-only confinement with zero ambient paths.
-fn pinned_rustc_paths() -> Option<&'static (std::string::String, std::string::String)> {
-    static CACHE: std::sync::OnceLock<Option<(std::string::String, std::string::String)>> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            for args in [
-                &[format!("+{}", blaze_pins::TOOLCHAIN), "--print".to_owned(), "sysroot".to_owned()][..],
-                &["--print".to_owned(), "sysroot".to_owned()][..],
-            ] {
-                if let Ok(out) = std::process::Command::new("rustc").args(args).output() {
-                    if out.status.success() {
-                        let raw = std::string::String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                        let Ok(sysroot) = std::fs::canonicalize(&raw) else { continue };
-                        let Ok(rustc_bin) = std::fs::canonicalize(sysroot.join("bin/rustc")) else { continue };
-                        if let (Some(sr), Some(rb)) = (sysroot.to_str(), rustc_bin.to_str()) {
-                            return Some((sr.to_owned(), rb.to_owned()));
-                        }
-                    }
-                }
-            }
-            None
-        })
-        .as_ref()
-}
-
 /// Resolves and caches the real macOS `dsymutil` binary (never the `/usr/bin/dsymutil` xcrun shim)
 /// so `configure` scripts that compile+link `conftest.c` with `-g` succeed under hermetic confinement.
 fn pinned_dsymutil_paths() -> Option<&'static (std::string::String, std::string::String)> {
@@ -791,14 +752,14 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         _ => blaze_build_script::Jobs::One,
     };
     let run_env = script.env.for_run(jobs, alloc);
-    let pinned_rustc = pinned_rustc_paths();
     let mut vars: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
     for (name, value) in run_env.vars.iter() {
+        // `RUSTC` is the keyed environment's (`rustc`, found by no search: `PATH` names no
+        // folder holding it): no rustc is granted to a native script (rule 1).
         let value = match name.as_str() {
             "OUT_DIR" => c.out_dir,
             "CARGO_MANIFEST_DIR" => c.package,
             "CARGO_MANIFEST_PATH" => manifest.as_str(),
-            "RUSTC" => pinned_rustc.map(|(_, rb)| rb.as_str()).unwrap_or(value.as_str()),
             _ => value.as_str(),
         };
         vars.push((name.as_str(), value));
@@ -899,11 +860,6 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         for path in exec.iter() {
             out.push(path.as_str());
         }
-        // Pinned nightly `rustc` binary so native Rust build scripts (`autocfg`, `serde_core`,
-        // `thiserror`, `libc`, etc.) can probe the pinned compiler hermetically.
-        if let Some((_, rustc_bin)) = pinned_rustc {
-            out.push(rustc_bin.as_str());
-        }
         if let Some((_, dsym_bin)) = dsymutil {
             out.push(dsym_bin.as_str());
         }
@@ -927,9 +883,6 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         reads.push(c.package);
     }
     reads.extend_from_slice(&[c.shelf.dir, c.sysroot]);
-    if let Some((sysroot_dir, _)) = pinned_rustc {
-        reads.push(sysroot_dir.as_str());
-    }
     if let Some((dsym_dir, _)) = dsymutil {
         reads.push(dsym_dir.as_str());
     }

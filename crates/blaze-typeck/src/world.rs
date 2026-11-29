@@ -1683,7 +1683,7 @@ fn a_coroutine_read_requires_an_exact_witness_in_its_key() {
     let nodes = [crate::portable::PNode::Bool, crate::portable::PNode::Tuple(List::EMPTY)];
     let types = PTys::flat(&nodes, &[]);
     let record = CoroutineFacts { output: PTy(0), interior: PTy(1), types, is: InteriorIs::Exact };
-    let mut hashes = Hashes::new_in(Alloc::global());
+    let mut hashes = Hashes::new_in(blaze_own::testing::heap().alloc());
     let exact = hashes.rooted(&Some(record)).expect("a checked coroutine");
     // A superset record of the same types is another answer: a reader checked against it is
     // entered again when the producer's flow gives the exact one.

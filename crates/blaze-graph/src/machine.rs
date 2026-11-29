@@ -13,16 +13,14 @@
 //! one-build case this is, so a build script graph and a daemon's many requests are scheduled by
 //! the same rules.
 
-use std::fmt;
+use core::fmt;
 
 use blaze_protocol::events::{NodeKind, NodeState};
-use serde::{Deserialize, Serialize};
 
 use crate::plane::{Key, Plane, PlaneConfig, PlaneInput, PlaneOutput, RequestId};
 
 /// A node's name in the graph, chosen by whoever adds it.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
 impl fmt::Display for NodeId {
@@ -33,14 +31,14 @@ impl fmt::Display for NodeId {
 
 /// Where a node's work is done: [`Pool::Io`] waits on files, the network or a process;
 /// [`Pool::Work`] uses a core.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pool {
     Io,
     Work,
 }
 
 /// A node to add. Its `deps` are added with it, in the same input in any order, or before.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)] // clone: in an `Input` an opt-in trace keeps, and tests
+#[derive(Debug, Clone, PartialEq, Eq)] // clone: in an `Input` an opt-in trace keeps, and tests
 pub struct Spec {
     pub id: NodeId,
     pub kind: NodeKind,
@@ -51,13 +49,13 @@ pub struct Spec {
     /// it orders the ready nodes and nothing else.
     pub cost: u64,
     /// The hash of everything its value depends on, for the [`crate::plane::Plane`]'s memo and
-    /// single flight; `None` for work that is not a pure function of its inputs.
-    #[serde(default)]
+    /// single flight; `None` for work that is not a pure function of its inputs (in a trace,
+    /// null or its key missing).
     pub key: Option<Key>,
 }
 
 /// What came of a node's work.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)] // clone: a memo's copy, allocating only for `Failed`
+#[derive(Debug, Clone, PartialEq, Eq)] // clone: a memo's copy, allocating only for `Failed`
 pub enum Outcome {
     Built,
     Cached {
@@ -91,7 +89,7 @@ impl Outcome {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)] // clone: only into a trace the caller asked for, and tests
+#[derive(Debug, Clone, PartialEq, Eq)] // clone: only into a trace the caller asked for, and tests
 pub enum Input {
     /// Nodes the build has besides those it had.
     Add { at_ns: u64, nodes: Vec<Spec> },
@@ -110,7 +108,7 @@ impl Input {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
     /// A record of the build: a node, a move, the critical path.
     Said(blaze_protocol::events::Record),
@@ -120,7 +118,7 @@ pub enum Output {
     Finished { ok: bool },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     /// How many nodes of [`Pool::Io`] run at once.
     pub io: usize,
@@ -175,7 +173,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// The machine's one request of its plane.
 const BUILD: RequestId = RequestId(0);
@@ -237,7 +235,7 @@ impl Machine {
                 PlaneInput::Done { at_ns, id, outcome, added, group: None, peak: 0 }
             }
         };
-        let mut said = std::mem::take(&mut self.said);
+        let mut said = core::mem::take(&mut self.said);
         let taken = self.plane.step_into(input, &mut said);
         if taken.is_ok() {
             out.extend(said.drain(..).map(|output| match output {

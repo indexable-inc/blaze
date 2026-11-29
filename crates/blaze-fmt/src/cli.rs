@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write, stdout};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
+use core::str::FromStr;
+
+use blaze_own::Alloc;
 
 use crate::config::file_lines::FileLinesError;
 use crate::config::{ConfigError, ToTomlError};
@@ -20,10 +22,11 @@ use crate::{
 };
 
 /// Runs rustfmt's command line on `args` (without the program name) and returns its exit code.
-pub fn main(args: Vec<String>) -> i32 {
+/// A rustfmt.toml is read, `--print-config` written and `required_version` checked in `alloc`.
+pub fn main(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
     let opts = make_opts();
 
-    let exit_code = match execute(&opts, args) {
+    let exit_code = match execute(&opts, args, alloc) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{e:#}");
@@ -54,9 +57,9 @@ enum Operation {
     Stdin { input: String },
 }
 
-/// Rustfmt operations errors.
+/// Rustfmt operations errors; a TOML write error's path is in the run's allocator (`'a`).
 #[derive(Debug)]
-pub(crate) enum OperationError {
+pub(crate) enum OperationError<'a> {
     /// An unknown help topic was requested.
     UnknownHelpTopic(String),
     /// An unknown print-config option was requested.
@@ -75,7 +78,7 @@ pub(crate) enum OperationError {
     /// A rustfmt.toml could not be found, read or used.
     Config(ConfigError),
     /// The config could not be written out as TOML.
-    ToToml(ToTomlError),
+    ToToml(ToTomlError<'a>),
     /// `--print-config current` without its PATH.
     CurrentConfigWithoutPath,
     /// `--verbose` and `--quiet` together.
@@ -104,8 +107,8 @@ pub(crate) enum OperationError {
     InvalidEmit,
 }
 
-impl std::fmt::Display for OperationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for OperationError<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             OperationError::UnknownHelpTopic(topic) => {
                 write!(f, "Unknown help topic: `{topic}`.")
@@ -166,50 +169,50 @@ impl std::fmt::Display for OperationError {
     }
 }
 
-impl core::error::Error for OperationError {
+impl core::error::Error for OperationError<'_> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             OperationError::IoError(e) => Some(e),
             OperationError::Getopts(e) => Some(e),
             OperationError::FileLines(e) => Some(e),
             OperationError::Config(e) => Some(e),
-            OperationError::ToToml(e) => Some(e),
+            // A TOML write error borrows its allocator: no `'static` source; `Display` says it.
             _ => None,
         }
     }
 }
 
-impl From<IoError> for OperationError {
-    fn from(e: IoError) -> OperationError {
+impl From<IoError> for OperationError<'_> {
+    fn from(e: IoError) -> Self {
         OperationError::IoError(e)
     }
 }
 
-impl From<Fail> for OperationError {
-    fn from(e: Fail) -> OperationError {
+impl From<Fail> for OperationError<'_> {
+    fn from(e: Fail) -> Self {
         OperationError::Getopts(e)
     }
 }
 
-impl From<FileLinesError> for OperationError {
-    fn from(e: FileLinesError) -> OperationError {
+impl From<FileLinesError> for OperationError<'_> {
+    fn from(e: FileLinesError) -> Self {
         OperationError::FileLines(e)
     }
 }
 
-impl From<ConfigError> for OperationError {
-    fn from(e: ConfigError) -> OperationError {
+impl From<ConfigError> for OperationError<'_> {
+    fn from(e: ConfigError) -> Self {
         OperationError::Config(e)
     }
 }
 
-impl From<ToTomlError> for OperationError {
-    fn from(e: ToTomlError) -> OperationError {
+impl<'a> From<ToTomlError<'a>> for OperationError<'a> {
+    fn from(e: ToTomlError<'a>) -> Self {
         OperationError::ToToml(e)
     }
 }
 
-type Result<T, E = OperationError> = std::result::Result<T, E>;
+type Result<'a, T, E = OperationError<'a>> = core::result::Result<T, E>;
 
 /// Arguments to `--help`
 enum HelpOp {
@@ -328,7 +331,7 @@ fn is_nightly() -> bool {
 }
 
 // Returned i32 is an exit code
-fn execute(opts: &Options, args: Vec<String>) -> Result<i32> {
+fn execute<'a>(opts: &Options, args: Vec<String>, alloc: Alloc<'a>) -> Result<'a, i32> {
     let matches = opts.parse(args)?;
     let options = GetOptsOptions::from_matches(&matches)?;
 
@@ -350,7 +353,7 @@ fn execute(opts: &Options, args: Vec<String>) -> Result<i32> {
             Ok(0)
         }
         Operation::ConfigOutputDefault { path } => {
-            let toml = Config::default().all_options().to_toml()?;
+            let toml = Config::default().all_options().to_toml(alloc)?;
             if let Some(path) = path {
                 let mut file = File::create(path)?;
                 file.write_all(toml.as_bytes())?;
@@ -368,23 +371,23 @@ fn execute(opts: &Options, args: Vec<String>) -> Result<i32> {
             let file = PathBuf::from(path);
             let file = file.canonicalize().unwrap_or(file);
 
-            let (config, _) = load_config(Some(file.parent().unwrap()), Some(options))?;
-            let toml = config.all_options().to_toml()?;
+            let (config, _) = load_config(Some(file.parent().unwrap()), Some(options), alloc)?;
+            let toml = config.all_options().to_toml(alloc)?;
             io::stdout().write_all(toml.as_bytes())?;
 
             Ok(0)
         }
-        Operation::Stdin { input } => format_string(input, options),
+        Operation::Stdin { input } => format_string(input, options, alloc),
         Operation::Format {
             files,
             minimal_config_path,
-        } => format(files, minimal_config_path, &options),
+        } => format(files, minimal_config_path, &options, alloc),
     }
 }
 
-fn format_string(input: String, options: GetOptsOptions) -> Result<i32> {
+fn format_string<'a>(input: String, options: GetOptsOptions, alloc: Alloc<'a>) -> Result<'a, i32> {
     // try to read config from local directory
-    let (mut config, _) = load_config(Some(Path::new(".")), Some(options.clone()))?;
+    let (mut config, _) = load_config(Some(Path::new(".")), Some(options.clone()), alloc)?;
 
     if options.check {
         config.set_cli().emit_mode(EmitMode::Diff);
@@ -424,8 +427,8 @@ fn format_string(input: String, options: GetOptsOptions) -> Result<i32> {
     }
 
     let out = &mut stdout();
-    let mut session = Session::new(config, Some(out));
-    format_and_emit_report(&mut session, Input::Text(input));
+    let mut session = Session::new(config, Some(out), alloc);
+    format_and_emit_report(&mut session, Input::Text(input), alloc);
 
     let exit_code = if session.has_operational_errors() || session.has_parsing_errors() {
         1
@@ -435,13 +438,14 @@ fn format_string(input: String, options: GetOptsOptions) -> Result<i32> {
     Ok(exit_code)
 }
 
-fn format(
+fn format<'a>(
     files: Vec<PathBuf>,
     minimal_config_path: Option<String>,
     options: &GetOptsOptions,
-) -> Result<i32> {
+    alloc: Alloc<'a>,
+) -> Result<'a, i32> {
     options.verify_file_lines(&files);
-    let (config, config_path) = load_config(None, Some(options.clone()))?;
+    let (config, config_path) = load_config(None, Some(options.clone()), alloc)?;
 
     if config.verbose() == Verbosity::Verbose {
         if let Some(path) = config_path.as_ref() {
@@ -450,7 +454,7 @@ fn format(
     }
 
     let out = &mut stdout();
-    let mut session = Session::new(config, Some(out));
+    let mut session = Session::new(config, Some(out), alloc);
 
     for file in files {
         if !file.exists() {
@@ -463,7 +467,7 @@ fn format(
             // Check the file directory if the config-path could not be read or not provided
             if config_path.is_none() {
                 let (local_config, config_path) =
-                    load_config(Some(file.parent().unwrap()), Some(options.clone()))?;
+                    load_config(Some(file.parent().unwrap()), Some(options.clone()), alloc)?;
                 if local_config.verbose() == Verbosity::Verbose {
                     if let Some(path) = config_path {
                         println!(
@@ -475,10 +479,10 @@ fn format(
                 }
 
                 session.override_config(local_config, |sess| {
-                    format_and_emit_report(sess, Input::File(file))
+                    format_and_emit_report(sess, Input::File(file), alloc)
                 });
             } else {
-                format_and_emit_report(&mut session, Input::File(file));
+                format_and_emit_report(&mut session, Input::File(file), alloc);
             }
         }
     }
@@ -487,7 +491,7 @@ fn format(
     // that were used during formatting as TOML.
     if let Some(path) = minimal_config_path {
         let mut file = File::create(path)?;
-        let toml = session.config.used_options().to_toml()?;
+        let toml = session.config.used_options().to_toml(alloc)?;
         file.write_all(toml.as_bytes())?;
     }
 
@@ -502,8 +506,8 @@ fn format(
     Ok(exit_code)
 }
 
-fn format_and_emit_report<T: Write>(session: &mut Session<'_, T>, input: Input) {
-    match session.format(input) {
+fn format_and_emit_report<T: Write>(session: &mut Session<'_, T>, input: Input, alloc: Alloc<'_>) {
+    match session.format(input, alloc) {
         Ok(report) => {
             if report.has_warnings() {
                 eprintln!(
@@ -577,7 +581,7 @@ fn print_version() {
     );
 }
 
-fn determine_operation(matches: &Matches) -> Result<Operation, OperationError> {
+fn determine_operation<'a>(matches: &Matches) -> Result<'a, Operation> {
     if matches.opt_present("h") {
         let Some(topic) = matches.opt_str("h") else {
             return Ok(Operation::Help(HelpOp::None));
@@ -662,7 +666,7 @@ struct GetOptsOptions {
 }
 
 impl GetOptsOptions {
-    pub(crate) fn from_matches(matches: &Matches) -> Result<GetOptsOptions> {
+    pub(crate) fn from_matches<'a>(matches: &Matches) -> Result<'a, GetOptsOptions> {
         let mut options = GetOptsOptions::default();
         options.verbose = matches.opt_present("verbose");
         options.quiet = matches.opt_present("quiet");
@@ -722,7 +726,7 @@ impl GetOptsOptions {
                     None => Err(OperationError::ConfigNotKeyVal(key_val.to_owned())),
                 },
             )
-            .collect::<Result<HashMap<_, _>, _>>()?;
+            .collect::<Result<'_, HashMap<_, _>, _>>()?;
 
         options.check = matches.opt_present("check");
         if let Some(ref emit_str) = matches.opt_str("emit") {
@@ -870,7 +874,7 @@ impl CliOptions for GetOptsOptions {
     }
 }
 
-fn edition_from_edition_str(edition_str: &str) -> Result<Edition> {
+fn edition_from_edition_str<'a>(edition_str: &str) -> Result<'a, Edition> {
     match edition_str {
         "2015" => Ok(Edition::Edition2015),
         "2018" => Ok(Edition::Edition2018),
@@ -880,7 +884,7 @@ fn edition_from_edition_str(edition_str: &str) -> Result<Edition> {
     }
 }
 
-fn style_edition_from_style_edition_str(edition_str: &str) -> Result<StyleEdition> {
+fn style_edition_from_style_edition_str<'a>(edition_str: &str) -> Result<'a, StyleEdition> {
     match edition_str {
         "2015" => Ok(StyleEdition::Edition2015),
         "2018" => Ok(StyleEdition::Edition2018),
@@ -891,7 +895,7 @@ fn style_edition_from_style_edition_str(edition_str: &str) -> Result<StyleEditio
     }
 }
 
-fn emit_mode_from_emit_str(emit_str: &str) -> Result<EmitMode> {
+fn emit_mode_from_emit_str<'a>(emit_str: &str) -> Result<'a, EmitMode> {
     match emit_str {
         "files" => Ok(EmitMode::Files),
         "stdout" => Ok(EmitMode::Stdout),

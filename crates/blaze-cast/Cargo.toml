@@ -16,6 +16,8 @@ doctest = false
 [dependencies]
 
 [dev-dependencies]
+# `FixedVec`: each type's boundary values, on the stack.
+blaze-own.workspace = true
 blaze-sim.workspace = true
 
 [lints]

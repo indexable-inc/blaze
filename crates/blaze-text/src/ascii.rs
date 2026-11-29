@@ -4,8 +4,9 @@
 //! The invariant: every byte in `bytes[start..end]` is below 0x80. It holds by construction:
 //! the only writes are [`Ascii::front`]/[`Ascii::back`], which assert the byte is ASCII (the
 //! assert folds away for a literal), and [`Ascii::front_pair`]/[`Ascii::front_digit`], which
-//! copy from [`PAIRS`], [`LOWER`] and [`UPPER`], whose bytes are all ASCII (checked at compile
-//! time below).
+//! copy from [`PAIRS`] and blaze-hex's [`LOWER`](blaze_hex::LOWER) and
+//! [`UPPER`](blaze_hex::UPPER) (the digit tables of every radix up to 16, their one home), whose
+//! bytes are all ASCII (checked at compile time below).
 
 use blaze_own::planted::Planted;
 
@@ -23,11 +24,6 @@ pub(crate) const PAIRS: [u8; 200] = {
     out
 };
 
-/// Lowercase digits for radix up to 16.
-pub(crate) const LOWER: [u8; 16] = *b"0123456789abcdef";
-/// Uppercase digits for radix up to 16.
-pub(crate) const UPPER: [u8; 16] = *b"0123456789ABCDEF";
-
 const fn digit_of(d: usize) -> u8 {
     blaze_int::Cast::<usize, u8>::truncate(d)
 }
@@ -43,7 +39,10 @@ const fn all_ascii(bytes: &[u8]) -> bool {
     true
 }
 
-const _: () = assert!(all_ascii(&PAIRS) && all_ascii(&LOWER) && all_ascii(&UPPER), "the digit tables are ASCII");
+const _: () = assert!(
+    all_ascii(&PAIRS) && all_ascii(blaze_hex::LOWER) && all_ascii(blaze_hex::UPPER),
+    "the digit tables are ASCII"
+);
 
 /// Up to `N` ASCII bytes, `bytes[start..end]`.
 pub(crate) struct Ascii<const N: usize> {

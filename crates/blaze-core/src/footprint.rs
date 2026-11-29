@@ -78,13 +78,19 @@ impl Watch {
         Watch { id, pid }
     }
 
-    /// Called once the process exited and before it is reaped: stops the thread and says
-    /// the most it saw (ri_lifetime_max_phys_footprint where it could read it).
-    pub(crate) fn stop(self) -> u64 {
+    /// Called once the process exited and before it is reaped (a zombie, so its pid is still
+    /// its own): stops the thread and says the most it held, ri_lifetime_max_phys_footprint.
+    /// Where that cannot be read the error names the pid: the last sample, up to [`INTERVAL`]
+    /// old, is not the peak and is never given as one.
+    pub(crate) fn stop(self) -> Result<u64, PeakUnread> {
         let seen = self.remove();
         match footprint(self.pid) {
-            Ok(usage) => seen.max(usage.now).max(usage.most),
-            Err(_) => seen,
+            Ok(usage) => Ok(seen.max(usage.now).max(usage.most)),
+            Err(error) => Err(PeakUnread {
+                pid: self.pid,
+                seen,
+                code: error.raw_os_error().map(crate::OsCode),
+            }),
         }
     }
 
@@ -92,6 +98,45 @@ impl Watch {
     /// once taken out already (its handle stale, the slot maybe another's since).
     fn remove(&self) -> u64 {
         entries().as_mut().and_then(|slab| slab.remove(self.id)).map_or(0, |it| it.seen)
+    }
+}
+
+/// [`Watch::stop`] could not read a process's lifetime peak footprint at its exit
+/// (`proc_pid_rusage` `RUSAGE_INFO_V4`): the most sampled, `seen`, is not its peak and is
+/// never given as one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PeakUnread {
+    pub(crate) pid: pid_t,
+    /// The most bytes a sample saw.
+    pub(crate) seen: u64,
+    /// The system's error, where it gave one.
+    pub(crate) code: Option<crate::OsCode>,
+}
+
+impl core::fmt::Display for PeakUnread {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "reading the lifetime peak footprint of process {} at its exit (proc_pid_rusage RUSAGE_INFO_V4)",
+            self.pid
+        )?;
+        if let Some(crate::OsCode(code)) = self.code {
+            write!(f, ": the system's error {code}")?;
+        }
+        write!(f, "; the most sampled was {} bytes", self.seen)
+    }
+}
+
+impl core::error::Error for PeakUnread {}
+
+impl From<PeakUnread> for io::Error {
+    /// For the exit path, whose other limit (a cgroup's peak) is still an `io::Error`.
+    fn from(unread: PeakUnread) -> io::Error {
+        let kind = match unread.code {
+            Some(crate::OsCode(code)) => io::Error::from_raw_os_error(code).kind(),
+            None => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, unread)
     }
 }
 
@@ -166,9 +211,22 @@ mod tests {
     /// Waits for it to exit, stops the watch, then reaps it, as a driver does.
     fn end(pid: pid_t, watch: Watch) -> (core::ffi::c_int, u64) {
         crate::process::wait_exited(pid).unwrap();
-        let peak = watch.stop();
+        let peak = watch.stop().unwrap();
         let (status, _) = crate::process::reap(pid).unwrap();
         (status, peak)
+    }
+
+    /// A peak that cannot be read (here: the process reaped before its watch stops, so its pid
+    /// names nothing) is an error naming the pid, never the last sample given as the peak.
+    /// Fails with `stop`'s `Err` arm turned back into `Ok(seen)`.
+    #[test]
+    fn a_peak_that_cannot_be_read_is_an_error() {
+        let child = spawn("exit 0");
+        let watch = Watch::start(child, 1 << 30);
+        crate::process::wait_exited(child).unwrap();
+        crate::process::reap(child).unwrap();
+        let error = watch.stop().expect_err("a reaped process has no footprint to read");
+        assert!(error.to_string().contains(&format!("process {child}")), "{error}");
     }
 
     #[test]

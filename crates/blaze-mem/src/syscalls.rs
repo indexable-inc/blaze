@@ -9,10 +9,13 @@
 //! Relaxed atomics, a pair of clock reads per call: nothing next to a system call that changes
 //! the address space.
 
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
-};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+// The meter's clock around each call: blaze-sys's one path for both systems,
+// `posix::io::clock_gettime(ClockId::Monotonic)` (Linux: the raw system call, macOS:
+// libSystem's through the cold table). Unix only: only Unix's calls are timed ([`timed`]).
+#[cfg(unix)]
+use blaze_sys::posix::io::{ClockId, clock_gettime};
 
 /// Which call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,12 +85,26 @@ pub struct Calls {
     pub max_ns: u64,
 }
 
+/// The monotonic clock now, in nanoseconds. Cost: one `clock_gettime` (on Linux the system
+/// call, a few hundred nanoseconds: nothing next to the `mmap`/`madvise` it brackets). A clock
+/// that refuses (a seccomp filter) is a stop naming it, as `std::time::Instant::now`'s was:
+/// a meter that read 0 would report a wrong time and say nothing.
+#[cfg(unix)]
+#[inline]
+fn monotonic_ns() -> u64 {
+    match clock_gettime(ClockId::Monotonic) {
+        Ok(now) => (now.sec as u64).saturating_mul(1_000_000_000).saturating_add(now.nsec as u64),
+        Err(errno) => panic!("blaze-mem's syscall meter (syscalls.rs): clock_gettime(CLOCK_MONOTONIC) refused: {errno:?}"),
+    }
+}
+
 /// Runs `call`, a system call of `kind`, counting it and its time.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn timed<R>(kind: Kind, call: impl FnOnce() -> R) -> R {
-    let start = Instant::now();
+    let start = monotonic_ns();
     let got = call();
-    let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let ns = monotonic_ns().saturating_sub(start);
     let counter = &COUNTERS[kind as usize];
     counter.calls.fetch_add(1, Ordering::Relaxed);
     counter.ns.fetch_add(ns, Ordering::Relaxed);

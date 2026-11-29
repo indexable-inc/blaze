@@ -10,7 +10,7 @@
 //! (`HARNESS_NATIVE_SHOT_PLAN`, [`App::set_shot_plan`]).
 use super::pick::{TRACK_ALPHA, fill_of, set_fill};
 use super::*;
-use harness_proto::event::PlanWindow;
+use super::wire::PlanWindow;
 
 /// The window the bar shows: the one nearest its limit, a refused one first, then one the agent warns of, then the most
 /// used; on a tie the first (the shorter: the adapters list them shortest first). None for no windows.
@@ -64,7 +64,7 @@ impl Clock {
     fn local(secs: u64) -> Self {
         let t = secs as libc::time_t;
         // SAFETY: localtime_r writes the broken-down time into `tm`, which lives for the call (as archive.rs's).
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let mut tm: libc::tm = unsafe { core::mem::zeroed() };
         unsafe { libc::localtime_r(&t, &mut tm) };
         Self {
             day: (secs as i64 + i64::from(tm.tm_gmtoff)).div_euclid(86_400),
@@ -179,13 +179,17 @@ pub(in crate::app) fn fill_plan(slot: View<'_>, windows: &[PlanWindow], agent: &
 impl App {
     /// The plan as the latest any chat of agent kind `kind` was told (it is the account's, not one chat's): its windows,
     /// none before any said. An offscreen shot's stand-in ([`App::set_shot_plan`]) wins.
-    pub(in crate::app) fn chat_plan(&self, kind: &str) -> Vec<PlanWindow> {
+    pub(in crate::app) fn chat_plan(&self, kind: &str) -> blaze_own::Vec<PlanWindow, super::wire::Al> {
         if !self.shot_plan.is_empty() {
             return self.shot_plan.clone();
         }
         let chats = self.chats.borrow();
-        // alloc: a few windows, once a frame for the chat in view
-        chats.values().filter(|t| t.agent == kind && !t.plan.is_empty()).max_by_key(|t| t.plan_at).map(|t| t.plan.clone()).unwrap_or_default()
+        // A few windows, once a frame for the chat in view, in the app's allocator.
+        chats
+            .values()
+            .filter(|t| t.agent == kind && !t.plan.is_empty())
+            .max_by_key(|t| t.plan_at)
+            .map_or_else(|| blaze_own::Vec::new_in(self.wire_alloc()), |t| t.plan.clone())
     }
 
     /// For an offscreen shot (shot.rs `HARNESS_NATIVE_SHOT_PLAN`): every chat's status bar shows the plan `spec` says, as
@@ -193,38 +197,44 @@ impl App {
     /// share for a window the agent refuses for; each warns from [`PlanWindow::WARN`] of it used, the five-hour one
     /// resetting two hours from now and any other three days on.
     pub fn set_shot_plan(&mut self, spec: &str) -> Result<(), String> {
-        self.shot_plan = shot_plan(spec, model::now_ms() / 1000)?;
+        self.shot_plan = shot_plan(spec, model::now_ms() / 1000, self.wire_alloc())?;
         Ok(())
     }
 }
 
-/// [`App::set_shot_plan`]'s windows for `spec` at unix second `now`, or why `spec` is not one.
-fn shot_plan(spec: &str, now: u64) -> Result<Vec<PlanWindow>, String> {
-    spec.split(',')
-        .map(|w| {
-            let bad = || format!("HARNESS_NATIVE_SHOT_PLAN={spec}: {w:?} is not name=share (5h=0.08, week=1!)");
-            let (name, share) = w.trim().split_once('=').ok_or_else(bad)?;
-            let (share, limited) = share.strip_suffix('!').map_or((share, false), |s| (s, true));
-            let used: f64 = share.parse().map_err(|_| bad())?;
-            let later = if name == "5h" { 2 * 3_600 } else { 3 * 86_400 };
-            Ok(PlanWindow { name: name.to_owned(), used, resets_at: Some(now + later), warn: limited || used >= PlanWindow::WARN, limited })
-        })
-        .collect()
+/// [`App::set_shot_plan`]'s windows for `spec` at unix second `now`, in `alloc`, or why `spec` is not one.
+fn shot_plan(spec: &str, now: u64, alloc: super::wire::Al) -> Result<blaze_own::Vec<PlanWindow, super::wire::Al>, String> {
+    let mut out = blaze_own::Vec::new_in(alloc);
+    for w in spec.split(',') {
+        let bad = || format!("HARNESS_NATIVE_SHOT_PLAN={spec}: {w:?} is not name=share (5h=0.08, week=1!)");
+        let (name, share) = w.trim().split_once('=').ok_or_else(bad)?;
+        let (share, limited) = share.strip_suffix('!').map_or((share, false), |s| (s, true));
+        let used: f64 = share.parse().map_err(|_| bad())?;
+        let later = if name == "5h" { 2 * 3_600 } else { 3 * 86_400 };
+        let name = super::wire::Str::from_str_in(name, alloc);
+        out.push(PlanWindow { name, used, resets_at: Some(now + later), warn: limited || used >= PlanWindow::WARN, limited });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The test heap's handle, what the tests' windows live in.
+    fn a() -> super::super::wire::Al {
+        super::super::wire::test_al()
+    }
+
     fn window(name: &str, used: f64, warn: bool, limited: bool) -> PlanWindow {
-        PlanWindow { name: name.into(), used, resets_at: None, warn, limited }
+        PlanWindow { name: super::super::wire::Str::from_str_in(name, a()), used, resets_at: None, warn, limited }
     }
 
     /// The bar shows the window nearest its limit: the most used, but one the agent warns of over a fuller unwarned one,
     /// a refused one over all; on a tie the first.
     #[test]
     fn the_bar_shows_the_window_nearest_its_limit() {
-        let name = |ws: &[PlanWindow]| shown(ws).map(|w| w.name.clone());
+        let name = |ws: &[PlanWindow]| shown(ws).map(|w| w.name.as_str().to_owned());
         assert_eq!(name(&[]), None);
         assert_eq!(name(&[window("5h", 0.08, false, false), window("week", 0.79, true, false)]).as_deref(), Some("week"));
         assert_eq!(name(&[window("5h", 0.62, false, false), window("week", 0.41, false, false)]).as_deref(), Some("5h"));
@@ -271,9 +281,10 @@ mod tests {
     /// A shot's stand-in reads its windows, warns past the threshold, and names a bad spec.
     #[test]
     fn a_shot_stands_in_a_plan() {
-        let ws = shot_plan("5h=0.08,week=0.79", 1_000).unwrap();
+        let ws = shot_plan("5h=0.08,week=0.79", 1_000, a()).unwrap();
         assert_eq!(ws.iter().map(|w| (w.name.as_str(), w.warn, w.limited, w.resets_at)).collect::<Vec<_>>(), [("5h", false, false, Some(8_200)), ("week", true, false, Some(260_200))]);
-        assert!(shot_plan("week=1!", 0).unwrap()[0].limited);
-        assert!(shot_plan("week", 0).unwrap_err().contains("week"));
+        assert!(shot_plan("week=1!", 0, a()).unwrap()[0].limited);
+        // `expect_err`, not `unwrap_err`: a list of `PlanWindow`s has no `Debug` (it prints by reflection).
+        assert!(bstd::test::expect_err(shot_plan("week", 0, a())).contains("week"));
     }
 }

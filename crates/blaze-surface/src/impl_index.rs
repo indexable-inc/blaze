@@ -73,7 +73,7 @@ impl BucketHash {
 
 impl fmt::Display for BucketHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0), f)
     }
 }
 

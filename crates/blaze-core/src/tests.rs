@@ -574,9 +574,9 @@ fn pack_bytes() -> Vec<u8> {
     let block = crate::DIRECT_ALIGN as usize;
     let mut bytes = Vec::new();
     for fill in [b'a', b'b', b'c'] {
-        bytes.extend(std::iter::repeat_n(fill, block));
+        bytes.extend(core::iter::repeat_n(fill, block));
     }
-    bytes.extend(std::iter::repeat_n(b'd', 100));
+    bytes.extend(core::iter::repeat_n(b'd', 100));
     bytes
 }
 
@@ -1405,7 +1405,7 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
             &self,
             command: &Command,
             scratch: &std::path::Path,
-        ) -> Result<Confined, String> {
+        ) -> Result<Confined, crate::ConfineError> {
             assert!(scratch.is_dir());
             let mut args = vec!["-c".into(), "printf confined; \"$0\" \"$@\"".into()];
             args.push(command.program.clone().into_os_string());
@@ -1417,7 +1417,7 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
                 dir: command.dir.clone(),
             })
         }
-        fn traced(&self, _: &Command, scratch: &std::path::Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, scratch: &std::path::Path) -> Result<Traced, crate::ConfineError> {
             assert!(scratch.is_dir());
             let env = vec![("HOME".into(), None)];
             Ok(Traced { env, ..Traced::default() })
@@ -1500,10 +1500,10 @@ fn an_answer_is_its_bytes_and_a_confine_hands_nothing_unless_it_says() {
     assert_eq!(Answer { run: 1, code: 2 }.to_bytes(), [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
     struct Cold;
     impl Confine for Cold {
-        fn confine(&self, _: &Command, _: &std::path::Path) -> Result<Confined, String> {
-            Err("no".into())
+        fn confine(&self, _: &Command, _: &std::path::Path) -> Result<Confined, crate::ConfineError> {
+            Err(crate::ConfineError::NoSandbox { what: "the test's sandbox makes none" })
         }
-        fn traced(&self, _: &Command, _: &std::path::Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, _: &std::path::Path) -> Result<Traced, crate::ConfineError> {
             Ok(Traced::default())
         }
     }
@@ -2008,13 +2008,13 @@ fn send_rounds(
         let ((), cycle) = blaze_alloc_count::measure(|| {
             effects.push(Effect::Send {
                 conn: client,
-                bytes: std::mem::take(sending),
+                bytes: core::mem::take(sending),
                 tag: Tag(10),
             });
             effects.push(Effect::Recv {
                 conn: server,
                 most: 64,
-                into: std::mem::take(receiving),
+                into: core::mem::take(receiving),
                 tag: Tag(11),
             });
             driver.submit(&mut effects);
@@ -2027,7 +2027,7 @@ fn send_rounds(
                 Completion { done: Done::Sent(sent), .. },
                 Completion { done: Done::Read(read), .. },
             ] if sent.is_empty() && read == b"ping" => {
-                *buffers = [std::mem::take(sent), std::mem::take(read)];
+                *buffers = [core::mem::take(sent), core::mem::take(read)];
             }
             other => panic!("round {round}: {other:?}"),
         }
@@ -2173,7 +2173,7 @@ fn a_file_name_cloned_into_effects_allocates_nothing() {
 /// a directory made twice and removed twice, and one whose parent is not there; an empty write
 /// of the standard error and a read of none of the standard input, which end at once.
 fn host(driver: &mut impl Driver, real: bool) -> BTreeMap<u64, String> {
-    let loopback: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let loopback: core::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let made = || name("made");
     let options = crate::dgram::Options::default();
     let mut effects = vec![
@@ -2186,7 +2186,7 @@ fn host(driver: &mut impl Driver, real: bool) -> BTreeMap<u64, String> {
         Effect::WriteOut { stream: crate::Stream::Stderr, bytes: Vec::new(), tag: Tag(15) },
         Effect::ReadStdin { most: 0, into: Vec::new(), tag: Tag(16) },
     ];
-    let mut bound: [Option<(crate::Dgram, std::net::SocketAddr)>; 2] = [None, None];
+    let mut bound: [Option<(crate::Dgram, core::net::SocketAddr)>; 2] = [None, None];
     let mut seen = BTreeMap::new();
     let mut out = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2337,7 +2337,7 @@ fn every_driver_runs_the_host_s_effects_or_refuses_them_naming_why() {
 fn a_host_effect_that_fails_names_what_it_is_about() {
     let root = dir("host-errors");
     let mut driver = crate::native(root.path(), 1).unwrap();
-    let loopback: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let loopback: core::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut answers = Vec::new();
     let options = crate::dgram::Options::default();
     let mut effects = vec![Effect::Bind { at: loopback, options, tag: Tag(1) }];

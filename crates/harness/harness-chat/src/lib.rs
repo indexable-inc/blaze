@@ -8,38 +8,51 @@
 //! its call's block beside the items, whole each time, whichever comes first. Nothing here knows which agent wrote it.
 //!
 //! [`Transcript::feed`] takes the bytes of a chat attach stream (its event frames, harness-proto's `T_EVENT`) in any
-//! pieces; [`Transcript::apply`] one typed event.
+//! pieces and returns what it skipped ([`Fed`]) for its driver to say; [`Transcript::apply`] one typed event.
+//!
+//! Sans-IO, on bstd: a transcript holds everything in the allocator it was made with ([`Transcript::new_in`]); the free
+//! functions that make text take theirs.
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
+
 pub mod group;
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use core::alloc::{Allocator, AllocatorClone};
 
+use blaze_data::Value;
+use blaze_own::{AllocFailure, Arc, BTreeMap, DefaultIn, String, Vec};
+use blaze_text::{Put, Show, Writes, text_in};
+use harness_proto::cbor;
 use harness_proto::event::{self as ev, Body, Event, Kind};
-use harness_proto::frame;
-use serde_json::Value;
+use harness_proto::frame::{self, FrameError};
 
 /// One thing the transcript shows, in the order it happened.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Item {
+pub enum Item<A: Allocator> {
     /// What the person sent: their words and the pictures with them (absolute paths).
-    User { text: String, images: Vec<String> },
+    User { text: String<A>, images: Vec<String<A>, A> },
     /// The agent's words (markdown), streaming until `done`.
-    Text { block: String, text: String, done: bool },
+    Text { block: String<A>, text: String<A>, done: bool },
     /// The agent's reasoning, streaming until `done`.
-    Thinking { block: String, text: String, done: bool },
+    Thinking { block: String<A>, text: String<A>, done: bool },
     /// A tool call: its name, its input (JSON; partial text while it streams) and, once it came, its result.
-    Tool { block: String, name: String, input: Value, partial: String, result: Option<ToolResult>, done: bool },
+    Tool { block: String<A>, name: String<A>, input: Value<A>, partial: String<A>, result: Option<ToolResult<A>>, done: bool },
     /// Something said about the conversation (it was interrupted).
-    Note { text: String },
+    Note { text: String<A> },
     /// The agent failed.
-    Error { text: String },
+    Error { text: String<A> },
     /// A turn ended: how (`end_turn`, `interrupted`, `error`), how long it took and what it cost.
-    TurnEnd { ok: bool, stop: String, duration_ms: Option<u64>, cost_usd: Option<f64> },
+    TurnEnd { ok: bool, stop: String<A>, duration_ms: Option<u64>, cost_usd: Option<f64> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ToolResult {
-    pub text: String,
+pub struct ToolResult<A: Allocator> {
+    pub text: String<A>,
     pub error: bool,
 }
 
@@ -47,127 +60,195 @@ pub struct ToolResult {
 /// its value. Values (`value`, a step's `value`) stay JSON in the kernel's shape (mcp/src/shown.ts): `{t: table | record |
 /// list, cols, rows, total}`, `{t: scalar, type, v}`, `{t: text, v, total}`, `{t: error, message, stack}`, or null; shared,
 /// so a row that draws one holds it without a copy.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Detail {
+#[derive(PartialEq)]
+pub struct Detail<A: Allocator> {
     /// The cell, `<repl>.<task>`: what an event from the UI it draws names (`Request::UiEvent`).
-    pub cell: String,
+    pub cell: String<A>,
     /// `running`, `done` or `error`.
-    pub status: String,
+    pub status: String<A>,
     pub ms: Option<u64>,
-    pub code: String,
-    pub effects: Vec<Effect>,
+    pub code: String<A>,
+    pub effects: Vec<Effect<A>, A>,
     /// Steps past the kernel's cap, not kept.
     pub dropped: u64,
-    pub value: Arc<Value>,
+    pub value: Arc<Value<A>, A>,
     /// What the cell draws (Svelte markup in the kernel, `mcp/src/ui/`): a `{type, props, children}` tree or a list of
     /// them, or null.
-    pub ui: Arc<Value>,
-    pub logs: String,
+    pub ui: Arc<Value<A>, A>,
+    pub logs: String<A>,
 }
 
 /// One step a cell took outside the REPL (mcp/src/effects.ts).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Effect {
+#[derive(PartialEq)]
+pub struct Effect<A: Allocator> {
     /// `exec`, `read`, `write`, `delete`, `net`, `search`, `spawn` or `sql`.
-    pub kind: String,
+    pub kind: String<A>,
     /// Its words while it runs and once it is done.
-    pub doing: String,
-    pub done: String,
-    pub target: String,
+    pub doing: String<A>,
+    pub done: String<A>,
+    pub target: String<A>,
     /// `running`, `ok` or `error`.
-    pub status: String,
+    pub status: String<A>,
     /// When it started (ms since the epoch), when the kernel said.
     pub started_ms: Option<u64>,
     pub ms: Option<u64>,
-    pub detail: String,
-    pub value: Arc<Value>,
+    pub detail: String<A>,
+    pub value: Arc<Value<A>, A>,
 }
 
-impl Detail {
-    fn of(d: &ev::Detail) -> Self {
+/// By hand: the shared values' `Arc` clones only with an allocator its clones may free each other's blocks with.
+impl<A: AllocatorClone> Clone for Detail<A> {
+    fn clone(&self) -> Self {
         Self {
-            cell: d.cell.clone(),
-            status: d.status.clone(),
-            ms: d.ms,
-            code: d.code.clone(),
-            effects: d
-                .effects
-                .iter()
-                .map(|e| Effect {
-                    kind: e.kind.clone(),
-                    doing: e.doing.clone(),
-                    done: e.done.clone(),
-                    target: e.target.clone(),
-                    status: e.status.clone(),
-                    started_ms: e.started_ms,
-                    ms: e.ms,
-                    detail: e.detail.clone(),
-                    value: Arc::new(e.value.clone()),
-                })
-                .collect(),
-            dropped: d.effects_dropped,
-            value: Arc::new(d.value.clone()),
-            ui: Arc::new(d.ui.clone()),
-            logs: d.logs.clone(),
+            cell: self.cell.clone(),
+            status: self.status.clone(),
+            ms: self.ms,
+            code: self.code.clone(),
+            effects: self.effects.clone(),
+            dropped: self.dropped,
+            value: Arc::clone(&self.value),
+            ui: Arc::clone(&self.ui),
+            logs: self.logs.clone(),
         }
     }
 }
 
-/// A session's transcript and what the status line shows.
-#[derive(Debug, Default)]
-pub struct Transcript {
-    pub items: Vec<Item>,
+/// By hand, as [`Detail`]'s.
+impl<A: AllocatorClone> Clone for Effect<A> {
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind.clone(),
+            doing: self.doing.clone(),
+            done: self.done.clone(),
+            target: self.target.clone(),
+            status: self.status.clone(),
+            started_ms: self.started_ms,
+            ms: self.ms,
+            detail: self.detail.clone(),
+            value: Arc::clone(&self.value),
+        }
+    }
+}
+
+/// Empty, its values null: what a view builds a detail from field by field (the app's gallery).
+impl<A: Allocator + Copy> DefaultIn<A> for Detail<A> {
+    fn try_default_in(alloc: A) -> Result<Self, AllocFailure> {
+        Ok(Self {
+            cell: String::new_in(alloc),
+            status: String::new_in(alloc),
+            ms: None,
+            code: String::new_in(alloc),
+            effects: Vec::new_in(alloc),
+            dropped: 0,
+            value: Arc::try_new_in(Value::Null, alloc).map_err(|r| r.why)?,
+            ui: Arc::try_new_in(Value::Null, alloc).map_err(|r| r.why)?,
+            logs: String::new_in(alloc),
+        })
+    }
+}
+
+/// Empty, its value null.
+impl<A: Allocator + Copy> DefaultIn<A> for Effect<A> {
+    fn try_default_in(alloc: A) -> Result<Self, AllocFailure> {
+        Ok(Self {
+            kind: String::new_in(alloc),
+            doing: String::new_in(alloc),
+            done: String::new_in(alloc),
+            target: String::new_in(alloc),
+            status: String::new_in(alloc),
+            started_ms: None,
+            ms: None,
+            detail: String::new_in(alloc),
+            value: Arc::try_new_in(Value::Null, alloc).map_err(|r| r.why)?,
+        })
+    }
+}
+
+impl<A: Allocator + Copy> Detail<A> {
+    /// The event's detail copied into `alloc`, its values shared from here on.
+    fn of<B: Allocator>(d: &ev::Detail<B>, alloc: A) -> Self {
+        let mut effects = Vec::with_capacity_in(d.effects.len(), alloc);
+        effects.extend(d.effects.iter().map(|e| Effect {
+            kind: e.kind.clone_in(alloc),
+            doing: e.doing.clone_in(alloc),
+            done: e.done.clone_in(alloc),
+            target: e.target.clone_in(alloc),
+            status: e.status.clone_in(alloc),
+            started_ms: e.started_ms,
+            ms: e.ms,
+            detail: e.detail.clone_in(alloc),
+            value: Arc::new_in(e.value.copy_in(alloc), alloc),
+        }));
+        Self {
+            cell: d.cell.clone_in(alloc),
+            status: d.status.clone_in(alloc),
+            ms: d.ms,
+            code: d.code.clone_in(alloc),
+            effects,
+            dropped: d.effects_dropped,
+            value: Arc::new_in(d.value.copy_in(alloc), alloc),
+            ui: Arc::new_in(d.ui.copy_in(alloc), alloc),
+            logs: d.logs.clone_in(alloc),
+        }
+    }
+}
+
+/// A session's transcript and what the status line shows, all of it in one allocator.
+pub struct Transcript<A: Allocator> {
+    pub items: Vec<Item<A>, A>,
     /// A turn is in flight.
     pub busy: bool,
     /// When the turn in flight began, and when its newest item (a block, a call, a message) began (ms since the epoch,
     /// the events' own stamps): how long it and its current step have run. None outside a turn.
     pub turn_since: Option<u64>,
     pub step_since: Option<u64>,
-    pub agent: String,
-    pub model: String,
+    pub agent: String<A>,
+    pub model: String<A>,
     /// The reasoning effort it runs with; empty when its `session` event did not say.
-    pub effort: String,
+    pub effort: String<A>,
     /// The agent's own id for the conversation (Claude's session id, Codex's thread id): what resumes it. Empty when the
     /// log never said (a chat recorded before `session` events carried it).
-    pub session_id: String,
+    pub session_id: String<A>,
     /// The models the agent offers (its latest `models` event); empty when it never listed them.
-    pub models: Vec<ev::ModelChoice>,
+    pub models: Vec<ev::ModelChoice<A>, A>,
     /// The person's latest choice of model (a [`ev::ModelChoice::id`]) and of effort (`choice` events); empty when they
     /// never chose. What a resume starts the agent with.
-    pub chosen_model: String,
-    pub chosen_effort: String,
+    pub chosen_model: String<A>,
+    pub chosen_effort: String<A>,
     /// How much of the model's context window the conversation fills, as the agent last said (its `context` event: the
     /// tokens, the window (0: unknown), the last call's split and the parts); None before it said.
-    pub context: Option<ev::ContextUse>,
+    pub context: Option<ev::ContextUse<A>>,
     /// How much of the person's plan is used, window by window, as the agent last said in this chat (its latest `plan`
     /// event), and when it said it (the event's stamp, ms since the epoch): the account's, so the app shows the latest of
     /// any chat of the same agent kind. Empty before it said.
-    pub plan: Vec<ev::PlanWindow>,
+    pub plan: Vec<ev::PlanWindow<A>, A>,
     pub plan_at: u64,
     /// What the conversation has cost so far (the sum of its turns' `cost_usd`); None while no turn said.
     pub cost_usd: Option<f64>,
     /// The first user message's first line, cut to [`TITLE_CHARS`].
-    pub title: String,
+    pub title: String<A>,
     /// Moves on every change (what the view redraws on).
     pub rev: u64,
     /// Each tool call's REPL cell, by the call's block.
-    pub details: HashMap<String, Detail>,
+    pub details: BTreeMap<String<A>, Detail<A>, A>,
     /// When each tool call began (its first event's `ts`, ms since the epoch), by its block.
-    pub started: HashMap<String, u64>,
+    pub started: BTreeMap<String<A>, u64, A>,
     /// The person's messages sent while a turn was in flight that the agent has not taken yet (their items' indices,
     /// oldest first): Claude takes what waits with its next tool result, or as its turn ends; Codex one a turn, as the
     /// turn before it ends (the daemon's adapter queues them).
-    pub queued: Vec<usize>,
+    pub queued: Vec<usize, A>,
     /// The item each block id is, for its deltas and its final form.
-    at: HashMap<String, usize>,
+    at: BTreeMap<String<A>, usize, A>,
     /// Bytes of a frame not finished yet.
-    buf: Vec<u8>,
+    buf: Vec<u8, A>,
+    /// What every field above lives in.
+    alloc: A,
 }
 
 /// Two transcripts are equal when they hold the same conversation: the redraw counter, a part frame not finished yet and
 /// when things began (a reattach replays a call's whole event in place of its partials, so its stamps differ) are
-/// bookkeeping, not state.
-impl PartialEq for Transcript {
+/// bookkeeping, not state. (`A: PartialEq` because harness-proto's event types derive theirs.)
+impl<A: Allocator + PartialEq> PartialEq for Transcript<A> {
     fn eq(&self, o: &Self) -> bool {
         (&self.models, &self.chosen_model, &self.chosen_effort, &self.context, &self.plan, self.plan_at, self.cost_usd)
             == (&o.models, &o.chosen_model, &o.chosen_effort, &o.context, &o.plan, o.plan_at, o.cost_usd)
@@ -177,20 +258,26 @@ impl PartialEq for Transcript {
     }
 }
 
+impl<A: Allocator + Copy> DefaultIn<A> for Transcript<A> {
+    fn try_default_in(alloc: A) -> Result<Self, AllocFailure> {
+        Ok(Self::new_in(alloc))
+    }
+}
+
 /// How many characters of the first user line a title keeps.
 pub const TITLE_CHARS: usize = 60;
 
-/// A chat's title from its first user message: its first line with words on it (a heading's or a quote's marks taken
-/// off), its whitespace folded to single spaces, cut at the last word that fits in [`TITLE_CHARS`] with an ellipsis (a
-/// first word longer than that is cut inside it), and no comma or colon left before the ellipsis.
+/// A chat's title from its first user message, in `alloc`: its first line with words on it (a heading's or a quote's
+/// marks taken off), its whitespace folded to single spaces, cut at the last word that fits in [`TITLE_CHARS`] with an
+/// ellipsis (a first word longer than that is cut inside it), and no comma or colon left before the ellipsis.
 #[must_use]
-pub fn title_of(text: &str) -> String {
+pub fn title_of<A: Allocator>(text: &str, alloc: A) -> String<A> {
     let first = text
         .lines()
         .map(|l| l.trim().trim_start_matches(['#', '>']).trim())
         .find(|l| !l.is_empty())
         .unwrap_or("");
-    let mut s = String::new();
+    let mut s = String::new_in(alloc);
     let mut n = 0;
     for word in first.split_whitespace() {
         let len = word.chars().count();
@@ -213,7 +300,78 @@ pub fn title_of(text: &str) -> String {
     s
 }
 
-impl Transcript {
+/// `to` becomes `text`, in the memory it already has where it fits.
+fn set<A: Allocator>(to: &mut String<A>, text: &str) {
+    to.clear();
+    to.push_str(text);
+}
+
+/// What [`Transcript::feed`] could not apply, for its driver to say (`#[must_use]`: a skipped frame is a schema bug, never
+/// a torn write, so it is not to go unsaid). Its [`Show`] form is the lines to log.
+#[must_use]
+pub struct Fed<A: Allocator> {
+    /// Each event frame that is not an event (why, as harness-proto's decoder says), in order; each was skipped.
+    pub skipped: Vec<cbor::Error<A>, A>,
+    /// The header that was refused, when one was: the rest of the bytes it came with were dropped.
+    pub dropped: Option<FrameError>,
+}
+
+impl<A: Allocator> Fed<A> {
+    /// Every whole frame was applied.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.skipped.is_empty() && self.dropped.is_none()
+    }
+}
+
+impl<A: Allocator> Show for Fed<A> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        for e in &self.skipped {
+            out.str("harness-chat: an event frame that is not an event: ").show(e).char('\n');
+        }
+        if let Some(e) = &self.dropped {
+            out.str("harness-chat: ").show(e).str("; the rest of the stream is dropped\n");
+        }
+    }
+}
+
+impl<A: Allocator + Copy> Transcript<A> {
+    /// Empty, in `alloc` (nothing is allocated until the first event).
+    #[must_use]
+    pub fn new_in(alloc: A) -> Self {
+        Self {
+            items: Vec::new_in(alloc),
+            busy: false,
+            turn_since: None,
+            step_since: None,
+            agent: String::new_in(alloc),
+            model: String::new_in(alloc),
+            effort: String::new_in(alloc),
+            session_id: String::new_in(alloc),
+            models: Vec::new_in(alloc),
+            chosen_model: String::new_in(alloc),
+            chosen_effort: String::new_in(alloc),
+            context: None,
+            plan: Vec::new_in(alloc),
+            plan_at: 0,
+            cost_usd: None,
+            title: String::new_in(alloc),
+            rev: 0,
+            details: BTreeMap::new_in(alloc),
+            started: BTreeMap::new_in(alloc),
+            queued: Vec::new_in(alloc),
+            at: BTreeMap::new_in(alloc),
+            buf: Vec::new_in(alloc),
+            alloc,
+        }
+    }
+
+    /// What it holds its state in.
+    #[must_use]
+    pub fn allocator(&self) -> A {
+        self.alloc
+    }
+
     /// Whether item `n` is a message of the person's the agent has not taken yet ([`Transcript::queued`]).
     #[must_use]
     pub fn is_queued(&self, n: usize) -> bool {
@@ -224,7 +382,7 @@ impl Transcript {
     #[must_use]
     pub fn tool_name(&self, block: &str) -> Option<&str> {
         match self.items.get(*self.at.get(block)?)? {
-            Item::Tool { name, .. } => Some(name),
+            Item::Tool { name, .. } => Some(name.as_str()),
             _ => None,
         }
     }
@@ -236,54 +394,63 @@ impl Transcript {
     pub fn start_on(&mut self, model: Option<&str>, effort: Option<&str>) {
         self.rev = self.rev.wrapping_add(1);
         if let Some(m) = model.filter(|m| self.chosen_model.is_empty() && !m.is_empty()) {
-            m.clone_into(&mut self.chosen_model);
+            set(&mut self.chosen_model, m);
         }
         if let Some(e) = effort.filter(|e| self.chosen_effort.is_empty() && !e.is_empty()) {
-            e.clone_into(&mut self.chosen_effort);
+            set(&mut self.chosen_effort, e);
         }
     }
 
     /// Bytes of a chat attach stream: its whole event frames are applied, a part frame waits for the rest. A frame that
-    /// is not an event (a schema bug, never a torn write: the socket carries whole frames) is skipped, and reported.
-    pub fn feed(&mut self, bytes: &[u8]) {
+    /// is not an event (a schema bug, never a torn write: the socket carries whole frames) is skipped, and a header this
+    /// schema refuses drops the rest of the bytes it came with; both come back in the [`Fed`] for the driver to say.
+    pub fn feed(&mut self, bytes: &[u8]) -> Fed<A> {
+        let mut fed = Fed { skipped: Vec::new_in(self.alloc), dropped: None };
         self.buf.extend_from_slice(bytes);
         let mut start = 0;
         loop {
             match frame::split(&self.buf[start..]) {
                 Ok(Some((t, payload, took))) => {
                     if t == frame::T_EVENT {
-                        match harness_proto::cbor::decode::<Event>(payload) {
+                        match cbor::decode::<Event<A>, A>(payload, self.alloc) {
                             Ok(e) => self.apply(&e),
-                            Err(e) => eprintln!("harness-chat: an event frame that is not an event: {e}"),
+                            Err(e) => fed.skipped.push(e),
                         }
                     }
                     start += took;
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    eprintln!("harness-chat: {e}; the rest of the stream is dropped");
+                    fed.dropped = Some(e);
                     start = self.buf.len();
                     break;
                 }
             }
         }
-        self.buf.drain(..start);
+        drop(self.buf.drain(..start));
+        fed
     }
 
-    fn push(&mut self, block: &str, item: Item) {
+    fn push(&mut self, block: &str, item: Item<A>) {
         if !block.is_empty() {
-            self.at.insert(block.to_owned(), self.items.len());
+            self.at.insert(String::from_str_in(block, self.alloc), self.items.len());
         }
         self.items.push(item);
     }
 
-    fn get(&mut self, block: &str) -> Option<&mut Item> {
+    fn get(&mut self, block: &str) -> Option<&mut Item<A>> {
         let i = *self.at.get(block)?;
         self.items.get_mut(i)
     }
 
-    /// One event.
-    pub fn apply(&mut self, e: &Event) {
+    /// When tool call `block` began, unless it was said already.
+    fn start(&mut self, block: &str, ts: u64) {
+        let alloc = self.alloc;
+        _ = self.started.get_or_insert_with(block, |b| (String::from_str_in(b, alloc), ts));
+    }
+
+    /// One event; what it holds is copied into the transcript's allocator.
+    pub fn apply(&mut self, e: &Event<A>) {
         self.rev = self.rev.wrapping_add(1);
         let had = self.items.len();
         self.apply_body(e);
@@ -292,27 +459,34 @@ impl Transcript {
         }
     }
 
-    fn apply_body(&mut self, e: &Event) {
+    fn apply_body(&mut self, e: &Event<A>) {
+        let a = self.alloc;
         match &e.body {
             Body::Session { agent, model, session_id, effort } => {
-                self.agent.clone_from(agent);
-                self.model.clone_from(model);
-                self.effort = effort.clone().unwrap_or_default();
+                set(&mut self.agent, agent);
+                set(&mut self.model, model);
+                set(&mut self.effort, effort.as_deref().unwrap_or(""));
                 if let Some(id) = session_id.as_ref().filter(|id| !id.is_empty()) {
-                    self.session_id.clone_from(id);
+                    set(&mut self.session_id, id);
                 }
             }
+            // harness-proto's event types have no `CloneIn`: these copies stay in the event's allocator type (A).
             Body::Models { models } => self.models.clone_from(models),
             Body::Choice { model, effort } => {
                 // Shown at once (the next turn runs with it); the agent's `session` event confirms it, naming the model
                 // as it runs.
                 if let Some(m) = model {
-                    self.chosen_model.clone_from(m);
-                    self.model = self.models.iter().find(|c| c.is(m)).map_or_else(|| m.clone(), |c| if c.model.is_empty() { c.id.clone() } else { c.model.clone() });
+                    set(&mut self.chosen_model, m);
+                    let named = self
+                        .models
+                        .iter()
+                        .find(|c| c.is(m))
+                        .map_or(m.as_str(), |c| if c.model.is_empty() { c.id.as_str() } else { c.model.as_str() });
+                    set(&mut self.model, named);
                 }
                 if let Some(e) = effort {
-                    self.chosen_effort.clone_from(e);
-                    self.effort.clone_from(e);
+                    set(&mut self.chosen_effort, e);
+                    set(&mut self.effort, e);
                 }
             }
             Body::Context(c) => self.context = Some(c.clone()),
@@ -322,13 +496,13 @@ impl Transcript {
             }
             Body::User { text, images } => {
                 if self.title.is_empty() {
-                    self.title = title_of(text);
+                    self.title = title_of(text, a);
                 }
                 // Sent while a turn runs, it waits until the agent takes it.
                 if self.busy {
                     self.queued.push(self.items.len());
                 }
-                self.push("", Item::User { text: text.clone(), images: images.clone() });
+                self.push("", Item::User { text: text.clone_in(a), images: images.clone_in(a) });
             }
             Body::Busy { busy } => {
                 if *busy && !self.busy {
@@ -340,8 +514,8 @@ impl Transcript {
             }
             Body::BlockStart { block, kind } => {
                 let item = match kind {
-                    Kind::Thinking => Item::Thinking { block: block.clone(), text: String::new(), done: false },
-                    Kind::Text => Item::Text { block: block.clone(), text: String::new(), done: false },
+                    Kind::Thinking => Item::Thinking { block: block.clone_in(a), text: String::new_in(a), done: false },
+                    Kind::Text => Item::Text { block: block.clone_in(a), text: String::new_in(a), done: false },
                 };
                 self.push(block, item);
             }
@@ -352,21 +526,21 @@ impl Transcript {
             }
             Body::Block { block, kind, text } => {
                 let item = match kind {
-                    Kind::Thinking => Item::Thinking { block: block.clone(), text: text.clone(), done: true },
-                    Kind::Text => Item::Text { block: block.clone(), text: text.clone(), done: true },
+                    Kind::Thinking => Item::Thinking { block: block.clone_in(a), text: text.clone_in(a), done: true },
+                    Kind::Text => Item::Text { block: block.clone_in(a), text: text.clone_in(a), done: true },
                 };
-                match self.at.get(block).copied() {
+                match self.at.get(block.as_str()).copied() {
                     Some(i) => self.items[i] = item,
                     None => self.push(block, item),
                 }
             }
             Body::ToolStart { block, name } => {
-                self.started.entry(block.clone()).or_insert(e.ts);
+                self.start(block, e.ts);
                 let item = Item::Tool {
-                    block: block.clone(),
-                    name: name.clone(),
+                    block: block.clone_in(a),
+                    name: name.clone_in(a),
                     input: Value::Null,
-                    partial: String::new(),
+                    partial: String::new_in(a),
                     result: None,
                     done: false,
                 };
@@ -377,31 +551,31 @@ impl Transcript {
                     partial.push_str(json);
                 }
             }
-            Body::ToolCall { block, name, input } => match {
-                self.started.entry(block.clone()).or_insert(e.ts);
-                self.get(block)
-            } {
-                Some(Item::Tool { name: n, input: i, partial, done, .. }) => {
-                    n.clone_from(name);
-                    i.clone_from(input);
-                    // The whole call replaces its streamed arguments (a replay that left them out holds the same).
-                    partial.clear();
-                    *done = true;
+            Body::ToolCall { block, name, input } => {
+                self.start(block, e.ts);
+                match self.get(block) {
+                    Some(Item::Tool { name: n, input: i, partial, done, .. }) => {
+                        set(n, name);
+                        *i = input.copy_in(a);
+                        // The whole call replaces its streamed arguments (a replay that left them out holds the same).
+                        partial.clear();
+                        *done = true;
+                    }
+                    _ => self.push(
+                        block,
+                        Item::Tool {
+                            block: block.clone_in(a),
+                            name: name.clone_in(a),
+                            input: input.copy_in(a),
+                            partial: String::new_in(a),
+                            result: None,
+                            done: true,
+                        },
+                    ),
                 }
-                _ => self.push(
-                    block,
-                    Item::Tool {
-                        block: block.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                        partial: String::new(),
-                        result: None,
-                        done: true,
-                    },
-                ),
-            },
+            }
             Body::ToolResult { block, text, error } => {
-                let r = ToolResult { text: text.clone(), error: *error };
+                let r = ToolResult { text: text.clone_in(a), error: *error };
                 match self.get(block) {
                     Some(Item::Tool { result, .. }) => *result = Some(r),
                     _ => self.push("", Item::Note { text: r.text }),
@@ -412,16 +586,16 @@ impl Transcript {
                 }
             }
             Body::ToolDetail(d) => {
-                self.details.insert(d.block.clone(), Detail::of(d));
+                self.details.insert(d.block.clone_in(a), Detail::of(d, a));
             }
-            Body::Note { text } => self.push("", Item::Note { text: text.clone() }),
-            Body::Error { text } => self.push("", Item::Error { text: text.clone() }),
+            Body::Note { text } => self.push("", Item::Note { text: text.clone_in(a) }),
+            Body::Error { text } => self.push("", Item::Error { text: text.clone_in(a) }),
             Body::TurnEnd { ok, stop, duration_ms, cost_usd, .. } => {
                 if let Some(c) = cost_usd {
                     self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
                 }
                 // A turn's partials that never came whole (the agent died mid-block) stop streaming.
-                for it in &mut self.items {
+                for it in self.items.iter_mut() {
                     match it {
                         Item::Text { done, .. } | Item::Thinking { done, .. } | Item::Tool { done, .. } => *done = true,
                         _ => {}
@@ -429,7 +603,7 @@ impl Transcript {
                 }
                 self.push(
                     "",
-                    Item::TurnEnd { ok: *ok, stop: stop.clone(), duration_ms: *duration_ms, cost_usd: *cost_usd },
+                    Item::TurnEnd { ok: *ok, stop: stop.clone_in(a), duration_ms: *duration_ms, cost_usd: *cost_usd },
                 );
                 // What waited is taken now: all of it by Claude, the next one by Codex (one a turn).
                 if self.agent == "codex" {
@@ -444,35 +618,53 @@ impl Transcript {
     }
 }
 
-/// A tool call's main argument, as one line: what a person reads first (a command, a path, the code's first line).
+/// The keys a tool call's main argument is under, the one a person reads first first.
+const MAIN_KEYS: [&str; 9] = ["command", "code", "file_path", "path", "pattern", "query", "url", "prompt", "description"];
+
+/// A tool call's main argument, as one line in `alloc`: what a person reads first (a command, a path, the code's first
+/// line); else the first text in the input (in its map's order), else empty.
 #[must_use]
-pub fn main_arg(input: &Value) -> String {
-    let first = ["command", "code", "file_path", "path", "pattern", "query", "url", "prompt", "description"]
+pub fn main_arg<A: Allocator, B: Allocator>(input: &Value<B>, alloc: A) -> String<A> {
+    let first = MAIN_KEYS
         .iter()
-        .find_map(|k| input[*k].as_str())
-        .map(str::to_owned)
-        .or_else(|| input.as_object().and_then(|o| o.values().find_map(|v| v.as_str().map(str::to_owned))))
-        .unwrap_or_default();
-    first.split_whitespace().collect::<Vec<_>>().join(" ")
+        .find_map(|k| input.get(k).and_then(Value::as_str))
+        .or_else(|| input.as_map().and_then(|o| o.iter().find_map(|(_, v)| v.as_str())))
+        .unwrap_or("");
+    text_in(alloc, |out| out.join(first.split_whitespace(), " "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::testing::TestHeap;
+
+    fn s(text: &str) -> String<TestHeap> {
+        String::from_str_in(text, TestHeap)
+    }
+
+    /// One event from its JSON line (the NDJSON shape the reducer read before schema 1, which `from_json` reads).
+    fn event(line: &str) -> Event<TestHeap> {
+        let v = blaze_json::read_in(line.as_bytes(), blaze_json::Limits::SHIPPED, TestHeap).unwrap();
+        Event::from_json(&v, TestHeap).unwrap()
+    }
 
     /// A title is the first line with words, its spaces folded, cut between words with an ellipsis and never mid-word
     /// (but a single word too long for it), no comma left hanging before the ellipsis.
     #[test]
     fn a_title_is_cut_between_words() {
-        assert_eq!(title_of("\n\n  ## fix   the\tbuild  \nmore"), "fix the build");
+        assert_eq!(title_of("\n\n  ## fix   the\tbuild  \nmore", TestHeap), "fix the build");
         let long = "please look at why the sidebar rows read claude and a number, then make them say what they are";
-        let t = title_of(long);
+        let t = title_of(long, TestHeap);
         assert_eq!(t, "please look at why the sidebar rows read claude and a\u{2026}");
         assert!(t.chars().count() <= TITLE_CHARS + 1 && long.starts_with(t.trim_end_matches('\u{2026}')));
-        assert_eq!(title_of("one two three four five six seven eight nine ten eleven, twelve thirteen"), "one two three four five six seven eight nine ten eleven\u{2026}");
-        let word = "x".repeat(TITLE_CHARS + 5);
-        assert_eq!(title_of(&word), format!("{}\u{2026}", "x".repeat(TITLE_CHARS)));
-        assert_eq!(title_of("   "), "");
+        assert_eq!(
+            title_of("one two three four five six seven eight nine ten eleven, twelve thirteen", TestHeap),
+            "one two three four five six seven eight nine ten eleven\u{2026}"
+        );
+        let word = text_in(TestHeap, |o| o.repeat('x', TITLE_CHARS + 5));
+        let cut = text_in(TestHeap, |o| o.repeat('x', TITLE_CHARS).char('\u{2026}'));
+        assert_eq!(title_of(&word, TestHeap), cut);
+        assert_eq!(title_of("   ", TestHeap), "");
     }
 
     #[test]
@@ -491,27 +683,44 @@ mod tests {
             r#"{"ev":"turn_end","ok":true,"stop":"end_turn","duration_ms":1200,"cost_usd":0.01}"#,
             r#"{"ev":"busy","busy":false}"#,
         ];
-        let all: Vec<u8> = lines
-            .iter()
-            .flat_map(|l| Event::from_json(&serde_json::from_str(l).unwrap()).unwrap().frame())
-            .collect();
+        let mut all = Vec::new_in(TestHeap);
+        for l in lines {
+            all.extend_from_slice(&event(l).frame(TestHeap));
+        }
         // Fed in two pieces cut mid-frame.
-        let mut t = Transcript::default();
+        let mut t = Transcript::new_in(TestHeap);
         let (a, b) = all.split_at(57);
-        t.feed(a);
-        t.feed(b);
+        assert!(t.feed(a).is_clean());
+        assert!(t.feed(b).is_clean());
         assert_eq!(t.items.len(), 4);
-        assert_eq!(t.items[1], Item::Text { block: "m:0".into(), text: "Hello!".into(), done: true });
+        assert!(t.items[1] == Item::Text { block: s("m:0"), text: s("Hello!"), done: true });
         assert!(matches!(&t.items[2], Item::Tool { result: Some(r), done: true, .. } if r.text == "2"));
         assert!(!t.busy);
         assert_eq!(t.details["t1"].effects[0].done, "Read a");
-        assert_eq!(main_arg(&serde_json::json!({"code": "1 +\n 1"})), "1 + 1");
+        assert_eq!(main_arg(&blaze_data::value!(in TestHeap; {"code": "1 +\n 1"}), TestHeap), "1 + 1");
     }
 
-    fn fed(lines: &[&str]) -> Transcript {
-        let mut t = Transcript::default();
-        for l in lines {
-            t.apply(&Event::from_json(&serde_json::from_str(l).unwrap()).unwrap());
+    /// A frame that is not an event is skipped and said, and the frames after it still apply; a header of the JSON
+    /// protocol drops the rest.
+    #[test]
+    fn a_bad_frame_is_reported_not_printed() {
+        let mut bytes = Vec::new_in(TestHeap);
+        bytes.extend_from_slice(&frame::frame(frame::T_EVENT, &[0xff], TestHeap));
+        bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap));
+        let mut t = Transcript::new_in(TestHeap);
+        let fed = t.feed(&bytes);
+        assert!(fed.skipped.len() == 1 && fed.dropped.is_none());
+        assert_eq!(t.items.len(), 1, "the event after the bad frame stands");
+        let fed = t.feed(&[1, 0, 0, 0, 0]);
+        assert!(fed.skipped.is_empty() && fed.dropped == Some(FrameError::JsonProtocol { t: 1 }));
+        let said = text_in(TestHeap, |o| o.show(&fed));
+        assert!(said.starts_with("harness-chat: frame type 1 ") && said.ends_with("; the rest of the stream is dropped\n"), "{said}");
+    }
+
+    fn fed(parts: &[&[&str]]) -> Transcript<TestHeap> {
+        let mut t = Transcript::new_in(TestHeap);
+        for l in parts.iter().flat_map(|p| p.iter()) {
+            t.apply(&event(l));
         }
         t
     }
@@ -529,16 +738,17 @@ mod tests {
             r#"{"ev":"user","text":"also this","ts":30}"#,
             r#"{"ev":"busy","busy":true,"ts":31}"#,
         ];
-        let t = fed(&start);
-        assert_eq!((t.queued.clone(), t.turn_since, t.started["t1"]), (vec![2], Some(11), 20));
+        let result = r#"{"ev":"tool_result","block":"t1","text":"ok","error":false}"#;
+        let t = fed(&[&start]);
+        assert!(t.queued == [2] && t.turn_since == Some(11) && t.started["t1"] == 20);
         assert!(t.is_queued(2) && !t.is_queued(0));
-        let t = fed(&[&start[..], &[r#"{"ev":"tool_result","block":"t1","text":"ok","error":false}"#]].concat());
+        let t = fed(&[&start, &[result]]);
         assert!(t.queued.is_empty(), "claude takes it with the tool's result");
-        let codex = start.map(|l| l.replace("claude", "codex"));
-        let codex: Vec<&str> = codex.iter().map(String::as_str).collect();
-        let t = fed(&[&codex[..], &[r#"{"ev":"tool_result","block":"t1","text":"ok","error":false}"#]].concat());
-        assert_eq!(t.queued, vec![2], "codex takes it only as the turn ends");
-        let t = fed(&[&codex[..], &[r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#, r#"{"ev":"busy","busy":false}"#]].concat());
+        let mut codex = start;
+        codex[0] = r#"{"ev":"session","agent":"codex","model":"m"}"#;
+        let t = fed(&[&codex, &[result]]);
+        assert!(t.queued == [2], "codex takes it only as the turn ends");
+        let t = fed(&[&codex, &[r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#, r#"{"ev":"busy","busy":false}"#]]);
         assert!(t.queued.is_empty() && t.turn_since.is_none());
     }
 }

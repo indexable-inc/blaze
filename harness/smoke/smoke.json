@@ -29,7 +29,7 @@
     "blaze": {
       "repo": "indexable-inc/blaze",
       "rev": "{blaze}",
-      "runs": [{ "select": ["-p", "blaze-engine", "--bin", "blaze-engine"], "args": ["--version"], "contains": "blaze " }],
+      "runs": [{ "select": ["-p", "blaze-cli", "--bin", "blaze"], "args": ["--version"], "contains": "blaze " }],
       "test": ["-p", "syntax-tree"]
     },
     "cargo": {
@@ -76,7 +76,7 @@
       "group": "apps",
       "repo": "oven-sh/bun",
       "rev": "c6da4a4d3010e5553438c60f6bd76d981976867c",
-      "note": "bun's Rust port (bun-v1.4.3). bunprep.py builds its C and C++ once (in `nix develop .#bench-bun`, which has what that needs) and adds the member bun-exe, whose link takes them.",
+      "note": "bun's Rust port (bun-v1.4.3). bunprep.py builds its C and C++ once (with what bun's docs/project/contributing.mdx lists on PATH) and adds the member bun-exe, whose link takes them.",
       "prepare": "bunprep",
       "seconds": 18000,
       "runs": [{ "select": ["-p", "bun-exe"], "args": ["-e", "console.log(1 + 2)"], "stdout": "3\n" }],

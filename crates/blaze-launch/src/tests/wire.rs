@@ -1,8 +1,8 @@
 //! The patch protocol's bytes: every message, written by this crate's hand codec, is one item
-//! of RFC 8949's core deterministic encoding as blaze-protocol's `cbor::check` holds its own,
-//! and reads back as the message it was; and what is not a message of this schema is refused.
+//! of RFC 8949's core deterministic encoding as blaze-cbor's `check` holds it, and reads back
+//! as the message it was; and what is not a message of this schema is refused.
 
-use blaze_protocol::cbor;
+use crate::tests::deterministic;
 use blaze_sim::{Config, Tape};
 
 use crate::wire::{
@@ -282,7 +282,7 @@ fn message_reads_back(tape: &Tape) {
     let (item, took) = split(&stream).expect("a frame").expect("a whole frame");
     assert_eq!(took, one, "{owned:?}");
     assert_eq!(split(&stream[..one - 1]), Ok(None), "a frame short of its last byte is not here");
-    if let Err(why) = cbor::check(item) {
+    if let Err(why) = deterministic(item) {
         panic!("{owned:?} is not deterministic CBOR: {why}");
     }
     match message {
@@ -351,15 +351,15 @@ fn what_is_not_a_message_of_this_schema_is_refused_by_name() {
 
 /// The control of the invariant above: bytes that differ from a message only in what the
 /// deterministic encoding forbids (a number in a longer head than it needs, two keys in the
-/// other order) are refused by blaze-protocol's check, the oracle, and by this crate's reader.
+/// other order) are refused by blaze-cbor's check, the oracle, and by this crate's reader.
 #[test]
 fn the_oracle_catches_a_longer_head_and_keys_out_of_order() {
-    assert_eq!(cbor::check(&NEED[4..]).map_err(|it| it.to_string()), Ok(()));
+    assert_eq!(deterministic(&NEED[4..]).map_err(|it| it.to_string()), Ok(()));
 
     // The slot, 3, in a two-byte head.
     let mut long = NEED[4..].to_vec();
     drop(long.splice(22..23, [0x18, 0x03]));
-    assert!(cbor::check(&long).is_err(), "the oracle took a number in a longer head");
+    assert!(deterministic(&long).is_err(), "the oracle took a number in a longer head");
     assert_eq!(Ask::decode(&long), Err(WireError::NotShortest { at: 22 }));
 
     // `thread` before `slot`.
@@ -369,7 +369,7 @@ fn the_oracle_catches_a_longer_head_and_keys_out_of_order() {
     swapped.extend_from_slice(&item[17..23]);
     swapped.extend_from_slice(&item[31..]);
     assert_eq!(swapped.len(), 39);
-    assert!(cbor::check(&swapped).is_err(), "the oracle took keys out of order");
+    assert!(deterministic(&swapped).is_err(), "the oracle took keys out of order");
     assert_eq!(Ask::decode(&swapped), Err(WireError::Key { at: 17, want: "slot" }));
 }
 
@@ -397,7 +397,7 @@ fn a_hello_round_trips_with_and_without_what_it_holds() {
     for holds in [None, Some([0xab; 32])] {
         for running in [false, true] {
             let item = hello_item(holds, running);
-            assert_eq!(cbor::check(&item).map_err(|it| it.to_string()), Ok(()), "{holds:?} {running}");
+            assert_eq!(deterministic(&item).map_err(|it| it.to_string()), Ok(()), "{holds:?} {running}");
             let Ok((1, Ask::Hello { holds: read, running: ran, program, .. })) = Ask::decode(&item) else {
                 panic!("{holds:?} {running}: {:?}", Ask::decode(&item));
             };
@@ -448,7 +448,7 @@ fn a_hello_of_five_fields_holds_nothing_and_is_not_running() {
         out
     };
     let item = five(5);
-    assert_eq!(cbor::check(&item).map_err(|it| it.to_string()), Ok(()));
+    assert_eq!(deterministic(&item).map_err(|it| it.to_string()), Ok(()));
     assert_eq!(
         Ask::decode(&item),
         Ok((
@@ -467,4 +467,36 @@ fn a_hello_of_five_fields_holds_nothing_and_is_not_running() {
     assert_eq!(item, five(5), "one encoding");
     // The control.
     assert!(Ask::decode(&five(6)).is_err(), "a hello of 6 fields was read");
+}
+
+/// The hand writer's heads are blaze-cbor's shortest form, byte for byte, at each edge of each
+/// head size (one byte, then 1, 2, 4 and 8 bytes after it), for a number and for a length.
+/// The control: the writer's bytes are refused by the oracle once a head is one byte longer.
+#[test]
+fn the_writer_heads_are_these_bytes() {
+    let cases: [(u64, &[u8]); 9] = [
+        (0, &[0x00]),
+        (23, &[0x17]),
+        (24, &[0x18, 24]),
+        (0xff, &[0x18, 0xff]),
+        (0x100, &[0x19, 0x01, 0x00]),
+        (0xffff, &[0x19, 0xff, 0xff]),
+        (0x1_0000, &[0x1a, 0x00, 0x01, 0x00, 0x00]),
+        (0xffff_ffff, &[0x1a, 0xff, 0xff, 0xff, 0xff]),
+        (0x1_0000_0000, &[0x1b, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]),
+    ];
+    for (n, want) in cases {
+        let mut out = Vec::new();
+        crate::wire::cbor::Writer::new(&mut out).uint(n);
+        assert_eq!(out, want, "{n}");
+        assert_eq!(deterministic(&out), Ok(()), "{n}");
+        let mut out = Vec::new();
+        crate::wire::cbor::Writer::new(&mut out).array(n as usize);
+        assert_eq!(out[0], want[0] | 0x80, "an array of {n}: its head's first byte");
+        assert_eq!(out[1..], want[1..], "an array of {n}");
+    }
+    let mut long = Vec::new();
+    crate::wire::cbor::Writer::new(&mut long).uint(23);
+    drop(long.splice(0..1, [0x18, 23]));
+    assert!(deterministic(&long).is_err(), "the oracle took 23 in a two-byte head");
 }

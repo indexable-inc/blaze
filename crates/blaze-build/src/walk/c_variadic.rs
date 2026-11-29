@@ -167,7 +167,7 @@ mod tests {
     /// Line: `c variadic abi: C nounwind built; C-unwind, unsaid, Rust refused`.
     #[test]
     fn a_c_variadic_callee_of_an_unwinding_abi_is_refused() {
-        type W<'x, 'c, 't> = Walk<'x, 'c, 't, std::alloc::Global>;
+        type W<'x, 'c, 't> = Walk<'x, 'c, 't, blaze_own::testing::TestHeap>;
         let e = ExprId(0);
         assert!(W::c_variadic_abi(e, Abi::C, Some(true)).is_ok(), "\"C\" (nounwind) is built");
         assert!(W::c_variadic_abi(e, Abi::C, Some(false)).is_err(), "\"C-unwind\" is refused");

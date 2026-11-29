@@ -14,6 +14,7 @@ use std::boxed::Box;
 use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
+use blaze_own::Alloc;
 use blaze_scope::names::{PathError, Why};
 use blaze_surface::Range;
 use blaze_typeck as tc;
@@ -44,17 +45,18 @@ impl TypeMiss {
     /// item's text, which `at` is relative to), or `None` where it is no E0412: a reason the
     /// library did not decide, a path not written in the item's own text (an expansion's, past
     /// its end), a qualified path (`<T as Tr>::X`), or a prefix that does not resolve again here.
-    pub fn of<'n, S: NamesSource<'n>>(names: S, text: &str, e: PathError, at: Range) -> Option<TypeMiss> {
-        TypeMiss::named(names, text, e, at, "type")
+    /// `alloc` holds the path's segments while they are read (scratch: nothing kept).
+    pub fn of<'n, S: NamesSource<'n>>(names: S, text: &str, e: PathError, at: Range, alloc: Alloc<'_>) -> Option<TypeMiss> {
+        TypeMiss::named(names, text, e, at, "type", alloc)
     }
 
     /// [`TypeMiss::of`] for a bound's trait path (rustc's E0405, "cannot find trait `Tr` in
     /// this scope"): the same rule, the same decided reasons, the words naming a trait.
-    pub fn of_trait<'n, S: NamesSource<'n>>(names: S, text: &str, e: PathError, at: Range) -> Option<TypeMiss> {
-        TypeMiss::named(names, text, e, at, "trait")
+    pub fn of_trait<'n, S: NamesSource<'n>>(names: S, text: &str, e: PathError, at: Range, alloc: Alloc<'_>) -> Option<TypeMiss> {
+        TypeMiss::named(names, text, e, at, "trait", alloc)
     }
 
-    fn named<'n, S: NamesSource<'n>>(names: S, text: &str, e: PathError, at: Range, what: &str) -> Option<TypeMiss> {
+    fn named<'n, S: NamesSource<'n>>(names: S, text: &str, e: PathError, at: Range, what: &str, alloc: Alloc<'_>) -> Option<TypeMiss> {
         let (why, reason) = match e.why {
             Why::NotFound => (tc::MissWhy::NotFound, "not found"),
             Why::Private => (tc::MissWhy::Private, "private"),
@@ -67,7 +69,7 @@ impl TypeMiss {
         let written = text.get(at.start as usize..at.end as usize)?;
         let path = written.split('<').next()?.trim();
         let abs = path.starts_with("::");
-        let mut segs: Vec<&str, Global> = Vec::new_in(Global);
+        let mut segs: Vec<&str, Alloc<'_>> = Vec::new_in(alloc);
         segs.extend(path.trim_start_matches("::").split("::").map(str::trim));
         if segs.iter().any(|s| s.is_empty() || !s.chars().all(|c| c == '_' || c.is_alphanumeric())) {
             return None;

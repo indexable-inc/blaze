@@ -15,6 +15,7 @@
 //! `sigpipe::DEFAULT` (to verify against the pinned library's library/std/src/rt.rs and
 //! sys/pal/unix: the value the compiler passes when no `#[unix_sigpipe]` is written).
 
+use blaze_code::a64::{self, BLR_X16, LDP_FP_LR, MOV_FP_SP, RET, Reg, STP_FP_LR};
 use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
 use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, Vec};
@@ -24,22 +25,23 @@ use crate::input::{Entry, Platform, TlsRuntime};
 
 const START_DOMAIN: &str = "blaze-export start 1";
 
-const STP_FP_LR: u32 = 0xA9BF_7BFD; // stp x29, x30, [sp, #-16]!
-const STP_FP_LR_32: u32 = 0xA9BE_7BFD; // stp x29, x30, [sp, #-32]!
-const STP_FP_LR_48: u32 = 0xA9BD_7BFD; // stp x29, x30, [sp, #-48]!
-const MOV_FP_SP: u32 = 0x9100_03FD; // mov x29, sp
-const LDP_FP_LR: u32 = 0xA8C1_7BFD; // ldp x29, x30, [sp], #16
-const LDP_FP_LR_32: u32 = 0xA8C2_7BFD; // ldp x29, x30, [sp], #32
-const LDP_FP_LR_48: u32 = 0xA8C3_7BFD; // ldp x29, x30, [sp], #48
-const STP_X0_X1_SP_16: u32 = 0xA901_07E0; // stp x0, x1, [sp, #16]
-const STP_X2_X3_SP_32: u32 = 0xA902_0FE2; // stp x2, x3, [sp, #32]
-const LDP_X0_X1_SP_16: u32 = 0xA941_07E0; // ldp x0, x1, [sp, #16]
-const LDP_X1_X2_SP_16: u32 = 0xA941_0BE1; // ldp x1, x2, [sp, #16]
-const LDP_X2_X3_SP_32: u32 = 0xA942_0FE2; // ldp x2, x3, [sp, #32]
-const RET: u32 = 0xD65F_03C0;
-const MOV_W0_0: u32 = 0x5280_0000; // mov w0, #0
-const MOV_W3_0: u32 = 0x5280_0003; // mov w3, #0
-const MOV_X2_X1: u32 = 0xAA01_03E2; // mov x2, x1
+// The words blaze_code::a64 encodes come from it (its one home); the rest stay written out.
+const X0: Reg = Reg::new(0);
+const X1: Reg = Reg::new(1);
+const X2: Reg = Reg::new(2);
+const X3: Reg = Reg::new(3);
+const STP_FP_LR_32: u32 = a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -32).unwrap(); // stp x29, x30, [sp, #-32]!
+const STP_FP_LR_48: u32 = a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -48).unwrap(); // stp x29, x30, [sp, #-48]!
+const LDP_FP_LR_32: u32 = a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 32).unwrap(); // ldp x29, x30, [sp], #32
+const LDP_FP_LR_48: u32 = a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 48).unwrap(); // ldp x29, x30, [sp], #48
+const STP_X0_X1_SP_16: u32 = a64::stp(X0, X1, Reg::SP, 16).unwrap(); // stp x0, x1, [sp, #16]
+const STP_X2_X3_SP_32: u32 = a64::stp(X2, X3, Reg::SP, 32).unwrap(); // stp x2, x3, [sp, #32]
+const LDP_X0_X1_SP_16: u32 = a64::ldp(X0, X1, Reg::SP, 16).unwrap(); // ldp x0, x1, [sp, #16]
+const LDP_X1_X2_SP_16: u32 = a64::ldp(X1, X2, Reg::SP, 16).unwrap(); // ldp x1, x2, [sp, #16]
+const LDP_X2_X3_SP_32: u32 = a64::ldp(X2, X3, Reg::SP, 32).unwrap(); // ldp x2, x3, [sp, #32]
+const MOV_W0_0: u32 = a64::movz_w(X0, 0, 0); // mov w0, #0
+const MOV_W3_0: u32 = a64::movz_w(X3, 0, 0); // mov w3, #0
+const MOV_X2_X1: u32 = a64::mov(X2, X1); // mov x2, x1
 const SXTW_X1_W0: u32 = 0x9340_7C01; // sxtw x1, w0 (sign-extend C `int argc` to `isize`)
 const SXTW_X1_W1: u32 = 0x9340_7C21; // sxtw x1, w1 (sign-extend C `int argc` to `isize`)
 const ADRP_X0: u32 = 0x9000_0000; // adrp x0, _
@@ -53,16 +55,15 @@ const CBZ_W0_8: u32 = 0x3400_0040; // cbz w0, +8
 const BRK_KEY_CREATE_FAILED: u32 = 0xD420_0000 | (blaze_code::trap::KEY_CREATE_FAILED << 5);
 const ADRP_X16: u32 = 0x9000_0010; // adrp x16, _
 const LDR_X16: u32 = 0xF940_0210; // ldr x16, [x16, _]
-const BLR_X16: u32 = 0xD63F_0200; // blr x16
-const MOV_X29_0: u32 = 0xD280_001D; // mov x29, #0
-const MOV_X30_0: u32 = 0xD280_001E; // mov x30, #0
-const MOV_X5_X0: u32 = 0xAA00_03E5; // mov x5, x0 (the loader's finalizer)
+const MOV_X29_0: u32 = a64::movz(Reg::FP, 0, 0); // mov x29, #0
+const MOV_X30_0: u32 = a64::movz(Reg::LR, 0, 0); // mov x30, #0
+const MOV_X5_X0: u32 = a64::mov(Reg::new(5), X0); // mov x5, x0 (the loader's finalizer)
 const LDR_X1_SP: u32 = 0xF940_03E1; // ldr x1, [sp] (argc)
 const ADD_X2_SP_8: u32 = 0x9100_23E2; // add x2, sp, #8 (argv)
-const MOV_X6_SP: u32 = 0x9100_03E6; // mov x6, sp (stack_end)
-const MOV_X3_0: u32 = 0xD280_0003; // mov x3, #0 (init: none)
-const MOV_X4_0: u32 = 0xD280_0004; // mov x4, #0 (fini: none)
-const BRK_0: u32 = 0xD420_0000; // brk #0: `__libc_start_main` never returns
+const MOV_X6_SP: u32 = a64::mov_sp(Reg::new(6), Reg::SP); // mov x6, sp (stack_end)
+const MOV_X3_0: u32 = a64::movz(X3, 0, 0); // mov x3, #0 (init: none)
+const MOV_X4_0: u32 = a64::movz(Reg::new(4), 0, 0); // mov x4, #0 (fini: none)
+const BRK_0: u32 = a64::brk(0); // brk #0: `__libc_start_main` never returns
 
 /// The start's records, encoded, and the one the loader enters.
 pub struct Start<'a> {

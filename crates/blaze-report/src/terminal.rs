@@ -19,7 +19,7 @@
 //! tmux_passthrough = false
 //! ```
 
-use std::alloc::Global;
+use blaze_own::{AString, Alloc};
 
 use crate::{
     Caps,
@@ -76,9 +76,10 @@ impl Config {
     };
 
     /// `[terminal]` of `text`, a `config.toml`; the defaults for what it does not set. An
-    /// error names the key and what it takes.
-    pub fn from_toml(text: &str) -> Result<Config, ConfigError> {
-        let doc = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, Global).map_err(|error| {
+    /// error names the key and what it takes. The document and an error's words are in
+    /// `alloc`.
+    pub fn from_toml<'a>(text: &str, alloc: Alloc<'a>) -> Result<Config, ConfigError<'a>> {
+        let doc = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, alloc).map_err(|error| {
             let (line, col) = error.line_col(text);
             ConfigError::NotToml { line, col, what: error.what }
         })?;
@@ -90,13 +91,12 @@ impl Config {
         }
         for value in terminal.children() {
             let key = value.key();
-            // alloc: an error, once
             let bad = |wants: &'static str| {
                 let (line, col) = value.line_col();
                 ConfigError::Takes {
-                    key: key.to_owned(),
+                    key: AString::from_str_in(key, alloc),
                     wants,
-                    found: text[value.span()].to_owned(),
+                    found: AString::from_str_in(&text[value.span()], alloc),
                     line,
                     col,
                 }
@@ -149,8 +149,7 @@ impl Config {
                 }
                 _ => {
                     let (line, col) = value.line_col();
-                    // alloc: an error, once
-                    return Err(ConfigError::Unknown { key: key.to_owned(), line, col });
+                    return Err(ConfigError::Unknown { key: AString::from_str_in(key, alloc), line, col });
                 }
             }
         }
@@ -158,20 +157,21 @@ impl Config {
     }
 }
 
-/// Why `[terminal]` of `config.toml` was not read: what, and where (1-based line and column).
+/// Why `[terminal]` of `config.toml` was not read: what, and where (1-based line and column);
+/// a key and what it held are in the allocator [`Config::from_toml`] was given.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum ConfigError {
+pub enum ConfigError<'a> {
     /// The file is not TOML.
     NotToml { line: usize, col: usize, what: blaze_toml::What },
     /// `terminal` is not a table.
     NotATable { line: usize, col: usize },
     /// `terminal.<key>` holds `found` (as written), where it takes `wants`.
-    Takes { key: String, wants: &'static str, found: String, line: usize, col: usize },
+    Takes { key: AString<'a>, wants: &'static str, found: AString<'a>, line: usize, col: usize },
     /// `terminal.<key>` is no setting.
-    Unknown { key: String, line: usize, col: usize },
+    Unknown { key: AString<'a>, line: usize, col: usize },
 }
 
-impl core::fmt::Display for ConfigError {
+impl core::fmt::Display for ConfigError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ConfigError::NotToml { line, col, what } => {
@@ -193,7 +193,7 @@ impl core::fmt::Display for ConfigError {
     }
 }
 
-impl core::error::Error for ConfigError {}
+impl core::error::Error for ConfigError<'_> {}
 
 /// How a notification is said.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -402,7 +402,7 @@ impl Terminal {
         if !self.progress {
             return;
         }
-        use std::fmt::Write as _;
+        use core::fmt::Write as _;
         let (state, percent) = match progress {
             Progress::Clear => (0, 0),
             Progress::Normal(it) => (1, it.min(100)),

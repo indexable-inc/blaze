@@ -167,25 +167,32 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
 
     /// Whether `segments` resolves as a whole in `ns` alone, without falling back to the other
     /// namespace (used to tell whether a block `use` binds a value or only a type/module).
-    pub fn resolves_exact(&self, module: ItemKey, dollar: Option<CrateItemKey>, abs: bool, segments: &[&str], ns: Ns) -> bool {
+    /// `Ok(false)` only where the names library says no binding is there (`Why::NotFound`) or
+    /// the path stops at a prefix; every other answer is the library's error: a scope not read
+    /// yet (`NotRead`, a lazy front end's Need, passed up in its typed form), a refused macro
+    /// call, a private or ambiguous binding, a crate key that could not be read.
+    pub fn resolves_exact(&self, module: ItemKey, dollar: Option<CrateItemKey>, abs: bool, segments: &[&str], ns: Ns) -> Result<bool, ResolveError> {
         let krate = match dollar {
             Some(k) => k,
-            None => match self.krate_key(module) {
-                Ok(k) => k,
-                Err(_) => return false,
-            },
+            None => self.krate_key(module)?,
         };
         let (mut kind, skip) = to_path_head(abs, segments, None, krate);
         if let (Some(k), false, Some(&"crate")) = (dollar, abs, segments.first()) {
             kind = blaze_surface::PathKind::DollarCrate(k);
         }
-        let Some(rest) = segments.get(skip..) else { return false };
+        // `to_path_head` skips at most the segments it read as the head, so this is always
+        // `Some`; a path of no segments past its head names nothing in either namespace.
+        let Some(rest) = segments.get(skip..) else { return Ok(false) };
         let w = Written { kind, segments: rest };
         let space = match ns {
             Ns::Type => Namespace::Types,
             Ns::Value => Namespace::Values,
         };
-        matches!(self.names.walk(module, space, w), Ok(f) if f.consumed == w.segments.len())
+        match self.names.walk(module, space, w) {
+            Ok(f) => Ok(f.consumed == w.segments.len()),
+            Err(PathError { why: Why::NotFound, .. }) => Ok(false),
+            Err(e) => Err(ResolveError::Path(e)),
+        }
     }
 
     /// The finer kind of a definition the library returned.

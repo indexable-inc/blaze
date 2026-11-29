@@ -294,8 +294,9 @@ fn pick<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, t
         for (key, value) in config.tables.iter() {
             let key = key.as_str();
             let Some(predicate) = key.strip_prefix("cfg(").and_then(|rest| rest.strip_suffix(')')) else { continue };
-            let expr = blaze_cond::cfg::parse(predicate, alloc).map_err(|error| RustflagsError::Predicate { key: String::from_str_in(key, alloc), error })?;
-            if expr.holds(|atom| has(atom.name, atom.value), alloc) {
+            let held = blaze_cond::cfg::holds(predicate, |atom| has(atom.name, atom.value))
+                .map_err(|error| RustflagsError::Predicate { key: String::from_str_in(key, alloc), error })?;
+            if held {
                 out.extend(value.list.iter().map(|flag| String::from_str_in(flag, alloc)));
             }
         }
@@ -342,8 +343,7 @@ fn split<'a>(from: FlagsFrom, flags: &[Text<'_>], alloc: Alloc<'a>) -> Result<(V
 /// The one `--cfg` parser: a spec `name` or `name = "value"` (rustc's `--cfg`, read by the cfg
 /// grammar), as its name and value.
 pub fn cfg_spec<'a>(spec: &str, alloc: Alloc<'a>) -> Result<(Text<'a>, Option<Text<'a>>), CfgSpecError> {
-    let expr = blaze_cond::cfg::parse(spec, alloc).map_err(CfgSpecError::Parse)?;
-    let atom = expr.lone_atom().ok_or(CfgSpecError::NotOneAtom)?;
+    let atom = blaze_cond::cfg::lone_atom(spec).map_err(CfgSpecError::Parse)?.ok_or(CfgSpecError::NotOneAtom)?;
     Ok((String::from_str_in(atom.name, alloc), atom.value.map(|value| String::from_str_in(value, alloc))))
 }
 

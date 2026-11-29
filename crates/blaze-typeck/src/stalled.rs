@@ -769,6 +769,8 @@ fn projection_found<W: World>(
                         // inner `!Send` bound). Any other unchanged alias whose trait goal holds
                         // (including composite self types like `<&T as Ext>::Out` from an owner
                         // where-clause) is genuinely rigid and can definitively mismatch (E0271).
+                        // Either way the goal already failed (`saw_mismatch` at the caller): this
+                        // chooses only which code reports it (E0271 or E0277), never a pass.
                         if probe.0.list_len(aa) > 0 {
                             let head = probe.0.list_get(aa, 0);
                             let head = probe.0.shallow_resolve(head);

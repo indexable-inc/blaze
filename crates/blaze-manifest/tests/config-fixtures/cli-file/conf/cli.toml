@@ -1,3 +1,0 @@
-include = "inc.toml"
-[build]
-jobs = 3

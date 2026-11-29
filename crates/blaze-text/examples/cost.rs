@@ -6,9 +6,12 @@
 //! the same value load, writing nothing, is timed first and subtracted. Values come from a
 //! table indexed by `i & 1023`, so no generator or division runs in the timed loop.
 
-use std::{fmt::Write as _, hint::black_box, time::Instant};
+use core::{fmt::Write as _, hint::black_box};
+// The clock is std's: bstd's facade depends on blaze-text, so an example on bstd would link two
+// copies of this crate.
+use std::time::Instant;
 
-use blaze_own::String;
+use blaze_own::{Alloc, CollectIn as _, String, Vec};
 use blaze_text::{Parse, Writes, twins};
 
 const N: u32 = 2_000_000;
@@ -39,7 +42,7 @@ impl Bench {
 }
 
 /// 1024 values with `digits` decimal digits each (0 for a spread of every length).
-fn ints(digits: u32) -> std::vec::Vec<u64> {
+fn ints(digits: u32, alloc: Alloc<'static>) -> Vec<u64, Alloc<'static>> {
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
     (0..1024u32)
         .map(|i| {
@@ -55,15 +58,29 @@ fn ints(digits: u32) -> std::vec::Vec<u64> {
                 }
             }
         })
-        .collect()
+        .collect_in(alloc)
+}
+
+/// Each value written by `core::fmt` with `form` (the inputs the parsers read), one string a
+/// value, all in `alloc`.
+fn written<T>(values: &[T], alloc: Alloc<'static>, form: impl Fn(&mut String<Alloc<'static>>, &T)) -> Vec<String<Alloc<'static>>, Alloc<'static>> {
+    values
+        .iter()
+        .map(|value| {
+            let mut text = String::new_in(alloc);
+            form(&mut text, value);
+            text
+        })
+        .collect_in(alloc)
 }
 
 fn main() {
     // The program's entry: the process's heap, handed down.
     let alloc = blaze_own::Heap::process().alloc();
     let mut ours = String::with_capacity_in(128, alloc);
-    let mut theirs = std::string::String::with_capacity(128);
-    let spread = ints(0);
+    // core::fmt's side writes into the same kind of buffer: the columns differ by the writer.
+    let mut theirs = String::with_capacity_in(128, alloc);
+    let spread = ints(0, alloc);
     let floor = raw(|i| {
         ours.clear();
         black_box(spread[i]);
@@ -73,13 +90,13 @@ fn main() {
     let bench = Bench { floor };
 
     for digits in [1u32, 5, 10, 20, 0] {
-        let values = ints(digits);
+        let values = ints(digits, alloc);
         let name = match digits {
-            0 => std::string::String::from("u64 decimal, every length"),
-            d => format!("u64 decimal, {d} digits"),
+            0 => blaze_text::text_in(alloc, |out| out.str("u64 decimal, every length")),
+            d => blaze_text::text_in(alloc, |out| out.str("u64 decimal, ").int(d).str(" digits")),
         };
         bench.pair(
-            &name,
+            name.as_str(),
             |i| {
                 ours.clear();
                 ours.int(black_box(values[i]));
@@ -106,9 +123,9 @@ fn main() {
         },
     );
 
-    let floats: std::vec::Vec<f64> = spread.iter().map(|&b| f64::from_bits(b >> 2 | 0x3000_0000_0000_0000)).collect();
+    let floats = spread.iter().map(|&b| f64::from_bits(b >> 2 | 0x3000_0000_0000_0000)).collect_in(alloc);
     // Everyday magnitudes, 1e-3 to 1e6, where `{}` and `{:?}` mostly agree in shape.
-    let everyday: std::vec::Vec<f64> = spread.iter().map(|&b| f64::from_bits(b >> 12 | (1013 + b % 30) << 52)).collect();
+    let everyday = spread.iter().map(|&b| f64::from_bits(b >> 12 | (1013 + b % 30) << 52)).collect_in(alloc);
     bench.pair(
         "f64 {} (Display), 1e-3..1e6",
         |i| {
@@ -251,25 +268,26 @@ fn main() {
     println!();
 
     for digits in [1u32, 5, 10, 20, 0] {
-        let texts: std::vec::Vec<std::string::String> = ints(digits).iter().map(|x| format!("{x}")).collect();
+        let values = ints(digits, alloc);
+        let texts = written(&values, alloc, |text, x| _ = write!(text, "{x}"));
         let length = match digits {
-            0 => std::string::String::from("every length"),
-            d => format!("{d} digits"),
+            0 => blaze_text::text_in(alloc, |out| out.str("every length")),
+            d => blaze_text::text_in(alloc, |out| out.int(d).str(" digits")),
         };
         bench.pair(
-            &format!("u64 parse_all, {length}"),
+            blaze_text::text_in(alloc, |out| out.str("u64 parse_all, ").str(length.as_str())).as_str(),
             |i| _ = black_box(blaze_text::parse_all::<u64>(black_box(texts[i].as_str())).ok()),
             |i| _ = black_box(black_box(texts[i].as_str()).parse::<u64>().ok()),
         );
         // A prefix: the number with text after it, against core on the number alone.
-        let lines: std::vec::Vec<std::string::String> = ints(digits).iter().map(|x| format!("{x}, next")).collect();
+        let lines = written(&values, alloc, |text, x| _ = write!(text, "{x}, next"));
         bench.pair(
-            &format!("u64 parse, a prefix, {length}"),
+            blaze_text::text_in(alloc, |out| out.str("u64 parse, a prefix, ").str(length.as_str())).as_str(),
             |i| _ = black_box(<u64 as Parse>::parse(black_box(lines[i].as_str())).ok()),
             |i| _ = black_box(black_box(texts[i].as_str()).parse::<u64>().ok()),
         );
     }
-    let float_texts: std::vec::Vec<std::string::String> = floats.iter().map(|x| format!("{x:?}")).collect();
+    let float_texts = written(&floats, alloc, |text, x| _ = write!(text, "{x:?}"));
     bench.pair(
         "f64 parse_all (the text is the token)",
         |i| _ = black_box(blaze_text::parse_all::<f64>(black_box(float_texts[i].as_str())).ok()),
@@ -286,9 +304,9 @@ fn main() {
     // longer text, as a parser meets them: where each crosses over.
     println!("vector (ours) against its scalar twin (core column):");
     for len in [4usize, 16, 64, 256] {
-        let text: std::vec::Vec<u8> = (0..len).map(|i| b'a' + u8::try_from(i % 26).unwrap_or(0)).chain(*b"\"").collect();
+        let text = (0..len).map(|i| b'a' + u8::try_from(i % 26).unwrap_or(0)).chain(*b"\"").collect_in(alloc);
         bench.pair(
-            &format!("  next escape byte after {len} plain bytes"),
+            blaze_text::text_in(alloc, |out| out.str("  next escape byte after ").int(len).str(" plain bytes")).as_str(),
             |_| _ = black_box(twins::next_special(black_box(&text))),
             |_| _ = black_box(twins::next_special_scalar(black_box(&text))),
         );

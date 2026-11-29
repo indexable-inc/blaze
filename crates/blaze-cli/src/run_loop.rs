@@ -424,6 +424,22 @@ mod tests {
     use super::*;
     use crate::run_parent::Resolved;
 
+    /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        /// A planted-bug run whose failure is the point: it is counted (`planted_failed`), and
+        /// the test asserts some seed failed.
+        PlantedFailure,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::PlantedFailure => "planted-failure: a planted-bug run's error is counted as the plant caught; the test asserts some seed caught it",
+            }
+        }
+    }
+
     const SEEDS: u64 = 64;
 
     fn need(symbol: u8, id: u64) -> std::vec::Vec<u8> {
@@ -527,13 +543,18 @@ mod tests {
         let mut planted_failed = 0;
         for seed in 0..SEEDS {
             let (ran, answers, killed, trace, _) = run(&acts, seed, Duration::from_secs(60), Plant::None);
-            assert_eq!(ran.expect("served to its end"), Ran { status: 7, served: 3, torn: None, terminated: false }, "seed {seed}");
+            assert_eq!(bstd::test::expect_ok(ran), Ran { status: 7, served: 3, torn: None, terminated: false }, "seed {seed}");
             assert_eq!(answers, 6, "seed {seed}: three Declares and three Publishes");
             assert!(!killed, "seed {seed}: a child that ends is never killed");
             traces.push(trace);
             let (planted, ..) = run(&acts, seed, Duration::from_secs(60), Plant::DropPartial);
-            if !matches!(planted, Ok(Ran { status: 7, .. })) {
-                planted_failed += 1;
+            match planted {
+                Ok(Ran { status: 7, .. }) => {}
+                Ok(_) => planted_failed += 1,
+                Err(why) => {
+                    planted_failed += 1;
+                    bstd::error::ignored(why, TestIgnore::PlantedFailure);
+                }
             }
         }
         traces.sort_unstable();

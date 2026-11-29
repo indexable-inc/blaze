@@ -32,8 +32,10 @@ comments and strings skipped; a call inside a macro's arguments counts.
               heap-write    writes the list from the tree; a row never rises (each column the
                             lower of row and count), so a crate over its row is named and
                             stays over; a raise is by hand, with a `#` comment above the row
-                            saying why, which every write keeps
-              heap-report   each crate's calls outside test code and in it, by column, the
+                            saying why, which every write keeps; given `base`, a crate files
+                            moved into whole from other crates is first held at what they held
+                            there (a split), and the check refuses a moved file that grew
+              heap-report  each crate's calls outside test code and in it, by column, the
                             largest first: the migration's table
               heap-sites    each call outside test code: crate, path:line, column
 "#;
@@ -45,7 +47,7 @@ const HEAP_HEADER: &str = "# The calls that reach the process's heap with no cal
                            # outside test code, by crate (its directory under crates/): `Alloc::global()`,\n\
                            # `SharedAlloc::global()`, `testing::heap()` (a test's root) and `Heap::process()` (the\n\
                            # program's entry's); and `Root::leak(` (a root heap made `'static`), in test code too.\n\
-                           # Only falls; a crate with no row is held to 0 in every column.\n\
+                           # Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base.\n\
                            # Written by scripts/src/bin/ambient.rs (`{\"command\": \"heap-write\"}`), checked by\n\
                            # `{\"command\": \"heap-check\"}`.\n\
                            # crate\tglobal\tshared_global\ttest_heap\tprocess\tleak\n";
@@ -495,13 +497,64 @@ fn parse_heap_rows(text: &str) -> Result<BTreeMap<String, HeapRow>, TableListErr
     parse_table_rows(&HEAP_POLICY, text)
 }
 
-/// The lines added since `base` under crates/ (tracked files only).
-pub(super) fn added_since(root: &Path, base: &str) -> Result<BTreeMap<String, BTreeSet<usize>>, BaseError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let diff = git(root, &["-C", dir, "diff", "--no-color", "--no-ext-diff", "--no-renames", "--unified=0", base, "--", "crates"])
-        .map_err(|why| BaseError::Git { base: base.to_owned(), what: "diff the tree", why })?;
-    added_lines(&diff)
+/// Each file's sites outside test code, by column (what [`Moves`] reads).
+pub(super) fn table_files<T, const N: usize>(counts: &RatchetCounts<T>, column_of: impl Fn(&T) -> usize) -> ratchet::FileCounts<N> {
+    let mut out: ratchet::FileCounts<N> = BTreeMap::new();
+    for (outside, _) in counts.values() {
+        for it in outside {
+            out.entry(it.path.clone()).or_insert([0; N])[column_of(&it.what)] += 1;
+        }
+    }
+    out
+}
+
+/// What `base` says to a table list: the tree against it (`ratchet::Since`), its rows of the
+/// list (none when it has none), and the files moved whole between crates since it.
+pub(super) struct TableBase<const N: usize> {
+    pub(super) since: Since,
+    pub(super) rows: Option<BTreeMap<String, [usize; N]>>,
+    pub(super) moves: Moves<N>,
+}
+
+impl<const N: usize> TableBase<N> {
+    /// A `*-write` given `base`: each crate files moved into is held at what the base's row and
+    /// the moves allow it, where that is above its row (`Moves::raise_rows`), so the write keeps
+    /// the lower of that and its count instead of refusing a split.
+    pub(super) fn raise(&self, rows: &mut BTreeMap<String, [usize; N]>) {
+        if let Some(base_rows) = &self.rows {
+            self.moves.raise_rows(rows, base_rows);
+        }
+    }
+}
+
+/// [`TableBase`] of `policy`'s list at `base`: `counts` the tree's, `column_of` its columns and
+/// `count` the list's own count, run on the base's tree when a file left its crate.
+pub(super) fn table_base<T, const N: usize>(
+    policy: &'static TablePolicy<N>,
+    root: &Path,
+    base: &str,
+    counts: &RatchetCounts<T>,
+    column_of: impl Fn(&T) -> usize + Copy,
+    count: impl FnOnce(&Path) -> Result<RatchetCounts<T>, TreeError>,
+) -> TableBase<N> {
+    let since = ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let dir = root.to_string_lossy();
+    let listed = git(root, &["-C", dir.as_ref(), "ls-tree", "--name-only", base, "--", policy.list])
+        .unwrap_or_else(|why| fail(SCRIPT, &format!("{base}: git could not list its tree: {why}")));
+    let rows = (!listed.trim().is_empty()).then(|| {
+        let spec = format!("{base}:{}", policy.list);
+        let text = git(root, &["-C", dir.as_ref(), "show", spec.as_str()])
+            .unwrap_or_else(|why| fail(SCRIPT, &format!("{base}: git could not show {}: {why}", policy.list)));
+        parse_table_rows(policy, &text).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}")))
+    });
+    let moves = match rows {
+        Some(_) => ratchet::moves_since(root, base, &since, &table_files(counts, column_of), |at| {
+            table_files(&count(at).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}"))), column_of)
+        })
+        .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+        None => Moves::none(),
+    };
+    TableBase { since, rows, moves }
 }
 
 /// What is over its row (each a refusal) and what is under it (each a note).
@@ -551,12 +604,18 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         println!("{SCRIPT}: outside tests {}; in tests {}", summary(totals(|it| &it.0)), summary(totals(|it| &it.1)));
         return;
     }
-    let (listed, rows) = load_table_rows(&HEAP_POLICY, root, command == "heap-write");
+    let (listed, mut rows) = load_table_rows(&HEAP_POLICY, root, command == "heap-write");
+    let at_base = base.map(|base| table_base(&HEAP_POLICY, root, base, &counts, |it: &HeapUse| it.column(), count_heap));
+    let grown = || at_base.as_ref().map_or(Vec::new(), |at| at.moves.grown(HEAP_LIST, &HEAP_POLICY.columns.map(|it| it.name), HEAP_POLICY.rule));
     if command == "heap-write" {
         // The first write takes the tree as it stands; after it, a row never rises: each column
         // is the lower of the row and the count (a crate with no row is held at 0), so a crate
         // over its row stays over until its uses are moved or the row is raised by hand, with a
-        // comment above it saying why (kept by every write).
+        // comment above it saying why (kept by every write). Given `base`, a crate files moved
+        // into whole is first held at what they held there (`TableBase::raise`).
+        if let Some(at) = &at_base {
+            at.raise(&mut rows);
+        }
         let text = match &listed {
             Some(text) => {
                 let (over, _) = heap_problems(&counts, &rows, None);
@@ -571,8 +630,8 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         println!("{SCRIPT}: wrote {HEAP_LIST}: outside tests {}", summary(totals(|it| &it.0)));
         return;
     }
-    let added = base.map(|base| added_since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())));
-    let (over, under) = heap_problems(&counts, &rows, added.as_ref());
+    let (mut over, under) = heap_problems(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
+    over.extend(grown());
     report_problems(&over, &under);
     println!("{SCRIPT}: outside tests {}, each crate at or under its row in {HEAP_LIST}", summary(totals(|it| &it.0)));
 }
@@ -641,6 +700,27 @@ pub(super) fn selftest() {
     let kept = held_rows(&counts, &held);
     expect(kept == BTreeMap::from([("a".to_owned(), [1, 0, 0, 0, 0])]), &format!("a write keeps the lower: {kept:?}"));
     expect(held_rows(&counts, &BTreeMap::new()).is_empty(), "a crate with no row stays without one");
+    // A split: crates/x/src/m.rs, with `x`'s 2 `global`s at the base, moved whole into `y`. The
+    // write given `base` holds `y` at 2 and `x` falls to 0; grown to 3, the check names it.
+    let (from, to) = ("crates/x/src/m.rs", "crates/y/src/m.rs");
+    let at = |path: &str, line| HeapSite { path: path.to_owned(), line, what: HeapUse::Global };
+    let base_rows = BTreeMap::from([("x".to_owned(), [2, 0, 0, 0, 0])]);
+    let then = table_files(&BTreeMap::from([("x".to_owned(), (vec![at(from, 1), at(from, 2)], Vec::new()))]), |it: &HeapUse| it.column());
+    let moved = vec![ratchet::Moved { from: from.to_owned(), from_crate: "x".to_owned(), to: to.to_owned(), to_crate: "y".to_owned() }];
+    let split: HeapCounts = BTreeMap::from([("y".to_owned(), (vec![at(to, 1), at(to, 2)], Vec::new()))]);
+    let moves = Moves::of(moved.clone(), &then, &table_files(&split, |it: &HeapUse| it.column()));
+    let at_base = TableBase { since: Since::default(), rows: Some(base_rows.clone()), moves };
+    let mut rows = base_rows.clone();
+    at_base.raise(&mut rows);
+    let kept = held_rows(&split, &rows);
+    expect(kept == BTreeMap::from([("y".to_owned(), [2, 0, 0, 0, 0])]), &format!("a write after a split moves the row: {kept:?}"));
+    expect(heap_problems(&split, &kept, None).0.is_empty(), "the split tree is at its rows");
+    let grown: HeapCounts = BTreeMap::from([("y".to_owned(), (vec![at(to, 1), at(to, 2), at(to, 3)], Vec::new()))]);
+    let said = Moves::of(moved, &then, &table_files(&grown, |it: &HeapUse| it.column())).grown(HEAP_LIST, &HEAP_POLICY.columns.map(|it| it.name), "D102");
+    expect(
+        said.len() == 1 && said[0].contains("crates/y/src/m.rs, moved whole from `x`") && said[0].contains("has 3 `global`") && said[0].contains("1 over"),
+        &format!("a moved file grown is named: {said:?}"),
+    );
     expect(
         parse_heap_rows("a\t1\t0\t0\t0\n").is_err() && parse_heap_rows("a\t1\t0\t0\t0\t0\na\t1\t0\t0\t0\t0\n").is_err(),
         "a bad row is refused (a four-column row too)",

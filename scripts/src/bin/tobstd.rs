@@ -275,7 +275,7 @@ impl fmt::Display for ToolError {
     }
 }
 
-impl std::error::Error for ToolError {}
+impl core::error::Error for ToolError {}
 
 /// One row of the table, the fields this tool reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,7 +291,7 @@ struct Row {
 fn read_table(text: &str) -> Result<Vec<Row>, ToolError> {
     let bad = |what: &str| ToolError::Table { what: what.to_owned() };
     let value = input::read(text).map_err(|e| bad(&e.0))?;
-    let rows = value.get("rows").and_then(|it| it.as_array()).ok_or_else(|| bad("no `rows` array"))?;
+    let rows = value.get("rows").and_then(|it| it.as_list()).ok_or_else(|| bad("no `rows` array"))?;
     let mut out = Vec::new();
     for (at, row) in rows.iter().enumerate() {
         let field = |name: &str| -> Result<String, ToolError> {
@@ -679,10 +679,10 @@ fn read_matches(out: &str) -> Result<Vec<Match>, ToolError> {
         let range = v.get("range").ok_or_else(|| bad(line))?;
         let byte = |k: &str| range.get("byteOffset").and_then(|b| b.get(k)).and_then(|n| n.as_u64()).and_then(|n| usize::try_from(n).ok());
         let mut vars = BTreeMap::new();
-        if let Some(single) = v.get("metaVariables").and_then(|m| m.get("single")).and_then(|m| m.as_object()) {
-            for (name, var) in single {
+        if let Some(single) = v.get("metaVariables").and_then(|m| m.get("single")).and_then(|m| m.as_map()) {
+            for (name, var) in single.iter() {
                 if let Some(text) = var.get("text").and_then(|t| t.as_str()) {
-                    vars.insert(name.clone(), text.to_owned());
+                    vars.insert(name.to_owned(), text.to_owned());
                 }
             }
         }
@@ -1295,9 +1295,9 @@ fn read_errors(out: &str, prefix: &str) -> Vec<CompileError> {
         }
         let code = msg.get("code").and_then(|c| c.get("code")).and_then(|c| c.as_str()).unwrap_or("").to_owned();
         let text = msg.get("message").and_then(|m| m.as_str()).unwrap_or("").to_owned();
-        let notes: Vec<&str> = msg.get("children").and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| c.get("message").and_then(|m| m.as_str())).collect();
+        let notes: Vec<&str> = msg.get("children").and_then(|c| c.as_list()).into_iter().flatten().filter_map(|c| c.get("message").and_then(|m| m.as_str())).collect();
         let notes = notes.join("\n");
-        let primary = msg.get("spans").and_then(|s| s.as_array()).and_then(|spans| spans.iter().find(|s| s.get("is_primary").and_then(|p| p.as_bool()) == Some(true)));
+        let primary = msg.get("spans").and_then(|s| s.as_list()).and_then(|spans| spans.iter().find(|s| s.get("is_primary").and_then(|p| p.as_bool()) == Some(true)));
         let Some(span) = primary else {
             errors.push(CompileError { code, file: String::new(), line: 0, start: 0, end: 0, message: text, notes });
             continue;
@@ -1679,7 +1679,7 @@ fn parse_format(src: &str, raw: bool) -> Result<Vec<Piece>, String> {
                 let close = (i + 1..c.len()).find(|&j| c[j] == '}').ok_or("an unclosed `{`")?;
                 let inner: String = c[i + 1..close].iter().collect();
                 if !lit.is_empty() {
-                    pieces.push(Piece::Lit(std::mem::take(&mut lit)));
+                    pieces.push(Piece::Lit(core::mem::take(&mut lit)));
                 }
                 let (name, spec) = inner.split_once(':').unwrap_or((&inner, ""));
                 pieces.push(Piece::Arg(arg_ref(name.trim())?, parse_spec(spec)?));
@@ -2454,6 +2454,12 @@ fn selftest() {
         let got = summary.json(&a);
         expect(got.trim() == want.trim(), &format!("{}'s summary differs from expected/{}.json:\n{got}", mode.name(), mode.name()));
     }
+    let refused = input::of::<Args>(&blaze_script::json!({"crate": "x", "mode": "fmt", "crates": "y"}), "").err().map(|it| it.0);
+    expect(
+        refused.as_deref().is_some_and(|it| it.starts_with("no field crates (the fields are ")),
+        &format!("an unknown field is refused by name: {refused:?}"),
+    );
+    expect(read_table("{\"rows\": [], \"rows\": []}").is_err(), "a table with a key twice is refused");
     println!("{SCRIPT} selftest: ok");
 }
 

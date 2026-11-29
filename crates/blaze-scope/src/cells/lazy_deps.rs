@@ -223,10 +223,10 @@ pub enum Refused<'a> {
     Wanted(AVec<'a, Want<'a>>),
 }
 
-impl super::lazy::NoRecordOf for Refused<'_> {
-    fn no_record(&self) -> Option<ItemKey> {
+impl super::edit::MemberRefusalOf for Refused<'_> {
+    fn member_refusal(&self) -> Option<MemberRefusal> {
         match self {
-            Refused::Names(e) => super::lazy::NoRecordOf::no_record(e),
+            Refused::Names(e) => super::edit::MemberRefusalOf::member_refusal(e),
             Refused::Wanted(_) => None,
         }
     }

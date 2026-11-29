@@ -92,7 +92,7 @@ fn ints_column(name: &str, values: &[u64], heap: &'static blaze_own::Heap) {
         sum = sum.wrapping_add(if wide { values[i] } else { u64::from(narrow[i]) });
     }
     let plain_get = ns(start, at.len());
-    std::hint::black_box(sum);
+    core::hint::black_box(sum);
     println!(
         "\n{name}: {n} values, max {max}; plain {} bytes ({} a value), get {plain_get:.2} ns; deflate {} bytes (ratio {:.2}, reference only)",
         plain_bytes.len(),
@@ -157,7 +157,7 @@ fn ints_column(name: &str, values: &[u64], heap: &'static blaze_own::Heap) {
             sum = sum.wrapping_add(out[0]);
         }
         let scalar = ns(start, n);
-        std::hint::black_box(sum);
+        core::hint::black_box(sum);
         let mix: std::vec::Vec<String> = Scheme::ALL
             .iter()
             .zip(choice.blocks)
@@ -234,7 +234,7 @@ fn strs_column(name: &str, strs: &[&[u8]], heap: &'static blaze_own::Heap) {
             sum += view.get(i, &mut buf).map_or(0, <[u8]>::len);
         }
         let scan = ns(start, n);
-        std::hint::black_box(sum);
+        core::hint::black_box(sum);
         let wrong = (0..n).filter(|&i| view.get(i, &mut buf).ok() != Some(strs[i])).count();
         println!(
             "  {label:<14} {:>10} {:>7.2} {get:>9.2} {scan:>12.2} {encode_ms:>9.1} {:>8}  {}{}",
@@ -326,7 +326,7 @@ fn scope_ids(heap: &'static blaze_own::Heap) {
             sum ^= views[r].get(i)[0];
         }
         let get = ns(start, picks.len());
-        std::hint::black_box(sum);
+        core::hint::black_box(sum);
         let wrong = records
             .iter()
             .zip(&views)

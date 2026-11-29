@@ -12,7 +12,7 @@
 //! [`check_overlaps`] (apply is order-independent within a file because it
 //! splices right-to-left).
 
-use std::fmt;
+use core::fmt;
 use std::path::PathBuf;
 
 /// A source file the applier reads: its path and current contents. A named
@@ -60,7 +60,7 @@ impl fmt::Display for OverlapError {
     }
 }
 
-impl std::error::Error for OverlapError {}
+impl core::error::Error for OverlapError {}
 
 /// Fail if any two edits in the same file overlap.
 ///

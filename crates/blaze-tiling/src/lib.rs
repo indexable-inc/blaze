@@ -16,9 +16,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::alloc::Allocator;
 
 use blaze_own::{ABox, AVec, Alloc, Box, Vec};
@@ -834,7 +831,7 @@ mod tests {
 
     #[test]
     fn resize_focused_pane_grows_and_shrinks_both_sides() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let (mut wm, _tab, p0) = TileManager::new(alloc);
         let p1 = wm.split_focused(SplitAxis::Vertical);
         let bounds = TileRect::new(0.0, 0.0, 1000.0, 600.0);
@@ -869,7 +866,7 @@ mod tests {
 
     #[test]
     fn tabs_splits_focus_zoom_and_close_lifecycle() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let (mut wm, t1, p1) = TileManager::new(alloc);
         let bounds = TileRect::new(0.0, 0.0, 1200.0, 800.0);
 
@@ -945,7 +942,7 @@ mod tests {
 
     #[test]
     fn split_ratio_drag_nudge_and_tiny_viewport_never_panic() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let (mut wm, _t1, _p1) = TileManager::new(alloc);
         let _p2 = wm.split_focused(SplitAxis::Vertical);
         let lay = wm.layout(TileRect::new(0.0, 0.0, 1000.0, 500.0), 4.0);

@@ -8,69 +8,135 @@
 //! tree), `new_kind` (the kind last started from the File > New… picker, highlighted when it opens next) and `chat_kind`
 //! (the agent kind a chat was last started with, what cmd+N starts), and `drafts` (each chat's unsent words and pasted
 //! pictures by session, `{"s14": {"text", "images"}}`, src/app/chat.rs).
-use serde_json::{Map, Value};
+//!
+//! The file is the one serde_json wrote before (blaze-json reads it): an object, written with a two-space indent and
+//! its keys sorted, as serde_json's `to_vec_pretty` of its (sorted) map wrote it; a duplicate key a hand edit left reads
+//! last-wins, as serde_json read it. The object is open: a key this app does not know is kept as it is on every write.
+//! A file that cannot be read, or is not a JSON object, is said naming it and NEVER written over: a key asked for reads
+//! as absent and a change is not kept, until the person mends or moves the file.
 use std::path::PathBuf;
+
+use crate::proto::{self, H, Map, Value};
 
 fn path() -> PathBuf {
     crate::link::home().join("native.json")
 }
 
-fn read() -> Map<String, Value> {
-    std::fs::read(path())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+/// Why the preferences could not be read or kept, naming the file.
+pub enum Error {
+    /// The file is there but could not be read.
+    Read { path: PathBuf, error: std::io::Error },
+    /// The file is not JSON.
+    NotJson { path: PathBuf, error: blaze_json::Error },
+    /// The file is JSON, but not an object.
+    NotObject { path: PathBuf, kind: blaze_data::Kind },
+    /// A value JSON cannot say (bytes, a non-finite float) was given.
+    Unwritable { path: PathBuf, error: blaze_json::WriteError<H> },
+    /// The file (or its temporary twin, or its folder) could not be written.
+    Write { path: PathBuf, error: std::io::Error },
 }
 
-/// The value at `key`, if the file has it.
-pub fn get(key: &str) -> Option<Value> {
-    read().remove(key)
-}
-
-/// Set `key` to `value`, keeping every other key.
-pub fn set(key: &str, value: Value) {
-    let mut m = read();
-    m.insert(key.to_owned(), value);
-    write(m);
-}
-
-/// Write the whole object (through a temporary file and a rename).
-fn write(m: Map<String, Value>) {
-    let p = path();
-    let tmp = p.with_extension("json.tmp");
-    let body = match serde_json::to_vec_pretty(&Value::Object(m)) {
-        Ok(b) => b,
-        Err(e) => return eprintln!("harness-native: {}: {e}", p.display()),
-    };
-    if let Err(e) = std::fs::create_dir_all(p.parent().unwrap_or(&p))
-        .and_then(|()| std::fs::write(&tmp, body))
-        .and_then(|()| std::fs::rename(&tmp, &p))
-    {
-        eprintln!("harness-native: write {}: {e}", p.display());
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Read { path, error } => write!(f, "{}: {error}", path.display()),
+            Self::NotJson { path, error } => write!(f, "{}: not JSON: {error}", path.display()),
+            Self::NotObject { path, kind } => write!(f, "{}: a JSON {kind}, not an object of preferences", path.display()),
+            Self::Unwritable { path, error } => write!(f, "{}: {error}", path.display()),
+            Self::Write { path, error } => write!(f, "write {}: {error}", path.display()),
+        }
     }
 }
 
+/// How the file is read: blaze-json's shipped bounds, a duplicate key last-wins (serde_json's reading of one).
+const LIMITS: blaze_json::Limits = blaze_json::Limits { duplicates: blaze_json::Duplicates::LastWins, ..blaze_json::Limits::SHIPPED };
+
+/// The whole object in `a`; none there is an empty one.
+fn read(a: H) -> Result<Map, Error> {
+    let path = path();
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new_in(a)),
+        Err(error) => return Err(Error::Read { path, error }),
+    };
+    let v = blaze_json::read_in(&bytes, LIMITS, a).map_err(|error| Error::NotJson { path: path.clone(), error })?;
+    let kind = v.kind();
+    v.into_map().ok_or(Error::NotObject { path, kind })
+}
+
+/// The value at `key`, if the file has it (in `a`). A file that cannot be read is said, and reads as having nothing.
+pub fn get(key: &str, a: H) -> Option<Value> {
+    match read(a) {
+        Ok(mut m) => m.remove(key),
+        Err(e) => {
+            eprintln!("harness-native: preferences: {e}; `{key}` is taken as unset");
+            None
+        }
+    }
+}
+
+/// Set `key` to `value`, keeping every other key. Not kept (and said) when the file cannot be read: it is never written
+/// over.
+pub fn set(key: &str, value: Value, a: H) {
+    let mut m = match read(a) {
+        Ok(m) => m,
+        Err(e) => return eprintln!("harness-native: preferences: {e}; `{key}` was not kept and the file is left as it is"),
+    };
+    m.insert(proto::text(key, a), value);
+    if let Err(e) = write(m, a) {
+        eprintln!("harness-native: preferences: {e}");
+    }
+}
+
+/// `items` as the list of text `key` holds (`closed`, `pinned`; the order the set gives, as serde_json wrote a set).
+pub fn set_keys<'s>(key: &str, items: impl ExactSizeIterator<Item = &'s String>, a: H) {
+    let mut list = proto::List::with_capacity_in(items.len(), a);
+    for s in items {
+        list.push(Value::Text(proto::text(s, a)));
+    }
+    set(key, Value::List(list), a);
+}
+
+/// Write the whole object (through a temporary file and a rename).
+fn write(m: Map, a: H) -> Result<(), Error> {
+    let p = path();
+    let tmp = p.with_extension("json.tmp");
+    let body = blaze_json::to_string_in(&Value::Map(m), blaze_json::WriteOptions::PRETTY, a)
+        .map_err(|error| Error::Unwritable { path: p.clone(), error })?;
+    std::fs::create_dir_all(p.parent().unwrap_or(&p))
+        .and_then(|()| std::fs::write(&tmp, body.as_str()))
+        .and_then(|()| std::fs::rename(&tmp, &p))
+        .map_err(|error| Error::Write { path: p, error })
+}
+
 /// The ids listed at `key` (the Archive's `archived`), or None when the file has no such key.
-pub fn ids(key: &str) -> Option<std::collections::BTreeSet<u64>> {
-    get(key).and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()))
+pub fn ids(key: &str, a: H) -> Option<std::collections::BTreeSet<u64>> {
+    get(key, a).and_then(|v| v.as_list().map(|l| l.iter().filter_map(Value::as_u64).collect()))
 }
 
 /// The strings listed at `key` (`closed`, `pinned`), or None when the file has no such key.
-pub fn keys(key: &str) -> Option<std::collections::BTreeSet<String>> {
-    get(key).and_then(|v| {
-        v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
-    })
+pub fn keys(key: &str, a: H) -> Option<std::collections::BTreeSet<String>> {
+    get(key, a).and_then(|v| v.as_list().map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()))
+}
+
+/// The object at `key` (`folds`, `drafts`, `chat_choice`), an empty one when the file has none there (or something
+/// that is no object).
+pub fn object(key: &str, a: H) -> Map {
+    get(key, a).and_then(Value::into_map).unwrap_or_else(|| Map::new_in(a))
 }
 
 /// Drop `keys` from the file (when it has any of them), keeping every other key.
-pub fn remove(keys: &[&str]) {
-    let m = read();
-    if keys.iter().any(|k| m.contains_key(*k)) {
-        let mut m = m;
+pub fn remove(keys: &[&str], a: H) {
+    let mut m = match read(a) {
+        Ok(m) => m,
+        Err(e) => return eprintln!("harness-native: preferences: {e}; {keys:?} were not dropped"),
+    };
+    if keys.iter().any(|k| m.contains_key(k)) {
         for k in keys {
-            m.remove(*k);
+            drop(m.remove(k));
         }
-        write(m);
+        if let Err(e) = write(m, a) {
+            eprintln!("harness-native: preferences: {e}");
+        }
     }
 }

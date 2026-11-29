@@ -4,7 +4,7 @@
 //! refused; a link that stays inside is served. The planted control removes the prefix check, and
 //! the oracle must see a file outside the tree served.
 
-use std::fmt;
+use core::fmt;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 

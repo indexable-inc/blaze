@@ -3,7 +3,7 @@
 /// A [`Value`](crate::Value) from JSON-like syntax, the allocator first:
 ///
 /// ```ignore
-/// let v = value!(in Global; {
+/// let v = value!(in alloc; {
 ///     "ph": "X",
 ///     "pid": part.pid,
 ///     "args": [1, 2.5, null, true, name.as_str()],

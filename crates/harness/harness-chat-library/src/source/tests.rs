@@ -1,109 +1,139 @@
 use super::*;
+use blaze_own::testing::TestHeap;
+use blaze_text::text_in;
 use harness_proto::event::Body;
-use serde_json::Value;
-use serde_json::json;
 
-fn source(agent: &str) -> Source {
-    Source { path: PathBuf::from(format!("/{agent}/11111111-2222-3333-4444-555555555555.jsonl")), agent: agent.to_owned(), modified_ms: 123, len: 0, harness_id: None }
+const H: TestHeap = TestHeap;
+
+fn s(text: &str) -> String<TestHeap> {
+    String::from_str_in(text, H)
 }
 
-fn jsonl(rows: &[Value]) -> Vec<u8> {
-    let mut bytes = Vec::new();
+fn source(provider: Provider) -> Source<TestHeap> {
+    let path = text_in(H, |o| o.byte(b'/').str(provider.name()).str("/11111111-2222-3333-4444-555555555555.jsonl"));
+    Source { path, provider, modified_ms: 123, len: 0, harness_id: None }
+}
+
+/// Rows as JSONL: each row, then a newline.
+fn jsonl(rows: &[&str]) -> Vec<u8, TestHeap> {
+    let mut bytes = Vec::new_in(H);
     for row in rows {
-        bytes.extend(serde_json::to_vec(row).unwrap());
+        bytes.extend_from_slice(row.as_bytes());
         bytes.push(b'\n');
     }
     bytes
+}
+
+fn bytes(of: &[u8]) -> Vec<u8, TestHeap> {
+    let mut out = Vec::new_in(H);
+    out.extend_from_slice(of);
+    out
 }
 
 /// Real Claude record shapes produce one canonical conversation, not copies of its API snapshots.
 #[test]
 fn claude_records_normalize_without_api_snapshot_duplicates() {
     let rows = [
-        json!({"type":"user","uuid":"u1","sessionId":"claude-1","cwd":"/project","timestamp":"2026-11-13T10:00:00.123Z","message":{"role":"user","content":"Find the allocator bug"}}),
-        json!({"type":"api-request-blob","sessionId":"claude-1","message":{"role":"user","content":"Find the allocator bug"}}),
-        json!({"type":"assistant","uuid":"a1","sessionId":"claude-1","perTurnEffort":"high","message":{"model":"claude-opus-5-5","role":"assistant","content":[{"type":"thinking","thinking":"Inspect allocation ownership"},{"type":"tool_use","id":"tool-1","name":"Read","input":{"file":"alloc.rs"}}]}}),
-        json!({"type":"user","sessionId":"claude-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":[{"type":"text","text":"owner drops here"}]}]}}),
-        json!({"type":"summary","sessionId":"claude-1","summary":"Allocator ownership"}),
-        json!({"type":"custom-title","sessionId":"claude-1","customTitle":"Fix task allocator"}),
+        r#"{"type":"user","uuid":"u1","sessionId":"claude-1","cwd":"/project","timestamp":"2026-11-13T10:00:00.123Z","message":{"role":"user","content":"Find the allocator bug"}}"#,
+        r#"{"type":"api-request-blob","sessionId":"claude-1","message":{"role":"user","content":"Find the allocator bug"}}"#,
+        r#"{"type":"assistant","uuid":"a1","sessionId":"claude-1","perTurnEffort":"high","message":{"model":"claude-opus-5-5","role":"assistant","content":[{"type":"thinking","thinking":"Inspect allocation ownership"},{"type":"tool_use","id":"tool-1","name":"Read","input":{"file":"alloc.rs"}}]}}"#,
+        r#"{"type":"user","sessionId":"claude-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":[{"type":"text","text":"owner drops here"}]}]}}"#,
+        r#"{"type":"summary","sessionId":"claude-1","summary":"Allocator ownership"}"#,
+        r#"{"type":"custom-title","sessionId":"claude-1","customTitle":"Fix task allocator"}"#,
     ];
-    let parsed = parse(&source("claude"), &jsonl(&rows)).unwrap();
-    assert_eq!((parsed.session.key.as_str(), parsed.session.title.as_str(), parsed.session.cwd.as_str(), parsed.session.effort.as_str()), ("claude:claude-1", "Fix task allocator", "/project", "high"));
-    assert_eq!(parsed.events.iter().filter(|e| matches!(e.body, Body::User { .. })).count(), 1);
-    assert!(parsed.events.iter().any(|e| matches!(&e.body, Body::ToolCall { block, name, .. } if block == "tool-1" && name == "Read")));
-    assert!(parsed.events.iter().any(|e| matches!(&e.body, Body::ToolResult { block, text, .. } if block == "tool-1" && text == "owner drops here")));
+    let parsed = parse(&source(Provider::Claude), &jsonl(&rows), H).unwrap();
+    let got = (parsed.session.key.as_str(), parsed.session.title.as_str(), parsed.session.cwd.as_str(), parsed.session.effort.as_str());
+    assert!(got == ("claude:claude-1", "Fix task allocator", "/project", "high"));
+    assert!(parsed.events.iter().filter(|e| matches!(e.body, Body::User { .. })).count() == 1);
+    assert!(parsed.events.iter().any(|e| matches!(&e.body, Body::ToolCall { block, name, .. } if block.as_str() == "tool-1" && name.as_str() == "Read")));
+    assert!(parsed.events.iter().any(|e| matches!(&e.body, Body::ToolResult { block, text, .. } if block.as_str() == "tool-1" && text.as_str() == "owner drops here")));
     assert!(parsed.text.contains("Inspect allocation ownership") && parsed.text.contains("alloc.rs"));
+    // The RFC 3339 time is the user record's: 2026-11-13T10:00:00.123Z in milliseconds since 1970.
+    assert!(parsed.events.iter().any(|e| matches!(e.body, Body::User { .. }) && e.ts == 1_794_564_000_123));
+}
+
+/// A timestamp that is text but no time is refused by line, not replaced by the file's time.
+#[test]
+fn a_malformed_timestamp_is_refused_by_line() {
+    let rows = [r#"{"type":"user","sessionId":"c","timestamp":"yesterday","message":{"content":"hi"}}"#];
+    let error = parse(&source(Provider::Claude), &jsonl(&rows), H).err().unwrap();
+    assert!(matches!((error.at, &error.why), (Place::Line(1), ParseWhy::Timestamp(_))));
 }
 
 /// A Claude subagent shares its parent's sessionId but must remain a separate selectable conversation.
 #[test]
 fn claude_subagents_do_not_collapse_into_the_parent() {
-    let rows = jsonl(&[json!({"type":"user","sessionId":"parent","agentId":"worker-a","isSidechain":true,"message":{"content":"Review this file"}})]);
-    let parsed = parse(&source("claude"), &rows).unwrap();
-    assert_eq!(parsed.session.key, "claude:parent/agent:worker-a");
+    let rows = jsonl(&[r#"{"type":"user","sessionId":"parent","agentId":"worker-a","isSidechain":true,"message":{"content":"Review this file"}}"#]);
+    let parsed = parse(&source(Provider::Claude), &rows, H).unwrap();
+    assert!(parsed.session.key.as_str() == "claude:parent/agent:worker-a");
 }
 
 /// Each prefix of an active append preserves the complete earlier messages; a complete malformed record is refused.
 #[test]
 fn active_jsonl_appends_keep_only_complete_records() {
-    let first = jsonl(&[json!({"type":"session_meta","payload":{"id":"codex-1","cwd":"/project"}})]);
-    let next = serde_json::to_vec(&json!({"type":"response_item","payload":{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"Found it"}]}})).unwrap();
+    let first = jsonl(&[r#"{"type":"session_meta","payload":{"id":"codex-1","cwd":"/project"}}"#]);
+    let next = r#"{"type":"response_item","payload":{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"Found it"}]}}"#.as_bytes();
     for cut in 1..next.len() {
-        let mut bytes = first.clone();
-        bytes.extend(&next[..cut]);
-        let parsed = parse(&source("codex"), &bytes).unwrap();
+        let mut bytes = bytes(&first);
+        bytes.extend_from_slice(&next[..cut]);
+        let parsed = parse(&source(Provider::Codex), &bytes, H).unwrap();
         assert!(!parsed.events.iter().any(|e| matches!(e.body, Body::Block { .. })), "partial append at {cut}");
-        assert_eq!(parsed.session.chat_id, "codex-1");
+        assert!(parsed.session.chat_id.as_str() == "codex-1");
     }
-    let mut bytes = first.clone();
-    bytes.extend(&next);
-    assert!(parse(&source("codex"), &bytes).unwrap().events.iter().any(|e| matches!(e.body, Body::Block { .. })));
+    let mut bytes = bytes(&first);
+    bytes.extend_from_slice(next);
+    assert!(parse(&source(Provider::Codex), &bytes, H).unwrap().events.iter().any(|e| matches!(e.body, Body::Block { .. })));
     bytes.extend_from_slice(b"\n{bad}\n");
-    let error = parse(&source("codex"), &bytes).err().unwrap();
-    assert!(error.contains("line 3") && error.contains("codex"));
+    let error = parse(&source(Provider::Codex), &bytes, H).err().unwrap();
+    assert!(matches!((error.at, &error.why), (Place::Line(3), ParseWhy::Json(_))));
+    assert!(error.path.contains("codex"));
 }
 
 /// Codex's rollout metadata, reasoning and calls are searchable without indexing injected developer instructions.
 #[test]
 fn codex_rollouts_keep_conversation_and_tool_identity() {
     let rows = jsonl(&[
-        json!({"type":"session_meta","payload":{"id":"thread-1","cwd":"/project","base_instructions":"Never index this injected prompt"}}),
-        json!({"type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"high"}}),
-        json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"Hidden instructions"}]}}),
-        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Debug page admission"}]}}),
-        json!({"type":"response_item","payload":{"type":"function_call","call_id":"call-1","name":"exec","arguments":"{\"cmd\":\"ls\"}"}}),
-        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"page.rs"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Admission fixed","duration_ms":120}}),
+        r#"{"type":"session_meta","payload":{"id":"thread-1","cwd":"/project","base_instructions":"Never index this injected prompt"}}"#,
+        r#"{"type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"high"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"Hidden instructions"}]}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Debug page admission"}]}}"#,
+        r#"{"type":"response_item","payload":{"type":"function_call","call_id":"call-1","name":"exec","arguments":"{\"cmd\":\"ls\"}"}}"#,
+        r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"page.rs"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Admission fixed","duration_ms":120}}"#,
     ]);
-    let parsed = parse(&source("codex"), &rows).unwrap();
-    assert_eq!((parsed.session.key.as_str(), parsed.session.title.as_str(), parsed.session.model.as_str(), parsed.session.effort.as_str()), ("codex:thread-1", "Debug page admission", "gpt-6.1-sol", "high"));
+    let parsed = parse(&source(Provider::Codex), &rows, H).unwrap();
+    let got = (parsed.session.key.as_str(), parsed.session.title.as_str(), parsed.session.model.as_str(), parsed.session.effort.as_str());
+    assert!(got == ("codex:thread-1", "Debug page admission", "gpt-6.1-sol", "high"));
     assert!(parsed.text.contains("page.rs") && parsed.text.contains("Admission fixed"));
     assert!(!parsed.text.contains("Hidden instructions") && !parsed.text.contains("Never index"));
-    assert!(parsed.events.iter().any(|e| matches!(&e.body, Body::ToolCall { block, input, .. } if block == "call-1" && input["cmd"] == "ls")));
+    assert!(parsed.events.iter().any(|e| matches!(&e.body, Body::ToolCall { block, input, .. }
+        if block.as_str() == "call-1" && input.get("cmd").is_some_and(|v| *v == "ls"))));
 }
 
 /// The provider's conversation id survives Harness's own session number, allowing the index to deduplicate it.
 #[test]
 fn harness_cbor_keeps_provider_identity_and_tolerates_a_torn_tail() {
-    let first = Event { ts: 10, body: Body::Session { agent: "claude".into(), model: "claude-fable-5-2".into(), session_id: Some("provider-1".into()), effort: Some("medium".into()) } };
-    let second = Event { ts: 11, body: Body::User { text: "Fix the store".into(), images: Vec::new() } };
-    let mut bytes = b"harness-chat/1\n".to_vec();
-    bytes.extend(first.frame());
+    let first = Event { ts: 10, body: Body::Session { agent: s("claude"), model: s("claude-fable-5-2"), session_id: Some(s("provider-1")), effort: Some(s("medium")) } };
+    let second = Event { ts: 11, body: Body::User { text: s("Fix the store"), images: Vec::new_in(H) } };
+    let mut bytes = bytes(MAGIC);
+    bytes.extend_from_slice(&first.frame(H));
     let boundary = bytes.len();
-    let frame = second.frame();
-    let mut source = source("harness");
+    let frame = second.frame(H);
+    let mut source = source(Provider::Harness);
     source.harness_id = Some(42);
     for cut in 0..frame.len() {
-        let mut partial = bytes.clone();
-        partial.extend(&frame[..cut]);
-        assert_eq!(parse(&source, &partial).unwrap().events, vec![first.clone()]);
+        let mut partial = self::bytes(&bytes);
+        partial.extend_from_slice(&frame[..cut]);
+        assert!(parse(&source, &partial, H).unwrap().events.as_slice() == core::slice::from_ref(&first));
     }
-    bytes.extend(frame);
-    let parsed = parse(&source, &bytes).unwrap();
-    assert_eq!(parsed.events, vec![first, second]);
-    assert_eq!((parsed.session.key.as_str(), parsed.session.agent.as_str(), parsed.session.chat_id.as_str(), parsed.session.harness_id), ("harness:s42", "claude", "provider-1", Some(42)));
+    bytes.extend_from_slice(&frame);
+    let parsed = parse(&source, &bytes, H).unwrap();
+    assert!(parsed.events.len() == 2 && parsed.events[0] == first && parsed.events[1] == second);
+    let s = &parsed.session;
+    assert!((s.key.as_str(), s.agent.as_str(), s.chat_id.as_str(), s.harness_id) == ("harness:s42", "claude", "provider-1", Some(42)));
     bytes[boundary] = harness_proto::frame::T_DATA;
-    assert!(parse(&source, &bytes).err().unwrap().contains("expected an event frame"));
+    let error = parse(&source, &bytes, H).err().unwrap();
+    assert!(matches!(error.why, ParseWhy::NotEvent { ty: harness_proto::frame::T_DATA }));
 }
 
 /// The real streaming driver feeds the same pure reducer as snapshot parsing, including an interrupted final append.
@@ -111,39 +141,119 @@ fn harness_cbor_keeps_provider_identity_and_tolerates_a_torn_tail() {
 fn streaming_records_equal_snapshots_across_buffer_boundaries_and_partial_appends() {
     use std::io::{BufReader, Cursor};
     let rows = jsonl(&[
-        json!({"type":"user","uuid":"u1","sessionId":"chat-1","message":{"content":"Find λ ownership"}}),
-        json!({"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"A borrowed allocation"}]}}),
-        json!({"type":"custom-title","sessionId":"chat-1","customTitle":"Ownership"}),
-        json!({"type":"custom-title","sessionId":"chat-1","customTitle":"Borrowed ownership"}),
-        json!({"type":"user","uuid":"u2","sessionId":"chat-1","message":{"content":"A later request keeps the explicit chat title"}}),
+        r#"{"type":"user","uuid":"u1","sessionId":"chat-1","message":{"content":"Find λ ownership"}}"#,
+        r#"{"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"A borrowed allocation"}]}}"#,
+        r#"{"type":"custom-title","sessionId":"chat-1","customTitle":"Ownership"}"#,
+        r#"{"type":"custom-title","sessionId":"chat-1","customTitle":"Borrowed ownership"}"#,
+        r#"{"type":"user","uuid":"u2","sessionId":"chat-1","message":{"content":"A later request keeps the explicit chat title"}}"#,
     ]);
-    let source = source("claude");
+    let source = source(Provider::Claude);
     for capacity in [1, 3, 17, 1024] {
         for suffix in [b"".as_slice(), b"{\"type\":\"assistant\",\"message\":{"] {
-            let mut bytes = rows.clone();
+            let mut bytes = bytes(&rows);
             bytes.extend_from_slice(suffix);
-            let snapshot = parse(&source, &bytes).unwrap();
-            let streamed = read_jsonl(&source, &mut BufReader::with_capacity(capacity, Cursor::new(&bytes))).unwrap();
-            assert_eq!(streamed.session, snapshot.session, "buffer capacity {capacity}");
-            assert_eq!(streamed.events, snapshot.events, "buffer capacity {capacity}");
-            assert_eq!(streamed.text, snapshot.text, "buffer capacity {capacity}");
-            assert_eq!(streamed.session.title, "Borrowed ownership");
+            let snapshot = parse(&source, &bytes, H).unwrap();
+            let streamed = read_jsonl(&source, &mut BufReader::with_capacity(capacity, Cursor::new(bytes.as_slice())), H).unwrap();
+            assert!(streamed.session == snapshot.session, "buffer capacity {capacity}");
+            assert!(streamed.events == snapshot.events, "buffer capacity {capacity}");
+            assert!(streamed.text == snapshot.text, "buffer capacity {capacity}");
+            assert!(streamed.session.title.as_str() == "Borrowed ownership");
         }
     }
     let mut bad = rows;
     bad.extend_from_slice(b"{broken}\n");
-    assert!(read_jsonl(&source, &mut Cursor::new(bad)).err().unwrap().contains("line 6"));
+    let error = read_jsonl(&source, &mut Cursor::new(bad.as_slice()), H).err().unwrap();
+    assert!(matches!(error.why, SourceWhy::Parse(ParseError { at: Place::Line(6), why: ParseWhy::Json(_), .. })));
 
     let mut source = source;
-    source.agent = "harness".into();
+    source.provider = Provider::Harness;
     source.harness_id = Some(8);
-    let event = Event { ts: 1, body: Body::User { text: "Streaming records".into(), images: Vec::new() } };
-    let mut bytes = b"harness-chat/1\n".to_vec();
-    bytes.extend(event.frame());
+    let event = Event { ts: 1, body: Body::User { text: s("Streaming records"), images: Vec::new_in(H) } };
+    let mut bytes = bytes(MAGIC);
+    bytes.extend_from_slice(&event.frame(H));
     bytes.extend_from_slice(&[harness_proto::frame::T_EVENT, 0, 0]);
-    let snapshot = parse(&source, &bytes).unwrap();
-    let streamed = read_harness(&source, &mut BufReader::with_capacity(3, Cursor::new(bytes))).unwrap();
-    assert_eq!(streamed.session, snapshot.session);
-    assert_eq!(streamed.events, snapshot.events);
-    assert_eq!(streamed.text, snapshot.text);
+    let snapshot = parse(&source, &bytes, H).unwrap();
+    let streamed = read_harness(&source, &mut BufReader::with_capacity(3, Cursor::new(bytes.as_slice())), H).unwrap();
+    assert!(streamed.session == snapshot.session);
+    assert!(streamed.events == snapshot.events);
+    assert!(streamed.text == snapshot.text);
+}
+
+fn fixture_session() -> Session<TestHeap> {
+    Session {
+        key: s("c:1"),
+        agent: s("c"),
+        chat_id: s("1"),
+        title: s("t"),
+        cwd: s("/"),
+        model: s("m"),
+        effort: s("e"),
+        updated_ms: 5,
+        path: s("/p"),
+        harness_id: None,
+    }
+}
+
+/// The session record the index stores, byte for byte as the serde/ciborium encoding wrote it: a canonical map of the
+/// ten fields by name (shorter keys first), the path as text, a missing Harness id as null.
+const SESSION_CBOR: &[&[u8]] = &[
+    b"\xaa",
+    b"\x63cwd",
+    b"\x61/",
+    b"\x63key",
+    b"\x63c:1",
+    b"\x64path",
+    b"\x62/p",
+    b"\x65agent",
+    b"\x61c",
+    b"\x65model",
+    b"\x61m",
+    b"\x65title",
+    b"\x61t",
+    b"\x66effort",
+    b"\x61e",
+    b"\x67chat_id",
+    b"\x611",
+    b"\x6aharness_id",
+    b"\xf6",
+    b"\x6aupdated_ms",
+    b"\x05",
+];
+
+fn joined(pieces: &[&[u8]]) -> Vec<u8, TestHeap> {
+    let mut out = Vec::new_in(H);
+    for piece in pieces {
+        out.extend_from_slice(piece);
+    }
+    out
+}
+
+/// Indexes written before this port read back as the same sessions, and this port writes the same bytes.
+#[test]
+fn session_records_keep_their_wire_shape() {
+    let wire = joined(SESSION_CBOR);
+    assert!(harness_proto::cbor::encode(&fixture_session(), H).as_slice() == wire.as_slice());
+    let read: Session<TestHeap> = harness_proto::cbor::decode(&wire, H).unwrap();
+    assert!(read == fixture_session());
+    // A key a later writer adds is skipped, not refused (`zz: 0` sorts first: shortest key).
+    let mut with_extra: Vec<&[u8], TestHeap> = Vec::new_in(H);
+    with_extra.extend_from_slice(&[b"\xab", b"\x62zz", b"\x00"]);
+    with_extra.extend_from_slice(&SESSION_CBOR[1..]);
+    let read: Session<TestHeap> = harness_proto::cbor::decode(&joined(&with_extra), H).unwrap();
+    assert!(read == fixture_session());
+    // A Harness id round-trips as its number.
+    let mut numbered = fixture_session();
+    numbered.harness_id = Some(7);
+    let read: Session<TestHeap> = harness_proto::cbor::decode(&harness_proto::cbor::encode(&numbered, H), H).unwrap();
+    assert!(read == numbered);
+}
+
+/// Roots come from the environment's values as handed in; HOME is the one that is required.
+#[test]
+fn roots_name_each_home_and_refuse_no_home() {
+    let vars = RootVars { home: Some("/u"), claude_config_dir: None, codex_home: Some("/c"), harness_home: None };
+    let roots = Roots::new(vars, H).ok().unwrap();
+    assert!((roots.claude.as_str(), roots.codex.as_str(), roots.harness.as_str()) == ("/u/.claude", "/c", "/u/.harness"));
+    let none = RootVars { home: None, claude_config_dir: None, codex_home: None, harness_home: None };
+    assert!(matches!(Roots::new(none, H), Err(RootsError::NoHome)));
 }

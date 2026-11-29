@@ -13,7 +13,8 @@
 //! deref, so this is the last step). The inherent candidates of every step (the steps' inherent
 //! impls, and the bound traits of a parameter) are assembled once, before any is tried. At each
 //! step, by value (a reborrow at a reference step; not on the `[T]` step), then `&`, then
-//! `&mut`; at each of those, the inherent candidates before the extension candidates (the
+//! `&mut`, then, at a `*mut T` step, as `*const T` (`pick_const_ptr_method`: a method whose
+//! `self` is `*const T` takes a `*mut T` receiver); at each of those, the inherent candidates before the extension candidates (the
 //! traits in scope). Two applicable candidates
 //! in one group is E0034; none at all is E0599. Confirmation re-instantiates the pick for real,
 //! records the receiver's adjustments (derefs, the autoref with two-phase for `&mut`, the
@@ -30,7 +31,7 @@
 //! method is not asked yet (std's unstable `Iterator::intersperse` beside itertools'
 //! `Itertools::intersperse` would still be E0034 here, where rustc picks itertools').
 //!
-//! Omitted for now: raw-pointer autoref (`pick_const_ptr_method`), the 2021 `into_iter` array
+//! Omitted for now: the 2021 `into_iter` array
 //! shadowing, unstable-candidate reporting (rustc's E0658 and the
 //! `unstable_name_collisions` lint), and `self: Box<Self>`-style receivers beyond what
 //! autoderef reaches.
@@ -39,8 +40,8 @@ use blaze_own::{Alloc, Vec};
 
 use crate::body::Segment;
 use crate::columns::AdjustKind;
-use crate::diag::{About, At, DiagCode, PendingDiag, PendingGoal};
-use crate::error::Stop;
+use crate::diag::{About, At, DiagCode, PendingDiag, PendingGoal, PendingWhyStep, WhyReached};
+use crate::error::{CheckError, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, List, Mutbl, Name, ScopeId};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Step, Then};
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
@@ -69,17 +70,34 @@ struct Cand {
 }
 
 /// Why the probe found no method: the code. For a plain "no method" (`DiagCode::NoMethod`),
-/// also the first inherent candidate whose `self` matched at some step but whose impl's
-/// where-clause cannot hold, with that adjusted receiver (rustc's `NoMatchData::
-/// unsatisfied_predicates`).
+/// also the first candidate whose `self` matched at some step but whose impl's where-clause
+/// cannot hold (an inherent impl's, or the impl a trait candidate's trait ref selects), with
+/// that adjusted receiver (rustc's `NoMatchData::unsatisfied_predicates`).
 struct Miss {
     code: DiagCode,
     unmet: Option<(Cand, Ty)>,
 }
 
+/// How the receiver is adjusted at a step after its derefs, in the order tried (probe.rs
+/// `pick_all_method`: `pick_by_value_method`, `pick_autorefd_method` with `Not` then `Mut`,
+/// `pick_const_ptr_method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Autoref {
+    /// The step as it is (a reborrow at a reference step).
+    ByValue,
+    /// `&step` or `&mut step`.
+    Ref(Mutbl),
+    /// A `*mut T` step as `*const T` (`AdjustKind::MutToConstPointer`); at no other step.
+    ConstPtr,
+}
+
+impl Autoref {
+    const ORDER: [Autoref; 4] = [Autoref::ByValue, Autoref::Ref(Mutbl::Not), Autoref::Ref(Mutbl::Mut), Autoref::ConstPtr];
+}
+
 /// One pass's answer ([`Machine::pick_pass`]).
 enum Pass {
-    Picked { cand: Cand, step: usize, autoref: Option<Mutbl>, unsize: bool },
+    Picked { cand: Cand, step: usize, autoref: Autoref, unsize: bool },
     Ambiguous,
     Nothing,
 }
@@ -89,7 +107,7 @@ struct Pick<'a> {
     cand: Cand,
     steps: Vec<Step, Alloc<'a>>,
     step: usize,
-    autoref: Option<Mutbl>,
+    autoref: Autoref,
     unsize: bool,
 }
 
@@ -147,10 +165,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             _ => None,
                         };
                         match goal {
-                            Some(goal) => {
+                            Some((goal, leaf)) => {
                                 let at = self.body.method_name_range(e).map_or(At::Expr(e), At::Written);
                                 self.errors += 1;
-                                self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(recv), goal, None).with_name(Some(name)));
+                                self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(recv), goal, leaf).with_name(Some(name)));
                             }
                             None => self.diag(code, At::Expr(e), About::found_named(recv, name)),
                         }
@@ -195,14 +213,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for i in 0..steps.len() {
             let step = steps[i];
             let unsize = unsize_at == Some(i);
-            for autoref in [None, Some(Mutbl::Not), Some(Mutbl::Mut)] {
-                if unsize && autoref.is_none() {
-                    continue;
-                }
-                let adjusted = match autoref {
-                    None => step.ty,
-                    Some(m) => self.mk(TyView::Ref(m, step.ty))?,
-                };
+            for autoref in Autoref::ORDER {
+                let Some(adjusted) = self.autoref_ty(step.ty, autoref, unsize)? else { continue };
                 for group in 0..2 {
                     let mut found = None;
                     let mut count = 0u32;
@@ -214,8 +226,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             *not_method = true;
                             continue;
                         }
+                        // Why a candidate was dropped is asked until the first one says (a
+                        // trait candidate's costs a walk of the solver).
+                        let ask = first_unmet.is_none();
                         let mut unmet = false;
-                        if self.probe(|m| m.instantiate_method(c, adjusted, None, &mut unmet))?.is_some() {
+                        if self.probe(|m| m.instantiate_method(c, adjusted, None, if ask { Some(&mut unmet) } else { None }))?.is_some() {
                             if stable_only && c.denied {
                                 continue;
                             }
@@ -237,6 +252,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         Ok(Pass::Nothing)
+    }
+
+    /// The receiver's type at step type `step` under `autoref`, or `None` where that adjustment
+    /// is not tried: an unsize step only autorefs (probe.rs: `pick_by_value_method` and
+    /// `pick_const_ptr_method` return `None` on `step.unsize`), and `ConstPtr` only at a
+    /// `*mut T` step, as `*const T` (`pick_const_ptr_method`: "Don't convert an unsized
+    /// reference to ptr" / "if the self type is `*mut T`, try `*const T`"; the Reference,
+    /// "Type coercions": `*mut T` to `*const T`).
+    fn autoref_ty(&mut self, step: Ty, autoref: Autoref, unsize: bool) -> Result<Option<Ty>, Stop> {
+        Ok(match autoref {
+            Autoref::Ref(m) => Some(self.mk(TyView::Ref(m, step))?),
+            _ if unsize => None,
+            Autoref::ByValue => Some(step),
+            Autoref::ConstPtr => match self.view(step) {
+                TyView::Ptr(Mutbl::Mut, pointee) => Some(self.mk(TyView::Ptr(Mutbl::Not, pointee))?),
+                _ => None,
+            },
+        })
     }
 
     /// `probe_op` in `Mode::MethodCall`: the pick, or the code of the error.
@@ -357,16 +390,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for i in 0..steps.len() {
             let step = steps[i];
             let unsize = unsize_at == Some(i);
-            for autoref in [None, Some(Mutbl::Not), Some(Mutbl::Mut)] {
-                if unsize && autoref.is_none() {
-                    continue;
-                }
-                let adjusted = match autoref {
-                    None => step.ty,
-                    Some(m) => self.mk(TyView::Ref(m, step.ty))?,
-                };
+            for autoref in Autoref::ORDER {
+                let Some(adjusted) = self.autoref_ty(step.ty, autoref, unsize)? else { continue };
                 for &c in private.iter() {
-                    if c.is_method && self.probe(|m| m.instantiate_method(c, adjusted, None, &mut false))?.is_some() {
+                    if c.is_method && self.probe(|m| m.instantiate_method(c, adjusted, None, None))?.is_some() {
                         return Ok(Err(Miss { code: DiagCode::PrivateMethod, unmet: None }));
                     }
                 }
@@ -401,7 +428,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         c: Cand,
         adjusted: Ty,
         seg: Option<(At, Segment)>,
-        unmet: &mut bool,
+        unmet: Option<&mut bool>,
     ) -> Result<Option<(TyList, TyList)>, Stop> {
         // A bound candidate's `Self` is the step it was found at (`Cand::on`).
         let self_ty = match c.on {
@@ -428,15 +455,45 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !self.unify(self_in, adjusted)? {
             return Ok(None);
         }
+        // A trait candidate applies only where its trait ref may hold: the solver selects the
+        // impl and evaluates its where-clauses, nested auto-trait goals on a type's fields and
+        // a closure's captures included; an undecided goal (a variable, captures not yet
+        // inferred) keeps it, as rustc's `predicate_may_hold` does.
         if let Some(tr) = c.trait_ {
             if !self.ty.may_hold(Goal::Trait { trait_: tr, args: parent }, &mut self.reads)? {
+                if let Some(unmet) = unmet {
+                    *unmet = self.failed_impl_clause(tr, parent)?.is_some();
+                }
                 return Ok(None);
             }
         } else if !self.impl_clauses_may_hold(c.container, parent, cause)? {
-            *unmet = true;
+            if let Some(unmet) = unmet {
+                *unmet = true;
+            }
             return Ok(None);
         }
         Ok(Some((parent, args)))
+    }
+
+    /// The where-clause that fails of the impl `args[0]: trait_<args[1..]>` selects: the
+    /// solver's first step under the goal when it is [`WhyReached::ImplClause`], with that
+    /// clause's goal. This is rustc's `consider_probe` for a `TraitCandidate` whose trait ref
+    /// does not hold (method/probe.rs): when `select_trait_candidate` picks an impl, the
+    /// impl's failing nested obligations become `possibly_unsatisfied_predicates`, which E0599
+    /// names ("the method `ok` exists for reference `&P<Cell<i32>>`, but its trait bounds
+    /// were not satisfied ... `Cell<i32>: Pure` which is required by `P<Cell<i32>>: Yes`");
+    /// a trait ref that selects no impl drops the candidate with nothing to say. `None` in
+    /// that case, when the goal does not fail under the walk, and when the step's goal names
+    /// a variable the walk made or is not a positive trait goal ([`TypeCtx::why_chain`]).
+    fn failed_impl_clause(&mut self, trait_: ItemKey, args: TyList) -> Result<Option<(ItemKey, TyList)>, Stop> {
+        let mut steps: Vec<PendingWhyStep, Alloc<'a>> = Vec::new_in(self.alloc);
+        if self.ty.why_chain(Goal::Trait { trait_, args }, &mut steps, &mut self.reads)?.is_none() {
+            return Ok(None);
+        }
+        Ok(match steps.get(1) {
+            Some(&PendingWhyStep { goal, reached: WhyReached::ImplClause { .. } }) => goal,
+            _ => None,
+        })
     }
 
     /// Whether every where-clause of the inherent impl `imp` may hold at its arguments `args`:
@@ -500,9 +557,28 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// rustc's E0599 lists: "the method `get` exists for struct `W<B>`, but its trait bounds
     /// were not satisfied". It runs outside a probe, so the goal's terms stay in the table
     /// for writeback. It is asked only after the probe found nothing, for the candidate it
-    /// dropped by this clause.
-    fn unmet_impl_clause(&mut self, c: Cand, adjusted: Ty) -> Result<Option<PendingGoal>, Stop> {
-        let self_ty = self.fresh()?;
+    /// dropped by this clause. The answer is [`PendingDiag::unmet`]'s goal and leaf: an
+    /// inherent candidate's failing clause with no leaf, or a trait candidate's trait ref with
+    /// its selected impl's failing clause as the leaf (`P<Cell<i32>>: Yes` and `Cell<i32>:
+    /// Pure`, read "`Cell<i32>: Pure` which is required by `P<Cell<i32>>: Yes`").
+    fn unmet_impl_clause(&mut self, c: Cand, adjusted: Ty) -> Result<Option<(PendingGoal, Option<PendingGoal>)>, Stop> {
+        let self_ty = match (c.trait_, c.on) {
+            (Some(_), Some(t)) => t,
+            _ => self.fresh()?,
+        };
+        if let Some(tr) = c.trait_ {
+            let parent = self.trait_args_for(c.item, self_ty)?;
+            let Some(sig) = self.reads.fn_sig(c.item)? else { return Ok(None) };
+            let own = self.fresh_generic_args(c.item, sig.parent_count, sig.own_count)?;
+            let args = self.concat(parent, own)?;
+            let Some(&first) = sig.inputs.first() else { return Ok(None) };
+            let self_in = self.lower(sig.types, first, Lower::Args(args), Cause::Body)?;
+            if !self.unify(self_in, adjusted)? {
+                return Ok(None);
+            }
+            let Some((trait_, clause)) = self.failed_impl_clause(tr, parent)? else { return Ok(None) };
+            return Ok(Some((PendingGoal::Trait { trait_: tr, args: parent }, Some(PendingGoal::Trait { trait_, args: clause }))));
+        }
         let Some(parent) = self.impl_args(c.container, self_ty, Cause::Body)? else { return Ok(None) };
         let Some(sig) = self.reads.fn_sig(c.item)? else { return Ok(None) };
         let own = self.fresh_generic_args(c.item, sig.parent_count, sig.own_count)?;
@@ -512,17 +588,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !self.unify(self_in, adjusted)? {
             return Ok(None);
         }
-        self.first_unmet_impl_clause(c.container, parent)
+        Ok(self.first_unmet_impl_clause(c.container, parent)?.map(|goal| (goal, None)))
     }
 
     /// `ConfirmContext::confirm`: the inputs after `self` and the output.
     fn confirm(&mut self, e: ExprId, receiver: ExprId, pick: &Pick<'a>, seg: Segment) -> Result<Option<(TyList, Ty)>, Stop> {
         let step_ty = pick.steps[pick.step].ty;
-        let adjusted = match pick.autoref {
-            None => step_ty,
-            Some(m) => self.mk(TyView::Ref(m, step_ty))?,
+        let Some(adjusted) = self.autoref_ty(step_ty, pick.autoref, pick.unsize)? else {
+            // The probe picked it only where `autoref_ty` gave a type.
+            return Err(Stop::Error(CheckError::Malformed(Malformed::Expr(receiver))));
         };
-        let Some((parent, args)) = self.instantiate_method(pick.cand, adjusted, Some((At::Expr(e), seg)), &mut false)? else {
+        let Some((parent, args)) = self.instantiate_method(pick.cand, adjusted, Some((At::Expr(e), seg)), None)? else {
             return Ok(None);
         };
         // The receiver's adjustments: derefs to the step (to the array before an unsize), the
@@ -531,14 +607,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.adjust_autoderef(receiver, &pick.steps, last_deref);
         // A by-value pick at a `&T` or `&mut T` step reborrows: one more deref and the borrow
         // again (probe.rs `pick_by_value_method`; Relax's `pick_all_method`, adjustment 0).
-        if pick.autoref.is_none() && !pick.unsize {
+        if pick.autoref == Autoref::ByValue && !pick.unsize {
             if let TyView::Ref(m, inner) = self.view(step_ty) {
                 self.adjust.push((receiver, AdjustKind::Deref { overloaded: None }, inner));
                 let kind = AdjustKind::Borrow { mutbl: m, two_phase: m == Mutbl::Mut, raw: false };
                 self.adjust.push((receiver, kind, step_ty));
             }
         }
-        if let Some(m) = pick.autoref {
+        if pick.autoref == Autoref::ConstPtr {
+            self.adjust.push((receiver, AdjustKind::MutToConstPointer, adjusted));
+        }
+        if let Autoref::Ref(m) = pick.autoref {
             let base = pick.steps[last_deref].ty;
             let borrowed = self.mk(TyView::Ref(m, base))?;
             let kind = AdjustKind::Borrow { mutbl: m, two_phase: m == Mutbl::Mut, raw: false };

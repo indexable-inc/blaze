@@ -663,16 +663,16 @@ fn crossed_runs_on_fibers_give_way_once() {
 }
 
 thread_local! {
-    static MARK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MARK: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[inline(never)]
-fn mark_take() -> Option<std::num::NonZeroUsize> {
-    std::num::NonZeroUsize::new(MARK.replace(0))
+fn mark_take() -> Option<core::num::NonZeroUsize> {
+    core::num::NonZeroUsize::new(MARK.replace(0))
 }
 
 #[inline(never)]
-fn mark_put(value: std::num::NonZeroUsize) {
+fn mark_put(value: core::num::NonZeroUsize) {
     MARK.set(value.get());
 }
 
@@ -724,9 +724,9 @@ fn a_carried_thread_local_follows_its_job_across_waits() {
 thread_local! {
     /// A carried thread-local that owns what it holds: the address of a boxed [`Owned`], 0 for
     /// none.
-    static OWNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// A worker's own [`Owned`], set by its setup and checked as the thread ends.
-    static BACK: Back = const { Back(std::cell::Cell::new(0)) };
+    static BACK: Back = const { Back(core::cell::Cell::new(0)) };
 }
 
 /// One test's [`Owned`] boxes (tests run at once, so each counts its own): how many are live,
@@ -764,22 +764,22 @@ fn carry_owned() {
 }
 
 #[inline(never)]
-fn owned_take() -> Option<std::num::NonZeroUsize> {
-    std::num::NonZeroUsize::new(OWNED.replace(0))
+fn owned_take() -> Option<core::num::NonZeroUsize> {
+    core::num::NonZeroUsize::new(OWNED.replace(0))
 }
 
 #[inline(never)]
-fn owned_put(taken: std::num::NonZeroUsize) {
+fn owned_put(taken: core::num::NonZeroUsize) {
     assert_eq!(OWNED.get(), 0, "an owned value put on a thread that holds another");
     OWNED.set(taken.get());
 }
 
 #[inline(never)]
 #[allow(unsafe_code)]
-fn owned_end(taken: std::num::NonZeroUsize) {
+fn owned_end(taken: core::num::NonZeroUsize) {
     // SAFETY: every value of `OWNED` is a box `set_owned` leaked, handed to one put or end.
     let owned =
-        unsafe { Box::from_raw(std::ptr::with_exposed_provenance_mut::<Owned>(taken.get())) };
+        unsafe { Box::from_raw(core::ptr::with_exposed_provenance_mut::<Owned>(taken.get())) };
     owned.counts.ended.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -795,12 +795,12 @@ fn set_owned(mine: usize, counts: &'static OwnedCounts) {
 fn owned() -> Option<usize> {
     let at = OWNED.get();
     // SAFETY: a nonzero value is a live box `set_owned` leaked, which this thread's job holds.
-    (at != 0).then(|| unsafe { &*std::ptr::with_exposed_provenance::<Owned>(at) }.mine)
+    (at != 0).then(|| unsafe { &*core::ptr::with_exposed_provenance::<Owned>(at) }.mine)
 }
 
 /// The address of a worker's own [`Owned`]: as the thread ends, a worker that holds it again
 /// counts it back and frees it. One it does not hold stays unfreed, so its count stays live.
-struct Back(std::cell::Cell<usize>);
+struct Back(core::cell::Cell<usize>);
 
 impl Drop for Back {
     #[allow(unsafe_code)]
@@ -812,7 +812,7 @@ impl Drop for Back {
             // SAFETY: the box `set_owned` leaked for this worker, held by its thread again, so
             // never ended by a job.
             let owned =
-                unsafe { Box::from_raw(std::ptr::with_exposed_provenance_mut::<Owned>(mine)) };
+                unsafe { Box::from_raw(core::ptr::with_exposed_provenance_mut::<Owned>(mine)) };
             owned.counts.back.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -1013,7 +1013,7 @@ struct Deep {
 #[inline(never)]
 fn recurse<W: Work>(cx: &Cx<'_, W>, left: u32) -> u64 {
     stdx::ensure_sufficient_stack(|| {
-        let frame = std::hint::black_box([left as u8; 1024]);
+        let frame = core::hint::black_box([left as u8; 1024]);
         if left == 0 {
             let limit = stdx::fiber_stack_limit();
             assert_ne!(limit, 0, "a job on a fiber has a fiber stack limit");

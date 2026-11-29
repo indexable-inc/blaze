@@ -1,7 +1,7 @@
 //! There are many AstNodes, but only a few tokens, so we hand-write them here.
 
-use std::ops::Range;
-use std::{borrow::Cow, num::ParseIntError};
+use core::{num::ParseIntError, ops::Range};
+use std::borrow::Cow;
 
 use parser::SyntaxKind;
 use parser::unescape::{
@@ -593,31 +593,42 @@ impl IsString for AnyString {
 mod tests {
     use rustc_apfloat::ieee::Quad as f128;
 
-    use crate::ast::{self, FloatNumber, IntNumber, make};
+    use crate::{
+        AstNode, Edition, SourceFile, SyntaxToken,
+        ast::{self, FloatNumber, IntNumber},
+    };
+
+    /// The literal token `text` is, parsed as the value of a `let`.
+    fn literal(text: &str) -> SyntaxToken {
+        assert_eq!(text.trim(), text);
+        let parse = SourceFile::parse(&format!("fn f() {{ let _ = {text}; }}"), Edition::CURRENT);
+        let lit = parse.tree().syntax().descendants().find_map(ast::Literal::cast).unwrap();
+        lit.syntax().first_child_or_token().unwrap().into_token().unwrap()
+    }
 
     fn check_float_suffix<'a>(lit: &str, expected: impl Into<Option<&'a str>>) {
-        assert_eq!(FloatNumber { syntax: make::tokens::literal(lit) }.suffix(), expected.into());
+        assert_eq!(FloatNumber { syntax: literal(lit) }.suffix(), expected.into());
     }
 
     fn check_int_suffix<'a>(lit: &str, expected: impl Into<Option<&'a str>>) {
-        assert_eq!(IntNumber { syntax: make::tokens::literal(lit) }.suffix(), expected.into());
+        assert_eq!(IntNumber { syntax: literal(lit) }.suffix(), expected.into());
     }
 
     // FIXME(#17451) Use `expected: f128` once `f128` is stabilised.
     fn check_float_value(lit: &str, expected: &str) {
         let expected = Some(expected.parse::<f128>().unwrap());
         assert_eq!(
-            FloatNumber { syntax: make::tokens::literal(lit) }.value_string().parse::<f128>().ok(),
+            FloatNumber { syntax: literal(lit) }.value_string().parse::<f128>().ok(),
             expected
         );
         assert_eq!(
-            IntNumber { syntax: make::tokens::literal(lit) }.value_string().parse::<f128>().ok(),
+            IntNumber { syntax: literal(lit) }.value_string().parse::<f128>().ok(),
             expected
         );
     }
 
     fn check_int_value(lit: &str, expected: impl Into<Option<u128>>) {
-        assert_eq!(IntNumber { syntax: make::tokens::literal(lit) }.value().ok(), expected.into());
+        assert_eq!(IntNumber { syntax: literal(lit) }.value().ok(), expected.into());
     }
 
     #[test]
@@ -646,7 +657,7 @@ mod tests {
 
     fn check_string_value<'a>(lit: &str, expected: impl Into<Option<&'a str>>) {
         assert_eq!(
-            ast::String { syntax: make::tokens::literal(&format!("\"{lit}\"")) }
+            ast::String { syntax: literal(&format!("\"{lit}\"")) }
                 .value()
                 .as_deref()
                 .ok(),
@@ -672,7 +683,7 @@ bcde", "abcde",
         expected: impl Into<Option<&'a [u8; N]>>,
     ) {
         assert_eq!(
-            ast::ByteString { syntax: make::tokens::literal(&format!("b\"{lit}\"")) }
+            ast::ByteString { syntax: literal(&format!("b\"{lit}\"")) }
                 .value()
                 .as_deref()
                 .ok(),

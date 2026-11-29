@@ -189,57 +189,100 @@ impl AliasKind {
     }
 }
 
-/// A fn pointer's header: ABI, safety, C variadics, and how many late-bound variables its
-/// binder has. The ABI's numbering is the front end's.
+/// A fn pointer's header: ABI, safety, C variadics, its declared effect row, and how many
+/// late-bound variables its binder has. The ABI's numbering is the front end's.
+///
+/// The word's fields, each in its own bits (the `const` asserts below hold them apart):
+///
+/// | bits    | field                                                              |
+/// |---------|--------------------------------------------------------------------|
+/// | 0..8    | ABI                                                                |
+/// | 8       | `unsafe`                                                           |
+/// | 9       | C variadic                                                         |
+/// | 10      | an effect row is declared (`expect(..)` / `pure` on the type)      |
+/// | 11..17  | the row: the six [`crate::effect_ty::EffectSet`] words             |
+/// | 17..32  | late-bound variables (at most `0x7fff`)                            |
+///
+/// An unmarked Rust `fn` keeps bits 10..17 zero. The sixth word (`suspend`, D234) moved the
+/// late-bound count from bit 16 to bit 17, so a header with bound variables written before it
+/// reads differently: records holding a `FnHeader` need their schema version bumped.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FnHeader(pub u32);
+
+/// The "a row is declared" flag of [`FnHeader`].
+const EFFECTS_DECLARED: u32 = 1 << 10;
+/// Where [`FnHeader`]'s effect row starts.
+const EFFECTS_SHIFT: u32 = 11;
+/// The row's bits, unshifted: one per effect word.
+const EFFECTS_MASK: u32 = (1 << crate::effect_ty::EFFECT_BITS) - 1;
+/// The flag and the row together: what [`FnHeader::with_effects`] replaces.
+const EFFECTS_FIELD: u32 = EFFECTS_DECLARED | (EFFECTS_MASK << EFFECTS_SHIFT);
+/// The bits of the other fields.
+const ABI_FIELD: u32 = 0xff;
+const UNSAFE_FIELD: u32 = 1 << 8;
+const VARIADIC_FIELD: u32 = 1 << 9;
+const BOUND_VARS_SHIFT: u32 = 17;
+/// The most late-bound variables a header holds.
+const BOUND_VARS_MAX: u16 = 0x7fff;
+const BOUND_VARS_FIELD: u32 = Cast::<u16, u32>::widen(BOUND_VARS_MAX) << BOUND_VARS_SHIFT;
+
+// The fields are disjoint and cover the word: a seventh effect word would run into the bound
+// variables and stop the build here, not shift them silently.
+const _: () = assert!(EFFECTS_FIELD & (ABI_FIELD | UNSAFE_FIELD | VARIADIC_FIELD | BOUND_VARS_FIELD) == 0);
+const _: () = assert!(ABI_FIELD & (UNSAFE_FIELD | VARIADIC_FIELD | BOUND_VARS_FIELD) == 0);
+const _: () = assert!((UNSAFE_FIELD | VARIADIC_FIELD) & BOUND_VARS_FIELD == 0);
+const _: () = assert!(ABI_FIELD | UNSAFE_FIELD | VARIADIC_FIELD | EFFECTS_FIELD | BOUND_VARS_FIELD == u32::MAX);
+const _: () = assert!(EFFECTS_MASK == Cast::<u8, u32>::widen(crate::effect_ty::EffectSet::ALL.bits()));
 
 impl FnHeader {
     /// The safe, non-variadic Rust ABI with no bound variables.
     pub const RUST: FnHeader = FnHeader(0);
 
     pub const fn new(abi: u8, is_unsafe: bool, c_variadic: bool, bound_vars: u16) -> FnHeader {
+        // Invariant `fn_header_bound_vars_fit`: a binder of more than 0x7fff late-bound
+        // variables does not fit the header's 15 bits (bit 16 is the sixth effect word).
+        assert!(bound_vars <= BOUND_VARS_MAX, "fn_header_bound_vars_fit: more than 0x7fff late-bound variables");
         let mut bits = Cast::<u8, u32>::widen(abi);
         if is_unsafe {
-            bits |= 1 << 8;
+            bits |= UNSAFE_FIELD;
         }
         if c_variadic {
-            bits |= 1 << 9;
+            bits |= VARIADIC_FIELD;
         }
-        FnHeader(bits | Cast::<u16, u32>::widen(bound_vars) << 16)
+        FnHeader(bits | Cast::<u16, u32>::widen(bound_vars) << BOUND_VARS_SHIFT)
     }
 
     pub const fn abi(self) -> u8 {
-        Cast::<u32, u8>::truncate(self.0)
+        Cast::<u32, u8>::truncate(self.0 & ABI_FIELD)
     }
 
     pub const fn is_unsafe(self) -> bool {
-        self.0 & (1 << 8) != 0
+        self.0 & UNSAFE_FIELD != 0
     }
 
     pub const fn c_variadic(self) -> bool {
-        self.0 & (1 << 9) != 0
+        self.0 & VARIADIC_FIELD != 0
     }
 
     /// How many late-bound variables the signature's binder has.
     pub const fn bound_vars(self) -> u16 {
-        Cast::<u32, u16>::truncate(self.0 >> 16)
+        Cast::<u32, u16>::truncate(self.0 >> BOUND_VARS_SHIFT)
     }
 
-    /// Attaches an explicit Blaze effect list (`expect(..)`) into header bits `10..=15`.
-    /// Bit 10 marks an explicit list; bits `11..=15` store the 5-bit [`crate::effect_ty::EffectSet`].
+    /// The header with `effects` as its declared row (`expect(..)`, `pure`): bit 10 set, bits
+    /// 11..17 the six words; a row declared before is replaced whole.
     pub const fn with_effects(self, effects: crate::effect_ty::EffectSet) -> FnHeader {
-        let cleared = self.0 & !(0b11_1111 << 10);
-        let mask = (1u32 << 10) | (Cast::<u8, u32>::widen(effects.bits()) << 11);
-        FnHeader(cleared | mask)
+        let cleared = self.0 & !EFFECTS_FIELD;
+        let row = (Cast::<u8, u32>::widen(effects.bits()) & EFFECTS_MASK) << EFFECTS_SHIFT;
+        FnHeader(cleared | EFFECTS_DECLARED | row)
     }
 
     /// Explicitly declared Blaze effect set, or `None` for an unmarked Rust function pointer.
     pub const fn declared_effects(self) -> Option<crate::effect_ty::EffectSet> {
-        if self.0 & (1 << 10) == 0 {
+        if self.0 & EFFECTS_DECLARED == 0 {
             None
         } else {
-            let bits = Cast::<u32, u8>::truncate((self.0 >> 11) & 0b1_1111);
+            let bits = Cast::<u32, u8>::truncate((self.0 >> EFFECTS_SHIFT) & EFFECTS_MASK);
             Some(crate::effect_ty::EffectSet::from_bits(bits))
         }
     }
@@ -1069,10 +1112,6 @@ impl<'a> Tys<'a> {
         self.intern_ty(ty::PLACEHOLDER, u.0, var)
     }
 
-    pub(crate) fn canonical_ty(&mut self, var: u32) -> Ty {
-        self.intern_ty(ty::CANONICAL, var, 0)
-    }
-
     pub(crate) fn ty_var(&mut self, v: u32) -> Ty {
         self.intern_ty(ty::TY_VAR, v, 0)
     }
@@ -1123,10 +1162,6 @@ impl<'a> Tys<'a> {
         self.intern_re(re::VAR, v, 0)
     }
 
-    pub(crate) fn re_canonical(&mut self, var: u32) -> Region {
-        self.intern_re(re::CANONICAL, var, 0)
-    }
-
     // ---- consts --------------------------------------------------------------------------
 
     pub fn const_param(&mut self, index: u32) -> Const {
@@ -1154,10 +1189,6 @@ impl<'a> Tys<'a> {
 
     pub(crate) fn const_var(&mut self, v: u32) -> Const {
         self.intern_ct(ct::VAR, v, 0)
-    }
-
-    pub(crate) fn const_canonical(&mut self, var: u32) -> Const {
-        self.intern_ct(ct::CANONICAL, var, 0)
     }
 
     // ---- predicates ----------------------------------------------------------------------
@@ -1233,5 +1264,29 @@ impl<'a> Tys<'a> {
 
     pub fn pred_ambiguous(&mut self) -> Pred {
         self.pred(ty::P_AMBIGUOUS, 0, 0)
+    }
+}
+
+#[cfg(test)]
+mod fn_header_tests {
+    use super::FnHeader;
+    use crate::effect_ty::EffectSet;
+
+    /// Every row round-trips, a row replaces the one before it whole (the fifth and sixth bits,
+    /// `state` and `suspend`, included: a 4-bit clear left bit 15 set), and no other field moves.
+    #[test]
+    fn every_row_round_trips_and_replaces_the_last() {
+        let base = FnHeader::new(0xA5, true, true, 0x7EEF);
+        let mut bits = 0u8;
+        while bits < 64 {
+            let row = EffectSet::from_bits(bits);
+            let h = base.with_effects(EffectSet::ALL).with_effects(row);
+            assert_eq!(h.declared_effects(), Some(row), "row {bits:#08b}");
+            assert_eq!((h.abi(), h.is_unsafe(), h.c_variadic(), h.bound_vars()), (0xA5, true, true, 0x7EEF));
+            bits += 1;
+        }
+        // An unmarked header is the word it always was.
+        assert_eq!(FnHeader::new(0xA5, true, true, 0x7EEF).declared_effects(), None);
+        assert_eq!(FnHeader::RUST.with_effects(EffectSet::PURE).0, 1 << 10);
     }
 }

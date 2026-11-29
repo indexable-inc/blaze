@@ -11,8 +11,9 @@ const CELL_LINES: usize = 30;
 
 /// What a card shows under its head.
 enum Body<'d> {
-    /// The cell's view: its roots, and the cell their events name.
-    View(Vec<&'d Value>, &'d str),
+    /// The cell's view (its roots: one element, or a list of them, as serde_json for genui: see chat.rs `json_of`), and
+    /// the cell their events name.
+    View(Value, &'d str),
     /// Its printed output, as code.
     Printed(String),
     /// A quiet line saying why there is nothing more.
@@ -55,12 +56,17 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
             return;
         }
         match &body {
-            Body::View(roots, cell) => {
+            Body::View(ui, cell) => {
+                let roots: Vec<&Value> = match ui {
+                    Value::Array(a) => a.iter().filter(|r| r.is_object()).collect(),
+                    r => vec![r],
+                };
                 // The cell's own view, its controls sending to that cell, inside this card's caps.
                 let mut inner = Budget {
                     left: b.left,
                     cut: false,
                     measure: &mut *b.measure,
+                    fx: b.fx,
                     cell: *cell,
                     cells: b.cells,
                     nested: true,
@@ -74,7 +80,7 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
                     ids: std::collections::BTreeMap::new(),
                     shaders: Vec::new(),
                 };
-                children(part, roots, depth + 1, &mut inner);
+                children(part, &roots, depth + 1, &mut inner);
                 super::surface::resolve(&mut inner);
                 let (left, cut) = (inner.left, inner.cut);
                 b.left = left;
@@ -94,25 +100,25 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
 
 /// What cell `d` shows on a card: its view while it draws one, else what it printed (its logs, else its value's words),
 /// else a note that it is still running or made nothing.
-fn body_of(d: &Detail) -> Body<'_> {
-    let roots: Vec<&Value> = match &*d.ui {
-        Value::Array(a) => a.iter().filter(|r| r.is_object()).collect(),
-        r @ Value::Object(_) => vec![r],
-        _ => Vec::new(),
+fn body_of(d: &wire::Detail) -> Body<'_> {
+    let draws = match &*d.ui {
+        wire::Value::List(a) => a.iter().any(|r| r.as_map().is_some()),
+        r => r.as_map().is_some(),
     };
-    if !roots.is_empty() {
-        return Body::View(roots, &d.cell);
+    if draws {
+        return Body::View(crate::proto::to_json(&d.ui), &d.cell);
     }
     let v = &d.value;
+    let field = |k: &str| v.get(k).and_then(wire::Value::as_str).unwrap_or("");
     let printed = if d.logs.trim().is_empty() {
-        match v["t"].as_str().unwrap_or("") {
-            "text" => v["v"].as_str().unwrap_or("").to_owned(),
-            "scalar" => super::super::cell_text(&v["v"]),
-            "error" => v["stack"].as_str().filter(|s| !s.is_empty()).or_else(|| v["message"].as_str()).unwrap_or("").to_owned(),
+        match field("t") {
+            "text" => field("v").to_owned(),
+            "scalar" => super::super::cell_text(&v.get("v").map_or(Value::Null, crate::proto::to_json)),
+            "error" => Some(field("stack")).filter(|s| !s.is_empty()).unwrap_or_else(|| field("message")).to_owned(),
             _ => String::new(),
         }
     } else {
-        d.logs.clone()
+        d.logs.as_str().to_owned()
     };
     if printed.trim().is_empty() {
         return Body::Note(if d.status == "running" { "running\u{2026}" } else { "no output" });

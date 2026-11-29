@@ -4,7 +4,7 @@
 
 extern crate std;
 
-use alloc::alloc::Global;
+use blaze_own::testing::TestHeap;
 use std::boxed::Box;
 use std::string::String;
 use std::string::ToString;
@@ -33,8 +33,8 @@ const NOWHERE: Span = Span { start: 0, end: 0 };
 /// The deepest expression the generator makes.
 const TREE_DEPTH: u32 = 4;
 
-type Tree = Statement<'static, Global>;
-type Ex = Expr<'static, Global>;
+type Tree = Statement<'static, TestHeap>;
+type Ex = Expr<'static, TestHeap>;
 
 fn leak(text: String) -> &'static str {
     Box::leak(text.into_boxed_str())
@@ -151,7 +151,7 @@ fn expr_kind(tape: &Tape, depth: u32) -> Ex {
             // 1 to 4 links of one level; operands of any kind, nested chains among them.
             let ops = CHAIN_LEVELS[below(tape, 5) as usize];
             let first = sub(tape, depth);
-            let mut rest = Vec::new_in(Global);
+            let mut rest = Vec::new_in(TestHeap);
             for _ in 0..1 + below(tape, 4) {
                 let op = ops[below(tape, ops.len() as u32) as usize];
                 rest.push(ChainLink { op, operand: expr(tape, depth + 1) });
@@ -180,7 +180,7 @@ fn expr_kind(tape: &Tape, depth: u32) -> Ex {
         },
         15 => {
             let operand = if coin(tape) { Some(sub(tape, depth)) } else { None };
-            let mut arms = Vec::new_in(Global);
+            let mut arms = Vec::new_in(TestHeap);
             for _ in 0..1 + below(tape, 2) {
                 arms.push(CaseArm { when: expr(tape, depth + 1), then: expr(tape, depth + 1) });
             }
@@ -207,13 +207,13 @@ fn expr_kind(tape: &Tape, depth: u32) -> Ex {
     Expr { kind, span: NOWHERE }
 }
 
-fn sub(tape: &Tape, depth: u32) -> Box<Ex, Global> {
-    Box::new_in(expr(tape, depth + 1), Global)
+fn sub(tape: &Tape, depth: u32) -> Box<Ex, TestHeap> {
+    Box::new_in(expr(tape, depth + 1), TestHeap)
 }
 
 /// `least..=most` expressions one level below `depth`.
-fn exprs(tape: &Tape, depth: u32, least: u32, most: u32) -> Vec<Ex, Global> {
-    let mut exprs = Vec::new_in(Global);
+fn exprs(tape: &Tape, depth: u32, least: u32, most: u32) -> Vec<Ex, TestHeap> {
+    let mut exprs = Vec::new_in(TestHeap);
     for _ in 0..least + below(tape, most - least + 1) {
         exprs.push(expr(tape, depth + 1));
     }
@@ -224,8 +224,8 @@ fn maybe(tape: &Tape) -> Option<Ex> {
     if coin(tape) { Some(expr(tape, 1)) } else { None }
 }
 
-fn result_columns(tape: &Tape, least: u32) -> Vec<ResultColumn<'static, Global>, Global> {
-    let mut columns = Vec::new_in(Global);
+fn result_columns(tape: &Tape, least: u32) -> Vec<ResultColumn<'static, TestHeap>, TestHeap> {
+    let mut columns = Vec::new_in(TestHeap);
     for _ in 0..least + below(tape, 3 - least + 1) {
         columns.push(match below(tape, 4) {
             0 => ResultColumn::Star { span: NOWHERE },
@@ -246,12 +246,12 @@ fn table_ref(tape: &Tape) -> TableRef<'static> {
     TableRef { table, alias }
 }
 
-fn select(tape: &Tape) -> Select<'static, Global> {
+fn select(tape: &Tape) -> Select<'static, TestHeap> {
     let distinct = coin(tape);
     let columns = result_columns(tape, 1);
     let from = if coin(tape) {
         let first = table_ref(tape);
-        let mut joins = Vec::new_in(Global);
+        let mut joins = Vec::new_in(TestHeap);
         for _ in 0..below(tape, 3) {
             let kind = if coin(tape) { JoinKind::Inner } else { JoinKind::Left };
             joins.push(Join { kind, table: table_ref(tape), on: expr(tape, 1) });
@@ -263,7 +263,7 @@ fn select(tape: &Tape) -> Select<'static, Global> {
     let filter = maybe(tape);
     let group_by = exprs(tape, 0, 0, 2);
     let having = maybe(tape);
-    let mut order_by = Vec::new_in(Global);
+    let mut order_by = Vec::new_in(TestHeap);
     for _ in 0..below(tape, 3) {
         order_by.push(OrderTerm { expr: expr(tape, 1), descending: coin(tape) });
     }
@@ -279,11 +279,11 @@ fn statement(tape: &Tape) -> Tree {
         0 => Statement::Select(select(tape)),
         1 => {
             let table = name(tape);
-            let mut columns = Vec::new_in(Global);
+            let mut columns = Vec::new_in(TestHeap);
             for _ in 0..1 + below(tape, 3) {
                 columns.push(name(tape));
             }
-            let mut rows = Vec::new_in(Global);
+            let mut rows = Vec::new_in(TestHeap);
             for _ in 0..1 + below(tape, 2) {
                 rows.push(exprs(tape, 0, 1, 3));
             }
@@ -292,7 +292,7 @@ fn statement(tape: &Tape) -> Tree {
         }
         2 => {
             let table = name(tape);
-            let mut sets = Vec::new_in(Global);
+            let mut sets = Vec::new_in(TestHeap);
             for _ in 0..1 + below(tape, 2) {
                 sets.push(Assignment { column: name(tape), value: expr(tape, 1) });
             }
@@ -348,7 +348,7 @@ impl Spans<'_> {
         self.slice(name.span, &want);
     }
 
-    fn expr(&mut self, expr: &Expr<'_, Global>, outer: Span) {
+    fn expr(&mut self, expr: &Expr<'_, TestHeap>, outer: Span) {
         self.within(expr.span, outer);
         let at = expr.span;
         match &expr.kind {
@@ -423,7 +423,7 @@ impl Spans<'_> {
         }
     }
 
-    fn result_columns(&mut self, columns: &[ResultColumn<'_, Global>], whole: Span) {
+    fn result_columns(&mut self, columns: &[ResultColumn<'_, TestHeap>], whole: Span) {
         for column in columns {
             match column {
                 ResultColumn::Star { span } => self.slice(*span, "*"),
@@ -445,13 +445,13 @@ impl Spans<'_> {
         }
     }
 
-    fn option(&mut self, expr: Option<&Expr<'_, Global>>, whole: Span) {
+    fn option(&mut self, expr: Option<&Expr<'_, TestHeap>>, whole: Span) {
         if let Some(expr) = expr {
             self.expr(expr, whole);
         }
     }
 
-    fn statement(&mut self, statement: &Statement<'_, Global>) {
+    fn statement(&mut self, statement: &Statement<'_, TestHeap>) {
         let whole = Span { start: 0, end: self.text.len() as u32 };
         match statement {
             Statement::Select(select) => {
@@ -504,7 +504,7 @@ impl Spans<'_> {
     }
 }
 
-fn spans_hold(text: &str, tree: &Statement<'_, Global>) -> Result<(), String> {
+fn spans_hold(text: &str, tree: &Statement<'_, TestHeap>) -> Result<(), String> {
     let mut spans = Spans { text, wrong: Vec::new() };
     spans.statement(tree);
     if spans.wrong.is_empty() {
@@ -515,7 +515,7 @@ fn spans_hold(text: &str, tree: &Statement<'_, Global>) -> Result<(), String> {
 }
 
 /// The printer's text of `tree`; `planted` uses the printer that drops parentheses.
-fn printed(tree: &Statement<'_, Global>, planted: bool) -> Result<String, String> {
+fn printed(tree: &Statement<'_, TestHeap>, planted: bool) -> Result<String, String> {
     let mut text = String::new();
     let done = if planted {
         print::print_without_parentheses(tree, &mut text)
@@ -528,9 +528,9 @@ fn printed(tree: &Statement<'_, Global>, planted: bool) -> Result<String, String
 
 /// `tree` printed parses back to a tree the same as it, which prints to the same text, and
 /// whose spans hold.
-fn round_trip(tree: &Statement<'_, Global>, planted: bool) -> Result<(), String> {
+fn round_trip(tree: &Statement<'_, TestHeap>, planted: bool) -> Result<(), String> {
     let text = printed(tree, planted)?;
-    let back = parse(&text, Global).map_err(|error| format!("`{text}` does not parse: {error}"))?;
+    let back = parse(&text, TestHeap).map_err(|error| format!("`{text}` does not parse: {error}"))?;
     if !same(&back, tree) {
         return Err(format!("`{text}` parses to another tree:\n{back:#?}\nnot\n{tree:#?}"));
     }
@@ -562,7 +562,7 @@ fn the_oracle_catches_a_printer_that_drops_parentheses() {
 /// Text parses or is refused, never panics; a refusal's span lies in the text and its message
 /// is not empty; and a tree that parsed round-trips.
 fn parses_or_is_refused(text: &str) {
-    match parse(text, Global) {
+    match parse(text, TestHeap) {
         Ok(tree) => {
             if let Err(why) = round_trip(&tree, false) {
                 panic!("`{text}` parsed, but: {why}");
@@ -682,7 +682,7 @@ fn token_soup_parses_or_is_refused_without_a_panic() {
 // Named refusals: each its own kind, with a message quoting the token.
 
 fn refused(text: &str) -> (SyntaxErrorKind<'_>, String) {
-    match parse(text, Global) {
+    match parse(text, TestHeap) {
         Ok(tree) => panic!("`{text}` parsed to {tree:?}"),
         Err(error) => {
             let message = format!("{error}");
@@ -716,7 +716,7 @@ fn a_keyword_as_a_name_is_refused_and_told_to_quote() {
     refuses!("select a from Select", SyntaxErrorKind::ReservedWord("Select"), "`Select`");
     refuses!("select a as from from t", SyntaxErrorKind::ReservedWord("from"), "`from`");
     refuses!("insert into t (a, end) values (1, 2)", SyntaxErrorKind::ReservedWord("end"), "`end`");
-    assert!(parse("select \"order\" from \"select\"", Global).is_ok());
+    assert!(parse("select \"order\" from \"select\"", TestHeap).is_ok());
 }
 
 #[test]
@@ -754,7 +754,7 @@ fn numbers_out_of_range_or_malformed_are_refused() {
     refuses!("select 1.2.3", SyntaxErrorKind::MalformedNumber("1.2.3"), "1.2.3");
 
     let Ok(Statement::Select(select)) =
-        parse("select 18446744073709551615, 1.5, 1e300, 2.5e-3", Global)
+        parse("select 18446744073709551615, 1.5, 1e300, 2.5e-3", TestHeap)
     else {
         panic!("the literals did not parse");
     };
@@ -779,7 +779,7 @@ fn bad_text_and_blob_literals_are_refused() {
     refuses!("select x'zz'", SyntaxErrorKind::BlobNotHex(_), "x'zz'");
     refuses!("select x'ab", SyntaxErrorKind::UnterminatedBlob(_), "x'ab");
 
-    let Ok(Statement::Select(select)) = parse("select 'it''s', X'0aFF'", Global) else {
+    let Ok(Statement::Select(select)) = parse("select 'it''s', X'0aFF'", TestHeap) else {
         panic!("the literals did not parse");
     };
     let kinds: Vec<String> = select
@@ -805,8 +805,8 @@ fn a_byte_outside_the_subset_is_refused_by_name() {
 fn a_second_statement_is_refused() {
     refuses!("select 1; select 2", SyntaxErrorKind::SecondStatement("select"), "second statement");
     refuses!("select 1;;", SyntaxErrorKind::SecondStatement(";"), "`;`");
-    assert!(parse("select 1;", Global).is_ok());
-    assert!(parse("select 1 ; ", Global).is_ok());
+    assert!(parse("select 1;", TestHeap).is_ok());
+    assert!(parse("select 1 ; ", TestHeap).is_ok());
 }
 
 #[test]
@@ -814,7 +814,7 @@ fn comparisons_do_not_chain() {
     refuses!("select a = b = c", SyntaxErrorKind::ChainedComparison("="), "parenthesize");
     refuses!("select a < b is null", SyntaxErrorKind::ChainedComparison("is"), "`is`");
     refuses!("select a like b not in (1)", SyntaxErrorKind::ChainedComparison("not"), "`not`");
-    assert!(parse("select (a = b) = c", Global).is_ok());
+    assert!(parse("select (a = b) = c", TestHeap).is_ok());
 }
 
 #[test]
@@ -851,7 +851,7 @@ fn long_chains() -> [String; 2] {
 #[test]
 fn a_long_chain_costs_no_nesting() {
     for text in long_chains() {
-        let tree = parse(&text, Global).unwrap_or_else(|error| panic!("{error}"));
+        let tree = parse(&text, TestHeap).unwrap_or_else(|error| panic!("{error}"));
         let Statement::Select(select) = &tree else {
             panic!("a long chain parsed as another statement");
         };
@@ -874,7 +874,7 @@ fn a_long_chain_costs_no_nesting() {
 #[test]
 fn a_run_of_one_level_is_one_chain() {
     fn links(text: &str) -> (bool, Vec<ChainOp>) {
-        let tree = parse(text, Global).unwrap_or_else(|error| panic!("`{text}`: {error}"));
+        let tree = parse(text, TestHeap).unwrap_or_else(|error| panic!("`{text}`: {error}"));
         let Statement::Select(select) = &tree else {
             panic!("`{text}` is not a select");
         };
@@ -908,7 +908,7 @@ fn text_over_text_most_is_refused() {
     let bytes = (TEXT_MOST + 1).to_string();
     let most = TEXT_MOST.to_string();
     assert!(message.contains(&bytes) && message.contains(&most), "{message}");
-    assert!(parse(&long[..TEXT_MOST], Global).is_ok());
+    assert!(parse(&long[..TEXT_MOST], TestHeap).is_ok());
 }
 
 /// Texts of trees exactly [`MAX_DEPTH`] deep, one of each way of nesting: chains inside
@@ -936,7 +936,7 @@ fn texts_at_the_bound() -> [String; 5] {
 #[test]
 fn a_tree_as_deep_as_the_bound_round_trips() {
     for text in texts_at_the_bound() {
-        let tree = parse(&text, Global).unwrap_or_else(|error| panic!("{error}"));
+        let tree = parse(&text, TestHeap).unwrap_or_else(|error| panic!("{error}"));
         if let Err(why) = round_trip(&tree, false) {
             panic!("{why}");
         }
@@ -983,7 +983,7 @@ fn a_tree_at_the_bound_uses_at_most_stack_most() {
                         over.push(format!("{name} {phase}: {bytes} bytes, over {STACK_MOST}"));
                     }
                 };
-                let (tree, bytes) = stack::used(|| parse(&text, Global));
+                let (tree, bytes) = stack::used(|| parse(&text, TestHeap));
                 record("parse", bytes);
                 let Ok(tree) = tree else {
                     return Err(format!("{name}: the text did not parse"));
@@ -994,7 +994,7 @@ fn a_tree_at_the_bound_uses_at_most_stack_most() {
                 if done.is_err() {
                     return Err(format!("{name}: the tree did not print"));
                 }
-                let (back, bytes) = stack::used(|| parse(&printed, Global));
+                let (back, bytes) = stack::used(|| parse(&printed, TestHeap));
                 record("reparse", bytes);
                 let Ok(back) = back else {
                     return Err(format!("{name}: the printed text did not parse"));
@@ -1036,8 +1036,8 @@ fn other_refusals_name_the_token() {
 // Accepted spellings and precedence.
 
 fn same_text(a: &str, b: &str) -> bool {
-    fn parsed(text: &str) -> Statement<'_, Global> {
-        parse(text, Global).unwrap_or_else(|error| panic!("`{text}`: {error}"))
+    fn parsed(text: &str) -> Statement<'_, TestHeap> {
+        parse(text, TestHeap).unwrap_or_else(|error| panic!("`{text}`: {error}"))
     }
     same(&parsed(a), &parsed(b))
 }
@@ -1102,7 +1102,7 @@ fn every_name_span_slices_the_name_as_written() {
         "delete from t where cast($c as integer) = (1) returning t.*",
         "select CASE $k WHEN 1 THEN Upper(\"N\") ELSE -x END from T",
     ] {
-        let tree = parse(text, Global).unwrap_or_else(|error| panic!("`{text}`: {error}"));
+        let tree = parse(text, TestHeap).unwrap_or_else(|error| panic!("`{text}`: {error}"));
         if let Err(why) = spans_hold(text, &tree) {
             panic!("{why}");
         }

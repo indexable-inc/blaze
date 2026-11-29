@@ -100,16 +100,22 @@ pub enum Files {
     /// A record's files (a fetched package's, read in place from its fetch record), by their
     /// path from the package's folder, sorted by path, each once.
     Listed(std::sync::Arc<[(String, ListedBytes)]>),
+    /// A git package's record whole (D230): its repository's files by their path from the
+    /// repository's root, sorted by path, each once, served at `/repo` with the package at
+    /// `root`'s dir in it: the root its crate's `CARGO_MANIFEST_DIR` and its build script
+    /// (`script_sandbox::fetched_tree`) see, as Cargo's checkout of the repository gives it.
+    Repo { files: std::sync::Arc<[(String, ListedBytes)]>, root: crate::script_sandbox::ScriptRoot },
     /// A workspace member's (D96 (3)): its workspace's folder on disk, served at `/workspace`
     /// with the member at `root`'s dir in it; paths are from the workspace's folder.
     Member { workspace: PathBuf, root: crate::script_sandbox::ScriptRoot },
 }
 
-impl std::fmt::Debug for Files {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Files {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Files::Folder(dir) => write!(f, "Folder({})", dir.display()),
             Files::Listed(files) => write!(f, "Listed({} files)", files.len()),
+            Files::Repo { files, root } => write!(f, "Repo({} files at {})", files.len(), root.seen()),
             Files::Member { workspace, root } => write!(f, "Member({} at {})", workspace.display(), root.seen()),
         }
     }
@@ -132,11 +138,12 @@ enum Real {
 
 impl Files {
     /// What a macro served these files sees as its package's root (D96): `/package` for a
-    /// dependency's, `/workspace/<dir>` for a member's.
+    /// registry dependency's, `/repo/<dir>` for a git one's (D230), `/workspace/<dir>` for a
+    /// member's.
     pub fn seen(&self) -> blaze_expand::seen::SeenRoot<'_> {
         match self {
             Files::Folder(_) | Files::Listed(_) => blaze_expand::seen::SeenRoot::Package,
-            Files::Member { root, .. } => root.seen(),
+            Files::Member { root, .. } | Files::Repo { root, .. } => root.seen(),
         }
     }
 
@@ -186,7 +193,7 @@ impl Files {
     }
 
     fn submodule_covering(&self, rel: &str) -> Option<(&str, [u8; 20])> {
-        let Files::Listed(files) = self else { return None };
+        let (Files::Listed(files) | Files::Repo { files, .. }) = self else { return None };
         for (path, bytes) in files.iter() {
             let ListedBytes::Submodule(commit) = bytes else { continue };
             if rel == path.as_str()
@@ -198,20 +205,6 @@ impl Files {
             }
         }
         None
-    }
-
-    fn submodule_hex(commit: &[u8; 20]) -> [u8; 40] {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = [0u8; 40];
-        for (i, &byte) in commit.iter().enumerate() {
-            if let Some(hi) = out.get_mut(i * 2) {
-                *hi = *HEX.get(usize::from(byte >> 4)).unwrap_or(&b'0');
-            }
-            if let Some(lo) = out.get_mut(i * 2 + 1) {
-                *lo = *HEX.get(usize::from(byte & 0x0f)).unwrap_or(&b'0');
-            }
-        }
-        out
     }
 
     fn find(&self, rel: &Path, follow: bool) -> Result<Option<Found>, String> {
@@ -252,11 +245,10 @@ impl Files {
                     Real::Missing => None,
                 })
             }
-            Files::Listed(files) => {
+            Files::Listed(files) | Files::Repo { files, .. } => {
                 let Some(rel) = rel.to_str() else { return Ok(None) };
                 if let Some((path, commit)) = self.submodule_covering(rel) {
-                    let hex = Self::submodule_hex(&commit);
-                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", core::str::from_utf8(&hex).unwrap_or("")));
+                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
                 if let Ok(at) = files.binary_search_by(|(path, _)| path.as_str().cmp(rel)) {
                     return Ok(Some(Found::File(files[at].1.len() as u64)));
@@ -273,11 +265,10 @@ impl Files {
                 Real::Found(real, _) => std::fs::read(real).ok(),
                 Real::Missing | Real::Loop => None,
             }),
-            Files::Listed(files) => {
+            Files::Listed(files) | Files::Repo { files, .. } => {
                 let Some(rel) = rel.to_str() else { return Ok(None) };
                 if let Some((path, commit)) = self.submodule_covering(rel) {
-                    let hex = Self::submodule_hex(&commit);
-                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", core::str::from_utf8(&hex).unwrap_or("")));
+                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
                 Ok(files.binary_search_by(|(path, _)| path.as_str().cmp(rel)).ok().map(|at| files[at].1.to_vec()))
             }
@@ -291,11 +282,10 @@ impl Files {
                 Real::Found(real, top) => (real.strip_prefix(&top).map(Path::to_path_buf).unwrap_or_default(), listing(&real)),
                 Real::Missing | Real::Loop => Default::default(),
             }),
-            Files::Listed(files) => {
+            Files::Listed(files) | Files::Repo { files, .. } => {
                 let Some(rel) = rel.to_str() else { return Ok(Default::default()) };
                 if let Some((path, commit)) = self.submodule_covering(rel) {
-                    let hex = Self::submodule_hex(&commit);
-                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", core::str::from_utf8(&hex).unwrap_or("")));
+                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
                 let mut entries: Vec<(Vec<u8>, Filetype)> = Vec::new();
                 for (rest, bytes) in Files::under(files, rel) {
@@ -579,7 +569,7 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
                     None
                 }
             }
-            Files::Listed(_) => None,
+            Files::Listed(_) | Files::Repo { .. } => None,
         },
         _ => return Err(unknown()),
     })
@@ -668,13 +658,13 @@ impl Sandbox {
                 let root = if root.as_os_str().is_empty() { Path::new(".") } else { root.as_path() };
                 fs::canonicalize(root).ok()
             }
-            Files::Listed(_) => None,
+            Files::Listed(_) | Files::Repo { .. } => None,
         };
         let mut parts: Vec<OsString> = Vec::new();
         let mut pending = [OsString::new(); 0].to_vec();
         let has_trailing_slash = path.ends_with(b"/");
         let (parent_inheriting, from_dir_fd, raw_shown) = if at == ROOT_FD {
-            let Ok(text) = std::str::from_utf8(path) else {
+            let Ok(text) = core::str::from_utf8(path) else {
                 return Err(self.refuse(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path))));
             };
             for part in text.split('/').rev() {
@@ -790,7 +780,7 @@ impl Sandbox {
                         Err(err) if err.kind() == ErrorKind::NotADirectory => return Ok(Err(Errno::NOTDIR)),
                         Err(_) => return Ok(Err(Errno::IO)),
                     }
-                } else if matches!(&self.package.files, Files::Listed(_)) {
+                } else if matches!(&self.package.files, Files::Listed(_) | Files::Repo { .. }) {
                     match self.package.files.find(&cur_rel, true).map_err(|why| self.refuse(why))? {
                         Some(Found::Folder) => {}
                         Some(Found::File(size)) => {
@@ -1025,7 +1015,7 @@ impl System for Sandbox {
         })
     }
 
-    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
+    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<&[u8]> {
         // A link is followed by the host, inside the workspace, never shown.
         Ok(Err(Errno::INVAL))
     }

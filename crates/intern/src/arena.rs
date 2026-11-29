@@ -35,7 +35,8 @@
 //! chunks) is [`crate::space`]'s. Values are handed out as `NonNull<u8>`, which only
 //! [`crate::typed`] reads.
 
-use std::{alloc::Layout, ptr::NonNull, sync::OnceLock};
+use core::{alloc::Layout, ptr::NonNull};
+use std::sync::OnceLock;
 
 use self::lock::{InsertLock, Locked};
 use crate::{
@@ -110,8 +111,8 @@ impl Table {
         debug_assert!(groups.is_power_of_two());
         let group = |_| Group {
             ctrl: AtomicU64::new(0),
-            values: std::array::from_fn(|_| {
-                crate::sync::atomic::AtomicPtr::new(std::ptr::null_mut())
+            values: core::array::from_fn(|_| {
+                crate::sync::atomic::AtomicPtr::new(core::ptr::null_mut())
             }),
         };
         Table {
@@ -291,7 +292,7 @@ mod lock {
         reason = "the one lock of `intern`, named and bounded as docs/v2/plan/design/end-state.md D179 asks"
     )]
 
-    use std::ops::{Deref, DerefMut};
+    use core::ops::{Deref, DerefMut};
 
     use super::State;
     use crate::sync::{Lock, LockGuard};

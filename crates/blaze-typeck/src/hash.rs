@@ -1,43 +1,32 @@
 //! The content hash of a world's answer, which a read list keeps (typeck.md, "`World`").
 //!
-//! FNV-1a over 64 bits, written here because the crate is at zero dependencies. It becomes
+//! 64-bit FNV-1a (blaze-hash's `fnv`, its one home) behind a named domain. It becomes
 //! blaze-ids' `ContentId` (BLAKE3, 256 bits) once that crate is at zero third-party crates; until
 //! then a collision makes a stale read look fresh with probability about `2^-64` per read.
+
+use blaze_hash::Fnv1a64;
 
 /// A stable, seedless hasher: equal inputs give equal hashes on every machine and in every
 /// process (rule 25). No state of the machine reaches it.
 #[derive(Clone, Copy, Debug)]
 pub struct StableHasher {
-    state: u64,
+    state: Fnv1a64,
 }
-
-const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const PRIME: u64 = 0x0000_0100_0000_01b3;
 
 impl StableHasher {
     /// A hasher in a named domain, so two kinds of value never hash alike by construction.
     pub const fn new(domain: &str) -> StableHasher {
-        let mut h = StableHasher { state: OFFSET };
-        h = h.bytes(domain.as_bytes());
-        h.byte(0xff)
+        StableHasher { state: Fnv1a64::new().str(domain).byte(0xff) }
     }
 
     /// The hash of the bytes so far, after `bytes`.
-    pub const fn bytes(mut self, bytes: &[u8]) -> StableHasher {
-        let mut i = 0;
-        while i < bytes.len() {
-            self.state ^= bytes[i] as u64;
-            self.state = self.state.wrapping_mul(PRIME);
-            i += 1;
-        }
-        self
+    pub const fn bytes(self, bytes: &[u8]) -> StableHasher {
+        StableHasher { state: self.state.bytes(bytes) }
     }
 
     /// One byte.
-    pub const fn byte(mut self, b: u8) -> StableHasher {
-        self.state ^= b as u64;
-        self.state = self.state.wrapping_mul(PRIME);
-        self
+    pub const fn byte(self, b: u8) -> StableHasher {
+        StableHasher { state: self.state.byte(b) }
     }
 
     /// A `u32`, little-endian.
@@ -62,7 +51,7 @@ impl StableHasher {
 
     /// The hash.
     pub const fn finish(self) -> u64 {
-        self.state
+        self.state.get()
     }
 }
 

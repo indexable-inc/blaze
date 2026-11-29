@@ -55,7 +55,7 @@ use objc2_app_kit::{
     NSButton, NSColor, NSPopover, NSPopoverBehavior, NSResponder, NSView, NSViewController, NSWindow,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString, ns_string};
-use std::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell};
 
 #[link(name = "MapKit", kind = "framework")]
 unsafe extern "C" {}
@@ -555,7 +555,7 @@ impl MapDelegate {
     /// What `popoverDidClose:` does: the card that closed by itself (a press outside it) lets go of what it was of.
     fn popover_gone(&self, note: &NSNotification) {
         let Some(gone) = note.object() else { return };
-        let ours = self.ivars().open.borrow().as_ref().is_some_and(|o| std::ptr::eq(Retained::as_ptr(&gone), Retained::as_ptr(&o.popover).cast()));
+        let ours = self.ivars().open.borrow().as_ref().is_some_and(|o| core::ptr::eq(Retained::as_ptr(&gone), Retained::as_ptr(&o.popover).cast()));
         if ours && let Some(open) = self.ivars().open.take() {
             Self::unselect(&open);
         }
@@ -563,7 +563,7 @@ impl MapDelegate {
 
     /// Close the place card `popover`, if it is still the one up.
     fn close_if(&self, popover: &NSPopover) {
-        let ours = self.ivars().open.borrow().as_ref().is_some_and(|o| std::ptr::eq(&*o.popover, popover));
+        let ours = self.ivars().open.borrow().as_ref().is_some_and(|o| core::ptr::eq(&*o.popover, popover));
         if ours {
             self.dismiss();
         }
@@ -573,7 +573,7 @@ impl MapDelegate {
     /// window's state (a frame), where closing a popover now would hand the keys back unheard.
     fn close_soon_on(&self, map: &MKMapView) {
         let open = self.ivars().open.borrow();
-        let Some(open) = open.as_ref().filter(|o| std::ptr::eq(&*o.map, map)) else { return };
+        let Some(open) = open.as_ref().filter(|o| core::ptr::eq(&*o.map, map)) else { return };
         // SAFETY: NSObject's performSelector:withObject:afterDelay: (a selector, an object it retains until then, a
         // double); this delegate implements `closePlaceCard:`, taking the popover.
         let _: () = unsafe { msg_send![self, performSelector: sel!(closePlaceCard:), withObject: &*open.popover, afterDelay: 0.0_f64] };

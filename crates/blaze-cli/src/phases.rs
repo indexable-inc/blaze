@@ -60,6 +60,9 @@ pub struct Phases {
     pub(crate) cleanup: Option<crate::store::roots::BeforeCommit>,
     /// The published set named by `--origin`, taken before the first phase (store/take.rs).
     pub(crate) published: Option<crate::store::take::Taken>,
+    /// Which stored answer the check started from, why its own was not, and the recoveries
+    /// after a record of it went missing (engine_check.rs `BaseLine`).
+    pub(crate) base: Option<crate::engine_check::BaseLine>,
     /// The command's own frame, by what took its bytes ([`Phases::mark_in`], [`Phases::took`]).
     held: Held,
     /// What each phase used on this thread (D169), beside `rows`: the meter's difference of
@@ -173,6 +176,7 @@ impl Phases {
             run_names: None,
             cleanup: None,
             published: None,
+            base: None,
             held: Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) },
             used: [Ok(blaze_meter::Used::ZERO); MOST],
             meter: blaze_meter::Meter::now(),
@@ -202,6 +206,7 @@ impl Phases {
         self.run_names = None;
         self.cleanup = None;
         self.published = None;
+        self.base = None;
         self.held = Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) };
         self.meter = blaze_meter::Meter::now();
         self.waits_at = blaze_meter::Waited::ZERO;
@@ -465,6 +470,9 @@ impl fmt::Display for Phases {
             if let Some(walk) = tally.walk {
                 writeln!(f, "run walk     {walk}")?;
             }
+            if let Some(files) = tally.telemetry {
+                writeln!(f, "run          {files}")?;
+            }
         }
         if let Some(read) = self.run_names {
             writeln!(f, "run          {read}")?;
@@ -474,6 +482,9 @@ impl fmt::Display for Phases {
         }
         if let Some(taken) = self.published {
             writeln!(f, "{taken}")?;
+        }
+        if let Some(base) = &self.base {
+            writeln!(f, "{base}")?;
         }
         let held = &self.held;
         write!(f, "frame        the command's frame: {} of {} bytes used · by phase (bytes):", held.seen.0, held.seen.1)?;
@@ -617,7 +628,7 @@ mod tests {
         let mut phases = Phases::new(io.need_clock().expect("the simulated clock"));
         let start = StartTally { placed: 0, answered: 0, data: 0, positioned: 0, resolved: 0, built: Built::Head, held: ListHeld::None };
         let lowerings = LoweringCounts { bodies_lowered: 7, lower_again: 2, forks: 1, typing: None };
-        phases.code_records = Some(RunTally { codes: Tally::default(), start, lowerings, walk: None });
+        phases.code_records = Some(RunTally { codes: Tally::default(), start, lowerings, walk: None, telemetry: None });
         let profile = std::format!("{phases}");
         assert!(profile.lines().any(|line| line == "run          bodies lowered 7, lower_again calls 2, forks 1"), "{profile}");
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("the simulated context");

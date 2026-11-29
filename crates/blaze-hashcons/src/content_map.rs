@@ -1,5 +1,5 @@
 //! [`ContentMap`]: values stored once each, found by the BLAKE3 of their content. The map of
-//! one owner; [`HashCons`](crate::HashCons) is the one many threads share.
+//! one owner.
 //!
 //! `insert(value)` gives the value's [`ContentId`] ([`content_of`]: the type's domain, then
 //! what [`Consed::hash_content`] feeds), and stores the value unless an equal one is held;
@@ -8,24 +8,20 @@
 //! hashes nothing, and BLAKE3 runs once per insert, over the value. It is in the allocator
 //! its type names, as every single-owner table is.
 //!
-//! Why this is not `HashCons`: that one is shared between threads (shards, a lock per insert,
-//! lock-free reads), hands out a dense [`Idx`](blaze_ids::Idx) and a handle that compares by
-//! address, never frees a value, and lives on the global heap for the process. This one has
-//! one owner, no index, removes, and dies with its allocator. They are the same pair as
-//! `SharedMap` and `Map`, and they agree on what a value's id is ([`content_of`]), so a
-//! value moved from one to the other keeps its id.
+//! It has one owner, no index, removes, and dies with its allocator. A table shared between
+//! threads keyed by the same id ([`content_of`]) gives a value moved between the two the same id.
 //!
 //! The trust rule: an id is trusted only where this map computed it. A value that comes with
 //! an id from outside (a file, a peer, a cache) goes in through [`ContentMap::insert_claimed`],
 //! which hashes the value and refuses the pair when the id is not its own; nothing is stored
 //! under an id nobody checked.
 
-use alloc::vec::Vec;
+use core::alloc::Allocator;
 use core::{any::type_name, fmt};
-use alloc::alloc::Allocator;
 
 use blaze_hash::{BuildKeyHasher, Map, MapOpts, hash_map::Entry};
 use blaze_ids::ContentId;
+use blaze_own::Vec;
 
 use crate::{Consed, content_of};
 
@@ -105,9 +101,8 @@ impl<V: Consed, A: Allocator> ContentMap<V, A> {
     /// The content ID of `value`, which is stored unless an equal value is held already (then
     /// `value` is dropped). BLAKE3 over the value once; an equal value held is compared once.
     ///
-    /// Two unequal values with one id stop the process naming the type, as
-    /// [`HashCons::intern`](crate::HashCons::intern) does: `hash_content` leaves out something
-    /// `Eq` compares, and every table keyed by the id would alias them.
+    /// Two unequal values with one id stop the process naming the type: `hash_content` leaves
+    /// out something `Eq` compares, and every table keyed by the id would alias them.
     pub fn insert(&mut self, value: V) -> ContentId {
         let id = content_of(&value);
         self.put(id, value);
@@ -142,8 +137,13 @@ impl<V: Consed, A: Allocator> ContentMap<V, A> {
 
 impl<V: fmt::Debug, A: Allocator> fmt::Debug for ContentMap<V, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Sorted by id, so that what is printed does not depend on the table's layout.
-        let mut held: Vec<(&ContentId, &V)> = self.held.iter().collect(); // alloc: a debug print's order
+        // Sorted by id, so that what is printed does not depend on the table's layout: the
+        // order is made in the map's own allocator, and a refusal is the print's error.
+        let mut held: Vec<(&ContentId, &V), &A> =
+            Vec::try_with_capacity_in(self.held.len(), self.held.allocator()).map_err(|_| fmt::Error)?;
+        for it in self.held.iter() {
+            held.push(it);
+        }
         held.sort_by_key(|it| it.0);
         f.debug_map().entries(held).finish()
     }
@@ -151,9 +151,11 @@ impl<V: fmt::Debug, A: Allocator> fmt::Debug for ContentMap<V, A> {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
+    // The models' vectors are std's (test code); every map is in the test heap.
+    use std::vec::Vec;
 
     use blaze_ids::{ContentId, Domain, Hasher, rng::SplitMix64 as Rng};
+    use blaze_own::testing::{Counting, TestHeap};
 
     use super::{ContentMap, Mismatch};
     use crate::{Consed, content_of};
@@ -200,7 +202,7 @@ mod tests {
     fn a_content_map_is_the_distinct_values_by_their_ids() {
         for seed in 0..64 {
             let mut rng = Rng::new(seed);
-            let mut map: ContentMap<Blob, Global> = ContentMap::new_in(Global); // alloc: a test's map
+            let mut map: ContentMap<Blob, TestHeap> = ContentMap::new_in(TestHeap);
             let mut model: Vec<(ContentId, Blob)> = Vec::new(); // alloc: a test's model
             for _ in 0..rng.below(120) {
                 let value = blob(&mut rng);
@@ -231,7 +233,7 @@ mod tests {
     /// stored; under its own id it is stored as `insert` stores it.
     #[test]
     fn an_id_from_outside_is_checked_against_the_value() {
-        let mut map: ContentMap<Blob, Global> = ContentMap::new_in(Global); // alloc: a test's map
+        let mut map: ContentMap<Blob, TestHeap> = ContentMap::new_in(TestHeap);
         let (good, evil) = (Blob(b"good".to_vec()), Blob(b"evil".to_vec())); // alloc: a test's values
         let id = content_of(&good);
         let refused = map.insert_claimed(id, evil.clone());
@@ -248,34 +250,29 @@ mod tests {
     #[test]
     #[should_panic(expected = "two unequal values")]
     fn two_unequal_values_with_one_id_stop() {
-        let mut map: ContentMap<Half, Global> = ContentMap::new_in(Global); // alloc: a test's map
+        let mut map: ContentMap<Half, TestHeap> = ContentMap::new_in(TestHeap);
         map.insert(Half(1, 1));
         map.insert(Half(1, 2));
     }
 
     /// A map made with room allocates once, when it is made; inserts of values that own no
     /// memory, lookups and removes within the room allocate nothing.
-    #[cfg(not(blaze_check))]
+    /// Counted in the map's own allocator (`testing::Counting`, which counts growths too), so
+    /// what the hasher sets up for itself is not in the count.
     #[test]
     fn a_content_map_with_room_allocates_once() {
-        assert!(blaze_alloc_count::installed(), "the counting allocator is this test binary's");
-        let (mut map, made) = blaze_alloc_count::measure(|| {
-            ContentMap::<Half, Global>::with_capacity_in(256, Global) // alloc: measured
-        });
-        assert_eq!(made.allocations, 1);
-        // The process's first hash sets up the BLAKE3 backend once (CPU detection, the
-        // kernels' self-test, the domain's key): that is the hasher's, not the map's, so it
-        // happens before the count.
-        content_of(&Half(0, 0));
-        let ((), used) = blaze_alloc_count::measure(|| {
-            for it in 0..=255u8 {
-                let id = map.insert(Half(it, 0));
-                assert!(map.contains(&id));
-            }
-            for it in 0..64u8 {
-                map.remove(&content_of(&Half(it, 0)));
-            }
-        });
-        assert_eq!((used.allocations, map.len()), (0, 192));
+        let counted = Counting::new(TestHeap);
+        let mut map = ContentMap::<Half, &Counting<TestHeap>>::with_capacity_in(256, &counted);
+        assert_eq!(counted.allocations(), 1);
+        for it in 0..=255u8 {
+            let id = map.insert(Half(it, 0));
+            assert!(map.contains(&id));
+        }
+        for it in 0..64u8 {
+            map.remove(&content_of(&Half(it, 0)));
+        }
+        assert_eq!((counted.allocations(), map.len()), (1, 192));
+        drop(map);
+        assert!(counted.check().is_ok(), "the map frees what it made");
     }
 }

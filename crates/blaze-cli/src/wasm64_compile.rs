@@ -19,7 +19,7 @@ use blaze_build_script::key::CMode;
 use blaze_build_script::outputs::OutputsRef;
 use blaze_build_script::toolchain::Mode;
 use blaze_emit::{Isa, Os};
-use blaze_export::wasm64::{Wasm64Opts, check_wasm64};
+use blaze_export::wasm64::{Wasm64Opts, check_wasm64, imports_func};
 use blaze_fetch::{FileBytes, PackView};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
@@ -42,13 +42,13 @@ use blaze_mem::{Arena, Frame, Tag};
 use blaze_own::{AVec, Alloc, Bump, Erased, Vec as OwnVec};
 use blaze_proc_macro::module::{Exported, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
-use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with_submodules};
+use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree};
 use blaze_proc_macro::script_unit::{self, Setting};
 use blaze_proc_macro::spawn_route::SpawnSetting;
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
 use blaze_scope::crate_scope::{Kept, Ready, Solved, resolve_kept};
 use blaze_scope::graph::{CrateId, Sysroot};
-use blaze_scope::resolve::{CrateInput, SourceTexts, aligned};
+use blaze_scope::resolve::{CrateInput, Found, SourceTexts, Unread, aligned};
 use blaze_scope::task::{Par, Scratch, Serial, proc_macro_decls_key};
 use blaze_scope::{items_record, names_record};
 use blaze_surface::{Edition, ItemKind, ProcKind};
@@ -127,8 +127,8 @@ fn wasm64_sysroot_dir_name_with_cfgs<'a>(
         }
     }
     let key = h.finish();
-    let hex_buf = hex_bytes_buf(&key.0);
-    let hex = core::str::from_utf8(&hex_buf).unwrap_or("");
+    let hex_buf = blaze_hex::encode_array::<32, 64>(&key.0);
+    let hex = hex_str(&hex_buf);
     bstd::mem::format_in!(alloc, "{tc_id}-{hex}")
 }
 
@@ -569,9 +569,12 @@ pub(crate) fn dep_script_spawn_setting(spawn: Option<&SpawnSetting>) -> SpawnSet
 
 /// Wasm64 proc-macro reactor shim compiled alongside the proc-macro crate (`shim_idx < tc_base`).
 /// Mirrors `crates/blaze-proc-macro/guest/shim.rs` for `wasm64-blaze-wasip1` (`blaze_proc_macro_64`)
-/// and overrides `wasi_rt::rt::env::getenv` (via `export_override_crates = &[shim_crate]` in
-/// `export_shim` / `LazyProgram` and crate-index precedence in `collect_rust_c_exports`) so every
-/// `std::env::var` call tracks individual env reads through `blaze_pm_env_var`.
+/// and names the reactor's environment: `_initialize` hands `wasi_rt` the reader `host_getenv`
+/// (`__blaze_reactor_environment`, library/wasi_rt/src/rt/env.rs), so std's `env::var` ->
+/// `libc::getenv` -> `wasi_rt`'s `getenv` (the one definition the front end binds the
+/// declaration to) -> `host_getenv` is one keyed host read through `blaze_pm_env_var`. The shim
+/// defines no `getenv` of its own: the export binding never sees this crate (it is outside the
+/// link closure of the program's lang crates), so a second definition was never called.
 const WASM64_PROC_MACRO_SHIM: &str = r#"#![allow(unsafe_code)]
 
 use std::{ffi::CStr, mem::ManuallyDrop, panic};
@@ -611,8 +614,13 @@ fn enter_working_directory() -> Result<(), u32> {
         .map_err(|error| error.raw_os_error().map_or(0, |errno| errno as u32 & 0xFF_FFFF))
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+unsafe extern "C" {
+    fn __blaze_reactor_environment(
+        read: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char,
+    );
+}
+
+unsafe extern "C" fn host_getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     if name.is_null() {
         return std::ptr::null_mut();
     }
@@ -716,7 +724,9 @@ fn hook(info: &panic::PanicHookInfo<'_>) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _initialize() {}
+pub extern "C" fn _initialize() {
+    unsafe { __blaze_reactor_environment(host_getenv) };
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn blaze_proc_macro_alloc(len: usize) -> *mut u8 {
@@ -783,17 +793,11 @@ struct CompilePar {
 }
 
 impl CompilePar {
+    /// A frame that cannot be reserved stops the compile, never runs every call unreset.
     fn new() -> Result<Self, SelfCompileError> {
-        let call_frame = Frame::new(Tag::Expand).map_err(|_| {
-            SelfCompileError::Failed("failed to reserve wasm64 call scratch frame".into())
-        })?;
-        let solve_frame = Frame::new(Tag::Nameres).map_err(|_| {
-            SelfCompileError::Failed("failed to reserve wasm64 solve scratch frame".into())
-        })?;
-        Ok(Self {
-            call_frame: RefCell::new(call_frame),
-            solve_frame: RefCell::new(solve_frame),
-        })
+        let call_frame = Frame::new(Tag::Expand).map_err(|why| SelfCompileError::Failed(std::format!("reserving the wasm64 compile's macro scratch frame: {why:?}")))?;
+        let solve_frame = Frame::new(Tag::Nameres).map_err(|why| SelfCompileError::Failed(std::format!("reserving the wasm64 compile's solve scratch frame: {why:?}")))?;
+        Ok(Self { call_frame: RefCell::new(call_frame), solve_frame: RefCell::new(solve_frame) })
     }
 }
 
@@ -802,11 +806,16 @@ impl Par for CompilePar {
         Serial.map(n, f, out);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
-        let mut frame = self.call_frame.borrow_mut();
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
+        // A call made while the scratch is held (a macro call inside one's work): `Kept` tells
+        // the asker the Par did not run it, so it runs in the crate's own allocator, the
+        // answer the trait has for it (blaze-scope fill.rs `Scratch::Kept`); no result moves.
+        let Ok(mut frame) = self.call_frame.try_borrow_mut() else {
+            return Scratch::Kept;
+        };
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         frame.trim(COMPILE_CALL_SCRATCH_KEEP);
         Scratch::Reset
@@ -830,7 +839,10 @@ impl Par for CompilePar {
 
 enum CrateOrigin<'a> {
     Virtual { root: &'a str, text: &'a str },
-    Checkout { pkg_dir: PathBuf, prefix: &'a str },
+    /// A workspace member: read from `pkg_dir` (`workspace` joined with `dir`), and shown to a
+    /// macro called in it as `/workspace/<dir>` (`Files::Member`, the root its `CrateEnv`'s
+    /// `CARGO_MANIFEST_DIR` names).
+    Checkout { pkg_dir: PathBuf, prefix: &'a str, workspace: PathBuf, dir: &'a str },
     Pack { view: PackView<'a>, prefix: &'a str, dir: &'a str },
     Toolchain { view: PackView<'a>, prefix: &'a str },
 }
@@ -842,88 +854,102 @@ struct Wasm64Sources<'a, 'p> {
     proc_keys: AVec<'a, (usize, CrateItemKey)>,
     procs: Option<&'p blaze_proc_macro::hook::ProcMacros<'p>>,
     arena: &'a Arena,
+    /// The first file the table form (`read`, `read_data`) met unread: checked after the
+    /// resolve and after the emit ([`FirstUnread::check`]).
+    unread: FirstUnread<'a>,
+    /// The first macro call refused because its caller's package could not be made
+    /// ([`Wasm64Sources::caller_package`]), its words: checked after the resolve.
+    refused_call: RefCell<Option<std::string::String>>,
+}
+
+/// Why the package a proc macro called in a crate of the wasm64 closure is shown could not be
+/// made ([`Wasm64Sources::caller_package`]): each a refusal of the call, never an emptied
+/// environment.
+#[derive(Debug)]
+enum CallerPackageError {
+    /// The crate has no environment (no crate of the closure, or one made without it).
+    NoEnv { krate: usize },
+    /// A member's dir no sandbox can mount (D96), its `MemberDirError` shown.
+    MemberDir { why: std::string::String },
+    /// The crate's environment, or where its files are served (proc_env.rs `unit_package`).
+    Unit(crate::proc_env::UnitPackageError),
 }
 
 impl<'a> Wasm64Sources<'a, '_> {
-    fn read_bytes_raw(&self, krate: usize, path: &str) -> Option<&'a [u8]> {
-        let origin = self.origins.get(krate)?;
+    /// The bytes of `path` of crate `krate`: `Absent` when its origin has no such file (a path
+    /// outside the crate's prefix, a virtual crate's other file, a pack without the entry),
+    /// `Unknown` when it is there and cannot be read, or `krate` is no crate of the closure.
+    fn found_bytes(&self, krate: usize, path: &str) -> Found<&'a [u8], Unread<'a>> {
+        let Some(origin) = self.origins.get(krate) else {
+            return Found::Unknown(unread_in(self.arena, path, &std::format_args!("crate {krate} is not in the wasm64 closure's {} crates", self.origins.len())));
+        };
         match origin {
-            CrateOrigin::Virtual { root, text } => (path == *root).then_some(text.as_bytes()),
-            CrateOrigin::Checkout { pkg_dir, prefix } => {
-                let rel = path.strip_prefix(*prefix)?;
-                let full = pkg_dir.join(rel);
-                let bytes = std::fs::read(&full).ok()?;
-                Some(self.arena.local().alloc_slice_copy(&bytes))
+            CrateOrigin::Virtual { root, text } => Found::of_table((path == *root).then_some(text.as_bytes())),
+            CrateOrigin::Checkout { pkg_dir, prefix, .. } => {
+                let Some(rel) = path.strip_prefix(*prefix) else { return Found::Absent };
+                found_file(self.arena, &pkg_dir.join(rel))
             }
             CrateOrigin::Pack { view, prefix, dir } => {
-                let rel = path.strip_prefix(*prefix)?;
+                let Some(rel) = path.strip_prefix(*prefix) else { return Found::Absent };
                 let lookup = if dir.is_empty() {
                     rel.to_owned()
                 } else {
                     std::format!("{dir}/{rel}")
                 };
-                let entry = view.find_entry(&lookup)?;
-                let local = self.arena.local();
-                match entry.read_in(&local).ok()? {
-                    FileBytes::Borrowed(bytes) => Some(bytes),
-                    FileBytes::Owned(bytes) => Some(local.alloc_slice_copy(bytes.as_slice())),
-                }
+                found_entry(self.arena, *view, &lookup)
             }
             CrateOrigin::Toolchain { view, prefix } => {
-                let rel = path.strip_prefix(*prefix)?;
-                let entry = view.find_entry(rel)?;
-                let local = self.arena.local();
-                match entry.read_in(&local).ok()? {
-                    FileBytes::Borrowed(bytes) => Some(bytes),
-                    FileBytes::Owned(bytes) => Some(local.alloc_slice_copy(bytes.as_slice())),
-                }
+                let Some(rel) = path.strip_prefix(*prefix) else { return Found::Absent };
+                found_entry(self.arena, *view, rel)
             }
         }
     }
 
-    fn caller_package(&self, krate: usize) -> Arc<blaze_proc_macro::sandbox::Package> {
+    /// The package a proc macro called in crate `krate` is shown: its files and the crate's
+    /// whole environment from its ONE home, the `CrateEnv` `env!` reads (proc_env.rs
+    /// `unit_package`, as `check`'s runner makes it): every variable cargo sets, a name this
+    /// build does not know given as unknown (a read of it refused by name), every other name
+    /// unset. The hand list of nine names this replaced missed the meta family,
+    /// `CARGO_PRIMARY_PACKAGE`, `CARGO_BIN_NAME`, `CARGO_MANIFEST_PATH` and the script's
+    /// `rustc-env` pairs (answered unset), showed a member at `/package` while its
+    /// `CARGO_MANIFEST_DIR` named `/workspace/<dir>`, and gave a crate with no environment an
+    /// empty one (every read unset): each now the package or a typed refusal.
+    fn caller_package(&self, krate: usize) -> Result<Arc<blaze_proc_macro::sandbox::Package>, CallerPackageError> {
+        let Some(Some(env)) = self.envs.get(krate) else {
+            return Err(CallerPackageError::NoEnv { krate });
+        };
         let files = match self.origins.get(krate) {
-            Some(CrateOrigin::Checkout { pkg_dir, .. }) => {
-                blaze_proc_macro::sandbox::Files::Folder(pkg_dir.clone())
-            }
+            Some(CrateOrigin::Checkout { workspace, dir, .. }) => blaze_proc_macro::sandbox::Files::Member {
+                workspace: workspace.clone(),
+                root: blaze_proc_macro::script_sandbox::ScriptRoot::member(dir)
+                    .map_err(|why| CallerPackageError::MemberDir { why: std::format!("{why}") })?,
+            },
+            // A fetched or toolchain package: served at `/package`, its files not listed to
+            // the macro yet (the hole the report names), never a host folder.
             _ => blaze_proc_macro::sandbox::Files::Listed(Arc::from([])),
         };
-        let mut pairs: std::vec::Vec<(std::string::String, std::string::String)> =
-            std::vec::Vec::new();
-        if let Some(Some(env)) = self.envs.get(krate) {
-            for key in [
-                "CARGO_PKG_NAME",
-                "CARGO_PKG_VERSION",
-                "CARGO_PKG_VERSION_MAJOR",
-                "CARGO_PKG_VERSION_MINOR",
-                "CARGO_PKG_VERSION_PATCH",
-                "CARGO_PKG_VERSION_PRE",
-                "CARGO_CRATE_NAME",
-                "CARGO_MANIFEST_DIR",
-                "OUT_DIR",
-            ] {
-                if let Ok(Some(val)) = env.get(key) {
-                    pairs.push((key.to_owned(), val.to_owned()));
-                }
-            }
-        }
-        let env = blaze_proc_macro::package_env::PackageEnv::set_only(pairs)
-            .unwrap_or_else(|_| {
-                blaze_proc_macro::package_env::PackageEnv::set_only(std::vec::Vec::new())
-                    .expect("empty PackageEnv")
-            });
-        Arc::new(blaze_proc_macro::sandbox::Package { files, env })
+        let package = crate::proc_env::unit_package(env, files).map_err(CallerPackageError::Unit)?;
+        Ok(Arc::new(package))
     }
 }
 
 impl<'a> SourceTexts<'a> for Wasm64Sources<'a, '_> {
+    /// The table form, still asked by blaze-scope's include read and lib_features.rs: an
+    /// unread file is `None` here and kept in `unread`, so the compile fails naming it.
     fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
-        let bytes = self.read_bytes_raw(krate, path)?;
-        core::str::from_utf8(bytes).ok()
+        self.unread.table(self.source(krate, path))
+    }
+
+    fn source(&self, krate: usize, path: &str) -> Found<&'a str, Unread<'a>> {
+        found_text(self.arena, path, self.found_bytes(krate, path))
     }
 
     fn read_data(&self, krate: usize, _from: &str, path: &str) -> Option<&'a [u8]> {
-        self.read_bytes_raw(krate, path)
+        self.unread.table(self.found_bytes(krate, path))
+    }
+
+    fn source_data(&self, krate: usize, _from: &str, path: &str) -> Found<&'a [u8], Unread<'a>> {
+        self.found_bytes(krate, path)
     }
 
     fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'a>> {
@@ -947,8 +973,22 @@ impl<'a> SourceTexts<'a> for Wasm64Sources<'a, '_> {
                 why: blaze_expand::HostWhy::Refused,
             });
         };
-        let edition = self.editions.get(krate).copied().unwrap_or(Edition::E2021);
-        let package = self.caller_package(krate);
+        // A crate with no edition is no crate of the closure; a package whose environment is
+        // refused is a bug of its maker: each a refusal of the call, never a guessed edition
+        // or an emptied environment.
+        let Some(&edition) = self.editions.get(krate) else {
+            return Err(blaze_expand::HostError { ask: blaze_expand::HostAsk::ProcMacro, why: blaze_expand::HostWhy::Refused });
+        };
+        let package = match self.caller_package(krate) {
+            Ok(package) => package,
+            Err(why) => {
+                let mut first = self.refused_call.borrow_mut();
+                if first.is_none() {
+                    *first = Some(std::format!("crate {krate}: {why:?}"));
+                }
+                return Err(blaze_expand::HostError { ask: blaze_expand::HostAsk::ProcMacro, why: blaze_expand::HostWhy::Failed });
+            }
+        };
         procs.run(def, &call, edition, &package, alloc)
     }
 }
@@ -961,7 +1001,7 @@ fn toolchain_crate_env<'a>(
     crate_name: &'a str,
     read_folder: &'a str,
     alloc: Alloc<'a>,
-) -> Option<CrateEnv<'a>> {
+) -> Result<CrateEnv<'a>, SelfCompileError> {
     CrateEnv::of(
         EnvFacts {
             crate_name,
@@ -977,7 +1017,7 @@ fn toolchain_crate_env<'a>(
         },
         alloc,
     )
-    .ok()
+    .map_err(|why| SelfCompileError::CrateEnv { krate: crate_name.to_owned(), why: std::format!("{why}") })
 }
 
 struct KeptRecords<'a> {
@@ -988,6 +1028,8 @@ struct KeptRecords<'a> {
     arena: &'a Arena,
     expansions: OwnVec<blaze_own::BTreeMap<LibKey, &'a str, Alloc<'a>>, Alloc<'a>>,
     origins: OwnVec<blaze_own::BTreeMap<LibKey, &'a [u8], Alloc<'a>>, Alloc<'a>>,
+    /// The first file or origins `Load`'s `Option` seam met unread: checked after the emit.
+    unread: FirstUnread<'a>,
 }
 
 impl<'a> Load<'a> for KeptRecords<'a> {
@@ -1008,24 +1050,28 @@ impl<'a> Load<'a> for KeptRecords<'a> {
             return Some(text);
         }
         let pack = self.tc_packs.get(krate).copied().flatten()?;
-        let entry = pack.find_entry(path.as_str())?;
-        let local = self.arena.local();
-        let bytes = match entry.read_in(&local).ok()? {
-            FileBytes::Borrowed(b) => b,
-            FileBytes::Owned(b) => local.alloc_slice_copy(b.as_slice()),
-        };
-        core::str::from_utf8(bytes).ok()
+        let at = path.as_str();
+        self.unread.table(found_text(self.arena, at, found_entry(self.arena, pack, at)))
     }
 
+    /// An expansion's text and origins. Origins kept empty are an expansion that has none
+    /// (its `ExpansionText::origins` was `Err`: no column places the text), served as `None`, so
+    /// a finding in it is filed as unmapped by name; kept bytes that do not split are damage,
+    /// kept in `unread` and the compile fails on them, never served as no origins.
     fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'a>> {
         let text = self.expansions.get(krate)?.get(&call).copied()?;
-        let origins = self.origins.get(krate).and_then(|m| m.get(&call)).copied().map(|bytes| {
-            if bytes.is_empty() {
-                (&[][..], &[][..])
-            } else {
-                blaze_scope::expansion_origins::split(bytes).unwrap_or((&[][..], &[][..]))
-            }
-        });
+        let origins = match self.origins.get(krate).and_then(|m| m.get(&call)).copied() {
+            None => None,
+            Some([]) => None,
+            Some(bytes) => match blaze_scope::expansion_origins::split(bytes) {
+                Ok(parts) => Some(parts),
+                Err(why) => {
+                    let what = std::format!("the origins of expansion {call:?} of crate {krate}");
+                    self.unread.keep(unread_in(self.arena, &what, &std::format_args!("{why:?}")));
+                    None
+                }
+            },
+        };
         Some(LoadedExpansion { text, origins })
     }
 }
@@ -1087,6 +1133,26 @@ pub(crate) enum SelfCompileError {
     /// file): outside the task's key and reads, so callers return `Did::Hole` and never persist it
     /// as a cached `MacroModule` failure.
     StoreError(std::string::String),
+    /// An entry of the `<store>/wasm64-sysroot-v2/` cache is there but cannot be read, decoded
+    /// or published ([`SysrootCacheError`]): outside the task's key, so a hole as `StoreError`.
+    /// An entry that is not there is a miss, never this.
+    SysrootCache(SysrootCacheError),
+    /// A source file of the compiled closure (a checkout file, a fetched or toolchain pack's
+    /// entry) could not be read for a reason other than its absence (blaze-own found.rs
+    /// `Unread`): the compile stops naming it, never reading it as absent (D193 point 5).
+    SourceUnread { module: std::string::String, path: std::string::String, why: std::string::String },
+    /// A digest of a path package's files (the build script's own, or a path dependency's for
+    /// the deps digest) could not be made: the module's key would miss that input (rule 21).
+    FilesDigest { package: std::string::String, dir: std::path::PathBuf, why: std::string::String },
+    /// A module record found for a build script's key could not be read (blaze-proc-macro
+    /// script_unit.rs `ModuleLookupError`, or its `wasm-sha256` file): never compiled again in
+    /// its place.
+    ModuleRecord { package: std::string::String, why: std::string::String },
+    /// A crate's environment could not be made (blaze-scope crate_env.rs `CrateEnv::of`).
+    CrateEnv { krate: std::string::String, why: std::string::String },
+    /// A dependency build script's stored outputs record does not open (blaze-build-script
+    /// outputs.rs `OutputsRef::open`): its `rustc-cfg` atoms are unknown, never taken as none.
+    ScriptOutputs { package: std::string::String, why: std::string::String },
     /// Any non-Tier-2 compilation, resolution, linking, validation, or publication failure.
     Failed(std::string::String),
 }
@@ -1096,8 +1162,170 @@ impl SelfCompileError {
         matches!(self, SelfCompileError::Tier2Unsupported { .. })
     }
 
+    /// Whether the error is of the store or the disk, outside the task's key and reads: the
+    /// caller answers `Did::Hole` and never keeps it as the module's failure.
     pub(crate) fn is_hole(&self) -> bool {
-        matches!(self, SelfCompileError::StoreError(_))
+        matches!(
+            self,
+            SelfCompileError::StoreError(_)
+                | SelfCompileError::SysrootCache(_)
+                | SelfCompileError::SourceUnread { .. }
+                | SelfCompileError::FilesDigest { .. }
+                | SelfCompileError::ModuleRecord { .. }
+                | SelfCompileError::ScriptOutputs { .. }
+        )
+    }
+}
+
+/// Why an entry of the `<store>/wasm64-sysroot-v2/<dir>/<crate key>/` cache could not be used
+/// or kept: the path and the cause (rule 19). A missing entry folder is a miss and none of these.
+#[derive(Debug)]
+pub(crate) struct SysrootCacheError {
+    pub(crate) path: PathBuf,
+    pub(crate) why: SysrootCacheWhy,
+}
+
+#[derive(Debug)]
+pub(crate) enum SysrootCacheWhy {
+    /// The entry's folder or one of its files could not be read (a file missing from an entry
+    /// that is there is `NotFound` here: entries are published whole, by one rename).
+    Read(std::io::Error),
+    /// The entry's `expansions.bin` is not the table [`encode_expansions_table`] writes.
+    Expansions(ExpansionsRefused),
+    /// The resolve solved a sysroot crate but kept no `what` record for it (`Kept::made`,
+    /// `names` or `items` was not called): nothing whole to publish.
+    Incomplete { what: &'static str },
+    /// The entry could not be written (`what`: the folder or file) or published by its rename.
+    Write { what: &'static str, error: std::io::Error },
+}
+
+impl core::fmt::Display for SysrootCacheError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let path = self.path.display();
+        match &self.why {
+            SysrootCacheWhy::Read(error) => write!(f, "the wasm64 sysroot cache entry `{path}` could not be read: {error} (wasm64_compile.rs `Wasm64SysrootKept::open`; `blaze clean` removes it)"),
+            SysrootCacheWhy::Expansions(why) => write!(f, "the wasm64 sysroot cache entry `{path}`: {why} (`blaze clean` removes it)"),
+            SysrootCacheWhy::Incomplete { what } => write!(f, "the wasm64 sysroot crate for `{path}` was solved with no {what} record kept (wasm64_compile.rs `Wasm64SysrootKept`)"),
+            SysrootCacheWhy::Write { what, error } => write!(f, "the wasm64 sysroot cache entry `{path}`: writing {what}: {error} (wasm64_compile.rs `publish_sysroot_crate`)"),
+        }
+    }
+}
+
+/// Why an `expansions.bin` table does not decode ([`decode_expansions_table`]): the byte it
+/// stops at and what it needed there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpansionsRefused {
+    /// Shorter than its 4-byte count.
+    NoCount { len: usize },
+    /// The entry header at `at` (32-byte call key, two u32 lengths) runs past the end.
+    ShortHeader { at: usize },
+    /// The entry payload at `at` of `need` bytes runs past the end.
+    ShortPayload { at: usize, need: usize },
+    /// The entry text at `at` is not UTF-8.
+    Utf8 { at: usize },
+    /// Bytes after the last of the count's entries.
+    Trailing { at: usize },
+}
+
+impl core::fmt::Display for ExpansionsRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ExpansionsRefused::NoCount { len } => write!(f, "its expansions table is {len} bytes, shorter than its count"),
+            ExpansionsRefused::ShortHeader { at } => write!(f, "its expansions table's entry header at byte {at} runs past the end"),
+            ExpansionsRefused::ShortPayload { at, need } => write!(f, "its expansions table's entry at byte {at} needs {need} bytes past the end"),
+            ExpansionsRefused::Utf8 { at } => write!(f, "its expansions table's text at byte {at} is not UTF-8"),
+            ExpansionsRefused::Trailing { at } => write!(f, "its expansions table has bytes after its last entry, from byte {at}"),
+        }
+    }
+}
+
+/// The first read a table-form seam (`SourceTexts::read`, `Load::file`) could only answer
+/// `None` for although it had no answer (`Found::Unknown`): kept, and the compile stops on it
+/// once the asker returns ([`FirstUnread::check`]), so an unread file never passes as an
+/// absent one (D193 point 5, rule 3). The `source` form answers `Unknown` itself.
+struct FirstUnread<'a> {
+    first: RefCell<Option<Unread<'a>>>,
+}
+
+impl<'a> FirstUnread<'a> {
+    fn new() -> Self {
+        Self { first: RefCell::new(None) }
+    }
+
+    /// `found` as the table seam takes it: `Some` for `Known`, `None` for `Absent`, and for
+    /// `Unknown` `None` with the cause kept (the first only).
+    fn table<T>(&self, found: Found<T, Unread<'a>>) -> Option<T> {
+        match found {
+            Found::Known(value) => Some(value),
+            Found::Absent => None,
+            Found::Unknown(unread) => {
+                self.keep(unread);
+                None
+            }
+        }
+    }
+
+    /// Keeps `unread` unless an earlier one is kept.
+    fn keep(&self, unread: Unread<'a>) {
+        let mut first = self.first.borrow_mut();
+        if first.is_none() {
+            *first = Some(unread);
+        }
+    }
+
+    /// The error of the first unread file, if a table seam met one.
+    fn check(&self, module: &str) -> Result<(), SelfCompileError> {
+        match *self.first.borrow() {
+            Some(unread) => Err(SelfCompileError::SourceUnread {
+                module: module.to_owned(),
+                path: unread.path.to_owned(),
+                why: std::format!("{}", unread.why),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A [`Found::Unknown`]'s cause for `path`, its words held in `arena` (an `Unread` borrows).
+fn unread_in<'a>(arena: &'a Arena, path: &str, why: &dyn core::fmt::Display) -> Unread<'a> {
+    let local = arena.local();
+    let path: &'a str = local.alloc_str(path);
+    let words: &'a str = local.alloc_str(&std::format!("{why}"));
+    let why: &'a &'a str = local.alloc(words);
+    Unread { path, why }
+}
+
+/// A file read from disk as a lookup: `Absent` only when it is not there (not found, or a
+/// folder where a file was asked), `Unknown` with the OS's error otherwise.
+fn found_file<'a>(arena: &'a Arena, full: &Path) -> Found<&'a [u8], Unread<'a>> {
+    match std::fs::read(full) {
+        Ok(bytes) => Found::Known(arena.local().alloc_slice_copy(&bytes)),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory | std::io::ErrorKind::NotADirectory) => Found::Absent,
+        Err(error) => Found::Unknown(unread_in(arena, &full.display().to_string(), &error)),
+    }
+}
+
+/// A pack's entry `path` as a lookup: `Absent` when the pack has none, `Unknown` when its
+/// bytes do not decode.
+fn found_entry<'a>(arena: &'a Arena, view: PackView<'a>, path: &str) -> Found<&'a [u8], Unread<'a>> {
+    let Some(entry) = view.find_entry(path) else { return Found::Absent };
+    let local = arena.local();
+    match entry.read_in(&local) {
+        Ok(FileBytes::Borrowed(bytes)) => Found::Known(bytes),
+        Ok(FileBytes::Owned(bytes)) => Found::Known(local.alloc_slice_copy(bytes.as_slice())),
+        Err(refused) => Found::Unknown(unread_in(arena, path, &blaze_text::Shown(&refused))),
+    }
+}
+
+/// Bytes as text as a lookup: text that is not UTF-8 is there, and is `Unknown` as no text.
+fn found_text<'a>(arena: &'a Arena, path: &str, found: Found<&'a [u8], Unread<'a>>) -> Found<&'a str, Unread<'a>> {
+    match found {
+        Found::Known(bytes) => match core::str::from_utf8(bytes) {
+            Ok(text) => Found::Known(text),
+            Err(error) => Found::Unknown(unread_in(arena, path, &error)),
+        },
+        Found::Absent => Found::Absent,
+        Found::Unknown(unread) => Found::Unknown(unread),
     }
 }
 
@@ -1118,6 +1346,12 @@ impl core::fmt::Display for SelfCompileError {
                 }
             }
             SelfCompileError::StoreError(msg) | SelfCompileError::Failed(msg) => f.write_str(msg),
+            SelfCompileError::SysrootCache(error) => write!(f, "{error}"),
+            SelfCompileError::SourceUnread { module, path, why } => write!(f, "compiling `{module}` to wasm64: `{path}` could not be read ({why}): neither its bytes nor its absence is known"),
+            SelfCompileError::FilesDigest { package, dir, why } => write!(f, "the files digest of path package `{package}` at `{}`: {why} (its module's key needs it, rule 21)", dir.display()),
+            SelfCompileError::ModuleRecord { package, why } => write!(f, "the stored wasm64 build-script module of `{package}`: {why}"),
+            SelfCompileError::CrateEnv { krate, why } => write!(f, "the environment of crate `{krate}` for its wasm64 compile: {why}"),
+            SelfCompileError::ScriptOutputs { package, why } => write!(f, "the stored build-script outputs of `{package}` do not open: {why}"),
         }
     }
 }
@@ -1236,25 +1470,66 @@ pub(crate) fn compile_build_script(
     )
 }
 
+/// The files digest of path package `pkg_id`: `None` when it is no member or path package of
+/// the checkout (its key row is then its lock pin), an error when its files cannot be listed or
+/// read (the digest would miss them, rule 21).
 fn path_pkg_files_digest(
     checkout: &blaze_proc_macro::script_sandbox::RealRoot,
     members: &[(LockId, &str, blaze_world::PathKind)],
     pkg_id: LockId,
-) -> Option<std::string::String> {
-    let (_, dir, _) = members.iter().find(|(id, _, _)| *id == pkg_id)?;
+) -> Result<Option<std::string::String>, SelfCompileError> {
+    let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == pkg_id) else { return Ok(None) };
     let pkg_dir = if dir.is_empty() {
         checkout.path().to_path_buf()
     } else {
         checkout.path().join(dir)
     };
-    let scratch = Frame::new(Tag::Other).ok()?;
-    let hex = blaze_proc_macro::module::package_files_digest_in(&pkg_dir, &scratch).ok()?;
-    Some(std::string::String::from(hex.as_str()))
+    // Streamed into a scratch frame (#2853): the digest is copied out, the frame dropped.
+    let scratch = Frame::new(Tag::Other).map_err(|why| SelfCompileError::FilesDigest {
+        package: std::format!("{pkg_id:?}"),
+        dir: pkg_dir.clone(),
+        why: std::format!("reserving the digest's scratch frame: {why:?}"),
+    })?;
+    match blaze_proc_macro::module::package_files_digest_in(&pkg_dir, &scratch) {
+        Ok(hex) => Ok(Some(std::string::String::from(hex.as_str()))),
+        Err(why) => Err(SelfCompileError::FilesDigest { package: std::format!("{pkg_id:?}"), dir: pkg_dir, why: std::format!("{why}") }),
+    }
 }
 
-/// Computes the build-script files digest (`Cargo.toml` + `build.rs` root) when `pkg_id` is a
-/// workspace/path member, propagating any I/O error instead of silently downgrading to `None`
-/// (which would change the module lookup class to a source-unqualified registry/git key, Rule 3).
+/// `script_unit::script_deps_digest` of `script` with each path dependency's files digest
+/// ([`path_pkg_files_digest`]): one that cannot be made stops it, never keyed as unpinned.
+fn deps_digest_of(
+    graph: &UnitGraph<'_>,
+    wasm_graph: Option<&UnitGraph<'_>>,
+    lock: &Lock<'_>,
+    script: UnitId,
+    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
+    members: &[(LockId, &str, blaze_world::PathKind)],
+) -> Result<Option<std::string::String>, SelfCompileError> {
+    let mut failed: Option<SelfCompileError> = None;
+    let digest = script_unit::script_deps_digest(graph, wasm_graph, lock, script, |dep_pkg| match path_pkg_files_digest(checkout, members, dep_pkg) {
+        Ok(digest) => digest,
+        Err(why) => {
+            // The first failure is the one named; the digest made past it is dropped below.
+            if failed.is_none() {
+                failed = Some(why);
+            }
+            None
+        }
+    });
+    if let Some(why) = failed {
+        return Err(why);
+    }
+    digest.map_err(|e| {
+        let name = graph.units.get(script.index()).map_or("<unknown>", |u| u.name.as_str());
+        SelfCompileError::Failed(std::format!("build-script deps digest of {name}: {e}"))
+    })
+}
+
+/// The build-script files digest (`Cargo.toml` + `build.rs` root) of `pkg_id` when it is a
+/// workspace/path member (`None` for a registry/git package, keyed by its lock pin); a member
+/// whose files cannot be read is the typed [`SelfCompileError::FilesDigest`], never `None`
+/// (which would change the module lookup class to a source-unqualified key, rules 3 and 21).
 fn member_script_files_digest<'a>(
     checkout: &blaze_proc_macro::script_sandbox::RealRoot,
     members: &[(LockId, &str, blaze_world::PathKind)],
@@ -1271,17 +1546,18 @@ fn member_script_files_digest<'a>(
     } else {
         checkout.path().join(dir)
     };
-    let hex = script_unit::script_files_digest(&pkg_dir, unit_root).map_err(|e| {
-        let mut msg = blaze_own::String::new_in(alloc);
-        let _ = write!(msg, "reading build script files of {unit_name}: {e}");
-        SelfCompileError::Failed(msg.as_str().into())
+    let hex = script_unit::script_files_digest(&pkg_dir, unit_root).map_err(|e| SelfCompileError::FilesDigest {
+        package: unit_name.to_owned(),
+        dir: pkg_dir.clone(),
+        why: std::format!("reading build script files of {unit_name}: {e}"),
     })?;
     Ok(Some(blaze_own::String::from_str_in(hex.as_str(), alloc)))
 }
 
-/// Looks up an already-compiled build-script module in `store`, propagating both store-lookup
-/// errors and `wasm-sha256` read errors cleanly so compilation runs ONLY on an explicit
-/// `Ok(None)` cache miss (Rule 3).
+/// The already-compiled build-script module in `store`: no record is a miss (`Ok(None)`); a
+/// store that cannot be looked in, or a record without its digest (records are published whole,
+/// by one rename), is the typed [`SelfCompileError::ModuleRecord`] naming it, never compiled
+/// again in its place (rule 3).
 fn lookup_cached_build_script_module<'a>(
     store: &Path,
     name: &str,
@@ -1291,30 +1567,17 @@ fn lookup_cached_build_script_module<'a>(
     deps_digest: Option<&str>,
     alloc: Alloc<'a>,
 ) -> Result<Option<blaze_own::String<Alloc<'a>>>, SelfCompileError> {
-    match script_unit::module_of_files_and_deps(store, name, version, feats, files_digest, deps_digest) {
-        Ok(Some(record_dir)) => {
-            let digest = std::fs::read_to_string(record_dir.join("wasm-sha256")).map_err(|e| {
-                let mut msg = blaze_own::String::new_in(alloc);
-                let _ = write!(
-                    msg,
-                    "reading wasm-sha256 for cached build-script module {name} {version} in {}: {e}",
-                    record_dir.display()
-                );
-                SelfCompileError::Failed(msg.as_str().into())
-            })?;
-            Ok(Some(blaze_own::String::from_str_in(digest.trim(), alloc)))
-        }
-        Ok(None) => Ok(None),
-        Err(e) => {
-            let mut msg = blaze_own::String::new_in(alloc);
-            let _ = write!(
-                msg,
-                "looking up cached build-script module {name} {version} in {}: {e}",
-                store.display()
-            );
-            Err(SelfCompileError::Failed(msg.as_str().into()))
-        }
-    }
+    let found = script_unit::module_of_files_and_deps(store, name, version, feats, files_digest, deps_digest).map_err(|why| SelfCompileError::ModuleRecord {
+        package: name.to_owned(),
+        why: std::format!("looking up cached build-script module {name} {version} in {}: {why}", store.display()),
+    })?;
+    let Some(record_dir) = found else { return Ok(None) };
+    let digest_path = record_dir.join("wasm-sha256");
+    let digest = std::fs::read_to_string(&digest_path).map_err(|why| SelfCompileError::ModuleRecord {
+        package: name.to_owned(),
+        why: std::format!("reading wasm-sha256 at `{}`: {why}", digest_path.display()),
+    })?;
+    Ok(Some(blaze_own::String::from_str_in(digest.trim(), alloc)))
 }
 
 /// Recursively compiles `script_id` (and any build-script dependencies of its build-dependencies)
@@ -1343,20 +1606,7 @@ fn ensure_build_script_unit(
     let unit = &graph.units[script_id.index()];
     let mut feats: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
     feats.sort_unstable();
-    let files_digest = members
-        .iter()
-        .find(|(id, _, _)| *id == unit.package)
-        .map(|(_, dir, _)| {
-            let pkg_dir = if dir.is_empty() {
-                checkout.path().to_path_buf()
-            } else {
-                checkout.path().join(dir)
-            };
-            script_unit::script_files_digest(&pkg_dir, unit.root.as_str()).map_err(|e| {
-                SelfCompileError::Failed(std::format!("reading build script files of {}: {e}", unit.name.as_str()))
-            })
-        })
-        .transpose()?;
+    let files_digest = member_script_files_digest(checkout, members, unit.package, unit.root.as_str(), unit.name.as_str(), heap.alloc())?;
     // Ensure we always classify and compile against the exact `wasm64-blaze-wasip1` graph:
     // if the caller did not supply a precomputed `wasm_graph`, resolve it once up front so both
     // `unit_has_dep_build_scripts` and `compile_unit_to_wasm64` see the exact same WASI closure.
@@ -1386,14 +1636,7 @@ fn ensure_build_script_unit(
     };
     let effective_wasm_graph = wasm_graph.or(resolved_wasm.as_ref());
 
-    let deps_digest = script_unit::script_deps_digest(graph, effective_wasm_graph, lock, script_id, |dep_pkg| {
-        path_pkg_files_digest(checkout, members, dep_pkg)
-    })
-    .map_err(|e| {
-        let mut msg = blaze_own::String::new_in(heap.alloc());
-        let _ = write!(msg, "build-script deps digest of {}: {e}", unit.name.as_str());
-        SelfCompileError::Failed(msg.as_str().into())
-    })?;
+    let deps_digest = deps_digest_of(graph, effective_wasm_graph, lock, script_id, checkout, members)?;
     let (deps_digest, frozen_probes) = if let Some(shared) = dep_probes.shared {
         let has_dep_scripts = unit_has_dep_build_scripts(graph, effective_wasm_graph, script_id, false, shared.shared()).map_err(|e| {
             let mut msg = blaze_own::String::new_in(heap.alloc());
@@ -1432,8 +1675,9 @@ fn ensure_build_script_unit(
         return Err(SelfCompileError::Failed(msg.as_str().into()));
     }
 
-    // Fast path: already compiled and cached on disk. Propagate store/digest errors cleanly and
-    // self-compile ONLY on an explicit `Ok(None)` miss (Rule 3).
+    // Fast path: already compiled and cached on disk. No record is a miss; a store that cannot
+    // be looked in, or a record without its digest, is an error naming it, never compiled again
+    // in its place ([`lookup_cached_build_script_module`]).
     if let Some(digest) = lookup_cached_build_script_module(
         store,
         unit.name.as_str(),
@@ -1476,7 +1720,7 @@ fn ensure_build_script_unit(
         feats.join(","),
     );
     if let Some(hex) = &files_digest {
-        let _ = writeln!(identity, "files {hex}");
+        let _ = writeln!(identity, "files {}", hex.as_str());
     }
     if let Some(hex) = &deps_digest {
         let _ = writeln!(identity, "deps {hex}");
@@ -1540,9 +1784,29 @@ fn ensure_proc_macro_unit(
         Ok(Some(digest))
     }, heap.alloc())
     .map_err(|e| std::format!("identifying proc-macro dep {} {}: {e}", unit.name.as_str(), unit.version.as_str()))?
-    .map_err(|e| std::format!("proc-macro dep {} {} not identified: {e}", unit.name.as_str(), unit.version.as_str()))?
-    .with_wasm_features(lock, graph, unit.package, |dep_id| path_pkg_files_digest(checkout, members, dep_id), heap.alloc())
-    .map_err(|e| {
+    .map_err(|e| std::format!("proc-macro dep {} {} not identified: {e}", unit.name.as_str(), unit.version.as_str()))?;
+    // A path dependency whose files digest cannot be made stops the identity (the first named),
+    // never keyed as unpinned (rule 21).
+    let mut digest_failed: Option<SelfCompileError> = None;
+    let identity = identity.with_wasm_features(
+        lock,
+        graph,
+        unit.package,
+        |dep_id| match path_pkg_files_digest(checkout, members, dep_id) {
+            Ok(digest) => digest,
+            Err(why) => {
+                if digest_failed.is_none() {
+                    digest_failed = Some(why);
+                }
+                None
+            }
+        },
+        heap.alloc(),
+    );
+    if let Some(why) = digest_failed {
+        return Err(why);
+    }
+    let identity = identity.map_err(|e| {
         let mut msg = blaze_own::String::new_in(heap.alloc());
         let _ = write!(msg, "proc-macro dep {} {} wasm64 features not identified: {e}", unit.name.as_str(), unit.version.as_str());
         SelfCompileError::Failed(msg.as_str().into())
@@ -1793,19 +2057,23 @@ struct TcUnit<'a> {
 struct TcPackTexts<'a, 'u> {
     units: &'u [TcUnit<'a>],
     arena: &'a Arena,
+    /// The first entry the table form met unread: checked after the scan.
+    unread: FirstUnread<'a>,
 }
 
 impl<'a> SourceTexts<'a> for TcPackTexts<'a, '_> {
+    /// The table form lib_features.rs asks: an entry that does not decode is `None` here and
+    /// kept in `unread`, so the scan fails naming it.
     fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
-        let u = self.units.get(krate)?;
-        let rel = path.strip_prefix(u.prefix)?;
-        let entry = u.pack.find_entry(rel)?;
-        let local = self.arena.local();
-        let bytes: &'a [u8] = match entry.read_in(&local).ok()? {
-            FileBytes::Borrowed(bytes) => bytes,
-            FileBytes::Owned(bytes) => local.alloc_slice_copy(bytes.as_slice()),
+        self.unread.table(self.source(krate, path))
+    }
+
+    fn source(&self, krate: usize, path: &str) -> Found<&'a str, Unread<'a>> {
+        let Some(u) = self.units.get(krate) else {
+            return Found::Unknown(unread_in(self.arena, path, &std::format_args!("toolchain unit {krate} is not among the {} scanned", self.units.len())));
         };
-        core::str::from_utf8(bytes).ok()
+        let Some(rel) = path.strip_prefix(u.prefix) else { return Found::Absent };
+        found_text(self.arena, path, found_entry(self.arena, u.pack, rel))
     }
 }
 
@@ -1824,7 +2092,21 @@ fn scan_wasm64_feature_rows<'a>(
     use blaze_build_script::probe_ask::{Needs, feature_rows};
     use blaze_scope::lib_features::{LibFeatures, LibFeaturesOpts};
 
-    let texts = TcPackTexts { units: tc_units, arena };
+    let texts = TcPackTexts { units: tc_units, arena, unread: FirstUnread::new() };
+    // The scan's refusal, or an entry the table form met unread (named first: the scan's own
+    // error may be that read's `None`).
+    let refused = |why: &dyn core::fmt::Display, krate: &str| -> blaze_own::AString<'a> {
+        let mut msg = blaze_own::String::new_in(alloc);
+        match *texts.unread.first.borrow() {
+            Some(unread) => {
+                let _ = write!(msg, "scan library features of `{krate}` for {triple}: {unread}");
+            }
+            None => {
+                let _ = write!(msg, "scan library features of `{krate}` for {triple}: {why}");
+            }
+        }
+        msg
+    };
     let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
     let mut seen: AVec<'a, bool> = OwnVec::new_in(alloc);
     seen.resize(tc_units.len(), false);
@@ -1863,9 +2145,11 @@ fn scan_wasm64_feature_rows<'a>(
             let Some(unit) = tc_units.get(at) else {
                 continue;
             };
-            let staged = texts
-                .read(at, unit.root)
-                .is_some_and(|text| text.contains("staged_api"));
+            let staged = match texts.source(at, unit.root) {
+                Found::Known(text) => text.contains("staged_api"),
+                Found::Absent => false,
+                Found::Unknown(unread) => return Err(refused(&unread, unit.name)),
+            };
             if !staged {
                 continue;
             }
@@ -1877,9 +2161,10 @@ fn scan_wasm64_feature_rows<'a>(
             }
             let cfg = blaze_scope::task::Cfg::from_atoms(atoms.as_slice(), alloc);
             if let Err(why) = features.scan(&texts, at, unit.root, &cfg) {
-                let mut msg = blaze_own::String::new_in(alloc);
-                let _ = write!(msg, "scan library features of `{}` for {triple}: {why}", unit.name);
-                return Err(msg);
+                return Err(refused(&why, unit.name));
+            }
+            if let Some(unread) = *texts.unread.first.borrow() {
+                return Err(refused(&unread, unit.name));
             }
         }
         let listed = features.listed(alloc);
@@ -1939,35 +2224,16 @@ fn run_dep_build_script(
             .files(unit.package)
             .map_err(|e| std::format!("fetched files for {}: {e}", unit.name.as_str()))?;
         let git = match &lock.packages[unit.package.index()].source {
-            LockSource::Git { commit, .. } => {
-                blaze_build_script::git::Oid::parse_hex(commit.as_bytes())
-            }
+            // A git package is never taken for a registry crate (rule 3): a commit that is not
+            // 40 hex digits is refused by name, as scripts.rs `files_of` refuses it.
+            LockSource::Git { commit, .. } => Some(blaze_build_script::git::Oid::parse_hex(commit.as_bytes()).ok_or_else(|| {
+                std::format!("{}: the lock's commit `{commit}` is not 40 hex digits", unit.name.as_str())
+            })?),
             _ => None,
         };
-        let mut decoded: OwnVec<(&str, FileBytes<'_, &Frame>), &Frame> =
-            OwnVec::with_capacity_in(view.len(), &frame);
-        let mut submodules: OwnVec<(&str, [u8; 20]), &Frame> = OwnVec::new_in(&frame);
-        for entry in view.entries() {
-            if entry.mode == blaze_fetch::Mode::Submodule {
-                if let Some(commit) = entry.submodule_commit() {
-                    submodules.push((entry.path, commit));
-                }
-                continue;
-            }
-            let bytes = entry
-                .read_in(&frame)
-                .map_err(|e| std::format!("decode {} in {}: {}", entry.path, unit.name.as_str(), blaze_text::Shown(&e)))?;
-            decoded.push((entry.path, bytes));
-        }
-        (
-            mem_tree_with_submodules(
-                decoded.iter().map(|(p, b)| (*p, b.as_slice())),
-                submodules.iter().copied(),
-                dir.as_str(),
-                git,
-            ),
-            ScriptRoot::package(),
-        )
+        // The one mount plan of a fetched package (D230, script_sandbox.rs `fetched_tree`).
+        fetched_tree(&view, dir.as_str(), git, &[], &frame)
+            .map_err(|e| std::format!("the fetched tree of {}: {e}", unit.name.as_str()))?
     };
 
     let rt = ScriptRuntime::new(store).map_err(|e| std::format!("ScriptRuntime init: {e}"))?;
@@ -1984,12 +2250,7 @@ fn run_dep_build_script(
         unit.name.as_str(),
         alloc,
     )?;
-    let deps_digest = script_unit::script_deps_digest(graph, Some(graph), lock, bs_id, |dep_pkg| {
-        path_pkg_files_digest(checkout, members, dep_pkg)
-    })
-    .map_err(|e| {
-        SelfCompileError::Failed(bstd::mem::format_in!(&frame, "dep build-script deps digest of {}: {e}", unit.name.as_str()).as_str().into())
-    })?;
+    let deps_digest = deps_digest_of(graph, Some(graph), lock, bs_id, checkout, members)?;
     let deps_digest = if let Some(shared) = dep_probes.shared {
         let has_dep_scripts = unit_has_dep_build_scripts(graph, Some(graph), bs_id, false, shared.shared()).map_err(|e| {
             SelfCompileError::Failed(
@@ -2185,8 +2446,14 @@ fn checkout_package_from_member<'a>(
 }
 
 /// Locates the matching `BuildScript` or `ProcMacro` unit in `wasm_graph` corresponding to
-/// `root_unit` in `host_graph`, preserving distinct `HostFeatureSide` namespaces and exact
-/// feature sets.
+/// `root_unit` in `host_graph`, preserving distinct `HostFeatureSide` namespaces and requiring
+/// every host-resolved feature to be present in `wasm_graph`.
+///
+/// Target-gated WASI dependencies (e.g., `rustix` enabling `libc?/extra_traits` on
+/// `wasm64-blaze-wasip1` when `libc` is inactive on Linux) can unify strictly more features onto
+/// the same `(package, kind, HostFeatureSide)` unit in `wasm_graph`. Prefers a unique exact
+/// feature match, else accepts a unique feature superset on the exact same `HostFeatureSide`, and
+/// fails closed when missing or ambiguous.
 fn locate_root_in_wasm_graph(
     host_graph: &UnitGraph<'_>,
     wasm_graph: &UnitGraph<'_>,
@@ -2212,17 +2479,59 @@ fn locate_root_in_wasm_graph(
         want_root_feats.push(f.as_str());
     }
     want_root_feats.sort_unstable();
-    let root_idx = wasm_graph.units.iter().enumerate().position(|(i, u)| {
-        u32::try_from(i).is_ok_and(|uid| {
-            u.package == root.package
-                && u.kind == want_kind
-                && wasm_graph.host_unit_side(UnitId(uid)) == want_side
-                && sorted_features_match(u, want_root_feats.as_slice())
-        })
-    });
+    want_root_feats.dedup();
+    let mut exact_idx: Option<usize> = None;
+    let mut exact_count: usize = 0;
+    let mut superset_idx: Option<usize> = None;
+    let mut superset_count: usize = 0;
+    for (i, u) in wasm_graph.units.iter().enumerate() {
+        let Ok(uid) = u32::try_from(i) else { continue };
+        if u.package != root.package
+            || u.kind != want_kind
+            || wasm_graph.host_unit_side(UnitId(uid)) != want_side
+        {
+            continue;
+        }
+        match blaze_proc_macro::module::classify_unit_features(u, want_root_feats.as_slice(), alloc) {
+            blaze_proc_macro::module::FeatureMatch::Missing => {}
+            blaze_proc_macro::module::FeatureMatch::Exact => {
+                exact_idx.get_or_insert(i);
+                exact_count += 1;
+            }
+            blaze_proc_macro::module::FeatureMatch::Superset => {
+                superset_idx.get_or_insert(i);
+                superset_count += 1;
+            }
+        }
+    }
+    let root_idx = if exact_count == 1 {
+        exact_idx
+    } else if exact_count > 1 {
+        return Err(fail(format_args!(
+            "wasm64 resolution for {} {} produced {exact_count} ambiguous {:?} units matching side {:?} and features {:?}",
+            root.name.as_str(),
+            root.version.as_str(),
+            want_kind,
+            want_side,
+            want_root_feats.as_slice()
+        )));
+    } else if superset_count == 1 {
+        superset_idx
+    } else if superset_count > 1 {
+        return Err(fail(format_args!(
+            "wasm64 resolution for {} {} produced {superset_count} ambiguous {:?} units matching side {:?} and containing features {:?}",
+            root.name.as_str(),
+            root.version.as_str(),
+            want_kind,
+            want_side,
+            want_root_feats.as_slice()
+        )));
+    } else {
+        None
+    };
     let Some(root_idx) = root_idx else {
         return Err(fail(format_args!(
-            "wasm64 resolution for {} {} produced no exact {:?} unit matching side {:?} and features {:?}",
+            "wasm64 resolution for {} {} produced no {:?} unit matching side {:?} and containing features {:?}",
             root.name.as_str(),
             root.version.as_str(),
             want_kind,
@@ -2538,9 +2847,12 @@ fn compile_unit_to_wasm64(
     });
     let mut pm_hook = match (pm_rt.as_ref(), pm_dir_store.as_ref()) {
         (Some(rt), Some(ds)) => Some(blaze_proc_macro::hook::ProcMacros::new(
-            rt,
-            ds,
-            blaze_proc_macro::host::Limits::STANDARD,
+            blaze_proc_macro::hook::ProcMacrosOpts {
+                runtime: rt,
+                store: ds,
+                limits: blaze_proc_macro::host::Limits::STANDARD,
+                comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+            },
         )),
         _ => None,
     };
@@ -2620,6 +2932,9 @@ fn mark_wasm64_sysroot<'a>(
     keep_tc: &mut [bool],
     alloc: Alloc<'a>,
 ) {
+    // Harmless discards: a u32 id always fits a usize on blaze's 64-bit hosts, and an id past
+    // the toolchain's rows is kept by nobody here and refused by name where a crate depends on
+    // it (`compile_unit_in`: "depends on unkept toolchain unit").
     let mut tc_todo: AVec<'a, usize> = OwnVec::new_in(alloc);
     for id in [sys.core.0, sys.alloc.0, sys.std.0, sys.proc_macro.0] {
         if let Ok(idx) = usize::try_from(id) {
@@ -2819,8 +3134,9 @@ fn compile_unit_in<'a>(
     // Layout of `CrateInput`s:
     // - BuildScript mode: crate 0 = root_unit, crates 1..unit_order.len() = deps, then tc_units.
     // - ProcMacro mode: crate 0 = root_unit (so `BucketIndex` links crate 0 even with `proc_macro=true`!),
-    //   crates 1..unit_order.len() = deps, crate `shim_idx = unit_order.len()` = WASM64_PROC_MACRO_SHIM
-    //   (strictly before `tc_base` so shim's `getenv` overrides `wasi_rt::getenv`), then tc_units.
+    //   crates 1..unit_order.len() = deps, crate `shim_idx = unit_order.len()` = WASM64_PROC_MACRO_SHIM,
+    //   then tc_units. (The shim is outside the lang crates' link closure: it defines no C
+    //   symbol std calls, and names its environment reader to `wasi_rt` at `_initialize`.)
     let unit_base: usize = 0;
     let shim_idx: Option<usize> = (mode == CompileMode::ProcMacro).then_some(unit_order.len());
     let tc_base: usize = unit_order.len() + usize::from(mode == CompileMode::ProcMacro);
@@ -2866,7 +3182,9 @@ fn compile_unit_in<'a>(
                 } else {
                     checkout.path().join(dir)
                 };
-                (CrateOrigin::Checkout { pkg_dir, prefix: pfx }, pfx, seen)
+                let member_dir: &'a str = bump.alloc_str(dir);
+                let origin = CrateOrigin::Checkout { pkg_dir, prefix: pfx, workspace: checkout.path().to_path_buf(), dir: member_dir };
+                (origin, pfx, seen)
             } else {
                 let (view, dir) = store_sources.files(u.package).map_err(|e| {
                     std::format!("fetched sources missing for {} {}: {e}", u.name.as_str(), u.version.as_str())
@@ -2883,9 +3201,10 @@ fn compile_unit_in<'a>(
         }
         let feats_slice: &[&str] = feats.into_bump_slice();
 
-        let script_ref: Option<OutputsRef<'_>> = dep_script_bytes.get(&uid).and_then(|bytes| {
-            OutputsRef::open(bytes).ok()
-        });
+        let script_ref: Option<OutputsRef<'_>> = match dep_script_bytes.get(&uid) {
+            Some(bytes) => Some(OutputsRef::open(bytes).map_err(|why| SelfCompileError::ScriptOutputs { package: u.name.as_str().to_owned(), why: std::format!("{why:?}") })?),
+            None => None,
+        };
 
         let mut cfg: OwnVec<(&str, Option<&str>), Bump<'_>> =
             OwnVec::with_capacity_in(base_cfg.len() + feats_slice.len() + 8, bump);
@@ -2962,7 +3281,8 @@ fn compile_unit_in<'a>(
             },
             alloc,
         )
-        .ok();
+        .map_err(|why| SelfCompileError::CrateEnv { krate: u.crate_name.as_str().to_owned(), why: std::format!("{why}") })?;
+        let env = Some(env);
 
         let unit_edition = syntax_edition(u.edition);
         crates.push(CrateInput {
@@ -2985,8 +3305,8 @@ fn compile_unit_in<'a>(
         }
     }
 
-    // Synthesized wasm64 proc-macro reactor shim (strictly before `tc_base` so its `#[no_mangle]`
-    // `getenv` overrides `wasi_rt::getenv` by crate-index precedence).
+    // Synthesized wasm64 proc-macro reactor shim (its `_initialize` names `host_getenv` as
+    // `wasi_rt`'s environment reader: library/wasi_rt/src/rt/env.rs).
     if mode == CompileMode::ProcMacro {
         let shim_root = "/virtual/shim/src/lib.rs";
         let shim_key = CrateItemKey(ContentId::of(
@@ -3014,7 +3334,7 @@ fn compile_unit_in<'a>(
             script: None,
         });
         origins.push(CrateOrigin::Virtual { root: shim_root, text: WASM64_PROC_MACRO_SHIM });
-        envs.push(toolchain_crate_env("blaze_wasm64_pm_shim", "/virtual/shim/", alloc));
+        envs.push(Some(toolchain_crate_env("blaze_wasm64_pm_shim", "/virtual/shim/", alloc)?));
         editions.push(Edition::E2024);
     }
 
@@ -3057,10 +3377,12 @@ fn compile_unit_in<'a>(
             script: None,
         });
         origins.push(CrateOrigin::Toolchain { view: u.pack, prefix: u.prefix });
-        envs.push(toolchain_crate_env(u.name, u.prefix, alloc));
+        envs.push(Some(toolchain_crate_env(u.name, u.prefix, alloc)?));
         editions.push(u.edition);
     }
 
+    // Harmless: a closure of more than u32::MAX crates cannot be held, so the conversion
+    // cannot fail; `None` is only a role the toolchain has no unit for.
     let role_id = |r: Role| {
         tc_units
             .iter()
@@ -3089,6 +3411,8 @@ fn compile_unit_in<'a>(
             proc_keys,
             procs: pm_hook,
             arena,
+            unread: FirstUnread::new(),
+            refused_call: RefCell::new(None),
         },
         frame,
     ));
@@ -3096,20 +3420,31 @@ fn compile_unit_in<'a>(
     let sysroot_dir = store
         .join("wasm64-sysroot-v2")
         .join(wasm64_sysroot_dir_name(tc_id, producers, alloc).as_str());
-    let mut sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump);
+    let mut sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump).map_err(SelfCompileError::SysrootCache)?;
     let sysroot_guard = if sysroot_kept.has_missing() {
+        // A poisoned lock guards nothing (the `()` it holds has no state a panic could have
+        // torn): the single flight goes on.
         let guard = SYSROOT_INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump);
+        sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump).map_err(SelfCompileError::SysrootCache)?;
         if sysroot_kept.has_missing() { Some(guard) } else { None }
     } else {
         None
     };
     let ready = Ready::serial(core::time::Duration::from_secs(120));
-    let (solved, _) = resolve_kept(crates.as_slice(), sysroot, sources, &par, &ready, &sysroot_kept, bump)
-        .map_err(|(at, e)| {
-            let name = crates.get(at).map_or("<unknown>", |c| c.name);
-            classify_scope_resolve_error(name, &e)
-        })?;
+    let resolved = resolve_kept(crates.as_slice(), sysroot, sources, &par, &ready, &sysroot_kept, bump);
+    // A file the table form met unread first: the resolve's own error (an absent file, say)
+    // may be that read's `None`, so the unread file is the cause named.
+    let root_name = graph.units[root_unit.index()].name.as_str();
+    sources.unread.check(root_name)?;
+    // A macro call whose caller's package could not be made: the expansion's own error says
+    // only `Failed`, so this is the cause named.
+    if let Some(why) = sources.refused_call.borrow_mut().take() {
+        return Err(SelfCompileError::Failed(std::format!("`{root_name}`: a proc-macro call's package was refused: {why}")));
+    }
+    let (solved, _) = resolved.map_err(|(at, e)| {
+        let name = crates.get(at).map_or("<unknown>", |c| c.name);
+        classify_scope_resolve_error(name, &e)
+    })?;
     // Release `call_frame` and `solve_frame` before record encoding and wasm64 codegen.
     drop(par);
 
@@ -3151,6 +3486,7 @@ fn compile_unit_in<'a>(
         arena,
         expansions: OwnVec::with_capacity_in(crates.len(), alloc),
         origins: OwnVec::with_capacity_in(crates.len(), alloc),
+        unread: FirstUnread::new(),
     };
     for (krate, entry) in solved.iter().enumerate() {
         let tc_pack = (krate >= tc_base).then(|| tc_units[krate - tc_base].pack);
@@ -3162,7 +3498,7 @@ fn compile_unit_in<'a>(
                     kept.names.push(aligned(&fresh.names, bump));
                     kept.items.push(aligned(&fresh.items, bump));
                 } else {
-                    let nr = names_record::encode(c, alloc)
+                    let nr = names_record::encode(blaze_own::Arena::of(bump), c)
                         .map_err(|e| std::format!("names_record encode for `{}`: {e:?}", c.name))?;
                     kept.names.push(aligned(&nr, bump));
                     let ir = items_record::encode(c, alloc)
@@ -3179,6 +3515,10 @@ fn compile_unit_in<'a>(
                 for (call, e) in c.expansions.iter() {
                     if let Some(m) = e.made.as_ref() {
                         e_map.insert(*call, m.text);
+                        // `Err`: the expansion has no origins (blaze-scope resolve.rs
+                        // `ExpansionText::origins`; its finding says why where it is filed).
+                        // Kept as no bytes, which `KeptRecords::expansion` serves as `None`
+                        // (not served, filed by name), never as an empty column.
                         let bytes: &'a [u8] = match &m.origins {
                             Ok(b) => bump.alloc_slice_copy(b),
                             Err(_) => &[],
@@ -3190,9 +3530,8 @@ fn compile_unit_in<'a>(
                     && let Some(fresh) = fresh_sysroot.get(&krate)
                 {
                     let exp_bytes = encode_expansions_table(&e_map, &o_map);
-                    let key_hex_buf = hex_bytes_buf(&crates[krate].key.0.0);
-                    let key_hex = core::str::from_utf8(&key_hex_buf).unwrap_or("");
-                    let _ = publish_sysroot_crate(&sysroot_dir, key_hex, fresh, &exp_bytes);
+                    let key_hex_buf = blaze_hex::encode_array::<32, 64>(&crates[krate].key.0.0);
+                    publish_sysroot_crate(&sysroot_dir, hex_str(&key_hex_buf), fresh, &exp_bytes).map_err(SelfCompileError::SysrootCache)?;
                 }
                 kept.expansions.push(e_map);
                 kept.origins.push(o_map);
@@ -3210,8 +3549,9 @@ fn compile_unit_in<'a>(
                 kept.files.push(blaze_own::BTreeMap::new_in(alloc));
                 let mut e_map = blaze_own::BTreeMap::new_in(alloc);
                 let mut o_map = blaze_own::BTreeMap::new_in(alloc);
-                decode_expansions_table(cached.expansions, &mut e_map, &mut o_map)
-                    .map_err(SelfCompileError::StoreError)?;
+                decode_expansions_table(cached.expansions, &mut e_map, &mut o_map).map_err(|why| {
+                    SelfCompileError::SysrootCache(SysrootCacheError { path: cached.dir.join("expansions.bin"), why: SysrootCacheWhy::Expansions(why) })
+                })?;
                 kept.expansions.push(e_map);
                 kept.origins.push(o_map);
             }
@@ -3279,6 +3619,11 @@ fn compile_unit_in<'a>(
         heap.alloc(),
     )
     .map_err(|err| {
+        // A file or origins the table seams met unread is the cause named first (the emit's
+        // own error may be that read's `None`).
+        if let Err(unread) = sources.unread.check(module_name).and_then(|()| load.unread.check(module_name)) {
+            return unread;
+        }
         if let Some(Solved::Solved(scope)) = solved.first()
             && !scope.names.notes.is_empty()
         {
@@ -3293,6 +3638,8 @@ fn compile_unit_in<'a>(
         }
         err
     })?;
+    sources.unread.check(module_name)?;
+    load.unread.check(module_name)?;
     Ok(CompiledWasm64 { wasm, macros: exported_macros })
 }
 
@@ -3372,6 +3719,12 @@ fn emit_wasm64_from_records<'n>(
             let (_, init_item) = find_fn("_initialize")?;
             let (_, alloc_item) = find_fn("blaze_proc_macro_alloc")?;
             let (expand_lib, expand_item) = find_fn("blaze_proc_macro_expand")?;
+            // The environment: `_initialize` names the shim's `host_getenv` as `wasi_rt`'s
+            // reader (`__blaze_reactor_environment`), and std's `libc::getenv` is bound by the
+            // front end to `wasi_rt`'s `getenv`, the one strong definition in the link closure
+            // of the lang crates (blaze-ladder front2/export_shim.rs `bound_in`; the shim crate
+            // is outside that closure). A shim `getenv` exported and rooted here (form 11) was
+            // compiled and never called: std's call was already a direct call to `wasi_rt`'s.
             let pm_key = pm_crate_key.ok_or_else(|| std::string::String::from("missing proc-macro crate key"))?;
             let decls_lib_key = proc_macro_decls_key(pm_key);
             let decls_item = checker_of(decls_lib_key);
@@ -3429,6 +3782,21 @@ fn emit_wasm64_from_records<'n>(
     // Verify the emitted wasm64 module before publishing.
     check_wasm64(wasm_out.as_slice())
         .map_err(|e| std::format!("emitted wasm64 failed validation: {e}"))?;
+    // A proc-macro module that never names the host's reader answers no environment read:
+    // `wasi_rt`'s `getenv` stops by name. The import is emitted only when `_initialize`'s
+    // registration of `host_getenv` was linked (a function reached from a root); it does NOT
+    // prove std's `getenv` asks it (form 11's module imported `env_var` through an export
+    // nothing called): the behavioural proof is
+    // `derive_reading_cargo_pkg_name_sees_each_callers_own_name`.
+    if mode == CompileMode::ProcMacro {
+        let reaches_host = imports_func(wasm_out.as_slice(), "blaze_proc_macro_64", "env_var")
+            .map_err(|e| std::format!("emitted wasm64 import section of `{module_name}`: {e}"))?;
+        if !reaches_host {
+            return Err(SelfCompileError::Failed(std::format!(
+                "proc-macro module `{module_name}`: it imports no `blaze_proc_macro_64.env_var`, so `_initialize` names no environment reader (`__blaze_reactor_environment`) and every `std::env::var` would stop"
+            )));
+        }
+    }
 
     Ok(wasm_out.as_slice().to_vec())
 }
@@ -3477,14 +3845,20 @@ fn publish_staged_module(
     }
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage = stage_root.join(std::format!("{key}.{}.{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage);
-    let stage = ensure_module_dir(stage)?;
+    // The stage's name is this process's and this call's own (pid, sequence): nothing else
+    // writes it, so a fresh folder is made and one there already is refused.
+    let stage = match std::fs::create_dir(&stage) {
+        Ok(()) => stage,
+        Err(source) => return Err(PublishModuleError { op: PublishModuleOp::CreateDir(stage), source }),
+    };
     for &(name, bytes) in files {
         std::fs::write(stage.join(name), bytes)
             .map_err(|source| PublishModuleError { op: PublishModuleOp::WriteFile(name), source })?;
     }
     if let Err(source) = std::fs::rename(&stage, &final_dir) {
         let published = final_dir.join("wasm-sha256").is_file();
+        // Harmless discard: the stage is this call's own and named by no record; one left by
+        // a failed removal is garbage no reader opens. The outcome is `published`.
         let _ = std::fs::remove_dir_all(&stage);
         if published {
             return Ok(());
@@ -3559,6 +3933,8 @@ fn publish_proc_macro_module(
 }
 
 struct CachedSysrootCrate<'a> {
+    /// The entry's folder: what an error about its bytes names.
+    dir: PathBuf,
     exports: &'a [u8],
     inner: &'a [u8],
     read: &'a [u8],
@@ -3588,34 +3964,50 @@ struct Wasm64SysrootKept<'a> {
 }
 
 impl<'a> Wasm64SysrootKept<'a> {
-    fn open(sysroot_dir: &Path, tc_base: usize, crates: &[CrateInput<'_>], bump: Bump<'a>) -> Self {
+    /// The cache's entry of each sysroot crate (`krate >= tc_base`): `None` (a miss) when its
+    /// folder is not there; an error naming the path when the folder is there and a file of
+    /// it cannot be read (entries are published whole by one rename, so a file missing from one
+    /// is damage, never a miss), or its folder cannot be looked at. The records' own bytes are
+    /// checked where they are read (`resolve_kept`'s read-list check, `decode_expansions_table`).
+    fn open(sysroot_dir: &Path, tc_base: usize, crates: &[CrateInput<'_>], bump: Bump<'a>) -> Result<Self, SysrootCacheError> {
         let mut loaded = std::vec::Vec::with_capacity(crates.len());
         for (krate, input) in crates.iter().enumerate() {
             if krate < tc_base {
                 loaded.push(None);
                 continue;
             }
-            let key_hex_buf = hex_bytes_buf(&input.key.0.0);
-            let dir = sysroot_dir.join(core::str::from_utf8(&key_hex_buf).unwrap_or(""));
-            let rec = (|| -> Option<CachedSysrootCrate<'a>> {
-                let exports = std::fs::read(dir.join("exports.bin")).ok()?;
-                let inner = std::fs::read(dir.join("inner.bin")).ok()?;
-                let read = std::fs::read(dir.join("read.bin")).ok()?;
-                let names = std::fs::read(dir.join("names.bin")).ok()?;
-                let items = std::fs::read(dir.join("items.bin")).ok()?;
-                let expansions = std::fs::read(dir.join("expansions.bin")).ok()?;
-                Some(CachedSysrootCrate {
-                    exports: aligned(&exports, bump),
-                    inner: aligned(&inner, bump),
-                    read: aligned(&read, bump),
-                    names: aligned(&names, bump),
-                    items: aligned(&items, bump),
-                    expansions: bump.alloc_slice_copy(&expansions),
-                })
-            })();
-            loaded.push(rec);
+            loaded.push(Self::open_entry(sysroot_dir.join(hex_str(&blaze_hex::encode_array::<32, 64>(&input.key.0.0))), bump)?);
         }
-        Self { tc_base, loaded, fresh: std::sync::Mutex::new(HashMap::new()) }
+        Ok(Self { tc_base, loaded, fresh: std::sync::Mutex::new(HashMap::new()) })
+    }
+
+    /// One entry, the folder `dir`: `Ok(None)` (a miss) when it is not there, its six records
+    /// when it is, an error naming the path otherwise (a file of it missing included).
+    fn open_entry(dir: PathBuf, bump: Bump<'a>) -> Result<Option<CachedSysrootCrate<'a>>, SysrootCacheError> {
+        match std::fs::metadata(&dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(SysrootCacheError { path: dir, why: SysrootCacheWhy::Read(error) }),
+        }
+        let read_file = |name: &str| -> Result<std::vec::Vec<u8>, SysrootCacheError> {
+            let path = dir.join(name);
+            std::fs::read(&path).map_err(|error| SysrootCacheError { path, why: SysrootCacheWhy::Read(error) })
+        };
+        let exports = read_file("exports.bin")?;
+        let inner = read_file("inner.bin")?;
+        let read = read_file("read.bin")?;
+        let names = read_file("names.bin")?;
+        let items = read_file("items.bin")?;
+        let expansions = read_file("expansions.bin")?;
+        Ok(Some(CachedSysrootCrate {
+            exports: aligned(&exports, bump),
+            inner: aligned(&inner, bump),
+            read: aligned(&read, bump),
+            names: aligned(&names, bump),
+            items: aligned(&items, bump),
+            expansions: bump.alloc_slice_copy(&expansions),
+            dir,
+        }))
     }
 
     fn has_missing(&self) -> bool {
@@ -3695,16 +4087,10 @@ fn classify_scope_resolve_error(
     }
 }
 
-fn hex_bytes_buf(bytes: &[u8; 32]) -> [u8; 64] {
-    const HEX: [u8; 16] = *b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (b, slot) in bytes.iter().zip(out.chunks_exact_mut(2)) {
-        if let [hi, lo] = slot {
-            *hi = HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
-            *lo = HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0');
-        }
-    }
-    out
+/// The text of `blaze_hex::encode_array`'s digits. Harmless default: every byte is one of
+/// blaze-hex's sixteen ASCII digits, so the UTF-8 check cannot fail and the `""` is never reached.
+fn hex_str(buf: &[u8; 64]) -> &str {
+    core::str::from_utf8(buf).unwrap_or("")
 }
 
 fn encode_expansions_table(
@@ -3729,33 +4115,48 @@ fn decode_expansions_table<'a>(
     bytes: &'a [u8],
     expansions: &mut blaze_own::BTreeMap<LibKey, &'a str, Alloc<'a>>,
     origins: &mut blaze_own::BTreeMap<LibKey, &'a [u8], Alloc<'a>>,
-) -> Result<(), std::string::String> {
+) -> Result<(), ExpansionsRefused> {
+    // A u32 read at `at` as a length. Harmless widening: blaze runs on 64-bit hosts only
+    // (macOS/Linux arm64), where every u32 fits a usize; `usize::MAX` then fails the bounds
+    // check below, never reads as a short length.
+    let len_at = |at: usize| -> usize {
+        usize::try_from(u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])).unwrap_or(usize::MAX)
+    };
     if bytes.len() < 4 {
-        return Err(std::string::String::from("truncated wasm64 sysroot expansions table"));
+        return Err(ExpansionsRefused::NoCount { len: bytes.len() });
     }
-    let count = usize::try_from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).unwrap_or(0);
+    let count = len_at(0);
     let mut at = 4usize;
     for _ in 0..count {
-        if at + 40 > bytes.len() {
-            return Err(std::string::String::from("truncated wasm64 sysroot expansion entry header"));
+        if bytes.len() - at < 40 {
+            return Err(ExpansionsRefused::ShortHeader { at });
         }
         let mut id = [0u8; 32];
         id.copy_from_slice(&bytes[at..at + 32]);
         let key = LibKey(ContentId(id));
-        let tlen = usize::try_from(u32::from_le_bytes([bytes[at + 32], bytes[at + 33], bytes[at + 34], bytes[at + 35]])).unwrap_or(0);
-        let olen = usize::try_from(u32::from_le_bytes([bytes[at + 36], bytes[at + 37], bytes[at + 38], bytes[at + 39]])).unwrap_or(0);
+        let tlen = len_at(at + 32);
+        let olen = len_at(at + 36);
+        let header = at;
         at += 40;
-        if at + tlen + olen > bytes.len() {
-            return Err(std::string::String::from("truncated wasm64 sysroot expansion entry payload"));
+        let need = tlen.saturating_add(olen);
+        if bytes.len() - at < need {
+            return Err(ExpansionsRefused::ShortPayload { at: header, need });
         }
-        let text = core::str::from_utf8(&bytes[at..at + tlen])
-            .map_err(|_| std::string::String::from("non-utf8 wasm64 sysroot expansion text"))?;
-        let orig = &bytes[at + tlen..at + tlen + olen];
-        at += tlen + olen;
+        let text = core::str::from_utf8(&bytes[at..at + tlen]).map_err(|_| ExpansionsRefused::Utf8 { at })?;
+        let orig = &bytes[at + tlen..at + need];
+        at += need;
         expansions.insert(key, text);
         origins.insert(key, orig);
     }
+    if at != bytes.len() {
+        return Err(ExpansionsRefused::Trailing { at });
+    }
     Ok(())
+}
+
+/// The error of writing `what` at `path` of the sysroot cache.
+fn sysroot_write_err(path: &Path, what: &'static str, error: std::io::Error) -> SysrootCacheError {
+    SysrootCacheError { path: path.to_path_buf(), why: SysrootCacheWhy::Write { what, error } }
 }
 
 fn publish_sysroot_crate(
@@ -3763,38 +4164,53 @@ fn publish_sysroot_crate(
     key_hex: &str,
     fresh: &FreshSysrootCrate,
     expansions: &[u8],
-) -> Result<(), std::string::String> {
-    if fresh.exports.is_empty() || fresh.names.is_empty() || fresh.items.is_empty() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(sysroot_dir)
-        .map_err(|e| std::format!("create {}: {e}", sysroot_dir.display()))?;
-    let stage_root = sysroot_dir.parent().unwrap_or(sysroot_dir).join(".stage");
-    std::fs::create_dir_all(&stage_root)
-        .map_err(|e| std::format!("create {}: {e}", stage_root.display()))?;
+) -> Result<(), SysrootCacheError> {
     let final_dir = sysroot_dir.join(key_hex);
-    if final_dir.join("expansions.bin").is_file() {
-        return Ok(());
+    // Each of the three is kept by the resolve of a solved crate (`Kept::made`, `names`,
+    // `items`; `keeps_names`/`keeps_items` are true): one empty is a solve that kept nothing
+    // whole, refused by name, never published in part nor quietly left unpublished.
+    for (what, bytes) in [("exports", &fresh.exports), ("names", &fresh.names), ("items", &fresh.items)] {
+        if bytes.is_empty() {
+            return Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Incomplete { what } });
+        }
     }
+    std::fs::create_dir_all(sysroot_dir).map_err(|error| sysroot_write_err(sysroot_dir, "the cache folder", error))?;
+    let stage_root = match sysroot_dir.parent() {
+        Some(parent) => parent.join(".stage"),
+        None => sysroot_dir.join(".stage"),
+    };
+    std::fs::create_dir_all(&stage_root).map_err(|error| sysroot_write_err(&stage_root, "the staging folder", error))?;
+    match std::fs::metadata(final_dir.join("expansions.bin")) {
+        // Published already (by an earlier compile, or another process's): written once.
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Read(error) }),
+    }
+    // The stage's name is this process's and this call's own (pid, sequence): nothing else
+    // writes it, so a fresh one is made, and one there already is refused by `create_dir`.
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage = stage_root.join(std::format!("{key_hex}.{}.{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage)
-        .map_err(|e| std::format!("create {}: {e}", stage.display()))?;
-    std::fs::write(stage.join("exports.bin"), &fresh.exports)
-        .map_err(|e| std::format!("write exports.bin: {e}"))?;
-    std::fs::write(stage.join("inner.bin"), &fresh.inner)
-        .map_err(|e| std::format!("write inner.bin: {e}"))?;
-    std::fs::write(stage.join("read.bin"), &fresh.read)
-        .map_err(|e| std::format!("write read.bin: {e}"))?;
-    std::fs::write(stage.join("names.bin"), &fresh.names)
-        .map_err(|e| std::format!("write names.bin: {e}"))?;
-    std::fs::write(stage.join("items.bin"), &fresh.items)
-        .map_err(|e| std::format!("write items.bin: {e}"))?;
-    std::fs::write(stage.join("expansions.bin"), expansions)
-        .map_err(|e| std::format!("write expansions.bin: {e}"))?;
-    if std::fs::rename(&stage, &final_dir).is_err() {
+    std::fs::create_dir(&stage).map_err(|error| sysroot_write_err(&stage, "the stage", error))?;
+    for (name, bytes) in [
+        ("exports.bin", fresh.exports.as_slice()),
+        ("inner.bin", fresh.inner.as_slice()),
+        ("read.bin", fresh.read.as_slice()),
+        ("names.bin", fresh.names.as_slice()),
+        ("items.bin", fresh.items.as_slice()),
+        ("expansions.bin", expansions),
+    ] {
+        std::fs::write(stage.join(name), bytes).map_err(|error| sysroot_write_err(&stage, name, error))?;
+    }
+    if let Err(error) = std::fs::rename(&stage, &final_dir) {
+        // Lost the race to another writer of the same entry (the rename onto its full folder
+        // fails): its entry is the same bytes (content-addressed), so it stands. Otherwise the
+        // publish failed. Harmless discard: the stage is this call's own and named by no
+        // entry; a stage left behind by a failed removal is garbage no reader opens.
         let _ = std::fs::remove_dir_all(&stage);
+        return match std::fs::metadata(final_dir.join("expansions.bin")) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Write { what: "the entry's rename", error } }),
+        };
     }
     Ok(())
 }
@@ -4023,6 +4439,7 @@ mod wasm64_probe_table_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_export::wasm64::exports_func;
     use blaze_unit_graph::{Resolver, Text, UnitDep};
 
     fn make_unit<'a>(
@@ -4401,6 +4818,174 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// The derive the CARGO_PKG_NAME tests compile: real `std`, read through `std::env::var`
+    /// (std -> `libc::getenv` -> `wasi_rt`'s `getenv` -> the reader the shim's `_initialize`
+    /// named, `host_getenv` -> the host's `env_var`), as
+    /// `harness-native-flecs-derive`'s `golden.rs` reads it.
+    const PKG_NAME_DERIVE: &str = r#"
+use proc_macro::TokenStream;
+
+#[proc_macro_derive(PkgName)]
+pub fn pkg_name(_input: TokenStream) -> TokenStream {
+    let name = match std::env::var("CARGO_PKG_NAME") {
+        Ok(name) => name,
+        Err(_) => "<unset>".to_owned(),
+    };
+    let never = std::env::var("BLAZE_TEST_NEVER_SET").is_err();
+    format!("const PKG: &str = {name:?}; const NEVER_UNSET: bool = {never};").parse().unwrap()
+}
+"#;
+
+    /// `Ok` when `produced` is `const PKG: &str = "<caller>"; const NEVER_UNSET: bool = true;`
+    /// and its reads hold `env:CARGO_PKG_NAME` (a digest) and `env:BLAZE_TEST_NEVER_SET`
+    /// (absent): the caller's own name, both reads keyed.
+    fn sees_caller(produced: &blaze_expand::Produced<'_>, caller: &str) -> Result<(), std::string::String> {
+        let texts: std::vec::Vec<&str> = produced.tokens.tokens().iter().map(|t| produced.tokens.text_of(t)).collect();
+        let quoted = std::format!("{caller:?}");
+        if !texts.iter().any(|t| *t == quoted) {
+            return Err(std::format!("expected {quoted} in the expansion, got {texts:?}"));
+        }
+        let never_at = texts.iter().position(|t| *t == "NEVER_UNSET").ok_or_else(|| std::format!("no NEVER_UNSET in {texts:?}"))?;
+        if texts.get(never_at + 5) != Some(&"true") {
+            return Err(std::format!("expected NEVER_UNSET = true (an unset name reads not-set), got {texts:?}"));
+        }
+        let read = |name: &str| produced.reads.list().iter().find(|r| produced.reads.subject(r) == name).map(|r| r.answer);
+        match read("env:CARGO_PKG_NAME") {
+            Some(blaze_expand::ReadAnswer::Digest(_)) => {}
+            other => return Err(std::format!("env:CARGO_PKG_NAME must be read with its digest, got {other:?}")),
+        }
+        match read("env:BLAZE_TEST_NEVER_SET") {
+            Some(blaze_expand::ReadAnswer::Absent) => {}
+            other => return Err(std::format!("env:BLAZE_TEST_NEVER_SET must be read absent, got {other:?}")),
+        }
+        Ok(())
+    }
+
+    /// The package a derive called in crate `name` (a fetched package, served at `/package`)
+    /// is shown, made as both runners make it: `CrateEnv::of` (the one home `env!` reads)
+    /// through `proc_env::unit_package`.
+    fn caller_of(name: &'static str, a: Alloc<'_>) -> Arc<blaze_proc_macro::sandbox::Package> {
+        let env = CrateEnv::of(
+            EnvFacts {
+                crate_name: name,
+                package: Some((name, "0.1.0")),
+                bin: None,
+                seen: SeenRoot::Package,
+                read_folder: "/pack/1/",
+                build_script: false,
+                script: None,
+                test_or_bench: false,
+                bin_exes: BinNames::NONE,
+                meta: None,
+            },
+            a,
+        )
+        .unwrap_or_else(|why| panic!("the caller's CrateEnv: {why}"));
+        Arc::new(crate::proc_env::unit_package(&env, blaze_proc_macro::sandbox::Files::Listed(Arc::from([]))).expect("the caller's package"))
+    }
+
+    /// A derive reading `CARGO_PKG_NAME`, self-compiled to wasm64 with the reactor shim and
+    /// run in the host runtime, called from crates `alpha` and `beta`: each expansion names its
+    /// own caller, the read is recorded with its digest, an unset name reads not-set and is
+    /// recorded absent, and the module imports `blaze_proc_macro_64.env_var`. The planted
+    /// control hands the call the MACRO crate's own name (the bug class: a package other than
+    /// the caller's) and `sees_caller` must refuse it.
+    ///
+    /// The import assertion is NOT the proof: form 11 (898df3bae9) exported and rooted a shim
+    /// `getenv`, so the module imported `env_var` while std's call went straight to `wasi_rt`'s
+    /// `getenv` (the front end binds the declaration to the one definition in the lang crates'
+    /// link closure) and every read was `<unset>`, none recorded. That cause fails here at
+    /// `sees_caller` for `alpha` (`expected "alpha" in the expansion`), and so does any later
+    /// route around the reader. The module also must not export a `getenv` of its own.
+    /// Prints `pkg-name derive: alpha sees "alpha", beta sees "beta", planted control refused`.
+    #[test]
+    #[ignore = "needs installed pinned toolchain under $HOME/.blaze/v2/toolchain"]
+    fn derive_reading_cargo_pkg_name_sees_each_callers_own_name() {
+        let home = std::env::var("HOME").expect("HOME must be set for installed toolchain test");
+        let real_shelf = PathBuf::from(home).join(".blaze/v2/toolchain");
+        let tmp = std::env::temp_dir().join(std::format!("blaze-wasm64-pkg-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let checkout_dir = tmp.join("checkout");
+        let store_dir = tmp.join("store");
+        std::fs::create_dir_all(checkout_dir.join("src")).expect("checkout dir");
+        std::fs::create_dir_all(&store_dir).expect("store dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_shelf, store_dir.join("toolchain")).expect("symlink toolchain");
+        std::fs::write(
+            checkout_dir.join("Cargo.toml"),
+            "[package]\nname = \"pkg_name_derive\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(checkout_dir.join("src/lib.rs"), PKG_NAME_DERIVE).expect("write src/lib.rs");
+
+        let frame = Frame::with_reserve(16 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let lock_text = "version = 4\n\n[[package]]\nname = \"pkg_name_derive\"\nversion = \"0.1.0\"\n";
+        let lock = Lock::read(lock_text.as_bytes(), a).expect("parse lock");
+        let mut unit = make_unit(0, "pkg_name_derive", "pkg_name_derive", UnitKind::ProcMacro, "2024", &[], a);
+        unit.root = Text::from_str_in("src/lib.rs", a);
+        let graph = make_graph(std::vec![unit], a);
+        let checkout = blaze_proc_macro::script_sandbox::RealRoot::of_start(&checkout_dir, blaze_own::planted::NoPlant).expect("open checkout");
+        let members = [(LockId(0), "", blaze_world::PathKind::Member)];
+        let producers = Producers::for_tests(b"wasm64-pkg-name-test");
+        let heap = blaze_own::testing::heap();
+        let compiled = compile_unit_to_wasm64(&store_dir, &graph, None, &lock, &checkout, &members, &producers, heap, UnitId(0), CompileMode::ProcMacro, 0)
+            .expect("the derive self-compiles to wasm64");
+        assert!(
+            imports_func(&compiled.wasm, "blaze_proc_macro_64", "env_var").expect("import section reads"),
+            "the module's environment reader must import blaze_proc_macro_64.env_var"
+        );
+        assert!(
+            !exports_func(&compiled.wasm, "getenv").expect("export section reads"),
+            "no shim `getenv` export: a second definition std's call never reaches (form 11's cause)"
+        );
+        assert!(
+            !imports_func(&compiled.wasm, "wasi_snapshot_preview1_64", "environ_get").expect("import section reads"),
+            "no environ list: the host answers each name"
+        );
+
+        let module_dir = tmp.join("module");
+        std::fs::create_dir_all(&module_dir).expect("module dir");
+        std::fs::write(module_dir.join("module.wasm"), &compiled.wasm).expect("write module.wasm");
+        let digest = blaze_proc_macro::module::sha256_hex(&compiled.wasm);
+        let record = blaze_proc_macro::module::ModuleRecord {
+            key: digest.clone(),
+            name: "pkg_name_derive".to_owned(),
+            version: "0.1.0".to_owned(),
+            wasm_sha256: digest,
+            macros: compiled.macros.clone(),
+            decls: PROC_MACRO_DECLS_GLOBAL.to_owned(),
+            dir: module_dir.clone(),
+            compiled: module_dir.join("compiled"),
+        };
+        let at = record.macros.iter().position(|m| m.name == "PkgName").expect("PkgName exported");
+        let rt = blaze_proc_macro::host::Runtime::new(heap).expect("Runtime");
+        let loaded = rt.load(&record).expect("Runtime loads the module");
+        let input = blaze_expand::lex("struct S;", Edition::E2024, a).expect("lex");
+        let call = blaze_expand::ProcCall {
+            kind: blaze_expand::ProcKind::Derive,
+            input: &input,
+            attr_args: None,
+            file: Ok("src/lib.rs"),
+            call_path: blaze_expand::CallPath::Written,
+        };
+        let expand = |package| {
+            rt.expand(&loaded, &record.macros[at], &call, Edition::E2024, package, blaze_proc_macro::host::Limits::STANDARD, a)
+                .unwrap_or_else(|e| panic!("the derive expands: {e:?}"))
+                .produced
+        };
+        for caller in ["alpha", "beta"] {
+            let produced = expand(caller_of(caller, a));
+            sees_caller(&produced, caller).unwrap_or_else(|why| panic!("caller {caller}: {why}"));
+        }
+        // Planted control: the macro crate's own package for a call made in `alpha`.
+        let planted = expand(caller_of("pkg_name_derive", a));
+        assert!(sees_caller(&planted, "alpha").is_err(), "the planted control (macro crate's own name for caller alpha) must be refused");
+        eprintln!("pkg-name derive: alpha sees \"alpha\", beta sees \"beta\", planted control refused");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn wasm64_sysroot_dir_key_moves_on_each_producer_row_and_toolchain() {
         use blaze_ids::producer::Row;
@@ -4619,6 +5204,71 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             Ok(None),
             "STD_ENV_ARCH must be unset (Ok(None)) so BodyHost/Host falls back to target_arch"
         );
+    }
+
+    /// The `<store>/wasm64-sysroot-v2/` cache (rule 3): an entry that is not there is a miss;
+    /// one whose file is missing, or whose expansions table is damaged, is the typed error
+    /// naming its path, never a miss that compiles the crate again in its place. CONTROL: the
+    /// whole entry, as `publish_sysroot_crate` writes it, opens and its table decodes.
+    #[test]
+    fn a_damaged_sysroot_cache_entry_is_an_error_and_a_missing_one_a_miss() {
+        let tmp = std::env::temp_dir().join(std::format!("blaze-wasm64-sysroot-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sysroot_dir = tmp.join("wasm64-sysroot-v2").join("dir");
+        let frame = Frame::with_reserve(4 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = erased.handle();
+
+        // Missing: a miss.
+        let missing = Wasm64SysrootKept::open_entry(sysroot_dir.join("absent"), bump).expect("a missing entry is no error");
+        assert!(missing.is_none(), "a missing entry is a miss");
+
+        // CONTROL: a whole entry opens, and its expansions table decodes.
+        let mut e_map = blaze_own::BTreeMap::new_in(alloc);
+        let mut o_map = blaze_own::BTreeMap::new_in(alloc);
+        e_map.insert(LibKey(ContentId([7; 32])), "fn x() {}");
+        o_map.insert(LibKey(ContentId([7; 32])), &b"or"[..]);
+        let table = encode_expansions_table(&e_map, &o_map);
+        let fresh = FreshSysrootCrate { exports: std::vec![1], inner: std::vec![2], read: std::vec![3], names: std::vec![4], items: std::vec![5] };
+        publish_sysroot_crate(&sysroot_dir, "whole", &fresh, &table).expect("publish");
+        let whole = Wasm64SysrootKept::open_entry(sysroot_dir.join("whole"), bump).expect("a whole entry opens").expect("present");
+        let mut e_back = blaze_own::BTreeMap::new_in(alloc);
+        let mut o_back = blaze_own::BTreeMap::new_in(alloc);
+        decode_expansions_table(whole.expansions, &mut e_back, &mut o_back).expect("the table decodes");
+        assert_eq!(e_back.get(&LibKey(ContentId([7; 32]))).copied(), Some("fn x() {}"));
+
+        // A file missing from an entry that is there: the typed error naming that file.
+        publish_sysroot_crate(&sysroot_dir, "torn", &fresh, &table).expect("publish");
+        std::fs::remove_file(sysroot_dir.join("torn").join("read.bin")).expect("tear the entry");
+        match Wasm64SysrootKept::open_entry(sysroot_dir.join("torn"), bump) {
+            Err(SysrootCacheError { path, why: SysrootCacheWhy::Read(error) }) => {
+                assert_eq!(path, sysroot_dir.join("torn").join("read.bin"), "the error names the missing file");
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+            Err(other) => panic!("a torn entry: expected the read error, got {other}"),
+            Ok(found) => panic!("a torn entry read as {}", if found.is_some() { "a hit" } else { "a miss" }),
+        }
+
+        // A damaged expansions table: the typed refusal at its byte.
+        let mut cut = table.clone();
+        cut.truncate(cut.len() - 1);
+        let mut e_cut = blaze_own::BTreeMap::new_in(alloc);
+        let mut o_cut = blaze_own::BTreeMap::new_in(alloc);
+        assert_eq!(decode_expansions_table(&cut, &mut e_cut, &mut o_cut), Err(ExpansionsRefused::ShortPayload { at: 4, need: 11 }));
+        let mut long = table.clone();
+        long.push(0);
+        let mut e_long = blaze_own::BTreeMap::new_in(alloc);
+        let mut o_long = blaze_own::BTreeMap::new_in(alloc);
+        assert_eq!(decode_expansions_table(&long, &mut e_long, &mut o_long), Err(ExpansionsRefused::Trailing { at: table.len() }));
+
+        // An incomplete solve is refused by name, never left unpublished in silence.
+        let empty = FreshSysrootCrate { exports: std::vec![1], items: std::vec![5], ..FreshSysrootCrate::default() };
+        match publish_sysroot_crate(&sysroot_dir, "incomplete", &empty, &table) {
+            Err(SysrootCacheError { why: SysrootCacheWhy::Incomplete { what: "names" }, .. }) => {}
+            other => panic!("an incomplete solve: expected Incomplete names, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// RAII scratch directory for unit tests in this module; removes its tree on drop.
@@ -5263,21 +5913,23 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         assert_ne!(pm_src_a, pm_base);
         assert_ne!(pm_src_a, pm_src_b, "changing probe digest must change proc-macro MacroModule source");
 
-        let bs_base = crate::script_modules::part_source(graph_source, subject);
+        // The build-script lookup's closure-keyed source (names.rs `Names::script_module_source`)
+        // is what the probes are mixed onto.
+        let bs_base = crate::script_modules::part_source(graph_source, subject, ContentId([0x77; 32]));
         let bs_src_a = crate::engine_scripts::script_module_task_source(
-            graph_source,
+            bs_base,
             subject,
             &[(subject, crate::engine_scripts::PlannedProbe::Digest(hex_a))],
         );
         let bs_src_b = crate::engine_scripts::script_module_task_source(
-            graph_source,
+            bs_base,
             subject,
             &[(subject, crate::engine_scripts::PlannedProbe::Digest(hex_b))],
         );
         assert_ne!(bs_src_a, bs_base);
         assert_ne!(bs_src_a, bs_src_b, "changing probe digest must change build-script MacroModule source");
         assert_eq!(
-            crate::engine_scripts::script_module_task_source(graph_source, subject, &[]),
+            crate::engine_scripts::script_module_task_source(bs_base, subject, &[]),
             bs_base,
             "units without dep build scripts must keep their original MacroModule task source"
         );
@@ -5733,15 +6385,15 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             a,
         );
         let bs_feat_err = locate_root_in_wasm_graph(&host_graph, &wg_wrong_feats, UnitId(0), CompileMode::BuildScript, a)
-            .expect_err("inexact BuildScript features in wasm_graph must be refused");
+            .expect_err("BuildScript missing requested features in wasm_graph must be refused");
         assert!(
-            bstd::mem::format_in!(&frame, "{bs_feat_err}").as_str().contains("no exact"),
+            bstd::mem::format_in!(&frame, "{bs_feat_err}").as_str().contains("produced no"),
             "unexpected error: {bs_feat_err}"
         );
         let pm_feat_err = locate_root_in_wasm_graph(&host_graph, &wg_wrong_feats, UnitId(2), CompileMode::ProcMacro, a)
-            .expect_err("inexact ProcMacro features in wasm_graph must be refused");
+            .expect_err("ProcMacro missing requested features in wasm_graph must be refused");
         assert!(
-            bstd::mem::format_in!(&frame, "{pm_feat_err}").as_str().contains("no exact"),
+            bstd::mem::format_in!(&frame, "{pm_feat_err}").as_str().contains("produced no"),
             "unexpected error: {pm_feat_err}"
         );
 
@@ -5758,7 +6410,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let bs_side_err = locate_root_in_wasm_graph(&host_graph, &wg_wrong_side, UnitId(0), CompileMode::BuildScript, a)
             .expect_err("wrong HostFeatureSide BuildScript in wasm_graph must be refused");
         assert!(
-            bstd::mem::format_in!(&frame, "{bs_side_err}").as_str().contains("no exact"),
+            bstd::mem::format_in!(&frame, "{bs_side_err}").as_str().contains("produced no"),
             "unexpected error: {bs_side_err}"
         );
 
@@ -5781,8 +6433,87 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let orphan_wrong_side_err = locate_root_in_wasm_graph(&host_graph, &wg_orphan_host, UnitId(0), CompileMode::BuildScript, a)
             .expect_err("orphan Host-side foo BuildScript must be refused for Target-side root");
         assert!(
-            bstd::mem::format_in!(&frame, "{orphan_wrong_side_err}").as_str().contains("no exact"),
+            bstd::mem::format_in!(&frame, "{orphan_wrong_side_err}").as_str().contains("produced no"),
             "unexpected error: {orphan_wrong_side_err}"
+        );
+
+        // Wasm graph 4 (libc 0.2.191 / rustix regression): WASI-only target dep adds `extra_traits`
+        // onto `libc (BuildScript, Host)` -> `["default", "extra_traits", "std"]`, and `wasi_extra`
+        // onto `my-macro (ProcMacro, Host)` -> `["macros", "wasi_extra"]`. Unique supersets on the
+        // exact same `HostFeatureSide` MUST resolve cleanly.
+        let wg_superset = make_graph(
+            [
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "extra_traits", "std"]),
+                make_u(2, "my-macro", UnitKind::ProcMacro, true, HostFeatureSide::Host, None, &["macros", "wasi_extra"]),
+                make_u(1, "foo", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["extra", "std"]),
+            ]
+            .into(),
+            a,
+        );
+        assert_eq!(
+            locate_root_in_wasm_graph(&host_graph, &wg_superset, UnitId(3), CompileMode::BuildScript, a)
+                .expect("WASI-added extra_traits superset on Host-side libc BuildScript must match"),
+            UnitId(0)
+        );
+        assert_eq!(
+            locate_root_in_wasm_graph(&host_graph, &wg_superset, UnitId(2), CompileMode::ProcMacro, a)
+                .expect("WASI-added superset on ProcMacro must match"),
+            UnitId(1)
+        );
+        // Negative 1: wrong HostFeatureSide (Host vs Target) MUST still fail closed even for a superset.
+        let superset_wrong_side = locate_root_in_wasm_graph(&host_graph, &wg_superset, UnitId(0), CompileMode::BuildScript, a)
+            .expect_err("Host-side superset must be refused for Target-side root");
+        assert!(
+            bstd::mem::format_in!(&frame, "{superset_wrong_side}").as_str().contains("produced no"),
+            "unexpected error: {superset_wrong_side}"
+        );
+
+        // Negative 2: missing requested feature (`["default", "missing", "std"]` vs `["default", "extra_traits", "std"]`)
+        // MUST still fail closed.
+        let host_missing_feat = make_graph(
+            [
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "missing", "std"]),
+            ]
+            .into(),
+            a,
+        );
+        let missing_feat_err = locate_root_in_wasm_graph(&host_missing_feat, &wg_superset, UnitId(0), CompileMode::BuildScript, a)
+            .expect_err("missing requested feature must be refused even when wasm has extra features");
+        assert!(
+            bstd::mem::format_in!(&frame, "{missing_feat_err}").as_str().contains("produced no"),
+            "unexpected error: {missing_feat_err}"
+        );
+
+        // Negative 3: two distinct superset units on the same `(package, kind, side)` MUST fail
+        // closed as ambiguous.
+        let wg_ambiguous = make_graph(
+            [
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "extra_a", "std"]),
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "extra_b", "std"]),
+            ]
+            .into(),
+            a,
+        );
+        let ambig_err = locate_root_in_wasm_graph(&host_graph, &wg_ambiguous, UnitId(3), CompileMode::BuildScript, a)
+            .expect_err("multiple superset units must fail closed as ambiguous");
+        assert!(
+            bstd::mem::format_in!(&frame, "{ambig_err}").as_str().contains("ambiguous"),
+            "unexpected error: {ambig_err}"
+        );
+
+        // Exact match is preferred when both an exact match and a strict superset exist.
+        let wg_exact_and_superset = make_graph(
+            [
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "extra_traits", "std"]),
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "std"]),
+            ]
+            .into(),
+            a,
+        );
+        assert_eq!(
+            locate_root_in_wasm_graph(&host_graph, &wg_exact_and_superset, UnitId(3), CompileMode::BuildScript, a)
+                .expect("unique exact match must win over strict superset"),
+            UnitId(1)
         );
 
         // Exact match on package + kind + side + features succeeds.
@@ -5796,6 +6527,252 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 .expect("exact ProcMacro root must match"),
             UnitId(2)
         );
+    }
+
+    /// End-to-end `Resolution::new` + `Resolution::for_host_units` regression for the `libc 0.2.191`
+    /// / `rustix` failure: on Linux host, `rustix_like`'s `libc` dep is optional and off so
+    /// `libc (BuildScript, Host)` resolves with `["default", "std"]`; on `wasm64-blaze-wasip1`,
+    /// `rustix_like`'s WASI-gated non-optional `libc` dep activates `libc?/extra_traits`, unifying
+    /// `["default", "extra_traits", "std"]` onto `libc (BuildScript, Host)`.
+    /// Includes a negative control removing the WASI-gated `libc` edge to prove causality.
+    #[test]
+    fn locate_root_in_wasm_graph_resolves_wasi_unified_libc_feature_superset_via_resolution() {
+        use blaze_manifest::layout::DepKind;
+        use blaze_unit_graph::{
+            Ask, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk,
+            HostUnitKind, Lib, PackageMeta, Platform, Resolution, Resolver, TargetDesc,
+        };
+
+        let frame = Frame::with_reserve(8 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let t = |s: &str| Text::from_str_in(s, a);
+
+        let lock_text = "\
+version = 4
+
+[[package]]
+name = \"app\"
+version = \"0.1.0\"
+dependencies = [
+ \"host_user\",
+ \"rustix_like\",
+]
+
+[[package]]
+name = \"host_user\"
+version = \"0.1.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"1111111111111111111111111111111111111111111111111111111111111111\"
+dependencies = [
+ \"libc\",
+]
+
+[[package]]
+name = \"libc\"
+version = \"0.2.191\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"2222222222222222222222222222222222222222222222222222222222222222\"
+
+[[package]]
+name = \"rustix_like\"
+version = \"0.38.44\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"3333333333333333333333333333333333333333333333333333333333333333\"
+dependencies = [
+ \"libc\",
+]
+";
+        let lock = Lock::read(lock_text.as_bytes(), a).expect("parse lock");
+        let app_id = lock.named("app").next().expect("app");
+        let host_user_id = lock.named("host_user").next().expect("host_user");
+        let libc_id = lock.named("libc").next().expect("libc");
+        let rustix_id = lock.named("rustix_like").next().expect("rustix_like");
+
+        let linux_desc = {
+            let mut cfg = OwnVec::new_in(a);
+            cfg.push(CfgAtom::pair("target_os", "linux", a));
+            cfg.push(CfgAtom::pair("target_arch", "aarch64", a));
+            cfg.push(CfgAtom::pair("target_family", "unix", a));
+            TargetDesc::new("aarch64-unknown-linux-gnu", cfg, a)
+        };
+        let wasi_desc = {
+            let mut cfg = OwnVec::new_in(a);
+            cfg.push(CfgAtom::pair("target_os", "wasi", a));
+            cfg.push(CfgAtom::pair("target_env", "p1", a));
+            cfg.push(CfgAtom::pair("target_arch", "wasm64", a));
+            TargetDesc::new(WASM64_TARGET, cfg, a)
+        };
+
+        let mk_feat = |name: &str, vals: &[&str]| -> FeatureDef<'_> {
+            let mut vs = OwnVec::new_in(a);
+            for &v in vals {
+                vs.push(FeatureValue::parse(v, a));
+            }
+            FeatureDef { name: t(name), values: vs }
+        };
+        let mk_dep = |name: &str, kind: DepKind, platform: Option<&str>, optional: bool, default_features: bool| -> Dep<'_> {
+            Dep {
+                key: t(name),
+                package: t(name),
+                kind,
+                platform: platform.map(|p| Platform::parse(p, a)),
+                optional,
+                default_features,
+                features: OwnVec::new_in(a),
+                source: DepSource::Registry { req: None },
+            }
+        };
+        fn mk_pkg<'a>(
+            name: &str,
+            has_build: bool,
+            feats: &mut [FeatureDef<'a>],
+            deps: OwnVec<Dep<'a>, Alloc<'a>>,
+            a: Alloc<'a>,
+        ) -> Package<'a> {
+            feats.sort_by(|x, y| x.name.as_str().cmp(y.name.as_str()));
+            let mut fvec = OwnVec::with_capacity_in(feats.len(), a);
+            for f in feats.iter() {
+                fvec.push(f.clone());
+            }
+            Package {
+                name: Text::from_str_in(name, a),
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                lib: Some(Lib {
+                    crate_name: Text::from_str_in(name, a),
+                    root: Text::from_str_in("src/lib.rs", a),
+                    proc_macro: false,
+                }),
+                bins: OwnVec::new_in(a),
+                extras: OwnVec::new_in(a),
+                build: has_build.then(|| Text::from_str_in("build.rs", a)),
+                links: None,
+                features: fvec,
+                deps,
+                meta: PackageMeta::unstated(a),
+                patched_from: OwnVec::new_in(a),
+            }
+        }
+
+        let resolve_pair = |with_wasi_libc_edge: bool| -> (UnitGraph<'_>, UnitGraph<'_>) {
+            let mut app_deps = OwnVec::new_in(a);
+            app_deps.push(mk_dep("host_user", DepKind::Build, None, false, true));
+            app_deps.push(mk_dep("rustix_like", DepKind::Build, None, false, true));
+            let app_pkg = mk_pkg("app", true, &mut [], app_deps, a);
+
+            let mut host_user_deps = OwnVec::new_in(a);
+            host_user_deps.push(mk_dep("libc", DepKind::Normal, None, false, true));
+            let host_user_pkg = mk_pkg("host_user", false, &mut [], host_user_deps, a);
+
+            let mut libc_feats = [
+                mk_feat("default", &["std"]),
+                mk_feat("extra_traits", &[]),
+                mk_feat("std", &[]),
+            ];
+            let libc_pkg = mk_pkg("libc", true, &mut libc_feats, OwnVec::new_in(a), a);
+
+            let mut rustix_deps = OwnVec::new_in(a);
+            rustix_deps.push(mk_dep("libc", DepKind::Normal, Some("cfg(target_os = \"linux\")"), true, false));
+            if with_wasi_libc_edge {
+                rustix_deps.push(mk_dep("libc", DepKind::Normal, Some("cfg(target_os = \"wasi\")"), false, false));
+            }
+            let mut rustix_feats = [
+                mk_feat("default", &["std", "libc-extra-traits"]),
+                mk_feat("libc", &["dep:libc"]),
+                mk_feat("libc-extra-traits", &["libc?/extra_traits"]),
+                mk_feat("std", &["libc?/std"]),
+            ];
+            let rustix_pkg = mk_pkg("rustix_like", false, &mut rustix_feats, rustix_deps, a);
+
+            let mut ask_roots = OwnVec::new_in(a);
+            ask_roots.push(app_id);
+            let ask = Ask { roots: ask_roots, features: OwnVec::new_in(a), all_features: false, no_default_features: false, tests: false };
+            let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a);
+            host_res.member(app_id, app_pkg).expect("app");
+            host_res.package(host_user_id, Some(host_user_pkg)).expect("host_user");
+            host_res.package(libc_id, Some(libc_pkg)).expect("libc");
+            host_res.package(rustix_id, Some(rustix_pkg)).expect("rustix_like");
+            let host_graph = match host_res.pass().expect("host pass") {
+                GraphPass::Done(g) => g,
+                _ => panic!("expected Done on Linux host resolution"),
+            };
+
+            let mut wasm_roots: AVec<'_, HostUnitAsk<'_>> = OwnVec::new_in(a);
+            for (idx, unit) in host_graph.units.iter().enumerate() {
+                let kind = match unit.kind {
+                    UnitKind::BuildScript => HostUnitKind::BuildScript,
+                    UnitKind::ProcMacro => HostUnitKind::ProcMacro,
+                    _ => continue,
+                };
+                let uid = u32::try_from(idx).expect("uid fits");
+                let mut features: AVec<'_, Text<'_>> = OwnVec::with_capacity_in(unit.features.len(), a);
+                for feat in unit.features.iter() {
+                    features.push(t(feat.as_str()));
+                }
+                wasm_roots.push(HostUnitAsk {
+                    package: unit.package,
+                    kind,
+                    side: host_graph.host_unit_side(UnitId(uid)),
+                    features,
+                });
+            }
+            let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, host_graph.resolver, a);
+            host_res.move_packages_into(&mut wasm_res).expect("move packages");
+            let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+                GraphPass::Done(g) => g,
+                _ => panic!("expected Done on wasm64 resolution"),
+            };
+            (host_graph, wasm_graph)
+        };
+
+        // Positive case: WASI-gated non-optional `rustix_like -> libc` activates `libc?/extra_traits`.
+        let (host_with, wasm_with) = resolve_pair(true);
+        let host_libc_bs = UnitId(
+            u32::try_from(
+                host_with
+                    .units
+                    .iter()
+                    .position(|u| u.package == libc_id && u.kind == UnitKind::BuildScript)
+                    .expect("host libc BuildScript"),
+            )
+            .expect("uid"),
+        );
+        assert_eq!(host_with.host_unit_side(host_libc_bs), HostFeatureSide::Host);
+        let host_feats: std::vec::Vec<&str> = host_with.units[host_libc_bs.index()].features.iter().map(|f| f.as_str()).collect();
+        assert_eq!(host_feats.as_slice(), &["default", "std"]);
+
+        let wasm_libc_bs = locate_root_in_wasm_graph(&host_with, &wasm_with, host_libc_bs, CompileMode::BuildScript, a)
+            .expect("WASI-unified libc BuildScript feature superset must locate cleanly");
+        assert_eq!(wasm_with.host_unit_side(wasm_libc_bs), HostFeatureSide::Host);
+        let wasm_feats: std::vec::Vec<&str> = wasm_with.units[wasm_libc_bs.index()].features.iter().map(|f| f.as_str()).collect();
+        assert_eq!(wasm_feats.as_slice(), &["default", "extra_traits", "std"]);
+
+        let superset_digest = script_unit::script_deps_digest(&host_with, Some(&wasm_with), &lock, host_libc_bs, |_| None)
+            .expect("digest ok")
+            .expect("WASI-added extra_traits on zero-dep libc must still produce a Rule 21 deps digest");
+
+        // Negative control: removing the WASI-gated `rustix_like -> libc` edge produces exact
+        // `["default", "std"]` in `wasm_graph` and `None` deps digest (proving causality & Rule 21).
+        let (host_without, wasm_without) = resolve_pair(false);
+        let host_libc_bs_exact = UnitId(
+            u32::try_from(
+                host_without
+                    .units
+                    .iter()
+                    .position(|u| u.package == libc_id && u.kind == UnitKind::BuildScript)
+                    .expect("host libc BuildScript without WASI edge"),
+            )
+            .expect("uid"),
+        );
+        let wasm_libc_bs_exact = locate_root_in_wasm_graph(&host_without, &wasm_without, host_libc_bs_exact, CompileMode::BuildScript, a)
+            .expect("exact libc BuildScript must locate cleanly");
+        let wasm_exact_feats: std::vec::Vec<&str> =
+            wasm_without.units[wasm_libc_bs_exact.index()].features.iter().map(|f| f.as_str()).collect();
+        assert_eq!(wasm_exact_feats.as_slice(), &["default", "std"]);
+        let exact_digest = script_unit::script_deps_digest(&host_without, Some(&wasm_without), &lock, host_libc_bs_exact, |_| None)
+            .expect("digest ok");
+        assert_eq!(exact_digest, None, "exact zero-dep libc match must stay None");
+        assert_ne!(Some(superset_digest), exact_digest);
     }
 
     #[test]
@@ -5975,8 +6952,14 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
 
         let bs_subj = ContentId([0x21; 32]);
         let bs_name = crate::script_modules::name(bs_subj);
+        // The build-script module's closure-keyed source, as the request's names would give it
+        // (names.rs `Names::script_module_source`): its lock-closure digest is this test's own.
+        let bs_closure = ContentId([0x99; 32]);
+        let script_source = |subject: ContentId| -> Result<ContentId, crate::names::ScriptClosure> {
+            Ok(crate::script_modules::part_source(graph_source, subject, bs_closure))
+        };
         let bs_src_a = crate::engine_scripts::script_module_task_source(
-            graph_source,
+            crate::script_modules::part_source(graph_source, bs_subj, bs_closure),
             bs_subj,
             &[(bs_subj, crate::engine_scripts::PlannedProbe::Digest(hex_a))],
         );
@@ -6062,7 +7045,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         // Unchanged probe digest across all 3 tasks -> ready wake admitted (`Ok(None)`).
         let same = make_planned(hex_a, hex_a, hex_a);
         assert_eq!(
-            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &same)
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, script_source, &mut store, &stored, graph_source, &same)
                 .expect("unchanged probes check"),
             None
         );
@@ -6070,7 +7053,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         // Changed probe digest on build-script MacroModule -> ready wake refused (`Some(bs_name)`).
         let drift_bs = make_planned(hex_b, hex_a, hex_a);
         assert_eq!(
-            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &drift_bs)
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, script_source, &mut store, &stored, graph_source, &drift_bs)
                 .expect("drift bs check"),
             Some(bs_name)
         );
@@ -6078,7 +7061,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         // Changed probe digest on registry proc-macro -> ready wake refused (`Some(pm_reg_name)`).
         let drift_reg = make_planned(hex_a, hex_b, hex_a);
         assert_eq!(
-            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &drift_reg)
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, script_source, &mut store, &stored, graph_source, &drift_reg)
                 .expect("drift reg check"),
             Some(pm_reg_name)
         );
@@ -6086,7 +7069,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         // Changed probe digest on workspace/patched proc-macro -> ready wake refused (`Some(pm_ws_name)`).
         let drift_ws = make_planned(hex_a, hex_a, hex_b);
         assert_eq!(
-            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &drift_ws)
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, script_source, &mut store, &stored, graph_source, &drift_ws)
                 .expect("drift ws check"),
             Some(pm_ws_name)
         );

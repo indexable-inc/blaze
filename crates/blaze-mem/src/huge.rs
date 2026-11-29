@@ -26,12 +26,9 @@
 //!
 //! [`HUGE_PAGE`]: crate::HUGE_PAGE
 
-use std::{
-    ffi::OsStr,
-    io,
-    sync::atomic::{AtomicU8, Ordering},
-};
+use core::sync::atomic::{AtomicU8, Ordering};
 
+use crate::error::{OsError, SettingText};
 use crate::host::{HostMemory, HugeChoice};
 
 /// The variable that chooses the pages of every huge region of the process.
@@ -77,11 +74,11 @@ static CHOSEN: AtomicU8 = AtomicU8::new(0);
 /// what to do.
 // to remove: callers pass HostMemory (bstd move): blaze-core reads the variable and the
 // files at boot and calls `chosen_in`; this reads them here.
-pub fn chosen() -> io::Result<Pages> {
+pub fn chosen() -> Result<Pages, OsError> {
     if let Some(pages) = Pages::from_u8(CHOSEN.load(Ordering::Relaxed)) {
         return Ok(pages);
     }
-    let huge_pages = choice(std::env::var_os(VAR).as_deref())?;
+    let huge_pages = choice(std::env::var_os(VAR).as_deref().map(std::ffi::OsStr::as_encoded_bytes))?;
     chosen_in(&crate::os::host_memory_here(huge_pages))
 }
 
@@ -90,7 +87,7 @@ pub fn chosen() -> io::Result<Pages> {
 /// keeps the choice; every later call, and every
 /// [`Region::reserve_huge`](crate::Region::reserve_huge), takes the choice kept. An error is
 /// not kept.
-pub fn chosen_in(host: &HostMemory) -> io::Result<Pages> {
+pub fn chosen_in(host: &HostMemory) -> Result<Pages, OsError> {
     if let Some(pages) = Pages::from_u8(CHOSEN.load(Ordering::Relaxed)) {
         return Ok(pages);
     }
@@ -105,7 +102,7 @@ pub fn chosen_in(host: &HostMemory) -> io::Result<Pages> {
 /// The pages `host`'s huge-page choice gives on that host, nothing kept and nothing read:
 /// transparent huge pages where Linux offers them (else base pages), the reserved pool when it
 /// has pages (else an error naming the pool), base pages for `off`.
-pub fn pages_for(host: &HostMemory) -> io::Result<Pages> {
+pub fn pages_for(host: &HostMemory) -> Result<Pages, OsError> {
     match host.huge_pages {
         HugeChoice::Transparent => {
             Ok(if host.transparent_offered() { Pages::Transparent } else { Pages::Base })
@@ -188,24 +185,18 @@ pub unsafe fn keep_base_pages(ptr: core::ptr::NonNull<u8>, bytes: usize) {
 /// The pages `value` of `BLAZE_HUGE_PAGES` chooses on this system.
 // to remove: callers pass HostMemory (bstd move): this reads the host's files here.
 #[cold]
-pub(crate) fn choose(value: Option<&OsStr>) -> io::Result<Pages> {
+pub(crate) fn choose(value: Option<&[u8]>) -> Result<Pages, OsError> {
     pages_for(&crate::os::host_memory_here(choice(value)?))
 }
 
-/// The choice `value` of `BLAZE_HUGE_PAGES` names (unset: [`HugeChoice::UNSET`]). An error
-/// names the variable, its value and the names it takes.
+/// The choice `value` of `BLAZE_HUGE_PAGES` names (unset: [`HugeChoice::UNSET`]), the
+/// variable's bytes as the host spells them. An error names the variable, its value and the
+/// names it takes.
 #[cold]
-pub fn choice(value: Option<&OsStr>) -> io::Result<HugeChoice> {
+pub fn choice(value: Option<&[u8]>) -> Result<HugeChoice, OsError> {
     let Some(value) = value else { return Ok(HugeChoice::UNSET) };
-    match value.to_str().and_then(HugeChoice::from_setting) {
+    match core::str::from_utf8(value).ok().and_then(HugeChoice::from_setting) {
         Some(choice) => Ok(choice),
-        None => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            // alloc: the error of a misspelled setting, once
-            format!(
-                "{VAR}={value:?} names no pages: use `transparent` (the default), `reserved` \
-                 (Linux's hugetlb pool) or `off`"
-            ),
-        )),
+        None => Err(OsError::HugeSetting { value: SettingText::of(value) }),
     }
 }

@@ -73,7 +73,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("types.rs", include_str!("../src/front2/types.rs")),
     ("world_items.rs", include_str!("../src/front2/world_items.rs")),
     ("world_paths.rs", include_str!("../src/front2/world_paths.rs")),
-    ("front.rs", include_str!("../src/front.rs")),
+    ("front_words.rs", include_str!("../src/front_words.rs")),
 ];
 
 static PANIC_AT: Mutex<String> = Mutex::new(String::new());
@@ -339,7 +339,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let mut buckets = None;
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut rows: Vec<Row> = Vec::new();
     let mut cfg_skipped = 0usize;
     for (_, at, k, d) in &ordered {

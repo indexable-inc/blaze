@@ -21,8 +21,7 @@ error: llvm-sys can't find LLVM  [llvm: pin]
   │ `LLVM_SYS_231_PREFIX` is not set
   └ blocks 247 packages, including blaze-engine
 
-  fix   nix develop
-   or   python3 .github/scripts/llvm.py fetch --target aarch64-apple-darwin --dir ~/.blaze/llvm
+  fix   python3 .github/scripts/llvm.py fetch --target aarch64-apple-darwin --dir ~/.blaze/llvm
         export LLVM_SYS_231_PREFIX=~/.blaze/llvm
 
   log   ~/.cache/blaze/workers/67e8ace3/log      more  blaze explain llvm-sys
@@ -125,8 +124,9 @@ Without these lines, blaze builds the report from the run itself (the rules are 
 | output blaze can't parse | `build-script:output` | the parse error | the remaining lines as `output` |
 | a directive the sandbox refuses | `sandbox:link-dir`, `sandbox:link-arg`, `sandbox:rustc-env` | `a build script printed a directive its sandbox refuses` | each refused line as code, then why |
 
-A refusal's fixes name the way out the sandbox gives: `build-script-link-dirs` for a link
-directory, then `unsandboxed-build-scripts = ["pkg"]`.
+A refusal's fix names the one way a library or tool from outside the package comes in: a pinned
+native input (`[workspace.metadata.blaze.native.<name>]`, native-inputs.md), seen read-only at
+`/native/<name>`. No script runs outside the sandbox.
 
 ## `blaze explain`
 

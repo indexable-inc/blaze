@@ -1,21 +1,28 @@
 //! The wait-for graph's registry, the driver of [`super::stall`]: every wait in progress on a
 //! named lock, a [`super::Signal`] or a kernel wait through [`crate::wait`] is a row here from
-//! its slow path's start to its end, and [`snapshot`] reads them with each lock's holder (the
-//! thread mark its acquire stamped). The daemon's watchdog calls [`stalls`] when a wait passes
-//! its threshold.
+//! its slow path's start to its end, and [`snapshot_into`] reads them with each lock's holder
+//! (the thread mark its acquire stamped) into the caller's memory, for
+//! [`super::stall::analyze_in`] when a wait passes its threshold.
 //!
 //! Only slow paths touch it: an uncontended lock never registers.
+//!
+//! A driver, not a core: the registry is process state (`WAITS`, a static in the global heap,
+//! and the thread's mark in a thread-local), because a wait registers from inside a lock's
+//! slow path, where no caller's value can be reached.
 
-use std::{
+use core::{
+    alloc::Allocator,
     cell::Cell,
     panic::Location,
     ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use blaze_own::AllocFailure;
+
 use super::{
     Mode,
-    stall::{self, Blocked, Snapshot, Stall, WaitRow},
+    stall::{Blocked, WaitRow},
 };
 
 /// One registered wait: its row, and for a lock the holder stamp to read at a snapshot.
@@ -112,30 +119,21 @@ pub(crate) fn register(
     Registered(token)
 }
 
-/// Every wait in progress now, each lock wait with its lock's holder.
-pub fn snapshot() -> Snapshot {
-    let mut waits = Vec::new(); // alloc: a watchdog's check
-    snapshot_into(&mut waits);
-    Snapshot { waits }
-}
-
-/// [`snapshot`] into `into` (cleared first), reusing its capacity: the task watchdog's look,
-/// which allocates nothing once `into` has grown to the most waits at once.
-pub fn snapshot_into(into: &mut Vec<WaitRow>) {
+/// Every wait in progress now, each lock wait with its lock's holder, into `into` (cleared
+/// first), reusing its capacity: the task watchdog's look, which allocates nothing once `into`
+/// has grown to the most waits at once. [`stall::analyze_in`] takes the rows. A refusal of
+/// `into`'s allocator leaves `into` empty.
+pub fn snapshot_into<A: Allocator>(into: &mut blaze_own::Vec<WaitRow, A>) -> Result<(), AllocFailure> {
     into.clear();
     let waits = WAITS.lock();
-    into.extend(waits.iter().map(|it| {
+    into.try_reserve(waits.len())?;
+    for it in waits.iter() {
         let mut row = it.row;
         row.holder =
             it.owner.as_ref().map(Owner::load).filter(|&holder| holder != 0 && holder != row.thread);
-        row
-    }));
-}
-
-/// The stalls among the waits in progress older than `threshold_ns` at `now_ns` (on the
-/// probe's clock): [`stall::analyze`] of a [`snapshot`].
-pub fn stalls(now_ns: u64, threshold_ns: u64) -> Vec<Stall> {
-    stall::analyze(&snapshot(), now_ns, threshold_ns)
+        into.push(row);
+    }
+    Ok(())
 }
 
 /// The oldest wait in progress's start, for a watchdog's threshold check without a snapshot.

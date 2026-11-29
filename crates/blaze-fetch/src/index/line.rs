@@ -3,7 +3,7 @@
 //! `features2`, `yanked`, `links`, `rust_version`, `pubtime`, `v`; each dependency `name`,
 //! `req`, `features`, `optional`, `default_features`, `target`, `kind`, `registry`, `package`,
 //! `public`, `artifact`), read with blaze-json's [`Reader`] (no tree is built) and versions and
-//! requirements with blaze-semver at cargo's limits (`Limits::CARGO`, the parser blaze-resolve's
+//! requirements with blaze-semver at cargo's limits (`Limits::CARGO`, the parser cargo's
 //! `Dependency` uses).
 //!
 //! What cargo does with a line is kept, and nothing is let pass in silence:

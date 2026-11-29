@@ -7,7 +7,7 @@
 //! body is `{"Personality": {"slot": uint}}`, in the wire's deterministic encoding like every
 //! other variant (one key, so its order is the only one).
 
-use core::alloc::Allocator;
+use crate::sink::Bytes;
 
 use super::cbor::{Reader, Writer};
 use super::{WireError, variant};
@@ -17,7 +17,7 @@ use crate::Slot;
 pub(super) const NAME: &str = "Personality";
 
 /// Writes the variant's body: `{"Personality": {"slot": slot}}`.
-pub(super) fn write<A: Allocator>(to: &mut Writer<'_, A>, slot: Slot) {
+pub(super) fn write<O: Bytes>(to: &mut Writer<'_, O>, slot: Slot) {
     variant(to, NAME, 1);
     to.text("slot");
     to.uint(u64::from(slot.0));

@@ -23,13 +23,13 @@
 //! design ([`Plant::None`]) publishes the state through an atomic the turn loop loads, never
 //! touching the lock, and must pass every case.
 //!
-//! Then the wait-for graph ([`graph`], [`stall::analyze`]) under the same probe: a cycle of two
+//! Then the wait-for graph ([`graph`], [`stall::analyze_in`]) under the same probe: a cycle of two
 //! holders is one deadlock, a stalled holder with waiters behind it one convoy, and a healthy
 //! run nothing. The registry is the process's, so each test's locks have names of their own
 //! and each test reads only the rows of its own locks. Last, two real threads contend one lock
 //! and record one wait behind the holder.
 
-use std::{
+use core::{
     any::type_name,
     fmt::Write as _,
     mem,
@@ -41,8 +41,9 @@ use blaze_sim::{Broke, Broken, Config, Tape};
 
 use super::{
     Awaits, Lock, LockGuard, LockPlant, LockWait, Mode, Probe, Queued, graph, set_thread_mark,
-    stall::{self, Blocked, Snapshot, Stall, WaitRow},
+    stall::{self, Blocked, Stall, WaitRow},
 };
+use blaze_own::testing::TestHeap;
 use crate::{
     Driver,
     sim::{Faults, Sim},
@@ -529,12 +530,16 @@ fn the_oracle_catches_a_hot_lock_on_the_turn_loop() {
 
 /// The waits in progress on the locks named `names`, and only those: the registry is the
 /// process's, and other tests' waits are in it.
-fn rows_of(names: &[&str]) -> Snapshot {
-    let mut snapshot = graph::snapshot();
-    snapshot
-        .waits
-        .retain(|row| matches!(row.on, Blocked::Lock { name, .. } if names.contains(&name)));
-    snapshot
+fn rows_of(names: &[&str]) -> blaze_own::Vec<WaitRow, TestHeap> {
+    let mut waits = blaze_own::Vec::new_in(TestHeap);
+    graph::snapshot_into(&mut waits).expect("room for a test's waits");
+    waits.retain(|row| matches!(row.on, Blocked::Lock { name, .. } if names.contains(&name)));
+    waits
+}
+
+/// [`stall::analyze_in`] of `waits` on the test heap.
+fn stalls_of(waits: &[WaitRow], now_ns: u64, threshold_ns: u64) -> blaze_own::Vec<Stall<TestHeap>, TestHeap> {
+    stall::analyze_in(waits, now_ns, threshold_ns, TestHeap).expect("room for a test's analysis")
 }
 
 const CYCLE_A: &str = "dst.graph.cycle.a";
@@ -592,11 +597,11 @@ fn a_cycle_of_two_holders(tape: &Tape) {
         })
         .collect(); // alloc: a test's waits
     let names = [CYCLE_A, CYCLE_B];
-    let early = stall::analyze(&rows_of(&names), ns(sim.now()), threshold);
+    let early = stalls_of(&rows_of(&names), ns(sim.now()), threshold);
     assert!(early.is_empty(), "a stall before the threshold passed: {early:?}");
     sim.advance(us(threshold_us) + past);
     let now = ns(sim.now());
-    let stalls = stall::analyze(&rows_of(&names), now, threshold);
+    let stalls = stalls_of(&rows_of(&names), now, threshold);
     let [Stall::Deadlock { cycle }] = stalls.as_slice() else {
         panic!("not one deadlock: {stalls:?}");
     };
@@ -615,12 +620,12 @@ fn a_cycle_of_two_holders(tape: &Tape) {
         assert_eq!(row.holder, Some(want_holder), "{row:?}");
         assert_eq!(row.span, span_of(row.thread), "{row:?}");
     }
-    let line = stalls[0].line(now);
+    let line = format!("{}", stalls[0].said(now)); // alloc: a test's check
     assert!(line.starts_with("deadlock:") && line.contains(CYCLE_A) && line.contains(CYCLE_B), "{line}");
     drop(bystanders);
     drop((q1, q2));
     drop((held_a, held_b));
-    assert!(rows_of(&names).waits.is_empty(), "a wait outlived its end");
+    assert!(rows_of(&names).is_empty(), "a wait outlived its end");
 }
 
 const CONVOY: &str = "dst.graph.convoy";
@@ -656,13 +661,13 @@ fn a_stalled_holder_with_waiters(tape: &Tape) {
         queued.push((id, lock.enqueue()));
     }
     let names = [CONVOY];
-    let early = stall::analyze(&rows_of(&names), ns(sim.now()), threshold);
+    let early = stalls_of(&rows_of(&names), ns(sim.now()), threshold);
     assert!(early.is_empty(), "a stall before the threshold passed: {early:?}");
     // The head's critical section: at least the threshold of work, and a stall.
     let took = sim.critical_section(us(threshold_us));
     assert!(took >= us(threshold_us) && took <= us(threshold_us) + most, "took {took:?}");
     let now = sim.now();
-    let stalls = stall::analyze(&rows_of(&names), ns(now), threshold);
+    let stalls = stalls_of(&rows_of(&names), ns(now), threshold);
     let [Stall::Convoy { head, head_wait, holds, waiters, oldest }] = stalls.as_slice() else {
         panic!("not one convoy: {stalls:?}");
     };
@@ -679,7 +684,7 @@ fn a_stalled_holder_with_waiters(tape: &Tape) {
             Err(_) => panic!("waiter {id}: the lock is held after its holder let go"),
         }
     }
-    assert!(rows_of(&names).waits.is_empty(), "a wait outlived its end");
+    assert!(rows_of(&names).is_empty(), "a wait outlived its end");
     let recorded = probe.recorded();
     assert_eq!(recorded.len(), n as usize, "{recorded:?}");
     let first_since = recorded[0].start_ns;
@@ -744,8 +749,8 @@ fn analyze_is_the_same_for_every_order_of_the_rows() {
         sorted.sort_unstable_by_key(|row| row.thread);
         let mut drawn = sorted.clone(); // alloc: a test's rows
         tape.shuffle(&mut drawn, "row order");
-        let want = stall::analyze(&Snapshot { waits: sorted }, now, threshold);
-        let got = stall::analyze(&Snapshot { waits: drawn.clone() }, now, threshold);
+        let want = stalls_of(&sorted, now, threshold);
+        let got = stalls_of(&drawn, now, threshold);
         assert_eq!(got, want, "rows in the order {drawn:?}");
         let [Stall::Deadlock { cycle }, convoy] = want.as_slice() else {
             panic!("not one deadlock, then one stall: {want:?}");
@@ -811,7 +816,7 @@ fn a_healthy_run(tape: &Tape) {
     for round in 0..tape.int_in(0..=8u64, "uncontended rounds") {
         probe.act(1 + round % 3, sim.now());
         let guard = lock.try_lock().expect("no one holds it");
-        assert!(rows_of(&names).waits.is_empty(), "an uncontended lock left a row");
+        assert!(rows_of(&names).is_empty(), "an uncontended lock left a row");
         sim.critical_section(us(tape.int_in(0..=100u64, "section us")));
         drop(guard);
     }
@@ -825,7 +830,7 @@ fn a_healthy_run(tape: &Tape) {
     }
     let took = sim.critical_section(work);
     assert_eq!(took, work, "a section stalled with stalls off");
-    let stalls = stall::analyze(&rows_of(&names), ns(sim.now()), threshold);
+    let stalls = stalls_of(&rows_of(&names), ns(sim.now()), threshold);
     assert!(stalls.is_empty(), "a healthy run reported {stalls:?}");
     probe.act(HEAD, sim.now());
     drop(held);
@@ -836,7 +841,7 @@ fn a_healthy_run(tape: &Tape) {
             Err(_) => panic!("waiter {id}: the lock is held after its holder let go"),
         }
     }
-    assert!(rows_of(&names).waits.is_empty(), "a wait outlived its end");
+    assert!(rows_of(&names).is_empty(), "a wait outlived its end");
     assert_eq!(probe.recorded().len(), n as usize);
 }
 
@@ -893,12 +898,9 @@ fn a_convoys_oldest_is_the_same_whatever_order_its_rows_came_in() {
         site: None,
     };
     let oldest_of = |order: [u64; 2]| {
-        let mut snapshot = Snapshot::default();
-        for thread in order {
-            snapshot.waits.push(wait(thread));
-        }
-        assert_eq!(snapshot.waits[0].thread, order[0]);
-        let stalls = stall::analyze(&snapshot, 3_000 + 1_000_000, 1_000_000);
+        let waits = order.map(wait);
+        assert_eq!(waits[0].thread, order[0]);
+        let stalls = stalls_of(&waits, 3_000 + 1_000_000, 1_000_000);
         let [Stall::Convoy { waiters: 2, oldest, .. }] = stalls.as_slice() else {
             panic!("not one convoy of two: {stalls:?}");
         };

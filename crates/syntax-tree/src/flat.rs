@@ -45,15 +45,13 @@ mod block;
 mod budget;
 mod image;
 
-use std::{
+use core::{
     cell::Cell,
     fmt,
     hash::{Hash, Hasher},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
+use std::sync::{Arc, OnceLock};
 
 use blaze_ids::{
     bits::{rank_in, BitSlice, BitSliceMut},
@@ -432,9 +430,9 @@ impl Part {
     }
 
     fn heap_size(&self) -> usize {
-        let errors = self.errors.len() * std::mem::size_of::<(TextRange, Box<str>)>()
+        let errors = self.errors.len() * core::mem::size_of::<(TextRange, Box<str>)>()
             + self.errors.iter().map(|it| it.1.len()).sum::<usize>();
-        std::mem::size_of::<FlatTree>() + self.tree.heap_size() + errors
+        core::mem::size_of::<FlatTree>() + self.tree.heap_size() + errors
     }
 }
 
@@ -715,6 +713,13 @@ fn text_shift(placed: &[Placed], g: usize) -> (u32, u32) {
 }
 
 impl FlatTree {
+    /// The tag this tree's bytes count against ([`budget`]): what a cursor's side tables over it
+    /// are kept in too.
+    #[inline]
+    pub(crate) fn tag(&self) -> blaze_mem::Tag {
+        self.block.tag()
+    }
+
     /// The tree over `source` of `columns`, with [`FlatTree::ranks`] counted from its node bits,
     /// its `kept` nodes that [`keeps`] their hashes (ascending, the `n`th `kept_at(n)` with its
     /// hash or 0) and its lazy nodes: every column in one allocation, the block. The columns
@@ -842,9 +847,9 @@ impl FlatTree {
     /// their errors, not the source it shares.
     pub fn heap_size(&self) -> usize {
         let lazy = self.lazy.as_ref().map_or(0, |lazy| {
-            std::mem::size_of::<Lazy>()
+            core::mem::size_of::<Lazy>()
                 + lazy.nodes.len() * 4
-                + lazy.parts.len() * std::mem::size_of::<OnceLock<Part>>()
+                + lazy.parts.len() * core::mem::size_of::<OnceLock<Part>>()
                 + lazy.parts.iter().filter_map(|it| it.get()).map(Part::heap_size).sum::<usize>()
         });
         self.block.held() + lazy
@@ -954,7 +959,7 @@ impl FlatTree {
     pub fn children_with_tokens(&self, at: u32) -> impl Iterator<Item = u32> + '_ {
         let end = self.end(at);
         let mut next = at + 1;
-        std::iter::from_fn(move || {
+        core::iter::from_fn(move || {
             let it = next;
             (it < end).then(|| {
                 next = self.end(it);
@@ -1838,7 +1843,7 @@ impl FlatTree {
                 Some(with) => &with.words[..],
                 None => &self.words[it.lo as usize..it.hi as usize],
             });
-            std::iter::once(&self.words[from as usize..to as usize]).chain(spliced)
+            core::iter::once(&self.words[from as usize..to as usize]).chain(spliced)
         });
         let parents = splices_and_gaps().map(|g| {
             let (from, to) = gaps(g);
@@ -2334,7 +2339,7 @@ mod tests {
         for child in children.iter_mut() {
             if let Shape::Node(kind, grandchildren, None) = child {
                 if rng.below(3) == 0 {
-                    *child = lazy_node(*kind, std::mem::take(grandchildren));
+                    *child = lazy_node(*kind, core::mem::take(grandchildren));
                     continue;
                 }
             }
@@ -2482,7 +2487,7 @@ mod tests {
         }
 
         fn ancestors(&self, from: Option<usize>) -> impl Iterator<Item = usize> + '_ {
-            std::iter::successors(from, |&it| self.elements[it].parent)
+            core::iter::successors(from, |&it| self.elements[it].parent)
         }
 
         /// The token after (`next`) or before a token, its first or last token of the first
@@ -2559,7 +2564,7 @@ mod tests {
         /// What stepping down by [`Self::child_at_range`] from `at` finds first of `kind` at
         /// `range`.
         fn stepped(&self, at: usize, range: TextRange, kind: SyntaxKind) -> Option<usize> {
-            std::iter::successors(Some(at), |&it| {
+            core::iter::successors(Some(at), |&it| {
                 self.child_at_range(it, range).filter(|&child| !self.is_token(child))
             })
             .find(|&it| self.elements[it].range == range && self.elements[it].kind == kind)
@@ -2738,7 +2743,7 @@ mod tests {
                         );
                         for kind in (0..5).chain(100..105).map(SyntaxKind) {
                             let stepped = |from: &SyntaxNode| {
-                                std::iter::successors(Some(from.clone()), |it| {
+                                core::iter::successors(Some(from.clone()), |it| {
                                     it.child_or_token_at_range(at)?.into_node()
                                 })
                                 .find(|it| it.text_range() == at && it.kind() == kind)
@@ -2836,7 +2841,7 @@ mod tests {
                 assert_eq!(model.describe(token.copied()), describe(found));
             }
             let mut odd = f.children_where();
-            let by_kind = std::iter::from_fn(|| odd.next_where(|it| it.0 % 2 == 1));
+            let by_kind = core::iter::from_fn(|| odd.next_where(|it| it.0 % 2 == 1));
             let by_kind: Vec<Described> = by_kind.map(|it| describe(Some(it.into()))).collect();
             let children: Vec<Described> = (element.children.iter().copied())
                 .filter(|&it| !model.is_token(it) && model.elements[it].kind.0 % 2 == 1)
@@ -3582,7 +3587,7 @@ mod tests {
     }
 
     fn ancestors_in(tree: &FlatTree, at: u32) -> Vec<u32> {
-        std::iter::successors(tree.parent(at), |&it| tree.parent(it)).collect()
+        core::iter::successors(tree.parent(at), |&it| tree.parent(it)).collect()
     }
 
     /// Whether node `at` of `tree` keeps its hash and has made it.
@@ -3806,7 +3811,7 @@ mod tests {
             }
             let nodes: Vec<u32> = (0..tree.len()).filter(|&it| !tree.is_token(it)).collect();
             let ats: Vec<u32> = match nested {
-                true => std::iter::once(0)
+                true => core::iter::once(0)
                     .chain((0..6).map(|_| nodes[rng.below(nodes.len() as u64) as usize]))
                     .collect(),
                 false => nodes,
@@ -3889,7 +3894,7 @@ mod tests {
         let copy = rows.clone_subtree_without(elided.iter());
         assert_eq!(**copy.flat_tree().unwrap(), tree.subtree_without(at, &numbers, None));
         assert_eq!(**copy.flat_tree().unwrap(), without_in_turn(&tree, at, &numbers));
-        let alone = rows.clone_subtree_without(std::iter::empty::<&SyntaxNode>());
+        let alone = rows.clone_subtree_without(core::iter::empty::<&SyntaxNode>());
         assert_eq!(**alone.flat_tree().unwrap(), tree.subtree(at));
     }
 
@@ -3959,6 +3964,6 @@ mod tests {
         let hashes =
             |tree: &FlatTree| tree.kept.hashes.iter().map(|it| it.value()).collect::<Vec<_>>();
         assert_eq!(hashes(&clone), hashes(&tree));
-        assert!(!std::ptr::eq(clone.words.as_ptr(), tree.words.as_ptr()));
+        assert!(!core::ptr::eq(clone.words.as_ptr(), tree.words.as_ptr()));
     }
 }

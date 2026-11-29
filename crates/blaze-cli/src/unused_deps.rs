@@ -902,12 +902,11 @@ pub(crate) fn collect(
                     continue;
                 }
                 scanned.push(path);
-                let file_id = one
-                    .made
-                    .as_ref()
-                    .ok()
-                    .and_then(crate::engine_tasks::data_digest_of)
-                    .or_else(|| row_index.get(path).copied());
+                let digest = match one.made.as_ref().ok() {
+                    Some(record) => crate::engine_tasks::data_digest_of(record)?,
+                    None => None,
+                };
+                let file_id = digest.or_else(|| row_index.get(path).copied());
                 if !scan_file_cached(cx, root, store, path, file_id, &code_idents, &mut code_used, kept_keys, &mut scratch)? {
                     code_scan_complete = false;
                     dev_scan_complete = false;
@@ -941,11 +940,12 @@ pub(crate) fn collect(
         let mut build_scan_complete = true;
         if !build_idents.is_empty() && member.has_build_script {
             if let Some(build_path) = member.build_script_path {
-                let file_id = outlined
-                    .iter()
-                    .find(|one| core::str::from_utf8(&one.path).ok() == Some(build_path))
-                    .and_then(|one| one.made.as_ref().ok().and_then(crate::engine_tasks::data_digest_of))
-                    .or_else(|| row_index.get(build_path).copied());
+                let made = outlined.iter().find(|one| core::str::from_utf8(&one.path).ok() == Some(build_path)).and_then(|one| one.made.as_ref().ok());
+                let digest = match made {
+                    Some(record) => crate::engine_tasks::data_digest_of(record)?,
+                    None => None,
+                };
+                let file_id = digest.or_else(|| row_index.get(build_path).copied());
                 if !scan_file_cached(cx, root, store, build_path, file_id, &build_idents, &mut build_used, kept_keys, &mut scratch)? {
                     build_scan_complete = false;
                 }

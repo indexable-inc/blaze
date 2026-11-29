@@ -17,7 +17,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{NONE, coalesce_cfg, dead, each, filled, Item},
+    dce::{NONE, coalesce_cfg, dead, each, filled, for_each_use, Item},
 };
 use crate::{Block, BlockKind, Func, Op, Ty, View, verify};
 
@@ -100,19 +100,6 @@ fn is_outer_invariant(
     let vi = to_idx(val);
     let vb = at(inst_block, vi);
     (!at(in_loop, to_idx(vb)) && vb <= preheader) || is_pure_const(view, vi)
-}
-
-fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
-    each(view, inst, |item| match item {
-        Item::Value(v) => f(v),
-        Item::Edge(edge) => {
-            if let Some((start, count)) = edge.args {
-                for k in 0..count {
-                    f(at(view.extra, start + k));
-                }
-            }
-        }
-    });
 }
 
 enum UnswitchKind<A: Allocator> {

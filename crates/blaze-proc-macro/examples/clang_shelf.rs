@@ -12,7 +12,7 @@ use std::{process::ExitCode, time::Duration};
 
 use blaze_build_script::toolchain::clang_pin;
 use blaze_pins::{CLANG_JSON, CLANG_PATH};
-use blaze_http::{Event, Method, Request, driver::Handle};
+use blaze_http::{ConfigOpts, Event, Method, Request, driver::Handle};
 use blaze_proc_macro::record::native_world;
 use bstd::{fs::Durable, mem::TASK_FRAME, path::Path as BPath};
 
@@ -29,10 +29,6 @@ const APPEND_BUDGET: Duration = Duration::from_secs(60);
 /// How long one wait for the download's next event may last: past it, the download is stuck.
 const WITHIN: Duration = Duration::from_secs(60);
 
-fn hex(bytes: &[u8]) -> std::string::String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn main() -> ExitCode {
     let args: std::vec::Vec<std::string::String> = std::env::args().collect();
     let [_, shelf] = args.as_slice() else {
@@ -40,7 +36,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let pin = clang_pin(CLANG_JSON, HOST).unwrap_or_else(|error| panic!("{error}"));
-    let want = hex(&pin.sha256);
+    let want = blaze_hex::Hex(&pin.sha256).to_string();
     let url = format!("{}/{}", pin.release, pin.name);
     let (io, root) = native_world(std::path::Path::new(shelf)).unwrap_or_else(|error| panic!("the shelf {shelf}: {error}"));
     let cx = || io.cx(APPEND_BUDGET, TASK_FRAME).unwrap_or_else(|_| panic!("the shelf {shelf}: the world stopped"));
@@ -50,11 +46,20 @@ fn main() -> ExitCode {
     let done = BPath::new(&done_name).expect("a relative path");
     let file = root.create(&cx(), &part).unwrap_or_else(|error| panic!("{shelf}/{part_name}: {error}"));
 
-    let tls = blaze_http::roots::system(blaze_http::roots::Places { cert_file: None, cert_dir: None })
+    // The program's entry hands out the process's heap (a plain `fn main`, `Heap::process`'s one
+    // caller here): the roots as read on it, and the client, which crosses to its driver's
+    // thread, with its requests and answers on its shared handle.
+    let heap = blaze_own::Heap::process();
+    let tls = blaze_http::roots::system(blaze_http::roots::Places { cert_file: None, cert_dir: None }, heap.alloc())
         .unwrap_or_else(|error| panic!("the machine's TLS roots: {error}"));
-    let client = blaze_http::Client::new(blaze_http::Config::new(tls, "blaze-clang-shelf", Duration::from_secs(60)));
+    let client = blaze_http::Client::new(blaze_http::Config::new(ConfigOpts {
+        tls,
+        user_agent: "blaze-clang-shelf",
+        timeout: Duration::from_secs(60),
+        alloc: heap.shared(),
+    }));
     let handle = Handle::spawn(client, 1).unwrap_or_else(|error| panic!("blaze-http's driver: {error}"));
-    let mut request = Request::get(url.clone());
+    let mut request = Request::get(&url, heap.shared());
     request.method = Method::Get;
     request.gzip = false;
     request.most = pin.size;
@@ -93,7 +98,7 @@ fn main() -> ExitCode {
     }
     file.append(&cx(), &held, Durable::No).unwrap_or_else(|error| panic!("{shelf}/{part_name}: {error}"));
     file.close(&cx(), Durable::Yes).unwrap_or_else(|error| panic!("{shelf}/{part_name}: {error}"));
-    let digest = hex(&sha.finish());
+    let digest = blaze_hex::Hex(&sha.finish()).to_string();
     if got != pin.size || digest != want {
         root.remove(&cx(), &part, Durable::Yes).unwrap_or_else(|error| panic!("{shelf}/{part_name}: {error}"));
         eprintln!(

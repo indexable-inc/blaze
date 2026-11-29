@@ -97,9 +97,13 @@ fn example_as_json() {
         r#""blocks":{"all":["blaze-engine","blaze-cargo"],"what":"packages","count":247,"notable":["blaze-engine"]},"#,
         r#""causes":[],"headline":[{"Plain":"llvm-sys can't find LLVM"}],"severity":"Error"}"#,
     );
-    assert_eq!(json(&example()), expected);
-    let back: Report = sonic_rs::from_str(expected).unwrap();
+    let alloc = blaze_own::testing::heap().alloc();
+    assert_eq!(json(&example(), alloc).as_str(), expected);
+    let back: Report = blaze_json::from_slice_in(expected.as_bytes(), blaze_json::Limits::SHIPPED, alloc).unwrap();
     assert_eq!(back, example());
+    // The `--message-format=json` line wraps the same text.
+    let line = crate::json_message(&example(), alloc);
+    assert_eq!(line.as_str(), format!("{{\"reason\":\"blaze-report\",\"report\":{expected}}}"));
 }
 
 #[test]
@@ -144,14 +148,30 @@ fn renders_the_same_twice() {
 
 #[test]
 fn cbor_is_deterministic_and_in_key_order() {
-    let mut writer = blaze_protocol::cbor::Writer::new();
-    let mut bytes = Vec::new();
-    writer.append(&mut bytes, &example().cause(Report::text("inner", None))).unwrap();
-    // Every struct declares its fields in key order: nothing was put in order on the way.
-    assert_eq!(writer.permuted(), 0);
-    blaze_protocol::cbor::check(&bytes).unwrap();
-    let back: Report = blaze_protocol::cbor::from_slice(&bytes).unwrap();
-    assert_eq!(back, example().cause(Report::text("inner", None)));
+    use blaze_data::{Order, ToValue, Visit, Walk};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let report = example().cause(Report::text("inner", None));
+    let value = report.to_value(alloc);
+    // Every struct declares its fields in deterministic CBOR's key order (the shorter key first,
+    // then bytewise) and its value inserts them so: the writer has nothing to put in order.
+    let keys = |order: Order| {
+        let mut keys = blaze_own::Vec::new_in(alloc);
+        for visit in Walk::new_in(&value, order, alloc) {
+            if let Visit::Key(_, key) = visit {
+                keys.push(key);
+            }
+        }
+        keys
+    };
+    assert_eq!(keys(Order::Insertion).as_slice(), keys(Order::LengthFirst).as_slice());
+    let bytes = blaze_cbor::to_vec_in(&value, alloc);
+    // The same report gives the same bytes.
+    assert_eq!(bytes.as_slice(), blaze_cbor::to_vec_in(&report.to_value(alloc), alloc).as_slice());
+    // The reader refuses any encoding that is not the deterministic one.
+    let read = blaze_cbor::read_in(bytes.as_slice(), blaze_cbor::Limits::SHIPPED, alloc).unwrap();
+    let back: Report = blaze_data::Cursor::root(&read, alloc).get().unwrap();
+    assert_eq!(back, report);
 }
 
 #[test]
@@ -323,21 +343,23 @@ fn escapes() {
 
 #[test]
 fn config() {
-    assert_eq!(Config::from_toml("[update]\nchannel = \"main\"\n"), Ok(Config::DEFAULT));
+    let alloc = blaze_own::testing::heap().alloc();
+    assert_eq!(Config::from_toml("[update]\nchannel = \"main\"\n", alloc), Ok(Config::DEFAULT));
     let config = Config::from_toml(
         "[terminal]\ncolor = \"never\"\nnotify = \"off\"\nnotify_after_secs = 30\n",
+        alloc,
     )
     .unwrap();
     assert_eq!(config.color, terminal::Color::Never);
     assert_eq!(config.notify, terminal::Notify::Off);
     assert_eq!(config.notify_after_secs, 30);
     assert!(
-        Config::from_toml("[terminal]\ncolor = \"blue\"\n")
+        Config::from_toml("[terminal]\ncolor = \"blue\"\n", alloc)
             .unwrap_err()
             .to_string()
             .contains("terminal.color` (line 2, column 9) takes")
     );
-    assert!(Config::from_toml("[terminal]\nbeep = true\n").unwrap_err().to_string().contains("`beep`"));
+    assert!(Config::from_toml("[terminal]\nbeep = true\n", alloc).unwrap_err().to_string().contains("`beep`"));
 }
 
 #[test]

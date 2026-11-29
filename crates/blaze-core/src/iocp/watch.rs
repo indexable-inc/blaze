@@ -72,7 +72,7 @@ impl Watching {
                 wide.as_ptr(),
                 FILE_LIST_DIRECTORY,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
+                core::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
                 Handle::NULL,
@@ -111,7 +111,7 @@ impl Watching {
                 BUFFER as u32,
                 Bool::TRUE,
                 FILTER,
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 overlapped,
                 None,
             )
@@ -130,7 +130,7 @@ impl Watching {
         // SAFETY: the read's completion was taken, so the system writes the buffer no more; it
         // wrote `got` bytes of it, read here as bytes while the watch holds it.
         let bytes =
-            unsafe { std::slice::from_raw_parts(self.buffer.ptr().cast_const(), got.min(BUFFER)) };
+            unsafe { core::slice::from_raw_parts(self.buffer.ptr().cast_const(), got.min(BUFFER)) };
         let Scratch { name, joined, spans } = scratch;
         joined.clear();
         spans.clear();

@@ -12,6 +12,8 @@ mod enter_once_tests;
 #[cfg(test)]
 mod failed_once_tests;
 #[cfg(test)]
+mod field_default_keys_tests;
+#[cfg(test)]
 mod fn_text_tests;
 pub mod goals;
 pub mod head;

@@ -63,7 +63,7 @@ impl Listener {
     }
 
     /// The address a TCP listen was given (its port, where it asked for port 0).
-    pub(crate) fn local_addr(&self) -> Option<std::net::SocketAddr> {
+    pub(crate) fn local_addr(&self) -> Option<core::net::SocketAddr> {
         match self {
             Listener::Unix { .. } => None,
             Listener::Tcp(listener, _) => listener.local_addr().ok(),
@@ -338,7 +338,7 @@ fn inherited(root: &Path, fd: RawFd, at: &crate::FileName) -> io::Result<Listene
     // SAFETY: the system wrote a `sockaddr_un` (its family is AF_UNIX), which `storage` holds.
     let un = unsafe { &*(&raw const storage).cast::<sys::sockaddr_un>() };
     let named = (len as usize)
-        .saturating_sub(std::mem::offset_of!(sys::sockaddr_un, sun_path))
+        .saturating_sub(core::mem::offset_of!(sys::sockaddr_un, sun_path))
         .min(un.sun_path.len());
     let named = &un.sun_path[..named];
     let bound = &named[..named.iter().position(|&it| it == 0).unwrap_or(named.len())];
@@ -379,7 +379,7 @@ fn accepting(
     const OPTIONS: usize = 24 + 164;
     // Larger than `socket_fdinfo` (792 bytes): the call refuses a smaller buffer only.
     let mut info = [0u64; 256];
-    let size = std::mem::size_of_val(&info) as c_int;
+    let size = core::mem::size_of_val(&info) as c_int;
     let pid = blaze_sys::posix::thread::getpid();
     // SAFETY: `info` is valid for writes of `size` bytes, and the call writes at most that.
     let got = unsafe {
@@ -566,7 +566,7 @@ pub(crate) fn sockaddr(root: &Path, at: &Address) -> io::Result<SockAddr> {
             for (to, &from) in un.sun_path.iter_mut().zip(bytes) {
                 *to = from as core::ffi::c_char;
             }
-            let len = std::mem::offset_of!(sys::sockaddr_un, sun_path) + bytes.len() + 1;
+            let len = core::mem::offset_of!(sys::sockaddr_un, sun_path) + bytes.len() + 1;
             Ok((len, sys::AF_UNIX))
         })?,
         Address::Inherited { .. } => return Err(not_connectable(at)),

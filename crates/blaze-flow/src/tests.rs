@@ -1,7 +1,6 @@
 //! The simulations (an oracle and a planted bug each) and the fixtures from the written sources
 //! (flow.md: the Reference, RFC 2094, RFC 2025, the Polonius book).
 
-use std::alloc::Global;
 use std::collections::BTreeSet;
 use std::format;
 use std::string::String;
@@ -19,10 +18,10 @@ const S: Span = Span { lo: 0, hi: 0 };
 // ---------------------------------------------------------------- random flows from a tape
 
 /// A random small flow: up to 5 locals, 4 projections, 4 origins, 5 blocks of up to 4 rows.
-fn random_flow(t: &Tape) -> Flow<Global> {
+fn random_flow(t: &Tape) -> Flow<blaze_own::Alloc<'static>> {
     let locals = 2 + t.below(4, "locals") as u32;
     let args = t.below(u64::from(locals), "args") as u32;
-    let mut b = FlowBuilder::new_in(locals, args, Global);
+    let mut b = FlowBuilder::new_in(locals, args, crate::test_alloc());
     let mut places: Vec<Place> = (0..locals).map(Place).collect();
     for _ in 0..t.below(5, "projections") {
         let parent = places[t.index(places.len(), "parent")];
@@ -140,7 +139,7 @@ type Found = BTreeSet<(Point, Place, MoveFindingKind)>;
 /// times (enough for a gen/kill fact: a path to the last move, then a cycle-free path on to the
 /// use, may share each block twice and the use's block once more), keep one concrete
 /// uninitialized flag per place, and record a finding wherever the rule holds on that path.
-fn oracle_moves(flow: &Flow<Global>) -> Result<Found, Broke> {
+fn oracle_moves(flow: &Flow<blaze_own::Alloc<'static>>) -> Result<Found, Broke> {
     let m = flow.places.len();
     let mut found = Found::new();
     let entry: Vec<bool> = (0..m)
@@ -255,7 +254,7 @@ fn oracle_moves(flow: &Flow<Global>) -> Result<Found, Broke> {
 fn moves_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let flow = random_flow(t);
     crate::loans::assert_tiers_equal_for_fixture(&flow);
-    let got: Found = match check_moves_planted(&flow, plant, Global) {
+    let got: Found = match check_moves_planted(&flow, plant, crate::test_alloc()) {
         Ok(v) => v.iter().map(|f| (f.at, f.place, f.kind)).collect(),
         Err(b) => return Err(Broke::Harness(format!("{b:?}"))),
     };
@@ -289,9 +288,9 @@ fn move_check_control_intersecting_join() {
 fn tiers_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let flow = random_flow(t);
     let harness = |b| Broke::Harness(format!("{b:?}"));
-    let facts = facts(&flow, Global).map_err(harness)?;
-    let one = tier_one(&flow, &facts, plant, Global).map_err(harness)?;
-    let two = tier_two(&flow, &facts, plant, Global).map_err(harness)?;
+    let facts = facts(&flow, crate::test_alloc()).map_err(harness)?;
+    let one = tier_one(&flow, &facts, plant, crate::test_alloc()).map_err(harness)?;
+    let two = tier_two(&flow, &facts, plant, crate::test_alloc()).map_err(harness)?;
     if one == TierOne::Accepted && !two.is_empty() {
         let mut text = String::new();
         let _ = flow.print(&mut text);
@@ -321,16 +320,16 @@ fn tiers_control_tier_one_unclosed() {
 
 // ---------------------------------------------------------------- fixtures: the Reference's moves
 
-fn finish(b: FlowBuilder<Global>) -> Flow<Global> {
+fn finish(b: FlowBuilder<blaze_own::Alloc<'static>>) -> Flow<blaze_own::Alloc<'static>> {
     match b.finish() {
         Ok(f) => f,
         Err(e) => panic!("{e:?}"),
     }
 }
 
-fn kinds(flow: &Flow<Global>) -> Vec<(Stmt, Place, MoveFindingKind)> {
+fn kinds(flow: &Flow<blaze_own::Alloc<'static>>) -> Vec<(Stmt, Place, MoveFindingKind)> {
     crate::loans::assert_tiers_equal_for_fixture(flow);
-    match check_moves(flow, Global) {
+    match check_moves(flow, crate::test_alloc()) {
         Ok(v) => v.iter().map(|f| (f.at.stmt(), f.place, f.kind)).collect(),
         Err(b) => panic!("{b:?}"),
     }
@@ -341,7 +340,7 @@ fn kinds(flow: &Flow<Global>) -> Vec<(Stmt, Place, MoveFindingKind)> {
 /// is refused at the second move; with `s = new` between, accepted.
 #[test]
 fn reference_moved_local_until_reinitialized() {
-    let mut b = FlowBuilder::new_in(4, 1, Global);
+    let mut b = FlowBuilder::new_in(4, 1, crate::test_alloc());
     let bb = b.block();
     b.start(bb);
     b.assign(Place(0), Operand::Const, S);
@@ -354,7 +353,7 @@ fn reference_moved_local_until_reinitialized() {
     let _ = flow.print(&mut text);
     assert_eq!(text, "bb0:\n  s0 _0 = const\n  s1 _2 = move _1\n  s2 _3 = move _1\n  s3 return\n");
 
-    let mut b = FlowBuilder::new_in(4, 1, Global);
+    let mut b = FlowBuilder::new_in(4, 1, crate::test_alloc());
     let bb = b.block();
     b.start(bb);
     b.assign(Place(0), Operand::Const, S);
@@ -371,7 +370,7 @@ fn reference_moved_local_until_reinitialized() {
 /// assigning into a moved-from local's field is refused.
 #[test]
 fn reference_fields_boxes_and_borrows() {
-    let mut b = FlowBuilder::new_in(6, 3, Global);
+    let mut b = FlowBuilder::new_in(6, 3, crate::test_alloc());
     let (x0, x1) = (b.project(Place(1), Proj::Field(0)), b.project(Place(1), Proj::Field(1)));
     let r = b.project(Place(2), Proj::Deref);
     let boxed = b.project(Place(3), Proj::DerefBox);
@@ -404,7 +403,7 @@ fn reference_fields_boxes_and_borrows() {
 /// is an open drop.
 #[test]
 fn drop_kinds_from_the_same_result() {
-    let mut b = FlowBuilder::new_in(4, 3, Global);
+    let mut b = FlowBuilder::new_in(4, 3, crate::test_alloc());
     let x0 = b.project(Place(2), Proj::Field(0));
     let (b0, b1, b2) = (b.block(), b.block(), b.block());
     b.start(b0);
@@ -420,7 +419,7 @@ fn drop_kinds_from_the_same_result() {
     b.ret(S);
     let flow = finish(b);
     crate::loans::assert_tiers_equal_for_fixture(&flow);
-    let st = match inits(&flow, Plant::None, Global) {
+    let st = match inits(&flow, Plant::None, crate::test_alloc()) {
         Ok(st) => st,
         Err(e) => panic!("{e:?}"),
     };
@@ -430,13 +429,13 @@ fn drop_kinds_from_the_same_result() {
 
 // ---------------------------------------------------------------- fixtures: RFC 2094's problem cases
 
-fn tiers(flow: &Flow<Global>) -> (TierOne, Vec<BorrowFinding>) {
-    let f = match facts(flow, Global) {
+fn tiers(flow: &Flow<blaze_own::Alloc<'static>>) -> (TierOne, Vec<BorrowFinding>) {
+    let f = match facts(flow, crate::test_alloc()) {
         Ok(f) => f,
         Err(e) => panic!("{e:?}"),
     };
-    let one = tier_one(flow, &f, Plant::None, Global);
-    let two = tier_two(flow, &f, Plant::None, Global);
+    let one = tier_one(flow, &f, Plant::None, crate::test_alloc());
+    let two = tier_two(flow, &f, Plant::None, crate::test_alloc());
     match (one, two) {
         (Ok(one), Ok(two)) => (one, two.iter().copied().collect()),
         (a, b) => panic!("{a:?} {b:?}"),
@@ -449,7 +448,7 @@ fn tiers(flow: &Flow<Global>) -> (TierOne, Vec<BorrowFinding>) {
 #[test]
 fn rfc2094_problem_case_1() {
     // _1 data (arg), _2 slice, _3 the receiver temporary, _4 unit.
-    let mut b = FlowBuilder::new_in(5, 1, Global);
+    let mut b = FlowBuilder::new_in(5, 1, crate::test_alloc());
     let (os, o2) = (b.origin(false), b.origin(false));
     b.mentions(2, os);
     b.mentions(3, o2);
@@ -471,7 +470,7 @@ fn rfc2094_problem_case_1() {
 #[test]
 fn rfc2094_problem_case_2() {
     // _1 map (arg), _2 receiver temp, _3 result, _4 insert's receiver, _5 unit.
-    let mut b = FlowBuilder::new_in(6, 1, Global);
+    let mut b = FlowBuilder::new_in(6, 1, crate::test_alloc());
     let (o1, or, o2) = (b.origin(false), b.origin(false), b.origin(false));
     b.mentions(2, o1);
     b.mentions(3, or);
@@ -504,7 +503,7 @@ fn rfc2094_problem_case_2() {
 fn rfc2094_problem_case_3() {
     // _0 the returned &'m mut V, _1 map: &'m mut HashMap (arg), _2 temp, _3 result,
     // _4 insert's receiver, _5 unit, _6 the second lookup's receiver.
-    let mut b = FlowBuilder::new_in(7, 1, Global);
+    let mut b = FlowBuilder::new_in(7, 1, crate::test_alloc());
     let om = b.origin(true);
     let (o1, or, o2, o3) = (b.origin(false), b.origin(false), b.origin(false), b.origin(false));
     b.mentions(0, om);
@@ -547,7 +546,7 @@ fn rfc2094_problem_case_3() {
 fn rfc2094_problem_case_4() {
     // _0 result: Vec<&'a mut T>, _1 list (arg), _2 &mut value temp, _3 &mut next temp,
     // _4 n: Option<&mut List>, _5 unit.
-    let mut b = FlowBuilder::new_in(6, 1, Global);
+    let mut b = FlowBuilder::new_in(6, 1, crate::test_alloc());
     let oa = b.origin(true);
     let (ol, o1, o2, on) = (b.origin(false), b.origin(false), b.origin(false), b.origin(false));
     b.mentions(0, oa);
@@ -585,7 +584,7 @@ fn rfc2094_problem_case_4() {
 /// naming the mutable loan at the shared borrow.
 #[test]
 fn live_mutable_loan_then_shared_borrow_is_refused() {
-    let mut b = FlowBuilder::new_in(5, 1, Global);
+    let mut b = FlowBuilder::new_in(5, 1, crate::test_alloc());
     let (or, os) = (b.origin(false), b.origin(false));
     b.mentions(2, or);
     b.mentions(3, os);
@@ -601,7 +600,7 @@ fn live_mutable_loan_then_shared_borrow_is_refused() {
         tiers(&flow),
         (TierOne::Refused, std::vec![BorrowFinding::Invalidated { at: Point::start(Stmt(2)), loan: l, span: S, returned: false }])
     );
-    match check_body(&flow, Global) {
+    match check_body(&flow, crate::test_alloc()) {
         Ok(r) => {
             assert!(r.proof.is_none() && r.borrows.len() == 1);
             // The finding's three parts: the mutable borrow of `_1` at s1, the conflict at s2,
@@ -631,7 +630,7 @@ fn live_mutable_loan_then_shared_borrow_is_refused() {
 fn the_later_use_is_the_one_that_keeps_the_loan_live() {
     for control in [false, true] {
         // _0 return, _1 x, _2 r, _3 s, _4 a call's result, _5 an unrelated reference.
-        let mut b = FlowBuilder::new_in(6, 1, Global);
+        let mut b = FlowBuilder::new_in(6, 1, crate::test_alloc());
         let (or, os, ou) = (b.origin(false), b.origin(false), b.origin(false));
         b.mentions(2, or);
         b.mentions(3, os);
@@ -650,7 +649,7 @@ fn the_later_use_is_the_one_that_keeps_the_loan_live() {
         let used = b.call(&[Operand::Copy(read)], Place(4), S);
         b.ret(S);
         let flow = finish(b);
-        let r = match check_body(&flow, Global) {
+        let r = match check_body(&flow, crate::test_alloc()) {
             Ok(r) => r,
             Err(e) => panic!("{e:?}"),
         };
@@ -672,7 +671,7 @@ fn the_later_use_is_the_one_that_keeps_the_loan_live() {
 }
 
 /// The loans invalidated in `flow`, both tiers checked equal first.
-fn invalidated(flow: &Flow<Global>) -> Vec<(Stmt, crate::flow::Loan)> {
+fn invalidated(flow: &Flow<blaze_own::Alloc<'static>>) -> Vec<(Stmt, crate::flow::Loan)> {
     let (_, two) = tiers(flow);
     two.iter()
         .filter_map(|f| match *f {
@@ -684,8 +683,8 @@ fn invalidated(flow: &Flow<Global>) -> Vec<(Stmt, crate::flow::Loan)> {
 
 /// `a = const; r = &a; dead a; mention *r` (`deref`) or `mention r`: the Reference, "Wildcard
 /// pattern" (`let _ = *r;`, `let _ = r;`) with `r` dangling. _1 a, _2 r.
-fn mention_flow(deref: bool) -> (Flow<Global>, crate::flow::Loan) {
-    let mut b = FlowBuilder::new_in(3, 0, Global);
+fn mention_flow(deref: bool) -> (Flow<blaze_own::Alloc<'static>>, crate::flow::Loan) {
+    let mut b = FlowBuilder::new_in(3, 0, crate::test_alloc());
     let o = b.origin(false);
     b.mentions(2, o);
     let star = b.project(Place(2), Proj::Deref);
@@ -717,8 +716,8 @@ fn a_mention_through_a_deref_keeps_the_reference_live() {
 }
 
 /// `x = const; m = &mut x; (mention x | _0 = copy x); *m = const`. _1 x, _2 m.
-fn mention_under_mut_flow(read: bool) -> (Flow<Global>, crate::flow::Loan) {
-    let mut b = FlowBuilder::new_in(3, 0, Global);
+fn mention_under_mut_flow(read: bool) -> (Flow<blaze_own::Alloc<'static>>, crate::flow::Loan) {
+    let mut b = FlowBuilder::new_in(3, 0, crate::test_alloc());
     let o = b.origin(false);
     b.mentions(2, o);
     let star = b.project(Place(2), Proj::Deref);
@@ -744,7 +743,7 @@ fn mention_under_mut_flow(read: bool) -> (Flow<Global>, crate::flow::Loan) {
 fn a_mention_conflicts_with_no_loan() {
     let (flow, _) = mention_under_mut_flow(false);
     assert_eq!(invalidated(&flow), [], "a mention under a live `&mut`");
-    match check_moves(&flow, Global) {
+    match check_moves(&flow, crate::test_alloc()) {
         Ok(v) => assert!(v.is_empty(), "a mention moves nothing: {v:?}"),
         Err(b) => panic!("{b:?}"),
     }
@@ -762,13 +761,13 @@ fn a_mention_conflicts_with_no_loan() {
 // rule is the design (RFC 2094, "Named lifetimes" and Polonius' `known_placeholder_subset`): the
 // Reference's "Lifetime elision" and "Lifetime bounds" say only what the signature means.
 
-fn tiers_with(flow: &Flow<Global>, plant: Plant) -> (TierOne, Vec<BorrowFinding>) {
-    let f = match facts(flow, Global) {
+fn tiers_with(flow: &Flow<blaze_own::Alloc<'static>>, plant: Plant) -> (TierOne, Vec<BorrowFinding>) {
+    let f = match facts(flow, crate::test_alloc()) {
         Ok(f) => f,
         Err(e) => panic!("{e:?}"),
     };
-    let one = tier_one(flow, &f, plant, Global);
-    let two = tier_two(flow, &f, plant, Global);
+    let one = tier_one(flow, &f, plant, crate::test_alloc());
+    let two = tier_two(flow, &f, plant, crate::test_alloc());
     match (one, two) {
         (Ok(one), Ok(two)) => (one, two.iter().copied().collect()),
         (a, b) => panic!("{a:?} {b:?}"),
@@ -787,7 +786,7 @@ fn unproven(found: &(TierOne, Vec<BorrowFinding>), from: Origin, into: Origin) -
 #[test]
 fn signature_returns_a_field_of_its_argument() {
     // _0 the returned &'a u8, _1 x: &'a (u8, u8), _2 the reborrow.
-    let mut b = FlowBuilder::new_in(3, 1, Global);
+    let mut b = FlowBuilder::new_in(3, 1, crate::test_alloc());
     let oa = b.origin(true);
     let or = b.origin(false);
     b.mentions(0, oa);
@@ -806,9 +805,9 @@ fn signature_returns_a_field_of_its_argument() {
 }
 
 /// `fn pick<'a, 'b>(x: &'a u8, y: &'b u8) -> &'a u8 { y }`: the flow, with `'a` and `'b`.
-fn pick_flow() -> (Flow<Global>, Origin, Origin) {
+fn pick_flow() -> (Flow<blaze_own::Alloc<'static>>, Origin, Origin) {
     // _0 the returned &'a u8, _1 x: &'a u8, _2 y: &'b u8.
-    let mut b = FlowBuilder::new_in(3, 2, Global);
+    let mut b = FlowBuilder::new_in(3, 2, crate::test_alloc());
     let (oa, ob) = (b.origin(true), b.origin(true));
     b.mentions(0, oa);
     b.mentions(1, oa);
@@ -829,7 +828,7 @@ fn signature_refuses_the_other_arguments_lifetime() {
     let (flow, oa, ob) = pick_flow();
     let found = tiers(&flow);
     assert!(unproven(&found, ob, oa), "{found:?}");
-    match check_body(&flow, Global) {
+    match check_body(&flow, crate::test_alloc()) {
         Ok(r) => assert!(r.proof.is_none()),
         Err(e) => panic!("{e:?}"),
     }
@@ -840,7 +839,7 @@ fn signature_refuses_the_other_arguments_lifetime() {
 /// output lifetimes." So the output's origin is the input's: one placeholder. Accepted.
 #[test]
 fn signature_elided_output_takes_the_one_input() {
-    let mut b = FlowBuilder::new_in(2, 1, Global);
+    let mut b = FlowBuilder::new_in(2, 1, crate::test_alloc());
     let o = b.origin(true);
     b.mentions(0, o);
     b.mentions(1, o);
@@ -853,8 +852,8 @@ fn signature_elided_output_takes_the_one_input() {
 }
 
 /// `fn g<'a, 'b: 'a>(x: &'b u8) -> &'a u8 { x }`: the flow, with `'a` and `'b`.
-fn declared_bound_flow() -> (Flow<Global>, Origin, Origin) {
-    let mut b = FlowBuilder::new_in(2, 1, Global);
+fn declared_bound_flow() -> (Flow<blaze_own::Alloc<'static>>, Origin, Origin) {
+    let mut b = FlowBuilder::new_in(2, 1, crate::test_alloc());
     let (oa, ob) = (b.origin(true), b.origin(true));
     b.mentions(0, oa);
     b.mentions(1, ob);
@@ -881,7 +880,7 @@ fn signature_declared_bound_is_known() {
 #[test]
 fn signature_method_returns_a_borrow_of_self() {
     // _0 the returned &'s Name, _1 self: &'s Self, _2 other: &'o u8 (unused), _3 the reborrow.
-    let mut b = FlowBuilder::new_in(4, 2, Global);
+    let mut b = FlowBuilder::new_in(4, 2, crate::test_alloc());
     let (os, oo) = (b.origin(true), b.origin(true));
     let or = b.origin(false);
     b.mentions(0, os);
@@ -907,7 +906,7 @@ fn signature_method_returns_a_borrow_of_self() {
 #[test]
 fn signature_refuses_a_reference_to_a_local() {
     // _0 the returned &'a u8, _1 v, _2 the borrow.
-    let mut b = FlowBuilder::new_in(3, 0, Global);
+    let mut b = FlowBuilder::new_in(3, 0, crate::test_alloc());
     let oa = b.origin(true);
     let or = b.origin(false);
     b.mentions(0, oa);
@@ -936,7 +935,7 @@ fn signature_refuses_a_reference_to_a_local() {
 /// a loop the earlier iteration's loan is really live there), so this is tier two's to accept.
 #[test]
 fn signature_returns_a_reborrow_through_a_mutable_reference() {
-    let mut b = FlowBuilder::new_in(3, 1, Global);
+    let mut b = FlowBuilder::new_in(3, 1, crate::test_alloc());
     let oa = b.origin(true);
     let or = b.origin(false);
     b.mentions(0, oa);
@@ -953,7 +952,7 @@ fn signature_returns_a_reborrow_through_a_mutable_reference() {
     b.ret(S);
     let flow = finish(b);
     assert_eq!(tiers(&flow), (TierOne::Refused, Vec::new()));
-    match check_body(&flow, Global) {
+    match check_body(&flow, crate::test_alloc()) {
         Ok(r) => assert_eq!(r.proof.map(|p| p.tier()), Some(2)),
         Err(e) => panic!("{e:?}"),
     }
@@ -963,9 +962,9 @@ fn signature_returns_a_reborrow_through_a_mutable_reference() {
 /// program `fn bad<'a, 'b>(x: &'a &'b u8, y: &'a u8) -> &'b u8 { y }` (`wrong` true). The type
 /// `&'a &'b u8` is well formed only when `'b: 'a` (the Reference, "Lifetime bounds": "`&'a T`
 /// requires `T: 'a`", an implied bound of the signature), so `'b: 'a` is known and `'a: 'b` is not.
-fn implied_bound_flow(wrong: bool) -> (Flow<Global>, Origin, Origin) {
+fn implied_bound_flow(wrong: bool) -> (Flow<blaze_own::Alloc<'static>>, Origin, Origin) {
     // _0 the result, _1 x: &'a &'b u8, _2 y: &'a u8.
-    let mut b = FlowBuilder::new_in(3, 2, Global);
+    let mut b = FlowBuilder::new_in(3, 2, crate::test_alloc());
     let (oa, ob) = (b.origin(true), b.origin(true));
     b.mentions(0, if wrong { ob } else { oa });
     b.mentions(1, oa);
@@ -1024,7 +1023,7 @@ fn signature_control_missing_relation_taken_as_known() {
 fn flow_builder_interning_and_mentions_sorting() {
     use crate::flow::PlaceMark;
 
-    let mut b = FlowBuilder::new_in(4, 2, Global);
+    let mut b = FlowBuilder::new_in(4, 2, crate::test_alloc());
     let extra = b.add_local();
     assert_eq!(extra, Local(4));
     let p_extra = b.local(4);
@@ -1072,8 +1071,8 @@ fn flow_builder_interning_and_mentions_sorting() {
 #[test]
 fn placeholder_transitive_known_and_unproven_tier_one() {
     // Three placeholders 'a, 'b, 'c with transitive known 'a: 'b and 'b: 'c (through a chain).
-    let build = |add_unproven: bool| -> (Flow<Global>, Origin, Origin) {
-        let mut b = FlowBuilder::new_in(4, 3, Global);
+    let build = |add_unproven: bool| -> (Flow<blaze_own::Alloc<'static>>, Origin, Origin) {
+        let mut b = FlowBuilder::new_in(4, 3, crate::test_alloc());
         let oa = b.origin(true);
         let ob = b.origin(true);
         let oc = b.origin(true);
@@ -1131,7 +1130,7 @@ fn large_flow_stress_and_equivalence() {
     let n_groups: u32 = 200;
     let locals: u32 = 1 + n_groups * 3; // _0 return, plus (val, ref_tmp, scratch) per group
     let args: u32 = n_groups; // _1..=n_groups are args
-    let mut b = FlowBuilder::new_in(locals, args, Global);
+    let mut b = FlowBuilder::new_in(locals, args, crate::test_alloc());
 
     // Project 3 nested levels on every group's value local (200 * 9 = 1800 extra places),
     // and re-project every field once to exercise interning hits.
@@ -1234,13 +1233,13 @@ fn large_flow_stress_and_equivalence() {
     assert!(flow.stmts.len() >= 2000);
     assert_eq!(flow.loans.len(), (n_groups * 2) as usize);
 
-    let rec = check_body(&flow, Global).expect("large stress flow converges");
+    let rec = check_body(&flow, crate::test_alloc()).expect("large stress flow converges");
     assert!(rec.moves.is_empty(), "expected no move findings, got {:?}", &rec.moves[..rec.moves.len().min(5)]);
     assert!(rec.borrows.is_empty(), "expected no borrow findings, got {:?}", &rec.borrows[..rec.borrows.len().min(5)]);
     assert_eq!(rec.proof.map(|p| p.tier()), Some(1), "clean large flow should be accepted by tier one");
 
     // Verify drop_kind & drop_may_run match brute-force `is_prefix` check stepped from block entry on all 200 drops.
-    let st = inits(&flow, Plant::None, Global).expect("inits converges");
+    let st = inits(&flow, Plant::None, crate::test_alloc()).expect("inits converges");
     assert_eq!(st.reached.len(), flow.blocks.len());
     let w = st.init.words();
     let mut cur_init = std::vec![0u64; w];
@@ -1295,7 +1294,7 @@ fn large_flow_stress_and_equivalence() {
 fn a_drop_of_a_non_drop_wrapper_does_not_conflict_behind_deref() {
     let build = |of_drop_type: bool| {
         // _0 return, _1 wrapper `slot`, _2 borrowed ref `r`
-        let mut b = FlowBuilder::new_in(3, 1, Global);
+        let mut b = FlowBuilder::new_in(3, 1, crate::test_alloc());
         let bb0 = b.block();
         b.start(bb0);
         let slot = Place(1);
@@ -1335,7 +1334,7 @@ fn a_drop_of_a_non_drop_wrapper_does_not_conflict_behind_deref() {
 fn a_borrow_behind_shared_ref_deref_does_not_conflict_with_prefix_mut_borrow() {
     let build = |shared_ref: bool| {
         // _0 return, _1 self: &mut S, _2 rest: &str, _3 m: &mut S
-        let mut b = FlowBuilder::new_in(4, 1, Global);
+        let mut b = FlowBuilder::new_in(4, 1, crate::test_alloc());
         let bb0 = b.block();
         b.start(bb0);
         let me = Place(1);
@@ -1382,7 +1381,7 @@ fn a_borrow_behind_shared_ref_deref_does_not_conflict_with_prefix_mut_borrow() {
 fn conditional_move_does_not_leak_drop_liveness_across_join() {
     let run = |move_in_else: bool| {
         // _0 return, _1 cond, _2 x, _3 guard (holds drop-live borrow of x), _4 moved_out, _5 x2
-        let mut b = FlowBuilder::new_in(6, 2, Global);
+        let mut b = FlowBuilder::new_in(6, 2, crate::test_alloc());
         let bb_entry = b.block();
         let bb_then = b.block();
         let bb_else = b.block();
@@ -1437,12 +1436,12 @@ fn conditional_move_does_not_leak_drop_liveness_across_join() {
 /// Statement-level reference solver for move dataflows (`stmts × places`), used as an oracle to
 /// prove exact equivalence of the basic-block-grain implementation.
 fn stmt_level_inits_oracle(
-    flow: &Flow<Global>,
+    flow: &Flow<blaze_own::Alloc<'static>>,
     plant: Plant,
-) -> (crate::bits::Bits<Global>, crate::bits::Bits<Global>, Vec<bool>) {
+) -> (crate::bits::Bits<blaze_own::Alloc<'static>>, crate::bits::Bits<blaze_own::Alloc<'static>>, Vec<bool>) {
     let (n, m) = (flow.stmts.len(), flow.places.len());
-    let mut init = crate::bits::Bits::new_in(n, m, Global);
-    let mut uninit = crate::bits::Bits::new_in(n, m, Global);
+    let mut init = crate::bits::Bits::new_in(n, m, crate::test_alloc());
+    let mut uninit = crate::bits::Bits::new_in(n, m, crate::test_alloc());
     let mut reached = std::vec![false; n];
     if n == 0 {
         return (init, uninit, reached);
@@ -1494,7 +1493,7 @@ fn stmt_level_inits_oracle(
 
 /// Statement-level reference move checker over `stmt_level_inits_oracle`.
 fn stmt_level_check_moves_oracle(
-    flow: &Flow<Global>,
+    flow: &Flow<blaze_own::Alloc<'static>>,
     plant: Plant,
 ) -> Vec<crate::MoveFinding> {
     let (init, uninit, reached) = stmt_level_inits_oracle(flow, plant);
@@ -1595,7 +1594,7 @@ fn stmt_level_check_moves_oracle(
 #[test]
 fn block_grain_moves_equals_statement_level_oracle() {
     // Locals: _0 ret, _1 arg a (pair), _2 arg b (struct with nested fields), _3 tmp, _4 cond, _5 box_p
-    let mut b = FlowBuilder::new_in(6, 2, Global);
+    let mut b = FlowBuilder::new_in(6, 2, crate::test_alloc());
     let a = Place(1);
     let a0 = b.project(a, Proj::Field(0));
     let a1 = b.project(a, Proj::Field(1));
@@ -1672,7 +1671,7 @@ fn block_grain_moves_equals_statement_level_oracle() {
     let flow = finish(b);
 
     for plant in [Plant::None, Plant::MovesIntersect, Plant::OperandsAtEntry] {
-        let got_moves = check_moves_planted(&flow, plant, Global).expect("block-grain moves converges");
+        let got_moves = check_moves_planted(&flow, plant, crate::test_alloc()).expect("block-grain moves converges");
         let exp_moves = stmt_level_check_moves_oracle(&flow, plant);
         assert_eq!(
             got_moves.as_slice(),
@@ -1680,7 +1679,7 @@ fn block_grain_moves_equals_statement_level_oracle() {
             "check_moves_planted mismatch under {plant:?}"
         );
 
-        let st = inits(&flow, plant, Global).expect("block-grain inits converges");
+        let st = inits(&flow, plant, crate::test_alloc()).expect("block-grain inits converges");
         let (o_init, o_uninit, o_reached) = stmt_level_inits_oracle(&flow, plant);
         assert_eq!(st.reached.len(), flow.blocks.len());
 
@@ -1718,9 +1717,9 @@ fn block_grain_moves_equals_statement_level_oracle() {
     }
 
     // Sanity-check that the planted controls actually differ from `Plant::None` on this fixture.
-    let clean = check_moves_planted(&flow, Plant::None, Global).expect("clean");
-    let intersect = check_moves_planted(&flow, Plant::MovesIntersect, Global).expect("intersect");
-    let at_entry = check_moves_planted(&flow, Plant::OperandsAtEntry, Global).expect("at_entry");
+    let clean = check_moves_planted(&flow, Plant::None, crate::test_alloc()).expect("clean");
+    let intersect = check_moves_planted(&flow, Plant::MovesIntersect, crate::test_alloc()).expect("intersect");
+    let at_entry = check_moves_planted(&flow, Plant::OperandsAtEntry, crate::test_alloc()).expect("at_entry");
     assert_ne!(clean.as_slice(), intersect.as_slice(), "fixture must distinguish MovesIntersect");
     assert_ne!(clean.as_slice(), at_entry.as_slice(), "fixture must distinguish OperandsAtEntry");
 }
@@ -1858,7 +1857,7 @@ fn block_grain_facts_equals_statement_level_oracle() {
     // _5: drop-live local with both a drop-live origin (`o_drop`) and a no-drop origin (`o_nodrop`)
     // _6: two-phase borrow holder
     // _7: drop-live local constant-true across a middle block (`block_d_const`)
-    let mut b = FlowBuilder::new_in(8, 2, Global);
+    let mut b = FlowBuilder::new_in(8, 2, crate::test_alloc());
     let ph_a = b.origin(true);
     let ph_b = b.origin(true);
     let o_intra = b.origin(false);
@@ -1948,7 +1947,7 @@ fn block_grain_facts_equals_statement_level_oracle() {
     b.stmt(StmtKind::Unreachable, S);
 
     let flow = finish(b);
-    let f = facts(&flow, Global).expect("facts converge");
+    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
 
     // --- Statement-level brute-force oracle for `live` and `active` ---
     let n = flow.stmts.len();
@@ -2195,22 +2194,22 @@ fn block_grain_facts_equals_statement_level_oracle() {
         Plant::MovesIntersect,
         Plant::OperandsAtEntry,
     ] {
-        let rec = check_planted(&flow, plant, Global).expect("check_planted converges");
+        let rec = check_planted(&flow, plant, crate::test_alloc()).expect("check_planted converges");
         let inv_count = rec
             .borrows
             .iter()
             .filter(|f| matches!(f, BorrowFinding::Invalidated { .. }))
             .count();
         assert_eq!(rec.loan_parts.len(), inv_count, "loan_parts count mismatch for {plant:?}");
-        let parts_direct = loan_parts(&flow, &f, &rec.borrows, Global);
+        let parts_direct = loan_parts(&flow, &f, &rec.borrows, crate::test_alloc());
         if plant != Plant::MovesIntersect {
             assert_eq!(rec.loan_parts.as_slice(), parts_direct.as_slice());
         }
     }
     // Verify `KnownIgnored` actually produces an `UnprovenOutlives` finding for `(ph_a, ph_b)`
     // while `Plant::None` does NOT (since `ph_a: ph_b` is known!).
-    let clean = check_planted(&flow, Plant::None, Global).expect("clean");
-    let ignored = check_planted(&flow, Plant::KnownIgnored, Global).expect("known_ignored");
+    let clean = check_planted(&flow, Plant::None, crate::test_alloc()).expect("clean");
+    let ignored = check_planted(&flow, Plant::KnownIgnored, crate::test_alloc()).expect("known_ignored");
     assert!(
         !clean.borrows.iter().any(|f| matches!(f, BorrowFinding::UnprovenOutlives { .. })),
         "known bound should produce no UnprovenOutlives: {:?}",

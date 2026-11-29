@@ -825,7 +825,8 @@ impl<A: Allocator + Clone> Viewer<A> {
                 return Ok(());
             }
             (Method::Get, path) if path.starts_with("/v1/pair/") => {
-                let Some(ticket) = http::hex::<16>(&path["/v1/pair/".len()..]) else {
+                // Lowercase only, as the page writes it: a ticket compared as text has one spelling.
+                let Ok(ticket) = blaze_hex::decode_lower_array::<16>(path["/v1/pair/".len()..].as_bytes()) else {
                     self.answer(at, Status::NotFound, cors, Body::Empty, out);
                     return Ok(());
                 };
@@ -937,7 +938,7 @@ impl<A: Allocator + Clone> Viewer<A> {
                 w.uint(newest.0);
                 w.at
             };
-            http::base64(b, &hello[..len]);
+            blaze_base64::STANDARD.encode_append_bytes(&hello[..len], b);
             b.extend_from_slice(b"\n\n");
         });
         let page = &mut self.pages[at];

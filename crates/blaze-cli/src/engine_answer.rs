@@ -30,7 +30,7 @@
 //! the root name   engine.<16 hex of H(checkout)>
 //! it names        the sealed pointer's key; `<it>.pages` reaches the root, lines and page
 //!                 indexes, with their payloads
-//! sealed pointer  seal.rs form: last = "BEL8" | answer root key [32] | lines key [32] |
+//! sealed pointer  seal.rs form: last = "BEL9" | answer root key [32] | lines key [32] |
 //!                 files u32 | printed u8 (bit 0 names checked, 1 bodies whole, 2 every
 //!                 printed line is in the lines record) | findings u32 | owed u32 (the
 //!                 certificate's facts) | tools digest [32] | headers u8 (0 current, 1
@@ -66,13 +66,38 @@ use bstd::Cx;
 use bstd::mem::Frame;
 
 use crate::store::{CommandStore, Sharing, Store as _};
+use crate::engine_names::keep_first;
 use crate::sweep::{Leaves, Rows};
 use crate::{CliError, seal};
+
+/// Why engine_answer.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A carried page's reach index the store does not hold (`RootNamesUnheld` for a key this
+    /// command did not index): the same failure is returned as `PagesError::Reach`, naming it.
+    SaidAsReach,
+    /// The snapshot's refusal of a page's key, returned as `PagesError::PageRecord` naming the
+    /// page and key: `PagesError` is blaze-engine's `Copy` error and holds no store error.
+    SaidAsPageRecord,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidAsReach => "said-as-reach: the store's RootNamesUnheld for a carried page's index is returned as PagesError::Reach naming the same key and owner",
+            Ignore::SaidAsPageRecord => "said-as-page-record: the snapshot refused a page's key; the read fails as PagesError::PageRecord naming the page and the key (blaze-engine's Copy PagesError carries no store error)",
+        }
+    }
+}
 
 /// The pointer's form inside its seal.
 /// BEL8: a file's lint row is ONE (engine_lints.rs, sparse rows: its units' keys in its record,
 /// no row a unit); a BEL7 answer's unit rows are an old home's, reported and rebuilt.
-pub(crate) const POINTER_MAGIC: &[u8; 4] = b"BEL8";
+/// BEL9 (2026-11-28): written under blaze-cas's fate groups (core.rs `fate_head`), so an
+/// answer's roots are evicted and expire together and a hole is an error
+/// ([`Unreadable::is_hole`]); a BEL8 answer may already have lost a `.reach*` root to the
+/// per-root eviction before it, so it is an old home's answer, rebuilt (rule 26).
+pub(crate) const POINTER_MAGIC: &[u8; 4] = b"BEL9";
 /// The magic, the answer's root, the lines record's key, then the [`Facts`]: files u32, printed
 /// u8, findings u32, owed u32; then the tools' digest ([`tools_digest`]). The header index's
 /// state ([`Headers`]) follows: its tag, its `since`, then every shard's key; then the
@@ -702,9 +727,17 @@ pub(crate) enum Unreadable {
 impl fmt::Display for Unreadable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Unreadable::Older = self {
-            return write!(f, "the stored engine answer is an old home's answer (its pointer is of an older form than `BEL8`), rebuilt (rule 26)");
+            return write!(f, "the stored engine answer is an old home's answer (its pointer is of an older form than `BEL9`), rebuilt (rule 26)");
         }
         write!(f, "the stored engine answer is not read (engine_answer.rs `load`): ")?;
+        self.reason(f)?;
+        write!(f, "; answering in full and writing it anew")
+    }
+}
+
+impl Unreadable {
+    /// What is wrong with the stored answer, with no word of what is done about it.
+    pub(crate) fn reason(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unreadable::Names { bytes } => write!(f, "its root names {bytes} bytes, not its pointer's one key")?,
             Unreadable::Missing { key } => write!(f, "{key:?}, which its root names, is not in the store")?,
@@ -715,7 +748,64 @@ impl fmt::Display for Unreadable {
             Unreadable::Pages(why) => write!(f, "{why}")?,
             Unreadable::MissingReach { what } => write!(f, "{what}")?,
         }
-        write!(f, "; answering in full and writing it anew")
+        Ok(())
+    }
+}
+
+/// Which [`Unreadable`] a stored answer was, without its payload: what the profile's `base:`
+/// line (engine_check.rs `BaseLine`) keeps after the reason itself is printed or replaced.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UnreadableKind {
+    Names,
+    Missing,
+    Older,
+    Lines,
+    Torn,
+    Headers,
+    Pages,
+    MissingReach,
+}
+
+impl Unreadable {
+    /// A HOLE: a record or root the stored answer's live root names is not in the store (its
+    /// pointer, its lines, a page or a page's `beside_key` index, its `.answer` or a `.reach*`
+    /// root). Impossible by construction: a save puts every record in the one commit that sets
+    /// the roots naming them ([`save`]), and blaze-cas evicts and expires an answer's roots as
+    /// ONE fate group (`<root>`, `<root>.answer`, `<root>.reach*`, `<root>.s.*`: blaze-cas
+    /// core.rs `fate_head`). So a hole is a store or save bug, reported as
+    /// [`crate::engine_check::EngineCheckError::AnswerHole`] naming the root and the record,
+    /// never answered in full in its place (rule 3). Not holes: an older pointer form, a torn
+    /// pointer, a record that does not decode.
+    pub(crate) const fn is_hole(&self) -> bool {
+        matches!(self, Unreadable::Missing { .. } | Unreadable::MissingReach { .. } | Unreadable::Pages(PagesError::Missing { .. }))
+    }
+
+    pub(crate) const fn kind(&self) -> UnreadableKind {
+        match self {
+            Unreadable::Names { .. } => UnreadableKind::Names,
+            Unreadable::Missing { .. } => UnreadableKind::Missing,
+            Unreadable::Older => UnreadableKind::Older,
+            Unreadable::Lines(_) => UnreadableKind::Lines,
+            Unreadable::Torn(_) => UnreadableKind::Torn,
+            Unreadable::Headers { .. } => UnreadableKind::Headers,
+            Unreadable::Pages(_) => UnreadableKind::Pages,
+            Unreadable::MissingReach { .. } => UnreadableKind::MissingReach,
+        }
+    }
+}
+
+impl fmt::Display for UnreadableKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            UnreadableKind::Names => "its root names other than one key",
+            UnreadableKind::Missing => "a record its root names is not in the store",
+            UnreadableKind::Older => "its pointer is of an older form",
+            UnreadableKind::Lines => "its lines record",
+            UnreadableKind::Torn => "its pointer's write was cut short",
+            UnreadableKind::Headers => "its pointer's header index field",
+            UnreadableKind::Pages => "a page or its root is missing or unreadable",
+            UnreadableKind::MissingReach => "one of its reach roots is missing",
+        })
     }
 }
 
@@ -808,7 +898,7 @@ pub(crate) fn open_root<'a, D: Driver, S: Sharing>(
         |sub_key| match store.get(cx, sub_key) {
             Ok(found) => found.map(|h| Ok(Sealed::by_store(sub_key, h.bytes, h.proof))),
             Err(err) => {
-                store_err.get_or_insert(err);
+                keep_first(&mut store_err, err);
                 None
             }
         },
@@ -1125,7 +1215,10 @@ impl<'a> Stored<'a> {
     fn sealed(&self, key: Key, page: u32, bytes_read: &core::sync::atomic::AtomicU64) -> Result<pages::Sealed<'a>, PagesError> {
         use core::sync::atomic::Ordering::Relaxed;
         let held = crate::store::plain_place::snapshot_get(self.snapshot, key)
-            .map_err(|_| PagesError::PageRecord { page, key })?
+            .map_err(|why| {
+                bstd::error::ignored(why, Ignore::SaidAsPageRecord);
+                PagesError::PageRecord { page, key }
+            })?
             .ok_or(PagesError::Missing { page, key })?;
         bytes_read.fetch_add(held.bytes.len() as u64, Relaxed);
         match self.check {
@@ -1251,6 +1344,8 @@ impl<'a> Stored<'a> {
             }
         });
         match cached {
+            // Never the default: a decoded shard holds `[Key; RADIX_LEAF_PAGES]` (blaze-engine
+            // pages.rs `decode_radix_shard`) and `slot_idx` is masked below that (`Root::shard_of`).
             Some(shard) => Ok(shard.keys.get(slot_idx).copied().unwrap_or_default()),
             None => Err(self.refused.get().copied().unwrap_or(PagesError::Count { page: pages::ROOT_PAGE, count: page })),
         }
@@ -1365,7 +1460,7 @@ pub(crate) fn load_answer<'m, 'a, D: Driver, S: Sharing>(cx: &Cx, store: &mut Co
         |key| match store.get(cx, key) {
             Ok(found) => found.map(|held| Ok(Sealed::by_store(key, held.bytes, held.proof))),
             Err(error) => {
-                failed.get_or_insert(error);
+                keep_first(&mut failed, error);
                 None
             }
         },
@@ -1402,7 +1497,7 @@ pub(crate) fn open_root_from_lent<'a, D: Driver>(
             Ok(Some(h)) => Some(Sealed::hashed(sub_key, h.bytes)),
             Ok(None) => None,
             Err(err) => {
-                store_err.get_or_insert(crate::store::PlaceError::from(err).into());
+                keep_first(&mut store_err, crate::store::PlaceError::from(err).into());
                 None
             }
         },
@@ -2025,14 +2120,14 @@ fn save<'m, D: Driver, S: Sharing>(
                 |key| match stored.get_radix_record(key) {
                     Ok(got) => got,
                     Err(err) => {
-                        snap_err.get_or_insert_with(|| CliError::from(crate::store::PlaceError::Snapshot(err)));
+                        keep_first(&mut snap_err, CliError::from(crate::store::PlaceError::Snapshot(err)));
                         None
                     }
                 },
                 |jobs| match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
                     Ok(built) => built,
                     Err(error) => {
-                        pool_err = Some(error);
+                        keep_first(&mut pool_err, error);
                         blaze_own::Vec::new_in(alloc)
                     }
                 },
@@ -2051,7 +2146,7 @@ fn save<'m, D: Driver, S: Sharing>(
                 match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
                     Ok(built) => built,
                     Err(error) => {
-                        pool_err = Some(error);
+                        keep_first(&mut pool_err, error);
                         blaze_own::Vec::new_in(alloc)
                     }
                 }
@@ -2096,7 +2191,7 @@ fn save<'m, D: Driver, S: Sharing>(
     }, alloc, |jobs| match run_jobs_par(cx, workers, HEADER_PAR_MIN, "answer headers", jobs, alloc, |job| job.run(alloc)) {
         Ok(built) => built,
         Err(error) => {
-            header_pool_err = Some(error);
+            keep_first(&mut header_pool_err, error);
             blaze_own::Vec::new_in(alloc)
         }
     }).map_err(page_error)?;
@@ -2711,6 +2806,7 @@ pub(crate) fn adopt_certified<'m, D: Driver, S: Sharing>(
             let from_leaf = shard * leaves_per_reach;
             let to_leaf = (from_leaf + leaves_per_reach).min(root_dir.page_shards.len());
             for leaf_idx in from_leaf..to_leaf {
+                // Never the default: `to_leaf` is capped at `page_shards.len()`.
                 let shard_key = root_dir.page_shards.get(leaf_idx).copied().unwrap_or_default();
                 if shard_key == Key::default() {
                     continue;
@@ -2888,18 +2984,16 @@ pub(crate) fn verify_reach_roots<D: Driver>(
         let from_leaf = shard * leaves_per_reach;
         let to_leaf = (from_leaf + leaves_per_reach).min(root.page_shards.len());
         for leaf_idx in from_leaf..to_leaf {
+            // Never the default: `to_leaf` is capped at `page_shards.len()`.
             let shard_key = root.page_shards.get(leaf_idx).copied().unwrap_or_default();
             if shard_key == Key::default() {
                 continue;
             }
-            let leaf = match decode_lent_radix_shard(lent, shard_key, leaf_idx, root.bits, alloc) {
+            // A shard not there or not decoding is this answer unreadable; the store failing to
+            // read it is the store's error, never "missing".
+            let leaf = match read_lent_radix_shard(lent, shard_key, leaf_idx, root.bits, alloc)? {
                 Ok(leaf) => leaf,
-                Err(_) => {
-                    return Ok(Err(Unreadable::Pages(PagesError::Missing {
-                        page: pages::ROOT_PAGE,
-                        key: shard_key,
-                    })));
-                }
+                Err(why) => return Ok(Err(Unreadable::Pages(why))),
             };
             let base = leaf_idx << pages::RADIX_LEAF_BITS;
             for (slot, &page_key) in leaf.keys.iter().enumerate() {
@@ -3226,7 +3320,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
                         Ok(Some(held)) => Some(Ok(Sealed::by_store(k, held.bytes, held.proof))),
                         Ok(None) => None,
                         Err(error) => {
-                            store_err = Some(error);
+                            keep_first(&mut store_err, error);
                             None
                         }
                     }
@@ -3287,7 +3381,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "toolchain base pages", jobs, alloc, None, |job, scratch| job.run_in(alloc, scratch)) {
             Ok(built) => built,
             Err(error) => {
-                tc_page_err = Some(error);
+                keep_first(&mut tc_page_err, error);
                 blaze_own::Vec::new_in(alloc)
             }
         }
@@ -3303,7 +3397,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         match run_jobs_par(cx, workers, HEADER_PAR_MIN, "toolchain base headers", jobs, alloc, |job| job.run(alloc)) {
             Ok(built) => built,
             Err(error) => {
-                tc_hdr_err = Some(error);
+                keep_first(&mut tc_hdr_err, error);
                 blaze_own::Vec::new_in(alloc)
             }
         }
@@ -3442,12 +3536,27 @@ fn decode_lent_radix_shard<'a, D: Driver>(
     bits: u8,
     alloc: SharedAlloc<'a>,
 ) -> Result<pages::RadixShard<'a>, CliError> {
+    read_lent_radix_shard(lent, shard_key, shard_idx, bits, alloc)?.map_err(page_error)
+}
+
+/// [`decode_lent_radix_shard`] with the shard's own refusal apart from the store's: `Ok(Err(..))`
+/// is a shard that is not there (`Missing`) or does not decode, an answer [`verify_reach_roots`]
+/// reads as unreadable; `Err` is the store failing to read it, which no caller reads as absent.
+fn read_lent_radix_shard<'a, D: Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    shard_key: Key,
+    shard_idx: usize,
+    bits: u8,
+    alloc: SharedAlloc<'a>,
+) -> Result<Result<pages::RadixShard<'a>, PagesError>, CliError> {
     let shard_u32 = u32::try_from(shard_idx).unwrap_or(u32::MAX);
-    crate::store::plain_place::lent_with_checked(lent, shard_key, |bytes, proof| {
+    let read = crate::store::plain_place::lent_with_checked(lent, shard_key, |bytes, proof| {
         pages::decode_radix_shard(Sealed::by_store(shard_key, bytes, proof), shard_u32, bits, alloc)
-    })?
-    .ok_or_else(|| page_error(PagesError::Missing { page: pages::ROOT_PAGE, key: shard_key }))?
-    .map_err(page_error)
+    })?;
+    Ok(match read {
+        Some(decoded) => decoded,
+        None => Err(PagesError::Missing { page: pages::ROOT_PAGE, key: shard_key }),
+    })
 }
 
 #[cfg(test)]
@@ -3692,19 +3801,28 @@ fn root_through_reach<D: Driver>(
 ) -> Result<(), CliError> {
     match lent.root_through(root_name, indexes, blaze_cas::plain::ROOT_LIFE_NS) {
         Ok(_) => Ok(()),
-        Err(blaze_cas::plain::LentError::Store {
-            why: blaze_keyed::store::StoreError::RootNamesUnheld { key, .. },
-            ..
-        }) if let Some(owner) = last_owner
-            && !known_beside.is_some_and(|map| map.values().any(|k| k.0 == key)) =>
-        {
-            Err(page_error(PagesError::Reach {
-                owner,
-                index: Key(key),
-                what: "a carried page's reach index is not in the store (its prior reach root was evicted or expired)",
-            }))
+        // The whole error bound, then looked into: the carried-index case says the same failure
+        // as `PagesError::Reach`, naming the key, and the store's words go to `ignored`.
+        Err(error) => {
+            let carried = match &error {
+                blaze_cas::plain::LentError::Store { why: blaze_keyed::store::StoreError::RootNamesUnheld { key, .. }, .. } => match last_owner {
+                    Some(owner) if !known_beside.is_some_and(|map| map.values().any(|k| k.0 == *key)) => Some((owner, *key)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match carried {
+                Some((owner, key)) => {
+                    bstd::error::ignored(error, Ignore::SaidAsReach);
+                    Err(page_error(PagesError::Reach {
+                        owner,
+                        index: Key(key),
+                        what: "a carried page's reach index is not in the store (its prior reach root was evicted or expired)",
+                    }))
+                }
+                None => Err(crate::store::PlaceError::from(error).into()),
+            }
         }
-        Err(error) => Err(crate::store::PlaceError::from(error).into()),
     }
 }
 
@@ -3858,6 +3976,7 @@ fn publish_reach_shards_from<D: Driver>(
                 let from_leaf = shard * leaves_per_reach;
                 let to_leaf = (from_leaf + leaves_per_reach).min(encoded.page_shards.len());
                 for leaf_idx in from_leaf..to_leaf {
+                    // Never the default: `to_leaf` is capped at `page_shards.len()`.
                     let shard_key = encoded.page_shards.get(leaf_idx).copied().unwrap_or_default();
                     if shard_key == Key::default() {
                         continue;
@@ -3955,30 +4074,12 @@ pub(crate) fn push_reach_shards<'f, D: Driver, S: Sharing>(
     Ok(())
 }
 
-/// [`push_reach_shards`] directly through `PlainPlace` for the resident daemon's certified fast path.
-pub(crate) fn push_reach_shards_plain<'f, D: Driver>(
-    place: &crate::store::PlainPlace<'_, D>,
-    name: &str,
-    frame: &'f Frame,
-    out: &mut blaze_own::Vec<blaze_own::String<&'f Frame>, &'f Frame>,
-) {
-    let first = bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}.00");
-    if place.root(first.as_str()).ok().flatten().is_none() {
-        return;
-    }
-    out.push(first);
-    for shard in 1..REACH_SHARDS_MOST {
-        out.push(bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}.{shard:02x}"));
-    }
-    out.push(bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}.{REACH_DELTA_SUFFIX}"));
-}
-
 fn reach_error(error: crate::engine_answer_rows::PublishError) -> CliError {
     use crate::engine_answer_rows::PublishError;
     match error {
         PublishError::Command(error) => error,
         PublishError::Cas(error) => crate::store::PlaceError::from(error).into(),
-        PublishError::ExpansionIndex { record, index, .. } => page_error(PagesError::Reach { owner: record, index, what: "invalid expansion index" }),
+        PublishError::ScopeRecord { record, why } => page_error(PagesError::Reach { owner: record, index: record, what: why.says() }),
         PublishError::RowsIndex { segment, index } => page_error(PagesError::Reach { owner: segment, index, what: "missing payload index" }),
         PublishError::RowsReach { segment, .. } => page_error(PagesError::Reach {
             owner: segment, index: Key(blaze_cas::plain::beside_key(blaze_cas::Key(segment.0)).0), what: "page payload reach exceeds the CAS index limit",
@@ -4835,15 +4936,13 @@ mod reach_shard_tests {
             ReachSource::Radix { last: Some((enc.page_count(), enc.root)), encoded: &enc },
             Rekey::Changed, None, alloc, frame2,
         ).expect_err("carried swept beside_key must be refused");
-        assert!(
-            matches!(
-                carried_err,
-                CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(
-                    blaze_engine::EngineError::Last { error: blaze_engine::last::LastError::Pages(PagesError::Reach { .. }) }
-                ))
-            ),
-            "carried swept beside_key must surface PagesError::Reach, got: {carried_err}"
-        );
+        // Matched by variant, each arm taking the error (a must-handle store error inside).
+        match carried_err {
+            CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(blaze_engine::EngineError::Last {
+                error: blaze_engine::last::LastError::Pages(PagesError::Reach { .. }),
+            })) => {}
+            other => panic!("carried swept beside_key must surface PagesError::Reach, got: {other}"),
+        }
 
         // Control: on a cold write (`last: None`), an unput beside_key STILL surfaces `RootNamesUnheld`.
         let cold_err = publish_reach_shards_from(
@@ -4855,5 +4954,12 @@ mod reach_shard_tests {
             cold_err.to_string().contains("which was never put"),
             "cold unput beside_key must remain a writer's bug error, got: {cold_err}"
         );
+        match cold_err {
+            CliError::Store(crate::store::StoreFailure::Place(crate::store::PlaceError::Lent(blaze_cas::plain::LentError::Store {
+                why: blaze_keyed::store::StoreError::RootNamesUnheld { .. },
+                ..
+            }))) => {}
+            other => panic!("cold unput beside_key must be the store's RootNamesUnheld, got: {other}"),
+        }
     }
 }

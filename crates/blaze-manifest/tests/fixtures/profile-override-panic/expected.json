@@ -1,3 +1,0 @@
-{
- "error": "error: failed to parse manifest at `$ROOT/Cargo.toml`\nCaused by:\n  `panic` may not be specified in a `build-override` profile"
-}

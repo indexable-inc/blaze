@@ -1,10 +1,7 @@
 //! A value lent to a thread-local for the length of a call.
 
-use std::{
-    cell::{Cell, RefCell},
-    num::NonZeroUsize,
-    thread::LocalKey,
-};
+use core::{cell::RefCell, num::NonZeroUsize};
+use std::thread::LocalKey;
 
 /// Runs `f` with `*value` moved into `slot`, and moves what `slot` holds back into `*value` when
 /// `f` returns or unwinds: state that the code `f` calls reads and adds to through the
@@ -27,7 +24,7 @@ pub fn lend<T: Default + 'static, R>(
         }
     }
 
-    lend_to(slot, std::mem::take(value));
+    lend_to(slot, core::mem::take(value));
     let _return = Return { slot, value };
     f()
 }
@@ -51,7 +48,7 @@ fn give_back<T: 'static>(slot: &'static LocalKey<RefCell<Option<T>>>) -> Option<
 }
 
 /// The `take` of the functions that carry a thread-local with a job that switches out (a job on
-/// a fiber waiting on a query, which may resume on another thread; `blaze_query::carry`): a
+/// a fiber waiting on a query, which may resume on another thread): a
 /// value the job set or lent the thread-local and reads again after the wait. What the slot
 /// holds is moved off the thread, which is left with the default: boxed, or `None` when it is
 /// the default (`is_default`, and then left in place), so a thread-local no job set costs
@@ -62,7 +59,7 @@ pub fn take_carried<T: Default + 'static>(
 ) -> Option<NonZeroUsize> {
     let taken = slot.try_with(|slot| {
         let mut slot = slot.borrow_mut();
-        (!is_default(&slot)).then(|| std::mem::take(&mut *slot))
+        (!is_default(&slot)).then(|| core::mem::take(&mut *slot))
     });
     taken.ok().flatten().map(boxed)
 }
@@ -98,51 +95,6 @@ pub fn end_carried<T: 'static>(_slot: &'static LocalKey<RefCell<T>>, taken: NonZ
     drop(unsafe { unboxed::<T>(taken) });
 }
 
-/// [`take_carried`] for a thread-local `Cell`.
-pub fn take_carried_cell<T: Default + 'static>(
-    slot: &'static LocalKey<Cell<T>>,
-    is_default: fn(&T) -> bool,
-) -> Option<NonZeroUsize> {
-    let taken = slot.try_with(|slot| {
-        let value = slot.take();
-        if is_default(&value) {
-            slot.set(value);
-            None
-        } else {
-            Some(value)
-        }
-    });
-    taken.ok().flatten().map(boxed)
-}
-
-/// [`put_carried`] for a thread-local `Cell`.
-///
-/// # Panics
-///
-/// As [`put_carried`].
-pub fn put_carried_cell<T: Default + 'static>(
-    slot: &'static LocalKey<Cell<T>>,
-    is_default: fn(&T) -> bool,
-    taken: NonZeroUsize,
-) {
-    // SAFETY: as in `put_carried`.
-    let value = unsafe { unboxed::<T>(taken) };
-    slot.with(move |slot| {
-        let here = slot.take();
-        if !is_default(&here) {
-            slot.set(here);
-            panic!("a job's thread-local put back on a thread that holds another's");
-        }
-        slot.set(value);
-    });
-}
-
-/// [`end_carried`] for a thread-local `Cell`.
-pub fn end_carried_cell<T: 'static>(_slot: &'static LocalKey<Cell<T>>, taken: NonZeroUsize) {
-    // SAFETY: as in `end_carried`.
-    drop(unsafe { unboxed::<T>(taken) });
-}
-
 /// A carried value, boxed and exposed as a word.
 fn boxed<T>(value: T) -> NonZeroUsize {
     // alloc: only for a value a job set, once a switch of the job holding it
@@ -158,7 +110,7 @@ fn boxed<T>(value: T) -> NonZeroUsize {
 #[allow(unsafe_code)]
 unsafe fn unboxed<T>(taken: NonZeroUsize) -> T {
     // SAFETY: the caller's contract: a `Box<T>` leaked and exposed by `boxed`, unboxed once.
-    *unsafe { Box::from_raw(std::ptr::with_exposed_provenance_mut::<T>(taken.get())) }
+    *unsafe { Box::from_raw(core::ptr::with_exposed_provenance_mut::<T>(taken.get())) }
 }
 
 #[cfg(test)]
@@ -313,7 +265,6 @@ mod tests {
 
     thread_local! {
         static HELD: RefCell<Counted> = RefCell::new(Counted(None));
-        static HELD_CELL: std::cell::Cell<Counted> = std::cell::Cell::new(Counted(None));
     }
 
     /// A put onto a slot that holds another job's value refuses, and neither value is lost:
@@ -329,16 +280,5 @@ mod tests {
         assert!(refused.is_err(), "a put onto a held slot refuses");
         assert_eq!(drops.get(), 1, "the refused value was not dropped");
         assert!(HELD.with_borrow(|it| it.0.is_some()), "the held value was lost");
-
-        HELD_CELL.set(Counted(Some(std::rc::Rc::clone(&drops))));
-        let taken =
-            super::take_carried_cell(&HELD_CELL, is_default).expect("a held value is taken");
-        HELD_CELL.set(Counted(Some(std::rc::Rc::new(std::cell::Cell::new(0)))));
-        let refused =
-            panic::catch_unwind(|| super::put_carried_cell(&HELD_CELL, is_default, taken));
-        assert!(refused.is_err(), "a put onto a held cell refuses");
-        assert_eq!(drops.get(), 2, "the refused cell value was not dropped");
-        let held = HELD_CELL.take();
-        assert!(held.0.is_some(), "the held cell value was lost");
     }
 }

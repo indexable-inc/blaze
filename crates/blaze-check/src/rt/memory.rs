@@ -5,7 +5,8 @@
 //! `UnsafeCell`, and each atomic's non-atomic accesses (`get_mut`, `into_inner`), keeps its last
 //! write and each thread's last read, checked against the accessing thread's clock.
 
-use std::{collections::VecDeque, sync::atomic::Ordering};
+use core::sync::atomic::Ordering;
+use std::collections::VecDeque;
 
 use super::{At, Object, Runtime};
 use crate::clock::{Clock, MAX_THREADS, Stamp, Tid};
@@ -108,7 +109,7 @@ fn restart(histories: &mut Vec<VecDeque<Store>>, index: usize, value: u64) {
 
 impl Runtime {
     /// The atomic `id` names, made with the value `initial` holds now if it names none.
-    pub(crate) fn atomic(&mut self, id: &std::sync::atomic::AtomicU64, initial: u64) -> u32 {
+    pub(crate) fn atomic(&mut self, id: &core::sync::atomic::AtomicU64, initial: u64) -> u32 {
         self.object(id, |rt| {
             let index = rt.objects.len();
             restart(&mut rt.histories, index, initial);
@@ -143,7 +144,7 @@ impl Runtime {
                 place(plain_at)
             ));
         }
-        let dirty = std::mem::replace(&mut atomic.dirty, false);
+        let dirty = core::mem::replace(&mut atomic.dirty, false);
         atomic.accessed.set(thread, clock.get(thread));
         atomic.accessed_at[thread] = Some(at);
         if dirty {
@@ -167,7 +168,7 @@ impl Runtime {
             let fence = self.last_sc_fence;
             self.threads[thread].read_seqcst.join(&fence);
         }
-        let mut candidates = std::mem::take(&mut self.candidates);
+        let mut candidates = core::mem::take(&mut self.candidates);
         candidates.clear();
         let th = &self.threads[thread];
         let stores = &self.histories[obj as usize];
@@ -176,7 +177,7 @@ impl Runtime {
         for (index, store) in stores.iter().enumerate().rev() {
             let include = if seq_cst && store.seq_cst {
                 // An SC load ignores all but the last SC store (stores not SC aren't affected).
-                !std::mem::replace(&mut found_sc, true)
+                !core::mem::replace(&mut found_sc, true)
             } else {
                 true
             };
@@ -619,7 +620,7 @@ impl ByteMap {
 
 #[cfg(test)]
 mod tests {
-    use std::panic::Location;
+    use core::panic::Location;
 
     use super::Bytes;
     use crate::{

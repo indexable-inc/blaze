@@ -5,11 +5,12 @@
 //! An impl's header is lowered when selection first asks for its trait or self shape
 //! (`items.rs`); here an impl is only its crate, its key and its module.
 
-use std::alloc::Global;
 use std::vec::Vec;
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey as LibKey;
+use blaze_mem::Frame;
+use blaze_own::Alloc;
 use blaze_scope::resolve::Names;
 
 use super::linked::Linked;
@@ -144,12 +145,12 @@ impl IndexIn {
 }
 
 struct IndexOwned<'n> {
-    langs: HashMap<&'n str, LibKey, Global>,
-    lang_by_key: HashMap<LibKey, &'n str, Global>,
+    langs: HashMap<&'n str, LibKey, Alloc<'n>>,
+    lang_by_key: HashMap<LibKey, &'n str, Alloc<'n>>,
     /// What the lang rows are a function of (with the names; rule 21): the roots of the
     /// program they were filed for ([`Linked::roots`]), or, from records, the lang crates
     /// given, sorted. Two indexes of different scope are two programs' and never shared.
-    scope: Vec<usize, Global>,
+    scope: Vec<usize, Alloc<'n>>,
 }
 
 enum IndexData<'n> {
@@ -159,7 +160,8 @@ enum IndexData<'n> {
 
 /// Every impl, and every lang item of ONE program by its name.
 pub struct Index<'n> {
-    pub impls: Vec<ImplAt<'n>, Global>,
+    /// Made once, by key, in the command's frame ([`Index::new`]); empty from records.
+    pub impls: &'n [ImplAt<'n>],
     data: IndexData<'n>,
 }
 
@@ -172,10 +174,12 @@ impl<'n> Index<'n> {
     /// wasm32 core, alloc and std only it reaches: a second core's impls of one trait for one
     /// type beside the target core's would be duplicate impls, as its lang rows were
     /// duplicate lang items). Two linked crates declaring one lang name differently is
-    /// [`LangTwice`], naming both crates.
-    pub fn new(names: &'n Names<'n>, linked: &Linked<'_>) -> Result<Index<'n>, LangTwice> {
-        let mut impls = Vec::new_in(Global);
-        let mut langs: HashMap<&'n str, (LibKey, usize), Global> = HashMap::new_in(Global);
+    /// [`LangTwice`], naming both crates. The impls and the lang maps are in `frame` (the
+    /// command's, which the `Front2` holding the index lives within).
+    pub fn new(names: &'n Names<'n>, linked: &Linked<'_>, frame: &'n Frame) -> Result<Index<'n>, LangTwice> {
+        let alloc: Alloc<'n> = frame.alloc(blaze_own::Erased::new(frame)).handle();
+        let mut impls = Vec::new_in(frame);
+        let mut langs: HashMap<&'n str, (LibKey, usize), Alloc<'n>> = HashMap::new_in(alloc);
         let named = |krate: usize| {
             let c = &names.crates()[krate];
             (std::string::String::from(c.name), c.files.first().map_or(std::string::String::from("no file"), |file| std::string::String::from(file.path)))
@@ -204,7 +208,8 @@ impl<'n> Index<'n> {
         }
         // By key: the order selection reads them in is a function of the records.
         impls.sort_by_key(|i| i.key);
-        let mut scope = Vec::with_capacity_in(linked.roots().len(), Global);
+        let impls: &'n [ImplAt<'n>] = frame.alloc_slice_copy(&impls);
+        let mut scope = Vec::with_capacity_in(linked.roots().len(), alloc);
         scope.extend_from_slice(linked.roots());
         let (langs, lang_by_key) = keys_of(langs);
         Ok(Index { impls, data: IndexData::Owned(IndexOwned { langs, lang_by_key, scope }) })
@@ -220,13 +225,23 @@ impl<'n> Index<'n> {
     }
 
     /// The lang items the crates `lang_crates` declare, from any source of names, and no impl
-    /// (`impls` stays empty: over records an impl is filed by `buckets::Buckets::lazy` when a
+    /// (`impls` stays empty: over records an impl is filed by `buckets::Buckets::lazy_in` when a
     /// question's home admits its crate, never listed up front). A proc-macro unit's lang rows
     /// are skipped as [`Index::new`] skips the unit. Crates are read in the order given, so
     /// which of two clashing declarations is `first` is a function of that order alone.
+    ///
+    /// The old form: the ambient process heap, kept only for the caller outside this crate
+    /// (blaze-cli engine_head_consts.rs `lang_index`); it moves to [`Index::from_source_in`]
+    /// with the allocator it holds, then this goes.
     pub fn from_source<S: super::source::NamesSource<'n>>(names: S, lang_crates: &[usize]) -> Result<Index<'n>, LangTwice> {
-        let langs = collect_source_langs(names, lang_crates, Global)?;
-        let mut scope = Vec::with_capacity_in(lang_crates.len(), Global);
+        Self::from_source_in(names, lang_crates, Alloc::global())
+    }
+
+    /// As [`Index::from_source`], the lang maps and the scope in `alloc` (alive as long as the
+    /// index: the command's frame, or a world's allocator).
+    pub fn from_source_in<S: super::source::NamesSource<'n>>(names: S, lang_crates: &[usize], alloc: Alloc<'n>) -> Result<Index<'n>, LangTwice> {
+        let langs = collect_source_langs(names, lang_crates, alloc)?;
+        let mut scope = Vec::with_capacity_in(lang_crates.len(), alloc);
         scope.extend_from_slice(lang_crates);
         scope.sort_unstable();
         scope.dedup();
@@ -243,9 +258,9 @@ impl<'n> Index<'n> {
     }
 
     /// The fn the back half calls on its own account as `l`, under any of the names a library
-    /// declares it by ([`crate::front::FnLang::declared_as`], the pinned core's first). Two
+    /// declares it by ([`crate::front_words::FnLang::declared_as`], the pinned core's first). Two
     /// different items under two of its names is no answer: [`Index::fn_lang_clash`] names it.
-    pub fn fn_lang(&self, l: crate::front::FnLang) -> Option<LibKey> {
+    pub fn fn_lang(&self, l: crate::front_words::FnLang) -> Option<LibKey> {
         if self.fn_lang_clash(l).is_some() {
             return None;
         }
@@ -253,7 +268,7 @@ impl<'n> Index<'n> {
     }
 
     /// Two different items declaring fn lang `l` under two of its names: the two.
-    pub fn fn_lang_clash(&self, l: crate::front::FnLang) -> Option<(LibKey, LibKey)> {
+    pub fn fn_lang_clash(&self, l: crate::front_words::FnLang) -> Option<(LibKey, LibKey)> {
         let mut found = l.declared_as().iter().filter_map(|n| self.lang(n));
         let first = found.next()?;
         found.find(|k| *k != first).map(|second| (first, second))

@@ -236,7 +236,7 @@ fn view_box(node: &Value) -> Result<Option<[f32; 4]>, String> {
 
 /// A shape element's path data in its own user units, and whether it is an open line (stroked, not filled, when its
 /// inks are not said).
-fn path_of(node: &Value) -> Result<(String, bool), String> {
+fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bool), String> {
     let kind = node["type"].as_str().unwrap_or("");
     let n = |name: &str| num(node, name).unwrap_or(0.0);
     let need = |name: &str| num(node, name).ok_or_else(|| format!("<{kind}> needs {name}, a number"));
@@ -244,7 +244,7 @@ fn path_of(node: &Value) -> Result<(String, bool), String> {
         "Path" => {
             let d = words(node, "d");
             // The painter reads it again; here it is read once to say what is wrong where the agent can see it.
-            harness_native_render::vector::segments(&d).map_err(|e| format!("<Path d> {e}"))?;
+            harness_native_render::vector::segments(&d, alloc).map_err(|e| format!("<Path d> {e}"))?;
             (d, false)
         }
         "Rect" => {
@@ -314,6 +314,7 @@ fn flatten(
     view: [f32; 4],
     out: &mut Vec<Shape>,
     depth: usize,
+    alloc: blaze_own::Alloc<'static>,
 ) -> Result<(), String> {
     for node in nodes {
         let kind = node["type"].as_str().unwrap_or("");
@@ -331,7 +332,7 @@ fn flatten(
                 return Err(format!("Groups nest at most {MAX_DEPTH} deep"));
             }
             let kids = node["children"].as_array().map_or(&[][..], Vec::as_slice);
-            flatten(world, kids, &links, view, out, depth + 1)?;
+            flatten(world, kids, &links, view, out, depth + 1, alloc)?;
             continue;
         }
         let (own, _) = fold(&links, |i| links[i].pose);
@@ -360,7 +361,7 @@ fn flatten(
             out.push(s);
             continue;
         }
-        let (d, open) = path_of(node).map_err(|e| if e.starts_with('<') { e } else { at(e) })?;
+        let (d, open) = path_of(node, alloc).map_err(|e| if e.starts_with('<') { e } else { at(e) })?;
         let mut s = Shape::new(d, view);
         s.m = own;
         (s.chain, s.node) = (links, node.clone()); // alloc: the shape's own element, for its input
@@ -390,6 +391,7 @@ fn flatten(
 /// its shapes over it. Err (drawn in the failed tone) says what is wrong.
 pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Result<(), String> {
     let world = v.entity().world();
+    let alloc = b.fx.alloc();
     let view = view_box(node)?;
     let (w, h) = (points(node, "width"), points(node, "height"));
     let size = match (w, h, view) {
@@ -426,7 +428,7 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
     let vb = view.unwrap_or([0.0; 4]);
     let kids = node["children"].as_array().map_or(&[][..], Vec::as_slice);
     let mut shapes = Vec::new(); // alloc: this frame's shapes of one canvas, laid onto its entities and dropped
-    flatten(world, kids, &[], vb, &mut shapes, 0)?;
+    flatten(world, kids, &[], vb, &mut shapes, 0, alloc)?;
     if shapes.len() > b.left {
         b.cut = true;
         shapes.truncate(b.left);
@@ -449,7 +451,7 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
             ink.light.a *= alpha;
         }
         put_shape(sv, &s);
-        shape_input(sv, &s, cell, room);
+        shape_input(sv, &s, cell, room, alloc);
     });
     if going && let Some(live) = b.live.as_deref_mut() {
         live.anim = true;
@@ -531,7 +533,7 @@ fn clicks(v: View<'_>, node: &Value, cell: &str) {
 
 /// What a Canvas shape takes of the pointer: its onClick, its handlers, its hover inks and its tip, hit only over its
 /// bounds (`room`, the canvas's box as laid out last frame, is where they are drawn).
-fn shape_input(sv: View<'_>, s: &Shape, cell: &str, room: Laid) {
+fn shape_input(sv: View<'_>, s: &Shape, cell: &str, room: Laid, alloc: blaze_own::Alloc<'static>) {
     let e = sv.entity();
     let node = &s.node;
     clicks(sv, node, cell);
@@ -539,7 +541,7 @@ fn shape_input(sv: View<'_>, s: &Shape, cell: &str, room: Laid) {
     common::handlers(e, &node["props"], cell);
     tip(sv, &words(node, "tip"));
     let hit = e.has(Hoverable::id());
-    match bounds(s, room).filter(|_| hit) {
+    match bounds(s, room, alloc).filter(|_| hit) {
         Some(b) => {
             if e.try_cloned::<&HitBox>() != Some(b) {
                 e.set(b);
@@ -552,7 +554,7 @@ fn shape_input(sv: View<'_>, s: &Shape, cell: &str, room: Laid) {
 
 /// Shape `s`'s bounds in points from its box's corner, its box `room` as the painter fits its view box into it (an
 /// outline's control points count; words are guessed from their size).
-fn bounds(s: &Shape, room: Laid) -> Option<HitBox> {
+fn bounds(s: &Shape, room: Laid, alloc: blaze_own::Alloc<'static>) -> Option<HitBox> {
     let mut pts: Vec<[f32; 2]> = Vec::new(); // alloc: one shape's outline points, dropped
     if let Some(t) = &s.text {
         let w = t.s.chars().count() as f32 * t.size * 0.6;
@@ -561,7 +563,7 @@ fn bounds(s: &Shape, room: Laid) -> Option<HitBox> {
     }
     if !s.d.is_empty() {
         use harness_native_render::vector::Seg;
-        for seg in harness_native_render::vector::segments(&s.d).ok()? {
+        for seg in harness_native_render::vector::segments(&s.d, alloc).ok()? {
             match seg {
                 Seg::Move(p) | Seg::Line(p) => pts.push([p[0] as f32, p[1] as f32]),
                 Seg::Quad(a, p) => pts.extend([[a[0] as f32, a[1] as f32], [p[0] as f32, p[1] as f32]]),
@@ -608,12 +610,12 @@ pub(super) fn tip(v: View<'_>, s: &str) {
 }
 
 /// What is wrong with a `<Canvas>` and its shapes, named, or None (genui.rs draws it in the failed tone instead).
-pub(super) fn check(world: WorldRef<'_>, node: &Value) -> Option<String> {
+pub(super) fn check(world: WorldRef<'_>, node: &Value, alloc: blaze_own::Alloc<'static>) -> Option<String> {
     let vb = match view_box(node) {
         Ok(v) => v.unwrap_or([0.0; 4]),
         Err(e) => return Some(format!("<Canvas> {e}")),
     };
     let kids = node["children"].as_array().map_or(&[][..], Vec::as_slice);
     let mut scratch = Vec::new(); // alloc: the shapes read once to check them, dropped
-    flatten(world, kids, &[], vb, &mut scratch, 0).err()
+    flatten(world, kids, &[], vb, &mut scratch, 0, alloc).err()
 }

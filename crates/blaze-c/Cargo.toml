@@ -29,6 +29,8 @@ blaze-hash.workspace = true
 # `record!`, `Writer`, `WriterOpts`, `Own`, `Placed`, `Slice`, `open_as`: the declaration record
 # and the read-list record, written once and read in place.
 blaze-format-core.workspace = true
+# The import key's digits in an exported symbol (`ImportKey::symbol`).
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # Property tests and typed planted-bug controls (D165).

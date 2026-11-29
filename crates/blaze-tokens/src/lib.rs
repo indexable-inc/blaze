@@ -20,7 +20,9 @@
 //! blaze-lower, blaze-scope, blaze-ladder), so no reader depends on the expander.
 
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;
@@ -32,6 +34,6 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use crate::build::{BuildError, NewToken, TokensBuilder, TokensBytes};
+pub use crate::build::{BuildError, NewToken, TokensBuilder};
 pub use crate::form::{Ctx, CtxNode, FORM, Lexeme, Mark, MarkOf, Origin, TOKENS_SCHEMA, TokenRange};
 pub use crate::view::{Column, DIGEST_DOMAIN, OpenError, Tokens};

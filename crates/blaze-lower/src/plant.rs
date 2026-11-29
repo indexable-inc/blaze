@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! The planted bug for the desugaring oracle's control (rule 53).
 
 use std::cell::Cell;

@@ -1,5 +1,5 @@
-//! The ladder's rungs through the NEW front end (front2, `FrontChoice::New`), each in this
-//! test's process with fd 1 on a pipe, as tests/ladder.rs runs them through the old one. A rung
+//! The ladder's rungs through the front end (front2, `run::run`), each in this test's process
+//! with fd 1 on a pipe. A rung
 //! passes through front2 only when its status and stdout equal its `expected` and front2 raised
 //! no refusal. Each rung prints one line: `PASS` or the first refusal by name (the work list
 //! for the switch; crates/blaze-cli/tests/ladder/README.md, "The seam"). The rungs in
@@ -10,7 +10,7 @@
 mod rungs;
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 use rungs::{RUNNING, SUPPORT, expected, ladder, sources};
 
 /// The rungs that pass through front2 today: the next one is added when it passes.
@@ -69,9 +69,9 @@ fn every_rung_through_front2() {
         let edition = edition_of(&dir);
         // A blaze edition builds against the real libraries: the toolchain's shelf.
         let shelf = edition.starts_with("blaze-").then(|| format!("{}/.blaze/v2/toolchain", std::env::var("HOME").expect("HOME")));
-        let choice = FrontChoice::New(NewFront { package: "ladder", edition: &edition, shelf: shelf.as_deref(), overflow: rungs::x::overflow_of(&dir) });
+        let new = NewFront { package: "ladder", edition: &edition, shelf: shelf.as_deref(), overflow: rungs::x::overflow_of(&dir) };
         let mut failed = None;
-        let (status, out) = capture(|| match run_with(&views, "src/main.rs", None, choice, blaze_own::testing::heap().shared()) {
+        let (status, out) = capture(|| match run(&views, "src/main.rs", None, new, blaze_own::testing::heap().shared()) {
             Ok(status) => status,
             Err(error) => {
                 failed = Some(error.to_string());

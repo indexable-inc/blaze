@@ -60,7 +60,7 @@ pub struct SourcePins {
 /// Whether `commit` is a whole git object id as `blaze.lock` writes one: SHA-1's 40 or
 /// SHA-256's 64 lower-case hex digits.
 pub fn is_commit(commit: &str) -> bool {
-    matches!(commit.len(), 40 | 64) && commit.bytes().all(|it| matches!(it, b'0'..=b'9' | b'a'..=b'f'))
+    blaze_hex::decode_lower_array::<20>(commit.as_bytes()).is_ok() || blaze_hex::decode_lower_array::<32>(commit.as_bytes()).is_ok()
 }
 
 /// A TOML basic string.

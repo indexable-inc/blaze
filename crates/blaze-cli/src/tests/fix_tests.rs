@@ -243,9 +243,16 @@ fn crash_case<W: fix::Writer>(seed: u64, cut: usize, inner: W) -> Result<(), std
     let listed = [one("a.rs", a, "DROP\n", "aaaaa"), one("b.rs", b, "DROP\n", "bbbbb")];
     let writer = CrashAfter { io: &io, left: core::cell::Cell::new(cut), inner };
     let done = fix::apply(&cx, &root, &writer, &listed, &["all"], frame);
+    // Matched, not `is_ok()` on it: the cut's refusal is a must-handle error, so each arm takes it.
     if cut >= 2 {
-        assert!(done.is_ok(), "both written");
+        let _both_written = bstd::test::expect_ok(done);
         io.crash();
+    } else {
+        match done {
+            Err(CliError::Text { what: "the power was cut" }) => {}
+            Err(other) => panic!("seed {seed}, cut after {cut}: refused otherwise: {other}"),
+            Ok(_) => panic!("seed {seed}, cut after {cut}: a write past the cut was taken"),
+        }
     }
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a context after the crash");
     for (path, old) in [("a.rs", a), ("b.rs", b)] {

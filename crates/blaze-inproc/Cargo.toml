@@ -14,6 +14,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# A tier slot's words (`nop`, `br x16`, `brk #0`, `b`): AArch64's encoders' one home, `a64`.
+blaze-code.workspace = true
 blaze-inproc-rt.workspace = true
 blaze-mem.workspace = true
 # The one channel (`blaze_core::chan`); a test sleeps mid-write through `blaze_core::wait`.

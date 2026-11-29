@@ -227,13 +227,12 @@ impl App {
         if fresh.is_empty() {
             return;
         }
-        let saved =
-            crate::prefs::get("folds").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let saved = crate::prefs::object("folds", self.shared);
         for id in fresh {
             let e = w.entity_from_id(id);
             e.add(FoldRead::id());
             if let Some(folded) =
-                fold_key(e).and_then(|k| saved.get(&k)).and_then(serde_json::Value::as_bool)
+                fold_key(e).and_then(|k| saved.get(&k)).and_then(crate::proto::Value::as_bool)
             {
                 model::set_folded(w, id, folded);
             }
@@ -253,16 +252,16 @@ impl App {
                 }
             });
         }
-        let mut saved =
-            crate::prefs::get("folds").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let a = self.shared;
+        let mut saved = crate::prefs::object("folds", a);
         for t in targets {
             let c = w.entity_from_id(t);
             model::set_folded(w, t, fold);
             if let Some(k) = fold_key(c) {
-                saved.insert(k, serde_json::Value::Bool(fold));
+                saved.insert(crate::proto::text(&k, a), crate::proto::Value::Bool(fold));
             }
         }
-        crate::prefs::set("folds", serde_json::Value::Object(saved));
+        crate::prefs::set("folds", crate::proto::Value::Map(saved), a);
         self.poke();
     }
 

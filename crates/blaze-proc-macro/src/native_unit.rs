@@ -172,8 +172,8 @@ pub enum NativeUnitError {
     DepLinks { package: String, why: LayError },
 }
 
-impl std::fmt::Display for NativeUnitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NativeUnitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NativeUnitError::NoNativeSetting { package, because } => write!(
                 f,
@@ -206,7 +206,7 @@ impl std::fmt::Display for NativeUnitError {
     }
 }
 
-impl std::error::Error for NativeUnitError {}
+impl core::error::Error for NativeUnitError {}
 
 fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -338,7 +338,14 @@ pub(crate) fn fresh_folder(work: &str, rel: &str, files: &[(String, std::vec::Ve
         let under = format!("{rel}/{name}");
         let path = bstd::path::Path::new(&under).map_err(|_| failed(format!("{name}: not a relative path")))?;
         let file = root.create(&cx, &path).map_err(|e| failed(format!("{name}: {e}")))?;
-        file.write_at(&cx, 0, bytes, Durable::No).map_err(|e| failed(format!("{name}: {e}")))?;
+        // A failed write closes the file before its error is told: the handle is linear, and
+        // `?` on the write left it open, dropped.
+        if let Err(e) = file.write_at(&cx, 0, bytes, Durable::No) {
+            return Err(match file.close(&cx, Durable::No) {
+                Ok(_) => failed(format!("{name}: {e}")),
+                Err(closed) => failed(format!("{name}: {e}; and its close: {closed}")),
+            });
+        }
         file.close(&cx, Durable::No).map_err(|e| failed(format!("{name}: {e}")))?;
         #[cfg(unix)]
         if bytes.starts_with(b"#!") {
@@ -478,7 +485,10 @@ pub fn native_outputs<'a>(
     let (cmd_id, run_seq) = native.jobs.next_run_id();
     let run_key = blaze_own::format_in!(alloc, "{key_hex}-{cmd_id}-{run_seq}");
     let mut work_guard = RunWorkGuard::new(native.work, alloc);
-    let (package_dir, ws_root_dir, listed): (String, Option<String>, Option<AVec<'a, AString<'a>>>) = match &tree {
+    // `written_root`: a fetched tree written out whose package is a folder in it (a git
+    // dependency's repository, D230): granted read-only beside the package, as a member's
+    // workspace root is, so `$CARGO_MANIFEST_DIR/../../vendor/x` reads the tree.
+    let (package_dir, ws_root_dir, listed, written_root): (String, Option<String>, Option<AVec<'a, AString<'a>>>, Option<String>) = match &tree {
         // Already the resolved root (`RealRoot`, the edge's one realpath, as Seatbelt matches
         // paths): not resolved again. For a workspace member (`root.seen()` = `/workspace/<rel>`),
         // `package_dir` (CARGO_MANIFEST_DIR + cwd) is `<workspace>/<rel>`, while the workspace
@@ -491,7 +501,7 @@ pub fn native_outputs<'a>(
             let rel = seen_str.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
             let pkg_path = if rel.is_empty() { dir.path().to_path_buf() } else { std::fs::canonicalize(dir.path().join(rel)).unwrap_or_else(|_| dir.path().join(rel)) };
             let pkg_real = pkg_path.to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: pkg_path.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
-            (pkg_real, Some(ws_real), None)
+            (pkg_real, Some(ws_real), None, None)
         }
         Tree::Mem { files, submodules, .. } => {
             if let Some((sub, commit)) = submodules.first() {
@@ -512,7 +522,13 @@ pub fn native_outputs<'a>(
             for (n, _) in files.iter() {
                 names.push(OwnString::from_str_in(n.as_str(), alloc));
             }
-            (dir, None, Some(names))
+            // The tree is written whole; the package is at the root's folder in it (`""` for a
+            // registry crate, whose tree is its package; a git package's dir, D230), the
+            // folder `CARGO_MANIFEST_DIR` and the cwd name, never the written root.
+            match root.seen().folder() {
+                "" => (dir, None, Some(names), None),
+                folder => (format!("{dir}/{folder}"), None, Some(names), Some(dir)),
+            }
         }
     };
     let out_rel = blaze_own::format_in!(alloc, "out/{}", run_key.as_str());
@@ -560,6 +576,9 @@ pub fn native_outputs<'a>(
     let mut dep_reads: AVec<'a, &str> = Vec::new_in(alloc);
     if let Some(ws) = ws_root_dir.as_deref().filter(|&ws| ws != package_dir.as_str()) {
         dep_reads.push(ws);
+    }
+    if let Some(written) = written_root.as_deref() {
+        dep_reads.push(written);
     }
     dep_reads.extend_from_slice(&laid_folders);
     let mut dep_shown: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
@@ -993,18 +1012,18 @@ mod tests {
         toolchain::Mode,
     };
     use blaze_manifest::lock::LockId;
-    use blaze_own::{AVec, Alloc, Vec};
+    use blaze_own::{AVec, Vec};
     use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
     use edition::PackageEdition;
 
     use super::{NativeKeyParts, placed, runner_key, sdk_version};
 
     fn t(s: &str) -> Text<'static> {
-        Text::from_str_in(s, Alloc::global())
+        Text::from_str_in(s, blaze_own::testing::heap().alloc())
     }
 
     fn unit(name: &str, kind: UnitKind<'static>, deps: &[u32], build_script: Option<u32>) -> Unit<'static> {
-        let mut d = AVec::new_in(Alloc::global());
+        let mut d = AVec::new_in(blaze_own::testing::heap().alloc());
         for u in deps {
             d.push(UnitDep { name: t("dep"), unit: UnitId(*u) });
         }
@@ -1018,8 +1037,8 @@ mod tests {
             edition: PackageEdition::of_manifest("2021").expect("an edition"),
             crate_name: t(name),
             root: t("build.rs"),
-            features: AVec::new_in(Alloc::global()),
-            cfg: AVec::new_in(Alloc::global()),
+            features: AVec::new_in(blaze_own::testing::heap().alloc()),
+            cfg: AVec::new_in(blaze_own::testing::heap().alloc()),
             deps: d,
             build_script: build_script.map(UnitId),
             links: None,
@@ -1034,7 +1053,7 @@ mod tests {
     /// Prints "placed: zstd-sys build Native { because: UnitId(1) }, pure build Wasm".
     #[test]
     fn script_unit_places_a_native_class_script_native_for_build_and_keys_it_apart() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut units = AVec::new_in(alloc);
         units.push(unit("zstd-sys", UnitKind::BuildScript, &[1], None)); // 0
         units.push(unit("cc", UnitKind::Lib, &[], None)); // 1
@@ -1073,7 +1092,7 @@ mod tests {
                 limits: RunLimits::STANDARD,
                 runner: runner_key(runner, &parts),
             };
-            key::base(&inputs, &mut Vec::new_in(Alloc::global()))
+            key::base(&inputs, &mut Vec::new_in(blaze_own::testing::heap().alloc()))
         };
         assert_ne!(key_of(native), key_of(wasm));
         println!("placed: zstd-sys build {native:?}, pure build {wasm:?}");

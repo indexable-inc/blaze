@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use blaze_file_items::{Assembled, Bodies, Outline, outline, outline_item, outline_with, split_top_level};
+use blaze_file_items::{Assembled, Bodies, Outline, OutlineScratch, split_top_level};
 use blaze_format::Aligned;
 use blaze_surface::{
     AttrKind, ContentId, Edition, FileItemsView, Item, ItemDetail, ItemIndex, Range, Rename,
@@ -23,7 +23,8 @@ fn parse(text: &str) -> Outline<'static> {
 /// The outline of `text` in `edition`, each entry fed to its digests as `F` says
 /// (`outline_fed_by`; [`parse`] is `ByTokens` in 2024, what `outline` makes).
 fn parse_as<F: blaze_file_items::Feed>(text: &str, edition: Edition) -> Outline<'static> {
-    blaze_file_items::outline_fed_by::<F>(text, edition, blaze_own::testing::heap().alloc())
+    let alloc = blaze_own::testing::heap().alloc();
+    OutlineScratch::new_in(alloc).outline_fed_by::<F>(text, edition, alloc)
 }
 
 /// Keys from tokens: what moves an entry's digests and what does not.
@@ -550,7 +551,7 @@ fn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }
     for bodies in [None, Some(Bodies::Skipped), Some(Bodies::Parsed)] {
         let made = match bodies {
             None => parse(TEXT),
-            Some(bodies) => outline_with(TEXT, Edition::E2024, bodies, blaze_own::testing::heap().alloc()),
+            Some(bodies) => OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline_with(TEXT, Edition::E2024, bodies, blaze_own::testing::heap().alloc()),
         };
         for (name, flags) in want {
             assert_eq!(named(&made, TEXT, name).1.flags, flags, "{name}'s flags, outlined by {bodies:?}");
@@ -577,8 +578,8 @@ fn n() { let r#unsafe = 1; let unsafe_code = r#\"unsafe\"#; }
 /// Whether the outline that skips bodies equals the one that parses them, apart from the
 /// syntax errors the parse of a skipped body finds, which are not the skipping outline's.
 fn skipping_equals_parsing(what: &str, text: &str) -> Result<(), String> {
-    let skipped = outline_with(text, Edition::E2024, Bodies::Skipped, blaze_own::testing::heap().alloc());
-    let parsed = outline_with(text, Edition::E2024, Bodies::Parsed, blaze_own::testing::heap().alloc());
+    let skipped = OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline_with(text, Edition::E2024, Bodies::Skipped, blaze_own::testing::heap().alloc());
+    let parsed = OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline_with(text, Edition::E2024, Bodies::Parsed, blaze_own::testing::heap().alloc());
     let first = |ours: &[Item], theirs: &[Item]| ours.iter().zip(theirs).position(|(a, b)| a != b);
     if skipped.items() != parsed.items() {
         let at = first(skipped.items(), parsed.items());
@@ -650,9 +651,11 @@ fn skipping_bodies_outlines_as_parsing_them() {
 /// the crate docs' definition ("Identity") computed here with one streaming hasher per entry,
 /// from the deepest entry up, sharing no code with the crate's.
 fn digests_are_the_definition(what: &str, text: &str) -> Result<(), String> {
-    use blaze_file_items::{OneByOne, SideBySide, outline_hashed_by};
-    let side = outline_hashed_by::<SideBySide>(text, Edition::E2024, Bodies::Skipped, blaze_own::testing::heap().alloc());
-    let one = outline_hashed_by::<OneByOne>(text, Edition::E2024, Bodies::Skipped, blaze_own::testing::heap().alloc());
+    use blaze_file_items::{OneByOne, SideBySide};
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut scratch = OutlineScratch::new_in(alloc);
+    let side = scratch.outline_hashed_by::<SideBySide>(text, Edition::E2024, Bodies::Skipped, alloc);
+    let one = scratch.outline_hashed_by::<OneByOne>(text, Edition::E2024, Bodies::Skipped, alloc);
     if side != one {
         return Err(format!("{what}: the digests side by side are not those one by one"));
     }
@@ -731,14 +734,9 @@ fn defined_tokens(digest: &mut blaze_ids::Hasher, bytes: &[u8], lexed: &parser::
     use parser::SyntaxKind::{L_BRACK, L_CURLY, L_PAREN, LIFETIME_IDENT, R_BRACK, R_CURLY, R_PAREN};
     let token = |at: usize| (!lexed.kind(at).is_trivia()).then(|| (lexed.kind(at), lexed.text_range(at).start, lexed.text_range(at).end));
     let inside = |at: usize| token(at).filter(|&(_, start, end)| from <= start && end <= to);
-    let leb = |digest: &mut blaze_ids::Hasher, mut value: usize| loop {
-        let low = u8::try_from(value & 0x7F).expect("seven bits");
-        value >>= 7;
-        if value == 0 {
-            digest.update(&[low]);
-            break;
-        }
-        digest.update(&[low | 0x80]);
+    let leb = |digest: &mut blaze_ids::Hasher, value: usize| {
+        let (bytes, len) = blaze_leb128::encode_u64(value as u64);
+        digest.update(&bytes[..len]);
     };
     let left = |kind: parser::SyntaxKind| kind.is_punct() && !matches!(kind, L_PAREN | R_PAREN | L_CURLY | R_CURLY | L_BRACK | R_BRACK);
     digest.update(&[2]);
@@ -771,8 +769,8 @@ fn parts_equal_whole(what: &str, text: &str) -> Result<usize, String> {
     if usize::try_from(from).expect("a small file") != text.len() {
         return Err(format!("{what}: the parts end at {from}, the file at {}", text.len()));
     }
-    let whole = outline_with(text, Edition::E2024, Bodies::Skipped, blaze_own::testing::heap().alloc());
-    let assembled = outline(text, Edition::E2024, blaze_own::testing::heap().alloc());
+    let whole = OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline_with(text, Edition::E2024, Bodies::Skipped, blaze_own::testing::heap().alloc());
+    let assembled = OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline(text, Edition::E2024, blaze_own::testing::heap().alloc());
     if whole != assembled {
         let at = whole.items().iter().zip(assembled.items()).position(|(a, b)| a != b);
         return Err(format!(
@@ -788,7 +786,7 @@ fn parts_equal_whole(what: &str, text: &str) -> Result<usize, String> {
     }
     // The incremental path: each part outlined alone, put together by `Assembled`.
     let alone: Vec<Outline<'static>> =
-        parts.iter().map(|part| outline_item(&text[part.to_usize()], Edition::E2024, blaze_own::testing::heap().alloc())).collect();
+        parts.iter().map(|part| OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline_item(&text[part.to_usize()], Edition::E2024, blaze_own::testing::heap().alloc())).collect();
     let put = Assembled::new(parts.iter().zip(&alone).map(|(part, it)| (part.start, it)), blaze_own::testing::heap().alloc())
         .to_outline(blaze_own::testing::heap().alloc());
     if put != whole {
@@ -1020,10 +1018,11 @@ fn a_type_edit_keeps_the_surface_and_a_name_edit_moves_it() {
 /// `text` lexed and written as a token record, every token made (an expansion's form, with no
 /// source): what `outline_token_record` reads.
 fn token_record_of(text: &str) -> Aligned {
-    let alloc = blaze_own::testing::heap().alloc();
-    let stream = blaze_expand::lex(text, Edition::E2024, alloc).expect("the fixture lexes");
+    // The test arena: blaze-expand's token record is arena-lived.
+    let arena = blaze_own::testing::arena();
+    let stream = blaze_expand::lex(text, Edition::E2024, arena.alloc()).expect("the fixture lexes");
     let origins = vec![blaze_expand::TokenOrigin::Made(blaze_expand::Transparency::Transparent); stream.len()];
-    let record = blaze_expand::token_record(&stream, &origins, &blaze_expand::OriginMaps::NONE, alloc)
+    let record = blaze_expand::token_record(arena, &stream, &origins, &blaze_expand::OriginMaps::NONE)
         .expect("a lexed fixture makes a token record");
     Aligned::copy_from(&record)
 }

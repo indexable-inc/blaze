@@ -292,8 +292,11 @@ pub(crate) struct InPlace;
 impl Writer for InPlace {
     fn replace(&self, cx: &Cx, root: &Dir<ReadWrite>, path: &Path, bytes: &[u8]) -> Result<(), CliError> {
         let file = root.create(cx, path)?;
-        file.append(cx, bytes, Durable::No)?;
-        file.close(cx, Durable::No)?;
+        // The file is linear: closed before the append's refusal is returned.
+        let appended = file.append(cx, bytes, Durable::No);
+        let closed = file.close(cx, Durable::No);
+        appended?;
+        closed?;
         Ok(())
     }
 }

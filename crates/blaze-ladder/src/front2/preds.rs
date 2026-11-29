@@ -10,7 +10,6 @@
 //! keeps what it was written as ([`Src`]: its `Self`, its bound's path, its `for<..>`
 //! binders), which heads_regions.rs lays the clause's region column from.
 
-use std::alloc::Global;
 use std::format;
 use std::vec::Vec;
 
@@ -206,8 +205,13 @@ pub(super) fn lifetime_args(v: &View<'_>, args: lf::List) -> Result<bool, Why> {
 
 /// A trait's type arguments after `Self`, its `Name = T` bindings, and its associated type
 /// bounds `Name: Bounds` (the bounds' rows of [`lf::Bound`], made by the caller), as one bound's
-/// last segment writes them.
-pub(super) type SegArgs = (Vec<PTy, Global>, Vec<(Name, PTy), Global>, Vec<(Name, lf::List), Global>);
+/// last segment writes them, in `'a`'s allocator (the caller's type table's).
+pub(super) type SegArgs<'a> = (Vec<PTy, Alloc<'a>>, Vec<(Name, PTy), Alloc<'a>>, Vec<(Name, lf::List), Alloc<'a>>);
+
+/// No arguments, bindings or bounds, kept in `alloc` as they are pushed.
+pub(super) fn seg_args_in(alloc: Alloc<'_>) -> SegArgs<'_> {
+    (Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc))
+}
 
 /// The one home of how a trait bound's last segment gives its arguments, in a bound, a where
 /// clause, an `impl Trait` and a `dyn` type alike. The Reference, "Paths", "Paths in types":
@@ -216,10 +220,8 @@ pub(super) type SegArgs = (Vec<PTy, Global>, Vec<(Name, PTy), Global>, Vec<(Name
 /// gives each type argument and each `Name = T`, and a lifetime is erased. `make` makes each
 /// written type, in the order [`super::dyn_ty::dyn_arg_types`] lists them (the inputs, then the
 /// output; else in writing order).
-pub(super) fn segment_args<'t>(tys: &mut PortableTys<'t>, v: &View<'_>, seg: &lf::Segment, r: Range, make: &mut dyn FnMut(&mut PortableTys<'t>, lf::TypeId) -> Result<PTy, Why>) -> Result<SegArgs, Why> {
-    let mut given = Vec::new_in(Global);
-    let mut binds = Vec::new_in(Global);
-    let nested = Vec::new_in(Global);
+pub(super) fn segment_args<'t>(tys: &mut PortableTys<'t>, v: &View<'_>, seg: &lf::Segment, r: Range, make: &mut dyn FnMut(&mut PortableTys<'t>, lf::TypeId) -> Result<PTy, Why>) -> Result<SegArgs<'t>, Why> {
+    let (mut given, mut binds, nested) = seg_args_in(tys.alloc());
     if seg.return_notation {
         return Err(Why::Unsupported("return type notation (`Tr(..)`)", r));
     }
@@ -370,7 +372,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         };
         let (given, binds, nested) = match segs.last() {
             Some(last) => self.bound_segment_args(tys, env, v, target, last, pr)?,
-            None => (Vec::new_in(Global), Vec::new_in(Global), Vec::new_in(Global)),
+            None => seg_args_in(tys.alloc()),
         };
         let key = match target {
             Bounded::Trait(key) => key,
@@ -516,7 +518,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     /// holds the container's: what `T::X` is looked up through. Each is lowered with the ones
     /// before it in scope. Only the trait and its arguments are read here; the bound's other
     /// parts (`Name = Type`, `?Sized`, `!Trait`) are [`Builder::predicates`]'s to take or refuse.
-    pub fn param_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, base: u32, out: &mut Vec<ParamBound, Global>) -> Result<(), Why> {
+    pub fn param_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, base: u32, out: &mut Vec<ParamBound, Alloc<'_>>) -> Result<(), Why> {
         self.param_bounds_out(tys, env, v, base, out, None)
     }
 
@@ -533,7 +535,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         env: &Env<'_>,
         v: &View<'n>,
         base: u32,
-        out: &mut Vec<ParamBound, Global>,
+        out: &mut Vec<ParamBound, Alloc<'_>>,
         misses: Option<&mut OwnVec<(PathError, Range), Mem>>,
     ) -> Result<(), Why> {
         self.param_bounds_out(tys, env, v, base, out, misses)
@@ -605,7 +607,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         };
         let given = match segs.last() {
             Some(last) => self.bound_segment_args(tys, &e, v, target, last, pr)?.0,
-            None => Vec::new_in(Global),
+            None => Vec::new_in(tys.alloc()),
         };
         let me = intern(tys, PNode::Param(param))?;
         match target {

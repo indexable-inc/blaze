@@ -7,7 +7,7 @@
 //!   `blaze_base64::STANDARD`.
 //! - [`hotp`], [`totp`], [`verify_totp`], [`format_otpauth_uri_in`]: RFC 4226 / RFC 6238 OTP
 //!   generation and constant-time verification with an explicit clock parameter (zero ambient
-//!   clock). Supports SHA-1 (FIPS 180-4) and SHA-256 (`crate::digest::hmac_sha256`).
+//!   clock). Supports SHA-1 (`blaze_sha1::hmac`) and SHA-256 (`crate::digest::hmac_sha256`).
 //! - Zero `unsafe`, zero integer `as` casts, zero `.clone()`, zero recursion, zero panicking
 //!   slice indexing.
 
@@ -731,185 +731,6 @@ pub mod pem {
 }
 
 // ---------------------------------------------------------------------------
-// Internal FIPS 180-4 SHA-1 & RFC 2104 HMAC-SHA1 (for RFC 4226 / RFC 6238)
-// ---------------------------------------------------------------------------
-
-const SHA1_BLOCK: usize = 64;
-const SHA1_LEN: usize = 20;
-
-struct Sha1 {
-    state: [u32; 5],
-    buf: [u8; SHA1_BLOCK],
-    buf_len: usize,
-    total_bytes: u64,
-}
-
-impl Sha1 {
-    const fn new() -> Self {
-        Self {
-            state: [
-                0x6745_2301,
-                0xefcd_ab89,
-                0x98ba_dcfe,
-                0x1032_5476,
-                0xc3d2_e1f0,
-            ],
-            buf: [0u8; SHA1_BLOCK],
-            buf_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    fn compress_block(state: &mut [u32; 5], block: &[u8]) {
-        let mut w = [0u32; 80];
-        for (slot, word_bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-            if let [b0, b1, b2, b3] = *word_bytes {
-                *slot = u32::from_be_bytes([b0, b1, b2, b3]);
-            }
-        }
-        let mut i = 16usize;
-        while i < 80 {
-            let x = w.get(i - 3).copied().unwrap_or(0)
-                ^ w.get(i - 8).copied().unwrap_or(0)
-                ^ w.get(i - 14).copied().unwrap_or(0)
-                ^ w.get(i - 16).copied().unwrap_or(0);
-            if let Some(slot) = w.get_mut(i) {
-                *slot = x.rotate_left(1);
-            }
-            i += 1;
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e] = *state;
-        for (round, &wi) in w.iter().enumerate() {
-            let (f, k) = match round {
-                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999_u32),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1_u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
-                _ => (b ^ c ^ d, 0xca62_c1d6_u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-
-        let [h0, h1, h2, h3, h4] = *state;
-        *state = [
-            h0.wrapping_add(a),
-            h1.wrapping_add(b),
-            h2.wrapping_add(c),
-            h3.wrapping_add(d),
-            h4.wrapping_add(e),
-        ];
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self
-            .total_bytes
-            .wrapping_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
-
-        if self.buf_len > 0 {
-            let take = (SHA1_BLOCK - self.buf_len).min(data.len());
-            if let (Some((head, rest)), Some(dst)) = (
-                data.split_at_checked(take),
-                self.buf.get_mut(self.buf_len..self.buf_len + take),
-            ) {
-                dst.copy_from_slice(head);
-                self.buf_len += take;
-                data = rest;
-            }
-            if self.buf_len == SHA1_BLOCK {
-                Self::compress_block(&mut self.state, &self.buf);
-                self.buf_len = 0;
-            }
-        }
-
-        let mut chunks = data.chunks_exact(SHA1_BLOCK);
-        for chunk in chunks.by_ref() {
-            Self::compress_block(&mut self.state, chunk);
-        }
-
-        let rem = chunks.remainder();
-        if !rem.is_empty()
-            && let Some(dst) = self.buf.get_mut(..rem.len())
-        {
-            dst.copy_from_slice(rem);
-            self.buf_len = rem.len();
-        }
-    }
-
-    fn finish(mut self) -> [u8; SHA1_LEN] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        if let Some(slot) = self.buf.get_mut(self.buf_len) {
-            *slot = 0x80;
-            self.buf_len += 1;
-        }
-        if self.buf_len > 56 {
-            if let Some(pad) = self.buf.get_mut(self.buf_len..SHA1_BLOCK) {
-                pad.fill(0);
-            }
-            Self::compress_block(&mut self.state, &self.buf);
-            self.buf_len = 0;
-        }
-        if let Some(pad) = self.buf.get_mut(self.buf_len..56) {
-            pad.fill(0);
-        }
-        if let Some(len_dst) = self.buf.get_mut(56..SHA1_BLOCK) {
-            len_dst.copy_from_slice(&bit_len.to_be_bytes());
-        }
-        Self::compress_block(&mut self.state, &self.buf);
-
-        let mut out = [0u8; SHA1_LEN];
-        for (dst, &word) in out.chunks_exact_mut(4).zip(self.state.iter()) {
-            dst.copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-}
-
-fn sha1(data: &[u8]) -> [u8; SHA1_LEN] {
-    let mut h = Sha1::new();
-    h.update(data);
-    h.finish()
-}
-
-fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; SHA1_LEN] {
-    let mut block = [0u8; SHA1_BLOCK];
-    if key.len() > SHA1_BLOCK {
-        let hashed = sha1(key);
-        if let Some(dst) = block.get_mut(..SHA1_LEN) {
-            dst.copy_from_slice(&hashed);
-        }
-    } else if let Some(dst) = block.get_mut(..key.len()) {
-        dst.copy_from_slice(key);
-    }
-
-    let mut ipad = [0u8; SHA1_BLOCK];
-    let mut opad = [0u8; SHA1_BLOCK];
-    for ((ip, op), &b) in ipad.iter_mut().zip(opad.iter_mut()).zip(block.iter()) {
-        *ip = b ^ 0x36;
-        *op = b ^ 0x5c;
-    }
-
-    let mut inner = Sha1::new();
-    inner.update(&ipad);
-    inner.update(data);
-    let inner_hash = inner.finish();
-
-    let mut outer = Sha1::new();
-    outer.update(&opad);
-    outer.update(&inner_hash);
-    outer.finish()
-}
-
-// ---------------------------------------------------------------------------
 // RFC 4226 HOTP & RFC 6238 TOTP
 // ---------------------------------------------------------------------------
 
@@ -1045,7 +866,7 @@ fn hotp_planted(
     let counter_bytes = counter.to_be_bytes();
     match algorithm {
         OtpAlgorithm::Sha1 => {
-            let mac = hmac_sha1(secret, &counter_bytes);
+            let mac = blaze_sha1::hmac(secret, &counter_bytes);
             dynamic_truncate(&mac, digits, plant_missing_msb_mask)
         }
         OtpAlgorithm::Sha256 => {

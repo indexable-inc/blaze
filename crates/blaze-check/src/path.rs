@@ -217,7 +217,7 @@ impl Path {
     /// `Path::new(Mode::Random(Pct::new(seed, depth, steps, ..)), None, max)`.
     pub(crate) fn random(&mut self, seed: u64, depth: usize, steps: u32) {
         let drops = match &mut self.mode {
-            Mode::Random(pct) => std::mem::take(&mut pct.drops),
+            Mode::Random(pct) => core::mem::take(&mut pct.drops),
             // alloc: the first random run's priority drops; later runs reuse them
             _ => Vec::new(),
         };

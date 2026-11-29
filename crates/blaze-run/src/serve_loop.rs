@@ -1,0 +1,586 @@
+//! [`ServeLoop`]: how `blaze test` serves its test processes, as one event-driven machine
+//! (docs/v2/plan/design/test-serving.md, piece 2).
+//!
+//! Each test runs in its own process (a child). At a function's first call a child asks the
+//! parent for its code; the ask goes to a code worker, which walks the records and makes the
+//! entry (piece 3: nothing that scales with the program runs on the command thread), and the
+//! entry goes back to the child. The machine decides, per event, what the driver does: hand an
+//! ask to an idle worker, write an answer, kill a child past its deadline, reap one that exited,
+//! and when the run is over. It holds no clock: every event comes with the driver's `now`, and
+//! the one time value it gives back is [`ServeLoop::next_wake`], the earliest live child's
+//! deadline, which the driver passes to its one wait over every child's descriptors and the
+//! workers' done channel. No round, no tick: the driver wakes for an event or for that deadline,
+//! and a wake at the deadline always kills a child (the regression guard for the 1 ms tick the
+//! old loop ran, 62.9M iterations on one CI run).
+//!
+//! States: the loop is [`State::Serving`] while children may start, [`State::Closed`] once
+//! the driver says none will ([`Event::NoMore`]) or the command stops ([`Event::Stop`]), and
+//! [`State::Ended`] once it is closed, every child has ended and no worker holds an ask
+//! ([`Effect::Ended`], said once). A child is [`ChildState::Serving`] from its start,
+//! [`ChildState::Closed`] once killed (dead to the loop: it gets nothing more), and
+//! [`ChildState::Ended`] once its exit is reaped.
+//!
+//! Invariants (each with a planted bug in serve_loop_tests.rs that must be caught):
+//! - every ask of a child that lives to the end is answered exactly once, in the child's order;
+//! - no answer is written to a child that was killed or exited: an entry made for one is given
+//!   back as [`Effect::Dropped`] (by design, said, rule 3);
+//! - the run ends: every child ends by exit, by its deadline, or by the command's stop;
+//! - a wake at [`ServeLoop::next_wake`] always has something to do;
+//! - [`ServeLoop::steps`] stays at most [`STEPS_PER_EVENT`] times the events and effects;
+//! - a worker holds at most one ask, and no ask waits while a worker is idle.
+
+#![blaze::sans_io]
+
+use core::fmt;
+
+use blaze_own::planted::{NoPlant, Planted, Plants};
+use blaze_own::{AVec, Alloc, Vec, VecDeque};
+
+use crate::Nanos;
+
+/// A child, by its place in the order the driver started them: dense from zero.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ChildId(pub u32);
+
+/// A code worker, dense from zero below the count the loop was made with.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct WorkerId(pub u32);
+
+/// An ask's place in its child's order: the child's first ask is 0.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Seq(pub u64);
+
+/// What the driver's asks and answers are: opaque to the loop, moved through it.
+pub trait Handles {
+    /// What a worker is handed: one child's ask (its frame, decoded by the driver).
+    type Ask;
+    /// What a worker gives back for it: the entry or its refusal.
+    type Answer;
+}
+
+/// What happened, as the driver saw it. Every event comes with the driver's `now`
+/// ([`ServeLoop::step`]).
+pub enum Event<H: Handles> {
+    /// Child `child` (the next id) started; it is killed at `deadline` unless it ends first.
+    Started { child: ChildId, deadline: Nanos },
+    /// Child `child` asked.
+    Asked { child: ChildId, ask: H::Ask },
+    /// Worker `worker` finished the ask it held.
+    Made { worker: WorkerId, answer: H::Answer },
+    /// Child `child` exited (its own end, a crash, or after a kill). The driver reads a
+    /// child's descriptors to their end before it says so: no ask of it comes after.
+    Exited { child: ChildId },
+    /// The clock reached [`ServeLoop::next_wake`]; nothing else happened.
+    Woke,
+    /// No child will start after this one: the run ends once the started ones have.
+    NoMore,
+    /// The command stops: every live child is killed and none starts.
+    Stop,
+}
+
+/// Why a child is killed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KillWhy {
+    /// Its deadline passed.
+    Deadline { deadline: Nanos },
+    /// The command stopped.
+    Stopped,
+}
+
+/// What the driver is to do, in order.
+pub enum Effect<H: Handles> {
+    /// Hand `ask` (child `child`'s ask `seq`) to `worker`, which holds nothing else.
+    Give { worker: WorkerId, child: ChildId, seq: Seq, ask: H::Ask },
+    /// Write `answer` to child `child`: the answer to its ask `seq`.
+    Answer { child: ChildId, seq: Seq, answer: H::Answer },
+    /// `answer` was made for child `child`'s ask `seq`, and the child was killed or exited
+    /// meanwhile: dropped by design, said here.
+    Dropped { child: ChildId, seq: Seq, answer: H::Answer },
+    /// Kill child `child`.
+    Kill { child: ChildId, why: KillWhy },
+    /// Reap child `child`, which exited; `unanswered` of its asks were never answered (it
+    /// ended before they were made, or asked after it was killed). Those a worker still holds
+    /// are among them, and come back as [`Effect::Dropped`] when made.
+    Reap { child: ChildId, unanswered: u32 },
+    /// The run is over: closed, every child ended, no worker holding an ask. Said once.
+    Ended,
+}
+
+/// The loop's state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Serving,
+    Closed,
+    Ended,
+}
+
+/// A child's state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChildState {
+    Serving,
+    Closed,
+    Ended,
+}
+
+/// The most [`ServeLoop::steps`] per event handed in and effect given out: the bound the
+/// simulation holds the loop to (each queue entry is pushed once by an event and popped once).
+pub const STEPS_PER_EVENT: u64 = 4;
+
+/// Why an event was refused. Each names the event's subject.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ServeError {
+    /// The loop was made with no workers: no ask could ever be answered.
+    NoWorkers,
+    /// A table of the loop (`what`) could not grow in its allocator.
+    Full { what: &'static str },
+    /// `now` is before the last event's time.
+    ClockBack { now: Nanos, last: Nanos },
+    /// A child started out of order: `child` where `next` was due.
+    StartedOutOfOrder { child: ChildId, next: ChildId },
+    /// A child started after [`Event::NoMore`] or [`Event::Stop`].
+    StartedClosed { child: ChildId },
+    /// An event names a child that never started.
+    NoChild { child: ChildId },
+    /// Child `child` asked after its exit was reaped.
+    AskedAfterExit { child: ChildId },
+    /// Child `child` exited twice.
+    ExitedTwice { child: ChildId },
+    /// An event names a worker past the loop's count.
+    NoWorker { worker: WorkerId, workers: u32 },
+    /// Worker `worker` finished while it held no ask.
+    WorkerIdle { worker: WorkerId },
+    /// An event came after [`Effect::Ended`].
+    AfterEnd,
+    /// A worker gave back an ask the loop no longer had in its child's order (a bug of the
+    /// loop's own: the child's slots and the worker's hold disagree).
+    LostSlot { child: ChildId, seq: Seq },
+}
+
+impl fmt::Display for ServeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            ServeError::NoWorkers => write!(f, "the serve loop was made with no code workers: no test's ask could be answered (serve_loop.rs `ServeLoop::new`)"),
+            ServeError::Full { what } => write!(f, "the serve loop's {what} could not grow in its allocator"),
+            ServeError::ClockBack { now, last } => write!(f, "the serve loop was handed time {} ns, before the last event's {} ns", now.0, last.0),
+            ServeError::StartedOutOfOrder { child, next } => write!(f, "test child {} started where child {} was due (ids are dense, in start order)", child.0, next.0),
+            ServeError::StartedClosed { child } => write!(f, "test child {} started after the serve loop was closed", child.0),
+            ServeError::NoChild { child } => write!(f, "an event names test child {}, which never started", child.0),
+            ServeError::AskedAfterExit { child } => write!(f, "test child {} asked after its exit was reaped (the driver must read a child's descriptors to their end first)", child.0),
+            ServeError::ExitedTwice { child } => write!(f, "test child {} exited twice", child.0),
+            ServeError::NoWorker { worker, workers } => write!(f, "an event names code worker {}, past the serve loop's {workers}", worker.0),
+            ServeError::WorkerIdle { worker } => write!(f, "code worker {} finished while it held no ask", worker.0),
+            ServeError::AfterEnd => write!(f, "an event came after the serve loop's run ended"),
+            ServeError::LostSlot { child, seq } => write!(f, "code worker gave back test child {}'s ask {}, which the serve loop no longer holds (serve_loop.rs, a bug)", child.0, seq.0),
+        }
+    }
+}
+
+impl core::error::Error for ServeError {}
+
+/// The bugs a control plants in the loop (serve_loop_tests.rs), each against one invariant.
+/// Shipped code takes [`NoPlant`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ServePlant {
+    /// The loop as it is.
+    None,
+    /// [`ServeLoop::made`] writes an answer as soon as it is made, ahead of the child's older
+    /// asks (breaks: in the child's order).
+    AnswerAsMade,
+    /// [`ServeLoop::made`] writes an entry made for a dead child to it instead of dropping it
+    /// (breaks: no answer to a dead child).
+    AnswerTheDead,
+    /// [`ServeLoop::exited`] reaps the child but leaves it serving (breaks: the run ends).
+    ExitKeepsServing,
+    /// [`ServeLoop::next_wake`] asks for a wake 1 ms on whatever is due, the old tick (breaks:
+    /// a wake always has something to do).
+    Tick,
+    /// [`ServeLoop::step`] visits every child each step, the old sweep (breaks: steps bounded
+    /// by the events).
+    SweepEveryChild,
+    /// [`ServeLoop::dispatch`] hands asks to worker 0 whether or not it is busy (breaks: one
+    /// ask a worker).
+    GiveBusy,
+    /// [`ServeLoop::dispatch`] skips an ask of a child that already has one at a worker, so it
+    /// is never answered (breaks: every ask answered).
+    SkipSecondAsk,
+}
+
+impl Plants for ServePlant {}
+
+/// The old tick the [`ServePlant::Tick`] plant brings back.
+const TICK: Nanos = Nanos(1_000_000);
+
+/// One ask in its child's order.
+enum Slot<H: Handles> {
+    /// Not yet handed to a worker.
+    Waiting(H::Ask),
+    /// Held by a worker.
+    Given,
+    /// Made, waiting for the child's older asks.
+    Made(H::Answer),
+    /// Written ahead of its turn ([`ServePlant::AnswerAsMade`] only).
+    Written,
+}
+
+struct ChildRow<'a, H: Handles> {
+    state: ChildState,
+    deadline: Nanos,
+    /// The child's asks not yet answered, oldest first; the front's seq is `first`.
+    slots: VecDeque<Slot<H>, Alloc<'a>>,
+    first: u64,
+    /// Asks held by workers now.
+    given: u32,
+    /// Asks never answered: what it asked once killed, and what it left at its exit.
+    unanswered: u32,
+}
+
+/// The serving machine. See the module's documentation.
+pub struct ServeLoop<'a, H: Handles, P: Planted<ServePlant> = NoPlant> {
+    state: State,
+    children: AVec<'a, ChildRow<'a, H>>,
+    /// Children not yet ended.
+    open: u32,
+    /// What each worker holds: the child and seq of its ask.
+    held: AVec<'a, Option<(ChildId, Seq)>>,
+    /// Workers holding nothing, the last freed on top.
+    idle: AVec<'a, WorkerId>,
+    /// Asks waiting for a worker, oldest first (an entry whose child died is skipped when met).
+    waiting: VecDeque<(ChildId, Seq), Alloc<'a>>,
+    /// Live children's deadlines, a binary min-heap (an entry whose child left serving is
+    /// dropped when it reaches the top).
+    deadlines: AVec<'a, (Nanos, ChildId)>,
+    last: Nanos,
+    steps: u64,
+    plant: P,
+}
+
+impl<'a, H: Handles> ServeLoop<'a, H, NoPlant> {
+    /// A loop over `workers` code workers, its tables in `alloc`.
+    pub fn new(workers: u32, alloc: Alloc<'a>) -> Result<ServeLoop<'a, H, NoPlant>, ServeError> {
+        ServeLoop::planted(workers, alloc, NoPlant)
+    }
+}
+
+impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
+    /// [`ServeLoop::new`] with a plant: the controls' constructor.
+    pub fn planted(workers: u32, alloc: Alloc<'a>, plant: P) -> Result<ServeLoop<'a, H, P>, ServeError> {
+        if workers == 0 {
+            return Err(ServeError::NoWorkers);
+        }
+        let count = workers as usize;
+        let mut held = Vec::new_in(alloc);
+        held.try_reserve(count).map_err(|_| ServeError::Full { what: "workers' holds" })?;
+        let mut idle = Vec::new_in(alloc);
+        idle.try_reserve(count).map_err(|_| ServeError::Full { what: "idle workers" })?;
+        // Worker 0 on top: the first ask goes to worker 0.
+        for at in (0..workers).rev() {
+            held.push(None);
+            idle.push(WorkerId(at));
+        }
+        Ok(ServeLoop {
+            state: State::Serving,
+            children: Vec::new_in(alloc),
+            open: 0,
+            held,
+            idle,
+            waiting: VecDeque::new_in(alloc),
+            deadlines: Vec::new_in(alloc),
+            last: Nanos(0),
+            steps: 0,
+            plant,
+        })
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Child `child`'s state, if it started.
+    pub fn child(&self, child: ChildId) -> Option<ChildState> {
+        self.children.get(child.0 as usize).map(|row| row.state)
+    }
+
+    /// The loop's own work so far, in units of one queue entry moved or one event taken.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// When the driver must wake if nothing happens first: the earliest live child's
+    /// deadline. `None`: nothing is due by time; the driver waits for an event alone (under
+    /// the command's own bound, which it names).
+    pub fn next_wake(&self) -> Option<Nanos> {
+        let due = self.deadlines.first().map(|(at, _)| *at);
+        if self.plant.has(ServePlant::Tick) && self.state != State::Ended {
+            let tick = self.last.after(TICK);
+            return Some(due.map_or(tick, |due| if due < tick { due } else { tick }));
+        }
+        due
+    }
+
+    /// Takes `event` at `now`, pushing what the driver is to do onto `effects` in order.
+    pub fn step(&mut self, now: Nanos, event: Event<H>, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        if self.state == State::Ended {
+            return Err(ServeError::AfterEnd);
+        }
+        if now < self.last {
+            return Err(ServeError::ClockBack { now, last: self.last });
+        }
+        self.last = now;
+        self.steps += 1;
+        if self.plant.has(ServePlant::SweepEveryChild) {
+            self.steps += self.children.len() as u64;
+        }
+        self.expire(now, effects)?;
+        match event {
+            Event::Started { child, deadline } => self.started(child, deadline, now, effects)?,
+            Event::Asked { child, ask } => self.asked(child, ask)?,
+            Event::Made { worker, answer } => self.made(worker, answer, effects)?,
+            Event::Exited { child } => self.exited(child, effects)?,
+            Event::Woke => {}
+            Event::NoMore => {
+                if self.state == State::Serving {
+                    self.state = State::Closed;
+                }
+            }
+            Event::Stop => self.stop(effects)?,
+        }
+        self.dispatch(effects)?;
+        self.prune();
+        if self.state == State::Closed && self.open == 0 && self.idle.len() == self.held.len() {
+            self.state = State::Ended;
+            push(effects, Effect::Ended)?;
+        }
+        Ok(())
+    }
+
+    fn row(&mut self, child: ChildId) -> Result<&mut ChildRow<'a, H>, ServeError> {
+        self.children.get_mut(child.0 as usize).ok_or(ServeError::NoChild { child })
+    }
+
+    fn started(&mut self, child: ChildId, deadline: Nanos, now: Nanos, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        let next = ChildId(self.children.len() as u32);
+        if child != next {
+            return Err(ServeError::StartedOutOfOrder { child, next });
+        }
+        if self.state != State::Serving {
+            return Err(ServeError::StartedClosed { child });
+        }
+        let alloc = *self.children.allocator();
+        let row = ChildRow { state: ChildState::Serving, deadline, slots: VecDeque::new_in(alloc), first: 0, given: 0, unanswered: 0 };
+        self.children.try_push(row).map_err(|_| ServeError::Full { what: "children" })?;
+        self.open += 1;
+        if deadline <= now {
+            return self.kill(child, KillWhy::Deadline { deadline }, effects);
+        }
+        self.heap_push((deadline, child))
+    }
+
+    fn asked(&mut self, child: ChildId, ask: H::Ask) -> Result<(), ServeError> {
+        let row = self.row(child)?;
+        match row.state {
+            ChildState::Ended => Err(ServeError::AskedAfterExit { child }),
+            // Dead to the loop: never handed to a worker, counted at its reap.
+            ChildState::Closed => {
+                row.unanswered += 1;
+                Ok(())
+            }
+            ChildState::Serving => {
+                let seq = Seq(row.first + row.slots.len() as u64);
+                row.slots.try_push_back(Slot::Waiting(ask)).map_err(|_| ServeError::Full { what: "a child's asks" })?;
+                self.waiting.try_push_back((child, seq)).map_err(|_| ServeError::Full { what: "asks waiting for a worker" })
+            }
+        }
+    }
+
+    fn made(&mut self, worker: WorkerId, answer: H::Answer, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        let workers = self.held.len() as u32;
+        let hold = self.held.get_mut(worker.0 as usize).ok_or(ServeError::NoWorker { worker, workers })?;
+        let (child, seq) = hold.take().ok_or(ServeError::WorkerIdle { worker })?;
+        self.idle.try_push(worker).map_err(|_| ServeError::Full { what: "idle workers" })?;
+        let plant = self.plant;
+        let row = self.row(child)?;
+        row.given = row.given.saturating_sub(1);
+        // A child that left serving, or whose asks died with its exit, gets nothing.
+        if row.state != ChildState::Serving || seq.0 < row.first {
+            if plant.has(ServePlant::AnswerTheDead) {
+                return push(effects, Effect::Answer { child, seq, answer });
+            }
+            return push(effects, Effect::Dropped { child, seq, answer });
+        }
+        let at = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })? as usize;
+        let slot = row.slots.get_mut(at).ok_or(ServeError::LostSlot { child, seq })?;
+        if plant.has(ServePlant::AnswerAsMade) {
+            *slot = Slot::Written;
+            push(effects, Effect::Answer { child, seq, answer })?;
+        } else {
+            *slot = Slot::Made(answer);
+        }
+        self.drain(child, effects)
+    }
+
+    /// Writes child `child`'s answers that are next in its order.
+    fn drain(&mut self, child: ChildId, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        let mut moved = 0u64;
+        let row = self.row(child)?;
+        loop {
+            match row.slots.front() {
+                Some(Slot::Made(_)) | Some(Slot::Written) => {}
+                _ => break,
+            }
+            let seq = Seq(row.first);
+            let Some(slot) = row.slots.pop_front() else { break };
+            row.first += 1;
+            moved += 1;
+            if let Slot::Made(answer) = slot {
+                push(effects, Effect::Answer { child, seq, answer })?;
+            }
+        }
+        self.steps += moved;
+        Ok(())
+    }
+
+    fn exited(&mut self, child: ChildId, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        let plant = self.plant;
+        let row = self.row(child)?;
+        if row.state == ChildState::Ended {
+            return Err(ServeError::ExitedTwice { child });
+        }
+        // Asks a worker holds come back as `Dropped`; the rest die with the child.
+        let left = row.slots.iter().filter(|slot| !matches!(slot, Slot::Given | Slot::Written)).count() as u32;
+        let unanswered = row.unanswered + left + row.given;
+        row.first += row.slots.len() as u64;
+        row.slots.clear();
+        if !plant.has(ServePlant::ExitKeepsServing) {
+            row.state = ChildState::Ended;
+            self.open -= 1;
+        }
+        push(effects, Effect::Reap { child, unanswered })
+    }
+
+    fn kill(&mut self, child: ChildId, why: KillWhy, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        let row = self.row(child)?;
+        if row.state == ChildState::Serving {
+            row.state = ChildState::Closed;
+            push(effects, Effect::Kill { child, why })?;
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        if self.state == State::Serving || self.state == State::Closed {
+            self.state = State::Closed;
+        }
+        // Once per run: the live children, each killed once.
+        let mut at = 0;
+        while let Some(heap_top) = self.heap_pop() {
+            at += 1;
+            let (_, child) = heap_top;
+            self.kill(child, KillWhy::Stopped, effects)?;
+        }
+        self.steps += at;
+        Ok(())
+    }
+
+    /// Kills every serving child whose deadline is at or before `now`.
+    fn expire(&mut self, now: Nanos, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        while let Some(&(deadline, child)) = self.deadlines.first() {
+            if deadline > now {
+                break;
+            }
+            self.heap_pop();
+            self.steps += 1;
+            let serving = self.children.get(child.0 as usize).is_some_and(|row| row.state == ChildState::Serving && row.deadline == deadline);
+            if serving {
+                self.kill(child, KillWhy::Deadline { deadline }, effects)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops heap tops whose child left serving, so [`ServeLoop::next_wake`] names a live one.
+    fn prune(&mut self) {
+        while let Some(&(_, child)) = self.deadlines.first() {
+            if self.children.get(child.0 as usize).is_some_and(|row| row.state == ChildState::Serving) {
+                break;
+            }
+            self.heap_pop();
+            self.steps += 1;
+        }
+    }
+
+    /// Hands waiting asks to idle workers, oldest first.
+    fn dispatch(&mut self, effects: &mut AVec<'_, Effect<H>>) -> Result<(), ServeError> {
+        let give_busy = self.plant.has(ServePlant::GiveBusy);
+        let skip_second = self.plant.has(ServePlant::SkipSecondAsk);
+        while !self.idle.is_empty() || (give_busy && !self.waiting.is_empty()) {
+            let Some((child, seq)) = self.waiting.pop_front() else { break };
+            self.steps += 1;
+            let row = self.row(child)?;
+            if row.state != ChildState::Serving || seq.0 < row.first {
+                continue;
+            }
+            if skip_second && row.given > 0 {
+                continue;
+            }
+            let at = seq.0.checked_sub(row.first).ok_or(ServeError::LostSlot { child, seq })? as usize;
+            let slot = row.slots.get_mut(at).ok_or(ServeError::LostSlot { child, seq })?;
+            let Slot::Waiting(ask) = core::mem::replace(slot, Slot::Given) else {
+                return Err(ServeError::LostSlot { child, seq });
+            };
+            row.given += 1;
+            let worker = match self.idle.pop() {
+                Some(worker) if !give_busy => worker,
+                Some(_) | None => WorkerId(0),
+            };
+            if let Some(hold) = self.held.get_mut(worker.0 as usize) {
+                *hold = Some((child, seq));
+            }
+            push(effects, Effect::Give { worker, child, seq, ask })?;
+        }
+        Ok(())
+    }
+
+    fn heap_push(&mut self, entry: (Nanos, ChildId)) -> Result<(), ServeError> {
+        self.deadlines.try_push(entry).map_err(|_| ServeError::Full { what: "deadlines" })?;
+        let heap = self.deadlines.as_mut_slice();
+        let mut at = heap.len() - 1;
+        while at > 0 {
+            let up = (at - 1) / 2;
+            if heap[up] <= heap[at] {
+                break;
+            }
+            heap.swap(up, at);
+            at = up;
+        }
+        Ok(())
+    }
+
+    fn heap_pop(&mut self) -> Option<(Nanos, ChildId)> {
+        let len = self.deadlines.len();
+        if len == 0 {
+            return None;
+        }
+        self.deadlines.as_mut_slice().swap(0, len - 1);
+        let top = self.deadlines.pop();
+        let heap = self.deadlines.as_mut_slice();
+        let mut at = 0;
+        loop {
+            let left = 2 * at + 1;
+            if left >= heap.len() {
+                break;
+            }
+            let right = left + 1;
+            let least = if right < heap.len() && heap[right] < heap[left] { right } else { left };
+            if heap[at] <= heap[least] {
+                break;
+            }
+            heap.swap(at, least);
+            at = least;
+        }
+        top
+    }
+}
+
+fn push<H: Handles>(effects: &mut AVec<'_, Effect<H>>, effect: Effect<H>) -> Result<(), ServeError> {
+    effects.try_push(effect).map_err(|_| ServeError::Full { what: "effects" })
+}

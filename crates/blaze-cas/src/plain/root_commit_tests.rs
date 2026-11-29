@@ -91,6 +91,7 @@ fn unreadable(lent: &Store<'_>) -> Option<Vec<Key>> {
         Ok(found) => Ok(found.map(|lend| lend.bytes.to_vec())),
         Err(error) => {
             eprintln!("root commit: the get of a key the root names was refused: {error:?}");
+            bstd::error::ignored(error, super::TestIgnore::CountedBroken);
             Err(())
         }
     };
@@ -116,7 +117,7 @@ fn broken(plant: LentPlant) -> (u32, u32) {
             command(&first, 0..10).expect("the first command");
             let second = process(first.into_store().into_driver(), 2, plant, &root);
             second.cut(Some(Cut::After(at)));
-            let reached = command(&second, 100..140).is_ok();
+            let reached = super::lent::reached_or_cut(command(&second, 100..140)).expect("the second command refused by more than the cut");
             let mut sim = second.into_store().into_driver();
             if power {
                 sim.crash();

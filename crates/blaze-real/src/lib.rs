@@ -6,6 +6,9 @@
 //! from its tokens, which says what a project needs from blaze's procedural-macro support.
 
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+// The library names no `std::`/`alloc::` path (its examples are the test side).
+#![deny(blaze::std_use)]
 
 pub mod census;

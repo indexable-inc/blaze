@@ -116,7 +116,7 @@ fn torn(lent_plant: LentPlant, core: Plant) -> (u32, u32) {
                 second.point(TAG, &name(2), &target(11))?;
                 second.commit().map(|_| ())
             };
-            let reached = command().is_ok();
+            let reached = super::lent::reached_or_cut(command()).expect("the second command refused by more than the cut");
             let mut sim = second.into_store().into_driver();
             if power {
                 sim.crash();
@@ -126,6 +126,7 @@ fn torn(lent_plant: LentPlant, core: Plant) -> (u32, u32) {
                 Ok(read) => read == new || (!reached && read == old),
                 Err(error) => {
                     eprintln!("pointer: a reopen after a cut at {at} (power {power}) refused a read: {error}");
+                    bstd::error::ignored(error, super::TestIgnore::CountedBroken);
                     false
                 }
             };

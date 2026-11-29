@@ -1,14 +1,17 @@
 //! The start page and lessons as a web page (crates/harness/web, its README the contract): the harness browser draws it
 //! as one `ui.Browser` filling the main pane; this file sends it the screen and does what it says the person did.
 
-use super::{App, Learn, Screen, today};
-use harness_learn::{Input, Mark, Run, Step};
-use serde_json::{Value, json};
+use super::{App, Learn, Run, Screen, Step, today};
+use blaze_data::{Cursor, FromValue, ShapeError, value};
+use harness_learn::{Input, Mark};
 
-/// The page to load: `$HARNESS_WEB_URL` (the dev server, while designing), else the build in crates/harness/web/dist.
-fn page_url() -> String {
-    if let Ok(url) = std::env::var("HARNESS_WEB_URL") {
-        return url;
+use crate::proto::{H, Value};
+
+/// The page to load: `$HARNESS_WEB_URL` as `config` read it (the dev server, while designing), else the build in
+/// crates/harness/web/dist.
+fn page_url(config: &crate::config::Config) -> String {
+    if let Some(url) = config.get(crate::config::Var::WebUrl) {
+        return url.to_owned();
     }
     // Resolved: Chromium resolves `..` in the url it loads, and a UI view stays on the url it was opened at.
     let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../web/dist/index.html");
@@ -18,12 +21,13 @@ fn page_url() -> String {
     }
 }
 
-/// The whole screen as the page draws it (`{t: "state", screen}`).
+/// The whole screen as the page draws it (`{t: "state", screen}`), in the learn's allocator.
 fn screen(l: &Learn) -> Value {
     let day = today();
     let p = &l.saved.progress;
+    let a = l.a;
     let screen = match (&l.screen, &l.run) {
-        (Screen::Making { kicker, title, sub }, _) => json!({"kind": "making", "kicker": kicker, "title": title, "sub": sub}),
+        (Screen::Making { kicker, title, sub }, _) => value!(in a; {"kind": "making", "kicker": kicker, "title": title, "sub": sub}),
         (Screen::Step, Some(run)) => step(l, run),
         (Screen::Course { course }, _) if l.course(course).is_some() => {
             let c = l.course(course).expect("checked above");
@@ -39,15 +43,15 @@ fn screen(l: &Learn) -> Value {
                     } else {
                         "later"
                     };
-                    json!({"id": x.id, "title": x.title, "about": x.about, "state": state, "mastery": p.lesson_mastery(&c.id, x)})
+                    value!(in a; {"id": x.id.as_str(), "title": x.title.as_str(), "about": x.about.as_str(), "state": state, "mastery": p.lesson_mastery(&c.id, x)})
                 })
                 .collect();
-            json!({"kind": "course", "id": c.id, "title": c.title, "goal": c.goal, "mastery": p.mastery(c),
+            value!(in a; {"kind": "course", "id": c.id.as_str(), "title": c.title.as_str(), "goal": c.goal.as_str(), "mastery": p.mastery(c),
                    "due": p.due(c, day).len(), "lessons": lessons})
         }
         (Screen::Done { kicker, title, score, next: _, course }, _) => {
-            let next = l.course(course).and_then(|c| p.next_lesson(c)).map_or(String::new(), |x| x.title.clone());
-            json!({"kind": "done", "kicker": kicker, "title": title, "score": score, "next": next})
+            let next = l.course(course).and_then(|c| p.next_lesson(c)).map_or(String::new(), |x| x.title.as_str().to_owned());
+            value!(in a; {"kind": "done", "kicker": kicker, "title": title, "score": score, "next": next})
         }
         _ => {
             let rows: Vec<Value> = l
@@ -55,37 +59,46 @@ fn screen(l: &Learn) -> Value {
                 .courses
                 .iter()
                 .take(3)
-                .map(|c| json!({"id": c.id, "title": c.title, "due": p.due(c, day).len(), "mastery": p.mastery(c)}))
+                .map(|c| value!(in a; {"id": c.id.as_str(), "title": c.title.as_str(), "due": p.due(c, day).len(), "mastery": p.mastery(c)}))
                 .collect();
-            json!({"kind": "start", "note": l.note, "continue": rows})
+            value!(in a; {"kind": "start", "note": l.note, "continue": rows})
         }
     };
-    json!({"t": "state", "screen": screen})
+    value!(in a; {"t": "state", "screen": screen})
 }
 
 /// A lesson's step in front.
 fn step(l: &Learn, run: &Run) -> Value {
-    let Some(s) = run.view() else { return json!({"kind": "start", "note": "", "continue": []}) };
+    let a = l.a;
+    let Some(s) = run.view() else { return value!(in a; {"kind": "start", "note": "", "continue": []}) };
     let course = l.course(run.course_id());
     let lesson = run.lesson_id().and_then(|id| course.and_then(|c| c.lesson(id))).map_or("Review", |x| x.title.as_str());
+    // A fn, not a closure: its result borrows its argument, which a closure's inferred return type cannot name
+    // (rustc refuses the closure form too).
+    fn words(v: &[crate::proto::Str]) -> Vec<&str> {
+        v.iter().map(|w| w.as_str()).collect::<Vec<&str>>() // alloc: one step's options, for its JSON
+    }
     let (shown, answer) = match s.step {
-        Step::Read { title, body, code } => (json!({"kind": "read", "title": title, "body": body, "code": code}), String::new()),
+        Step::Read { title, body, code } => {
+            (value!(in a; {"kind": "read", "title": title.as_str(), "body": body.as_str(), "code": code.as_str()}), String::new())
+        }
         Step::Choice { prompt, code, options, answer, .. } => (
-            json!({"kind": "choice", "prompt": prompt, "code": code, "options": options}),
-            options.get(*answer).cloned().unwrap_or_default(),
+            value!(in a; {"kind": "choice", "prompt": prompt.as_str(), "code": code.as_str(), "options": words(options)}),
+            options.get(*answer).map(|o| o.as_str().to_owned()).unwrap_or_default(),
         ),
-        Step::Fill { prompt, answer, .. } => (json!({"kind": "fill", "prompt": prompt}), answer.clone()),
-        Step::Order { prompt, items, .. } => (json!({"kind": "order", "prompt": prompt, "items": items}), items.join(" \u{2192} ")),
+        Step::Fill { prompt, answer, .. } => (value!(in a; {"kind": "fill", "prompt": prompt.as_str()}), answer.as_str().to_owned()),
+        Step::Order { prompt, items, .. } => {
+            (value!(in a; {"kind": "order", "prompt": prompt.as_str(), "items": words(items)}), words(items).join(" \u{2192} "))
+        }
     };
-    let mark = s.mark.map(|m| json!({"right": m == Mark::Right, "answer": answer, "why": s.step.why()}));
-    json!({"kind": "step", "course": course.map_or("", |c| c.title.as_str()), "lesson": lesson,
+    let mark = s.mark.map(|m| value!(in a; {"right": (m == Mark::Right), "answer": answer, "why": s.step.why()}));
+    value!(in a; {"kind": "step", "course": course.map_or("", |c| c.title.as_str()), "lesson": lesson,
            "progress": s.progress, "again": s.again, "step": shown, "picked": s.picked, "typed": s.typed,
            "order": s.order, "mark": mark, "can_submit": s.can_submit})
 }
 
-/// What the page said, as the contract has it.
-#[derive(serde::Deserialize)]
-#[serde(tag = "t", rename_all = "snake_case")]
+/// What the page said, as the contract has it: a map, `t` naming the variant in snake case beside its fields (serde's
+/// `tag = "t", rename_all = "snake_case"` before); a key it does not know is skipped, as serde's derive skipped it.
 enum Up {
     Ready,
     Ask { text: String, course: bool },
@@ -101,16 +114,45 @@ enum Up {
     Link { url: String },
 }
 
+impl Up {
+    const NAMES: &'static [&'static str] =
+        &["ready", "ask", "open", "lesson", "pick", "type", "order", "submit", "next", "back", "cancel", "link"];
+}
+
+impl FromValue<H> for Up {
+    fn from_value(c: &Cursor<'_, '_, H>) -> Result<Up, ShapeError<H>> {
+        let t = c.field("t")?.one_of(Self::NAMES)?;
+        let (up, _skipped) = c.fields_allowing_extra(|f| {
+            Ok::<_, ShapeError<H>>(match t {
+                0 => Up::Ready,
+                1 => Up::Ask { text: f.take("text")?, course: f.take("course")? },
+                2 => Up::Open { course: f.take("course")? },
+                3 => Up::Lesson { course: f.take("course")?, lesson: f.take("lesson")? },
+                4 => Up::Pick { i: f.take("i")? },
+                5 => Up::Type { text: f.take("text")? },
+                6 => Up::Order { order: f.take("order")? },
+                7 => Up::Submit,
+                8 => Up::Next,
+                9 => Up::Back,
+                10 => Up::Cancel,
+                _ => Up::Link { url: f.take("url")? },
+            })
+        })?;
+        Ok(up)
+    }
+}
+
 impl App {
     /// Each frame Learn is in front: the page's view opened, given the keys while the pane has them, sent the screen
     /// when it changed, and what it said done.
     pub(in crate::app) fn learn_page(&mut self, pane_focused: bool) {
-        let Some(view) = self.ui_view("learn", &page_url()) else {
+        let url = page_url(self.config());
+        let Some(view) = self.ui_view("learn", &url) else {
             // Refused or closed by the host: said once, in the log and on the pane's plate (browser.rs).
             let why = self.ui_failed("learn").map(str::to_owned);
             let mut l = self.learn.borrow_mut();
             if let Some(why) = why.filter(|w| *w != l.page_sent) {
-                eprintln!("harness-native: learn: the page {} could not be shown: {why}", page_url());
+                eprintln!("harness-native: learn: the page {url} could not be shown: {why}");
                 l.page_sent = why;
             }
             return;
@@ -121,7 +163,7 @@ impl App {
                 eprintln!("harness-native: learn: a message from view {from}, not the page's ({view}): {msg}");
                 continue;
             }
-            match serde_json::from_str::<Up>(&msg) {
+            match blaze_json::from_slice_in::<Up, H>(msg.as_bytes(), blaze_json::Limits::SHIPPED, self.shared) {
                 Ok(up) => self.learn_up(up),
                 Err(e) => eprintln!("harness-native: learn: the page sent {msg:?}, which is not a message of web/README.md: {e}"),
             }
@@ -131,7 +173,11 @@ impl App {
         }
         let text = {
             self.learn_arrivals();
-            screen(&self.learn.borrow()).to_string()
+            let v = screen(&self.learn.borrow());
+            match blaze_json::to_string_in(&v, blaze_json::WriteOptions::COMPACT, self.shared) {
+                Ok(s) => s.as_str().to_owned(),
+                Err(e) => return eprintln!("harness-native: learn: the screen has no JSON form: {e}"),
+            }
         };
         let mut l = self.learn.borrow_mut();
         if l.page_sent != text {
@@ -153,7 +199,7 @@ impl App {
             Up::Open { course } => self.learn_action(&format!("course:{course}")),
             Up::Lesson { course, lesson } => self.learn_action(&format!("lesson:{course}/{lesson}")),
             Up::Pick { i } => self.learn_action(&format!("pick:{i}")),
-            Up::Type { text } => self.learn_input(Input::Type(text)),
+            Up::Type { text } => self.learn_input(Input::Type(&text)),
             Up::Order { order } => {
                 // The new order as moves: each place in turn takes the item the page put there.
                 let now = self.learn.borrow().run.as_ref().and_then(|r| r.view().map(|v| v.order.to_vec())).unwrap_or_default();

@@ -244,14 +244,13 @@ fn a_huge_region_hit_allocates_nothing() {
 
 #[test]
 fn the_huge_pages_setting_is_read_or_named_in_its_error() {
-    use std::ffi::OsStr;
-    assert_eq!(huge::choose(Some(OsStr::new("off"))).expect("off"), Pages::Base);
-    let error = huge::choose(Some(OsStr::new("always"))).expect_err("not a setting");
+    assert_eq!(huge::choose(Some(b"off".as_slice())).expect("off"), Pages::Base);
+    let error = huge::choose(Some(b"always".as_slice())).expect_err("not a setting");
     assert!(error.to_string().contains("BLAZE_HUGE_PAGES=\"always\""), "{error}");
     let default = huge::choose(None).expect("the default");
     let offered = if crate::os::transparent_offered() { Pages::Transparent } else { Pages::Base };
     assert_eq!(default, offered, "the default is what the system offers with no setup");
-    assert_eq!(huge::choose(Some(OsStr::new("transparent"))).expect("transparent"), default);
+    assert_eq!(huge::choose(Some(b"transparent".as_slice())).expect("transparent"), default);
 }
 
 /// A number from a sysfs file, or 0 when it has none.
@@ -920,12 +919,46 @@ fn frame_vec_matches_vec_and_grows_in_place() {
     assert_eq!(vec.as_ptr(), first, "the frame's top allocation grows in place");
 }
 
+/// blaze-own's `FrameVec` over a frame's arena grows its block in place while it is the
+/// frame's newest (`ExtendTop for Frame`), and moves once another block follows it; a vector of
+/// another frame grown through this one never extends here.
+#[test]
+fn frame_arena_vectors_extend_only_the_newest_block() {
+    let frame = Frame::new(Tag::Infer).expect("reserve");
+    let other = Frame::new(Tag::Infer).expect("reserve");
+    // One lifetime for both arenas, as a container grown through either needs.
+    let (arena, elsewhere) = (frame.arena(), other.arena());
+    let mut v = blaze_own::FrameVec::<u64>::new();
+    v.push(&arena, 0);
+    let first = v.as_ptr();
+    for i in 1..10_000u64 {
+        v.push(&arena, i);
+    }
+    assert_eq!(v.as_ptr(), first, "the newest block grows where it lies");
+    assert!(v.iter().copied().eq(0..10_000));
+    // Another block after it: the next growth moves.
+    let fence = arena.put(7u64);
+    let cap = v.capacity();
+    while v.capacity() == cap {
+        v.push(&arena, 1);
+    }
+    assert_ne!(v.as_ptr(), first, "an older block moves");
+    assert_eq!(*fence, 7, "the block after it is untouched");
+    // Grown through the other frame: a fresh block there, never an extension of this one's.
+    let moved = v.as_ptr();
+    let cap = v.capacity();
+    while v.capacity() == cap {
+        v.push(&elsewhere, 2);
+    }
+    assert_ne!(v.as_ptr(), moved, "another frame's block is not this frame's newest");
+}
+
 #[test]
 fn frame_collect_is_the_copies_it_replaced() {
     /// blaze-link's `arena::collect_in` and hir-ty-wfcheck's `mem::collect`.
-    fn kept<'f, T>(frame: &'f Frame, items: impl IntoIterator<Item = T>) -> Vec<T, &'f Frame> {
+    fn kept<'f, T>(frame: &'f Frame, items: impl IntoIterator<Item = T>) -> blaze_own::Vec<T, &'f Frame> {
         let items = items.into_iter();
-        let mut out = Vec::with_capacity_in(items.size_hint().0, frame);
+        let mut out = blaze_own::Vec::with_capacity_in(items.size_hint().0, frame);
         out.extend(items);
         out
     }
@@ -1763,7 +1796,7 @@ fn arena_vec_matches_vec_and_keep_freezes_it() {
     let arena = Arena::new(Tag::Nameres);
     let local = arena.local();
     let mut rng = SplitMix64::new(4);
-    let mut vec: Vec<u32, _> = Vec::new_in(&local);
+    let mut vec: blaze_own::Vec<u32, _> = blaze_own::Vec::new_in(&local);
     let mut model = Vec::new();
     for _ in 0..100_000 {
         if rng.below(5) == 0 {
