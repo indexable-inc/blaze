@@ -448,7 +448,8 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     }
     // The lock's fetch plan, made at the first fetched package placed: which record holds it.
     let mut fetch_plan: Option<blaze_fetch::Plan<'w, 'w>> = None;
-    let mut placed: BTreeMap<u32, (u32, &'w str, bool), Alloc<'w>> = BTreeMap::new_in(alloc);
+    // Each package placed: its tree, its dir there, and the root its crates see.
+    let mut placed: BTreeMap<u32, (u32, &'w str, SeenRoot<'w>), Alloc<'w>> = BTreeMap::new_in(alloc);
 
     let mut crates: AVec<'w, Crate<'w>> = AVec::with_capacity_in(tc.len() + pending.len(), alloc);
     let mut envs: AVec<'w, CrateEnv<'w>> = AVec::with_capacity_in(tc.len() + pending.len(), alloc);
@@ -518,12 +519,14 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                             (root, bump.alloc_str(&shown_from), SeenRoot::Package, false)
                         }
                         _ => match stored.find(pend.key) {
-                            Some(row) => (stored.root(row), stored.shown_from(row), SeenRoot::Package, false),
+                            // A fetched package: its row's root (`/package`, or a git package's
+                            // `/repo/<dir>`, crate_list `ENV_GIT`), written by `fetched_seen`.
+                            Some(row) => (stored.root(row), stored.shown_from(row), stored.env_facts(row).seen, false),
                             None => ("", "", SeenRoot::Package, false),
                         },
                     }
                 } else {
-                    let (tree, dir, is_member) = match placed.get(&unit.package.0) {
+                    let (tree, dir, seen) = match placed.get(&unit.package.0) {
                         Some(&it) => it,
                         None => {
                             let place = match early.get(&unit.package.0) {
@@ -531,8 +534,8 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                                 None => packages.place(unit.package)?,
                             };
                             let it = match place {
-                                Place::Checkout { dir } => (0, dir, true),
-                                Place::Path { dir } => (0, dir, false),
+                                Place::Checkout { dir } => (0, dir, SeenRoot::member(dir).map_err(|error| WorldError::MemberDir { package: &unit.name, error })?),
+                                Place::Path { dir } => (0, dir, SeenRoot::Package),
                                 Place::Pack { view, dir } => {
                                     let key = source_key(&mut fetch_plan, view, lock, unit.package, &unit.name, alloc)?;
                                     packs.push(view);
@@ -541,7 +544,11 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                                     if let Some(row) = corrections.find_text(&unit.name, &unit.version) {
                                         correct_pack(row, view, tree, dir, unit, &mut corrected, &mut used, bump)?;
                                     }
-                                    (tree, dir, false)
+                                    // A git dependency sees its repository, `/repo/<dir>`, as
+                                    // its build script does (D230): the one rule, `fetched_seen`.
+                                    let seen = blaze_scope::crate_env::fetched_seen(&lock.package(unit.package).source, dir)
+                                        .map_err(|error| WorldError::RepoDir { package: &unit.name, error })?;
+                                    (tree, dir, seen)
                                 }
                             };
                             placed.insert(unit.package.0, it);
@@ -558,8 +565,7 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                     if !shown_from.ends_with('/') {
                         shown_from.push_str("/");
                     }
-                    let seen = if is_member { SeenRoot::member(dir).map_err(|error| WorldError::MemberDir { package: &unit.name, error })? } else { SeenRoot::Package };
-                    (root, bump.alloc_str(&shown_from), seen, is_member)
+                    (root, bump.alloc_str(&shown_from), seen, matches!(seen, SeenRoot::Member { .. }))
                 };
                 let test_or_bench = matches!(unit.kind, UnitKind::IntegrationTest(_) | UnitKind::Bench(_));
                 let bin_exes = match test_or_bench {

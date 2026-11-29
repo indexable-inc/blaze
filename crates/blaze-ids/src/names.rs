@@ -7,7 +7,7 @@
 //! Cost: one 8-byte load per name per pass of [`radix::sort_by_key`], then a comparison sort of
 //! each run of names sharing their first 8 bytes.
 
-use std::cmp::Ordering;
+use core::cmp::Ordering;
 
 use crate::radix;
 

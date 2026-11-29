@@ -53,9 +53,9 @@ fn open(path: &Path) -> Result<objc2_core_foundation::CFRetained<objc2_core_grap
     // SAFETY: a null decode array is CoreGraphics's documented "no decode mapping".
     let img = unsafe {
         if png {
-            CGImage::with_png_data_provider(Some(&provider), std::ptr::null(), true, intent)
+            CGImage::with_png_data_provider(Some(&provider), core::ptr::null(), true, intent)
         } else {
-            CGImage::with_jpeg_data_provider(Some(&provider), std::ptr::null(), true, intent)
+            CGImage::with_jpeg_data_provider(Some(&provider), core::ptr::null(), true, intent)
         }
     };
     let img = img.ok_or_else(|| format!("{}: not a {} CoreGraphics can decode", path.display(), if png { "PNG" } else { "JPEG" }))?;
@@ -96,7 +96,7 @@ fn open_hdr(path: &Path) -> Result<Option<objc2_core_foundation::CFRetained<objc
     use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
     use objc2_core_graphics::{CGDataProvider, CGImage};
     use std::os::unix::ffi::OsStrExt;
-    use std::ptr::NonNull;
+    use core::ptr::NonNull;
     format(path)?;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("{}: a path with a NUL in it", path.display()))?;
     // SAFETY: `c` is a NUL-terminated path that outlives the call; the provider keeps its own copy.

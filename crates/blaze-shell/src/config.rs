@@ -2,7 +2,7 @@
 //! resolves `$XDG_CONFIG_HOME/blaze-shell/config.toml` (or `~/.config/blaze-shell/config.toml`),
 //! writes the starter config on first launch, and hot-reloads on `(mtime, len)` change.
 
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;

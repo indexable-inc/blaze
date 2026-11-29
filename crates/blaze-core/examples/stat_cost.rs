@@ -24,7 +24,7 @@ fn round(driver: &mut impl Driver, effects: &mut Vec<Effect>, done: &mut Vec<Com
     driver.submit(effects);
     let mut got = 0;
     while got < want {
-        let until = Deadline::after(driver.now(), std::time::Duration::from_secs(10));
+        let until = Deadline::after(driver.now(), core::time::Duration::from_secs(10));
         got += driver.poll(done, until);
         assert!(!until.passed(driver.now()) || got >= want, "the driver stalled");
     }
@@ -72,10 +72,10 @@ fn main() {
             let began = Instant::now();
             let meta = std::fs::symlink_metadata(root.join(file.as_str())).expect("there");
             us.push(began.elapsed().as_secs_f64() * 1e6);
-            std::hint::black_box(meta);
+            core::hint::black_box(meta);
         }
     }
-    row("lstat", "per stat", stats(std::mem::take(&mut us)));
+    row("lstat", "per stat", stats(core::mem::take(&mut us)));
 
     for file in files.iter().cycle().take(4000) {
         let began = Instant::now();
@@ -83,7 +83,7 @@ fn main() {
         round(&mut driver, &mut effects, &mut done);
         us.push(began.elapsed().as_secs_f64() * 1e6);
     }
-    row("one Stat", "per stat", stats(std::mem::take(&mut us)));
+    row("one Stat", "per stat", stats(core::mem::take(&mut us)));
 
     for chunk in files.chunks_exact(32).cycle().take(400) {
         let began = Instant::now();
@@ -91,7 +91,7 @@ fn main() {
         round(&mut driver, &mut effects, &mut done);
         us.push(began.elapsed().as_secs_f64() * 1e6 / 32.0);
     }
-    row("32 Stats", "per stat", stats(std::mem::take(&mut us)));
+    row("32 Stats", "per stat", stats(core::mem::take(&mut us)));
 
     let mut per_row = Vec::with_capacity(400);
     for _ in 0..400 {

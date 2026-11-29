@@ -127,7 +127,7 @@ fn manifest_statics_evaluate() {
     const ORDER: [&str; 6] = ["OUT_KIND", "CLOCK_KIND", "SELECTED", "PARAM", "PARAM_SELECTED", "MANIFEST"];
     let keys = ORDER.map(|n| front.keys.item(lib(n)).unwrap_or_else(|e| panic!("{n}'s key: {e:?}")));
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
 
     // Each static evaluated in order; a refusal is kept whole (one line) and every static is
     // still tried, so one run names every static the cause touches.

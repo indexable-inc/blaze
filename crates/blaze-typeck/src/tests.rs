@@ -12,7 +12,7 @@
 
 use blaze_own::{Alloc, Vec};
 use blaze_sim::{Broke, Config, Tape};
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 use std::format;
 use std::string::String;
 
@@ -29,26 +29,26 @@ use crate::{Outcome, check_with};
 
 /// A body under construction: owned columns a `BodyView` borrows.
 struct BodyBuf {
-    exprs: Vec<Expr, Global>,
-    expr_ranges: Vec<Range, Global>,
-    pats: Vec<Pat, Global>,
-    pat_ranges: Vec<Range, Global>,
-    stmts: Vec<Stmt, Global>,
-    stmt_lists: Vec<StmtId, Global>,
-    params: Vec<PatId, Global>,
+    exprs: Vec<Expr, TestHeap>,
+    expr_ranges: Vec<Range, TestHeap>,
+    pats: Vec<Pat, TestHeap>,
+    pat_ranges: Vec<Range, TestHeap>,
+    stmts: Vec<Stmt, TestHeap>,
+    stmt_lists: Vec<StmtId, TestHeap>,
+    params: Vec<PatId, TestHeap>,
     edition: Edition,
 }
 
 impl BodyBuf {
     fn new(edition: Edition) -> BodyBuf {
         BodyBuf {
-            exprs: Vec::new_in(Global),
-            expr_ranges: Vec::new_in(Global),
-            pats: Vec::new_in(Global),
-            pat_ranges: Vec::new_in(Global),
-            stmts: Vec::new_in(Global),
-            stmt_lists: Vec::new_in(Global),
-            params: Vec::new_in(Global),
+            exprs: Vec::new_in(TestHeap),
+            expr_ranges: Vec::new_in(TestHeap),
+            pats: Vec::new_in(TestHeap),
+            pat_ranges: Vec::new_in(TestHeap),
+            stmts: Vec::new_in(TestHeap),
+            stmt_lists: Vec::new_in(TestHeap),
+            params: Vec::new_in(TestHeap),
             edition,
         }
     }
@@ -113,8 +113,8 @@ impl BodyBuf {
 
 /// A generated case: the structs, the owner's parameters, and the body.
 struct Case {
-    structs: Vec<ToyStruct, Global>,
-    params: Vec<FieldTy, Global>,
+    structs: Vec<ToyStruct, TestHeap>,
+    params: Vec<FieldTy, TestHeap>,
     body: BodyBuf,
     root: ExprId,
 }
@@ -125,10 +125,10 @@ fn field_name(j: u32) -> Name {
 
 fn draw_case(tape: &Tape) -> Case {
     let n_structs = tape.range(1..4, "structs") as u32;
-    let mut structs = Vec::new_in(Global);
+    let mut structs = Vec::new_in(TestHeap);
     for i in 0..n_structs {
         let n_fields = tape.range(1..4, "fields") as u32;
-        let mut fields = Vec::new_in(Global);
+        let mut fields = Vec::new_in(TestHeap);
         for j in 0..n_fields {
             let ty = match tape.below(if i == 0 { 3 } else { 4 }, "field type") {
                 0 => FieldTy::I32,
@@ -143,9 +143,9 @@ fn draw_case(tape: &Tape) -> Case {
     let edition = if tape.coin("edition 2024") { Edition::E2024 } else { Edition::E2021 };
     let mut body = BodyBuf::new(edition);
     let n_params = tape.range(1..3, "params") as u32;
-    let mut params = Vec::new_in(Global);
+    let mut params = Vec::new_in(TestHeap);
     // Each binding and, for a struct-typed one, its struct.
-    let mut locals: Vec<(PatId, Option<u32>), Global> = Vec::new_in(Global);
+    let mut locals: Vec<(PatId, Option<u32>), TestHeap> = Vec::new_in(TestHeap);
     for k in 0..n_params {
         let s = tape.below(u64::from(n_structs), "param struct") as u32;
         params.push(FieldTy::Struct(s));
@@ -153,7 +153,7 @@ fn draw_case(tape: &Tape) -> Case {
         body.params.push(p);
         locals.push((p, Some(s)));
     }
-    let mut stmt_ids: Vec<StmtId, Global> = Vec::new_in(Global);
+    let mut stmt_ids: Vec<StmtId, TestHeap> = Vec::new_in(TestHeap);
     let mut last = None;
     let lets = tape.below(8, "lets");
     for k in 0..lets {
@@ -231,13 +231,13 @@ fn world(case: &Case) -> ToyWorld {
 }
 
 fn run(case: &Case, w: &ToyWorld, hints: &Needs<'_>, plant: Plant) -> Result<Outcome<'static>, CheckError> {
-    let mut ty = InferCtx::new_in(Alloc::global());
+    let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let body = case.body.view(w.owner, case.root);
-    check_with(&body, w, &mut ty, hints, plant, Alloc::global())
+    check_with(&body, w, &mut ty, hints, plant, blaze_own::testing::heap().alloc())
 }
 
 fn done(case: &Case, w: &ToyWorld, plant: Plant) -> Result<Checked<'static>, Broke> {
-    match run(case, w, &Needs::new_in(Alloc::global()), plant) {
+    match run(case, w, &Needs::new_in(blaze_own::testing::heap().alloc()), plant) {
         Ok(Outcome::Done(c)) => Ok(c),
         Ok(Outcome::Need(n)) => Err(Broke::Harness(format!("a full world was missing {:?}", n.questions))),
         Err(e) => Err(Broke::Oracle(format!("the check failed: {e}"))),
@@ -292,9 +292,9 @@ fn the_oracle_catches_an_unrecorded_read() {
 
 /// `run` with a planted bug of the hole tests.
 fn run_holes(case: &Case, w: &ToyWorld, hints: &Needs<'_>, plant: HolePlant) -> Result<Outcome<'static>, CheckError> {
-    let mut ty = InferCtx::new_in(Alloc::global());
+    let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let body = case.body.view(w.owner, case.root);
-    crate::check_hole_plant(&body, w, &mut ty, hints, plant, Alloc::global())
+    crate::check_hole_plant(&body, w, &mut ty, hints, plant, blaze_own::testing::heap().alloc())
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn reentry_property(tape: &Tape, plant: HolePlant) -> Result<(), Broke> {
                 w.missing.push(q);
             }
         }
-        let mut hints = Needs::new_in(Alloc::global());
+        let mut hints = Needs::new_in(blaze_own::testing::heap().alloc());
         // Each stop fetches at least the question it missed.
         for _ in 0..=full.reads.questions().len() + 1 {
             match run_holes(&case, &w, &hints, plant) {
@@ -342,7 +342,7 @@ fn reentry_property(tape: &Tape, plant: HolePlant) -> Result<(), Broke> {
                     if missed == 0 {
                         return Err(Broke::Oracle(format!("a need named nothing missing: {:?}", n.questions)));
                     }
-                    let mut kept = Vec::new_in(Global);
+                    let mut kept = Vec::new_in(TestHeap);
                     for &q in w.missing.iter() {
                         if !n.questions.contains(&q) {
                             kept.push(q);
@@ -386,8 +386,8 @@ fn restarts_property(tape: &Tape, hints_mode: Hints) -> Result<(), Broke> {
     let w0 = world(&case);
     let clock = Ticks(core::cell::Cell::new(0));
     let view = case.body.view(w0.owner, case.root);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let (o, log) = match crate::check_logged(&view, &w0, &mut ty, &Needs::new_in(Alloc::global()), &clock, Alloc::global()) {
+    let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
+    let (o, log) = match crate::check_logged(&view, &w0, &mut ty, &Needs::new_in(blaze_own::testing::heap().alloc()), &clock, blaze_own::testing::heap().alloc()) {
         Ok(v) => v,
         Err(e) => return Err(Broke::Oracle(format!("the logged check failed: {e}"))),
     };
@@ -398,12 +398,12 @@ fn restarts_property(tape: &Tape, hints_mode: Hints) -> Result<(), Broke> {
     if log.asks.iter().any(|a| a.missing) {
         return Err(Broke::Oracle(String::from("a full world's log has a missing ask")));
     }
-    let predicted = crate::asks::restarts(&log, crate::asks::Order::Pull, Alloc::global());
+    let predicted = crate::asks::restarts(&log, crate::asks::Order::Pull, blaze_own::testing::heap().alloc());
     let mut w = world(&case);
     for &q in full.reads.questions() {
         w.missing.push(q);
     }
-    let mut hints = Needs::new_in(Alloc::global());
+    let mut hints = Needs::new_in(blaze_own::testing::heap().alloc());
     // Room for the control's lost rounds (at most the prediction, itself at most this).
     let bound = 2 * (full.reads.questions().len() as u32 + 2);
     for entries in 1..=bound {
@@ -426,7 +426,7 @@ fn restarts_property(tape: &Tape, hints_mode: Hints) -> Result<(), Broke> {
                 // The control loses the fetches of as many rounds as the bound allows: the next
                 // round past them still misses, so the bound is exceeded.
                 let lose = matches!(hints_mode, Hints::LoseFirstFetch) && entries <= predicted.entries;
-                let mut kept = Vec::new_in(Global);
+                let mut kept = Vec::new_in(TestHeap);
                 for &q in w.missing.iter() {
                     if !n.questions.contains(&q) || lose {
                         kept.push(q);
@@ -471,12 +471,12 @@ fn a_rolled_back_snapshot_leaves_nothing_behind() {
 
     let mut body = BodyBuf::new(Edition::E2021);
     let root = body.expr(Expr::Lit(Lit::Int(None)));
-    let case = Case { structs: Vec::new_in(Global), params: Vec::new_in(Global), body, root };
+    let case = Case { structs: Vec::new_in(TestHeap), params: Vec::new_in(TestHeap), body, root };
     let w = world(&case);
     let view = case.body.view(w.owner, case.root);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let reads = Reads::new_in(&w, Alloc::global());
-    let mut m = match Machine::new_in(view, reads, &mut ty, Plant::None, Alloc::global()) {
+    let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
+    let reads = Reads::new_in(&w, blaze_own::testing::heap().alloc());
+    let mut m = match Machine::new_in(view, reads, &mut ty, Plant::None, blaze_own::testing::heap().alloc()) {
         Ok(m) => m,
         Err(e) => panic!("the machine could not be made: {e}"),
     };
@@ -533,13 +533,13 @@ fn a_diagnostic_with_no_place_is_an_internal_error() {
 
     let mut body = BodyBuf::new(Edition::E2021);
     let root = body.expr(Expr::Lit(Lit::Int(None)));
-    let case = Case { structs: Vec::new_in(Global), params: Vec::new_in(Global), body, root };
+    let case = Case { structs: Vec::new_in(TestHeap), params: Vec::new_in(TestHeap), body, root };
     let w = world(&case);
     let view = case.body.view(w.owner, case.root);
     let outcome = |code: DiagCode| {
-        let mut ty = InferCtx::new_in(Alloc::global());
-        let reads = Reads::new_in(&w, Alloc::global());
-        let mut m = match Machine::new_in(view, reads, &mut ty, Plant::None, Alloc::global()) {
+        let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let reads = Reads::new_in(&w, blaze_own::testing::heap().alloc());
+        let mut m = match Machine::new_in(view, reads, &mut ty, Plant::None, blaze_own::testing::heap().alloc()) {
             Ok(m) => m,
             Err(e) => panic!("the machine could not be made: {e}"),
         };
@@ -565,10 +565,10 @@ fn deep(depth: u32, wrap: impl Fn(&mut BodyBuf, ExprId) -> ExprId) -> Result<(),
     for _ in 0..depth {
         e = wrap(&mut body, e);
     }
-    let structs = Vec::new_in(Global);
-    let case = Case { structs, params: Vec::new_in(Global), body, root: e };
+    let structs = Vec::new_in(TestHeap);
+    let case = Case { structs, params: Vec::new_in(TestHeap), body, root: e };
     let w = world(&case);
-    match run(&case, &w, &Needs::new_in(Alloc::global()), Plant::None) {
+    match run(&case, &w, &Needs::new_in(blaze_own::testing::heap().alloc()), Plant::None) {
         Ok(Outcome::Done(c)) if c.diags.is_empty() => Ok(()),
         Ok(Outcome::Done(c)) => Err(format!("unexpected diagnostics: {:?}", c.diags)),
         Ok(Outcome::Need(n)) => Err(format!("needed {:?}", n.questions)),
@@ -594,12 +594,12 @@ fn deep_binary_ops_do_not_grow_the_stack() {
 /// Five structs, a parameter of each, and `let a_k = p_k.f0;` for each: five independent
 /// records the body reads (typeck.md, "The function": rounds).
 fn five_fields() -> Case {
-    let mut structs = Vec::new_in(Global);
-    let mut params = Vec::new_in(Global);
+    let mut structs = Vec::new_in(TestHeap);
+    let mut params = Vec::new_in(TestHeap);
     let mut body = BodyBuf::new(Edition::E2021);
-    let mut stmt_ids: Vec<StmtId, Global> = Vec::new_in(Global);
+    let mut stmt_ids: Vec<StmtId, TestHeap> = Vec::new_in(TestHeap);
     for k in 0..5u32 {
-        let mut fields = Vec::new_in(Global);
+        let mut fields = Vec::new_in(TestHeap);
         fields.push((field_name(0), FieldTy::I32));
         structs.push(ToyStruct { fields });
         params.push(FieldTy::Struct(k));
@@ -631,7 +631,7 @@ fn five_withheld(case: &Case) -> ToyWorld {
 
 /// Runs `case` over `w` until it is done, fetching each round's missing records; the rounds.
 fn rounds_to_done(case: &Case, w: &mut ToyWorld, plant: Plant) -> Result<(Checked<'static>, u32), String> {
-    let mut hints = Needs::new_in(Alloc::global());
+    let mut hints = Needs::new_in(blaze_own::testing::heap().alloc());
     for round in 1..=8u32 {
         match run(case, w, &hints, plant) {
             Ok(Outcome::Done(c)) => return Ok((c, round)),
@@ -653,13 +653,13 @@ fn rounds_to_done(case: &Case, w: &mut ToyWorld, plant: Plant) -> Result<(Checke
 fn five_missing_records_come_back_in_one_round() {
     let case = five_fields();
     let w = five_withheld(&case);
-    let n = match run(&case, &w, &Needs::new_in(Alloc::global()), Plant::None) {
+    let n = match run(&case, &w, &Needs::new_in(blaze_own::testing::heap().alloc()), Plant::None) {
         Ok(Outcome::Need(n)) => n,
         Ok(Outcome::Done(c)) => panic!("a check over a world missing five records made a result: {c:?}"),
         Err(e) => panic!("the first round failed: {e}"),
     };
-    let named: Vec<Question, Global> = {
-        let mut v = Vec::new_in(Global);
+    let named: Vec<Question, TestHeap> = {
+        let mut v = Vec::new_in(TestHeap);
         v.extend(n.questions.iter().copied().filter(|q| w.missing.contains(q)));
         v
     };
@@ -681,7 +681,7 @@ fn five_missing_records_come_back_in_one_round() {
 fn a_hole_never_makes_a_diagnostic() {
     let case = five_fields();
     let w = five_withheld(&case);
-    let first = |plant| run_holes(&case, &w, &Needs::new_in(Alloc::global()), plant);
+    let first = |plant| run_holes(&case, &w, &Needs::new_in(blaze_own::testing::heap().alloc()), plant);
     match first(HolePlant::None) {
         Ok(Outcome::Need(n)) => assert_eq!(n.missing.len(), 5),
         Ok(Outcome::Done(c)) => panic!("a holed run made a result: {c:?}"),
@@ -702,7 +702,7 @@ fn a_hole_never_makes_a_diagnostic() {
 fn an_unreadable_handle_fails_its_body_not_the_process() {
     use crate::error::{Malformed, Unreadable};
     use crate::ty::{Ty, TyView, TypeCtx};
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let empty = cx.mk_list(&[]).expect("the empty list");
     let unit = cx.mk(TyView::Tuple(empty)).expect("the unit type");
     assert_ne!(cx.view(unit), TyView::Error);

@@ -11,12 +11,14 @@
 
 #![blaze::sans_io]
 
+use core::alloc::Allocator;
 use core::ops::Range;
-use std::alloc::Global;
 
+use blaze_own::Vec;
 use blaze_rng::{GAMMA, mix};
 
-use crate::tape::{Record, Span};
+use crate::Root;
+use crate::tape::{Record, RecordIn, Span};
 
 /// A bug a control plants in the shrinker, for a test's oracle to catch (rule dst-not-review).
 /// Passed in by value through [`Shrinker::planted`].
@@ -173,18 +175,22 @@ enum Fate {
     Dropped,
 }
 
-/// The shrinker of one failing case. `next` proposes, `ran` takes the result; it runs nothing.
-pub struct Shrinker {
+/// The shrinker of the test engine (search.rs), in its root ([`Root`]).
+pub type Shrinker = ShrinkerIn<Root>;
+
+/// The shrinker of one failing case, its buffers in the allocator `A` its caller hands
+/// ([`ShrinkerIn::new_in`]). `next` proposes, `ran` takes the result; it runs nothing.
+pub struct ShrinkerIn<A: Allocator> {
     /// The simplest failing tape so far, as its run recorded it, trailing zeros cut.
-    best: Vec<u64, Global>,
+    best: Vec<u64, A>,
     /// The best's spans, longest first.
-    spans: Vec<Span, Global>,
-    candidate: Vec<u64, Global>,
+    spans: Vec<Span, A>,
+    candidate: Vec<u64, A>,
     /// The last run's values, swapped into `best` when it is kept.
-    values: Vec<u64, Global>,
-    /// Fingerprints of every tape proposed (and of each best), sorted. A sorted `Vec`, since
-    /// `BTreeSet::new_in` needs the unstable `btreemap_alloc`.
-    seen: Vec<u128, Global>,
+    values: Vec<u64, A>,
+    /// Fingerprints of every tape proposed (and of each best), sorted: a sorted list, one
+    /// allocation, searched by halves.
+    seen: Vec<u128, A>,
     budget: u32,
     runs: u32,
     cursor: Cursor,
@@ -198,30 +204,11 @@ pub struct Shrinker {
 }
 
 impl Shrinker {
-    /// From the failing case's record (its values and spans), with a budget of runs.
+    /// `new_in` in the test engine's root: the search's shrinker.
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn new(record: &Record, runs: u32) -> Shrinker {
-        let mut shrinker = Shrinker {
-            best: Vec::new_in(Global),
-            spans: Vec::new_in(Global),
-            candidate: Vec::new_in(Global),
-            values: Vec::new_in(Global),
-            seen: Vec::new_in(Global),
-            budget: runs,
-            runs: 0,
-            cursor: Cursor::START,
-            kept_in_round: false,
-            waiting: false,
-            done: false,
-            #[cfg(test)]
-            plant: Plant::None,
-        };
-        record.values_into(&mut shrinker.best);
-        shrinker.take_spans(record);
-        let first = fingerprint(&shrinker.best);
-        shrinker.remember(first);
-        shrinker
+        ShrinkerIn::new_in(record, runs, Root::default())
     }
 
     /// `new` with a bug planted, for a control.
@@ -231,7 +218,38 @@ impl Shrinker {
         shrinker.plant = plant;
         shrinker
     }
+}
 
+impl<A: Allocator + Clone> ShrinkerIn<A> {
+    /// From the failing case's record (its values and spans), with a budget of runs, its
+    /// buffers in `alloc`.
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    pub fn new_in<B: Allocator>(record: &RecordIn<B>, runs: u32, alloc: A) -> ShrinkerIn<A> {
+        let mut shrinker = ShrinkerIn {
+            best: Vec::new_in(alloc.clone()),
+            spans: Vec::new_in(alloc.clone()),
+            candidate: Vec::new_in(alloc.clone()),
+            values: Vec::new_in(alloc.clone()),
+            seen: Vec::new_in(alloc),
+            budget: runs,
+            runs: 0,
+            cursor: Cursor::START,
+            kept_in_round: false,
+            waiting: false,
+            done: false,
+            #[cfg(test)]
+            plant: Plant::None,
+        };
+        record.values_in(&mut shrinker.best);
+        shrinker.take_spans(record);
+        let first = fingerprint(&shrinker.best);
+        shrinker.remember(first);
+        shrinker
+    }
+}
+
+impl<A: Allocator> ShrinkerIn<A> {
     /// The next candidate, or `None` when a whole round of passes kept nothing or the budget is
     /// spent. Never proposes a tape it proposed before, nor one that is not simpler than the best.
     /// Called again before `ran`, it gives the same candidate.
@@ -249,14 +267,14 @@ impl Shrinker {
         blaze::bool_param,
         reason = "public API of the crate, kept as it is: `same` is the caller's comparison of failure origins, and it becomes `Fails` at once"
     )]
-    pub fn ran(&mut self, record: &Record, same: bool) {
+    pub fn ran<B: Allocator>(&mut self, record: &RecordIn<B>, same: bool) {
         assert!(
             self.waiting,
-            "blaze-sim: `Shrinker::ran` with no candidate proposed: `next` proposes the case `ran` takes"
+            "blaze-sim: `ShrinkerIn::ran` with no candidate proposed: `next` proposes the case `ran` takes"
         );
         self.waiting = false;
         self.runs += 1;
-        record.values_into(&mut self.values);
+        record.values_in(&mut self.values);
         let fails = if same { Fails::TheSameWay } else { Fails::Otherwise };
         let fate = self.keeps(fails);
         if fate == Fate::Kept {
@@ -393,14 +411,14 @@ impl Shrinker {
         match self.seen.binary_search(&print) {
             Ok(_) => false,
             Err(at) => {
-                self.seen.insert(at, print);
+                self.seen.insert_shift(at, print);
                 true
             }
         }
     }
 
     /// The record's spans as the best's, longest first, then by start.
-    fn take_spans(&mut self, record: &Record) {
+    fn take_spans<B: Allocator>(&mut self, record: &RecordIn<B>) {
         self.spans.clear();
         self.spans.extend_from_slice(&record.spans);
         self.spans.sort_unstable_by(|a, b| {

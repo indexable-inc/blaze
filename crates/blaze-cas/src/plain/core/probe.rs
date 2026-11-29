@@ -38,9 +38,10 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_core::Effect;
+use blaze_int::Int;
 use blaze_own::Share;
 use blaze_keyed::{
     kind::{Namespace, ReservedTag, Tag},
@@ -150,7 +151,7 @@ impl<A: Allocator + Clone> Plain<A> {
     pub fn count_get(&mut self, before: u64) {
         let this = self.probes.probes.saturating_sub(before);
         self.probes.gets += 1;
-        self.probes.most = self.probes.most.max(u32::try_from(this).unwrap_or(u32::MAX));
+        self.probes.most = self.probes.most.max(this.saturate::<u32>());
     }
 
     /// The probe order of this generation: its local rows not lost, largest (records) first,
@@ -177,7 +178,7 @@ impl<A: Allocator + Clone> Plain<A> {
     pub fn find_read(&mut self, key: &Key, now_ns: u64, effects: &mut Vec<Effect>) -> Result<Probe, StoreError> {
         // Moved out and back (no allocation): `find` takes `&mut self` and the namespaces.
         // An empty vector in the store's allocator holds no block (`new_in` does not allocate).
-        let reads = std::mem::replace(&mut self.cfg.reads, Vec::new_in(self.alloc.clone()));
+        let reads = core::mem::replace(&mut self.cfg.reads, Vec::new_in(self.alloc.clone()));
         let out = self.find(&reads, key, now_ns, effects);
         self.cfg.reads = reads;
         out
@@ -386,7 +387,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 // Committed since it was found: a commit maps what it wrote (a commit needs a
                 // whole store, and a whole store maps every generation it adopts).
                 // A pointer's value is its newest row's.
-                let committed = if ReservedTag::Pointer.is(found.tag) { self.newest_mapped(found.namespace, &found.key) } else { self.find_in(std::slice::from_ref(&found.namespace), &found.key) };
+                let committed = if ReservedTag::Pointer.is(found.tag) { self.newest_mapped(found.namespace, &found.key) } else { self.find_in(core::slice::from_ref(&found.namespace), &found.key) };
                 committed.expect("a record found held is still held, or committed into a segment this process mapped after its flip")
             }
         };

@@ -44,7 +44,6 @@ blaze-core	908
 blaze-ctx	54
 blaze-cunit	41
 blaze-data	55
-blaze-dbsp	55
 blaze-deflate	228
 blaze-diag-parse	33
 blaze-drive	157
@@ -93,8 +92,6 @@ blaze-manifest	150
 blaze-math	42
 blaze-mem	102
 blaze-memchr	17
-blaze-memo	95
-blaze-memo-macros	3
 blaze-meter	45
 blaze-native	100
 blaze-new	1
@@ -119,7 +116,7 @@ blaze-rng	3
 blaze-roots	24
 blaze-run	273
 blaze-rungs	2
-blaze-scope	1667
+blaze-scope	1666
 blaze-screen	30
 blaze-script	91
 blaze-semver	9

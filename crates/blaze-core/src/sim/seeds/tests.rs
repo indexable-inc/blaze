@@ -235,7 +235,7 @@ fn the_printed_seed_replays_to_the_same_failure() {
             .and_then(|rest| rest.split_once(' '))
             .unwrap_or_else(|| panic!("no replay line: {line}"));
         assert_eq!(given.1, "blaze test -p blaze-core sim::seeds::tests::ledger -- --exact");
-        let given = Given::parse(Some(given.0), None).expect("a seed");
+        let given = Given::read(Some(given.0), None).expect("a seed");
         assert_eq!(given.seed, Some(broke.plan.seed));
         let replayed = match run(Seeds::DEFAULT, given, NAME, boot(plant)) {
             Err(Failed::Seed { at: 1, of: 1, run, replay: Replay::Same, .. }) => *run,
@@ -306,14 +306,18 @@ fn leaving_a_fault_out_changes_no_other_draw() {
 /// anything else refused naming its variable. A given count runs that many seeds.
 #[test]
 fn what_is_given_is_typed_or_refused() {
-    assert_eq!(Given::parse(None, None), Ok(Given::NOTHING));
-    assert_eq!(Given::parse(Some("41"), None).map(|it| it.seed), Ok(Some(41)));
-    assert_eq!(Given::parse(Some("0x29"), Some("7")), Ok(Given { seed: Some(41), count: Some(7) }));
-    let refused = Given::parse(Some("forty-one"), None).unwrap_err();
-    assert!(refused.contains("BLAZE_SIM_SEED=\"forty-one\""), "{refused}");
+    assert_eq!(Given::read(None, None), Ok(Given::NOTHING));
+    assert_eq!(Given::read(Some("41"), None).map(|it| it.seed), Ok(Some(41)));
+    assert_eq!(Given::read(Some("0x29"), Some("7")), Ok(Given { seed: Some(41), count: Some(7) }));
+    let refused = Given::read(Some("forty-one"), None).unwrap_err();
+    assert!(matches!(refused, GivenError::NotASeed { raw: "forty-one", .. }), "{refused}");
+    // alloc: a test's check of the message.
+    assert!(refused.to_string().contains("BLAZE_SIM_SEED=\"forty-one\""), "{refused}");
     for count in ["0", "-3", "many"] {
-        let refused = Given::parse(None, Some(count)).unwrap_err();
-        assert!(refused.contains("BLAZE_SIM_SEEDS="), "{refused}");
+        let refused = Given::read(None, Some(count)).unwrap_err();
+        assert_eq!(refused, GivenError::NotACount { raw: count });
+        // alloc: as above.
+        assert!(refused.to_string().contains("BLAZE_SIM_SEEDS="), "{refused}");
     }
     let given = Given { seed: None, count: Some(9) };
     let passed = run(Seeds::DEFAULT, given, NAME, boot(Plant::None)).unwrap_or_else(|failed| panic!("{failed}"));

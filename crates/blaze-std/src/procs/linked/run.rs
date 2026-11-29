@@ -25,7 +25,8 @@
 //! [`RunFault::Stopped`].
 
 use alloc::{string::String, vec::Vec};
-use core::{alloc::Allocator, fmt, time::Duration};
+use core::alloc::Allocator;
+use core::{fmt, time::Duration};
 
 pub use blaze_core::linked::{
     channel::{CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, Read, Write, whole_messages},

@@ -23,6 +23,18 @@
 //! driver of a kernel interface is one module allowed it below, as are `fs::mapped`,
 //! `process::spawn` and `raw`'s single calls; the rest of the crate, the threads driver and
 //! the simulation with it, is safe Rust.
+//!
+//! **Decision (2026-11-27): how the effect types leave the global heap.** One allocator
+//! parameter threads through the boundary: `Effect<A>`, `Done<A>`, `Completion<A>`,
+//! `FileName<A>` (over `blaze_own::Arc<str, A>`) and every payload buffer a
+//! `blaze_own::Vec<u8, A>`, with `A: Allocator + Clone + Send` (in practice the asker's
+//! `SharedAlloc` handle) and no default, so a driver and the simulation are generic over the
+//! asker's `A` and a buffer moves to its owner as it does today. Lost: payload handles into a
+//! caller-owned arena, which would make every completion borrow an arena across driver
+//! threads and lose the move of a filled buffer to its owner (`Done::Read` hands the bytes
+//! over). Not yet done: today's types are std's (`Vec`, `Box`, `std::sync::Arc<str>`), and
+//! the switch is one cross-crate batch (every driver, the simulation and the 27 dependents).
+//! [`IoFault`] is the typed failure `Done::Failed` is to carry in place of [`IoError`]'s text.
 
 #![deny(unsafe_code)]
 #![feature(allocator_api, allocator_ext)]
@@ -165,7 +177,7 @@ pub mod world;
 pub mod listing;
 pub mod os;
 
-use std::{fmt, time::Duration};
+use core::{fmt, time::Duration};
 
 pub use crate::listing::{Kind, Leaf, Listing, ListingBuilder, ListingError};
 
@@ -192,10 +204,10 @@ pub trait Confine: Send + Sync {
     /// program after it. `scratch` is a directory of this run's own, empty, made by the
     /// driver and removed once [`Confine::traced`] has been asked: where the launcher keeps
     /// its record. An error says why no sandbox can be made here; nothing runs then.
-    fn confine(&self, command: &Command, scratch: &std::path::Path) -> Result<Confined, String>;
+    fn confine(&self, command: &Command, scratch: &std::path::Path) -> Result<Confined, ConfineError>;
     /// What the sandbox recorded the process read, once it has exited: asked only of a
     /// sandbox that traces.
-    fn traced(&self, command: &Command, scratch: &std::path::Path) -> Result<Traced, String>;
+    fn traced(&self, command: &Command, scratch: &std::path::Path) -> Result<Traced, ConfineError>;
     /// The warm launcher this sandbox hands its runs to, where it has one: the process a driver
     /// starts once, and again only after it ended, outside any sandbox and in no job of the
     /// driver's. Its standard input is a pipe the driver writes [`Confine::hand`]'s frames to,
@@ -215,12 +227,42 @@ pub trait Confine: Send + Sync {
         command: &Command,
         scratch: &std::path::Path,
         handed: &Handed,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, ConfineError> {
         _ = (command, scratch, handed);
-        // alloc: an error path.
-        Err("this sandbox has no warm launcher to hand a run to".to_owned())
+        Err(ConfineError::NoWarmLauncher)
     }
 }
+
+/// Why a [`Confine`] made no sandbox, handed no run, or read no record. A driver writes it
+/// after the program's name.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub enum ConfineError {
+    /// This machine can make no sandbox of the kind asked: `what` names what it lacks.
+    NoSandbox { what: &'static str },
+    /// The sandbox has no warm launcher to hand a run to ([`Confine::hand`]).
+    NoWarmLauncher,
+    /// A system call making the sandbox, or reading its record, failed: `op` names it.
+    System { op: &'static str, code: OsCode },
+    /// The sandbox left no record of what the process read, or one that does not parse;
+    /// `code` is the system's error where reading it failed.
+    NoRecord { code: Option<OsCode> },
+}
+
+impl fmt::Display for ConfineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfineError::NoSandbox { what } => write!(f, "no sandbox: {what}"),
+            ConfineError::NoWarmLauncher => f.write_str("this sandbox has no warm launcher to hand a run to"),
+            ConfineError::System { op, code: OsCode(code) } => write!(f, "{op} failed with the system's error {code}"),
+            ConfineError::NoRecord { code: Some(OsCode(code)) } => {
+                write!(f, "the sandbox's record would not read: the system's error {code}")
+            }
+            ConfineError::NoRecord { code: None } => f.write_str("the sandbox left no record it can read"),
+        }
+    }
+}
+
+impl core::error::Error for ConfineError {}
 
 /// What a driver passed a warm launcher for one run ([`Confine::hand`]). On Windows each is a
 /// handle the driver duplicated into the launcher's process, the launcher's from then on: the
@@ -312,7 +354,75 @@ impl FileName {
     pub fn is_under(&self, dir: &FileName) -> bool {
         self.0 == dir.0 || self.0.strip_prefix(&*dir.0).is_some_and(|rest| rest.starts_with('/'))
     }
+
+    /// The most bytes a joined name holds: Linux's `PATH_MAX`. A name relative to a driver's
+    /// root past it can't be opened on any system blaze runs on, so [`FileName::join`] refuses
+    /// it by name rather than leaving the open to fail.
+    pub const JOINED_MOST: usize = 4096;
+
+    /// `rest` beneath `self`: `self/rest`. Both are names already (relative, no `.` or `..`),
+    /// so only a result past [`FileName::JOINED_MOST`] is refused.
+    pub fn join(&self, rest: &FileName) -> Result<FileName, JoinError> {
+        self.join_text(rest.as_str())
+    }
+
+    /// `rest`, text a caller was given (bstd's `Path::join`, a `beneath()` of fs), beneath
+    /// `self`. Refused by name: an absolute `rest`, a `..` in it (it would climb out of
+    /// `self`), an empty part or `.`, a NUL, and a result past [`FileName::JOINED_MOST`].
+    pub fn join_text(&self, rest: &str) -> Result<FileName, JoinError> {
+        if rest.starts_with('/') {
+            return Err(JoinError::Absolute);
+        }
+        if rest.contains('\0') {
+            return Err(JoinError::Nul);
+        }
+        for part in rest.split('/') {
+            match part {
+                ".." => return Err(JoinError::Parent),
+                "" | "." => return Err(JoinError::EmptyPart),
+                _ => {}
+            }
+        }
+        let len = self.0.len() + 1 + rest.len();
+        if len > FileName::JOINED_MOST {
+            return Err(JoinError::TooLong { len, most: FileName::JOINED_MOST });
+        }
+        // alloc: once per name made, as `FileName::new`.
+        let joined = format!("{}/{rest}", self.0);
+        Ok(FileName(joined.into()))
+    }
 }
+
+/// Why [`FileName::join`] or [`FileName::join_text`] made no name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JoinError {
+    /// The rest starts with `/`: a name is relative to the driver's root.
+    Absolute,
+    /// A part of the rest is `..`, which would leave the name it is joined to.
+    Parent,
+    /// A part of the rest is empty (`a//b`, a trailing `/`) or `.`.
+    EmptyPart,
+    /// The rest holds a NUL, which no system call takes in a name.
+    Nul,
+    /// The joined name is `len` bytes, past `most` ([`FileName::JOINED_MOST`]).
+    TooLong { len: usize, most: usize },
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JoinError::Absolute => f.write_str("FileName::join: the rest is absolute (starts with `/`); a name is relative to the driver's root"),
+            JoinError::Parent => f.write_str("FileName::join: a part of the rest is `..`, which would climb out of the name it is joined to"),
+            JoinError::EmptyPart => f.write_str("FileName::join: a part of the rest is empty or `.`"),
+            JoinError::Nul => f.write_str("FileName::join: the rest holds a NUL"),
+            JoinError::TooLong { len, most } => {
+                write!(f, "FileName::join: the joined name is {len} bytes, past the {most} a name may hold")
+            }
+        }
+    }
+}
+
+impl core::error::Error for JoinError {}
 
 impl fmt::Display for FileName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1010,7 +1120,7 @@ pub enum Effect {
     /// is bound at; an address another socket has, or an option the system refuses, fails
     /// naming it.
     Bind {
-        at: std::net::SocketAddr,
+        at: core::net::SocketAddr,
         options: dgram::Options,
         tag: Tag,
     },
@@ -1530,7 +1640,7 @@ pub enum Address {
         fd: i32,
         at: FileName,
     },
-    Tcp(std::net::SocketAddr),
+    Tcp(core::net::SocketAddr),
 }
 
 /// `unix:<name>`, `unix:<name> (fd <fd>)` or `tcp:<addr>`, for errors and logs.
@@ -1704,7 +1814,7 @@ enum Writable {
 impl Drop for Writable {
     fn drop(&mut self) {
         if let Writable::Sim { bytes, back } = self {
-            *back.lock() = Some(std::mem::take(bytes));
+            *back.lock() = Some(core::mem::take(bytes));
         }
     }
 }
@@ -1967,7 +2077,7 @@ pub enum Done {
     /// picked, where it was asked for port 0).
     Bound {
         sock: Dgram,
-        local: std::net::SocketAddr,
+        local: core::net::SocketAddr,
         /// Its buffers as the kernel said them once every option was set: what a buffer asked
         /// became (the simulation's: [`sockopt::Buffers::simulated`]).
         buffers: sockopt::Buffers,
@@ -1986,7 +2096,7 @@ pub enum Done {
     /// Of an [`Effect::Unbind`].
     Unbound,
     /// Of an [`Effect::Resolve`]: at least one address.
-    Resolved(Vec<std::net::SocketAddr>),
+    Resolved(Vec<core::net::SocketAddr>),
     /// Of an [`Effect::Resolve`]: the name has no address, or the system could not say.
     Unresolved(dgram::Unresolved),
     /// Of an [`Effect::Now`]: the time since the Unix epoch.
@@ -2008,6 +2118,53 @@ pub enum Done {
     Failed(IoError),
 }
 
+/// Generates [`DoneKind`] and [`Done::kind`] from one list of [`Done`]'s variants, so the two
+/// cannot drift: a variant added to `Done` and not here fails `kind`'s match.
+macro_rules! done_kinds {
+    ($($variant:ident),* $(,)?) => {
+        /// Which [`Done`] a completion is, with nothing of its payload: what an error "the
+        /// driver answered X where Y was asked" carries, so it names the answer without
+        /// formatting (or keeping) its buffers. `Debug` writes the variant's name.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub enum DoneKind {
+            $($variant),*
+        }
+
+        impl Done {
+            /// Which variant this is ([`DoneKind`]).
+            pub fn kind(&self) -> DoneKind {
+                match self {
+                    $(Done::$variant { .. } => DoneKind::$variant),*
+                }
+            }
+        }
+
+        impl DoneKind {
+            /// The variant's name, as `Done`'s source spells it.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(DoneKind::$variant => stringify!($variant)),*
+                }
+            }
+        }
+    };
+}
+
+done_kinds!(
+    Read, ReadInto, ReadMany, Appended, Synced, Ordered, WrittenBack, Truncated, Written, Listed,
+    Renamed, Moded, Private, Timed, Cloned, Copied, Prewarmed, Linked, Stat, Removed, Locked,
+    Contended, Unlocked, Changed, Journaled, Stamped, Entries, Unwatched, Pressed, Flushed, Fired,
+    Mapped, MappedWrite, Exited, Accepted, Connected, Unlistened, Sent, HungUp, Broken, Bound,
+    Datagrams, SentDatagrams, DatagramsFailed, Unbound, Resolved, Unresolved, Wall, Random, Roots,
+    Untrusted, MadeDir, RemovedDir, Ancestors, Failed,
+);
+
+impl fmt::Display for DoneKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 impl Done {
     /// [`Done::Broken`] of a send's `bytes`, cleared.
     pub(crate) fn unsent(mut bytes: Vec<u8>, error: impl fmt::Display) -> Done {
@@ -2021,8 +2178,8 @@ impl Done {
         mut batch: dgram::Batch,
         clear: bool,
         sock: Dgram,
-        local: Option<std::net::SocketAddr>,
-        peer: Option<std::net::SocketAddr>,
+        local: Option<core::net::SocketAddr>,
+        peer: Option<core::net::SocketAddr>,
         errno: Option<i32>,
         why: impl fmt::Display,
     ) -> Done {
@@ -2037,6 +2194,90 @@ impl Done {
     pub(crate) fn unread(into: Vec<u8>, error: impl fmt::Display) -> Done {
         // alloc: an error path.
         Done::Broken { buffer: into, error: IoError(error.to_string()) }
+    }
+}
+
+/// Generates [`EffectKind`] and [`Effect::kind`] from one list of [`Effect`]'s variants.
+macro_rules! effect_kinds {
+    ($($variant:ident),* $(,)?) => {
+        /// Which [`Effect`] was asked, with nothing of its payload: the operation an
+        /// [`IoFault`] names.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub enum EffectKind {
+            $($variant),*
+        }
+
+        impl Effect {
+            /// Which variant this is ([`EffectKind`]).
+            pub fn kind(&self) -> EffectKind {
+                match self {
+                    $(Effect::$variant { .. } => EffectKind::$variant),*
+                }
+            }
+        }
+
+        impl EffectKind {
+            /// The variant's name, as `Effect`'s source spells it.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(EffectKind::$variant => stringify!($variant)),*
+                }
+            }
+        }
+    };
+}
+
+effect_kinds!(
+    ReadAll, Read, ReadInto, ReadMany, WriteFrom, ReadLink, Append, Sync, Barrier, WriteBack,
+    SyncDir, Truncate, Write, WriteUnsynced, List, WriteAt, Rename, RenameUnsynced, Mode, Seal,
+    Private, Times, Clone, CopyData, Prewarm, Link, Stat, Lstat, Remove, Lock, Unlock, Watch,
+    Journal, Unwatch, Stamp, Entries, Flush, Timer, Map, MapWrite, Spawn, Kill, Listen, Unlisten,
+    Connect, Recv, Send, Hangup, Pressure, Bind, SendTo, RecvFrom, Unbind, Resolve, ReadStdin,
+    WriteOut, Now, Random, Roots, MakeDir, RemoveDir, Ancestors, Above,
+);
+
+impl fmt::Display for EffectKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A system's error number, as the kernel returned it (`errno` on Unix, a Win32 error code on
+/// Windows): the crate's own, as `blaze_sys::Errno` is not on every target blaze-core builds
+/// for (WASI).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct OsCode(pub i32);
+
+/// How an effect failed, typed: the operation, the system's code where the system gave one,
+/// and the file where the effect named one. What [`Done::Failed`] is to carry in place of
+/// [`IoError`]'s text (the decision at the top of this file); until then a driver that has one
+/// makes the text with `IoError::from`.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub struct IoFault {
+    pub op: EffectKind,
+    pub code: Option<OsCode>,
+    pub path: Option<FileName>,
+}
+
+impl fmt::Display for IoFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.op)?;
+        if let Some(path) = &self.path {
+            write!(f, " {path}")?;
+        }
+        match self.code {
+            Some(OsCode(code)) => write!(f, ": the system's error {code}"),
+            None => f.write_str(": failed"),
+        }
+    }
+}
+
+impl core::error::Error for IoFault {}
+
+impl From<IoFault> for IoError {
+    fn from(fault: IoFault) -> IoError {
+        // alloc: an error path; the old form's text.
+        IoError(fault.to_string())
     }
 }
 
@@ -2188,7 +2429,7 @@ impl fmt::Display for Stalled {
     }
 }
 
-impl std::error::Error for Stalled {}
+impl core::error::Error for Stalled {}
 
 impl From<Stalled> for std::io::Error {
     fn from(stalled: Stalled) -> std::io::Error {

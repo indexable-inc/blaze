@@ -16,7 +16,7 @@
 //! copy of the tree ([`FlatTree::splice_all`]); edits whose checks read each other's text are
 //! parsed again as one.
 
-use std::cell::Cell;
+use core::cell::Cell;
 
 use parser::{Edition, Extensions, LexedStr, OutlineStep, Reparser, Step};
 use syntax_tree::{FlatTree, Language, Splice, Text};
@@ -99,7 +99,7 @@ fn reparse_onto(
     let edit =
         Edit::new(tree, delete, insert, new_source, 0, edition, extensions, outline.is_some());
     let mut unit = edit.unit()?;
-    let merged = merge_errors(errors, std::slice::from_mut(&mut unit))?;
+    let merged = merge_errors(errors, core::slice::from_mut(&mut unit))?;
     let tree = tree.splice_all(&[unit.splice(new_source)], new_source.clone());
     Some((tree, merged, unit.range))
 }
@@ -448,7 +448,7 @@ impl Edit<'_> {
             true => tree.parent(covering)?,
             false => covering,
         };
-        let ancestors = || std::iter::successors(Some(start), |&it| tree.parent(it));
+        let ancestors = || core::iter::successors(Some(start), |&it| tree.parent(it));
         // In an outline, what is in a `fn` body that is not lazy is parsed in full: the
         // ancestors below the outermost body.
         let outermost = ancestors().enumerate().filter(|&(_, it)| self.is_fn_body(it)).last();
@@ -792,7 +792,7 @@ fn merge_errors(
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
+    use core::ops::Range;
 
     use blaze_ids::rng::SplitMix64;
     use parser::Edition;

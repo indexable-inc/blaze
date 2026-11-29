@@ -236,7 +236,7 @@ mod tests {
     //! The moved calls on the real kernel against `std::fs` as the oracle, under a kernel
     //! that writes short and interrupts, and the two planted bugs each caught.
 
-    use std::cell::Cell;
+    use core::cell::Cell;
 
     use super::*;
 

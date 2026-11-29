@@ -2,7 +2,8 @@
 
 // Formatting and tools for comments.
 
-use std::{borrow::Cow, iter};
+use core::iter;
+use std::borrow::Cow;
 
 use crate::span::Span;
 use stdx::iter::{IterExt as _, MultiPeek, multipeek};
@@ -1580,7 +1581,7 @@ where
 /// An iterator over the lines of a string, paired with the char kind at the
 /// end of the line.
 pub(crate) struct LineClasses<'a> {
-    base: iter::Peekable<CharClasses<std::str::Chars<'a>>>,
+    base: iter::Peekable<CharClasses<core::str::Chars<'a>>>,
     kind: FullCodeCharKind,
 }
 
@@ -1644,7 +1645,7 @@ impl<'a> Iterator for LineClasses<'a> {
 /// comments is functional code. Line comments contain their ending newlines.
 struct UngroupedCommentCodeSlices<'a> {
     slice: &'a str,
-    iter: iter::Peekable<CharClasses<std::str::CharIndices<'a>>>,
+    iter: iter::Peekable<CharClasses<core::str::CharIndices<'a>>>,
 }
 
 impl<'a> UngroupedCommentCodeSlices<'a> {
@@ -1853,7 +1854,7 @@ fn changed_comment_content(orig: &str, new: &str) -> bool {
 struct CommentReducer<'a> {
     is_block: bool,
     at_start_line: bool,
-    iter: std::str::Chars<'a>,
+    iter: core::str::Chars<'a>,
 }
 
 impl<'a> CommentReducer<'a> {

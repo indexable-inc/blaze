@@ -1,6 +1,6 @@
 // Follows `src/tools/rustfmt/src/visitor.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -804,7 +804,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         // Statement can start after some newlines and/or spaces
         // or it can be on the same line as the last attribute.
         // So here we need to take a minimum between the two.
-        let lo = std::cmp::min(attrs_end + 1, first_line);
+        let lo = core::cmp::min(attrs_end + 1, first_line);
         self.push_rewrite_inner(item_span, None);
         let hi = self.line_number + 1;
         self.skipped_range.borrow_mut().push((lo, hi));

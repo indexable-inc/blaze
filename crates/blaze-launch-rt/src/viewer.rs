@@ -42,6 +42,8 @@ use core::time::Duration;
 use std::{ffi::OsStr, fs, io::{self, Read, Write}, net::{Shutdown, SocketAddr, TcpListener, TcpStream}, os::{fd::AsRawFd, unix::ffi::OsStrExt}, path::{Path, PathBuf}, thread::{self, JoinHandle}, time::{SystemTime, UNIX_EPOCH}};
 
 use blaze_core::wait::{self, Clock, Deadline, Monotonic, WaitError, Waited};
+use blaze_sys::Fd;
+use blaze_sys::posix::io::{PollEvents, PollFd};
 use blaze_own::{AString, AVec, Alloc, Arc, Share, SharedAlloc};
 
 use crate::telemetry::{Event, MappedRing};
@@ -369,7 +371,7 @@ struct Loop<'a> {
     pump: Pump<'a, Mapped>,
     conns: AVec<'a, Conn<'a>>,
     next_conn: u64,
-    fds: AVec<'a, libc::pollfd>,
+    fds: AVec<'a, PollFd>,
     seen: AVec<'a, Seen>,
 }
 
@@ -410,15 +412,13 @@ impl<'a> Loop<'a> {
                 return Ended::Expired;
             }
             self.fds.clear();
-            self.fds.push(watch::pollin(self.listener.as_raw_fd()));
+            self.fds.push(watch::pollin(Fd::new(self.listener.as_raw_fd())));
             self.watch.poll_fds(&mut self.fds);
             let watched = self.fds.len();
             for conn in self.conns.iter() {
-                let mut events = libc::POLLIN;
-                if conn.sent < conn.outbox.len() {
-                    events |= libc::POLLOUT;
-                }
-                self.fds.push(libc::pollfd { fd: conn.stream.as_raw_fd(), events, revents: 0 });
+                let events =
+                    if conn.sent < conn.outbox.len() { PollEvents::IN | PollEvents::OUT } else { PollEvents::IN };
+                self.fds.push(PollFd::new(Fd::new(conn.stream.as_raw_fd()), events));
             }
             let deadline = if self.pump.has_actions() { Deadline::PASSED } else { Deadline::at(self.next_wake(now)) };
             match wait::readable(WAITING_FOR, &mut self.fds, Some(deadline), clock) {
@@ -622,7 +622,7 @@ impl<'a> Loop<'a> {
     /// reads and writes, then new connections. `watched` is where the connections' pollfds
     /// start.
     fn take_ready(&mut self, watched: usize, now: Duration) -> Option<Ended> {
-        let listener_ready = self.fds.first().is_some_and(|fd| fd.revents != 0);
+        let listener_ready = self.fds.first().is_some_and(|fd| fd.found() != PollEvents::NONE);
         if let Some(polled) = self.fds.get(1..watched) {
             self.seen.clear();
             if let Err(error) = self.watch.take(polled, &mut self.seen) {
@@ -638,17 +638,18 @@ impl<'a> Loop<'a> {
         }
         let polled = self.fds.get(watched..).unwrap_or(&[]);
         for (conn, fd) in self.conns.iter_mut().zip(polled) {
-            if fd.revents == 0 {
+            let found = fd.found();
+            if found == PollEvents::NONE {
                 continue;
             }
-            if fd.revents & libc::POLLNVAL != 0 {
+            if found.contains(PollEvents::NVAL) {
                 conn.gone = true;
                 continue;
             }
-            if fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if found.contains(PollEvents::IN) || found.contains(PollEvents::HUP) || found.contains(PollEvents::ERR) {
                 read_conn(conn, &mut self.pump, self.alloc, now);
             }
-            if fd.revents & libc::POLLOUT != 0 && !conn.gone {
+            if found.contains(PollEvents::OUT) && !conn.gone {
                 flush(conn);
             }
         }
@@ -1185,8 +1186,8 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
+            let hi = blaze_hex::nibble(bytes[i + 1]);
+            let lo = blaze_hex::nibble(bytes[i + 2]);
             if let (Some(h), Some(l)) = (hi, lo) {
                 out.push(((h << 4) | l) as u8);
                 i += 3;
@@ -1284,95 +1285,15 @@ pub fn open_browser_url(url: &str) -> bool {
 
 /// RFC 6455 `Sec-WebSocket-Accept = base64(SHA-1(key || GUID))`.
 pub fn ws_accept_key(key: &str) -> String {
-    let mut input = Vec::with_capacity(key.len() + WS_GUID.len());
-    input.extend_from_slice(key.as_bytes());
-    input.extend_from_slice(WS_GUID.as_bytes());
-    let digest = sha1(&input);
-    base64_encode(&digest)
-}
-
-/// Minimal FIPS 180-4 SHA-1 solely for the RFC 6455 WebSocket handshake (not security crypto).
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    out[0..4].copy_from_slice(&h0.to_be_bytes());
-    out[4..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..12].copy_from_slice(&h2.to_be_bytes());
-    out[12..16].copy_from_slice(&h3.to_be_bytes());
-    out[16..20].copy_from_slice(&h4.to_be_bytes());
-    out
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = usize::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { usize::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { usize::from(chunk[2]) } else { 0 };
-        out.push(char::from(TABLE[b0 >> 2]));
-        out.push(char::from(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]));
-        out.push(if chunk.len() > 1 {
-            char::from(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(TABLE[b2 & 0x3f])
-        } else {
-            '='
-        });
-    }
-    out
+    let mut sha1 = blaze_sha1::Sha1::new();
+    sha1.update(key.as_bytes());
+    sha1.update(WS_GUID.as_bytes());
+    // A 20-byte digest is 28 symbols, padded (base64's one home, blaze-base64).
+    let mut out = [0u8; 28];
+    let Ok(28) = blaze_base64::STANDARD.encode_into(&sha1.finish(), &mut out) else {
+        unreachable!("a SHA-1 digest is 28 base64 symbols")
+    };
+    out.iter().map(|&b| char::from(b)).collect()
 }
 
 const LOCAL_EXPLORE_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>blaze explore (local)</title>

@@ -27,7 +27,7 @@ The JSON is inline, a file's path, or `-` for stdin. Needs gh (GH_TOKEN).
 
 use std::{io::Write, path::Path, time::Duration};
 
-use blaze_script::{Value, pyfmt::repr, run_within};
+use blaze_script::{Value, json, pyfmt::repr, run_within};
 
 const SCRIPT: &str = "gate_changes.py";
 /// What blaze.yaml's `cargo` job (cargo check and the unit tests, tiers gate and warm) reads. A
@@ -54,7 +54,9 @@ const CODE: &[&str] = &[
     // of blaze that builds them (.github/actions/blaze).
     ".github/actions/script/",
     ".github/actions/blaze/",
+    // The release .github/actions/blaze installs for every job but fmt.yaml's.
     ".github/blaze-cli-version",
+    // The release fmt.yaml formats main with.
     ".github/blaze-version",
     // The package of the repository's scripts (scripts/src/bin/<name>.rs), a workspace member;
     // their library is crates/blaze-script, under crates/ above.
@@ -91,11 +93,11 @@ fn typed(text: &str) -> Given {
     } else {
         text.to_owned()
     };
-    let value: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| exit_with(&format!("{SCRIPT}: the input is not JSON: {e}")));
-    let Value::Object(value) = value else { exit_with(&format!("{SCRIPT}: the input is a JSON object")) };
+    // Strict (blaze_script::json): a key given twice is refused.
+    let value = json::parse(&text).unwrap_or_else(|e| exit_with(&format!("{SCRIPT}: the input is not JSON: {e}")));
+    let Some(value) = value.into_map() else { exit_with(&format!("{SCRIPT}: the input is a JSON object")) };
     let known = ["base", "head", "repository", "tier"];
-    let mut unknown: Vec<&str> = value.keys().map(String::as_str).filter(|it| !known.contains(it)).collect();
+    let mut unknown: Vec<&str> = value.iter().map(|(key, _)| key).filter(|it| !known.contains(it)).collect();
     unknown.sort_unstable();
     if !unknown.is_empty() {
         exit_with(&format!("{SCRIPT}: no field {} (fields: {})", unknown.join(", "), known.join(", ")));
@@ -104,13 +106,13 @@ fn typed(text: &str) -> Given {
     if !missing.is_empty() {
         exit_with(&format!("{SCRIPT}: field {} is missing", missing.join(", ")));
     }
-    let tier = &value["tier"];
+    let tier = value.get("tier").unwrap_or_else(|| exit_with(&format!("{SCRIPT}: field tier is missing")));
     if !matches!(tier.as_str(), Some("gate" | "warm")) {
         exit_with(&format!("{SCRIPT}: field tier is gate or warm, not {}", repr(tier)));
     }
     for name in ["repository", "base", "head"] {
         if let Some(it) = value.get(name)
-            && !it.is_string()
+            && it.as_str().is_none()
         {
             exit_with(&format!("{SCRIPT}: field {name} is a string, not {}", repr(it)));
         }
@@ -151,9 +153,9 @@ fn changed(given: &Given) -> Option<Vec<String>> {
         eprintln!("`{shown}` exited {}: {}: counted as code", done.status, tail(said.trim(), 1500));
         return None;
     }
-    let files: Vec<String> = serde_json::from_slice::<Value>(&done.stdout)
+    let files: Vec<String> = json::parse_bytes(&done.stdout)
         .ok()
-        .and_then(|it| it.as_array().map(|items| items.iter().map(|f| f.as_str().unwrap_or("").to_owned()).collect()))
+        .and_then(|it| it.as_list().map(|items| items.iter().map(|f| f.as_str().unwrap_or("").to_owned()).collect()))
         .unwrap_or_else(|| exit_with(&format!("{SCRIPT}: `{shown}` printed no JSON list")));
     if files.is_empty() || files.len() >= MOST_FILES {
         eprintln!("{} files in the comparison: counted as code", files.len());

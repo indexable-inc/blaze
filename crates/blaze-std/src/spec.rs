@@ -28,7 +28,8 @@
 //! Every value is in the allocator its maker names (`A`): the launcher's is the process's
 //! heap, taken once by the entry ([`blaze_own::Heap::process`], D102) and handed down.
 
-use core::{alloc::Allocator, fmt};
+use core::alloc::Allocator;
+use core::fmt;
 
 use blaze_data::{Cursor, Int, Map, ShapeError, Value};
 use blaze_ids::ContentId;

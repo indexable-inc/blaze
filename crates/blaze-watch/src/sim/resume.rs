@@ -7,13 +7,11 @@
 //! reader reaches the newest item. A slow reader never grows the run: the window is its fixed
 //! size and the frames in flight stay within the credit.
 
-use std::alloc::Global;
-use std::collections::BTreeMap;
-
-use blaze_own::Vec as Own;
+use blaze_own::testing::TestHeap;
+use blaze_own::{BTreeMap, Vec as Own, format_in};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::{Lap, harness, key, oracle};
+use super::{List, harness, key, list, oracle};
 use crate::conn::{Conn, Grant, INITIAL_CREDIT};
 use crate::feed::{Feed, Follow, Item, Subscriber};
 use crate::frame::{self, Frame};
@@ -31,15 +29,15 @@ fn item_of(n: u64) -> Item {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let mut feed = Feed::new_in(1, tape.range(256..4096, "window bytes") as usize, 64, Global).map_err(harness)?;
-    let mut pushed: BTreeMap<u64, Item> = BTreeMap::new();
+    let mut feed = Feed::new_in(1, tape.range(256..4096, "window bytes") as usize, 64, TestHeap).map_err(harness)?;
+    let mut pushed: BTreeMap<u64, Item, TestHeap> = BTreeMap::new_in(TestHeap);
     let mut follow = Follow::default();
     // The link: the run's sender, its subscriber, the bytes in flight each way.
-    let mut conn: Conn<Global> = Conn::new_in(Global);
+    let mut conn: Conn<TestHeap> = Conn::new_in(TestHeap);
     let mut sub: Option<Subscriber> = None;
     let mut grant = Grant::default();
-    let mut down: Own<u8, Global> = Own::new_in(Global);
-    let mut up: std::vec::Vec<u32> = std::vec::Vec::new();
+    let mut down: Own<u8, TestHeap> = Own::new_in(TestHeap);
+    let mut up: List<u32> = list();
     let mut connected = false;
     let steps = tape.range(1..300, "steps");
     let mut n = 0u64;
@@ -61,7 +59,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             1 if !connected => {
                 // Reconnect: the run says its epoch, the reader opens from where it is.
                 let from = follow.hello(EPOCH);
-                conn = Conn::new_in(Global);
+                conn = Conn::new_in(TestHeap);
                 conn.open(frame::EVENTS, 0);
                 grant = Grant::default();
                 sub = Some(Subscriber::open_planted(frame::EVENTS, from, feed.window(), plant).map_err(harness)?);
@@ -72,7 +70,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 let Some(sub) = sub.as_mut() else { return Err(harness("connected with no subscriber")) };
                 sub.pump(feed.window(), &mut conn, &mut down, usize::MAX).map_err(harness)?;
                 oracle(down.len() <= INITIAL_CREDIT as usize + 4096, || {
-                    format!("the run has {} bytes in flight, past the credit", down.len())
+                    format_in!(TestHeap, "the run has {} bytes in flight, past the credit", down.len())
                 })?;
             }
             2 => {
@@ -80,10 +78,10 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 let Some((frame, used)) = frame::read(&down).map_err(harness)? else { continue };
                 match frame {
                     Frame::Data { seq, bytes, .. } => {
-                        follow.data(seq).map_err(|error| Broke::Oracle(format!("duplicate or skip: {error}")))?;
+                        follow.data(seq).map_err(|error| Broke::oracle(format_in!(TestHeap, "duplicate or skip: {error}")))?;
                         let item = Item::read(bytes).map_err(harness)?;
                         oracle(pushed.get(&seq.0) == Some(&item), || {
-                            format!("item {} reached the reader as {item:?}", seq.0)
+                            format_in!(TestHeap, "item {} reached the reader as {item:?}", seq.0)
                         })?;
                         grant.received(frame::EVENTS, used).map_err(harness)?;
                         if let Some(bytes) = grant.consumed(used) {
@@ -91,12 +89,12 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                         }
                     }
                     Frame::Gap { from, to, .. } => {
-                        follow.gap(from, to).map_err(|error| Broke::Oracle(format!("duplicate or skip: {error}")))?;
+                        follow.gap(from, to).map_err(|error| Broke::oracle(format_in!(TestHeap, "duplicate or skip: {error}")))?;
                         oracle(to < feed.window().first(), || {
-                            format!("a gap to {} while the window still holds from {}", to.0, feed.window().first().0)
+                            format_in!(TestHeap, "a gap to {} while the window still holds from {}", to.0, feed.window().first().0)
                         })?;
                     }
-                    other => return Err(harness(format!("the run sent {other:?}"))),
+                    other => return Err(harness(format_in!(TestHeap, "the run sent {other:?}"))),
                 }
                 down.drain(..used);
             }
@@ -116,21 +114,19 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     }
     let newest = feed.window().newest();
     oracle(follow.last() == newest, || {
-        format!("with the link up the reader stopped at {} of {}", follow.last().0, newest.0)
+        format_in!(TestHeap, "with the link up the reader stopped at {} of {}", follow.last().0, newest.0)
     })
 }
 
 /// The invariant: a resumed event feed delivers every pushed item in order at most once without repeating items across reconnects, announcing a gap whenever items were evicted.
 #[test]
 fn a_resumed_feed_delivers_each_item_once_or_a_gap() {
-    let lap = Lap::new("resume: each item once or a gap");
-    check(Config::cases(2000), |tape| lap.case(run(tape, Plant::None)));
+    check(Config::cases(2000), |tape| run(tape, Plant::None));
 }
 
 #[test]
 fn the_oracle_catches_a_resume_that_repeats_an_item() {
-    let lap = Lap::new("resume: control, a repeated item");
-    control(Config::cases(3000), Plant::None, Plant::ResumeInclusive, "duplicate", |tape, plant| lap.case(run(tape, plant)));
+    control(Config::cases(3000), Plant::None, Plant::ResumeInclusive, "duplicate", |tape, plant| run(tape, plant));
 }
 
 #[test]

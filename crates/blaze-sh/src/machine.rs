@@ -340,8 +340,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
 
     fn eval_block_top_level(&mut self, block: &Block<'a>) -> Result<Value<'a>, Control<'a>> {
         let mut last = Value::Nothing;
-        for stmt in block.stmts.iter() {
-            last = self.eval_stmt(stmt, true, None)?;
+        // Only the line's last statement is in the foreground: an earlier one (`make` in
+        // `make; ./a.out`) runs captured, so one line hands at most one program a terminal.
+        let n = block.stmts.len();
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            last = self.eval_stmt(stmt, i + 1 == n, None)?;
         }
         Ok(last)
     }

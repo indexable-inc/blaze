@@ -21,8 +21,8 @@
 //!   root (`Root::places`, engine_check.rs `PLACE_SKIPPED`), so the walk does not open it.
 
 use blaze_drive::{Cell, Key, Name, Tool};
-use blaze_engine::last::LastAnswer;
-use blaze_engine::pages::Kept;
+use blaze_engine::last::{LastAnswer, LastError};
+use blaze_engine::pages::{Kept, PagesError};
 use blaze_engine::CellId;
 use blaze_ids::ContentId;
 use bstd::cx::Cx;
@@ -32,13 +32,11 @@ use crate::engine_body_facts::Class;
 use crate::run_ids::{Answer, BodyFacts, BodyReads, BodyScratch, Checked, Missing, Proof, ProofFold, RunIdsError, Seen, Today, Unread, cell_fact, open_record};
 use crate::store::Store;
 
-const REFUSED: &str = "a page of the stored answer is refused";
-
 /// Where the record of a row is: the key the driver put it under.
 pub(crate) trait Records: Sync {
     /// `name`'s record key; `Ok(None)`: the row has none (or there is no row). `Err`: the stored
-    /// answer refused the page that holds it.
-    fn record(&self, name: Name) -> Result<Option<Key>, &'static str>;
+    /// answer refused the page that holds it, by the page's own error (pages.rs `PagesError`).
+    fn record(&self, name: Name) -> Result<Option<Key>, PagesError>;
 
     /// Whether the file `file`'s place carries engine_check.rs `PLACE_SKIPPED`: reached only from
     /// a target its features skip, outlined, with no body task (run_ids.rs `Answer::skipped`).
@@ -53,11 +51,9 @@ fn place_skipped(place: Option<&blaze_engine::pages::FilePlace>) -> bool {
 /// The answer read in place: a row's record is in the records section of its own page (the page
 /// `page_of` names), never found through a producer header shard (pages/headers.rs, D187).
 impl Records for Stored<'_> {
-    fn record(&self, name: Name) -> Result<Option<Key>, &'static str> {
-        match crate::engine_ready_edit::page(self, name) {
-            Ok(page) => Ok(page.and_then(|page| page.record(name))),
-            Err(_) => Err(REFUSED),
-        }
+    /// The page `engine_ready_edit.rs` `page` reads (an unsaid ask), its refusal returned as is.
+    fn record(&self, name: Name) -> Result<Option<Key>, PagesError> {
+        Ok(self.named_page(name, blaze_engine::Ask::Unsaid)?.and_then(|page| page.record(name)))
     }
 
     /// The root's place of the file (the root holds every planned file's place, D187).
@@ -68,7 +64,7 @@ impl Records for Stored<'_> {
 
 /// The answer read whole: its `records` column.
 impl Records for Kept<'_> {
-    fn record(&self, name: Name) -> Result<Option<Key>, &'static str> {
+    fn record(&self, name: Name) -> Result<Option<Key>, PagesError> {
         Ok(self.records.get(&name).copied())
     }
 
@@ -98,7 +94,7 @@ impl<'q, 'a, 's, 'm> EngineAnswer<'q, 'a, 's, 'm> {
     /// that asked, naming `name` (rule 3: a refused page is never read as an absent row).
     fn refused(&self, name: Name) -> Result<(), RunIdsError<'static>> {
         match LastAnswer::refusal(self.answer) {
-            Some(_) => Err(RunIdsError::EngineAnswer { name, what: REFUSED }),
+            Some(why) => Err(RunIdsError::EngineAnswer { name, why }),
             None => Ok(()),
         }
     }
@@ -121,7 +117,7 @@ impl Today for EngineAnswer<'_, '_, '_, '_> {
 
 impl Answer for EngineAnswer<'_, '_, '_, '_> {
     fn open(&mut self, cx: &Cx, name: Name, seen: &mut dyn FnMut(Seen<'_>) -> Result<(), RunIdsError<'static>>) -> Result<bool, RunIdsError<'static>> {
-        let record = self.records.record(name).map_err(|what| RunIdsError::EngineAnswer { name, what })?;
+        let record = self.records.record(name).map_err(|why| RunIdsError::EngineAnswer { name, why: LastError::Pages(why) })?;
         let Some(at) = record else {
             // No record: no row, or a row that keeps none; a refused page is told, not skipped.
             self.refused(name)?;
@@ -149,12 +145,12 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
                 self.refused(check)?;
                 return Ok(None);
             }
-            Err(_) => return Err(RunIdsError::EngineAnswer { name: check, what: REFUSED }),
+            Err(why) => return Err(RunIdsError::EngineAnswer { name: check, why }),
         };
         // What `WorkspaceBody` holds besides the item: the row's source is the body's entry text
         // and its file the `FileItems` that lists it.
         let held = BodyFacts { key: row.key.0, checked: Checked::Absent(Missing::NoRecord), text: row.source, file: row.file };
-        let record = self.records.record(check).map_err(|what| RunIdsError::EngineAnswer { name: check, what })?;
+        let record = self.records.record(check).map_err(|why| RunIdsError::EngineAnswer { name: check, why: LastError::Pages(why) })?;
         // A row with no facts record: never `Clean`.
         let Some(at) = record else { return Ok(Some(held)) };
         let bytes = self.store.get(cx, at).map_err(|why| RunIdsError::AnswerStore { name: check, why })?;
@@ -189,7 +185,7 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
                 self.refused(scope)?;
                 return Ok(None);
             }
-            Err(_) => return Err(RunIdsError::EngineAnswer { name: scope, what: REFUSED }),
+            Err(why) => return Err(RunIdsError::EngineAnswer { name: scope, why }),
         };
         let seen = match self.answer.observations(scope) {
             Ok(Some(seen)) => seen,
@@ -197,7 +193,7 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
                 self.refused(scope)?;
                 return Ok(None);
             }
-            Err(_) => return Err(RunIdsError::EngineAnswer { name: scope, what: REFUSED }),
+            Err(why) => return Err(RunIdsError::EngineAnswer { name: scope, why }),
         };
         let mut rows: blaze_own::Vec<(Name, Cell, ContentId), _> = blaze_own::Vec::with_capacity_in(seen.len(), alloc);
         for (id, saw) in seen {

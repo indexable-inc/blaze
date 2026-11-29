@@ -1,6 +1,6 @@
 //! Follows `compiler/rustc_span/src/edition.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::cell::Cell;
+use core::cell::Cell;
 
 #[derive(Clone, Copy, Hash, PartialEq, PartialOrd, Debug, Eq, Ord)]
 pub enum Edition {

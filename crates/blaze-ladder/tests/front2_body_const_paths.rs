@@ -101,7 +101,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let mut front = Front2::new(&names, &frame, &files, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, Alloc::global());
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let mut got = Vec::new();
     for &n in fns {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, Alloc::global()).unwrap_or_else(|e| panic!("`{n}`: {e}"));
@@ -287,7 +287,7 @@ fn check_members(text: &str, ty: &str, fns: &[&str]) -> Vec<(String, String)> {
     let mut front = Front2::new(&names, &frame, &files, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, Alloc::global());
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     // The impl whose header names `ty` (as tests/front2_self_ty.rs finds an impl's members).
     let mut imp = None;
     for (k, _, _) in names.items(0) {
@@ -522,7 +522,7 @@ fn use_role() -> [u8; 32] {
     let mut front = Front2::new(&names, &frame, &files, alloc).unwrap();
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["ROLE"] }, alloc).unwrap();
     let k = found.whole(1).unwrap().key;
     store.ensure(&names, &mut front.keys, Want::Fn(k)).unwrap();
@@ -626,7 +626,7 @@ fn check_self_form() -> u32 {
     let mut front = Front2::new(&names, &frame, &files, alloc).unwrap();
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["TABLES"] }, alloc).unwrap();
     let k = found.whole(1).unwrap().key;
     store.ensure(&names, &mut front.keys, Want::Fn(k)).unwrap();

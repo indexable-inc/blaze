@@ -3,7 +3,7 @@
 //! generation), so a probe touches one cache line.
 //!
 //! [`Memo`] is exact (linear probing, at most half full): for maps whose answers must not be
-//! lost (canonical variables, the canonical key's back-references, fresh bound variables).
+//! lost (relate's seen pairs, fresh bound variables).
 //! [`Cache`] is a fixed direct-mapped table that may lose entries: a fold's memo, where a
 //! lost entry is only work done again.
 

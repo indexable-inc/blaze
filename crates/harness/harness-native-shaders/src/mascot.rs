@@ -71,7 +71,7 @@ pub fn m_linear_to_srgb(v: f32) -> f32 {
     if v < 0.0 { -s } else { s }
 }
 
-#[derive(Copy, Clone, Debug, gpu::Varyings)]
+#[derive(Copy, Clone, gpu::Varyings)]
 pub struct MeshV {
     pub pos: Position,
     pub normal: Flat<Vec3>,
@@ -128,7 +128,7 @@ pub fn mascot_fs(v: MeshV, mf: &MascotFrame) -> Vec4 {
 pub use crate::harness::Frame;
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, gpu::Pod)]
+#[derive(Copy, Clone, gpu::Pod)]
 pub struct MascotQuad {
     /// x, y, w, h (points, y down).
     pub rect: Vec4,
@@ -140,7 +140,7 @@ pub struct MascotQuad {
 
 use crate::harness::CORNERS;
 
-#[derive(Copy, Clone, Debug, gpu::Varyings)]
+#[derive(Copy, Clone, gpu::Varyings)]
 pub struct QuadV {
     pub pos: Position,
     pub uv: Vec2,

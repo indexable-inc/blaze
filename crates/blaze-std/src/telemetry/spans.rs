@@ -10,9 +10,10 @@
 
 use core::{alloc::Allocator, cmp::Ordering};
 
+use blaze_hash::fnv::{FNV64_OFFSET, Fnv1a64};
 use blaze_own::Vec;
 
-use super::{Brief, FNV_START, TelemetryError, fnv};
+use super::{Brief, TelemetryError};
 
 /// The most names a path keeps.
 pub const SPAN_DEPTH: usize = 4;
@@ -32,7 +33,7 @@ pub struct SpanPath {
 
 impl SpanPath {
     /// The run's root: no name.
-    pub const ROOT: SpanPath = SpanPath { names: [""; SPAN_DEPTH], depth: 0, deeper: false, hash: FNV_START };
+    pub const ROOT: SpanPath = SpanPath { names: [""; SPAN_DEPTH], depth: 0, deeper: false, hash: FNV64_OFFSET };
 
     /// The path of a span `name` opened under `self`.
     #[inline]
@@ -41,10 +42,10 @@ impl SpanPath {
         if usize::from(self.depth) < SPAN_DEPTH {
             path.names[usize::from(self.depth)] = name;
             path.depth += 1;
-            path.hash = fnv(fnv(self.hash, name.as_bytes()), &[0xff]);
+            path.hash = Fnv1a64::from_state(self.hash).str(name).byte(0xff).get();
         } else if !self.deeper {
             path.deeper = true;
-            path.hash = fnv(self.hash, &[0xfe]);
+            path.hash = Fnv1a64::from_state(self.hash).byte(0xfe).get();
         }
         path
     }

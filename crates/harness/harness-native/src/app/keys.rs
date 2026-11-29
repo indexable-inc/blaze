@@ -6,7 +6,7 @@ use super::archive::SearchEdit;
 use super::*;
 use crate::keys::{self, Chord, Keymap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 pub(super) const KEYS: &str = include_str!("../../scene/20-keys.flecs");
@@ -148,9 +148,10 @@ pub(super) struct KeyFile {
 }
 
 impl KeyFile {
-    /// `$HARNESS_HOME/keys.flecs`, checked once a second on a thread of its own, which wakes the app when it changes.
-    pub fn watch(wake: Wake) -> Self {
-        let path = crate::link::home().join("keys.flecs");
+    /// `keys.flecs` under the daemon's home `harness_home` (`Config::harness_home`), checked once a second on a thread
+    /// of its own, which wakes the app when it changes.
+    pub fn watch(harness_home: &str, wake: Wake) -> Self {
+        let path = PathBuf::from(harness_home).join("keys.flecs");
         let changed = Arc::new(AtomicBool::new(false));
         let (p, flag) = (path.clone(), changed.clone());
         let stamp = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();

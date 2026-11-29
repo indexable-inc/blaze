@@ -4,7 +4,7 @@
 //! same graph as the count (one concept, one home): the members are [`members_of`]'s.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use core::fmt;
 
 use super::{DEP_TABLES, DepsError, Fixture, Place, ROOT, Tree, expect, get_bool, get_str, get_strs, get_table, line_of, manifest_path, members_of, read_toml, toml};
 
@@ -17,7 +17,8 @@ pub(super) const MANIFESTS_DOC: &str = r#"
                                 `path`, `version`, `git`, `branch`, `rev`, `tag`, `registry` or
                                 `package` is refused naming the manifest, the table, the entry
                                 and the line to write. The root: every directory with a
-                                Cargo.toml under crates/ and tools/astlog/, and scripts/, is a
+                                Cargo.toml under crates/, crates/harness/ and tools/astlog/, and
+                                scripts/ and the site's four wasm and renderer crates, is a
                                 member (less `NOT_MEMBERS`, which must stay out), and has
                                 exactly one `[workspace.dependencies]` entry `name = { path =
                                 "<dir>" }` whose name is its package's; an entry whose path has
@@ -31,15 +32,14 @@ pub(super) const MANIFESTS_DOC: &str = r#"
 "#;
 
 /// Directories with a Cargo.toml that are not members, and must stay out, each with why.
-const NOT_MEMBERS: [(&str, &str); 3] = [
+const NOT_MEMBERS: [(&str, &str); 1] = [
     ("crates/blaze-hvbox", "a Hypervisor.framework sandbox kept out of git and out of the workspace until its owner says (it panicked the Mac's kernel, 2026-11-16)"),
-    ("crates/blaze-shell", "its own workspace with its own lock: a macOS Metal/AppKit GUI app blaze does not build on Linux"),
-    ("crates/harness", "its own workspace with its own lock: a macOS app and daemon blaze does not build (crates/harness/README.md)"),
 ];
 
 /// The directories whose every child with a Cargo.toml is a member, and the single members.
-const MEMBER_PARENTS: [&str; 2] = ["crates", "tools/astlog"];
-const MEMBER_DIRS: [&str; 1] = ["scripts"];
+/// One workspace (D223): the harness's crates and the site's are members like any other.
+const MEMBER_PARENTS: [&str; 3] = ["crates", "crates/harness", "tools/astlog"];
+const MEMBER_DIRS: [&str; 5] = ["scripts", "site/renderer/core", "site/renderer/wasm", "site/renderer/snapshot", "site/explore/wasm"];
 
 /// The keys an entry may hold beside `workspace = true`.
 const ALLOWED: [&str; 4] = ["workspace", "features", "optional", "default-features"];
@@ -361,7 +361,7 @@ pub(super) fn report(shape: &Shape) -> String {
 pub(super) fn selftest() {
     let fixture = |files: &[(&str, &str)]| Fixture { files: files.iter().map(|(path, text)| ((*path).to_owned(), (*text).to_owned())).collect() };
     let read = |files: &[(&str, &str)]| shape(&fixture(files)).unwrap_or_else(|e| blaze_script::fail("thirdparty selftest", &format!("the fixture reads: {e}")));
-    let root = "[workspace]\nmembers = [\"crates/*\", \"scripts\"]\nexclude = [\"crates/blaze-hvbox\", \"crates/harness\"]\n\n[workspace.package]\nedition = \"2024\"\n\n[workspace.dependencies]\na = { path = \"crates/a\" }\nb = { path = \"crates/b\" }\nscripts = { path = \"scripts\" }\nserde = \"1\"\n";
+    let root = "[workspace]\nmembers = [\"crates/*\", \"scripts\"]\nexclude = [\"crates/blaze-hvbox\"]\n\n[workspace.package]\nedition = \"2024\"\n\n[workspace.dependencies]\na = { path = \"crates/a\" }\nb = { path = \"crates/b\" }\nscripts = { path = \"scripts\" }\nserde = \"1\"\n";
     let a = "[package]\nname = \"a\"\nedition.workspace = true\n\n[lints]\nworkspace = true\n\n[dependencies]\nb.workspace = true\nserde = { workspace = true, features = [\"derive\"], optional = true }\n\n[dependencies.x]\nworkspace = true\n\n[target.'cfg(unix)'.dev-dependencies]\nb = { workspace = true, default-features = false }\n";
     let b = "[package]\nname = \"b\"\nedition = \"2021\"\n";
     let scripts = "[package]\nname = \"scripts\"\n[lints]\nworkspace = true\n";
@@ -409,7 +409,7 @@ pub(super) fn selftest() {
     expect(wrong.problems.iter().any(|it| matches!(it, ManifestProblem::WrongName { key, .. } if key == "bee")), "an entry not named as its package is refused");
     let two = with("Cargo.toml", &root.replace("serde = \"1\"\n", "serde = \"1\"\nb2 = { package = \"b\", path = \"crates/b\" }\n"));
     expect(two.problems.iter().any(|it| matches!(it, ManifestProblem::TwoEntries { package, .. } if package == "b")), "two entries for one package are refused");
-    let hv_in = with("Cargo.toml", &root.replace("exclude = [\"crates/blaze-hvbox\", \"crates/harness\"]", "exclude = []"));
+    let hv_in = with("Cargo.toml", &root.replace("exclude = [\"crates/blaze-hvbox\"]", "exclude = []"));
     expect(hv_in.problems.iter().any(|it| matches!(it, ManifestProblem::MustStayOut { dir, .. } if dir == "crates/blaze-hvbox")), "hvbox in the workspace is refused");
     let not_member = with("Cargo.toml", &root.replace("\"crates/*\", ", "\"crates/a\", \"crates/b\", "));
     expect(!not_member.problems.iter().any(|it| matches!(it, ManifestProblem::NotAMember { .. })), "members by name cover their directories");

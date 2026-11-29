@@ -280,3 +280,38 @@ pub fn raise(signal: u32) -> Result<(), Errno> {
     super::rt_sigprocmask(super::MaskHow::Set, before)?;
     sent
 }
+
+/// `SIGABRT` (include/uapi/asm-generic/signal.h): 6 on aarch64 and x86-64.
+const SIGABRT: u32 = 6;
+
+/// `abort`: the process ends at once with `SIGABRT`, as a no-C-library `abort` does (musl's
+/// shape): no unwinding, no exit handler, no flush. The steps, each a raw system call:
+///
+/// 1. `SIGABRT` unblocked in the calling thread (`rt_sigprocmask`), so a mask cannot hold it;
+/// 2. `SIGABRT` sent to the calling thread (`tgkill`): a handler, if one is installed, runs
+///    (it may end the process itself, or return);
+/// 3. if the process is still alive, `SIGABRT`'s action reset to the default (`rt_sigaction`,
+///    `SIG_DFL`), unblocked again (a handler may have blocked it) and sent again: the default
+///    action ends the process with a core-dump status;
+/// 4. if even that returned (a filter refused the calls), `exit_group(127)`, the status C
+///    libraries end with when `abort`'s signal could not end the process.
+///
+/// Cost: three to six system calls, then the process is gone. Nothing is returned, so a step's
+/// error has nowhere to go: each failed step is followed by the next, stronger one, and the
+/// last cannot fail. Async-signal-safe; safe between `fork` and `exec`.
+/// replaces libc::abort (Linux)
+/// replaces std::process::abort (blaze_sys::posix::signal::abort on both systems)
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn abort() -> ! {
+    let abrt = SigSet::EMPTY.with(SIGABRT);
+    let me = |signal| tgkill(super::getpid(), super::sample::gettid(), signal);
+    // Each step's error is dropped on purpose: `abort` cannot return one, and the next step is
+    // the stronger form (the doc's list); `exit_group` below ends the process whatever failed.
+    _ = super::rt_sigprocmask(super::MaskHow::Unblock, abrt);
+    _ = me(SIGABRT);
+    _ = super::rt_sigaction(SIGABRT, super::Disposition::Default);
+    _ = super::rt_sigprocmask(super::MaskHow::Unblock, abrt);
+    _ = me(SIGABRT);
+    super::exit_group(127)
+}

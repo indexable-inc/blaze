@@ -1,7 +1,7 @@
 //! The hand-written accessors of the typed views, `ast/node_ext.rs` on views: shallow questions
 //! about a node's own syntax. Text is lent from the tree (`&'t str`); nothing here allocates.
 
-use std::iter::{self, successors};
+use core::iter::{self, successors};
 
 use crate::{
     NodeOrToken, SyntaxKind, T, TextSize, WalkEvent,
@@ -691,11 +691,11 @@ pub enum NameOrNameRef<'t> {
     NameRef(ast::NameRef<'t>),
 }
 
-impl std::fmt::Display for NameOrNameRef<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NameOrNameRef<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            NameOrNameRef::Name(it) => std::fmt::Display::fmt(it, f),
-            NameOrNameRef::NameRef(it) => std::fmt::Display::fmt(it, f),
+            NameOrNameRef::Name(it) => core::fmt::Display::fmt(it, f),
+            NameOrNameRef::NameRef(it) => core::fmt::Display::fmt(it, f),
         }
     }
 }
@@ -1127,7 +1127,7 @@ impl<'t> ast::ArgList<'t> {
         let mut after_arg = false;
         self.syntax.children_with_tokens().filter_map(move |it| {
             if into_comma(it).is_some() {
-                if std::mem::take(&mut after_arg) { None } else { Some(None) }
+                if core::mem::take(&mut after_arg) { None } else { Some(None) }
             } else {
                 Some(ast::Expr::cast(it.into_node()?).inspect(|_| after_arg = true))
             }

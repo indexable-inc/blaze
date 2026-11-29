@@ -97,7 +97,7 @@ pub fn layout_inline_markdown(
             if ch.is_whitespace() {
                 if !cur.is_empty() {
                     out.push(Atom::Word {
-                        text: std::mem::take(&mut cur),
+                        text: core::mem::take(&mut cur),
                         color,
                         bold,
                         italic,

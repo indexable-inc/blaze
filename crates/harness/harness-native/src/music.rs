@@ -16,7 +16,7 @@
 //! changes together. With no mood the band fades out, rings out and rests.
 //!
 //! No IO and no clock but the samples asked for: [`Band::render`] is the whole of it, so a test plays it offline.
-use std::f32::consts::TAU;
+use core::f32::consts::TAU;
 use std::sync::Arc;
 
 /// Samples a second the band is rendered at.

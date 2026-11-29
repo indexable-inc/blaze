@@ -1383,9 +1383,12 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         let mut scratch = blaze_solve::fold::Scratch::new_in(self.alloc);
         for i in 0..l.len {
             let t = self.terms.list_get(l, i);
-            if let Ok(t) = blaze_solve::fold::resolve(&mut self.terms, &mut scratch, t)
-                && self.terms.flags(t).has(blaze_solve::term::Flags::HAS_PARAM)
-            {
+            let has = match blaze_solve::fold::resolve(&mut self.terms, &mut scratch, t) {
+                Ok(t) => self.terms.flags(t).has(blaze_solve::term::Flags::HAS_PARAM),
+                // Fails the body by name (lib.rs `take_malformed`); `false` is the stand-in.
+                Err(e) => self.unreadable(args.0, crate::error::Unreadable::Resolve(e), false),
+            };
+            if has {
                 return true;
             }
         }
@@ -2190,13 +2193,19 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     fn list_has_infer(&mut self, args: TyList) -> bool {
         let l = self.slist(args);
         let mut scratch = blaze_solve::fold::Scratch::new_in(self.alloc);
-        (0..l.len).any(|i| {
+        for i in 0..l.len {
             let t = self.terms.list_get(l, i);
-            match blaze_solve::fold::resolve(&mut self.terms, &mut scratch, t) {
+            let has = match blaze_solve::fold::resolve(&mut self.terms, &mut scratch, t) {
                 Ok(t) => self.terms.flags(t).has(blaze_solve::term::Flags::HAS_INFER),
-                Err(_) => true,
+                // The failure fails the body by name (lib.rs `take_malformed`); `true` is only
+                // the stand-in the read gives until then.
+                Err(e) => self.unreadable(args.0, crate::error::Unreadable::Resolve(e), true),
+            };
+            if has {
+                return true;
             }
-        })
+        }
+        false
     }
 
     fn var_mark(&self) -> crate::ty::VarMark {
@@ -2378,6 +2387,14 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         for i in 0..self.obs.len() {
             if self.state[i] == State::Pending {
                 out.push(self.obs[i].goal);
+            }
+        }
+    }
+
+    fn pending_obligations(&self, out: &mut blaze_own::Vec<Obligation, blaze_own::Alloc<'_>>) {
+        for (ob, &st) in self.obs.iter().zip(self.state.iter()) {
+            if st == State::Pending {
+                out.push(*ob);
             }
         }
     }

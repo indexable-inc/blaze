@@ -12,7 +12,8 @@
 //! optional place is [`NONE`] for none.
 
 use core::{fmt, ops::Range};
-use alloc::{alloc::Allocator, alloc::Global, vec::Vec};
+use alloc::{alloc::Global, vec::Vec};
+use core::alloc::Allocator;
 
 use blaze_format::SpanRef;
 use blaze_ids::ContentId;

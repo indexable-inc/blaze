@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use blaze_lir::Verified;
+use blaze_lir::{Verified, VerifyError, simplify::SimplifyError};
 use blaze_own::Alloc;
 
 use crate::{Machine, Names, Outside, TableError, record::Emitted, record::FormError};
@@ -68,6 +68,12 @@ pub enum TierError {
     /// The tier's record broke a rule of the record form (the Reference tier: its `bzcode01`
     /// record did not seal or read back in `record::from_v1`).
     Record { tier: TierName, error: FormError },
+    /// The tier's mid-end pass `pass` (its blaze-lir function name) failed on the function: a
+    /// bug of the pass or a form it does not take. Never skipped.
+    Pass { tier: TierName, pass: &'static str, error: SimplifyError },
+    /// The tier's mid-end pass `pass` made a function that is not LIR, breaking `why`: a
+    /// miscompile of the pass, never replaced by the function before it.
+    PassBrokeVerify { tier: TierName, pass: &'static str, why: VerifyError },
 }
 
 impl fmt::Display for TierError {
@@ -86,6 +92,10 @@ impl fmt::Display for TierError {
             TierError::Table { tier, error } => write!(f, "the {} tier's table: {error}", tier.as_str()),
             TierError::TooLarge { tier, what } => write!(f, "the {} tier: {what} is too large", tier.as_str()),
             TierError::Record { tier, error } => write!(f, "the {} tier's record: {error}", tier.as_str()),
+            TierError::Pass { tier, pass, error } => write!(f, "the {} tier's pass `{pass}` failed: {error}", tier.as_str()),
+            TierError::PassBrokeVerify { tier, pass, why } => {
+                write!(f, "the {} tier's pass `{pass}` made a function that is not LIR (a miscompile): {why}", tier.as_str())
+            }
         }
     }
 }

@@ -381,7 +381,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 AsmKind::Const => self.asms.push(AsmCheck::Const { expr: o.expr, ty: t }),
                 AsmKind::Sym => {
                     let at = At::Expr(o.expr);
-                    let def = self.defs.iter().rev().find(|(a, _)| *a == at).map(|(_, d)| *d);
+                    let def = self.expr_def(o.expr);
                     let named = matches!(self.body.expr(o.expr)?, Expr::Path(_));
                     if !(named && matches!(def, Some(Def::Fn(_) | Def::Static(..)))) && !self.is_err(t) {
                         self.diag(DiagCode::AsmOperandType, at, About::found_named(t, Name::of("sym")));

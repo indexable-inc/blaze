@@ -45,7 +45,7 @@ use blaze_lir::{Block, Flags, Scalar, Ty, Value};
 use blaze_typeck::{AsmArch, AsmKind, AsmPiece as TcPiece, AsmReg, BodyView, Def, Expr, ExprId, List, PNode, UnOp};
 
 use super::{PTR_BITS, Repr, Task, V, Walk, layout_err, malformed, prim_ty, unsupported};
-use crate::data::DataRecord;
+use crate::data::DataRead;
 use crate::layout::LayoutCx;
 use crate::{BuildError, Instance};
 
@@ -97,10 +97,10 @@ impl ConstText {
 /// The bits of a scalar constant's record at `width` bits: its root's bytes, little-endian
 /// (as walk.rs `const_record_value_as` reads a scalar record); a record whose root holds an
 /// address is refused, as no address is known when the template is written.
-fn record_bits<B: Allocator>(e: ExprId, record: &DataRecord<B>, width: u32) -> Result<u128, BuildError> {
+fn record_bits(e: ExprId, record: &dyn DataRead, width: u32) -> Result<u128, BuildError> {
     let bad = |why| BuildError::Malformed { what: why };
     record.check().map_err(|_| bad("a const's record that breaks the data form"))?;
-    let root = record.allocs.first().ok_or(bad("a const's record with no allocation"))?;
+    let root = record.alloc(0).ok_or(bad("a const's record with no allocation"))?;
     if !root.relocs.is_empty() {
         return Err(unsupported(e, "a `const` operand of `asm!` whose value holds an address"));
     }
@@ -535,13 +535,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 adts.int_lit(owner, operand).ok_or(BuildError::NoLiteralValue { expr: operand })?.wrapping_neg()
             }
             Expr::ConstBlock { .. } => {
-                let record = adts.const_block_value(owner, x, self.args).ok_or(BuildError::NoConstBlockValue { expr: x, owner })?;
+                let record = adts.const_block_record(owner, x, self.args).ok_or(BuildError::NoConstBlockValue { expr: x, owner })?;
                 record_bits(e, record, width)?
             }
             Expr::Path(_) => match self.expr_def(x) {
                 Some(Def::Const(item)) => {
                     let args = self.const_path_args(x)?;
-                    let record = adts.const_value(item, &args[..]).ok_or(BuildError::NoConstValue { expr: x, item })?;
+                    let record = adts.const_record(item, &args[..]).ok_or(BuildError::NoConstValue { expr: x, item })?;
                     record_bits(e, record, width)?
                 }
                 Some(Def::TyParam(index)) => {

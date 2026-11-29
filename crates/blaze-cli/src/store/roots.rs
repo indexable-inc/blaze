@@ -152,13 +152,9 @@ impl RootName {
     }
 
     fn of(word: &[u8; 5], id: &[u8; 32]) -> RootName {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut name = [0u8; ROOT_NAME_LEN];
         name[..5].copy_from_slice(word);
-        for (i, byte) in id.iter().enumerate() {
-            name[5 + 2 * i] = HEX[usize::from(byte >> 4)];
-            name[5 + 2 * i + 1] = HEX[usize::from(byte & 15)];
-        }
+        name[5..].copy_from_slice(&blaze_hex::encode_array::<32, 64>(id));
         RootName(name)
     }
 
@@ -230,6 +226,8 @@ pub(crate) fn keep_program<D: Driver>(lent: &Lent<D, StoreAlloc>, today: &start_
 /// root alive without replacing it).
 pub(crate) fn renew_program<D: Driver>(lent: &Lent<D, StoreAlloc>, name: &start_list::ListName) {
     let root = RootName::program(name);
+    // Harmless: `Renewed` is no failure; `Missing` (no `blaze run` rooted it yet, or it expired)
+    // has nothing to renew, and the next run roots it anew.
     let _ = lent.renew_root(root.as_str(), ROOT_LIFE_NS);
 }
 

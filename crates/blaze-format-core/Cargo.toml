@@ -24,8 +24,6 @@ doctest = false
 alloc = []
 
 [dependencies]
-# By path, not `.workspace`: the workspace entry turns on blaze-ids' adapter feature (serde),
-# which a member's entry cannot turn off.
 blaze-ids.workspace = true
 blaze-own.workspace = true
 

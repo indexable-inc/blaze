@@ -16,7 +16,7 @@ use icu_properties::{CodePointMapData, CodePointSetData, PropertyNamesShort};
 use icu_segmenter::options::LineBreakOptions;
 use icu_segmenter::{GraphemeClusterSegmenter, LineSegmenter};
 use read_fonts::model::{Font, Variation};
-use std::cell::{OnceCell, RefCell};
+use core::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use unicode_bidi::{BidiClass, Level};
@@ -530,7 +530,7 @@ impl Typesetter {
         &self,
         a: usize,
         b: usize,
-        keep: std::ops::Range<usize>,
+        keep: core::ops::Range<usize>,
         ctx: (usize, usize),
         rtl: bool,
         out: &mut Vec<Shaped>,
@@ -875,7 +875,7 @@ struct Units<T> {
 
 impl<T> Units<T> {
     fn new(from: usize, to: usize) -> Self {
-        Self { from, at: std::iter::repeat_with(|| None).take(to + 1 - from).collect() }
+        Self { from, at: core::iter::repeat_with(|| None).take(to + 1 - from).collect() }
     }
 
     fn get(&self, u: &usize) -> Option<&T> {
@@ -909,7 +909,7 @@ impl<T> Units<T> {
     }
 }
 
-impl<T> std::ops::Index<&usize> for Units<T> {
+impl<T> core::ops::Index<&usize> for Units<T> {
     type Output = T;
 
     fn index(&self, u: &usize) -> &T {

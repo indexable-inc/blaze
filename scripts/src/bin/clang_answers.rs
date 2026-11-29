@@ -28,7 +28,11 @@ The JSON is inline, a file's path, or `-` for stdin.
 
 use std::{path::Path, time::Duration};
 
-use blaze_script::{Map, Value, fail, os_error, run_within};
+use blaze_script::{
+    Map, Put, Value, expect, fail,
+    input::{self, Fields, Input, InputError},
+    json, os_error, run_within,
+};
 
 const SCRIPT: &str = "clang_answers";
 /// The one form of the table this script reads and writes.
@@ -36,7 +40,9 @@ const FORM: u64 = 1;
 /// The shelf's compiler (pins/clang.json, blaze-build-script `toolchain::SHELF_MEMBERS`).
 const CLANG: &str = "bin/clang-23";
 
-/// The input, every field required.
+/// The input (`blaze_script::input`: an unknown field is refused naming it), every field
+/// required but `sdk`.
+#[derive(Debug, PartialEq)]
 struct Given {
     shelf: String,
     sdk: Option<String>,
@@ -45,80 +51,54 @@ struct Given {
     deadline: Duration,
 }
 
-fn typed(text: &str) -> Given {
-    let text = if text == "-" {
-        let mut all = String::new();
-        if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut all) {
-            fail(SCRIPT, &format!("reading stdin: {e}"));
-        }
-        all
-    } else if !text.trim_start().starts_with('{') {
-        std::fs::read_to_string(text).unwrap_or_else(|e| fail(SCRIPT, &os_error(&e, text)))
-    } else {
-        text.to_owned()
-    };
-    let value: Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("the input is not JSON: {e}")));
-    let Value::Object(value) = value else { fail(SCRIPT, "the input is a JSON object") };
-    let known = ["deadline_secs", "sdk", "shelf", "table", "work"];
-    let mut unknown: Vec<&str> = value.keys().map(String::as_str).filter(|it| !known.contains(it)).collect();
-    unknown.sort_unstable();
-    if !unknown.is_empty() {
-        fail(SCRIPT, &format!("no field {} (fields: {})", unknown.join(", "), known.join(", ")));
-    }
-    let text_of = |name: &str| -> String {
-        match value.get(name) {
-            Some(Value::String(it)) if !it.is_empty() => it.clone(),
-            Some(_) => fail(SCRIPT, &format!("field {name} is a non-empty string")),
-            None => fail(SCRIPT, &format!("field {name} is missing")),
-        }
-    };
-    let deadline = match value.get("deadline_secs").map(Value::as_u64) {
-        Some(Some(secs)) if (1..=3600).contains(&secs) => Duration::from_secs(secs),
-        Some(_) => fail(SCRIPT, "field deadline_secs is a whole number of seconds from 1 to 3600"),
-        None => fail(SCRIPT, "field deadline_secs is missing"),
-    };
-    let shelf = text_of("shelf");
-    if !Path::new(&shelf).is_absolute() {
-        fail(SCRIPT, &format!("field shelf is an absolute path, not {shelf}"));
-    }
-    let sdk = match value.get("sdk") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(it)) if it.is_empty() => None,
-        Some(Value::String(it)) => {
-            if !Path::new(it).is_absolute() {
-                fail(SCRIPT, &format!("field sdk is an absolute path, not {it}"));
+impl Input for Given {
+    const FIELDS: &'static [&'static str] = &["shelf", "sdk", "table", "work", "deadline_secs"];
+
+    fn parse(f: &Fields<'_>) -> Result<Given, InputError> {
+        let text_of = |name: &str| -> Result<String, InputError> {
+            let it = f.str(name, None)?;
+            if it.is_empty() {
+                return Err(InputError(format!("{} is a non-empty string", f.at(name))));
             }
-            Some(it.clone())
+            Ok(it)
+        };
+        let secs = f.int("deadline_secs", None)?;
+        if !(1..=3600).contains(&secs) {
+            return Err(InputError(format!("{} is a whole number of seconds from 1 to 3600, not {secs}", f.at("deadline_secs"))));
         }
-        Some(_) => fail(SCRIPT, "field sdk is an absolute path string, empty, or null"),
-    };
-    Given { shelf, sdk, table: text_of("table"), work: text_of("work"), deadline }
+        let shelf = text_of("shelf")?;
+        if !Path::new(&shelf).is_absolute() {
+            return Err(InputError(format!("{} is an absolute path, not {shelf}", f.at("shelf"))));
+        }
+        let sdk = f.str_or_null("sdk")?.filter(|it| !it.is_empty());
+        if let Some(sdk) = &sdk
+            && !Path::new(sdk).is_absolute()
+        {
+            return Err(InputError(format!("{} is an absolute path, not {sdk}", f.at("sdk"))));
+        }
+        Ok(Given { shelf, sdk, table: text_of("table")?, work: text_of("work")?, deadline: Duration::from_secs(secs.unsigned_abs()) })
+    }
 }
 
 /// `hex` of `bytes`, lowercase.
 fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    blaze_hex::Hex(bytes).to_string()
 }
 
 /// A row's string field, or the script fails naming the row and the field.
-fn row_text<'r>(row: &'r Map<String, Value>, at: usize, name: &str) -> &'r str {
+fn row_text<'r>(row: &'r Map, at: usize, name: &str) -> &'r str {
     match row.get(name) {
-        Some(Value::String(it)) => it,
+        Some(Value::Text(it)) => it,
         _ => fail(SCRIPT, &format!("rows[{at}].{name} is a string")),
     }
 }
 
 /// A row's map of strings to strings (`env`, `files`), in the table's order.
-fn row_pairs<'r>(row: &'r Map<String, Value>, at: usize, name: &str) -> Vec<(&'r str, &'r str)> {
-    let Some(Value::Object(map)) = row.get(name) else { fail(SCRIPT, &format!("rows[{at}].{name} is an object")) };
+fn row_pairs<'r>(row: &'r Map, at: usize, name: &str) -> Vec<(&'r str, &'r str)> {
+    let Some(Value::Map(map)) = row.get(name) else { fail(SCRIPT, &format!("rows[{at}].{name} is an object")) };
     map.iter()
         .map(|(key, value)| match value {
-            Value::String(it) => (key.as_str(), it.as_str()),
+            Value::Text(it) => (key, it.as_str()),
             _ => fail(SCRIPT, &format!("rows[{at}].{name}.{key} is a string")),
         })
         .collect()
@@ -169,14 +149,14 @@ fn to_host(text: &str, paths: &[(String, String)], out_dir: &str, sdk: Option<&s
     }
 }
 
-fn answer(given: &Given, sources: &Map<String, Value>, row: &Map<String, Value>, at: usize) -> Value {
+fn answer(given: &Given, sources: &Map, row: &Map, at: usize) -> Value {
     let program = row_text(row, at, "program");
     let driver_cxx = match program.rsplit('/').next().unwrap_or(program) {
         "cc" | "clang" | "gcc" => false,
         "c++" | "clang++" | "g++" => true,
         other => fail(SCRIPT, &format!("rows[{at}].program `{other}` is not a C or C++ compiler name")),
     };
-    let Some(Value::Array(args)) = row.get("args") else { fail(SCRIPT, &format!("rows[{at}].args is a list")) };
+    let Some(Value::List(args)) = row.get("args") else { fail(SCRIPT, &format!("rows[{at}].args is a list")) };
     let args: Vec<&str> = args
         .iter()
         .map(|arg| arg.as_str().unwrap_or_else(|| fail(SCRIPT, &format!("rows[{at}].args holds strings"))))
@@ -199,17 +179,17 @@ fn answer(given: &Given, sources: &Map<String, Value>, row: &Map<String, Value>,
     }
     paths.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     for (guest, digest) in row_pairs(row, at, "files") {
-        let Some(Value::String(text)) = sources.get(digest) else {
+        let Some(Value::Text(text)) = sources.get(digest) else {
             fail(SCRIPT, &format!("rows[{at}].files names {digest}, which `sources` lacks"))
         };
-        if hex(&blaze_sha256::digest(text.as_bytes())) != digest {
+        if hex(&blaze_sha256::digest(text.as_str().as_bytes())) != digest {
             fail(SCRIPT, &format!("sources.{digest} is not the text of that sha256"));
         }
         if !guest.starts_with("$IN") || placeholder(guest).is_none() {
             fail(SCRIPT, &format!("rows[{at}].files names {guest}, not an input placeholder `$IN<n><ext>`"));
         }
         let host = to_host(guest, &paths, &out_dir, given.sdk.as_deref());
-        if let Err(e) = std::fs::write(&host, text) {
+        if let Err(e) = std::fs::write(&host, text.as_str()) {
             fail(SCRIPT, &os_error(&e, &host));
         }
     }
@@ -248,34 +228,61 @@ fn answer(given: &Given, sources: &Map<String, Value>, row: &Map<String, Value>,
             }
         }
     }
-    let mut answer = Map::new();
-    answer.insert("code".to_owned(), Value::from(ran.status));
-    answer.insert("stdout".to_owned(), Value::String(stdout));
-    answer.insert("stderr".to_owned(), Value::String(stderr));
-    Value::Object(answer)
+    json!({"code": ran.status, "stdout": stdout, "stderr": stderr})
+}
+
+/// The table as written: serde_json's two-space pretty form (no float is in it; every key in
+/// the order read) and a newline, the bytes the checked-in pins/answers/clang.json is.
+fn written(table: &Value) -> String {
+    let mut out = json::to_string_pretty(table);
+    out.push('\n');
+    out
+}
+
+fn selftest() {
+    let script = "clang_answers selftest";
+    let good = r#"{"shelf": "/s/aa", "table": "t.json", "work": "/w", "deadline_secs": 60}"#;
+    let given = input::of::<Given>(&json::parse(good).unwrap_or_else(|e| fail(script, &e.to_string())), "");
+    expect(SCRIPT, given.as_ref().is_ok_and(|it| it.sdk.is_none() && it.deadline == Duration::from_secs(60)), &format!("a good input: {given:?}"));
+    let extra = r#"{"shelf": "/s/aa", "table": "t.json", "work": "/w", "deadline_secs": 60, "sdkk": "/x"}"#;
+    let said = input::of::<Given>(&json::parse(extra).unwrap_or_else(|e| fail(script, &e.to_string())), "");
+    expect(SCRIPT, said.as_ref().is_err_and(|e| e.0.starts_with("no field sdkk ")), &format!("an unknown field is refused naming it: {said:?}"));
+    let table = r#"{"form": 1, "sources": {}, "rows": [{"clang": "c", "args": ["-E", "$IN0.c"], "answer": {"code": 0, "stdout": "a\tb\u0001é", "stderr": ""}}], "empty": []}"#;
+    let parsed = json::parse(table).unwrap_or_else(|e| fail(script, &e.to_string()));
+    let want = "{\n  \"form\": 1,\n  \"sources\": {},\n  \"rows\": [\n    {\n      \"clang\": \"c\",\n      \"args\": [\n        \"-E\",\n        \"$IN0.c\"\n      ],\n      \"answer\": {\n        \"code\": 0,\n        \"stdout\": \"a\\tb\\u0001é\",\n        \"stderr\": \"\"\n      }\n    }\n  ],\n  \"empty\": []\n}\n";
+    expect(SCRIPT, written(&parsed) == want, &format!("the table is written as serde_json wrote it: {:?}", written(&parsed)));
+    println!("{SCRIPT} selftest: ok");
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [one] = args.as_slice() else {
-        eprint!("{DOC}");
-        std::process::exit(2)
+    let one = match args.as_slice() {
+        [one] if one == "selftest" => return selftest(),
+        [one] => one,
+        _ => {
+            eprint!("{DOC}");
+            std::process::exit(2)
+        }
     };
-    let given = typed(one);
+    let given = input::parse::<Given>(one, SCRIPT);
     let clang = Path::new(&given.shelf).file_name().and_then(|it| it.to_str()).unwrap_or_default().to_owned();
     if clang.len() != 64 || !clang.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         fail(SCRIPT, &format!("the shelf's folder is named by its archive's sha256, not `{clang}`"));
     }
     let text = std::fs::read_to_string(&given.table).unwrap_or_else(|e| fail(SCRIPT, &os_error(&e, &given.table)));
-    let mut table: Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("{} is not JSON: {e}", given.table)));
+    // Strict: a key given twice or an integer past u64 is refused (the checked-in table has
+    // neither).
+    let mut table: Value = json::parse(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("{} is not JSON: {e}", given.table)));
     if table.get("form").and_then(Value::as_u64) != Some(FORM) {
         fail(SCRIPT, &format!("{} is not form {FORM}", given.table));
     }
-    let Some(Value::Object(sources)) = table.get("sources").cloned() else { fail(SCRIPT, &format!("{} has no `sources` object", given.table)) };
-    let Some(Value::Array(rows)) = table.get_mut("rows") else { fail(SCRIPT, &format!("{} has no `rows` list", given.table)) };
+    let Some(sources) = table.get("sources").cloned().and_then(Value::into_map) else {
+        fail(SCRIPT, &format!("{} has no `sources` object", given.table))
+    };
+    let Some(Value::List(rows)) = table.get_mut("rows") else { fail(SCRIPT, &format!("{} has no `rows` list", given.table)) };
     let (mut answered, mut others, mut kept) = (0usize, 0usize, 0usize);
     for (at, row) in rows.iter_mut().enumerate() {
-        let Value::Object(row) = row else { fail(SCRIPT, &format!("rows[{at}] is an object")) };
+        let Value::Map(row) = row else { fail(SCRIPT, &format!("rows[{at}] is an object")) };
         if row_text(row, at, "clang") != clang {
             others += 1;
             continue;
@@ -285,12 +292,10 @@ fn main() {
             continue;
         }
         let answer = answer(&given, &sources, row, at);
-        row.insert("answer".to_owned(), answer);
+        row.put("answer", answer);
         answered += 1;
     }
-    let mut written = serde_json::to_string_pretty(&table).unwrap_or_else(|e| fail(SCRIPT, &format!("writing the table: {e}")));
-    written.push('\n');
-    if let Err(e) = std::fs::write(&given.table, written) {
+    if let Err(e) = std::fs::write(&given.table, written(&table)) {
         fail(SCRIPT, &os_error(&e, &given.table));
     }
     println!("{SCRIPT}: answered {answered} rows of clang {clang}; {kept} already answered; {others} of other clangs left");

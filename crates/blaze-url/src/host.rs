@@ -1,28 +1,65 @@
 //! A host and a port, checked as it is made ([`HostPort`]); the check is a `const fn`
 //! ([`refused`]) so bstd's `host!` runs it as the crate compiles ([`check_literal`]).
 
-use alloc::{borrow::ToOwned, format, string::String, sync::Arc};
-use core::{fmt, net::SocketAddr};
+use core::cmp::Ordering;
+use core::fmt::{self, Write as _};
+use core::net::SocketAddr;
+
+use blaze_own::FixedString;
 
 /// The most bytes in a host name (RFC 1035 section 2.3.4, without the root's dot).
 pub const HOST_MOST: usize = 253;
 
+/// The most bytes of what was given a [`HostPortError`] keeps: a host at its longest, `:` and
+/// a port, and room for a little more; past it the text is cut ([`FixedString::is_refused`]).
+pub const GIVEN_MOST: usize = HOST_MOST + 16;
+
 /// A host and a port: a DNS name (labels of letters, digits and `-`, each 1 to 63 bytes and
 /// neither starting nor ending in `-`), an IPv4 address, or an IPv6 address in brackets; then
 /// a port from 1. Made by [`HostPort::new`], [`HostPort::parse`] or, for a literal, bstd's
-/// `host!` as the crate compiles.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] // clone: a refcount and a copy
+/// `host!` as the crate compiles. The host is held inline (at most [`HOST_MOST`] bytes, the
+/// check's own bound): making one allocates nothing.
+#[derive(Clone, PartialEq, Eq, Hash)] // clone: a copy of the inline host
 pub struct HostPort {
-    host: Arc<str>,
+    host: FixedString<HOST_MOST>,
     port: u16,
+}
+
+/// Ordered by host, then port.
+impl PartialOrd for HostPort {
+    fn partial_cmp(&self, other: &HostPort) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HostPort {
+    fn cmp(&self, other: &HostPort) -> Ordering {
+        (self.host(), self.port).cmp(&(other.host(), other.port))
+    }
 }
 
 /// What [`HostPort::new`] or [`HostPort::parse`] refused.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
 pub struct HostPortError {
-    /// What was given: `host:port`, or the host and port joined so.
-    pub given: String,
+    /// What was given: `host:port`, or the host and port joined so; cut past [`GIVEN_MOST`]
+    /// bytes ([`FixedString::is_refused`] says so).
+    pub given: FixedString<GIVEN_MOST>,
     pub why: HostPortWhy,
+}
+
+/// `args` as an error's given text, cut where it stops fitting.
+fn given_of(args: fmt::Arguments<'_>) -> FixedString<GIVEN_MOST> {
+    let mut given = FixedString::new();
+    // A cut is kept and marked (`is_refused`), and shown as cut by `HostPortError`'s Display.
+    let _ = given.write_fmt(args);
+    given
+}
+
+/// `host`, which [`refused_host`] passed, inline: it is at most [`HOST_MOST`] bytes.
+fn inline_host(host: &str) -> FixedString<HOST_MOST> {
+    let mut inline = FixedString::new();
+    inline.try_push_str(host).expect("a checked host is at most HOST_MOST bytes");
+    inline
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,7 +103,11 @@ impl HostPortWhy {
 
 impl fmt::Display for HostPortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "host and port {:?} {}", self.given, self.why.says())
+        write!(f, "host and port {:?} {}", self.given.as_str(), self.why.says())?;
+        if self.given.is_refused() {
+            write!(f, " [the given text was cut: it was {} bytes]", self.given.needed())?;
+        }
+        Ok(())
     }
 }
 
@@ -203,26 +244,22 @@ impl HostPort {
             None => None,
         };
         if let Some(why) = why {
-            // alloc: an error's message.
-            return Err(HostPortError { given: format!("{host}:{port}"), why });
+            return Err(HostPortError { given: given_of(format_args!("{host}:{port}")), why });
         }
-        // alloc: once per name, its host.
-        Ok(HostPort { host: Arc::from(host), port })
+        Ok(HostPort { host: inline_host(host), port })
     }
 
     /// `host:port`, checked: `api.stripe.com:443`, `127.0.0.1:8080`, `[::1]:443`.
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn parse(raw: &str) -> Result<HostPort, HostPortError> {
-        // alloc: an error's message.
-        let refuse = |why| HostPortError { given: raw.to_owned(), why };
+        let refuse = |why| HostPortError { given: given_of(format_args!("{raw}")), why };
         if let Some(why) = refused(raw) {
             return Err(refuse(why));
         }
         let colon = split(raw).map_err(refuse)?;
         let port = port_of(&raw.as_bytes()[colon + 1..]).map_err(refuse)?;
-        // alloc: once per name, its host.
-        Ok(HostPort { host: Arc::from(&raw[..colon]), port })
+        Ok(HostPort { host: inline_host(&raw[..colon]), port })
     }
 
     /// The host, an IPv6 address with its brackets.

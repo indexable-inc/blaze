@@ -426,22 +426,20 @@ impl<'r> Routines<'r> {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
     use blaze_emit::{Isa, Os};
     use blaze_lir::builder::{Param, Variadic};
     use blaze_lir::func::Conv;
     use blaze_lir::legalize::SoftFloat;
     use blaze_lir::{BlockKind, Builder, Flags, Full, Func, Op, Ty};
-    use blaze_own::{AVec, Alloc};
+    use blaze_own::{AVec, Alloc, FixedVec};
     use blaze_typeck::{ItemKey, PortableTys};
 
     use super::{Bound, Builtins, COUNT};
     use crate::code_records::{Callee, Declared, EntryView, InstanceNames, make_entry};
 
     /// `fn(a: f128, b: f128) -> f128 { a + b }`, calling nothing of its own.
-    fn add_f128() -> Func<Global> {
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+    fn add_f128(alloc: Alloc<'static>) -> Func<Alloc<'static>> {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let q = Param::of(Ty::F128);
         let sig = b.sig(Conv::C, Variadic::No, &[q, q], &[q]);
         b.set_signature(sig);
@@ -474,14 +472,15 @@ mod tests {
         let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
         let mut declared: AVec<'_, Declared<'_>> = AVec::new_in(alloc);
         let isa = Isa { lse: true, os: Os::MacOs };
-        let func = add_f128();
+        let func = add_f128(alloc);
         let entry = make_entry(blaze_lir::verify(func.view()).expect("the f128 add is valid LIR"), &names, routines, &mut declared, isa, alloc)
             .unwrap_or_else(|why| panic!("an f128 add with every routine bound makes an entry: {why}"));
         let view = EntryView::read(&entry).unwrap_or_else(|why| panic!("the entry reads: {why}"));
-        let mut tabled: std::vec::Vec<ItemKey> = std::vec::Vec::new();
-        view.each_declared(|d| -> Result<(), ()> { tabled.push(d.tabled); Ok(()) }, |_| ()).expect("the declared section reads");
+        // At most one declared fn per routine: a fixed list, no allocator.
+        let mut tabled: FixedVec<ItemKey, COUNT> = FixedVec::new();
+        view.each_declared(|d| -> Result<(), ()> { tabled.push(d.tabled).map_err(|_| ()) }, |_| ()).expect("the declared section reads, at most one fn per routine");
         let add = keys[SoftFloat::AddTf3 as usize];
-        assert_eq!(tabled, [add], "declared {tabled:x?}; want only __addtf3's fn {:#x}", add.0);
+        assert_eq!(tabled.as_slice(), [add], "declared {:x?}; want only __addtf3's fn {:#x}", tabled.as_slice(), add.0);
         let want = bound.declared(SoftFloat::AddTf3).expect("__addtf3 is bound");
         assert_eq!(declared.as_slice(), &[want], "the caller's declared list holds __addtf3's instance alone");
     }

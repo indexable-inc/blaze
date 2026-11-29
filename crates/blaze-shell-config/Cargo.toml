@@ -16,3 +16,6 @@ doctest = false
 blaze-own.workspace = true
 blaze-toml.workspace = true
 blaze-data.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }

@@ -4,7 +4,7 @@
 //! undefined behaviour refused by name. Each expectation is from LIR's own semantics
 //! (docs/v2/plan/design/lir.md), quoted at the test.
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use super::{Bodies, BodyId, EvalError, Outcome, Val, run_calls_in, run_in};
 use crate::{
@@ -21,8 +21,8 @@ const F: BodyId = BodyId([1; 32]);
 const G: BodyId = BodyId([2; 32]);
 
 /// A builder of a function taking `params` and returning `rets`, its entry block begun.
-fn start(params: &[Ty], rets: &[Ty]) -> Builder<Global, Full> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn start(params: &[Ty], rets: &[Ty]) -> Builder<TestHeap, Full> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let params: Vec<Param> = params.iter().map(|&it| Param::of(it)).collect();
     let rets: Vec<Param> = rets.iter().map(|&it| Param::of(it)).collect();
     let sig = b.sig(Conv::C, Variadic::No, &params, &rets);
@@ -34,7 +34,7 @@ fn start(params: &[Ty], rets: &[Ty]) -> Builder<Global, Full> {
 
 /// `f` calls `g` by its reference 0; nothing else is answered.
 struct FG {
-    g: Func<Global>,
+    g: Func<TestHeap>,
 }
 
 impl Bodies for FG {
@@ -46,7 +46,7 @@ impl Bodies for FG {
     }
 }
 
-fn undefined(inst: Value, why: &'static str) -> Outcome<Global> {
+fn undefined(inst: Value, why: &'static str) -> Outcome<TestHeap> {
     Outcome::Undefined { inst: inst.0 as usize, why }
 }
 
@@ -70,8 +70,8 @@ fn a_stored_pointer_loads_back_with_its_slot() {
     let second = b.load(Ty::I32, Flags::NONE, loaded, 4, MemAttrs::aligned(2));
     b.ret(&[second]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(6)]), "r = &pair; (*r).1 = 6");
+    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(6)]), "r = &pair; (*r).1 = 6");
 }
 
 /// A two-word value stored whole and loaded by its parts, and a wide pointer (a pointer and a
@@ -102,9 +102,9 @@ fn a_two_word_value_stores_whole_and_loads_by_parts() {
     let through = b.load(Ty::I32, Flags::NONE, ptr, 0, MemAttrs::aligned(2));
     b.ret(&[low, high, through, len]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
-    let want = vec![Val::Int(1), Val::Int(2), Val::Int(7), Val::Int(3)];
-    assert_eq!(outcome, Outcome::<Global>::Returned(want));
+    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
+    let want = vals![Val::Int(1), Val::Int(2), Val::Int(7), Val::Int(3)];
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(want));
 }
 
 /// `g(p) { *p = 9; p + 4 }` and `f() { s[1] = 30; let q = g(&s); *q + s[0] }`: a pointer passes
@@ -135,8 +135,8 @@ fn a_pointer_passes_into_and_out_of_a_call() {
     let sum = b.binary(Op::Add, Flags::NONE, a, c);
     b.ret(&[sum]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &FG { g }, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(39)]));
+    let outcome = run_calls_in(f.view(), F, &[], FUEL, &FG { g }, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(39)]));
 }
 
 /// `g() -> &i32` returning its own slot's address, loaded through by `f`: the slot ended with
@@ -161,13 +161,13 @@ fn a_load_through_a_returned_calls_slot_is_undefined() {
     let v = b.load(Ty::I32, Flags::NONE, q, 0, MemAttrs::aligned(2));
     b.ret(&[v]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &FG { g }, Global).expect("the evaluator runs it");
+    let outcome = run_calls_in(f.view(), F, &[], FUEL, &FG { g }, TestHeap).expect("the evaluator runs it");
     assert_eq!(outcome, undefined(v, "an access through a pointer to a returned call's slot"));
 }
 
 /// An 8-byte slot aligned to 8, zeroed, read by one load of `ty` at `offset` that says it is
 /// aligned to `1 << align`: the function and its load.
-fn one_load(ty: Ty, offset: i32, align: u8) -> (Func<Global>, Value) {
+fn one_load(ty: Ty, offset: i32, align: u8) -> (Func<TestHeap>, Value) {
     let mut b = start(&[], &[ty]);
     let s = b.slot(8, 3, SlotKind::Temp);
     let p = b.slot_addr(s);
@@ -187,12 +187,12 @@ fn one_load(ty: Ty, offset: i32, align: u8) -> (Func<Global>, Value) {
 fn a_misaligned_or_outside_access_is_undefined_by_name() {
     let run = |ty, offset, align| {
         let (f, x) = one_load(ty, offset, align);
-        (run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it"), x)
+        (run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it"), x)
     };
     let (inside, _) = run(Ty::I32, 4, 2);
-    assert_eq!(inside, Outcome::<Global>::Returned(vec![Val::Int(0)]));
+    assert_eq!(inside, Outcome::<TestHeap>::Returned(vals![Val::Int(0)]));
     let (bytewise, _) = run(Ty::I32, 2, 0);
-    assert_eq!(bytewise, Outcome::<Global>::Returned(vec![Val::Int(0)]));
+    assert_eq!(bytewise, Outcome::<TestHeap>::Returned(vals![Val::Int(0)]));
     let (misaligned, x) = run(Ty::I32, 2, 2);
     assert_eq!(misaligned, undefined(x, "an access less aligned than it says"));
     let (outside, x) = run(Ty::I64, 4, 2);
@@ -220,8 +220,8 @@ fn bulk_operations_copy_bytes_with_their_provenance() {
     let y = b.load(Ty::I32, Flags::NONE, copied, 0, MemAttrs::aligned(2));
     b.ret(&[x, y]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(0xABAB_ABAB), Val::Int(0xABAB_ABAB)]));
+    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(0xABAB_ABAB), Val::Int(0xABAB_ABAB)]));
 
     let mut b = start(&[], &[]);
     let a = b.slot(4, 2, SlotKind::Temp);
@@ -230,9 +230,9 @@ fn bulk_operations_copy_bytes_with_their_provenance() {
     b.bulk(Op::Memcpy, Flags::NONE, pa, pa, four, MemAttrs::aligned(0));
     b.ret(&[]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
+    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
     // The memcpy is the instruction after the entry's `slot_addr` and `iconst`.
-    assert_eq!(outcome, Outcome::<Global>::Undefined { inst: four.0 as usize + 1, why: "a `memcpy` of overlapping bytes" });
+    assert_eq!(outcome, Outcome::<TestHeap>::Undefined { inst: four.0 as usize + 1, why: "a `memcpy` of overlapping bytes" });
 }
 
 /// What the evaluator cannot answer it refuses by name: an `i64` load of a stored pointer's
@@ -248,7 +248,7 @@ fn a_pointers_bytes_as_an_integer_are_refused_and_null_is_undefined() {
     let x = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
     b.ret(&[x]);
     let f = b.finish_checked().expect("f builds");
-    let refused = run_in(f.view(), &[], FUEL, Global).map(|_| ());
+    let refused = run_in(f.view(), &[], FUEL, TestHeap).map(|_| ());
     let what = "an integer or float load of a pointer's bytes: a slot has no address";
     assert_eq!(refused, Err(EvalError::Unsupported { inst: x.0 as usize, op: Op::Load, what }));
 
@@ -257,7 +257,7 @@ fn a_pointers_bytes_as_an_integer_are_refused_and_null_is_undefined() {
     let x = b.load(Ty::I32, Flags::NONE, null, 0, MemAttrs::aligned(2));
     b.ret(&[x]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
+    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
     assert_eq!(outcome, undefined(x, "an access through a null pointer"));
 }
 
@@ -284,8 +284,8 @@ fn a_call_returning_two_values_is_projected() {
     let r = b.binary(Op::Add, Flags::NONE, tens, a);
     b.ret(&[r]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_calls_in(f.view(), F, &[Val::Int(5)], FUEL, &FG { g }, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(76)]));
+    let outcome = run_calls_in(f.view(), F, &[Val::Int(5)], FUEL, &FG { g }, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(76)]));
 }
 
 /// Pointer comparisons the evaluator can decide: two pointers into one slot by their offsets
@@ -304,6 +304,6 @@ fn pointers_into_one_slot_compare_by_offset() {
     let same = b.icmp(IntCond::Eq, p, null);
     b.ret(&[below, same]);
     let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<Global>::Returned(vec![Val::Int(1), Val::Int(0)]));
+    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(1), Val::Int(0)]));
 }

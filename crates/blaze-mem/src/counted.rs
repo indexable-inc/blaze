@@ -24,8 +24,11 @@
 //! count is exact to [`BATCH`] per thread; what a thread had not folded when it exited is not in
 //! the shared counters (at most [`BATCH`] each), though it is in the thread's meter.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::Cell;
+// The definition of the process allocator (blaze-cli's `#[global_allocator]`): std's `System`
+// counted, with the counts in a per-thread cell (`thread_local!`).
+use std::alloc::System;
 
 /// How far a thread's count moves before it is folded into the shared counters.
 pub const BATCH: i64 = 256 << 10;
@@ -126,7 +129,7 @@ mod zones {
 // hold; the counting beside it touches only this thread's `const` thread-locals (this file's and
 // blaze-meter's `#[thread_local]` cells), which have no destructor and so register nothing, and
 // relaxed atomics (`tag::heap_moved`,
-// `tag::heap_churned`, `tag::heap_committed_by`'s `OnceLock::set` of a `fn` pointer, which
+// `tag::heap_churned`, `tag::heap_committed_by`'s once-cell store of a `fn` pointer, which
 // allocates nothing). Nothing here allocates, so no call reenters the allocator.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counted {

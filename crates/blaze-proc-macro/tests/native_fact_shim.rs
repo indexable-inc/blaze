@@ -11,7 +11,7 @@
 //! Prints "native fact shim: sw_vers -productVersion answered 27.0.1 from the pins, read
 //! listed; without pins exit 127, refused by name".
 
-use std::time::Duration;
+use core::time::Duration;
 
 use blaze_build_script::{
     Env,
@@ -127,10 +127,10 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     let ran = run_script(&script, alloc).unwrap_or_else(|e| panic!("{e}"));
     // A stored file of the record: its bytes in the file area under its digest.
     let stored = ran.outputs.stored_file("answer").expect("the script's OUT_DIR/answer");
-    let name: std::string::String = stored.sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+    let name = blaze_hex::Hex(&stored.sha256);
     let answer = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}")).expect("the stored answer in the area")).into_owned();
     let stored = ran.outputs.stored_file("env").expect("the script's OUT_DIR/env");
-    let name: std::string::String = stored.sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+    let name = blaze_hex::Hex(&stored.sha256);
     let seen = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}")).expect("the stored env in the area")).into_owned();
     // The folders are the real ones (the script writes there); cargo's others as given; one job.
     let expected = format!("OUT_DIR={out}\nCARGO_MANIFEST_DIR={package}\nTARGET=aarch64-apple-darwin\nHOST=aarch64-apple-darwin\nPROFILE=debug\nNUM_JOBS=1");

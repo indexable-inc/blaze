@@ -19,7 +19,7 @@
 
 #![blaze::sans_io]
 
-use std::time::Duration;
+use core::time::Duration;
 
 /// How a call ended, as the kernel says it: `blaze_core::wait::Once` without the value a
 /// ready call carries.

@@ -139,7 +139,7 @@ impl Engine {
     /// The daemon's pid and its memory, as `blaze status --json` says; `None` with no daemon.
     pub(crate) fn daemon(&self) -> Option<(u32, u64)> {
         let out = self.blaze(&["status", "--json"], &self.tmp, Duration::from_secs(30)).ok()?;
-        let value: Value = json::from_str(out.stdout.trim()).ok()?;
+        let value = json::parse(out.stdout.trim()).ok()?;
         let daemon = value.get("daemon")?;
         Some((u32::try_from(daemon.get("pid")?.as_u64()?).ok()?, daemon.get("memory_bytes").and_then(Value::as_u64).unwrap_or(0)))
     }
@@ -173,17 +173,19 @@ impl Engine {
         let mut compiled = Compiled { accepted: out.status == Some(0), timed_out: out.timed_out, said: out.stderr.clone(), ..Compiled::default() };
         let (mut executable, mut build) = (None, None);
         for line in out.stdout.lines().filter(|it| it.starts_with("{\"reason\"")) {
-            let Ok(value) = json::from_str::<Value>(line) else { continue };
-            match value["reason"].as_str() {
+            let Ok(value) = json::parse(line) else { continue };
+            let field = |key: &str| value.get(key).and_then(Value::as_str);
+            match field("reason") {
                 Some("compiler-artifact") => {
-                    if let Some(path) = value["executable"].as_str() {
+                    if let Some(path) = field("executable") {
                         executable = Some(path.to_owned());
                     }
                 }
-                Some("build-finished") => build = value["build_id"].as_u64(),
+                Some("build-finished") => build = value.get("build_id").and_then(Value::as_u64),
                 Some("compiler-message") => {
-                    let message = &value["message"];
-                    if let Some(rendered) = message["rendered"].as_str() {
+                    let null = Value::Null;
+                    let message = value.get("message").unwrap_or(&null);
+                    if let Some(rendered) = message.get("rendered").and_then(Value::as_str) {
                         compiled.said.push_str(rendered);
                     }
                     compiled.diagnostics.push(diagnostic(message, main));
@@ -202,14 +204,14 @@ impl Engine {
         let Some(build) = build else { return Some(Vec::new()) };
         notes.commands += 1;
         let out = self.blaze(&["why", "--all", "--json"], dir, self.limit).ok()?;
-        let value: Value = json::from_str(out.stdout.trim()).ok()?;
-        if value["build"].as_u64() != Some(build) {
+        let value = json::parse(out.stdout.trim()).ok()?;
+        if value.get("build").and_then(Value::as_u64) != Some(build) {
             return None;
         }
         let mut made = Vec::new();
-        for group in value["groups"].as_array()? {
-            if group["step"].as_str().is_some_and(|it| it.starts_with("codegen")) {
-                made.extend(group["items"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|it| it.rsplit("::").next().unwrap_or(it).to_owned()));
+        for group in value.get("groups")?.as_list()? {
+            if group.get("step").and_then(Value::as_str).is_some_and(|it| it.starts_with("codegen")) {
+                made.extend(group.get("items").and_then(Value::as_list).into_iter().flatten().filter_map(Value::as_str).map(|it| it.rsplit("::").next().unwrap_or(it).to_owned()));
             }
         }
         Some(made)
@@ -219,10 +221,8 @@ impl Engine {
     fn run(&self, dir: &Path, executable: &str, plan: &Plan) -> Ran {
         let cwd = dir.join("run");
         let spec = dir.join("sandbox.json");
-        let mut env = vec![json::json!(["PATH", "/usr/bin:/bin"]), json::json!(["RUST_BACKTRACE", "0"])];
-        env.extend(plan.run.env.iter().map(|(name, value)| json::json!([name, value])));
-        let text = json::json!({"cwd": cwd, "env": env, "overlays": [dir], "writable": [], "readable": [], "record": null, "record_reads": false, "not_inputs": []});
-        if let Err(why) = std::fs::create_dir_all(&cwd).and_then(|()| std::fs::write(&spec, text.to_string())) {
+        let text = json::to_string(&sandbox_spec(&cwd, dir, &plan.run.env));
+        if let Err(why) = std::fs::create_dir_all(&cwd).and_then(|()| std::fs::write(&spec, text)) {
             return Ran { stderr: format!("the sandbox's spec could not be written: {why}"), status: Some(-1), ..Ran::default() };
         }
         let spec_text = spec.to_string_lossy().into_owned();
@@ -365,29 +365,39 @@ fn panic_line(out: &Out, compiled: &Compiled) -> Option<String> {
     (out.status.is_none() && !out.timed_out).then(|| "blaze was ended by a signal".to_owned())
 }
 
+/// The sandbox's spec for a run in `cwd` with `dir` as its overlay and `env` past `PATH` and
+/// `RUST_BACKTRACE`, as `blaze sandbox` reads it.
+fn sandbox_spec(cwd: &Path, dir: &Path, env: &[(String, String)]) -> Value {
+    let mut pairs = vec![json!(["PATH", "/usr/bin:/bin"]), json!(["RUST_BACKTRACE", "0"])];
+    pairs.extend(env.iter().map(|(name, value)| json!([name, value])));
+    json!({"cwd": cwd, "env": pairs, "overlays": [dir], "writable": [], "readable": [], "record": null, "record_reads": false, "not_inputs": []})
+}
+
 /// One of blaze's JSON diagnostics; `main` is how the test's own file ends.
 fn diagnostic(message: &Value, main: &str) -> Diagnostic {
+    let text = |it: &Value, key: &str| it.get(key).and_then(Value::as_str).map(str::to_owned);
     let mut lines = Vec::new();
-    for span in message["spans"].as_array().into_iter().flatten().filter(|it| it["is_primary"] == true) {
+    let spans = message.get("spans").and_then(Value::as_list).unwrap_or_default();
+    for span in spans.iter().filter(|it| matches!(it.get("is_primary"), Some(Value::Bool(true)))) {
         // The span, then each macro call it was expanded from.
         let mut at = Some(span);
         // bound: an expansion chain deeper than 64 is cut.
         for _ in 0..64 {
             let Some(it) = at else { break };
-            if it["file_name"].as_str().is_some_and(|name| name.ends_with(main))
-                && let Some(line) = it["line_start"].as_u64()
+            if it.get("file_name").and_then(Value::as_str).is_some_and(|name| name.ends_with(main))
+                && let Some(line) = it.get("line_start").and_then(Value::as_u64)
             {
                 lines.push(line as usize);
             }
-            at = it.get("expansion").and_then(|it| it.get("span")).filter(|it| it.is_object());
+            at = it.get("expansion").and_then(|it| it.get("span")).filter(|it| matches!(it, Value::Map(_)));
         }
     }
     lines.sort_unstable();
     lines.dedup();
     Diagnostic {
-        level: message["level"].as_str().unwrap_or("").to_owned(),
-        code: message["code"]["code"].as_str().map(str::to_owned),
-        message: message["message"].as_str().unwrap_or("").to_owned(),
+        level: text(message, "level").unwrap_or_default(),
+        code: message.get("code").and_then(|it| text(it, "code")),
+        message: text(message, "message").unwrap_or_default(),
         lines,
     }
 }
@@ -456,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_diagnostic_is_read_with_the_lines_of_the_tests_own_file() {
-        let message: Value = json::from_str(
+        let message = json::parse(
             r#"{"message":"mismatched types","code":{"code":"E0308","explanation":null},"level":"error","spans":[
                 {"file_name":"t/a.rs","line_start":7,"is_primary":true,"expansion":null},
                 {"file_name":"t/a.rs","line_start":3,"is_primary":false,"expansion":null},
@@ -467,6 +477,15 @@ mod tests {
         .unwrap();
         let read = diagnostic(&message, "t/a.rs");
         assert_eq!(read, Diagnostic { level: "error".to_owned(), code: Some("E0308".to_owned()), message: "mismatched types".to_owned(), lines: vec![7, 12] });
+    }
+
+    #[test]
+    fn the_sandbox_spec_is_its_bytes() {
+        let spec = sandbox_spec(Path::new("/t/run"), Path::new("/t"), &[("A".to_owned(), "b \"c\"".to_owned())]);
+        assert_eq!(
+            json::to_string(&spec),
+            "{\"cwd\":\"/t/run\",\"env\":[[\"PATH\",\"/usr/bin:/bin\"],[\"RUST_BACKTRACE\",\"0\"],[\"A\",\"b \\\"c\\\"\"]],\"overlays\":[\"/t\"],\"writable\":[],\"readable\":[],\"record\":null,\"record_reads\":false,\"not_inputs\":[]}"
+        );
     }
 
     #[test]

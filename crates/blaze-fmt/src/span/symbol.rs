@@ -3,7 +3,7 @@
 //!
 //! A symbol is its interned text; two symbols are equal when their text is.
 
-use std::fmt;
+use core::fmt;
 
 use super::edition::{Edition, session_edition};
 use super::{DUMMY_SP, Span};
@@ -148,8 +148,8 @@ impl PartialEq for Ident {
 
 impl Eq for Ident {}
 
-impl std::hash::Hash for Ident {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+impl core::hash::Hash for Ident {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.name.hash(state);
     }
 }

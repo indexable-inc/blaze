@@ -814,11 +814,132 @@ fn set_errno(val: c_int) {
     }
 }
 
-/// Maps `path` to its host launcher stub (or stub parent directory `/target/debug/bin[/<pkg>]`)
-/// C string when it matches an installed guest path; otherwise returns `path` unchanged.
-/// Lock-free, zero-allocation, and async-signal-safe.
+/// The root a workspace member's compiled-in paths name (D96 (3): a member's
+/// `env!("CARGO_MANIFEST_DIR")` is `/workspace/<member dir>`, nothing of the machine, so its keys
+/// hold no machine path). A test reads its package's files under it.
+const WORKSPACE_GUEST: &[u8] = b"/workspace";
+
+/// The bytes one rewritten path may take with its NUL: the platform's `PATH_MAX`, which the
+/// kernel refuses past anyway.
+const PATH_BYTES: usize = libc::PATH_MAX as usize;
+
+/// What a path too long for [`PATH_BYTES`] once rewritten is handed to the kernel as: one
+/// component longer than any file system's `NAME_MAX` (255 on APFS and Linux), so the call fails
+/// `ENAMETOOLONG`, the errno the host path itself would have met. Never a shorter, other path.
+const TOO_LONG_NAME: usize = 256;
+
+/// The checkout's folder on this machine that [`WORKSPACE_GUEST`] stands for, without a trailing
+/// `/` or a NUL; installed once from `BLAZE_LAUNCH_WORKSPACE` before any guest thread starts.
+struct WorkspaceRoot {
+    host: AVec<'static, u8>,
+}
+
+static WORKSPACE: AtomicPtr<WorkspaceRoot> = AtomicPtr::new(ptr::null_mut());
+
+/// Why `BLAZE_LAUNCH_WORKSPACE` was refused before guest code started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WorkspaceRemapError {
+    /// The folder is not an absolute path.
+    NotRooted,
+    /// The folder holds a NUL byte.
+    NulByte,
+    /// The folder alone leaves no room under `PATH_MAX` for a path beneath it.
+    TooLong { len: usize },
+    /// A folder was installed already: one process, one checkout.
+    Twice,
+}
+
+impl core::fmt::Display for WorkspaceRemapError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            WorkspaceRemapError::NotRooted => f.write_str("BLAZE_LAUNCH_WORKSPACE (the checkout `/workspace` names) is not an absolute path"),
+            WorkspaceRemapError::NulByte => f.write_str("BLAZE_LAUNCH_WORKSPACE (the checkout `/workspace` names) holds a NUL byte"),
+            WorkspaceRemapError::TooLong { len } => write!(f, "BLAZE_LAUNCH_WORKSPACE (the checkout `/workspace` names) is {len} bytes, past the {PATH_BYTES}-byte PATH_MAX"),
+            WorkspaceRemapError::Twice => f.write_str("BLAZE_LAUNCH_WORKSPACE was installed twice in one process"),
+        }
+    }
+}
+
+/// Installs `host` (the checkout's absolute folder, a trailing `/` dropped) as what the guest
+/// root `/workspace` names, for every path the remapping wrappers see. The macOS half of serving
+/// a test its package at the path its compiled-in `env!("CARGO_MANIFEST_DIR")` gives (D96 (3));
+/// Linux mounts the checkout there instead, as it mounts `/target/debug/bin`.
+pub fn install_workspace(host: &[u8], alloc: Alloc<'static>) -> Result<(), WorkspaceRemapError> {
+    if !host.starts_with(b"/") {
+        return Err(WorkspaceRemapError::NotRooted);
+    }
+    if host.contains(&0) {
+        return Err(WorkspaceRemapError::NulByte);
+    }
+    let mut trimmed = host;
+    while trimmed.len() > 1 && trimmed.last() == Some(&b'/') {
+        trimmed = trimmed.get(..trimmed.len() - 1).unwrap_or(trimmed);
+    }
+    if trimmed == b"/" {
+        trimmed = b"";
+    }
+    if trimmed.len() + 2 > PATH_BYTES {
+        return Err(WorkspaceRemapError::TooLong { len: trimmed.len() });
+    }
+    let mut bytes = Vec::with_capacity_in(trimmed.len(), alloc);
+    bytes.extend_from_slice(trimmed);
+    let root: ABox<'static, WorkspaceRoot> = Box::new_in(WorkspaceRoot { host: bytes }, alloc);
+    let (ptr, alloc) = Box::into_raw_with_allocator(root);
+    if WORKSPACE.compare_exchange(ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed).is_err() {
+        // SAFETY: `ptr` was never published; reclaim it.
+        unsafe { drop(Box::from_raw_in(ptr, alloc)) };
+        return Err(WorkspaceRemapError::Twice);
+    }
+    Ok(())
+}
+
+/// One rewritten path's room, on the wrapper's stack (no allocation, async-signal-safe): it
+/// lives across the one libc call the rewritten pointer is passed to.
+pub(crate) struct PathScratch {
+    bytes: [u8; PATH_BYTES],
+}
+
+impl PathScratch {
+    pub(crate) const fn new() -> PathScratch {
+        PathScratch { bytes: [0; PATH_BYTES] }
+    }
+}
+
+/// `input` rewritten into `out` when it is [`WORKSPACE_GUEST`] or beneath it (`/workspace` or
+/// `/workspace/...`, never `/workspacex`): `host` then the rest, NUL-terminated. `None` when it
+/// is not under the guest root. A result past `out` is written as `/` and [`TOO_LONG_NAME`]
+/// bytes of `x`, which every call refuses `ENAMETOOLONG`.
+fn workspace_rewrite(input: &[u8], host: &[u8], out: &mut [u8; PATH_BYTES]) -> Option<()> {
+    let rest = input.strip_prefix(WORKSPACE_GUEST)?;
+    if !(rest.is_empty() || rest.first() == Some(&b'/')) {
+        return None;
+    }
+    // `/workspace` itself on a checkout at `/`: the root.
+    let rest = if host.is_empty() && rest.is_empty() { &b"/"[..] } else { rest };
+    if host.len() + rest.len() < PATH_BYTES {
+        let whole = host.iter().chain(rest.iter()).chain(core::iter::once(&0u8));
+        for (slot, byte) in out.iter_mut().zip(whole) {
+            *slot = *byte;
+        }
+    } else {
+        for (at, slot) in out.iter_mut().enumerate().take(TOO_LONG_NAME + 2) {
+            *slot = match at {
+                0 => b'/',
+                at if at <= TOO_LONG_NAME => b'x',
+                _ => 0,
+            };
+        }
+    }
+    Some(())
+}
+
+/// Maps `path` to what the guest path names on this machine: under `/workspace`, the checkout's
+/// folder ([`install_workspace`], rewritten into `scratch`); a launcher stub (or stub parent
+/// directory `/target/debug/bin[/<pkg>]`) when it matches an installed guest stub path;
+/// otherwise `path` unchanged. The pointer returned is live while `scratch` is. Lock-free,
+/// zero-allocation, and async-signal-safe.
 #[inline]
-pub(crate) unsafe fn remap_cstr(path: *const c_char) -> *const c_char {
+pub(crate) unsafe fn remap_cstr(path: *const c_char, scratch: &mut PathScratch) -> *const c_char {
     if path.is_null() {
         return path;
     }
@@ -826,6 +947,16 @@ pub(crate) unsafe fn remap_cstr(path: *const c_char) -> *const c_char {
     // SAFETY: caller passes a valid NUL-terminated C string pointer when non-null.
     if unsafe { *path.cast::<u8>() } != b'/' {
         return path;
+    }
+    let workspace = WORKSPACE.load(Ordering::Acquire);
+    if !workspace.is_null() {
+        // SAFETY: published once and never freed for the life of the process.
+        let host = unsafe { &*workspace }.host.as_slice();
+        // SAFETY: caller passes a valid NUL-terminated C string pointer.
+        let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+        if workspace_rewrite(bytes, host, &mut scratch.bytes).is_some() {
+            return scratch.bytes.as_ptr().cast::<c_char>();
+        }
     }
     let ptr = MAP.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -877,7 +1008,7 @@ pub(crate) extern "C" fn remap_execve(
         return -1;
     };
     // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execve`.
-    unsafe { libc::execve(remap_cstr(path), new_argv, new_envp) }
+    unsafe { libc::execve(remap_cstr(path, &mut PathScratch::new()), new_argv, new_envp) }
 }
 
 pub(crate) extern "C" fn remap_execv(path: *const c_char, argv: *const *const c_char) -> c_int {
@@ -887,7 +1018,7 @@ pub(crate) extern "C" fn remap_execv(path: *const c_char, argv: *const *const c_
         return -1;
     };
     // SAFETY: `remap_cstr` and `new_argv` stay live across `execv`.
-    unsafe { libc::execv(remap_cstr(path), new_argv) }
+    unsafe { libc::execv(remap_cstr(path, &mut PathScratch::new()), new_argv) }
 }
 
 pub(crate) extern "C" fn remap_execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
@@ -897,7 +1028,7 @@ pub(crate) extern "C" fn remap_execvp(file: *const c_char, argv: *const *const c
         return -1;
     };
     // SAFETY: `remap_cstr` and `new_argv` stay live across `execvp`.
-    unsafe { libc::execvp(remap_cstr(file), new_argv) }
+    unsafe { libc::execvp(remap_cstr(file, &mut PathScratch::new()), new_argv) }
 }
 
 #[cfg(target_os = "linux")]
@@ -917,7 +1048,7 @@ pub(crate) extern "C" fn remap_execvpe(
         return -1;
     };
     // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execvpe`.
-    unsafe { libc::execvpe(remap_cstr(file), new_argv, new_envp) }
+    unsafe { libc::execvpe(remap_cstr(file, &mut PathScratch::new()), new_argv, new_envp) }
 }
 
 #[cfg(target_os = "macos")]
@@ -938,7 +1069,7 @@ pub(crate) extern "C" fn remap_execvP(
         return -1;
     };
     // SAFETY: `remap_cstr`, `new_path`, and `new_argv` stay live across Darwin `execvP`.
-    unsafe { libc::execvP(remap_cstr(file), new_path, new_argv.cast()) }
+    unsafe { libc::execvP(remap_cstr(file, &mut PathScratch::new()), new_path, new_argv.cast()) }
 }
 
 /// Collects variadic `execl`/`execlp`/`execle` arguments into a tiny 32-pointer stack buffer
@@ -1064,7 +1195,7 @@ pub(crate) extern "C" fn remap_posix_spawn(
     unsafe {
         libc::posix_spawn(
             pid,
-            remap_cstr(path),
+            remap_cstr(path, &mut PathScratch::new()),
             file_actions,
             attrp,
             new_argv.cast::<*mut c_char>(),
@@ -1095,7 +1226,7 @@ pub(crate) extern "C" fn remap_posix_spawnp(
     unsafe {
         libc::posix_spawnp(
             pid,
-            remap_cstr(file),
+            remap_cstr(file, &mut PathScratch::new()),
             file_actions,
             attrp,
             new_argv.cast::<*mut c_char>(),
@@ -1111,9 +1242,9 @@ pub(crate) extern "C" fn remap_posix_spawn_file_actions_addopen(
     oflag: c_int,
     mode: libc::mode_t,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
     unsafe {
-        libc::posix_spawn_file_actions_addopen(file_actions, fildes, remap_cstr(path), oflag, mode)
+        libc::posix_spawn_file_actions_addopen(file_actions, fildes, remap_cstr(path, &mut PathScratch::new()), oflag, mode)
     }
 }
 
@@ -1130,18 +1261,18 @@ pub(crate) extern "C" fn remap_posix_spawn_file_actions_addchdir_np(
     file_actions: *mut libc::posix_spawn_file_actions_t,
     path: *const c_char,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated directory C string.
-    unsafe { posix_spawn_file_actions_addchdir_np(file_actions, remap_cstr(path)) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub directory, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { posix_spawn_file_actions_addchdir_np(file_actions, remap_cstr(path, &mut PathScratch::new())) }
 }
 
 pub(crate) extern "C" fn remap_chdir(path: *const c_char) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated directory C string.
-    unsafe { libc::chdir(remap_cstr(path)) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub directory, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::chdir(remap_cstr(path, &mut PathScratch::new())) }
 }
 
 pub(crate) extern "C" fn remap_opendir(path: *const c_char) -> *mut libc::DIR {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated directory C string.
-    unsafe { libc::opendir(remap_cstr(path)) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub directory, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::opendir(remap_cstr(path, &mut PathScratch::new())) }
 }
 
 pub(crate) extern "C" fn remap_system(command: *const c_char) -> c_int {
@@ -1174,13 +1305,13 @@ pub(crate) extern "C" fn remap_popen(
 }
 
 pub(crate) extern "C" fn remap_stat(path: *const c_char, buf: *mut libc::stat) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::stat(remap_cstr(path), buf) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::stat(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
 pub(crate) extern "C" fn remap_lstat(path: *const c_char, buf: *mut libc::stat) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::lstat(remap_cstr(path), buf) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::lstat(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
 pub(crate) extern "C" fn remap_fstatat(
@@ -1189,20 +1320,20 @@ pub(crate) extern "C" fn remap_fstatat(
     buf: *mut libc::stat,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::fstatat(dirfd, remap_cstr(path), buf, flags) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::fstatat(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, flags) }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) extern "C" fn remap_stat64(path: *const c_char, buf: *mut libc::stat64) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::stat64(remap_cstr(path), buf) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::stat64(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) extern "C" fn remap_lstat64(path: *const c_char, buf: *mut libc::stat64) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::lstat64(remap_cstr(path), buf) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::lstat64(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
 #[cfg(target_os = "linux")]
@@ -1212,8 +1343,8 @@ pub(crate) extern "C" fn remap_fstatat64(
     buf: *mut libc::stat64,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::fstatat64(dirfd, remap_cstr(path), buf, flags) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::fstatat64(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, flags) }
 }
 
 #[cfg(target_os = "linux")]
@@ -1224,13 +1355,13 @@ pub(crate) extern "C" fn remap_statx(
     mask: libc::c_uint,
     buf: *mut libc::statx,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::statx(dirfd, remap_cstr(path), flags, mask, buf) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::statx(dirfd, remap_cstr(path, &mut PathScratch::new()), flags, mask, buf) }
 }
 
 pub(crate) extern "C" fn remap_access(path: *const c_char, amode: c_int) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::access(remap_cstr(path), amode) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::access(remap_cstr(path, &mut PathScratch::new()), amode) }
 }
 
 pub(crate) extern "C" fn remap_faccessat(
@@ -1239,16 +1370,16 @@ pub(crate) extern "C" fn remap_faccessat(
     amode: c_int,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::faccessat(dirfd, remap_cstr(path), amode, flags) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::faccessat(dirfd, remap_cstr(path, &mut PathScratch::new()), amode, flags) }
 }
 
 pub(crate) extern "C" fn remap_realpath(
     path: *const c_char,
     resolved: *mut c_char,
 ) -> *mut c_char {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::realpath(remap_cstr(path), resolved) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::realpath(remap_cstr(path, &mut PathScratch::new()), resolved) }
 }
 
 pub(crate) extern "C" fn remap_readlink(
@@ -1256,8 +1387,8 @@ pub(crate) extern "C" fn remap_readlink(
     buf: *mut c_char,
     bufsiz: libc::size_t,
 ) -> libc::ssize_t {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::readlink(remap_cstr(path), buf, bufsiz) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::readlink(remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
 }
 
 pub(crate) extern "C" fn remap_readlinkat(
@@ -1266,16 +1397,16 @@ pub(crate) extern "C" fn remap_readlinkat(
     buf: *mut c_char,
     bufsiz: libc::size_t,
 ) -> libc::ssize_t {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::readlinkat(dirfd, remap_cstr(path), buf, bufsiz) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::readlinkat(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
 }
 
 pub(crate) extern "C" fn remap_fopen(
     path: *const c_char,
     mode: *const c_char,
 ) -> *mut libc::FILE {
-    // SAFETY: `remap_cstr` returns either `path` or a `'static` NUL-terminated C string.
-    unsafe { libc::fopen(remap_cstr(path), mode) }
+    // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
+    unsafe { libc::fopen(remap_cstr(path, &mut PathScratch::new()), mode) }
 }
 
 pub(crate) unsafe extern "C" fn remap_open(
@@ -1283,7 +1414,9 @@ pub(crate) unsafe extern "C" fn remap_open(
     oflag: c_int,
     mut args: ...
 ) -> c_int {
-    let remapped = unsafe { remap_cstr(path) };
+    // Named: the rewritten path lives in it across the `open` below.
+    let mut scratch = PathScratch::new();
+    let remapped = unsafe { remap_cstr(path, &mut scratch) };
     if (oflag & libc::O_CREAT) != 0 {
         let mode: libc::c_uint = unsafe { args.next_arg() };
         unsafe { libc::open(remapped, oflag, mode) }
@@ -1298,7 +1431,9 @@ pub(crate) unsafe extern "C" fn remap_openat(
     oflag: c_int,
     mut args: ...
 ) -> c_int {
-    let remapped = unsafe { remap_cstr(path) };
+    // Named: the rewritten path lives in it across the `open` below.
+    let mut scratch = PathScratch::new();
+    let remapped = unsafe { remap_cstr(path, &mut scratch) };
     if (oflag & libc::O_CREAT) != 0 {
         let mode: libc::c_uint = unsafe { args.next_arg() };
         unsafe { libc::openat(dirfd, remapped, oflag, mode) }
@@ -1319,6 +1454,42 @@ mod tests {
         alloc_scratch_slots, derive_dir_entries, derive_host_root, parse_entries,
         remap_cmd_cstr_malloc_with, remap_cstr_list_with, rewrite_bytes, rewrite_search_path,
     };
+    use super::{PATH_BYTES, TOO_LONG_NAME, workspace_rewrite};
+
+    /// The rewritten path, up to its NUL, in `out`.
+    fn rewritten<'o>(input: &[u8], host: &[u8], out: &'o mut [u8; PATH_BYTES]) -> Option<&'o [u8]> {
+        out.fill(0xAA);
+        workspace_rewrite(input, host, out)?;
+        let end = out.iter().position(|&b| b == 0).expect("a NUL ends the rewrite");
+        Some(&out[..end])
+    }
+
+    /// D96 (3) on macOS: a test's `env!("CARGO_MANIFEST_DIR")` (`/workspace/<dir>`) and every
+    /// path beneath it name the checkout's folder; a path that only starts with the same bytes
+    /// (`/workspacex`) or lies elsewhere is not touched; a rewrite past `PATH_MAX` is one name
+    /// longer than `NAME_MAX`, so the call fails `ENAMETOOLONG` as the host path would, never
+    /// another path. Remove the boundary check in `workspace_rewrite` and the `/workspacex` row
+    /// fails; remove the length check and the long row overruns into a wrong path.
+    #[test]
+    fn workspace_paths_name_the_checkout_and_nothing_else() {
+        let host = b"/Volumes/Projects/blaze";
+        let out = &mut [0u8; PATH_BYTES];
+        assert_eq!(rewritten(b"/workspace", host, out), Some(&b"/Volumes/Projects/blaze"[..]));
+        assert_eq!(rewritten(b"/workspace/", host, out), Some(&b"/Volumes/Projects/blaze/"[..]));
+        assert_eq!(
+            rewritten(b"/workspace/crates/blaze-std/src/tests/reach.rs", host, out),
+            Some(&b"/Volumes/Projects/blaze/crates/blaze-std/src/tests/reach.rs"[..])
+        );
+        assert_eq!(rewritten(b"/workspacex/a", host, out), None, "a longer first component is another folder");
+        assert_eq!(rewritten(b"/target/debug/bin/app/cli", host, out), None);
+        assert_eq!(rewritten(b"/tmp/workspace/a", host, out), None, "only a path that starts at the guest root");
+        assert_eq!(rewritten(b"/workspace", b"", out), Some(&b"/"[..]), "a checkout at the root");
+        let mut long = [b'a'; PATH_BYTES];
+        long[..b"/workspace/".len()].copy_from_slice(b"/workspace/");
+        let refused = rewritten(&long, host, out).expect("under the guest root");
+        assert_eq!(refused.len(), 1 + TOO_LONG_NAME);
+        assert!(refused.starts_with(b"/x") && refused.iter().skip(1).all(|&b| b == b'x'));
+    }
 
     #[test]
     fn parse_valid_and_rejects_malformed() {

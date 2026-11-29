@@ -1,6 +1,6 @@
 //! Deterministic CBOR (RFC 8949 section 4.2.1, plus dCBOR's numeric reduction): the only encoding harness writes.
 //!
-//! [`encode`] serializes a value through serde into a CBOR data model value, makes it canonical, and writes it:
+//! [`encode`] writes a [`ToValue`] type's [`Value`] canonical:
 //!
 //! - every map's entries sorted by the bytes of their encoded keys (for text keys: shorter first, then bytewise);
 //! - integers and lengths in their shortest form, definite lengths only (no indefinite arrays, maps or strings);
@@ -8,106 +8,143 @@
 //!   value (in the range of a 64-bit integer) written as that integer, `-0.0` as `0`.
 //!
 //! The kernel's codec (`mcp/src/cbor.ts`) applies the same rules, so both sides write the same bytes for the same
-//! value. [`decode`] reads one whole item and refuses trailing bytes; it accepts any well-formed CBOR, canonical or not.
-use ciborium::value::{Integer, Value};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+//! value. [`decode`] reads one whole item into a [`FromValue`] type and refuses trailing bytes. It reads through
+//! blaze-cbor, which refuses bytes that break the encoding's rules (a non-shortest head, keys out of order, an
+//! indefinite length): everything harness and the kernel write keeps them, so only a writer's bug is refused, named.
+//!
+//! The heads come from blaze-cbor's writers; the walk here is blaze-cbor's [`blaze_cbor::write_into`] with one
+//! change, the numeric reduction, which blaze-cbor does not offer (listed as its gap).
+#![blaze::sans_io]
 
-/// Why bytes are not the value asked for (or a value cannot be written).
-#[derive(Debug)]
-pub struct Error(pub String);
+use core::alloc::Allocator;
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+use blaze_cbor::{Limits, write};
+use blaze_data::{Cursor, FromValue, Int, Order, ShapeError, ToValue, Value, Visit, Walk};
+use blaze_own::Vec;
+use blaze_text::{Put, PutDisplay, Show, Writes};
+
+/// Why bytes are not the value asked for: not one deterministic-CBOR item (where, and why), or an item that is not
+/// the type (the path in it, and why).
+pub enum Error<A: Allocator> {
+    Cbor(blaze_cbor::Error),
+    Shape(ShapeError<A>),
+}
+
+impl<A: Allocator> Show for Error<A> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::Cbor(e) => _ = out.str("CBOR at byte ").int(e.at).str(": ").str(e.why),
+            Self::Shape(e) => _ = out.put_display(e),
+        }
     }
 }
 
-impl std::error::Error for Error {}
+/// The bridge `{}` and `core::error::Error` need; the text is [`Show`]'s.
+impl<A: Allocator> core::fmt::Display for Error<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
 
-/// `v` as deterministic CBOR.
-///
-/// # Panics
-/// Only for a value serde cannot represent in CBOR's data model (a map key that is not a value): no type in this crate.
+/// For `unwrap` and `assert!` in tests: the same text.
+impl<A: Allocator> core::fmt::Debug for Error<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+impl<A: Allocator> core::error::Error for Error<A> {}
+
+/// `v` as deterministic CBOR in `alloc` (its value and the walk's stack in `alloc` too, freed before it returns).
 #[must_use]
-pub fn encode<T: Serialize + ?Sized>(v: &T) -> Vec<u8> {
-    let value = Value::serialized(v).unwrap_or_else(|e| panic!("harness-proto: a value CBOR cannot hold: {e}"));
-    let mut out = Vec::new();
-    ciborium::into_writer(&canonical(value), &mut out).expect("writing CBOR into a Vec cannot fail");
+pub fn encode<T: ToValue<A> + ?Sized, A: Allocator + Clone>(v: &T, alloc: A) -> Vec<u8, A> {
+    let value = v.to_value(alloc.clone());
+    let mut out = Vec::new_in(alloc.clone());
+    write_value(&value, &mut out, alloc);
     out
 }
 
-/// One whole CBOR item as `T`, with nothing after it.
+/// `value` as deterministic CBOR appended to `out`, the walk's stack and each map's key order in `scratch`.
+pub fn write_value<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Value<A>, out: &mut Vec<u8, B>, scratch: S) {
+    for visit in Walk::new_in(value, Order::LengthFirst, scratch) {
+        match visit {
+            Visit::Leaf(Value::Null) => write::null(out),
+            Visit::Leaf(Value::Bool(b)) => write::boolean(out, *b),
+            Visit::Leaf(Value::Int(n)) => write::int(out, *n),
+            Visit::Leaf(Value::Float(x)) => match reduce(*x) {
+                Some(n) => write::int(out, n),
+                None => write::float(out, *x),
+            },
+            Visit::Leaf(Value::Text(text)) => write::text(out, text.as_str()),
+            Visit::Leaf(Value::Bytes(bytes)) => write::bytes(out, bytes.as_slice()),
+            Visit::Leaf(Value::List(_) | Value::Map(_)) => unreachable!("a walk visits containers as starts"),
+            Visit::StartList(list) => write::array(out, wide(list.len())),
+            Visit::StartMap(map) => write::map(out, wide(map.len())),
+            Visit::Key(_, key) => write::text(out, key),
+            Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => {}
+        }
+    }
+}
+
+/// One whole CBOR item as a `T` in `alloc`, with nothing after it.
 ///
 /// # Errors
-/// Bytes that are not one well-formed item, or an item that is not a `T` (named in the error).
-pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    let mut r = bytes;
-    let v: T = ciborium::from_reader(&mut r).map_err(|e| Error(format!("{} as CBOR: {e}", std::any::type_name::<T>())))?;
-    if !r.is_empty() {
-        return Err(Error(format!("{} trailing bytes after one CBOR item", r.len())));
-    }
-    Ok(v)
+/// Bytes that are not one well-formed deterministic item, or an item that is not a `T` (its path named).
+pub fn decode<T: FromValue<A>, A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<T, Error<A>> {
+    let value = read(bytes, alloc)?;
+    Cursor::root(&value, alloc).get::<T>().map_err(Error::Shape)
 }
 
-/// `v` canonical: maps sorted by encoded key, floats reduced.
-#[must_use]
-pub fn canonical(v: Value) -> Value {
-    match v {
-        Value::Map(entries) => {
-            let mut keyed: Vec<(Vec<u8>, Value, Value)> = entries
-                .into_iter()
-                .map(|(k, v)| {
-                    let k = canonical(k);
-                    let mut kb = Vec::new();
-                    ciborium::into_writer(&k, &mut kb).expect("writing CBOR into a Vec cannot fail");
-                    (kb, k, canonical(v))
-                })
-                .collect();
-            keyed.sort_by(|a, b| a.0.cmp(&b.0));
-            Value::Map(keyed.into_iter().map(|(_, k, v)| (k, v)).collect())
-        }
-        Value::Array(a) => Value::Array(a.into_iter().map(canonical).collect()),
-        Value::Tag(t, inner) => Value::Tag(t, Box::new(canonical(*inner))),
-        Value::Float(f) => reduce(f),
-        v => v,
-    }
+/// One whole CBOR item as a [`Value`] in `alloc`: what [`decode`] reads before the type does.
+///
+/// # Errors
+/// Bytes that are not one well-formed deterministic item.
+pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Value<A>, Error<A>> {
+    blaze_cbor::read_in(bytes, Limits::SHIPPED, alloc).map_err(Error::Cbor)
 }
 
-/// dCBOR's numeric reduction: a float with an integral value a 64-bit integer holds is that integer.
-fn reduce(f: f64) -> Value {
+/// dCBOR's numeric reduction: a float with an integral value a 64-bit integer holds is that integer (`-0.0` is `0`).
+fn reduce(f: f64) -> Option<Int> {
     const TWO_63: f64 = 9_223_372_036_854_775_808.0;
     const TWO_64: f64 = 18_446_744_073_709_551_616.0;
-    if f.is_finite() && f.fract() == 0.0 {
-        if (0.0..TWO_64).contains(&f) {
-            return Value::Integer(Integer::from(f as u64));
-        }
-        if (-TWO_63..0.0).contains(&f) {
-            return Value::Integer(Integer::from(f as i64));
-        }
+    if !f.is_finite() {
+        return None;
     }
-    Value::Float(f)
+    if (0.0..TWO_64).contains(&f) {
+        // In range, so the cast truncates toward zero exactly; integral when it comes back equal.
+        let n = f as u64;
+        return (n as f64 == f).then(|| Int::from_u64(n));
+    }
+    if (-TWO_63..0.0).contains(&f) {
+        let n = f as i64;
+        return (n as f64 == f).then(|| Int::from_i64(n));
+    }
+    None
+}
+
+fn wide(n: usize) -> u64 {
+    match u64::try_from(n) {
+        Ok(n) => n,
+        Err(_) => unreachable!("harness's targets have a 64-bit `usize`"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use blaze_data::Map;
+    use blaze_own::String;
+    use blaze_own::testing::TestHeap;
 
-    /// The canonical form, by example: keys shorter-first then bytewise (not serde's field order, not alphabetical),
+    /// The canonical form, by example: keys shorter-first then bytewise (not the fields' order, not alphabetical),
     /// shortest ints, floats reduced to integers or the shortest exact width.
     #[test]
     fn canonical_bytes() {
-        #[derive(Serialize)]
-        struct S {
-            zz: u64,
-            a: f64,
-            bb: f64,
-            c: f64,
-        }
-        let b = encode(&S { zz: 500, a: 2.0, bb: 0.5, c: 0.1 });
+        let a = TestHeap;
+        let v = blaze_data::value!(in a; {"zz": 500u64, "a": 2.0, "bb": 0.5, "c": 0.1});
+        let b = encode(&v, a);
         assert_eq!(
-            b,
+            b.as_slice(),
             [
                 0xa4, // map(4)
                 0x61, b'a', 0x02, // "a": 2 (an integral float is an integer)
@@ -116,9 +153,10 @@ mod tests {
                 0x62, b'z', b'z', 0x19, 0x01, 0xf4, // "zz": 500 in two bytes
             ]
         );
-        let mut m = BTreeMap::new();
-        m.insert("-0".to_owned(), -0.0f64);
-        assert_eq!(encode(&m), [0xa1, 0x62, b'-', b'0', 0x00]);
-        assert!(decode::<u64>(&[0x01, 0x02]).is_err(), "trailing bytes are refused");
+        let mut m = Map::new_in(a);
+        m.insert(String::from_str_in("-0", a), Value::Float(-0.0));
+        assert_eq!(encode(&Value::Map(m), a).as_slice(), [0xa1, 0x62, b'-', b'0', 0x00]);
+        assert!(decode::<u64, _>(&[0x01, 0x02], a).is_err(), "trailing bytes are refused");
+        assert!(decode::<u64, _>(&[0x18, 0x01], a).is_err(), "a head not in its shortest form is refused");
     }
 }

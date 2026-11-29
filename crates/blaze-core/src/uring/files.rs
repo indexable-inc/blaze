@@ -29,7 +29,7 @@ use std::{
 };
 
 use blaze_mem::RegionVec;
-use blaze_sys::{linux::OpenFlags, posix::proc};
+use blaze_sys::{linux::{OpenFlags, Unlink}, posix::proc};
 
 use super::{
     flight::{error, failed, filled, raw, spare_of},
@@ -243,7 +243,7 @@ fn push_temporary(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
     put(into, b".")?;
     put(into, leaf)?;
     put(into, b".")?;
-    put_decimal(into, u64::from(std::process::id()))?;
+    put_decimal(into, u64::from(blaze_sys::posix::thread::getpid().cast_unsigned()))?;
     put(into, b"-")?;
     put_decimal(into, n)?;
     put(into, b".tmp")?;
@@ -904,7 +904,7 @@ impl Uring {
             }
             (Kind::Remove, phase) => {
                 sqes[0] =
-                    unlink(name(0), if phase == EMPTYING { libc::AT_REMOVEDIR } else { 0 }, ud(0));
+                    unlink(name(0), if phase == EMPTYING { Unlink::Dir.bits() as i32 } else { 0 }, ud(0));
                 1
             }
             (Kind::Link, _) => {

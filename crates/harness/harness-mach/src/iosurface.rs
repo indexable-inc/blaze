@@ -2,8 +2,11 @@
 //! and the receiver turns the right back into the same surface (`IOSurfaceLookupFromMachPort`), memory shared, no copy.
 //! The surface stays alive while either side holds it; the host makes each ring's surfaces once and the app holds them
 //! until the next ring.
+//!
+//! Driver over IOSurface and CoreFoundation.
+use core::ffi::c_void;
+
 use crate::SendRight;
-use std::ffi::c_void;
 
 #[link(name = "IOSurface", kind = "framework")]
 unsafe extern "C" {
@@ -20,7 +23,6 @@ unsafe extern "C" {
 }
 
 /// An IOSurfaceRef this process holds one reference to (released on drop).
-#[derive(Debug)]
 pub struct Surface(*mut c_void);
 
 impl Surface {
@@ -49,7 +51,7 @@ impl Surface {
         // SAFETY: a live IOSurfaceRef; the returned port is a send right we own.
         let p = unsafe { IOSurfaceCreateMachPort(self.0) };
         if p == 0 {
-            return Err(crate::Error("IOSurfaceCreateMachPort returned MACH_PORT_NULL".into()));
+            return Err(crate::Error::SurfacePort);
         }
         // SAFETY: a send right IOSurfaceCreateMachPort gave us.
         Ok(unsafe { SendRight::from_raw(p) })
@@ -60,7 +62,7 @@ impl Surface {
         // SAFETY: a send right we hold; the result is +1 (Create rule) or NULL.
         let s = unsafe { IOSurfaceLookupFromMachPort(port.raw()) };
         if s.is_null() {
-            return Err(crate::Error(format!("IOSurfaceLookupFromMachPort(port {}) found no surface", port.raw())));
+            return Err(crate::Error::SurfaceLookup { port: port.raw() });
         }
         Ok(Self(s))
     }

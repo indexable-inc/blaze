@@ -33,7 +33,6 @@ blaze-consteval	30	0	4	64
 blaze-core	891	1	19	1200
 blaze-ctx	6	0	0	42
 blaze-data	1	0	1	0
-blaze-dbsp	0	0	6	0
 blaze-deflate	11	0	1	6
 blaze-ed25519	3	0	0	1
 blaze-emit	0	0	22	22
@@ -73,8 +72,6 @@ blaze-manifest	156	1	0	774
 blaze-math	0	0	0	1
 blaze-mem	46	1	5	39
 blaze-memchr	2	0	1	4
-blaze-memo	100	1	8	114
-blaze-memo-macros	2	1	0	36
 blaze-new	27	1	0	44
 blaze-own	67	0	29	38
 blaze-parquet	0	0	2	0

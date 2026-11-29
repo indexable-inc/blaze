@@ -340,10 +340,47 @@ fn two_principals_or_two_bindings_are_refused() {
     assert!(fx.t.dynamic(&[r.iter, r.item_u8, r.item_u16]).is_err(), "Item = u8 and Item = u16");
 }
 
+/// CI's crash of `two_principals_or_two_bindings_are_refused` (glibc "corrupted double-linked
+/// list" when `fx` dropped): `dynamic`'s `Err` (a 16-byte-aligned `CheckError`) must not be
+/// written past its result slot into `fx`, whose trailing `Vec`s would then free garbage. The
+/// fields' capacity and length are the same after the `Err` calls as before; the control does
+/// the same around an `Ok` call. A miscompile that writes the error over `fx` fails the first
+/// `assert_eq!` deterministically instead of crashing later in the allocator.
+///
+/// Prints: `test suite::dyn_objects::dynamic_error_leaves_the_world_unwritten ... ok`
+#[test]
+fn dynamic_error_leaves_the_world_unwritten() {
+    let (mut fx, r) = rows();
+    let before = fx.trailing_raw();
+    let e = fx.t.dynamic(&[r.a, r.iter]);
+    assert!(e.is_err(), "dyn A + Iterator");
+    assert_eq!(fx.trailing_raw(), before, "after `dyn A + Iterator`'s Err");
+    let e = fx.t.dynamic(&[r.iter, r.item_u8, r.item_u16]);
+    assert!(e.is_err(), "Item = u8 and Item = u16");
+    assert_eq!(fx.trailing_raw(), before, "after `Item = u8 + Item = u16`'s Err");
+}
+
+/// The control: an `Ok` call leaves the same fields as they were.
+///
+/// Prints: `test suite::dyn_objects::dynamic_ok_leaves_the_world_unwritten ... ok`
+#[test]
+fn dynamic_ok_leaves_the_world_unwritten() {
+    let (mut fx, r) = rows();
+    let before = fx.trailing_raw();
+    let ok = fx.t.dynamic(&[r.a]);
+    assert!(ok.is_ok(), "dyn A");
+    assert_eq!(fx.trailing_raw(), before, "after `dyn A`'s Ok");
+}
+
 /// `fn f(x: &dyn Bad, y: &dyn Bad, z: &dyn Tr, w: &dyn Ok) {}` over `trait Bad { fn new() ->
 /// u8; }`, `trait Tr { const N: u8; }`, `trait Ok { fn m(&self) -> u8; }`: the codes, names
 /// and rules of the body's diagnostics.
 fn dyn_incompatible_diags() -> Vec<(&'static str, Option<Name>, Option<crate::dyn_compat::DynRule>)> {
+    dyn_incompatible_diags_with(Plant::None)
+}
+
+/// [`dyn_incompatible_diags`] checked under `plant`.
+fn dyn_incompatible_diags_with(plant: Plant) -> Vec<(&'static str, Option<Name>, Option<crate::dyn_compat::DynRule>)> {
     use crate::dyn_compat::{MemberFacts, MemberShape};
     let mut fx = Fx::new();
     let sized = fx.tr("Sized", 1, Vec::new(), &[]);
@@ -371,7 +408,7 @@ fn dyn_incompatible_diags() -> Vec<(&'static str, Option<Name>, Option<crate::dy
         let _ = b.param(p);
     }
     let root = b.block(&[], None);
-    let c = check_body(&fx, &b, fx.key_of("f"), root, Plant::None, InferPlant::None);
+    let c = check_body(&fx, &b, fx.key_of("f"), root, plant, InferPlant::None);
     let rule = |d: &crate::diag::Diag| match d.because {
         Some(crate::diag::Because::Dyn { rule, .. }) => Some(rule),
         _ => None,
@@ -401,13 +438,11 @@ fn dyn_incompatible_trait_is_e0038_once() {
     assert_eq!(dyn_incompatible_diags(), dyn_incompatible_want());
 }
 
-/// Control: with every member taken as compatible (`PLANT_ALL_COMPATIBLE`, the state before
+/// Control: with every member taken as compatible (`Plant::DynAllCompatible`, the state before
 /// the rule was wired) the case above must miss.
 #[test]
 fn control_dyn_incompatible_unreported() {
-    crate::dyn_compat::PLANT_ALL_COMPATIBLE.with(|p| p.set(true));
-    let got = dyn_incompatible_diags();
-    crate::dyn_compat::PLANT_ALL_COMPATIBLE.with(|p| p.set(false));
+    let got = dyn_incompatible_diags_with(Plant::DynAllCompatible);
     assert!(got.is_empty() && got != dyn_incompatible_want(), "the planted bug was not caught: {got:?}");
 }
 
@@ -451,7 +486,7 @@ fn dyn_in_a_field_or_a_bodiless_signature_is_e0038() {
         (DiagCode::DynIncompatible, 0, 0, Some(Name::of("N")), Some((tr, DynRule::AssocConst))),
     ];
     for item in [s, take] {
-        let mut out = blaze_own::Vec::new_in(blaze_own::Alloc::global());
+        let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
         item_dyn_findings(&fx, item, &mut out).expect("the fixture answers");
         let got: Vec<_> = out
             .iter()

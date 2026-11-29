@@ -45,7 +45,7 @@ fn started() -> io::Result<()> {
     static STARTED: OnceLock<i32> = OnceLock::new();
     let code = *STARTED.get_or_init(|| {
         // SAFETY: all zeros is a valid `WSADATA` for the call to fill.
-        let mut data: WSADATA = unsafe { std::mem::zeroed() };
+        let mut data: WSADATA = unsafe { core::mem::zeroed() };
         // SAFETY: version 2.2 and the data to write.
         unsafe { WSAStartup(0x202, &mut data) }
     });
@@ -72,7 +72,7 @@ fn stream(family: u16) -> io::Result<OwnedSocket> {
             i32::from(family),
             SOCK_STREAM,
             protocol,
-            std::ptr::null(),
+            core::ptr::null(),
             0,
             WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
         )
@@ -99,7 +99,7 @@ impl SockAddr {
 
 fn sockaddr(root: &Path, at: &Address) -> io::Result<SockAddr> {
     // SAFETY: all zeros is a valid `SOCKADDR_STORAGE`.
-    let mut storage: SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+    let mut storage: SOCKADDR_STORAGE = unsafe { core::mem::zeroed() };
     let (len, family) = match at {
         Address::Unix(name) => {
             let path = std::path::absolute(root.join(name.as_str()))?;
@@ -179,7 +179,7 @@ impl Listener {
             return None;
         }
         // SAFETY: all zeros is a valid `SOCKADDR_STORAGE`.
-        let mut storage: SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+        let mut storage: SOCKADDR_STORAGE = unsafe { core::mem::zeroed() };
         let mut len = size_of::<SOCKADDR_STORAGE>() as i32;
         // SAFETY: an open socket and room of the length given.
         if unsafe { getsockname(raw(&self.socket), (&raw mut storage).cast(), &mut len) } != 0 {
@@ -389,9 +389,9 @@ impl Connecting {
                 raw(&socket),
                 self.address.ptr(),
                 self.address.len,
-                std::ptr::null(),
+                core::ptr::null(),
                 0,
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 overlapped,
             )
         };
@@ -405,7 +405,7 @@ impl Connecting {
         // So the socket is connected in every call that asks (shutdown, its names).
         // SAFETY: a connected socket; the option takes no value.
         if unsafe {
-            setsockopt(raw(&socket), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, std::ptr::null(), 0)
+            setsockopt(raw(&socket), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, core::ptr::null(), 0)
         } != 0
         {
             return Err(last());
@@ -443,7 +443,7 @@ fn connect_ex(socket: &OwnedSocket) -> io::Result<ConnectEx> {
             (&raw mut function).cast(),
             size_of::<LPFN_CONNECTEX>() as u32,
             &mut got,
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             None,
         )
     };
@@ -490,7 +490,7 @@ pub(super) unsafe fn recv(
     unsafe { flags.write(0) };
     // SAFETY: an open socket; Winsock takes the `WSABUF` before it returns, and the bytes it
     // names, the flags and the `OVERLAPPED` are the request's, kept until its completion.
-    let ok = unsafe { WSARecv(socket, &buffer, 1, std::ptr::null_mut(), flags, overlapped, None) };
+    let ok = unsafe { WSARecv(socket, &buffer, 1, core::ptr::null_mut(), flags, overlapped, None) };
     pending(ok == 0)
 }
 
@@ -509,7 +509,7 @@ pub(super) unsafe fn send(
     let buffer =
         WSABUF { len: bytes.len().min(u32::MAX as usize) as u32, buf: bytes.as_ptr().cast_mut() };
     // SAFETY: as in `recv`; the bytes are only read.
-    let ok = unsafe { WSASend(socket, &buffer, 1, std::ptr::null_mut(), 0, overlapped, None) };
+    let ok = unsafe { WSASend(socket, &buffer, 1, core::ptr::null_mut(), 0, overlapped, None) };
     pending(ok == 0)
 }
 

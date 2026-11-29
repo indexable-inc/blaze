@@ -714,23 +714,22 @@ where
     }
 }
 
-/// What the person running the test gave, the ONE narrowing outside the test's code:
-/// `BLAZE_SIM_SEED` and `BLAZE_SIM_SEEDS`, read from the test entry's own environment (the
-/// process's start block, as `main`'s launcher reads it), never from `std::env`.
-fn given_by_the_person() -> Result<SeedsGiven, alloc::string::String> {
-    let block = crate::rt::process_start()?;
-    let env = crate::env::Env::new(crate::env::Vars::process(block), crate::Plant::None);
-    SeedsGiven::parse(var(&env, seeds::SEED_VAR)?, var(&env, seeds::SEEDS_VAR)?)
+/// The test entry's own environment: the process's start block, as `main`'s launcher reads
+/// it, never `std::env`. A test entry hands its errors to no one, so a failure panics naming it.
+fn entry_env() -> crate::env::Env {
+    match crate::rt::process_start() {
+        Ok(block) => crate::env::Env::new(crate::env::Vars::process(block), crate::Plant::None),
+        Err(why) => panic!("bstd::test: {why}"),
+    }
 }
 
-/// `BLAZE_SIM_TAPE` of the test entry's environment, as `given_by_the_person` reads the seed:
-/// one case's tape as blaze-sim's text, for the drawn half.
-#[cfg(any(test, feature = "sim-draws"))]
-fn tape_by_the_person() -> Result<Option<alloc::string::String>, alloc::string::String> {
-    let block = crate::rt::process_start()?;
-    let env = crate::env::Env::new(crate::env::Vars::process(block), crate::Plant::None);
-    // alloc: once per test, the tape's text out of the environment it is read from.
-    Ok(var(&env, blaze_sim::search::TAPE)?.map(alloc::string::String::from))
+/// What the person running the test gave, the ONE narrowing outside the test's code:
+/// `BLAZE_SIM_SEED` and `BLAZE_SIM_SEEDS` of the test entry's environment ([`entry_env`]).
+fn given_by_the_person(env: &crate::env::Env) -> SeedsGiven {
+    match SeedsGiven::read(var(env, seeds::SEED_VAR), var(env, seeds::SEEDS_VAR)) {
+        Ok(given) => given,
+        Err(why) => panic!("bstd::test: {why}"),
+    }
 }
 
 /// A test with drawn parameters (D109): the person's seed, count and tape, the crate's kept
@@ -741,23 +740,26 @@ where
     B: Fn(&mut Given<'_>, &super::param::Draws<'_>) -> Result<R, Refused>,
     R: Outcome,
 {
-    let (world, tape) = match given_by_the_person().and_then(|world| tape_by_the_person().map(|tape| (world, tape))) {
-        Ok(given) => given,
-        Err(why) => panic!("bstd::test: {why}"),
-    };
+    let env = entry_env();
+    let world = given_by_the_person(&env);
+    // `BLAZE_SIM_TAPE`: one case's tape as blaze-sim's text, read in place from the environment.
+    let tape = var(&env, blaze_sim::search::TAPE);
     let kept = test.setup.kept.map(|(text, krate)| blaze_sim::kept::File::new(text, krate));
-    let given = super::drawn::DrawnGiven { world, tape: tape.as_deref() };
+    let given = super::drawn::DrawnGiven { world, tape };
     if let Err(report) = super::drawn::run(test, given, kept, alloc, body) {
         panic!("{}", report.as_str());
     }
 }
 
-/// The variable `name` of the test entry's environment.
-fn var<'e>(env: &'e crate::env::Env, name: &'static str) -> Result<Option<&'e str>, alloc::string::String> {
-    // alloc: an error's message.
-    let var = crate::env::VarName::new(name).map_err(|_| alloc::format!("{name} is no variable's name"))?;
-    // alloc: an error's message.
-    env.get(&var).map_err(|_| alloc::format!("{name} could not be read"))
+/// The variable `name` of the test entry's environment; a panic naming it when it cannot be read.
+fn var<'e>(env: &'e crate::env::Env, name: &'static str) -> Option<&'e str> {
+    let Ok(var) = crate::env::VarName::new(name) else {
+        panic!("bstd::test: {name} is no variable's name");
+    };
+    match env.get(&var) {
+        Ok(value) => value,
+        Err(why) => panic!("bstd::test: {name} could not be read: {why}"),
+    }
 }
 
 /// What `#[bstd::test]` expands to when its parameters are grants: `body` (the launcher's,
@@ -787,10 +789,7 @@ where
     // The person's seed and count narrow only a test that has seeds: one run once has none.
     let given = match test.planned.once {
         true => SeedsGiven::NOTHING,
-        false => match given_by_the_person() {
-            Ok(given) => given,
-            Err(why) => panic!("bstd::test: {why}"),
-        },
+        false => given_by_the_person(&entry_env()),
     };
     let broken = match simulated(&test, given, alloc, &body) {
         Ok(_) => return,
@@ -920,10 +919,11 @@ where
         Err(why) => could_not(test, &why, alloc),
     };
     for file in laid.iter() {
-        let lay = crate::path::Path::new(file.name.as_str())
-            .map_err(|why| alloc::format!("{why}"))
-            .and_then(|path| fs.root().publish_synced(&cx, &path, crate::fs::Content::bytes(file.bytes)).map_err(|why| alloc::format!("{why}")));
-        if let Err(why) = lay {
+        let path = match crate::path::Path::new(file.name.as_str()) {
+            Ok(path) => path,
+            Err(why) => could_not(test, &why, alloc),
+        };
+        if let Err(why) = fs.root().publish_synced(&cx, &path, crate::fs::Content::bytes(file.bytes)) {
             could_not(test, &why, alloc);
         }
     }

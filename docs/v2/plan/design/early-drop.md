@@ -13,7 +13,7 @@ use. A crate without the attribute builds to the same MIR as before (`superset-o
 
 ## 1. Which values
 
-`drop_class(ty)` (`hir_ty_mir::mir::early_drop::class`) is `None` (no drop glue), `Early` or
+`drop_class(ty)` (not built; the old front end's was `hir_ty_mir::mir::early_drop::class`) is `None` (no drop glue), `Early` or
 `Scoped(why)`, decided on the type alone, the same in every crate and every body:
 
 - **No `Drop` impl of its own** (a struct, enum, tuple, array, closure by its captures): early
@@ -33,7 +33,7 @@ use. A crate without the attribute builds to the same MIR as before (`superset-o
   nothing it is an error.
 - A type parameter, an opaque or unnormalized alias, `dyn Trait`, a coroutine: scoped.
 
-**Frees-only** (`hir_ty_pure::drop_effects`, the effect walk's summary of the impl's `drop` in
+**Frees-only** (the effect walk's summary of the impl's `drop` in
 its own where-clauses): its kinds are within `Alloc` (the global allocator; the walk does not
 split allocate from free, and both touch only the heap) and `Open` (a type argument's drop,
 which each use's type answers). No `Io`, `Env`, `Clock`, `Thread`, `MutableState`, `Address`,
@@ -56,7 +56,7 @@ every instance (`Vec<T>` in `fn f<T>`). Acceptance and timing never depend on th
 path and nothing that may hold a borrow of it is live. What is still initialized at the end of
 its scope is dropped there as today.
 
-**How** (`hir_ty_mir::mir::early_drop`, on the built body, before the borrow checker, where
+**How** (a pass on the built body, before the borrow checker, where
 `#![blaze::handles]` runs): the pass only *inserts* `Drop(x)` terminators. The scope-end and
 unwind drops stay, find `x` uninitialized and are elaborated away, so drop flags and partial
 moves are drop elaboration's as today, and a wrong insertion can never free twice: a use after

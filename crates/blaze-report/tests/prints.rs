@@ -1,7 +1,8 @@
-//! The guard of the one writer (`blaze_report::out`): std's `println!`, `print!`, `eprintln!`
-//! and `eprint!` panic when their stream's reader is gone (`blaze --version | head -1`), so a
-//! command's path writes with `blaze_report::outln!`, `out!`, `errln!` and `err!`, which end
-//! the process quietly then. This holds each crate to the number of std's macros it has left
+//! The guard of the one writer (bstd's `Out`, the grant `main` names): std's `println!`,
+//! `print!`, `eprintln!` and `eprint!` panic when their stream's reader is gone
+//! (`blaze --version | head -1`) and write through ambient stdio, so a command's path writes
+//! through the `Out` it was handed (`out.line(cx, ..)`), whose closed pipe is a typed error.
+//! This holds each crate to the number of std's macros it has left
 //! (`prints.txt`): a crate's number may fall, and its row is then lowered in the same change;
 //! it never rises, and a crate with no row has none. It reads the sources as text; a ban in
 //! `.clippy.toml` (`disallowed-macros`) takes its place once every row is 0.
@@ -50,7 +51,7 @@ fn walk(dir: &Path, total: &mut u32) {
 fn the_matcher_finds_stds_print_macros_and_nothing_else() {
     assert_eq!(count(r#"println!("a"); eprintln!("b"); print!("c"); eprint!("d");"#), 4);
     assert_eq!(count(r#"std::println!("a")"#), 1);
-    assert_eq!(count(r#"blaze_report::outln!("a"); my_print!("b"); sprintln!("c"); fingerprint!(x)"#), 0);
+    assert_eq!(count(r#"out.line(cx, "a"); my_print!("b"); sprintln!("c"); fingerprint!(x)"#), 0);
     assert_eq!(count("let print = 1; print(x)"), 0);
 }
 
@@ -81,7 +82,7 @@ fn no_crate_has_more_of_stds_print_macros() {
         let row = allowed.get(name.as_str()).copied().unwrap_or(0);
         if found > row {
             wrong.push(format!(
-                "{name} has {found}, its row allows {row}: write with `blaze_report::outln!`, `out!`, `errln!` or `err!` (std's macros panic when the reader is gone)"
+                "{name} has {found}, its row allows {row}: write through the bstd `Out` the command was handed (std's macros panic when the reader is gone)"
             ));
         } else if found < row {
             wrong.push(format!("{name} has {found} left, its row says {row}: lower the row in tests/prints.txt"));

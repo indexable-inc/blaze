@@ -474,7 +474,7 @@ mod tests {
             module_path: Some("tempo_node::rpc"),
             atoms: &[("unix", None)],
             cfg_version: false,
-            alloc: Alloc::global(),
+            alloc: blaze_own::testing::heap().alloc(),
         }
     }
 

@@ -33,6 +33,25 @@ use super::super::roots::RootName;
 use super::super::{CommandLent, FolderOrigin};
 use super::{FRESH_NS, How, SegmentWhy, TakeError, TakePlant, Taken, take_from};
 
+/// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum TestIgnore {
+    /// A take a planted stop or failed sync may end either way, before the crash.
+    CrashNext,
+    /// The error is the words of the oracle's finding: blaze-sim's `Broke::Oracle` holds text by
+    /// design (its shrunk case prints it), so the error is formatted into it and ended.
+    InOracleText,
+}
+
+impl bstd::error::Why for TestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            TestIgnore::CrashNext => "crash-next: the take is stopped by the plant or a failed sync and the world crashes next; the oracle reads the store's root, not the take's answer",
+            TestIgnore::InOracleText => "in-oracle-text: the error is formatted into blaze-sim's Broke::Oracle, which holds text by design, and the case fails with it",
+        }
+    }
+}
+
 /// Payload bytes a segment of the test's set holds at most: the records' 80 to 600 bytes make
 /// about ten segments of the 24.
 pub(super) const SMALL_SEGMENTS: u64 = 1024;
@@ -118,7 +137,11 @@ pub(super) fn named_by_root(lent: &CommandLent, records: &Planted) -> Result<Opt
         return Ok(None);
     }
     let mut walked = std::vec::Vec::new_in(*lent.alloc());
-    published::walk_toolchain(lent, TOOLCHAIN, &mut walked).map_err(|why| Broke::Oracle(format!("the toolchain's root names what the store cannot give: {why}")))?;
+    published::walk_toolchain(lent, TOOLCHAIN, &mut walked).map_err(|why| {
+        let finding = format!("the toolchain's root names what the store cannot give: {why}");
+        bstd::error::ignored(why, TestIgnore::InOracleText);
+        Broke::Oracle(finding)
+    })?;
     for record in walked.iter() {
         let Some((_, want)) = records.public.iter().find(|(key, _)| *key == record.key) else {
             return Err(Broke::Oracle("the toolchain's root names a record the set does not hold".into()));
@@ -158,7 +181,8 @@ fn a_fresh_home_takes_the_set_whole_once_and_its_next_command_asks_nothing() {
         let line = taken.to_string();
         assert!(line.starts_with("published: set "), "{line}");
         assert!(line.contains(&format!(" generation 1: {N} records, {total} bytes taken in ")), "{line}");
-        assert!(line.contains(" ms (verify ") && line.ends_with(" ms); 0 already here"), "{line}");
+        assert!(line.contains(" ms (verify ") && line.ends_with(" ms); 0 already here; peer: off (not tried: a folder origin, a simulated command or no network)"), "{line}");
+        assert_eq!(taken.peer, super::PeerUse::NotTried, "a folder origin asks no peer");
         assert_eq!(named_by_root(&lent, &world.records), Ok(Some(N as usize)), "the root names the set whole");
         for (key, _) in &world.records.private {
             assert!(lent.get(&CasKey(*key)).expect("a get").is_none(), "a private record reached B");
@@ -190,11 +214,10 @@ fn a_set_signed_by_a_key_blaze_does_not_carry_is_refused_with_no_key_named() {
     let world = world(67);
     let cx = world.cx();
     let (_b, lent) = developer_home(&world.io, &cx, "/b", 6);
-    let refused = world.take_trusting(&cx, &lent, &[], TakePlant::NONE);
-    assert!(
-        matches!(refused, Err(TakeError::Read(Unfetched::Refused(Refused::Signature { why: SignatureWhy::UnknownSigner, .. })))),
-        "a set of an unknown signer: {refused:?}"
-    );
+    match world.take_trusting(&cx, &lent, &[], TakePlant::NONE) {
+        Err(TakeError::Read(Unfetched::Refused(Refused::Signature { why: SignatureWhy::UnknownSigner, .. }))) => {}
+        refused => panic!("a set of an unknown signer: {refused:?}"),
+    }
     assert!(!rooted(&lent), "a refused set was rooted");
     assert!(world.records.public.iter().all(|(key, _)| lent.get(&CasKey(*key)).expect("a get").is_none()), "a refused set's record was put");
 }
@@ -347,8 +370,9 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
                         } else if let Err(e) = lent2.compact_foreground(8) {
                             self.fault_err = Some(format!("concurrent compact 1: {e}"));
                         } else {
-                            let _ = self.io.with_sim(|sim| sim.advance(Duration::from_nanos(GRACE_NS + 5_000_000_000)));
-                            if let Err(e) = lent2.compact_foreground(8) {
+                            if self.io.with_sim(|sim| sim.advance(Duration::from_nanos(GRACE_NS + 5_000_000_000))).is_none() {
+                                self.fault_err = Some(format!("the world is not simulated: the grace window cannot be advanced"));
+                            } else if let Err(e) = lent2.compact_foreground(8) {
                                 self.fault_err = Some(format!("concurrent compact 2: {e}"));
                             }
                         }
@@ -357,7 +381,9 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
                     drop(lent2);
                 }
                 if let Some(name) = self.fail_sync_dir.take() {
-                    let _ = self.io.with_sim(|sim| sim.fail_syncs(name));
+                    if self.io.with_sim(|sim| sim.fail_syncs(name)).is_none() {
+                        self.fault_err = Some(format!("the world is not simulated: syncs cannot be failed"));
+                    }
                 }
             }
             Ok(got)
@@ -445,10 +471,14 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
         if let Some(fault) = origin.fault_err {
             return Err(Broke::Harness(fault));
         }
-        if !fail_syncs && stop.is_none() {
-            if let Err(why) = outcome {
+        match outcome {
+            Ok(_) => {}
+            Err(why) if !fail_syncs && stop.is_none() => {
                 return Err(Broke::Oracle(format!("interleaved take failed without crash or sync fault: {why}")));
             }
+            // A failed sync or drawn stop halts the take where it is, as the crash does: either
+            // outcome is this case's, and the oracle below reads the store, not the answer.
+            Err(stopped) => bstd::error::ignored(stopped, TestIgnore::CrashNext),
         }
         // Before the crash, as a reader of this boot sees the store: what the next boot's open
         // drops (blaze-cas D200: a root reaching a record the power cut took) cannot hide a half
@@ -467,7 +497,11 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
         Some(n) if n != N as usize => return Err(Broke::Oracle(format!("half a root: the toolchain's root names {n} of the set's {N} records"))),
         _ => {}
     }
-    let taken = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| Broke::Oracle(format!("the next command did not finish the take: {why}")))?;
+    let taken = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| {
+        let finding = format!("the next command did not finish the take: {why}");
+        bstd::error::ignored(why, TestIgnore::InOracleText);
+        Broke::Oracle(finding)
+    })?;
     if named_by_root(&lent, &world.records)? != Some(N as usize) {
         return Err(Broke::Oracle("after the next command the set is not whole".into()));
     }

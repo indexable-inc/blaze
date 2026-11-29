@@ -101,7 +101,8 @@ on the aarch64 host without blaze's proc-macro server). The train runs the corpu
 the two functions left to rustc there, `undecided_alias_drop`'s `release_state` (a layout with
 a type error) is left on the aarch64 host as well, and `fma_nans::vectors` calls `simd_fma`,
 which blaze refuses on wasm. Builds with nothing of rustc's (wasm-host guests, Cloudflare
-Workers, blaze-manifest and blaze-resolve) are in [platforms.md](platforms.md), wasm32.
+Workers, blaze-manifest and blaze-resolve; the last no longer exists, deleted with
+blaze-manifest's cargo layer in 2544cddab3) are in [platforms.md](platforms.md), wasm32.
 
 ## 3. The gate on Linux x86-64
 
@@ -622,7 +623,7 @@ main 107 ms):
 ### Warm edits on Linux x86-64: where the time goes, and build scripts (2026-10-20)
 
 On dev-aws-11, the machine of the README's run (AWS c8a.metal-24xl, AMD EPYC 9R45, the run
-pinned to cores 0-15), with `harness/bench.py` in `nix develop .#bench`, Cranelift, 5 runs.
+pinned to cores 0-15), with `harness/bench.py` in `nix develop .#bench` (a nix shell that no longer exists: nix was removed on 2026-11-27), Cranelift, 5 runs.
 Before is main cc22006337, after is c8f58ac7d9 (the two commits on build scripts); both are
 built as released, without the `llvm` feature. Median ms; the multiplier is cargo's time of the
 same run over blaze's.

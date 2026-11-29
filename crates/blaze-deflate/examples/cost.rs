@@ -7,13 +7,17 @@
 
 #![feature(allocator_api)]
 
-use std::{hint::black_box, path::Path, time::Instant};
+use core::hint::black_box;
+// The edge left on std: bstd's facade depends on blaze-deflate, so an example on bstd would
+// link two copies of this crate. Std's here: the command line, the directory walk and reads,
+// the clock, and `miniz_oxide`'s own `Vec` (its API's return type).
+use std::{path::Path, time::Instant};
 
 use blaze_deflate::{
     Inflate, InflateInto, Level, Limits, MAX_RATIO,
     simd::{adler_run, adler_run_scalar, match_len, match_len_scalar},
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, CollectIn as _, Vec};
 
 const RUNS: usize = 5;
 
@@ -23,19 +27,20 @@ fn heap() -> Alloc<'static> {
 }
 
 /// Every `.rs` file under `dir`, in path order, appended to `out` until it holds `most` bytes.
-fn gather(dir: &Path, most: usize, out: &mut std::vec::Vec<u8>) {
+fn gather(dir: &Path, most: usize, out: &mut Vec<u8, Alloc<'static>>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut paths: std::vec::Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    paths.sort();
-    for path in paths {
+    let mut paths = entries.filter_map(|e| e.ok().map(|e| e.path())).collect_in(heap());
+    // Each path once: the unstable sort orders them as the stable one would.
+    paths.sort_unstable();
+    for path in paths.iter() {
         if out.len() >= most {
             return;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if path.is_dir() && name != "target" && !name.starts_with('.') {
-            gather(&path, most, out);
+            gather(path, most, out);
         } else if name.ends_with(".rs") {
-            if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(bytes) = std::fs::read(path) {
                 out.extend_from_slice(&bytes);
             }
         }
@@ -61,7 +66,7 @@ fn line(what: &str, ours: f64, theirs: f64) {
 fn main() {
     let mb: usize = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(8);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut text = std::vec::Vec::new();
+    let mut text = Vec::new_in(heap());
     gather(&root.join("crates"), mb << 20, &mut text);
     println!("input: {} bytes of the workspace's Rust source; best of {RUNS}", text.len());
     println!("{:<34} {:>14}  {:>14}  ratio", "", "blaze-deflate", "miniz_oxide");
@@ -112,7 +117,7 @@ fn main() {
         black_box(&out);
     });
     line("inflate into a vector", ours, theirs);
-    let mut flat = std::vec![0u8; text.len()];
+    let mut flat = Vec::from_elem_in(0u8, text.len(), heap());
     let into = rate(text.len(), || {
         let mut i = InflateInto::new(limits);
         i.feed(&stream, &mut flat).expect("inflate");
@@ -166,7 +171,7 @@ fn main() {
     // compare runs to the cap of 258.
     let mut twice = text.clone();
     twice.extend_from_slice(&text);
-    let starts: std::vec::Vec<usize> = (0..text.len().saturating_sub(258)).step_by(97).collect();
+    let starts = (0..text.len().saturating_sub(258)).step_by(97).collect_in(heap());
     let bytes = starts.len() * 258;
     let v = rate(bytes, || {
         let n: usize = starts.iter().map(|&p| match_len(&twice, p, p + text.len(), 2, 258)).sum();

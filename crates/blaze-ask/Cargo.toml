@@ -18,6 +18,8 @@ doctest = false
 blaze-core.workspace = true
 # `ContentId` and its domain hash: a need's subject and its key.
 blaze-ids.workspace = true
+# A need's subject and detail in words (their first four bytes' digits).
+blaze-hex.workspace = true
 # `Vec` and `Alloc`: the work stack and the board's rows, in the allocator the caller hands in.
 blaze-own.workspace = true
 
@@ -25,7 +27,7 @@ blaze-own.workspace = true
 # The simulation: bodies with needs met late, made by any task in any order; its controls.
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()`: the tests' root allocator capability (D102).
-blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

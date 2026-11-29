@@ -1,13 +1,14 @@
 //! The crate's tests: the digests and listing kept from the old crate, the record form, and the
 //! fetch machine against a simulated origin (`sim`).
 
-use crate::digest::{Algo, Blake3, Digest, DigestRefused};
+use crate::digest::{Algo, Blake3, Digest, DigestRefused, WeakAlgo};
 use crate::tree::{self, Entry, Kind};
 
 mod index;
 mod local_step;
 mod peer_race;
 mod sim;
+mod submodule;
 
 #[test]
 fn digests_parse_and_print_as_algo_colon_hex() {
@@ -26,15 +27,13 @@ fn digests_parse_and_print_as_algo_colon_hex() {
 #[test]
 fn weak_unknown_and_malformed_digests_are_refused_by_name() {
     let refused = |text: &str| Digest::parse(text).unwrap_err();
-    assert!(
-        matches!(refused("md5:900150983cd24fb0d6963f7d28e17f72"), DigestRefused::Weak { algo, .. } if algo == "md5")
-    );
-    assert!(matches!(refused("sha1:a9993e364706816aba3e25717850c26c9cd0d89d"), DigestRefused::Weak { .. }));
-    assert!(matches!(refused("SHA-1:a9993e364706816aba3e25717850c26c9cd0d89d"), DigestRefused::Weak { .. }));
-    assert!(matches!(refused("crc32:352441c2"), DigestRefused::Unknown { algo, .. } if algo == "crc32"));
-    assert!(matches!(refused("ba7816bf"), DigestRefused::NoAlgo { .. }));
-    assert!(matches!(refused("sha256:zz"), DigestRefused::NotHex { algo: Algo::Sha256, .. }));
-    assert!(matches!(refused("sha256:ba78"), DigestRefused::Length { digits: 4, .. }));
+    assert_eq!(refused("md5:900150983cd24fb0d6963f7d28e17f72"), DigestRefused::Weak { algo: WeakAlgo::Md5 });
+    assert_eq!(refused("sha1:a9993e364706816aba3e25717850c26c9cd0d89d"), DigestRefused::Weak { algo: WeakAlgo::Sha1 });
+    assert_eq!(refused("SHA-1:a9993e364706816aba3e25717850c26c9cd0d89d"), DigestRefused::Weak { algo: WeakAlgo::Sha1 });
+    assert_eq!(refused("crc32:352441c2"), DigestRefused::Unknown);
+    assert_eq!(refused("ba7816bf"), DigestRefused::NoAlgo);
+    assert_eq!(refused("sha256:zz"), DigestRefused::NotHex { algo: Algo::Sha256 });
+    assert_eq!(refused("sha256:ba78"), DigestRefused::Length { algo: Algo::Sha256, digits: 4 });
     assert!(refused("md5:00").to_string().contains("weak"));
 }
 

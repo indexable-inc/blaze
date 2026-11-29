@@ -1,6 +1,6 @@
 use blaze_data::Value;
 use blaze_json::{Limits, read_in};
-use blaze_own::{Alloc, Erased, String, Vec};
+use blaze_own::{Alloc, String, Vec};
 
 use crate::{
     ApiError, EntityId, EntityKind, EntityMeta, MAX_MESSAGE_BYTES, OSC_CODE, PROTOCOL_VERSION,
@@ -11,10 +11,8 @@ use crate::{
 const TEST_META: ServerMeta<'static> =
     ServerMeta { pid: 4242, socket_path: "/tmp/blaze-shell-4242.sock" };
 
-static TEST_ALLOC: Erased<std::alloc::Global> = Erased::new(std::alloc::Global);
-
 fn test_alloc() -> Alloc<'static> {
-    TEST_ALLOC.handle()
+    blaze_own::testing::heap().alloc()
 }
 
 fn parse_json<'a>(raw: &str, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
@@ -390,9 +388,9 @@ fn json_rpc_all_ops_and_error_paths() {
     assert!(!mutated);
     let list_v = parse_json(resp.as_str(), alloc);
     let syms = list_v.get("symbols").unwrap().as_list().unwrap();
-    let names: std::vec::Vec<&str> =
-        syms.iter().map(|s| s.get("name").unwrap().as_str().unwrap()).collect();
-    assert_eq!(names, std::vec!["flame", "glyph", "logo", "pic"]);
+    let names =
+        Vec::from_iter_in(syms.iter().map(|s| s.get("name").unwrap().as_str().unwrap()), alloc);
+    assert_eq!(names.as_slice(), &["flame", "glyph", "logo", "pic"]);
 
     // entity.bind (file via dev + ino)
     let (resp, mutated) = reg.apply_json(
@@ -546,7 +544,8 @@ fn osc_7770_json_and_compact_kv_modes() {
     assert!(!out2.mutated);
     let expected_reply = encode_osc_7770_json(out2.response_json.as_str(), alloc);
     assert_eq!(out2.reply_osc.as_ref(), Some(&expected_reply));
-    assert!(expected_reply.as_str().starts_with(&std::format!("\x1b]{OSC_CODE};")));
+    let (code, _) = expected_reply.as_str().strip_prefix("\x1b]").unwrap().split_once(';').unwrap();
+    assert_eq!(code.parse::<u32>(), Ok(OSC_CODE));
     assert!(expected_reply.as_str().ends_with("\x1b\\"));
 
     // 3. Compact k=v mode: symbol.register with inferred kind=text

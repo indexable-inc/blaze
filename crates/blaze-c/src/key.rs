@@ -241,12 +241,8 @@ impl UnitKey {
     /// side, which both compute it from the key; `__` begins a name C reserves, so no header's
     /// own symbol is one.
     pub fn symbol(&self, name: &str, out: &mut AString<'_>) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         out.push_str("__blaze_c_");
-        for byte in &self.0.0[..SYMBOL_KEY_BYTES] {
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 15)]));
-        }
+        blaze_hex::encode_append(&self.0.0[..SYMBOL_KEY_BYTES], out);
         out.push('_');
         out.push_str(name);
     }

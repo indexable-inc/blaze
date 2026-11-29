@@ -64,8 +64,9 @@ impl Shelf for DirShelf {
     type Error = std::io::Error;
     type Bytes = ShelfFile;
 
-    fn place(&self) -> &str {
-        &self.place
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        // The folder it is handed may be any (the tests' and examples' own): its callers name it.
+        blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
 
     fn size(&mut self, name: &str) -> Result<Option<u64>, std::io::Error> {
@@ -508,7 +509,7 @@ impl Par for ScratchSerial {
         Serial.map(n, f, out);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
         let Ok(mut slot) = self.frame.try_borrow_mut() else {
             return Scratch::Kept;
         };
@@ -517,7 +518,7 @@ impl Par for ScratchSerial {
         };
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         Scratch::Reset
     }

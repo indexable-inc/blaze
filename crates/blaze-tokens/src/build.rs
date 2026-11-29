@@ -1,22 +1,25 @@
 //! [`TokensBuilder`]: what an expander writes its output with, one token at a time, then
 //! [`TokensBuilder::finish`] writes the record's bytes once. Everything [`crate::Tokens::open`]
 //! checks is checked here first, by the same functions, so a finished record always opens.
+//!
+//! The builder's columns live in the arena its caller borrows for `'b` and do not carry it:
+//! each method that may grow one takes the [`Arena`] first, and nothing is freed (the arena's
+//! reset frees it all). The record's bytes are written once, by [`Writer`] over the arena's
+//! [`Bump`](blaze_own::Bump) handle, and handed back as a slice of the arena, so they are the
+//! bytes the allocator-carrying builder wrote.
 
 use core::fmt;
 use core::hash::BuildHasher;
 use core::mem::offset_of;
 
 use blaze_format_core::{Own, Placed, Writer, WriterOpts};
-use blaze_hash::{FixedState, HashMap};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_hash::{FixedState, FrameMap};
+use blaze_own::{Arena, FrameVec};
 
 use crate::form::{
     Ctx, CtxNode, MAX_TOKENS, NO_LEXEME, NodeRow, Origin, PAD, TOKENS_SCHEMA, TokenRange,
     TokensRoot, check_word, lexeme_span, needs_lexeme, wide,
 };
-
-/// A finished token record's bytes, in the builder's allocator.
-pub type TokensBytes<'b> = AVec<'b, u8>;
 
 /// One token as the writer hands it over.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,40 +78,41 @@ impl fmt::Display for BuildError {
 
 impl core::error::Error for BuildError {}
 
-/// The writer of one token record, every column in `alloc`.
+/// The writer of one token record, every column in the arena borrowed for `'b` (passed to each
+/// method that may grow one): 11 columns of 16 bytes and a 24-byte table, 200 bytes.
 pub struct TokensBuilder<'b> {
-    words: AVec<'b, u32>,
-    lexeme_of: AVec<'b, u32>,
-    ctxs: AVec<'b, u32>,
-    origin_values: AVec<'b, u32>,
-    origin_tags: AVec<'b, u8>,
-    joined: AVec<'b, u64>,
-    lexeme_ends: AVec<'b, u32>,
-    lexeme_bytes: AVec<'b, u8>,
-    /// A lexeme's hash to the last lexeme of that hash; `chain[k]` the one before `k`.
-    lexeme_heads: HashMap<u64, u32, Alloc<'b>>,
-    chain: AVec<'b, u32>,
-    nodes: AVec<'b, NodeRow>,
-    groups: AVec<'b, TokenRange>,
-    alloc: Alloc<'b>,
+    words: FrameVec<'b, u32>,
+    lexeme_of: FrameVec<'b, u32>,
+    ctxs: FrameVec<'b, u32>,
+    origin_values: FrameVec<'b, u32>,
+    origin_tags: FrameVec<'b, u8>,
+    joined: FrameVec<'b, u64>,
+    lexeme_ends: FrameVec<'b, u32>,
+    lexeme_bytes: FrameVec<'b, u8>,
+    /// A lexeme's hash to the last lexeme of that hash; `chain[k]` the one before `k`. Only
+    /// looked up and inserted, never walked: its order reaches no byte of the record.
+    lexeme_heads: FrameMap<'b, u64, u32>,
+    chain: FrameVec<'b, u32>,
+    nodes: FrameVec<'b, NodeRow>,
+    groups: FrameVec<'b, TokenRange>,
 }
 
 impl<'b> TokensBuilder<'b> {
-    pub fn new_in(alloc: Alloc<'b>) -> TokensBuilder<'b> {
+    /// An empty builder: nothing allocated until the first token, context or group.
+    pub const fn new() -> TokensBuilder<'b> {
         TokensBuilder {
-            words: Vec::new_in(alloc),
-            lexeme_of: Vec::new_in(alloc),
-            ctxs: Vec::new_in(alloc),
-            origin_values: Vec::new_in(alloc),
-            origin_tags: Vec::new_in(alloc),
-            joined: Vec::new_in(alloc),
-            lexeme_ends: Vec::new_in(alloc),
-            lexeme_bytes: Vec::new_in(alloc),
-            lexeme_heads: HashMap::new_in(alloc),
-            chain: Vec::new_in(alloc),
-            nodes: Vec::new_in(alloc),
-            groups: Vec::new_in(alloc),
-            alloc,
+            words: FrameVec::new(),
+            lexeme_of: FrameVec::new(),
+            ctxs: FrameVec::new(),
+            origin_values: FrameVec::new(),
+            origin_tags: FrameVec::new(),
+            joined: FrameVec::new(),
+            lexeme_ends: FrameVec::new(),
+            lexeme_bytes: FrameVec::new(),
+            lexeme_heads: FrameMap::new(),
+            chain: FrameVec::new(),
+            nodes: FrameVec::new(),
+            groups: FrameVec::new(),
         }
     }
 
@@ -120,7 +124,7 @@ impl<'b> TokensBuilder<'b> {
     /// The context of `node`: the one made before for an equal node, else a new one after
     /// every earlier one, so the table is a function of the order contexts are first asked
     /// for.
-    pub fn context(&mut self, node: CtxNode) -> Result<Ctx, BuildError> {
+    pub fn context(&mut self, arena: Arena<'b>, node: CtxNode) -> Result<Ctx, BuildError> {
         if !Ctx::is_in(node.parent.raw(), self.nodes.len()) {
             return Err(BuildError::Parent);
         }
@@ -128,7 +132,7 @@ impl<'b> TokensBuilder<'b> {
         let index = match self.nodes.iter().position(|made| *made == row) {
             Some(index) => index,
             None => {
-                self.nodes.push(row);
+                self.nodes.push(&arena, row);
                 self.nodes.len() - 1
             }
         };
@@ -140,14 +144,14 @@ impl<'b> TokensBuilder<'b> {
     }
 
     /// Appends `token`, giving its index.
-    pub fn push(&mut self, token: NewToken<'_>) -> Result<u32, BuildError> {
+    pub fn push(&mut self, arena: Arena<'b>, token: NewToken<'_>) -> Result<u32, BuildError> {
         let index = u32::try_from(self.len())
             .ok()
             .filter(|&index| index < MAX_TOKENS)
             .ok_or(BuildError::TooLarge { what: "tokens" })?;
         let kind = check_word(token.word).map_err(|what| BuildError::Word { token: index, what })?;
         let lexeme = match (needs_lexeme(kind), token.lexeme) {
-            (true, Some(text)) => self.lexeme(text)?,
+            (true, Some(text)) => self.lexeme(arena, text)?,
             (true, None) => {
                 return Err(BuildError::Lexeme {
                     token: index,
@@ -167,14 +171,14 @@ impl<'b> TokensBuilder<'b> {
             return Err(BuildError::Context { token: index });
         }
         let (tag, value) = token.origin.parts();
-        self.words.push(token.word);
-        self.lexeme_of.push(lexeme);
-        self.ctxs.push(token.ctx.raw());
-        self.origin_values.push(value);
-        self.origin_tags.push(tag);
+        self.words.push(&arena, token.word);
+        self.lexeme_of.push(&arena, lexeme);
+        self.ctxs.push(&arena, token.ctx.raw());
+        self.origin_values.push(&arena, value);
+        self.origin_tags.push(&arena, tag);
         let bit = self.len() - 1;
         if bit % 64 == 0 {
-            self.joined.push(0);
+            self.joined.push(&arena, 0);
         }
         if token.joined {
             let word = self.joined.last_mut().expect("a joined word per 64 tokens");
@@ -186,7 +190,7 @@ impl<'b> TokensBuilder<'b> {
     /// An invisible group over `range`: a `macro_rules!` fragment the expansion passes on,
     /// which a nested call's matcher takes as one. Groups come sorted by start, a group before
     /// those inside it; their ends are checked against the tokens at [`TokensBuilder::finish`].
-    pub fn group(&mut self, range: TokenRange) -> Result<(), BuildError> {
+    pub fn group(&mut self, arena: Arena<'b>, range: TokenRange) -> Result<(), BuildError> {
         let row = u32::try_from(self.groups.len()).map_err(|_| BuildError::TooLarge { what: "groups" })?;
         if range.end < range.start {
             return Err(BuildError::Group { row, what: "a range that ends before it starts" });
@@ -199,13 +203,13 @@ impl<'b> TokensBuilder<'b> {
                 what: "a group before one it follows: groups are sorted by start, outer first",
             });
         }
-        self.groups.push(range);
+        self.groups.push(&arena, range);
         Ok(())
     }
 
-    /// The record's bytes in the builder's allocator: equal tokens, contexts and groups pushed
-    /// in the same order give equal bytes (rule 25).
-    pub fn finish(mut self) -> Result<TokensBytes<'b>, BuildError> {
+    /// The record's bytes, in the arena for `'b`: equal tokens, contexts and groups pushed in
+    /// the same order give equal bytes (rule 25). Mutable, so a test can break one field.
+    pub fn finish(mut self, arena: Arena<'b>) -> Result<&'b mut [u8], BuildError> {
         let tokens = self.len();
         for (row, group) in self.groups.iter().enumerate() {
             if crate::form::at(group.end) > tokens {
@@ -214,9 +218,11 @@ impl<'b> TokensBuilder<'b> {
             }
         }
         for _ in 0..PAD {
-            self.words.push(parser::Tokens::EOF_WORD);
+            self.words.push(&arena, parser::Tokens::EOF_WORD);
         }
-        let mut out = Writer::new(WriterOpts { schema: TOKENS_SCHEMA, alloc: Own(self.alloc), capacity: None });
+        // `Writer` grows its buffer across calls, so it holds an allocator (unmanaged-conversion
+        // step 9): the arena's `Bump` handle, whose buffer `into_bump_slice` hands back for `'b`.
+        let mut out = Writer::new(WriterOpts { schema: TOKENS_SCHEMA, alloc: Own(arena.bump()), capacity: None });
         let words = Placed::push(&mut out, &self.words);
         let lexeme_of = Placed::push(&mut out, &self.lexeme_of);
         let ctxs = Placed::push(&mut out, &self.ctxs);
@@ -243,11 +249,11 @@ impl<'b> TokensBuilder<'b> {
         };
         let written = out.push(&root);
         debug_assert_eq!(written, at);
-        Ok(out.finish(at))
+        Ok(out.finish(at).into_bump_slice())
     }
 
     /// The number of lexeme `text`: the one it was given when first seen, else the next.
-    fn lexeme(&mut self, text: &str) -> Result<u32, BuildError> {
+    fn lexeme(&mut self, arena: Arena<'b>, text: &str) -> Result<u32, BuildError> {
         let hash = FixedState.hash_one(text.as_bytes());
         let mut seen = self.lexeme_heads.get(&hash).copied();
         while let Some(k) = seen {
@@ -270,13 +276,22 @@ impl<'b> TokensBuilder<'b> {
             .checked_add(text.len())
             .and_then(|end| u32::try_from(end).ok())
             .ok_or(BuildError::TooLarge { what: "lexeme bytes" })?;
-        self.lexeme_bytes.extend_from_slice(text.as_bytes());
-        self.lexeme_ends.push(end);
-        let before = self.lexeme_heads.insert(hash, k);
-        self.chain.push(before.unwrap_or(NO_LEXEME));
+        self.lexeme_bytes.extend_from_slice(&arena, text.as_bytes());
+        self.lexeme_ends.push(&arena, end);
+        let before = self.lexeme_heads.insert(&arena, hash, k);
+        self.chain.push(&arena, before.unwrap_or(NO_LEXEME));
         Ok(k)
     }
 }
+
+impl Default for TokensBuilder<'_> {
+    fn default() -> Self {
+        TokensBuilder::new()
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<TokensBuilder<'static>>() == 200);
 
 /// Whether group `next` may follow group `last`: a later start, or the same start and an end
 /// no later (the outer group first).

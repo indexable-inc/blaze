@@ -54,7 +54,7 @@ use std::alloc::Global;
 use blaze_build::Panic;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::crates::{Toolchain, syntax_of};
-use blaze_ladder::front::FnKind;
+use blaze_ladder::front_words::FnKind;
 use blaze_ladder::front2::internal_symbol::{InternalRefused, START_PANIC, definition};
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::program::Front2Program;

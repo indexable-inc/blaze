@@ -373,8 +373,7 @@ struct Folder {
 
 impl Records<'static> for Folder {
     fn record(&mut self, source: &SourceId<'_>) -> Option<&'static [u8]> {
-        let hex: String = source.key().0.iter().map(|b| format!("{b:02x}")).collect();
-        let path = self.records.join(hex);
+        let path = self.records.join(blaze_hex::Hex(&source.key().0).to_string());
         match map(&path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -389,8 +388,8 @@ struct DirShelf(String);
 impl Shelf for DirShelf {
     type Error = std::io::Error;
     type Bytes = &'static [u8];
-    fn place(&self) -> &str {
-        &self.0
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        blaze_toolchain::shelf::ShelfAt::Home
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, std::io::Error> {
         match std::fs::metadata(format!("{}/{name}", self.0)) {
@@ -874,7 +873,7 @@ impl KeptDir<'_> {
 
     fn path(&self, krate: usize) -> PathBuf {
         let key = self.inputs[krate].key.0.0;
-        self.dir.join(key.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        self.dir.join(blaze_hex::Hex(&key).to_string())
     }
 
     /// A checkout file's stamp: its length, change time and inode (`stat`, one call, no read);
@@ -1143,7 +1142,12 @@ fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, roo
     use blaze_proc_macro::hook::ProcMacros;
     let runtime: &'static blaze_proc_macro::host::Runtime = Box::leak(Box::new(blaze_proc_macro::host::Runtime::timed(proc_clock, heap).unwrap_or_else(|e| panic!("the proc-macro runtime: {e}"))));
     let records: &'static blaze_proc_macro::record::DirStore = Box::leak(Box::new(blaze_proc_macro::record::DirStore::new(out)));
-    let mut procs = ProcMacros::new(runtime, records, blaze_proc_macro::host::Limits::STANDARD);
+    let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
+        runtime,
+        store: records,
+        limits: blaze_proc_macro::host::Limits::STANDARD,
+        comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+    });
     let mut keys = vec![None; world.crates.len()];
     let mut packages = Vec::with_capacity(world.crates.len());
     let mut macro_units = Vec::new();
@@ -1166,12 +1170,14 @@ fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, roo
                         root: blaze_proc_macro::script_sandbox::ScriptRoot::member(dir).unwrap_or_else(|e| panic!("{}: {e}", c.package)),
                     },
                     blaze_world::Place::Path { dir } => blaze_proc_macro::sandbox::Files::Folder(root.join(dir)),
-                    blaze_world::Place::Pack { view, dir } => sandbox_files(PackageAt::Pack { view, dir, alloc: heap.shared() }),
+                    blaze_world::Place::Pack { view, dir } => {
+                        sandbox_files(PackageAt::Pack { view, dir, alloc: heap.shared() }).unwrap_or_else(|e| panic!("{} {}: {e}", c.package, c.version))
+                    }
                 };
                 env.push(("CARGO_MANIFEST_DIR".to_string(), files.seen().to_string()));
                 files
             }
-            blaze_world::Origin::Toolchain(_) => sandbox_files(PackageAt::Toolchain),
+            blaze_world::Origin::Toolchain(_) => sandbox_files(PackageAt::Toolchain).unwrap_or_else(|e| panic!("{} {}: {e}", c.package, c.version)),
         };
         // Every name cargo always sets that this example does not give is unknown (refused by
         // name if a macro reads it), never unset (macro-env-unknown, rule 3).
@@ -1713,17 +1719,14 @@ fn main() {
     println!("workspace     {}", root.display());
     println!("graph         {} units ({} of them crates of the names set), {:.1} ms", graph.units.len(), held_units, ms(graph_time));
     println!(
-        "world         {} crates ({} toolchain, {} proc macros, {} resolved without their build script's outputs), toolchain {:.1} ms, inputs {:.1} ms, inputs digest {:02x}{:02x}{:02x}{:02x}",
+        "world         {} crates ({} toolchain, {} proc macros, {} resolved without their build script's outputs), toolchain {:.1} ms, inputs {:.1} ms, inputs digest {}",
         world.crates.len(),
         world.toolchain_crates,
         pms,
         missing,
         ms(tc_time),
         ms(world_time),
-        digest.0[0],
-        digest.0[1],
-        digest.0[2],
-        digest.0[3]
+        blaze_hex::Hex(&digest.0[..4])
     );
     if records.is_some() {
         for c in world.crates.iter().filter(|c| matches!(c.script, Script::Read { .. }) && given(c).is_none()) {
@@ -1957,7 +1960,7 @@ fn main() {
                 }
                 let bytes: Vec<&'static [u8]> = all
                     .iter()
-                    .map(|c| blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(c.names, g()).unwrap_or_else(|e| panic!("encode: {e:?}")), bump))
+                    .map(|c| blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(blaze_own::testing::arena(), c.names).unwrap_or_else(|e| panic!("encode: {e:?}")), bump))
                     .collect();
                 let keys: Vec<blaze_id::CrateItemKey> = all.iter().map(|c| c.names.key).collect();
                 let read = blaze_scope::names_record::RecordNames::new(&keys, Loaded(bytes), g());

@@ -27,7 +27,7 @@ pub mod linked;
 #[cfg(test)]
 mod tests;
 
-use blaze_sys::{Errno, posix::{io::PollEvents, proc, types::pid_t}};
+use blaze_sys::{Errno, Fd, posix::{io::{PollEvents, PollFd}, proc, types::pid_t}};
 use std::{
     fmt, io,
     os::fd::OwnedFd,
@@ -297,7 +297,7 @@ pub(crate) fn start(
                 ));
             };
             // alloc: once per sandboxed spawn, its scratch directory, kept until it exits.
-            let scratch = spawns.join(format!("{}-{n}", std::process::id()));
+            let scratch = spawns.join(format!("{}-{n}", blaze_sys::posix::thread::getpid()));
             _ = std::fs::remove_dir_all(&scratch);
             std::fs::create_dir_all(&scratch)?;
             match confine.confine(&command, &scratch) {
@@ -426,7 +426,7 @@ impl Finish {
             #[cfg(target_os = "linux")]
             Limit::Cgroup(cgroup) => cgroup.peak(),
             #[cfg(target_os = "macos")]
-            Limit::Footprint(watch) => Ok(watch.stop()),
+            Limit::Footprint(watch) => watch.stop().map_err(io::Error::from),
         };
         // Before the reap, which unlists it: the spawn effect that waits for it, whose label
         // says what it was.
@@ -603,16 +603,16 @@ pub(crate) fn communicate(
     let mut chunk = [0u8; CHUNK];
     loop {
         // Which pipe each pollfd is: the input, or an output by its index.
-        let mut fds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 3];
+        let mut fds = [PollFd::new(Fd::new(-1), PollEvents::NONE); 3];
         let mut which = [None; 3];
         let mut n = 0;
         if let Some(fd) = &stdin {
-            fds[n] = libc::pollfd { fd: fd.as_raw_fd(), events: PollEvents::OUT.bits(), revents: 0 };
+            fds[n] = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::OUT);
             n += 1;
         }
         for (at, fd) in outputs.iter().enumerate() {
             if let Some(fd) = fd {
-                fds[n] = libc::pollfd { fd: fd.as_raw_fd(), events: PollEvents::IN.bits(), revents: 0 };
+                fds[n] = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::IN);
                 which[n] = Some(at);
                 n += 1;
             }
@@ -627,7 +627,7 @@ pub(crate) fn communicate(
             Err(error) => return Err(error),
         }
         for (polled, which) in fds[..n].iter().zip(which) {
-            if polled.revents == 0 {
+            if polled.found() == PollEvents::NONE {
                 continue;
             }
             match which {
@@ -645,7 +645,7 @@ pub(crate) fn communicate(
                         ),
                     };
                     // Done, or the process is not reading (EPIPE and the rest): its input ends.
-                    if written == input.len() || broken || polled.revents & PollEvents::OUT.bits() == 0 {
+                    if written == input.len() || broken || !polled.found().contains(PollEvents::OUT) {
                         stdin = None;
                     }
                 }

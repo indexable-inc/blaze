@@ -362,16 +362,20 @@ fn head(written: &str) -> Head<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{format, string::String};
-
+    use blaze_own::{Alloc, String};
     use blaze_surface::{Edition, ItemIndex};
 
     use super::*;
 
+    /// The outline of `text` (edition 2024) in `alloc`, grown in a scratch of its own.
+    fn outline<'a>(text: &str, alloc: Alloc<'a>) -> crate::Outline<'a> {
+        crate::OutlineScratch::new_in(alloc).outline(text, Edition::E2024, alloc)
+    }
+
     /// Every form [`message`] has an arm for, then enough entries to fill more than one batch,
     /// one of them with an attribute longer than a batch's bytes.
-    fn fixture() -> String {
-        let mut text = String::from(
+    fn fixture(alloc: Alloc<'_>) -> String<Alloc<'_>> {
+        let mut text = String::from_str_in(
             "#![no_std]\n\
              extern crate alloc as a;\nextern crate core as _;\nextern crate std;\n\
              pub use a::{b, c as d};\npub(crate) mod m { pub(super) fn f() {} pub(in crate::m) struct U; }\n\
@@ -385,10 +389,15 @@ mod tests {
              #[macro_export] macro_rules! mr { () => {}; }\nmacro md() {}\nmr!();\n\
              #[tokio::main] fn attr_macro() {}\n#[rustfmt::skip] fn tool() {}\n#[cfg_attr(a, b)] fn held() {}\n\
              fn holds() { struct Inner; }\n/// docs\n#[inline] fn docs() {}\n",
+            alloc,
         );
-        text.push_str(&format!("#[doc(alias = \"{}\")] fn long() {{}}\n", "x".repeat(BATCH_BYTES + 7)));
+        text.push_str("#[doc(alias = \"");
+        for _ in 0..BATCH_BYTES + 7 {
+            text.push('x');
+        }
+        text.push_str("\")] fn long() {}\n");
         for at in 0..3 * BATCH + 5 {
-            text.push_str(&format!("pub fn f{at}(a: u8) -> u8 {{ a }}\n"));
+            blaze_own::format_into!(&mut text, "pub fn f{at}(a: u8) -> u8 {{ a }}\n");
         }
         text
     }
@@ -399,8 +408,9 @@ mod tests {
     /// the last entry; the fixture crosses each of the three.
     #[test]
     fn side_by_side_is_one_hasher_an_entry() {
-        let text = fixture();
-        let outline = crate::outline(&text, Edition::E2024, blaze_own::testing::heap().alloc());
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = fixture(alloc);
+        let outline = outline(&text, alloc);
         assert!(outline.items().len() > 3 * BATCH + 40, "{} entries", outline.items().len());
         assert!(outline.errors().is_empty(), "{:?}", outline.errors());
         for (at, item) in outline.items().iter().enumerate() {
@@ -417,33 +427,33 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let before = "#[test]\nfn my_test() { let x = 1; }\n#[bench]\nfn my_bench() { let y = 2; }\n";
         let after = "#[test]\nfn my_test() { let x = 999; }\n#[bench]\nfn my_bench() { let y = 888; }\n";
-        let o_before = crate::outline(before, Edition::E2024, alloc);
-        let o_after = crate::outline(after, Edition::E2024, alloc);
+        let o_before = outline(before, alloc);
+        let o_after = outline(after, alloc);
         assert_eq!(o_before.surface(), o_after.surface(), "editing a bare #[test]/#[bench] plain fn body must not move Outline::surface()");
 
         // Changing the attribute itself MUST still move Outline::surface().
         let attr_changed = "#[inline]\nfn my_test() { let x = 1; }\n#[bench]\nfn my_bench() { let y = 2; }\n";
-        let o_attr = crate::outline(attr_changed, Edition::E2024, alloc);
+        let o_attr = outline(attr_changed, alloc);
         assert_ne!(o_before.surface(), o_attr.surface(), "changing #[test] attr must move Outline::surface()");
 
         // Adding an item/macro inside the body (`body_holds_items = true`) MUST move surface.
         let with_item = "#[test]\nfn my_test() { struct Inner; }\n#[bench]\nfn my_bench() { let y = 2; }\n";
-        let o_item = crate::outline(with_item, Edition::E2024, alloc);
+        let o_item = outline(with_item, alloc);
         assert_ne!(o_before.surface(), o_item.surface(), "adding an item inside #[test] body must move Outline::surface()");
 
         // Parameterized `#[test(args)]` or non-`fn` `#[test] struct` MUST conservatively hash whole.
         let param_before = "#[test(foo)]\nfn p() { let x = 1; }\n";
         let param_after = "#[test(foo)]\nfn p() { let x = 2; }\n";
         assert_ne!(
-            crate::outline(param_before, Edition::E2024, alloc).surface(),
-            crate::outline(param_after, Edition::E2024, alloc).surface(),
+            outline(param_before, alloc).surface(),
+            outline(param_after, alloc).surface(),
             "#[test(args)] must hash the whole item into Outline::surface()"
         );
         let struct_before = "#[test]\nstruct S { a: u8 }\n";
         let struct_after = "#[test]\nstruct S { a: u16 }\n";
         assert_ne!(
-            crate::outline(struct_before, Edition::E2024, alloc).surface(),
-            crate::outline(struct_after, Edition::E2024, alloc).surface(),
+            outline(struct_before, alloc).surface(),
+            outline(struct_after, alloc).surface(),
             "#[test] on non-fn item must hash the whole item into Outline::surface()"
         );
     }
@@ -453,16 +463,16 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let before = "#[test]\nfn test_19_9() {\n    let x = 1;\n    assert_eq!(x, 1);\n    assert!(x != 2);\n    let s = format!(\"v={}\", x);\n    let v = vec![1, 2];\n    println!(\"{} {:?}\", s, v);\n}\n";
         let after = "#[test]\nfn test_19_9() {\n    let x = 42;\n    assert_eq!(x, 42);\n    assert!(x != 99);\n    let s = format!(\"val={} {}\", x, x + 1);\n    let v = vec![10, 20, 30];\n    println!(\"out={} {:?}\", s, v);\n}\n";
-        let o_before = crate::outline(before, Edition::E2024, alloc);
-        let o_after = crate::outline(after, Edition::E2024, alloc);
+        let o_before = outline(before, alloc);
+        let o_after = outline(after, alloc);
         assert_eq!(o_before.surface(), o_after.surface(), "editing expressions inside bare std expr macros in #[test] fn must not move Outline::surface()");
 
         // Path-qualified `std::assert_eq!` MUST hash whole and move surface.
         let qual_before = "#[test]\nfn q() { std::assert_eq!(1, 1); }\n";
         let qual_after = "#[test]\nfn q() { std::assert_eq!(1, 2); }\n";
         assert_ne!(
-            crate::outline(qual_before, Edition::E2024, alloc).surface(),
-            crate::outline(qual_after, Edition::E2024, alloc).surface(),
+            outline(qual_before, alloc).surface(),
+            outline(qual_after, alloc).surface(),
             "path-qualified std::assert_eq! must hash whole into Outline::surface()"
         );
 
@@ -470,8 +480,8 @@ mod tests {
         let custom_before = "fn c() { my_macro!(1); }\n";
         let custom_after = "fn c() { my_macro!(2); }\n";
         assert_ne!(
-            crate::outline(custom_before, Edition::E2024, alloc).surface(),
-            crate::outline(custom_after, Edition::E2024, alloc).surface(),
+            outline(custom_before, alloc).surface(),
+            outline(custom_after, alloc).surface(),
             "unknown macro call must hash whole into Outline::surface()"
         );
 
@@ -479,8 +489,8 @@ mod tests {
         let arg_item_before = "fn a() { assert_eq!({ struct S; 1 }, 1); }\n";
         let arg_item_after = "fn a() { assert_eq!({ struct S; 2 }, 1); }\n";
         assert_ne!(
-            crate::outline(arg_item_before, Edition::E2024, alloc).surface(),
-            crate::outline(arg_item_after, Edition::E2024, alloc).surface(),
+            outline(arg_item_before, alloc).surface(),
+            outline(arg_item_after, alloc).surface(),
             "nested item inside std macro arg must hash whole into Outline::surface()"
         );
     }

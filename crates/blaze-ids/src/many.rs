@@ -1,4 +1,4 @@
-//! [`ContentId::of_many`]: many short inputs hashed a SIMD lane each.
+//! [`ContentId::of_many_in`](crate::ContentId::of_many_in): many short inputs hashed a SIMD lane each.
 //!
 //! A one-chunk input's blocks before its last go through [`leading_lanes`], and each input's
 //! last block, of any length, through the same lane-wise compression, 16 at a time on AVX-512
@@ -7,7 +7,7 @@
 //! length and grouping, and the tests here hold one lane from the key to the `blake3` crate,
 //! so a change in any fails there and not in an ID.
 
-use std::cell::RefCell;
+use core::alloc::Allocator;
 
 #[cfg(target_arch = "x86_64")]
 use blaze_blake3::cpu::{self, Feature};
@@ -32,29 +32,33 @@ pub(crate) trait Leading {
         inputs: &[&[u8]],
         members: &[u32],
         blocks: usize,
-        cvs: &mut Vec<[u32; 8]>,
+        cvs: &mut blaze_own::Vec<[u32; 8], impl Allocator>,
     );
 
     /// The derived key of `input`, longer than a chunk, under the context key `key`.
     fn long(key: &ContextKey, input: &[u8]) -> [u8; 32];
 }
 
-/// A thread's buffers for [`of_many_into`], kept warm across calls: the inputs grouped by
-/// leading blocks, the grouping's cursors and one group's chaining values.
-struct Kept {
-    groups: radix::Csr<u32, std::alloc::Global>,
-    cursors: Vec<u32>,
-    cvs: Vec<[u32; 8]>,
+/// The buffers [`ContentId::of_many_into`](crate::ContentId::of_many_into) works in, the
+/// caller's and in its allocator, kept warm from call to call by whoever holds it (a worker's
+/// scratch): the inputs grouped by leading blocks, the grouping's cursors and one group's
+/// chaining values. Nothing of a call is left in it that a later call reads.
+pub struct ManyScratch<A: Allocator + Clone> {
+    groups: radix::Csr<u32, A>,
+    /// std's `Vec` in `A`: blaze-radix's `Csr::rebuild` takes its cursors so.
+    cursors: std::vec::Vec<u32, A>,
+    cvs: blaze_own::Vec<[u32; 8], A>,
 }
 
-thread_local! {
-    static KEPT: RefCell<Kept> = const {
-        RefCell::new(Kept {
-            groups: radix::Csr::new(),
-            cursors: Vec::new(), // alloc: empty until a thread's first call, then reused
-            cvs: Vec::new(),     // alloc: empty until a thread's first call, then reused
-        })
-    };
+impl<A: Allocator + Clone> ManyScratch<A> {
+    /// Empty, its buffers to be in `alloc`; nothing is allocated until the first call.
+    pub fn new_in(alloc: A) -> ManyScratch<A> {
+        ManyScratch {
+            groups: radix::Csr::new_in(alloc.clone()),
+            cursors: std::vec::Vec::new_in(alloc.clone()),
+            cvs: blaze_own::Vec::new_in(alloc),
+        }
+    }
 }
 
 /// Blocks a one-chunk input has before its last: 0 for one of at most a block.
@@ -62,28 +66,35 @@ fn leading(len: usize) -> usize {
     len.saturating_sub(1) / BLOCK_LEN
 }
 
-pub(crate) fn of_many(key: &ContextKey, inputs: &[&[u8]]) -> Vec<ContentId> {
-    // alloc: the result, which the caller keeps; `of_many_into` fills one of the caller's
-    let mut out = Vec::with_capacity(inputs.len());
-    of_many_into::<b3::Many>(key, inputs, &mut out);
+/// The content IDs of `inputs` in a vector of `alloc`, the call's scratch in `alloc` too.
+pub(crate) fn of_many_in<A: Allocator + Clone>(
+    key: &ContextKey,
+    inputs: &[&[u8]],
+    alloc: A,
+) -> blaze_own::Vec<ContentId, A> {
+    // alloc: the result, which the caller keeps, and the call's scratch, freed on return
+    let mut out = blaze_own::Vec::with_capacity_in(inputs.len(), alloc.clone());
+    let mut scratch = ManyScratch::new_in(alloc);
+    of_many_into::<b3::Many, _, _>(key, inputs, &mut out, &mut scratch);
     out
 }
 
-/// [`of_many`] by the backend `L`, into `out`, cleared first: a warm call with room allocates
-/// nothing.
-pub(crate) fn of_many_into<L: Leading>(
+/// [`of_many_in`] by the backend `L`, into `out`, cleared first, working in `scratch`: a warm
+/// call whose `out` and `scratch` have the room allocates nothing.
+pub(crate) fn of_many_into<L: Leading, A: Allocator, B: Allocator + Clone>(
     key: &ContextKey,
     inputs: &[&[u8]],
-    out: &mut Vec<ContentId>,
+    out: &mut blaze_own::Vec<ContentId, A>,
+    scratch: &mut ManyScratch<B>,
 ) {
     out.clear();
     out.resize(inputs.len(), ContentId::default());
-    KEPT.with_borrow_mut(|kept| hash_into::<L>(key, inputs, out, kept));
+    hash_into::<L, B>(key, inputs, out, scratch);
 }
 
 /// `bytes`' eight little-endian words.
 fn words_of(bytes: &[u8; 32]) -> [u32; 8] {
-    std::array::from_fn(|word| {
+    core::array::from_fn(|word| {
         u32::from_le_bytes([
             bytes[4 * word],
             bytes[4 * word + 1],
@@ -93,14 +104,14 @@ fn words_of(bytes: &[u8; 32]) -> [u32; 8] {
     })
 }
 
-fn hash_into<L: Leading>(
+fn hash_into<L: Leading, B: Allocator + Clone>(
     key: &ContextKey,
     inputs: &[&[u8]],
     out: &mut [ContentId],
-    kept: &mut Kept,
+    scratch: &mut ManyScratch<B>,
 ) {
     let words = words_of(key);
-    let Kept { groups, cursors, cvs } = kept;
+    let ManyScratch { groups, cursors, cvs } = scratch;
     groups.rebuild(
         CHUNK_LEN / BLOCK_LEN,
         inputs
@@ -195,7 +206,7 @@ fn last_blocks_of<const N: usize>(
         }
         let ids = rows_of(&compress_lanes(&cv, &columns(&rows), block_len, flags));
         for (lane, &at) in batch.iter().enumerate() {
-            out[at as usize] = ContentId(std::array::from_fn(|byte| {
+            out[at as usize] = ContentId(core::array::from_fn(|byte| {
                 (ids[lane][byte / 4] >> (8 * (byte % 4))) as u8
             }));
         }
@@ -216,7 +227,7 @@ fn padded_words(bytes: &[u8]) -> [u32; 16] {
     if rest > 0 {
         words[bytes.len() / 8] = last_bytes(bytes, rest);
     }
-    std::array::from_fn(|word| (words[word / 2] >> (32 * (word % 2))) as u32)
+    core::array::from_fn(|word| (words[word / 2] >> (32 * (word % 2))) as u32)
 }
 
 /// The last `rest` bytes of `bytes` (1 to 7 of them), little-endian in the low bytes of a word:
@@ -264,7 +275,7 @@ pub(crate) fn leading_lanes(
     inputs: &[&[u8]],
     members: &[u32],
     blocks: usize,
-    cvs: &mut Vec<[u32; 8]>,
+    cvs: &mut blaze_own::Vec<[u32; 8], impl Allocator>,
 ) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -286,7 +297,7 @@ fn leading_lanes_of<const N: usize>(
     inputs: &[&[u8]],
     members: &[u32],
     blocks: usize,
-    cvs: &mut Vec<[u32; 8]>,
+    cvs: &mut blaze_own::Vec<[u32; 8], impl Allocator>,
 ) {
     let flags = DERIVE_KEY_MATERIAL;
     for batch in members.chunks(N) {
@@ -301,7 +312,7 @@ fn leading_lanes_of<const N: usize>(
             let first = if block == 0 { CHUNK_START } else { 0 };
             cv = compress_lanes(&cv, &columns(&rows), [BLOCK_LEN as u32; N], flags | first);
         }
-        cvs.extend((0..batch.len()).map(|lane| std::array::from_fn(|word| cv[word][lane])));
+        cvs.extend((0..batch.len()).map(|lane| core::array::from_fn(|word| cv[word][lane])));
     }
 }
 
@@ -312,6 +323,8 @@ fn leading_lanes_of<const N: usize>(
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 mod x86 {
+    use core::alloc::Allocator;
+
     use blaze_blake3::cpu::{self, Feature};
 
     use super::Start;
@@ -322,7 +335,7 @@ mod x86 {
         inputs: &[&[u8]],
         members: &[u32],
         blocks: usize,
-        cvs: &mut Vec<[u32; 8]>,
+        cvs: &mut blaze_own::Vec<[u32; 8], impl Allocator>,
     ) {
         assert!(
             cpu::has(Feature::Avx512f),
@@ -337,7 +350,7 @@ mod x86 {
         inputs: &[&[u8]],
         members: &[u32],
         blocks: usize,
-        cvs: &mut Vec<[u32; 8]>,
+        cvs: &mut blaze_own::Vec<[u32; 8], impl Allocator>,
     ) {
         assert!(cpu::has(Feature::Avx2), "AVX2 lanes on a CPU without it");
         // SAFETY: the CPU has AVX2, asserted just above.
@@ -377,7 +390,7 @@ mod x86 {
         inputs: &[&[u8]],
         members: &[u32],
         blocks: usize,
-        cvs: &mut Vec<[u32; 8]>,
+        cvs: &mut blaze_own::Vec<[u32; 8], impl Allocator>,
     ) {
         super::leading_lanes_of::<16>(key, inputs, members, blocks, cvs);
     }
@@ -388,7 +401,7 @@ mod x86 {
         inputs: &[&[u8]],
         members: &[u32],
         blocks: usize,
-        cvs: &mut Vec<[u32; 8]>,
+        cvs: &mut blaze_own::Vec<[u32; 8], impl Allocator>,
     ) {
         super::leading_lanes_of::<8>(key, inputs, members, blocks, cvs);
     }

@@ -2,13 +2,13 @@
 //! one the C++ memory model and herd's RC11 give; where loom or Miri reach fewer, the comment
 //! says), against programs with a known race or deadlock, and against itself (replay, bounds).
 
-use std::{
+use core::{
     cell::Cell as StdCell,
-    collections::BTreeSet,
-    panic::{AssertUnwindSafe, Location, catch_unwind},
-    sync::{Arc as StdArc, atomic::AtomicU64 as Id},
+    panic::{AssertUnwindSafe, Location},
+    sync::atomic::AtomicU64 as Id,
     time::Duration,
 };
+use std::{collections::BTreeSet, panic::catch_unwind, sync::Arc as StdArc};
 
 use crate::{
     Builder,
@@ -278,7 +278,7 @@ struct Shared<T>(UnsafeCell<T>);
 // SAFETY: every access goes through `with`/`with_mut`, which the model checks for races.
 unsafe impl<T: Send> Sync for Shared<T> {}
 
-impl<T> std::ops::Deref for Shared<T> {
+impl<T> core::ops::Deref for Shared<T> {
     type Target = UnsafeCell<T>;
 
     fn deref(&self) -> &UnsafeCell<T> {
@@ -621,7 +621,7 @@ fn each_model_thread_has_its_own_thread_local() {
 #[test]
 fn an_atomic_ptr_publishes_what_it_points_to() {
     builder().check(|| {
-        let slot = Arc::new(AtomicPtr::<u64>::new(std::ptr::null_mut()));
+        let slot = Arc::new(AtomicPtr::<u64>::new(core::ptr::null_mut()));
         let writer = {
             let slot = slot.clone();
             thread::spawn(move || {
@@ -630,7 +630,7 @@ fn an_atomic_ptr_publishes_what_it_points_to() {
             })
         };
         writer.join().unwrap();
-        let ptr = slot.swap(std::ptr::null_mut(), Acquire);
+        let ptr = slot.swap(core::ptr::null_mut(), Acquire);
         assert!(!ptr.is_null());
         #[allow(unsafe_code)]
         // SAFETY: `ptr` is the writer's `Box::into_raw`, which the swap took out of the slot:
@@ -1065,7 +1065,7 @@ fn one_execution(rt: &mut Runtime, ids: &[Id; 3]) {
 #[test]
 fn an_execution_and_its_reset_allocate_nothing_when_warm() {
     assert!(blaze_alloc_count::installed());
-    let ids: [Id; 3] = std::array::from_fn(|_| Id::new(0));
+    let ids: [Id; 3] = core::array::from_fn(|_| Id::new(0));
     let mut rt = Runtime::new(Path::new(Mode::Explore, Some(3), 10_000), 2);
     one_execution(&mut rt, &ids);
     let ((), used) = blaze_alloc_count::measure(|| one_execution(&mut rt, &ids));

@@ -387,12 +387,10 @@ impl<'a> Big<'a> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Alloc;
-
     use super::{HalfQuad, HalfQuadRefusal, half_quad};
 
     fn hq(text: &str) -> HalfQuad {
-        half_quad(text, Alloc::global()).unwrap_or_else(|e| panic!("{text}: {e}"))
+        half_quad(text, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{text}: {e}"))
     }
 
     /// The Reference, "Floating-point literal expressions": the suffix and the underscores
@@ -438,7 +436,7 @@ mod tests {
         assert_eq!(hq("1e-5000").quad, 0);
         assert_eq!(hq("1e4933"), HalfQuad { half: 0x7c00, quad: 0x7fff << z(28) });
         // Not a decimal float literal: refused by the form.
-        let no = |t: &str| half_quad(t, Alloc::global()).expect_err(t);
+        let no = |t: &str| half_quad(t, blaze_own::testing::heap().alloc()).expect_err(t);
         assert_eq!(no(".5"), HalfQuadRefusal::NoLeadingDigit);
         assert_eq!(no("1e"), HalfQuadRefusal::EmptyExponent);
         assert_eq!(no("1e+_f128"), HalfQuadRefusal::EmptyExponent);

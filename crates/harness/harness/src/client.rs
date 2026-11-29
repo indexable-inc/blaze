@@ -1,78 +1,81 @@
 //! `harness` client: talks to harnessd (starting it if needed), shows the session tree, and
 //! attaches to a session with raw passthrough. Ctrl-] inside a session returns to the tree.
+use crate::frame_io;
 use crate::paths;
-use harness_proto::frame::{T_CBOR, T_DATA, aio};
-use harness_proto::msg::{Down, Reply, Request, SessionInfo, Up};
+use crate::proto::{self, Down, H, Reply, Request, SessionInfo, Up};
+use harness_proto::frame::{T_CBOR, T_DATA};
 use anyhow::{Context, Result, anyhow, bail};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use std::io::Write;
-use std::time::Duration;
+use core::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 pub const DETACH: u8 = 0x1d; // Ctrl-]
 
-/// Request/response connection to the daemon.
+/// Request/response connection to the daemon. Its messages are held in `a`.
 pub struct Ctl {
     stream: UnixStream,
+    a: H,
 }
 
 impl Ctl {
-    pub async fn connect() -> Result<Self> {
+    pub async fn connect(a: H) -> Result<Self> {
         let mut stream = ensure_daemon().await?;
-        hello(&mut stream).await?;
-        Ok(Self { stream })
+        hello(&mut stream, a).await?;
+        Ok(Self { stream, a })
     }
 
     /// One request and its reply (a refusal as the error it names).
     pub async fn req(&mut self, r: Request) -> Result<Reply> {
-        send(&mut self.stream, &Up::Req(r)).await?;
-        match recv(&mut self.stream).await? {
+        let a = self.a;
+        send(&mut self.stream, &Up::Req(r), a).await?;
+        match recv(&mut self.stream, a).await? {
             Down::Reply(reply) => Ok(reply),
             Down::Error { error } => bail!("{error}"),
-            m => bail!("harnessd answered a request with {m:?}"),
+            m => bail!("harnessd answered a request with {}", proto::describe(&m, a)),
         }
     }
 
     /// `list`'s sessions.
-    pub async fn list(&mut self, all: bool, chats: bool) -> Result<Vec<SessionInfo>> {
+    pub async fn list(&mut self, all: bool, chats: bool) -> Result<proto::List<SessionInfo>> {
         match self.req(Request::List { all, chats }).await? {
             Reply::Sessions { sessions, .. } => Ok(sessions),
-            r => bail!("harnessd answered list with {r:?}"),
+            r => bail!("harnessd answered list with {}", proto::describe(&r, self.a)),
         }
     }
 
-    /// A request whose reply is an open record (runs, objects).
+    /// A request whose reply is an open record (runs, objects), as serde_json for the code still on it.
     pub async fn record(&mut self, r: Request) -> Result<serde_json::Value> {
         match self.req(r).await? {
-            Reply::Record(v) => Ok(v),
+            Reply::Record(m) => Ok(serde_json::Value::Object(proto::map_to_json(&m))),
             Reply::Ok => Ok(serde_json::json!({"ok": true})),
-            r => bail!("harnessd answered with {r:?} where a record belongs"),
+            r => bail!("harnessd answered with {} where a record belongs", proto::describe(&r, self.a)),
         }
     }
 }
 
-/// One message to the daemon.
-pub async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Up) -> Result<()> {
-    aio::write(w, T_CBOR, &harness_proto::cbor::encode(m)).await?;
+/// One message to the daemon, its bytes in `a`.
+pub async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Up, a: H) -> Result<()> {
+    frame_io::write(w, T_CBOR, &proto::encode(m, a), a).await?;
     Ok(())
 }
 
-/// The daemon's next message (a T_CBOR frame).
-pub async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<Down> {
-    let (t, payload) = aio::read(r).await?.ok_or_else(|| anyhow!("harnessd closed the connection"))?;
+/// The daemon's next message (a T_CBOR frame), read into `a`.
+pub async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Down> {
+    let (t, payload) = frame_io::read(r, a).await?.ok_or_else(|| anyhow!("harnessd closed the connection"))?;
     if t != T_CBOR {
         bail!("harnessd sent a frame of type {t} where a message (type {T_CBOR}) belongs");
     }
-    decode_down(&payload)
+    decode_down(&payload, a)
 }
 
-fn decode_down(payload: &[u8]) -> Result<Down> {
-    harness_proto::cbor::decode(payload).map_err(|e| anyhow!("harnessd sent a message that is not harness schema {}'s: {e}", harness_proto::SCHEMA))
+fn decode_down(payload: &[u8], a: H) -> Result<Down> {
+    proto::decode::<Down>(payload, a).context("harnessd sent a message")
 }
 
 /// How long a daemon has to answer the hello.
@@ -86,8 +89,8 @@ pub struct NoHello {
     pub sock: std::path::PathBuf,
 }
 
-impl std::fmt::Display for NoHello {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NoHello {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let pid = self.pid.map_or("unknown".to_owned(), |p| p.to_string());
         write!(
             f,
@@ -99,13 +102,13 @@ impl std::fmt::Display for NoHello {
     }
 }
 
-impl std::error::Error for NoHello {}
+impl core::error::Error for NoHello {}
 
 /// Open a connection: this client's hello, and the daemon's (an error naming both schemas when they differ), within
-/// [`HELLO_WAIT`] ([`NoHello`] past it).
-pub async fn hello(s: &mut UnixStream) -> Result<()> {
-    send(s, &Up::Hello { schema: harness_proto::SCHEMA }).await?;
-    let answer = match tokio::time::timeout(HELLO_WAIT, recv(s)).await {
+/// [`HELLO_WAIT`] ([`NoHello`] past it). The messages are held in `a`.
+pub async fn hello(s: &mut UnixStream, a: H) -> Result<()> {
+    send(s, &Up::Hello { schema: harness_proto::SCHEMA }, a).await?;
+    let answer = match tokio::time::timeout(HELLO_WAIT, recv(s, a)).await {
         Ok(answer) => answer?,
         Err(_) => return Err(NoHello { pid: s.peer_cred().ok().and_then(|c| c.pid()), sock: paths::sock() }.into()),
     };
@@ -113,22 +116,22 @@ pub async fn hello(s: &mut UnixStream) -> Result<()> {
         Down::Hello { schema, .. } if schema == harness_proto::SCHEMA => Ok(()),
         Down::Hello { schema, .. } => bail!("harnessd speaks harness schema {schema}, this client {}", harness_proto::SCHEMA),
         Down::Error { error } => bail!("harnessd refused the connection: {error}"),
-        m => bail!("harnessd answered the hello with {m:?}"),
+        m => bail!("harnessd answered the hello with {}", proto::describe(&m, a)),
     }
 }
 
 /// Stop the daemon: `shutdown` (it kills every session first). A daemon this client cannot speak to (no hello in
 /// [`HELLO_WAIT`], or another schema's) is sent SIGTERM, by the pid its socket's peer credentials name, and waited for
-/// a few seconds.
-pub async fn stop() -> Result<()> {
+/// a few seconds. The messages are held in `a`.
+pub async fn stop(a: H) -> Result<()> {
     let sock = paths::sock();
     let Ok(mut s) = UnixStream::connect(&sock).await else {
         println!("harnessd is not running (nothing listens at {})", sock.display());
         return Ok(());
     };
-    let refused = match hello(&mut s).await {
+    let refused = match hello(&mut s, a).await {
         Ok(()) => {
-            let _ = Ctl { stream: s }.req(Request::Shutdown).await;
+            let _ = Ctl { stream: s, a }.req(Request::Shutdown).await;
             return Ok(());
         }
         Err(e) => e,
@@ -198,19 +201,20 @@ struct Ui {
     cwd: String,
 }
 
-pub async fn run(spawn: Option<(String, Vec<String>)>) -> Result<()> {
-    let mut ctl = Ctl::connect().await?;
+/// The terminal UI; every message is held in `a`.
+pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
+    let mut ctl = Ctl::connect(a).await?;
     let cwd = std::env::current_dir()?.display().to_string();
     let mut target = match &spawn {
         Some((kind, args)) => {
             let (cols, rows) = term_size();
-            let r = ctl.req(spawn_req(kind, args.clone(), &cwd, cols, rows)).await?;
-            let Reply::Spawned { id } = r else { bail!("harnessd answered spawn with {r:?}") };
+            let r = ctl.req(spawn_req(kind, args, &cwd, cols, rows, a)).await?;
+            let Reply::Spawned { id } = r else { bail!("harnessd answered spawn with {}", proto::describe(&r, a)) };
             Some(id)
         }
         None => match ctl.req(Request::Last).await? {
             Reply::Last { id } => id,
-            r => bail!("harnessd answered last with {r:?}"),
+            r => bail!("harnessd answered last with {}", proto::describe(&r, a)),
         },
     };
 
@@ -260,14 +264,15 @@ pub async fn run(spawn: Option<(String, Vec<String>)>) -> Result<()> {
 }
 
 async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
+    let a = ui.ctl.a;
     let mut stream = UnixStream::connect(paths::sock()).await?;
-    hello(&mut stream).await?;
+    hello(&mut stream, a).await?;
     let (cols, rows) = term_size();
-    send(&mut stream, &Up::Req(Request::Attach { id, cols: Some(cols), rows: Some(rows), events: false })).await?;
-    match recv(&mut stream).await? {
+    send(&mut stream, &Up::Req(Request::Attach { id, cols: Some(cols), rows: Some(rows), events: false }), a).await?;
+    match recv(&mut stream, a).await? {
         Down::Reply(Reply::Attached { .. }) => {}
         Down::Error { error } => bail!("{error}"),
-        m => bail!("harnessd answered attach with {m:?}"),
+        m => bail!("harnessd answered attach with {}", proto::describe(&m, a)),
     }
     let (mut r, mut w) = stream.into_split();
     let mut stdout = tokio::io::stdout();
@@ -275,7 +280,7 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
     // Frames arrive through a channel so the select! below stays cancel-safe.
     let (tx, mut frames) = mpsc::unbounded_channel();
     let pump = tokio::spawn(async move {
-        while let Ok(Some(f)) = aio::read(&mut r).await {
+        while let Ok(Some(f)) = frame_io::read(&mut r, a).await {
             if tx.send(f).is_err() {
                 break;
             }
@@ -286,9 +291,9 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
         tokio::select! {
             f = frames.recv() => match f {
                 Some((T_DATA, b)) => { stdout.write_all(&b).await?; stdout.flush().await?; }
-                Some((T_CBOR, b)) => match decode_down(&b)? {
+                Some((T_CBOR, b)) => match decode_down(&b, a)? {
                     Down::Exit { code } => return Ok(AttachEnd::Exited(code)),
-                    m => bail!("harnessd sent {m:?} on an attach stream"),
+                    m => bail!("harnessd sent {} on an attach stream", proto::describe(&m, a)),
                 },
                 Some((t, _)) => bail!("harnessd sent a frame of type {t} on a terminal attach stream"),
                 None => bail!("daemon closed the attach stream"),
@@ -296,32 +301,32 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
             k = ui.keys.recv() => {
                 let k = k.ok_or_else(|| anyhow!("stdin closed"))?;
                 if let Some(pos) = k.iter().position(|&b| b == DETACH) {
-                    if pos > 0 { aio::write(&mut w, T_DATA, &k[..pos]).await?; }
-                    send(&mut w, &Up::Detach).await?;
+                    if pos > 0 { frame_io::write(&mut w, T_DATA, &k[..pos], a).await?; }
+                    send(&mut w, &Up::Detach, a).await?;
                     return Ok(AttachEnd::Detached);
                 }
-                aio::write(&mut w, T_DATA, &k).await?;
+                frame_io::write(&mut w, T_DATA, &k, a).await?;
             }
             _ = ui.winch.recv() => {
                 let (cols, rows) = term_size();
-                send(&mut w, &Up::Resize { cols, rows }).await?;
+                send(&mut w, &Up::Resize { cols, rows }, a).await?;
             }
         }
     }
 }
 
-/// A `spawn` of `kind` in its terminal UI.
-fn spawn_req(kind: &str, args: Vec<String>, cwd: &str, cols: u16, rows: u16) -> Request {
+/// A `spawn` of `kind` in its terminal UI, in `a`.
+fn spawn_req(kind: &str, args: &[String], cwd: &str, cols: u16, rows: u16, a: H) -> Request {
     Request::Spawn {
-        kind: kind.to_owned(),
-        args,
+        kind: proto::text(kind, a),
+        args: proto::texts(args, a),
         parent: None,
-        cwd: Some(cwd.to_owned()),
+        cwd: Some(proto::text(cwd, a)),
         prompt: None,
         name: None,
         cols: Some(cols),
         rows: Some(rows),
-        mode: Some("tui".to_owned()),
+        mode: Some(proto::text("tui", a)),
         model: None,
         effort: None,
     }
@@ -371,7 +376,14 @@ pub fn tree_lines(list: &[SessionInfo]) -> Vec<(u64, String, bool)> {
             (
                 s.id,
                 // What the person renamed it to, else its automatic title.
-                format!("{indent}#{} {:<6} {:<9} {:>4}  {}", s.id, s.kind, state, age(s.created_ms.unwrap_or(0)), s.label.as_deref().unwrap_or(&s.title)),
+                format!(
+                    "{indent}#{} {:<6} {:<9} {:>4}  {}",
+                    s.id,
+                    s.kind.as_str(),
+                    state,
+                    age(s.created_ms.unwrap_or(0)),
+                    s.label.as_deref().unwrap_or(s.title.as_str())
+                ),
                 s.exit.is_some() || lost,
             )
         })
@@ -422,7 +434,8 @@ async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
             _ = ui.winch.recv() => { terminal.autoresize()?; continue }
         };
         let sel_id = state.selected().and_then(|i| rows.get(i)).map(|r| r.0);
-        let spawn = |kind: &str| spawn_req(kind, Vec::new(), &ui.cwd, term_size().0, term_size().1);
+        let a = ui.ctl.a;
+        let spawn = |kind: &str| spawn_req(kind, &[], &ui.cwd, term_size().0, term_size().1, a);
         match key.as_slice() {
             b"q" | b"\x03" => return Ok(None),
             b"j" | b"\x1b[B" | b"\x1bOB" => state.select_next(),
@@ -438,7 +451,7 @@ async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
                 let kind = match key[0] { b'c' => "claude", b'x' => "codex", b'u' => "cursor", _ => "shell" };
                 match ui.ctl.req(spawn(kind)).await {
                     Ok(Reply::Spawned { id }) => return Ok(Some(id)),
-                    Ok(r) => *status = format!("spawn {kind}: harnessd answered {r:?}"),
+                    Ok(r) => *status = format!("spawn {kind}: harnessd answered {}", proto::describe(&r, a)),
                     Err(e) => *status = format!("spawn {kind}: {e:#}"),
                 }
             }

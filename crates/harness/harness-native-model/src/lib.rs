@@ -26,19 +26,68 @@
 //!
 //! The daemon link (a thread in the app) posts [`Msg`]s to a [`Mailbox`]; the `DaemonInbox` system applies them to the
 //! world each frame.
+//!
+//! Apple only, as harness-vt (its terminals) is: off Apple targets the crate is empty.
+#![cfg(target_vendor = "apple")]
 pub use harness_chat as chat;
 
-use std::cell::RefCell;
+use core::cell::RefCell;
+// The app shares these with the inbox system (`Terms`, `Chats`) and the link threads (`Mailbox`): they stay std until
+// harness-native hands them a field and a bstd channel (the report's gaps).
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use blaze_data::Value;
+use blaze_hash::{FixedState, Fnv1a64, MapOpts, SetOpts};
+use blaze_own::{Alloc, SharedAlloc};
 use harness_native_api::APP;
 use harness_native_flecs::prelude::*;
 
+mod bridge;
+#[cfg(test)]
+mod tests;
+
+/// One record of a daemon answer (a session of `list`, a run of `runs`), as blaze-data reads it.
+pub type Record = Value<Alloc<'static>>;
+
+/// Daemon ids to entity ids.
+type IdMap<K> = blaze_hash::HashMap<K, u64, Alloc<'static>>;
+/// The ids one answer named.
+type IdSet<K> = blaze_hash::HashSet<K, Alloc<'static>>;
+
+fn id_map<K>(alloc: Alloc<'static>) -> IdMap<K> {
+    blaze_hash::Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })
+}
+
+fn id_set<K>(alloc: Alloc<'static>) -> IdSet<K> {
+    blaze_hash::Set::new(SetOpts { hasher: FixedState, alloc, capacity: None })
+}
+
+/// Field `k` of a record (none when it is absent or the record is no map).
+fn field<'v, A: core::alloc::Allocator>(v: &'v Value<A>, k: &str) -> Option<&'v Value<A>> {
+    v.get(k)
+}
+
+fn text<'v, A: core::alloc::Allocator>(v: &'v Value<A>, k: &str) -> Option<&'v str> {
+    field(v, k).and_then(Value::as_str)
+}
+
+fn uint<A: core::alloc::Allocator>(v: &Value<A>, k: &str) -> Option<u64> {
+    field(v, k).and_then(Value::as_u64)
+}
+
+fn int<A: core::alloc::Allocator>(v: &Value<A>, k: &str) -> Option<i64> {
+    field(v, k).and_then(Value::as_i64)
+}
+
+fn flag<A: core::alloc::Allocator>(v: &Value<A>, k: &str) -> Option<bool> {
+    field(v, k).and_then(Value::as_bool)
+}
+
 /// A daemon: where its socket is.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct Device {
     pub host: ScriptString,
     pub sock: ScriptString,
@@ -49,23 +98,23 @@ pub struct Device {
 pub struct Link;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Up;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Connecting;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Down;
 /// A daemon took the connection but the app cannot speak to it (no hello in time: an older daemon; another schema). The
 /// device's [`LinkError`] says which daemon and what to do.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Refused;
 
 /// On the device while its link is [`Refused`]: the link's error, naming the daemon's pid and socket and `harness stop`.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct LinkError {
     pub text: ScriptString,
 }
 
 /// A daemon session, by its id there.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Object {
     pub id: u64,
 }
@@ -73,36 +122,36 @@ pub struct Object {
 /// `(Kind, kind)`: what runs in it.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Kind;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Claude;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Codex;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct CursorAgent;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Shell;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Proc;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Stage;
 
 /// `(Status, status)`.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Status;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Running;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Exited;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Lost;
 /// A run or a session ended by a signal.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Killed;
 /// A stage that has not started yet.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Pending;
 /// A stage its run ended without starting (`&&` / `||`).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Skipped;
 
 /// What an object is called where it shows (its row, the window's title, the palette): a session's rename, else what it
@@ -114,17 +163,17 @@ pub struct Name {
 }
 
 /// The title the program set (OSC 0/2).
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct Title {
     pub s: ScriptString,
 }
 
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct Cwd {
     pub s: ScriptString,
 }
 
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct ExitCode {
     pub code: i32,
 }
@@ -136,24 +185,24 @@ pub struct Run {
 }
 
 /// A pipeline stage of the run it is a child of, by its index there (`r12.0`).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StageNo {
     pub k: u32,
 }
 
 /// When it ended (ms since the epoch).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Ended {
     pub ms: u64,
 }
 
-/// On a session or run: the person opened its chevron, so its live children show ([`rows`]). Without it (every node
+/// On a session or run: the person opened its chevron, so its live children show ([`rows_in`]). Without it (every node
 /// starts so) the tree shows none of its children but the selected one: work starting under a row never opens it.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Unfolded;
 
 /// On a device: its header is collapsed. Ephemeral view state, independent of session folds; devices start expanded.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct DeviceCollapsed;
 
 /// On an object: the user killed it with cmd+W (or the palette's or menu's Kill). It leaves the tree for the sidebar's
@@ -162,30 +211,30 @@ pub struct DeviceCollapsed;
 pub struct Archived;
 
 /// On an object: the user closed it (cmd+W, Kill); it is archived whatever else holds. The host keeps these.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Closed;
 
 /// On an object: "Keep in tree" (or Unarchive): the rule never archives it. The host keeps these.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Pinned;
 
 /// On a session: it ended before the daemon started (the daemon's `past`: a chat from before a restart, listed from its
 /// index). The rule treats it as any finished session of this daemon's; resumed, it runs again where it is.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Past;
 
 /// On a run: it names a session (its own or its REPL's owner) that the daemon no longer lists.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Orphan;
 
 /// On a session: its program wrote output lately (the daemon's `busy`; a daemon that does not say counts as busy), so
 /// a band of light sweeps through its tree row's title (a Sheen). A live shell sitting at its prompt is not busy, and draws nothing.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Busy;
 
 /// On a session: it runs in chat mode (the daemon's `mode`): its agent speaks structured events, not a terminal, and a chat
 /// pane draws it from its [`Chats`] transcript.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct ChatMode;
 
 /// On a chat session: the model its agent said it runs (the daemon's `model`).
@@ -205,18 +254,18 @@ pub struct AgentContext {
 }
 
 /// On a run: it came from a page of older history (the Archive's), so the poll's window does not drop it.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Paged;
 
 /// `(Kind, ArchiveView)`: the Archive pane's entity, selected and shown like an object.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct ArchiveView;
 
 /// The Archive pane's entity.
 pub const ARCHIVE: &str = "views::archive";
 
 /// Singleton: how long after they ended finished objects with nothing above them leave the tree (the scene's tokens).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct ArchiveAfter {
     /// A finished run on the device (no session).
     pub ms: u64,
@@ -231,7 +280,7 @@ impl ArchiveAfter {
 
 /// Singleton: how long a finished child stays among a folded node's rows after it ended (the scene's `tree_linger`
 /// token), so its done mark shows before it folds away.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Linger {
     pub ms: u64,
 }
@@ -242,28 +291,28 @@ impl Linger {
 }
 
 /// Singleton: the older history's paging: a page asked for and not in yet, and whether the daemon has no older runs.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct History {
     pub loading: bool,
     pub exhausted: bool,
 }
 
 /// When it was made (ms since the epoch): the tree's order among siblings.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Created {
     pub ms: u64,
 }
 
 /// `(Selected, object)` on the app entity: the selected object (exclusive). The focused pane shows it.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Selected;
 
 /// `(Shows, object)` on a pane node of the view: the object that pane draws (exclusive). Every pane draws from its own.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Shows;
 
 /// Which pane prefab draws an object, by its Kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PaneKind {
     /// A terminal (Claude, Codex, CursorAgent, Shell, and a session of a kind the model does not know).
     Term,
@@ -294,7 +343,7 @@ pub fn pane_kind(e: EntityView<'_>) -> PaneKind {
 
 /// An attached object's terminal: its grid in cells, how many rows it is scrolled back, and a count that moves whenever
 /// its screen changed (what the view redraws on).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Term {
     pub cols: u16,
     pub rows: u16,
@@ -303,7 +352,7 @@ pub struct Term {
 }
 
 /// The inbox singleton: frames of daemon messages applied so far.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Inbox {
     pub applied: u32,
 }
@@ -312,13 +361,14 @@ pub struct Inbox {
 pub type Terms = Rc<RefCell<HashMap<u64, harness_vt::Term>>>;
 
 /// The transcripts of attached chat sessions, by session id.
-pub type Chats = Rc<RefCell<HashMap<u64, chat::Transcript>>>;
+pub type Chats = Rc<RefCell<HashMap<u64, chat::Transcript<SharedAlloc<'static>>>>>;
 
 /// Rows of scrollback a terminal keeps.
 pub const SCROLLBACK: usize = 10_000;
 
-/// What the daemon link sends the world.
-#[derive(Debug)]
+/// What the daemon link sends the world. The record lists are still `serde_json` values: the link (harness-native's
+/// `link.rs`) builds them so, and [`bridge::mail_of`] reads each into a [`Record`] once on arrival. When the link sends
+/// [`Record`]s these variants carry `blaze_own::Vec<Record, Alloc<'static>>` and the bridge goes.
 pub enum Msg {
     Link(LinkState),
     /// The daemon took the connection but the app cannot speak to it: the link is [`Refused`] for this reason.
@@ -338,6 +388,83 @@ pub enum Msg {
     RunsFound(Vec<serde_json::Value>),
     /// Output of run `r{run}` (of its stage `stage`, or the caller-visible streams), as `run_read` returned it.
     RunData { run: u64, stage: Option<u32>, err: bool, bytes: Vec<u8> },
+    /// The new form of [`Msg::List`], [`Msg::Runs`], [`Msg::RunsPage`] and [`Msg::RunsFound`]: the answer's records as the
+    /// link decoded them (blaze-data, in the link's heap), so nothing goes through `serde_json`. Made by [`Msg::rows`].
+    /// When the link sends only these, the four `serde_json` variants, [`bridge`]'s conversion and the crate's
+    /// `serde_json` row go.
+    Rows { answer: Answer, rows: Rows },
+}
+
+/// Which daemon answer a [`Msg::Rows`] carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Every session the daemon has (`list`).
+    List,
+    /// The recent shell runs (`runs`, newest first).
+    Runs,
+    /// A page of older runs (`runs` with `before`), and whether it was a full page (more may be older).
+    RunsPage { full: bool },
+    /// Runs from all of history matching a search (`runs` with `q`).
+    RunsFound,
+}
+
+/// A daemon answer's records: a blaze-data list in the link's heap, checked to be one by [`Msg::rows`].
+pub struct Rows(Value<SharedAlloc<'static>>);
+
+impl Rows {
+    /// The records, in the order the daemon sent them.
+    #[must_use]
+    pub fn as_slice(&self) -> &[Value<SharedAlloc<'static>>] {
+        let Some(rows) = self.0.as_list() else {
+            unreachable!("harness-native-model: a Rows holds a list ([`Msg::rows`] refuses anything else)")
+        };
+        rows
+    }
+}
+
+/// [`Msg::rows`] was handed something other than a list for an answer's records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NotAList {
+    pub answer: Answer,
+}
+
+impl blaze_text::Show for NotAList {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes;
+        let answer = match self.answer {
+            Answer::List => "list",
+            Answer::Runs => "runs",
+            Answer::RunsPage { .. } => "runs (a page before a run)",
+            Answer::RunsFound => "runs (a search)",
+        };
+        out.str("harness-native-model: the daemon's ").str(answer).str(" answer's records are not a list");
+    }
+}
+
+impl Msg {
+    /// `answer`'s records as the world reads them: `list` must be a blaze-data list (one record per session or run).
+    pub fn rows(answer: Answer, list: Value<SharedAlloc<'static>>) -> Result<Msg, NotAList> {
+        if list.as_list().is_none() {
+            return Err(NotAList { answer });
+        }
+        Ok(Msg::Rows { answer, rows: Rows(list) })
+    }
+
+    /// Which waiting slot of the [`Mailbox`] this replaces: a whole-tree answer (`list`, `runs`), or none.
+    fn slot(&self) -> Slot {
+        match self {
+            Msg::List(_) | Msg::Rows { answer: Answer::List, .. } => Slot::List,
+            Msg::Runs(_) | Msg::Rows { answer: Answer::Runs, .. } => Slot::Runs,
+            _ => Slot::None,
+        }
+    }
+}
+
+/// A [`Mailbox`] slot a message takes ([`Msg::slot`]).
+enum Slot {
+    List,
+    Runs,
+    None,
 }
 
 /// Where the daemon link's threads post [`Msg`]s for the `DaemonInbox` system to take, in the order posted, except that
@@ -359,20 +486,21 @@ struct Waiting {
 impl Mailbox {
     pub fn send(&self, msg: Msg) {
         let mut w = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = match msg {
-            Msg::List(_) => w.list,
-            Msg::Runs(_) => w.runs,
-            _ => None,
+        let slot = msg.slot();
+        let waiting = match slot {
+            Slot::List => w.list,
+            Slot::Runs => w.runs,
+            Slot::None => None,
         };
-        if let Some(i) = slot {
+        if let Some(i) = waiting {
             w.msgs[i] = msg;
             return;
         }
         let i = w.msgs.len();
-        match msg {
-            Msg::List(_) => w.list = Some(i),
-            Msg::Runs(_) => w.runs = Some(i),
-            _ => {}
+        match slot {
+            Slot::List => w.list = Some(i),
+            Slot::Runs => w.runs = Some(i),
+            Slot::None => {}
         }
         w.msgs.push_back(msg);
     }
@@ -381,7 +509,7 @@ impl Mailbox {
     pub fn take(&self) -> VecDeque<Msg> {
         let mut w = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (w.list, w.runs) = (None, None);
-        std::mem::take(&mut w.msgs)
+        core::mem::take(&mut w.msgs)
     }
 
     /// How many messages wait.
@@ -394,7 +522,17 @@ impl Mailbox {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A [`Msg`] as the inbox applies it: the daemon's records read into blaze-data values ([`bridge::mail_of`]).
+enum Mail {
+    /// Link, Refused, Data, Exit, Detached and RunData: no records.
+    Plain(Msg),
+    List(blaze_own::Vec<Record, Alloc<'static>>),
+    Runs(blaze_own::Vec<Record, Alloc<'static>>),
+    RunsPage { runs: blaze_own::Vec<Record, Alloc<'static>>, full: bool },
+    RunsFound(blaze_own::Vec<Record, Alloc<'static>>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LinkState {
     Up,
     Connecting,
@@ -478,8 +616,8 @@ fn kind_id(w: WorldRef<'_>, kind: &str) -> u64 {
 
 /// A grid side as vt100 takes it (at least 1).
 #[must_use]
-pub fn nz(n: u16) -> std::num::NonZeroU16 {
-    std::num::NonZeroU16::new(n.max(1)).unwrap_or(std::num::NonZeroU16::MIN)
+pub fn nz(n: u16) -> core::num::NonZeroU16 {
+    core::num::NonZeroU16::new(n.max(1)).unwrap_or(core::num::NonZeroU16::MIN)
 }
 
 /// The local device: the one daemon on this machine.
@@ -487,7 +625,45 @@ pub const LOCAL: &str = "devices::local";
 
 /// Make the local device and install the inbox: each frame it drains `mail` into the world. Returns the terminal parsers:
 /// the sessions' (by session id) and the runs' and stages' (by entity id), and the chat sessions' transcripts.
-pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox) -> (Terms, Terms, Chats) {
+///
+/// `heap` is the app's long-lived heap (`Heap::shared()`): the inbox system (a flecs callback, with no place to pass one)
+/// captures it for the daemon ids' index, the records it reads and the terminal parsers, which start in `look`.
+///
+/// The archive rule reads the wall clock ambiently ([`now_ms`]): [`install_on`] is the form that takes `main`'s clock;
+/// this one goes when harness-native's `install` call passes it.
+pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox, heap: SharedAlloc<'static>, look: TermLook) -> (Terms, Terms, Chats) {
+    install_with(world, host, sock, mail, heap, look, now_ms)
+}
+
+/// [`install`], with the archive rule reading `clock` (`main`'s `Clock` grant) for the time a finished object is archived
+/// at, not the process's wall clock.
+pub fn install_on(
+    world: WorldRef<'_>,
+    host: &str,
+    sock: &str,
+    mail: Mailbox,
+    heap: SharedAlloc<'static>,
+    look: TermLook,
+    clock: bstd::clock::Clock,
+) -> (Terms, Terms, Chats) {
+    install_with(world, host, sock, mail, heap, look, move || now_ms_on(&clock))
+}
+
+/// Milliseconds since the epoch on `clock`: what [`now_ms`] reads, from a handed clock.
+#[must_use]
+pub fn now_ms_on(clock: &bstd::clock::Clock) -> u64 {
+    u64::try_from(clock.wall().since_epoch().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn install_with(
+    world: WorldRef<'_>,
+    host: &str,
+    sock: &str,
+    mail: Mailbox,
+    heap: SharedAlloc<'static>,
+    look: TermLook,
+    now: impl Fn() -> u64 + 'static,
+) -> (Terms, Terms, Chats) {
     let dev = world.entity_named(LOCAL);
     dev.set(Device { host: host.into(), sock: sock.into() });
     dev.add((Link::id(), Connecting::id()));
@@ -499,8 +675,8 @@ pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox) -> (T
     let view = world.entity_named(ARCHIVE);
     view.add((Kind::id(), *world.component_id::<ArchiveView>()));
     view.set(Name { s: "Archive".into() });
-    install_rule(world);
-    let mut idx = Index::default();
+    install_rule(world, now);
+    let mut idx = Index::new(heap, look);
     // The last list and runs answers applied, as fingerprints of what reconciling reads: an answer that changes none of
     // it is dropped, so a daemon telling the same tree again costs no frame.
     let (mut last_list, mut last_runs) = (None::<u64>, None::<u64>);
@@ -511,22 +687,23 @@ pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox) -> (T
         let flush = |data: &mut Option<(u64, Vec<u8>)>, idx: &mut Index, inbox: &mut Inbox| {
             if let Some((id, bytes)) = data.take() {
                 inbox.applied = inbox.applied.wrapping_add(1);
-                apply(w, dev, idx, &parsers, Msg::Data { id, bytes });
+                apply(w, dev, idx, &parsers, Mail::Plain(Msg::Data { id, bytes }));
             }
         };
         for msg in mail.take() {
-            match msg {
-                Msg::Data { id, bytes } => {
-                    match &mut data {
-                        Some((d, buf)) if *d == id => buf.extend_from_slice(&bytes),
-                        _ => {
-                            flush(&mut data, &mut idx, inbox);
-                            data = Some((id, bytes));
-                        }
+            if let Msg::Data { id, bytes } = msg {
+                match &mut data {
+                    Some((d, buf)) if *d == id => buf.extend_from_slice(&bytes),
+                    _ => {
+                        flush(&mut data, &mut idx, inbox);
+                        data = Some((id, bytes));
                     }
-                    continue;
                 }
-                Msg::List(ref s) => {
+                continue;
+            }
+            let mail = bridge::mail_of(msg, idx.alloc);
+            match &mail {
+                Mail::List(s) => {
                     let f = fingerprint(s, LIST_KEYS, &[]);
                     if last_list == Some(f) {
                         continue;
@@ -535,19 +712,19 @@ pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox) -> (T
                     // Runs hang under sessions: a changed list reconciles the next runs answer too.
                     last_runs = None;
                 }
-                Msg::Runs(ref r) => {
+                Mail::Runs(r) => {
                     let f = fingerprint(r, RUN_KEYS, STAGE_KEYS);
                     if last_runs == Some(f) {
                         continue;
                     }
                     last_runs = Some(f);
                 }
-                Msg::Link(_) => (last_list, last_runs) = (None, None),
+                Mail::Plain(Msg::Link(_)) => (last_list, last_runs) = (None, None),
                 _ => {}
             }
             flush(&mut data, &mut idx, inbox);
             inbox.applied = inbox.applied.wrapping_add(1);
-            apply(w, dev, &mut idx, &parsers, msg);
+            apply(w, dev, &mut idx, &parsers, mail);
         }
         flush(&mut data, &mut idx, inbox);
     });
@@ -560,28 +737,47 @@ const LIST_KEYS: &[&str] = &["id", "kind", "status", "exit", "name", "label", "t
 const RUN_KEYS: &[&str] = &["id", "status", "exit_code", "cmd", "cwd", "start_ms", "end_ms", "session", "owner"];
 const STAGE_KEYS: &[&str] = &["status", "exit_code", "text", "start_ms", "end_ms"];
 
-/// A hash of `keys` of each item (and `stage_keys` of each of its `stages`), in order.
-fn fingerprint(items: &[serde_json::Value], keys: &[&str], stage_keys: &[&str]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    let field = |h: &mut std::collections::hash_map::DefaultHasher, v: &serde_json::Value, keys: &[&str]| {
+/// A hash of `keys` of each item (and `stage_keys` of each of its `stages`), in order. An in-process change test (the same
+/// answer gives the same hash in one run), so its value is free to change between builds.
+fn fingerprint<A: core::alloc::Allocator>(items: &[Value<A>], keys: &[&str], stage_keys: &[&str]) -> u64 {
+    let fields = |mut h: Fnv1a64, v: &Value<A>, keys: &[&str]| {
         for k in keys {
-            v[*k].to_string().hash(h);
+            h = hash_value(h, field(v, k));
         }
+        h
     };
+    let mut h = Fnv1a64::new();
     for v in items {
-        field(&mut h, v, keys);
+        h = fields(h, v, keys);
         if !stage_keys.is_empty() {
-            for s in v["stages"].as_array().into_iter().flatten() {
-                field(&mut h, s, stage_keys);
+            for s in field(v, "stages").and_then(Value::as_list).unwrap_or(&[]) {
+                h = fields(h, s, stage_keys);
             }
         }
-        0xffu8.hash(&mut h);
+        h = h.byte(0xff);
     }
-    h.finish()
+    h.get()
 }
 
-/// Milliseconds since the epoch.
+/// `v` into `h` by its structure: a tag a kind, lengths before contents, a map's entries by key (so key order is not a
+/// change). An absent field hashes as `null`, as the old text form (`null`) did.
+fn hash_value<A: core::alloc::Allocator>(h: Fnv1a64, v: Option<&Value<A>>) -> Fnv1a64 {
+    match v {
+        None | Some(Value::Null) => h.byte(0),
+        Some(Value::Bool(b)) => h.byte(1).byte(u8::from(*b)),
+        Some(Value::Int(n)) => h.byte(2).u128_le(n.as_i128() as u128),
+        Some(Value::Float(f)) => h.byte(3).u64_le(f.to_bits()),
+        Some(Value::Text(t)) => h.byte(4).u64_le(t.len() as u64).str(t.as_str()),
+        Some(Value::Bytes(b)) => h.byte(5).u64_le(b.len() as u64).bytes(b),
+        Some(Value::List(l)) => l.iter().fold(h.byte(6).u64_le(l.len() as u64), |h, x| hash_value(h, Some(x))),
+        Some(Value::Map(m)) => {
+            m.sorted().fold(h.byte(7).u64_le(m.len() as u64), |h, (k, x)| hash_value(h.u64_le(k.len() as u64).str(k), Some(x)))
+        }
+    }
+}
+
+/// Milliseconds since the epoch: the app's one wall-clock read (a driver site; bstd's clock capability replaces it, see
+/// the report's gaps). The core functions take `now_ms` as a value; this is what their callers pass.
 #[must_use]
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -596,7 +792,7 @@ pub fn now_ms() -> u64 {
 ///   after it ended, so the tree keeps what runs and what just ended and files the rest on its own.
 ///
 /// One level a frame: a session archived this frame takes its runs with it the next.
-fn install_rule(world: WorldRef<'_>) {
+fn install_rule(world: WorldRef<'_>, now_ms: impl Fn() -> u64 + 'static) {
     let running = *world.component_id::<Running>();
     world.system_named::<&Created>("ArchiveRule").with((Status::id(), flecs::Wildcard::ID)).without(StageNo::id()).each_entity(move |e, _| {
         if !e.has(Object::id()) && !e.has(Run::id()) {
@@ -627,14 +823,66 @@ fn install_rule(world: WorldRef<'_>) {
 }
 
 /// Daemon ids to entities: sessions by id, runs by number, stages by (run number, index).
-#[derive(Default)]
 struct Index {
-    sessions: HashMap<u64, u64>,
-    runs: HashMap<u64, u64>,
-    stages: HashMap<(u64, u32), u64>,
+    sessions: IdMap<u64>,
+    runs: IdMap<u64>,
+    stages: IdMap<(u64, u32)>,
+    /// The heap the index, each answer's records and reconcile's scratch live in.
+    alloc: Alloc<'static>,
+    /// The same heap, as the kind a terminal parser takes (it may cross threads).
+    heap: SharedAlloc<'static>,
+    look: TermLook,
 }
 
-fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): &(Terms, Terms, Chats), msg: Msg) {
+impl Index {
+    fn new(heap: SharedAlloc<'static>, look: TermLook) -> Self {
+        let alloc = heap.local();
+        Index { sessions: id_map(alloc), runs: id_map(alloc), stages: id_map(alloc), alloc, heap, look }
+    }
+
+    /// A parser for an object of `t`'s size, in the look the app handed in.
+    fn term(&self, t: &Term) -> Result<harness_vt::Term, harness_vt::TermError> {
+        harness_vt::Term::new(
+            harness_vt::TermOpts { cols: t.cols, rows: t.rows, scrollback: SCROLLBACK, theme: &self.look.theme, dark: self.look.dark },
+            self.heap,
+        )
+    }
+}
+
+/// The colours and appearance a new terminal parser starts in (OSC 4/10/11/12 and `CSI ? 996 n` answer from them).
+/// A parser made earlier keeps its look until the app calls `harness_vt::Term::set_theme`/`set_dark` on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TermLook {
+    pub theme: harness_vt::ghostty_config::Theme,
+    pub dark: bool,
+}
+
+/// An object whose parser could not be made: the heap refused, so its output is not read (named on the object, not
+/// dropped quietly).
+fn refuse_term(e: EntityView<'_>) {
+    e.set(LinkError { text: "the heap refused this object's terminal parser; its output is not shown".into() });
+}
+
+fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): &(Terms, Terms, Chats), mail: Mail) {
+    let alloc = idx.alloc;
+    let msg = match mail {
+        Mail::Plain(msg) => msg,
+        Mail::List(sessions) => return reconcile(w, dev, &mut idx.sessions, &sessions, alloc),
+        Mail::Runs(runs) => {
+            // A poll with no runs at all: nothing older exists to page in, so the Archive says it is empty instead of
+            // offering older runs it can never find.
+            if runs.is_empty() && w.try_get::<&History>(|h| !h.exhausted).unwrap_or(true) {
+                w.set(History { loading: false, exhausted: true });
+            }
+            return reconcile_runs(w, dev, idx, &runs, false);
+        }
+        Mail::RunsPage { runs, full } => {
+            reconcile_runs(w, dev, idx, &runs, true);
+            w.set(History { loading: false, exhausted: !full });
+            return;
+        }
+        Mail::RunsFound(runs) => return reconcile_runs(w, dev, idx, &runs, true),
+    };
     let by_id = &mut idx.sessions;
     match msg {
         Msg::Link(s) => {
@@ -655,16 +903,44 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
             d.add((Link::id(), Refused::id()));
             d.set(LinkError { text: why.as_str().into() });
         }
-        Msg::List(sessions) => reconcile(w, dev, by_id, &sessions),
+        // Read into records by `bridge::mail_of`: never here.
+        Msg::List(_) | Msg::Runs(_) | Msg::RunsPage { .. } | Msg::RunsFound(_) | Msg::Rows { .. } => {}
         Msg::Data { id, bytes } => {
             let Some(e) = by_id.get(&id).map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) else { return };
             if e.has(ChatMode::id()) {
-                chats.borrow_mut().entry(id).or_default().feed(&bytes);
+                let fed = chats.borrow_mut().entry(id).or_insert_with(|| chat::Transcript::new_in(idx.heap)).feed(&bytes);
+                // A frame that is not an event, or a refused header (the rest of its bytes dropped), is named on the
+                // object, not passed over: the first of them, and how many were skipped.
+                if !fed.skipped.is_empty() || fed.dropped.is_some() {
+                    use blaze_text::Writes;
+                    let said = blaze_text::text_in(alloc, |o| {
+                        o.str("the chat stream: ");
+                        if let Some(first) = fed.skipped.first() {
+                            o.int(fed.skipped.len()).str(" event frame(s) skipped, the first: ").show(first);
+                        }
+                        if let Some(header) = &fed.dropped {
+                            if !fed.skipped.is_empty() {
+                                o.str("; ");
+                            }
+                            o.str("a refused header dropped the rest: ").show(header);
+                        }
+                        o
+                    });
+                    e.set(LinkError { text: said.as_str().into() });
+                }
                 return;
             }
             let mut t = e.try_cloned::<&Term>().unwrap_or(Term { cols: 80, rows: 24, scroll: 0, seq: 0 });
             let mut map = terms.borrow_mut();
-            let p = map.entry(id).or_insert_with(|| harness_vt::Term::new(t.cols, t.rows, SCROLLBACK));
+            if !map.contains_key(&id) {
+                match idx.term(&t) {
+                    Ok(p) => {
+                        map.insert(id, p);
+                    }
+                    Err(harness_vt::TermError::Alloc(_)) => return refuse_term(e),
+                }
+            }
+            let Some(p) = map.get_mut(&id) else { unreachable!("inserted above") };
             p.feed(&bytes);
             t.seq = t.seq.wrapping_add(1);
             e.set(t);
@@ -678,19 +954,6 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
         // The stream ended (the program exited, or the daemon went): the last screen stays to read; the host attaches
         // again (on a fresh parser) when it wants the live one.
         Msg::Detached { .. } => {}
-        Msg::Runs(runs) => {
-            // A poll with no runs at all: nothing older exists to page in, so the Archive says it is empty instead of
-            // offering older runs it can never find.
-            if runs.is_empty() && w.try_get::<&History>(|h| !h.exhausted).unwrap_or(true) {
-                w.set(History { loading: false, exhausted: true });
-            }
-            reconcile_runs(w, dev, idx, &runs, false);
-        }
-        Msg::RunsPage { runs, full } => {
-            reconcile_runs(w, dev, idx, &runs, true);
-            w.set(History { loading: false, exhausted: !full });
-        }
-        Msg::RunsFound(runs) => reconcile_runs(w, dev, idx, &runs, true),
         Msg::RunData { run, stage, err, bytes } => {
             let ent = match stage {
                 Some(k) => idx.stages.get(&(run, k)),
@@ -699,13 +962,19 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
             let Some(e) = ent.map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) else { return };
             let mut t = e.try_cloned::<&Term>().unwrap_or(Term { cols: 80, rows: 24, scroll: 0, seq: 0 });
             let mut map = run_terms.borrow_mut();
-            let p = map.entry(*e.id()).or_insert_with(|| {
-                // Read-only output: no cursor.
-                let mut p = harness_vt::Term::new(t.cols, t.rows, SCROLLBACK);
-                p.feed(b"\x1b[?25l");
-                p
-            });
-            p.feed(&plain_output(&bytes, err));
+            let key = *e.id();
+            if !map.contains_key(&key) {
+                match idx.term(&t) {
+                    Ok(mut p) => {
+                        // Read-only output: no cursor.
+                        p.feed(b"\x1b[?25l");
+                        map.insert(key, p);
+                    }
+                    Err(harness_vt::TermError::Alloc(_)) => return refuse_term(e),
+                }
+            }
+            let Some(p) = map.get_mut(&key) else { unreachable!("inserted above") };
+            p.feed(&plain_output(&bytes, err, alloc));
             t.seq = t.seq.wrapping_add(1);
             e.set(t);
         }
@@ -714,8 +983,8 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
 
 /// A run's output for a terminal parser: it is a program's plain output, not a terminal's, so a bare newline also
 /// returns the carriage; stderr is tinted red.
-fn plain_output(bytes: &[u8], err: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() + 32);
+fn plain_output<'a>(bytes: &[u8], err: bool, alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>> {
+    let mut out = blaze_own::Vec::with_capacity_in(bytes.len() + 32, alloc);
     if err {
         out.extend_from_slice(b"\x1b[38;2;235;107;107m");
     }
@@ -783,7 +1052,7 @@ fn set_code(e: EntityView<'_>, code: Option<i64>) {
 /// Bring the runs in line with the daemon's `runs` answer: each a child of its session (else its REPL's owner, else the
 /// device), its stages children of it when it was split into more than one. A `paged` answer (older history) only adds:
 /// runs it does not name stay, and the runs it brings are [`Paged`], kept when the poll's window does not name them.
-fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[serde_json::Value], paged: bool) {
+fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], paged: bool) {
     let (kind, status) = (*w.component_id::<Kind>(), *w.component_id::<Status>());
     let proc_ = *w.component_id::<Proc>();
     let stage_kind = *w.component_id::<Stage>();
@@ -795,10 +1064,10 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[serde_json
         "skipped" => *w.component_id::<Skipped>(),
         _ => *w.component_id::<Exited>(),
     };
-    let mut seen = std::collections::HashSet::new();
-    let mut seen_stages = std::collections::HashSet::new();
+    let mut seen: IdSet<u64> = id_set(idx.alloc);
+    let mut seen_stages: IdSet<(u64, u32)> = id_set(idx.alloc);
     for r in runs {
-        let Some(n) = r["id"].as_str().and_then(|s| s.strip_prefix('r')).and_then(|s| s.parse::<u64>().ok()) else { continue };
+        let Some(n) = text(r, "id").and_then(|s| s.strip_prefix('r')).and_then(|s| s.parse::<u64>().ok()) else { continue };
         seen.insert(n);
         let e = match idx.runs.get(&n).map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) {
             Some(e) => e,
@@ -813,16 +1082,16 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[serde_json
             }
         };
         set_pair(e, kind, proc_);
-        set_pair(e, status, tag(r["status"].as_str().unwrap_or("")));
-        set_code(e, r["exit_code"].as_i64());
-        set_name(e, r["cmd"].as_str().unwrap_or("").trim());
-        let cwd = r["cwd"].as_str().unwrap_or("");
+        set_pair(e, status, tag(text(r, "status").unwrap_or("")));
+        set_code(e, int(r, "exit_code"));
+        set_name(e, text(r, "cmd").unwrap_or("").trim());
+        let cwd = text(r, "cwd").unwrap_or("");
         if e.try_cloned::<&Cwd>().is_none_or(|c| c.s.as_str() != cwd) {
             e.set(Cwd { s: cwd.into() });
         }
-        set_times(e, r["start_ms"].as_u64(), r["end_ms"].as_u64());
+        set_times(e, uint(r, "start_ms"), uint(r, "end_ms"));
         // Its session, else the session its REPL's cells ran under; a named one the daemon no longer lists orphans it.
-        let named = r["session"].as_u64().or_else(|| r["owner"].as_u64());
+        let named = uint(r, "session").or_else(|| uint(r, "owner"));
         let listed = named.and_then(|s| idx.sessions.get(&s).copied()).filter(|&p| w.entity_from_id(p).is_alive());
         let parent = listed.unwrap_or(dev);
         if (named.is_some() && listed.is_none()) != e.has(Orphan::id()) {
@@ -835,7 +1104,7 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[serde_json
         if e.parent().is_none_or(|p| *p.id() != parent) {
             e.child_of(parent);
         }
-        let stages = r["stages"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let stages = field(r, "stages").and_then(Value::as_list).unwrap_or(&[]);
         if stages.len() < 2 {
             continue;
         }
@@ -853,10 +1122,10 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[serde_json
                 }
             };
             set_pair(c, kind, stage_kind);
-            set_pair(c, status, tag(s["status"].as_str().unwrap_or("")));
-            set_code(c, s["exit_code"].as_i64());
-            set_name(c, s["text"].as_str().unwrap_or("").trim());
-            set_times(c, s["start_ms"].as_u64(), s["end_ms"].as_u64());
+            set_pair(c, status, tag(text(s, "status").unwrap_or("")));
+            set_code(c, int(s, "exit_code"));
+            set_name(c, text(s, "text").unwrap_or("").trim());
+            set_times(c, uint(s, "start_ms"), uint(s, "end_ms"));
         }
     }
     // Gone runs go with their stages (ChildOf deletes them).
@@ -887,11 +1156,11 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[serde_json
 
 /// Bring the objects in line with the daemon's list: new sessions made, gone ones deleted, each one's components and
 /// relations written only where they changed.
-fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut HashMap<u64, u64>, sessions: &[serde_json::Value]) {
-    let mut seen = std::collections::HashSet::new();
+fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Record], alloc: Alloc<'static>) {
+    let mut seen: IdSet<u64> = id_set(alloc);
     // Two passes: every object exists before any parent is pointed at.
     for s in sessions {
-        let Some(id) = s["id"].as_u64() else { continue };
+        let Some(id) = uint(s, "id") else { continue };
         seen.insert(id);
         let e = match by_id.get(&id).map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) {
             Some(e) => e,
@@ -902,11 +1171,11 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut HashMap<u64, u64>, sessions:
                 e
             }
         };
-        let kind = kind_id(w, s["kind"].as_str().unwrap_or(""));
+        let kind = kind_id(w, text(s, "kind").unwrap_or(""));
         if e.target(Kind::id(), 0).is_none_or(|t| *t.id() != kind) {
             e.add((Kind::id(), kind));
         }
-        let status = match (s["status"].as_str(), s["exit"].as_i64()) {
+        let status = match (text(s, "status"), int(s, "exit")) {
             (Some("lost"), _) => *w.component_id::<Lost>(),
             (Some("killed"), _) => *w.component_id::<Killed>(),
             (_, Some(_)) => *w.component_id::<Exited>(),
@@ -916,46 +1185,47 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut HashMap<u64, u64>, sessions:
         if e.target(Status::id(), 0).is_none_or(|t| *t.id() != status) {
             e.add((Status::id(), status));
         }
-        if let Some(code) = s["exit"].as_i64() {
+        if let Some(code) = int(s, "exit") {
             let code = ExitCode { code: code as i32 };
             if e.try_cloned::<&ExitCode>() != Some(code) {
                 e.set(code);
             }
         }
-        let name = session_name(s);
-        if e.try_cloned::<&Name>().is_none_or(|n| n.s.as_str() != name) {
+        let name = session_name(s, alloc);
+        if e.try_cloned::<&Name>().is_none_or(|n| n.s.as_str() != name.as_str()) {
             e.set(Name { s: name.as_str().into() });
         }
-        let title = s["title"].as_str().unwrap_or("");
+        let title = text(s, "title").unwrap_or("");
         if e.try_cloned::<&Title>().is_none_or(|n| n.s.as_str() != title) {
             e.set(Title { s: title.into() });
         }
-        let cwd = s["cwd"].as_str().unwrap_or("");
+        let cwd = text(s, "cwd").unwrap_or("");
         if e.try_cloned::<&Cwd>().is_none_or(|n| n.s.as_str() != cwd) {
             e.set(Cwd { s: cwd.into() });
         }
-        if (s["mode"] == "chat") != e.has(ChatMode::id()) {
-            if s["mode"] == "chat" {
+        let chat = text(s, "mode") == Some("chat");
+        if chat != e.has(ChatMode::id()) {
+            if chat {
                 e.add(ChatMode::id());
             } else {
                 e.remove(ChatMode::id());
             }
         }
-        let model = s["model"].as_str().unwrap_or("");
-        let effort = s["effort"].as_str().unwrap_or("");
+        let model = text(s, "model").unwrap_or("");
+        let effort = text(s, "effort").unwrap_or("");
         if e.try_cloned::<&AgentModel>().is_none_or(|m| m.s.as_str() != model || m.effort.as_str() != effort) {
             e.set(AgentModel { s: model.into(), effort: effort.into() });
         }
-        let context = s.get("context").and_then(|c| Some(AgentContext {
-            used: c.get("used")?.as_u64()?, window: c.get("window")?.as_u64()?,
-            updated_ms: c.get("updated_ms").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        let context = field(s, "context").and_then(|c| Some(AgentContext {
+            used: uint(c, "used")?, window: uint(c, "window")?,
+            updated_ms: uint(c, "updated_ms").unwrap_or(0),
         }));
         match context {
             Some(context) if e.try_cloned::<&AgentContext>() != Some(context) => { e.set(context); }
             None if e.has(AgentContext::id()) => { e.remove(AgentContext::id()); }
             _ => {}
         }
-        let past = s["past"].as_bool().unwrap_or(false);
+        let past = flag(s, "past").unwrap_or(false);
         if e.has(Past::id()) != past {
             if past {
                 e.add(Past::id());
@@ -963,7 +1233,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut HashMap<u64, u64>, sessions:
                 e.remove(Past::id());
             }
         }
-        let busy = s["busy"].as_bool().unwrap_or(true);
+        let busy = flag(s, "busy").unwrap_or(true);
         if e.has(Busy::id()) != busy {
             if busy {
                 e.add(Busy::id());
@@ -972,22 +1242,27 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut HashMap<u64, u64>, sessions:
             }
         }
         // When it ended (the daemon's `ended_ms`): where the Archive files it.
-        set_times(e, s["created_ms"].as_u64(), s["ended_ms"].as_u64());
+        set_times(e, uint(s, "created_ms"), uint(s, "ended_ms"));
     }
     for s in sessions {
-        let Some(e) = s["id"].as_u64().and_then(|id| by_id.get(&id)).map(|&e| w.entity_from_id(e)) else { continue };
-        let parent = s["parent"].as_u64().and_then(|p| by_id.get(&p).copied()).filter(|&p| p != *e.id()).unwrap_or(dev);
+        let Some(e) = uint(s, "id").and_then(|id| by_id.get(&id)).map(|&e| w.entity_from_id(e)) else { continue };
+        let parent = uint(s, "parent").and_then(|p| by_id.get(&p).copied()).filter(|&p| p != *e.id()).unwrap_or(dev);
         if e.parent().is_none_or(|p| *p.id() != parent) {
             e.child_of(parent);
         }
     }
-    let gone: Vec<u64> = by_id.keys().copied().filter(|id| !seen.contains(id)).collect();
+    let mut gone = blaze_own::Vec::new_in(alloc);
+    for id in by_id.keys() {
+        if !seen.contains(id) {
+            gone.push(*id);
+        }
+    }
     for id in gone {
         if let Some(e) = by_id.remove(&id) {
             let e = w.entity_from_id(e);
             if e.is_alive() {
                 // Its children go back to the device rather than with it.
-                let mut kids = Vec::new();
+                let mut kids = blaze_own::Vec::new_in(alloc);
                 e.each_child(|c| kids.push(*c.id()));
                 for k in kids {
                     w.entity_from_id(k).child_of(dev);
@@ -1006,55 +1281,66 @@ pub const UNTITLED_CHAT: &str = "New chat";
 /// `title_of`); else its spawn name, else the title its program gave its terminal; else what it is ("New chat",
 /// "Shell"). Never its kind and number: the row's icon says the kind, and its tooltip the number.
 #[must_use]
-pub fn session_name(s: &serde_json::Value) -> String {
-    let field = |k: &str| s[k].as_str().map(str::trim).filter(|v| !v.is_empty());
-    let chat = s["mode"] == "chat";
-    let sub = s["parent"].as_u64().is_some();
+pub fn session_name<'a, A: core::alloc::Allocator>(s: &Value<A>, alloc: Alloc<'a>) -> blaze_own::String<Alloc<'a>> {
+    let named = |k: &str| text(s, k).map(str::trim).filter(|v| !v.is_empty());
+    let chat = text(s, "mode") == Some("chat");
+    let sub = uint(s, "parent").is_some();
     let order: [&str; 3] = match (sub, chat) {
         (true, _) => ["label", "name", "title"],
         (false, true) => ["label", "title", "name"],
         (false, false) => ["label", "name", "title"],
     };
-    if let Some(n) = order.into_iter().find_map(field) {
-        return n.split_whitespace().collect::<Vec<_>>().join(" "); // alloc: one name per session in a reconcile
+    if let Some(n) = order.into_iter().find_map(named) {
+        // Its words, each run of white space one space.
+        let mut out = blaze_own::String::with_capacity_in(n.len(), alloc);
+        for (i, word) in n.split_whitespace().enumerate() {
+            if i > 0 {
+                out.push_str(" ");
+            }
+            out.push_str(word);
+        }
+        return out;
     }
-    let kind = s["kind"].as_str().unwrap_or("");
-    match kind {
+    let kind = text(s, "kind").unwrap_or("");
+    let name = match kind {
         _ if chat => UNTITLED_CHAT,
         "claude" => "Claude",
         "codex" => "Codex",
         "cursor" => "Cursor",
         "shell" => "Shell",
         _ => "Session",
-    }
-    .to_owned()
+    };
+    blaze_own::String::from_str_in(name, alloc)
 }
 
 /// The objects in tree order (depth first, siblings by creation), each with its depth under the device.
+///
+/// `alloc` holds the answer and the walk's per-level scratch.
 #[must_use]
-pub fn tree(world: WorldRef<'_>) -> Vec<(u64, usize)> {
-    fn walk(w: WorldRef<'_>, e: EntityView<'_>, depth: usize, out: &mut Vec<(u64, usize)>) {
-        let mut kids: Vec<(u64, u64)> = Vec::new();
-        for c in live_kids(e) {
+pub fn tree_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> blaze_own::Vec<(u64, usize), Alloc<'b>> {
+    fn walk<'b>(w: WorldRef<'_>, e: EntityView<'_>, depth: usize, out: &mut blaze_own::Vec<(u64, usize), Alloc<'b>>, alloc: Alloc<'b>) {
+        let mut kids: blaze_own::Vec<(u64, u64), Alloc<'b>> = blaze_own::Vec::new_in(alloc);
+        each_live_kid(e, &mut |c| {
             if c.has(Object::id()) {
                 kids.push((c.try_cloned::<&Created>().map_or(0, |c| c.ms), *c.id()));
             }
-        }
+            true
+        });
         kids.sort_unstable();
         for (_, k) in kids {
             out.push((k, depth));
-            walk(w, w.entity_from_id(k), depth + 1, out);
+            walk(w, w.entity_from_id(k), depth + 1, out, alloc);
         }
     }
-    let mut out = Vec::new();
+    let mut out = blaze_own::Vec::new_in(alloc);
     let dev = world.lookup(LOCAL);
     if dev.is_alive() && *dev.id() != 0 {
-        walk(world, dev, 0, &mut out);
+        walk(world, dev, 0, &mut out, alloc);
     }
     out
 }
 
-/// The tree's walk ([`rows`]): what is selected, which status is running and since when a finished child lingers.
+/// The tree's walk ([`rows_in`]): what is selected, which status is running and since when a finished child lingers.
 struct Walk<'a> {
     w: WorldRef<'a>,
     sel: Option<u64>,
@@ -1062,18 +1348,16 @@ struct Walk<'a> {
     running: u64,
     /// Ended after this (ms since the epoch): still lingering.
     since: u64,
-    out: Vec<Row>,
 }
 impl<'a> Walk<'a> {
-    fn new(world: WorldRef<'a>) -> Self {
+    fn new(world: WorldRef<'a>, now_ms: u64) -> Self {
         let sel = selected(world);
         Walk {
             w: world,
             sel: sel.map(|s| *s.id()),
             sel_parent: sel.and_then(|s| s.parent()).map(|p| *p.id()),
             running: *world.component_id::<Running>(),
-            since: now_ms().saturating_sub(linger(world)),
-            out: Vec::new(),
+            since: now_ms.saturating_sub(linger(world)),
         }
     }
     fn running(&self, c: EntityView<'_>) -> bool {
@@ -1081,7 +1365,7 @@ impl<'a> Walk<'a> {
     }
     /// Running, or something under it is.
     fn active(&self, c: EntityView<'_>) -> bool {
-        self.running(c) || live_kids(c).into_iter().any(|k| self.active(k))
+        self.running(c) || any_live_kid(c, |k| self.active(k))
     }
     fn live(&self, c: EntityView<'_>) -> bool {
         let id = *c.id();
@@ -1090,30 +1374,30 @@ impl<'a> Walk<'a> {
             || self.active(c)
             || c.try_cloned::<&Ended>().is_some_and(|t| t.ms > self.since)
     }
-    fn walk(&mut self, e: EntityView<'_>, depth: usize) {
+    fn walk<'b>(&self, e: EntityView<'_>, depth: usize, out: &mut blaze_own::Vec<Row, Alloc<'b>>, alloc: Alloc<'b>) {
         // A device's fold hides the whole group, including the selected session and its agents. Its own header is
         // outside this walk, and all objects keep their individual fold and runtime state.
         if e.has(Device::id()) && folded(e) { return; }
         let all = depth == 0;
         let folded = !all && !e.has(Unfolded::id());
-        let mut kids: Vec<(u8, u64, u64)> = Vec::new();
-        for c in live_kids(e) {
+        let mut kids: blaze_own::Vec<(u8, u64, u64), Alloc<'b>> = blaze_own::Vec::new_in(alloc);
+        each_live_kid(e, &mut |c| {
             let id = Some(*c.id());
             let shown = if folded { self.sel == id || self.sel_parent == id } else { all || self.live(c) };
-            if !shown {
-                continue;
+            if shown {
+                let key = match c.try_cloned::<&StageNo>() {
+                    Some(s) => u64::from(s.k),
+                    None => c.try_cloned::<&Created>().map_or(0, |c| c.ms),
+                };
+                // A sub-agent that is up but idle ([`sleeping`]) goes after the ones at work.
+                kids.push((u8::from(depth > 0 && sleeping(c, self.running)), key, *c.id()));
             }
-            let key = match c.try_cloned::<&StageNo>() {
-                Some(s) => u64::from(s.k),
-                None => c.try_cloned::<&Created>().map_or(0, |c| c.ms),
-            };
-            // A sub-agent that is up but idle ([`sleeping`]) goes after the ones at work.
-            kids.push((u8::from(depth > 0 && sleeping(c, self.running)), key, *c.id()));
-        }
+            true
+        });
         kids.sort_unstable();
         for (_, _, k) in kids {
-            self.out.push(Row { e: k, depth });
-            self.walk(self.w.entity_from_id(k), depth + 1);
+            out.push(Row { e: k, depth });
+            self.walk(self.w.entity_from_id(k), depth + 1, out, alloc);
         }
     }
 }
@@ -1131,14 +1415,17 @@ pub struct Row {
 /// (and its parent) until the person opens it ([`Unfolded`]), then the live ones: running, with something running under
 /// them, ended less than [`Linger`] ago, and the selected one. So what finished shows its mark a moment, then folds
 /// away, and the tree lists what is live.
+///
+/// `now_ms` is the wall clock ([`now_ms`]); `alloc` holds the rows and the walk's per-level scratch.
 #[must_use]
-pub fn rows(world: WorldRef<'_>) -> Vec<Row> {
-    let mut walk = Walk::new(world);
+pub fn rows_in<'b>(world: WorldRef<'_>, now_ms: u64, alloc: Alloc<'b>) -> blaze_own::Vec<Row, Alloc<'b>> {
+    let walk = Walk::new(world, now_ms);
+    let mut out = blaze_own::Vec::new_in(alloc);
     let dev = world.lookup(LOCAL);
     if dev.is_alive() && *dev.id() != 0 {
-        walk.walk(dev, 0);
+        walk.walk(dev, 0, &mut out, alloc);
     }
-    walk.out
+    out
 }
 
 /// A session that is up (running) but not at work (no [`Busy`]): a sub-agent done with its turn, waiting.
@@ -1152,10 +1439,16 @@ fn linger(world: WorldRef<'_>) -> u64 {
 }
 
 /// How long until the soonest lingering child's linger runs out (ms; None: none lingers), so an idle app wakes then and
-/// [`rows`] folds it away.
+/// [`rows_in`] folds it away.
 #[must_use]
 pub fn linger_due(world: WorldRef<'_>) -> Option<u64> {
-    let (now, ms) = (now_ms(), linger(world));
+    linger_due_at(world, now_ms())
+}
+
+/// [`linger_due`] at `now` (ms since the epoch).
+#[must_use]
+pub fn linger_due_at(world: WorldRef<'_>, now: u64) -> Option<u64> {
+    let ms = linger(world);
     let mut due: Option<u64> = None;
     world.query::<&Ended>().without(Archived::id()).build().each(|t| {
         let end = t.ms.saturating_add(ms);
@@ -1167,33 +1460,43 @@ pub fn linger_due(world: WorldRef<'_>) -> Option<u64> {
 }
 
 /// `e`'s children in the tree: those with a Kind that are not archived, and in place of an archived one, what under it
-/// is still in the tree (a run still running under a closed session floats up to where its session was).
-fn live_kids(e: EntityView<'_>) -> Vec<EntityView<'_>> {
-    let mut out = Vec::new();
+/// is still in the tree (a run still running under a closed session floats up to where its session was). Each goes to
+/// `visit` in child order until it answers false; the answer is whether the visit ran to the end. Allocates nothing.
+fn each_live_kid(e: EntityView<'_>, visit: &mut dyn FnMut(EntityView<'_>) -> bool) -> bool {
+    let mut going = true;
     e.each_child(|c| {
-        if c.target(Kind::id(), 0).is_none() {
+        if !going || c.target(Kind::id(), 0).is_none() {
             return;
         }
-        if c.has(Archived::id()) {
-            out.extend(live_kids(c).into_iter().filter(|k| !k.has(StageNo::id())));
+        going = if c.has(Archived::id()) {
+            each_live_kid(c, &mut |k| k.has(StageNo::id()) || visit(k))
         } else {
-            out.push(c);
-        }
+            visit(c)
+        };
     });
-    out
+    going
 }
 
-/// The sessions and runs in the Archive (not stages), oldest first by when they ended (else began).
+/// Whether any of [`each_live_kid`]'s children of `e` satisfies `pred`, stopping at the first.
+fn any_live_kid(e: EntityView<'_>, mut pred: impl FnMut(EntityView<'_>) -> bool) -> bool {
+    !each_live_kid(e, &mut |k| !pred(k))
+}
+
+/// The sessions and runs in the Archive (not stages), oldest first by when they ended (else began), in `alloc`.
 #[must_use]
-pub fn archived(world: WorldRef<'_>) -> Vec<u64> {
-    let mut out: Vec<(u64, u64)> = Vec::new();
+pub fn archived_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> blaze_own::Vec<u64, Alloc<'b>> {
+    let mut by_end: blaze_own::Vec<(u64, u64), Alloc<'b>> = blaze_own::Vec::new_in(alloc);
     world.query::<&Created>().with(Archived::id()).build().each_entity(|e, c| {
         if e.has(Object::id()) || e.has(Run::id()) {
-            out.push((e.try_cloned::<&Ended>().map_or(c.ms, |t| t.ms), *e.id()));
+            by_end.push((e.try_cloned::<&Ended>().map_or(c.ms, |t| t.ms), *e.id()));
         }
     });
-    out.sort_unstable();
-    out.into_iter().map(|(_, e)| e).collect()
+    by_end.sort_unstable();
+    let mut out = blaze_own::Vec::with_capacity_in(by_end.len(), alloc);
+    for (_, e) in by_end {
+        out.push(e);
+    }
+    out
 }
 
 /// When `e` ended, else when it began (ms since the epoch): where the Archive files it.
@@ -1233,27 +1536,41 @@ pub fn folded(e: EntityView<'_>) -> bool {
 /// is open.
 #[must_use]
 pub fn hidden_active(world: WorldRef<'_>, e: u64) -> usize {
+    hidden_active_at(world, e, now_ms())
+}
+
+/// [`hidden_active`] at `now_ms` (ms since the epoch).
+#[must_use]
+pub fn hidden_active_at(world: WorldRef<'_>, e: u64, now_ms: u64) -> usize {
     let o = world.entity_from_id(e);
     if !folded(o) {
         return 0;
     }
-    let walk = Walk::new(world);
-    live_kids(o)
-        .into_iter()
-        .filter_map(|c| {
-            let id = Some(*c.id());
-            let at_work = (walk.running(c) && !sleeping(c, walk.running)) || live_kids(c).into_iter().any(|k| walk.active(k));
-            (walk.sel != id && walk.sel_parent != id && at_work).then_some(())
-        })
-        .count()
+    let walk = Walk::new(world, now_ms);
+    let mut count = 0;
+    each_live_kid(o, &mut |c| {
+        let id = Some(*c.id());
+        let at_work = (walk.running(c) && !sleeping(c, walk.running)) || any_live_kid(c, |k| walk.active(k));
+        if walk.sel != id && walk.sel_parent != id && at_work {
+            count += 1;
+        }
+        true
+    });
+    count
 }
 
-/// Whether `e` has live children ([`rows`]'s: running, active under, lingering or selected): what its chevron opens and
-/// folds, so a row whose children have all finished has none.
+/// Whether `e` has live children ([`rows_in`]'s: running, active under, lingering or selected): what its chevron opens
+/// and folds, so a row whose children have all finished has none.
 #[must_use]
 pub fn has_live_kids(world: WorldRef<'_>, e: u64) -> bool {
-    let walk = Walk::new(world);
-    live_kids(world.entity_from_id(e)).into_iter().any(|c| walk.live(c))
+    has_live_kids_at(world, e, now_ms())
+}
+
+/// [`has_live_kids`] at `now_ms` (ms since the epoch).
+#[must_use]
+pub fn has_live_kids_at(world: WorldRef<'_>, e: u64, now_ms: u64) -> bool {
+    let walk = Walk::new(world, now_ms);
+    any_live_kid(world.entity_from_id(e), |c| walk.live(c))
 }
 
 /// The selected object, if any.

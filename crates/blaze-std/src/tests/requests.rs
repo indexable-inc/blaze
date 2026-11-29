@@ -17,7 +17,7 @@ use crate::{
     Cx, Plant, Stopped,
     mem::Bytes,
     net::{Addr, Conn, HostPort, Listener},
-    requests::{Finished, Http, HttpError, HttpKind, Method, Request, Response, Wire},
+    requests::{Exchange, Finished, Http, HttpError, HttpKind, Method, Request, Response, Wire},
     roots::Roots,
     url::Url,
 };
@@ -189,6 +189,19 @@ fn serve(cx: &Cx, listener: &mut Listener, origin: usize, framing: Framing) -> R
     }
 }
 
+/// An exchange whose answer the test no longer reads, finished to its end: each redirect's
+/// next hop finished in turn (bounded: its `Follow` refuses the hop past its most), so no
+/// `Exchange`, which is linear, is dropped live where `let _ = next.finish(..)` dropped the
+/// next hop of a redirect. What it answers, or why it does not, is not the test's.
+pub(super) fn finish_unread(cx: &Cx, mut exchange: Exchange<'_>, into: &mut Bytes<'_>) {
+    loop {
+        match exchange.finish(cx, into) {
+            Ok(Finished::Redirected(next)) => exchange = next,
+            Ok(Finished::Answered(_)) | Err(_) => return,
+        }
+    }
+}
+
 /// `ask` made of both providers, and their answers compared.
 fn asked(
     plan: &Plan,
@@ -211,12 +224,15 @@ fn asked(
             let served = serve(cx, listener, ask.origin, ask.framing);
             let answered = exchange.finish(cx, &mut made);
             if let Err(why) = served {
+                if let Ok(Finished::Redirected(next)) = answered {
+                    finish_unread(cx, next, &mut made);
+                }
                 return Err(why);
             }
             match answered {
                 Ok(Finished::Answered(response)) => Ok(response),
                 Ok(Finished::Redirected(next)) => {
-                    let _ = next.finish(cx, &mut made);
+                    finish_unread(cx, next, &mut made);
                     return Err(format!("ask {at}: the test's server redirected, which it never does"));
                 }
                 Err(error) => Err(error),
@@ -249,7 +265,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let cx = root(&io);
     let net = io.need_net().map_err(|e| format!("harness: {e}"))?;
     let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
-    let fake = Http::handler(|_: &Cx, request: &Request<'_>, into: &mut Bytes<'_>| application(request, into));
+    let fake = Http::handler(
+        |_: &Cx, request: &Request<'_>, into: &mut Bytes<'_>| application(request, into),
+        blaze_own::testing::heap().shared(),
+    );
     let real = Http::over(&net, &clock, &Roots::none(), WIRE);
     let (fake, real) = match plan.only {
         Some(only) => {

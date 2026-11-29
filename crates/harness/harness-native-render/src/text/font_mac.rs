@@ -20,7 +20,7 @@ use objc2_core_text::{
 };
 use read_fonts::model::{Blob, Source};
 use read_fonts::types::Tag;
-use std::ptr::NonNull;
+use core::ptr::NonNull;
 use std::sync::Arc;
 
 /// A CoreText font at a size.
@@ -30,8 +30,8 @@ pub struct Font(CFRetained<CTFont>);
 unsafe extern "C-unwind" {
     fn CFDictionaryGetValue(
         dict: &CFDictionary,
-        key: *const std::ffi::c_void,
-    ) -> *const std::ffi::c_void;
+        key: *const core::ffi::c_void,
+    ) -> *const core::ffi::c_void;
 }
 
 /// CoreText's normalized weight of 500 (`NSFontWeightMedium`).
@@ -66,7 +66,7 @@ impl AsRef<[u8]> for Shared<CFRetained<CFData>> {
 /// A CoreFoundation object as a `CFType`: every CF type is one.
 fn cf<T>(v: &T) -> &CFType {
     // SAFETY: only called with CoreFoundation objects, which are all CFTypes.
-    unsafe { &*(std::ptr::from_ref::<T>(v).cast::<CFType>()) }
+    unsafe { &*(core::ptr::from_ref::<T>(v).cast::<CFType>()) }
 }
 
 impl FontSource for Font {
@@ -74,7 +74,7 @@ impl FontSource for Font {
     fn named(name: &str, size: f32) -> Option<Self> {
         // SAFETY: a valid name and size; a null matrix is the identity.
         let f = Self(unsafe {
-            CTFont::with_name(&CFString::from_str(name), CGFloat::from(size), std::ptr::null())
+            CTFont::with_name(&CFString::from_str(name), CGFloat::from(size), core::ptr::null())
         });
         (f.post_script_name() == name).then_some(f)
     }
@@ -88,7 +88,7 @@ impl FontSource for Font {
         let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
         // SAFETY: a live descriptor; a null matrix is the identity.
         let f = Self(unsafe {
-            CTFont::with_font_descriptor(&desc, CGFloat::from(size), std::ptr::null())
+            CTFont::with_font_descriptor(&desc, CGFloat::from(size), core::ptr::null())
         });
         // SAFETY: a plain getter on a live font.
         let got = unsafe { f.0.family_name() }.to_string();
@@ -123,7 +123,7 @@ impl FontSource for Font {
         let graphics = CGFont::with_data_provider(&provider)?;
         // SAFETY: a live graphics font; a null matrix is the identity and no descriptor is asked for.
         Some(Self(unsafe {
-            CTFont::with_graphics_font(&graphics, CGFloat::from(size), std::ptr::null(), None)
+            CTFont::with_graphics_font(&graphics, CGFloat::from(size), core::ptr::null(), None)
         }))
     }
 
@@ -140,7 +140,7 @@ impl FontSource for Font {
         let desc = unsafe { self.0.font_descriptor().copy_with_attributes(attrs.as_opaque()) };
         // SAFETY: a live descriptor; a null matrix is the identity.
         let font = Self(unsafe {
-            CTFont::with_font_descriptor(&desc, CGFloat::from(size), std::ptr::null())
+            CTFont::with_font_descriptor(&desc, CGFloat::from(size), core::ptr::null())
         });
         font.post_script_name().ends_with("Medium").then_some(font)
     }
@@ -179,7 +179,7 @@ impl FontSource for Font {
         // SAFETY: a live font and a dictionary of descriptor attributes.
         let desc = unsafe { self.0.font_descriptor().copy_with_attributes(attrs.as_opaque()) };
         // SAFETY: a live descriptor; a null matrix is the identity.
-        Self(unsafe { CTFont::with_font_descriptor(&desc, CGFloat::from(size), std::ptr::null()) })
+        Self(unsafe { CTFont::with_font_descriptor(&desc, CGFloat::from(size), core::ptr::null()) })
     }
 
     fn italic(&self, size: f32, bold: bool) -> Option<Self> {
@@ -190,7 +190,7 @@ impl FontSource for Font {
         };
         // SAFETY: a live font; a null matrix is the identity.
         unsafe {
-            self.0.copy_with_symbolic_traits(CGFloat::from(size), std::ptr::null(), traits, traits)
+            self.0.copy_with_symbolic_traits(CGFloat::from(size), core::ptr::null(), traits, traits)
         }
         .map(Self)
     }
@@ -215,7 +215,7 @@ impl FontSource for Font {
         let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
         // SAFETY: a live font and descriptor; a null matrix is the identity.
         let font = Self(unsafe {
-            self.0.copy_with_attributes(CGFloat::from(size), std::ptr::null(), Some(&desc))
+            self.0.copy_with_attributes(CGFloat::from(size), core::ptr::null(), Some(&desc))
         });
         let set = font.variations();
         axes.iter()
@@ -327,10 +327,10 @@ impl FontSource for Font {
             unsafe {
                 let dict = &*settings.value_at_index(i).cast::<CFDictionary>();
                 let tag =
-                    CFDictionaryGetValue(dict, std::ptr::from_ref::<CFString>(tag_key).cast())
+                    CFDictionaryGetValue(dict, core::ptr::from_ref::<CFString>(tag_key).cast())
                         .cast::<CFString>();
                 let value =
-                    CFDictionaryGetValue(dict, std::ptr::from_ref::<CFString>(value_key).cast())
+                    CFDictionaryGetValue(dict, core::ptr::from_ref::<CFString>(value_key).cast())
                         .cast::<CFNumber>();
                 let (Some(tag), Some(value)) = (tag.as_ref(), value.as_ref()) else { continue };
                 let tag = tag.to_string();
@@ -348,7 +348,7 @@ impl FontSource for Font {
         // SAFETY: a plain getter on a live font.
         if let Some(dict) = unsafe { self.0.variation() } {
             let n = dict.count() as usize;
-            let (mut keys, mut values) = (vec![std::ptr::null(); n], vec![std::ptr::null(); n]);
+            let (mut keys, mut values) = (vec![core::ptr::null(); n], vec![core::ptr::null(); n]);
             // SAFETY: both buffers hold the dictionary's count; its keys and values are numbers.
             unsafe { dict.keys_and_values(keys.as_mut_ptr(), values.as_mut_ptr()) };
             for (k, v) in keys.into_iter().zip(values) {
@@ -463,7 +463,7 @@ impl Font {
     #[must_use]
     pub fn sized(&self, size: f32) -> Self {
         // SAFETY: a live font; a null matrix is the identity and no attributes change.
-        Self(unsafe { self.0.copy_with_attributes(CGFloat::from(size), std::ptr::null(), None) })
+        Self(unsafe { self.0.copy_with_attributes(CGFloat::from(size), core::ptr::null(), None) })
     }
 
     /// `glyph` drawn into `buf` (as [`FontSource::draw`]) with its outline scaled `sx` by `sy` pixels a point and its
@@ -521,7 +521,7 @@ pub fn register_fonts(paths: &[std::path::PathBuf]) -> Result<(), String> {
     );
     // SAFETY: the same block layout and calling convention; only the declared argument types differ (Bool for bool).
     let handler: &block2::DynBlock<dyn Fn(NonNull<CFArray>, bool) -> bool> =
-        unsafe { &*std::ptr::from_ref(&*handler).cast() };
+        unsafe { &*core::ptr::from_ref(&*handler).cast() };
     // SAFETY: an array of file URLs and a handler that only sends on a channel.
     unsafe {
         CTFontManagerRegisterFontURLs(
@@ -533,7 +533,7 @@ pub fn register_fonts(paths: &[std::path::PathBuf]) -> Result<(), String> {
     };
     let mut errs = Vec::new();
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        match rx.recv_timeout(core::time::Duration::from_secs(5)) {
             Ok(Ok(())) => break,
             Ok(Err(e)) => errs.push(e),
             Err(e) => {

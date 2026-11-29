@@ -13,7 +13,7 @@
 use core::fmt;
 
 use blaze_int::{Int, idx};
-use blaze_own::{AVec, Alloc, planted::Planted};
+use blaze_own::{Arena, FrameVec, planted::Planted};
 
 use crate::bdd::{Cond, PlantedBdd, Var};
 use crate::error::CondError;
@@ -30,28 +30,30 @@ enum Frame {
     After2 { x: u16, start: u32, mid: u32, end1: u32, r0: Cond, r1: Cond },
 }
 
-/// A sum of products: cubes, each a list of literals in the space's order.
+/// A sum of products: cubes, each a list of literals in the space's order. Its columns grow
+/// in the arena [`Cover::compute`] is handed, the diagram's.
 pub struct Cover<'a> {
     /// Each cube's first literal, or `NONE` for the empty cube (true).
-    cubes: AVec<'a, u32>,
+    cubes: FrameVec<'a, u32>,
     /// Literals: `var << 1 | positive`, and the next literal of the cube.
-    lits: AVec<'a, (u32, u32)>,
-    frames: AVec<'a, Frame>,
-    results: AVec<'a, Cond>,
+    lits: FrameVec<'a, (u32, u32)>,
+    frames: FrameVec<'a, Frame>,
+    results: FrameVec<'a, Cond>,
 }
 
-fn spush<T>(v: &mut AVec<'_, T>, x: T) -> Result<(), CondError> {
-    v.try_push(x).map_err(|r| CondError::Alloc(r.why))
+fn spush<'a, T>(arena: Arena<'a>, v: &mut FrameVec<'a, T>, x: T) -> Result<(), CondError> {
+    v.try_push(&arena, x).map_err(|r| CondError::Alloc(r.why))
+}
+
+impl Default for Cover<'_> {
+    fn default() -> Self {
+        Cover::new()
+    }
 }
 
 impl<'a> Cover<'a> {
-    pub fn new_in(alloc: Alloc<'a>) -> Cover<'a> {
-        Cover {
-            cubes: AVec::new_in(alloc),
-            lits: AVec::new_in(alloc),
-            frames: AVec::new_in(alloc),
-            results: AVec::new_in(alloc),
-        }
+    pub const fn new() -> Cover<'a> {
+        Cover { cubes: FrameVec::new(), lits: FrameVec::new(), frames: FrameVec::new(), results: FrameVec::new() }
     }
 
     /// How many cubes.
@@ -81,11 +83,11 @@ impl<'a> Cover<'a> {
         r
     }
 
-    fn prefix(&mut self, cubes: core::ops::Range<u32>, x: u16, positive: bool) -> Result<(), CondError> {
+    fn prefix(&mut self, arena: Arena<'a>, cubes: core::ops::Range<u32>, x: u16, positive: bool) -> Result<(), CondError> {
         for c in cubes {
             let head = self.cubes[idx(c)];
             let at = self.lits.len().narrow_or_stop::<u32>();
-            spush(&mut self.lits, (u32::from(x) << 1 | u32::from(positive), head))?;
+            spush(arena, &mut self.lits, (u32::from(x) << 1 | u32::from(positive), head))?;
             self.cubes[idx(c)] = at;
         }
         Ok(())
@@ -95,7 +97,8 @@ impl<'a> Cover<'a> {
     /// steps and cubes; returns the cover's function.
     pub fn compute(
         &mut self,
-        bdd: &mut PlantedBdd<'_, impl Planted<CondPlant>>,
+        arena: Arena<'a>,
+        bdd: &mut PlantedBdd<'a, impl Planted<CondPlant>>,
         lower: Cond,
         upper: Cond,
         most: u32,
@@ -105,7 +108,7 @@ impl<'a> Cover<'a> {
         self.frames.clear();
         self.results.clear();
         let mut steps = 0u32;
-        spush(&mut self.frames, Frame::Call { l: lower, u: upper })?;
+        spush(arena, &mut self.frames, Frame::Call { l: lower, u: upper })?;
         while let Some(frame) = self.frames.pop() {
             match frame {
                 Frame::Call { l, u } => {
@@ -114,45 +117,45 @@ impl<'a> Cover<'a> {
                         return Err(CondError::CoverCap { most });
                     }
                     if l.is_false() {
-                        spush(&mut self.results, Cond::FALSE)?;
+                        spush(arena, &mut self.results, Cond::FALSE)?;
                     } else if u.is_true() {
-                        spush(&mut self.cubes, NONE)?;
-                        spush(&mut self.results, Cond::TRUE)?;
+                        spush(arena, &mut self.cubes, NONE)?;
+                        spush(arena, &mut self.results, Cond::TRUE)?;
                     } else {
                         let x = bdd.level_of(l).min(bdd.level_of(u));
                         let (l0, l1) = bdd.cofactors(l, x);
                         let (u0, u1) = bdd.cofactors(u, x);
                         let start = self.cubes.len().narrow_or_stop::<u32>();
-                        let a = bdd.and(l0, u1.not())?;
-                        spush(&mut self.frames, Frame::After0 { x, l0, l1, u0, u1, start })?;
-                        spush(&mut self.frames, Frame::Call { l: a, u: u0 })?;
+                        let a = bdd.and(arena,l0, u1.not())?;
+                        spush(arena, &mut self.frames, Frame::After0 { x, l0, l1, u0, u1, start })?;
+                        spush(arena, &mut self.frames, Frame::Call { l: a, u: u0 })?;
                     }
                 }
                 Frame::After0 { x, l0, l1, u0, u1, start } => {
                     let r0 = self.pop();
                     let mid = self.cubes.len().narrow_or_stop::<u32>();
-                    let b = bdd.and(l1, u0.not())?;
-                    spush(&mut self.frames, Frame::After1 { x, l0, l1, u0, u1, start, mid, r0 })?;
-                    spush(&mut self.frames, Frame::Call { l: b, u: u1 })?;
+                    let b = bdd.and(arena,l1, u0.not())?;
+                    spush(arena, &mut self.frames, Frame::After1 { x, l0, l1, u0, u1, start, mid, r0 })?;
+                    spush(arena, &mut self.frames, Frame::Call { l: b, u: u1 })?;
                 }
                 Frame::After1 { x, l0, l1, u0, u1, start, mid, r0 } => {
                     let r1 = self.pop();
                     let end1 = self.cubes.len().narrow_or_stop::<u32>();
-                    let a = bdd.and(l0, r0.not())?;
-                    let b = bdd.and(l1, r1.not())?;
-                    let ls = bdd.or(a, b)?;
-                    let us = bdd.and(u0, u1)?;
-                    spush(&mut self.frames, Frame::After2 { x, start, mid, end1, r0, r1 })?;
-                    spush(&mut self.frames, Frame::Call { l: ls, u: us })?;
+                    let a = bdd.and(arena,l0, r0.not())?;
+                    let b = bdd.and(arena,l1, r1.not())?;
+                    let ls = bdd.or(arena,a, b)?;
+                    let us = bdd.and(arena,u0, u1)?;
+                    spush(arena, &mut self.frames, Frame::After2 { x, start, mid, end1, r0, r1 })?;
+                    spush(arena, &mut self.frames, Frame::Call { l: ls, u: us })?;
                 }
                 Frame::After2 { x, start, mid, end1, r0, r1 } => {
                     let rs = self.pop();
-                    self.prefix(start..mid, x, false)?;
-                    self.prefix(mid..end1, x, true)?;
-                    let xv = bdd.var(Var::new(x))?;
-                    let split = bdd.ite(xv, r1, r0)?;
-                    let r = bdd.or(split, rs)?;
-                    spush(&mut self.results, r)?;
+                    self.prefix(arena, start..mid, x, false)?;
+                    self.prefix(arena, mid..end1, x, true)?;
+                    let xv = bdd.var(arena, Var::new(x))?;
+                    let split = bdd.ite(arena, xv, r1, r0)?;
+                    let r = bdd.or(arena,split, rs)?;
+                    spush(arena, &mut self.results, r)?;
                 }
             }
         }

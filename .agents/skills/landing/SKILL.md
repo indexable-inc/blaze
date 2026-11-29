@@ -101,8 +101,10 @@ What `proof-before-merge` asks, step by step:
 From [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change):
 `land.py` pushes the branch, opens "Merge <branch>: what the branch does" with the smoke quote in
 its body, and its waiting merges once the gate passes and the quote still holds for the head.
-The merge gate is `.github/workflows/blaze.yaml` on Linux AArch64 (ix runners): the workspace's
-`cargo check` and unit tests, the rows of `tools/gate.txt` and the Lean proofs.
+The merge gate is `.github/workflows/blaze.yaml` on Linux AArch64 (ix runners), with no cargo:
+`blaze check . --stats` and `blaze test . --stats` with the pinned blaze (for a change to code),
+the rows of `tools/gate.txt` (scripts built by `blaze build --standalone`), actionlint and the
+Lean proofs; its `ci` job is the one required check.
 There is no merge queue. The wait
 runs in its own process, logging to `.git/land/pr-N.log` in the main checkout; `land.py
 '{"follow": true}'` follows it again. A branch that conflicts, or that main has moved past, gets

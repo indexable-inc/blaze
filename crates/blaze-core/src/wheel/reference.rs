@@ -139,7 +139,7 @@ impl<T> Wheel<T> {
                 break;
             }
             self.now = start;
-            let list = std::mem::replace(&mut self.slots[level * SLOTS + slot], EMPTY);
+            let list = core::mem::replace(&mut self.slots[level * SLOTS + slot], EMPTY);
             self.occupied[level] &= !(1 << slot);
             let mut at = list.head;
             while at != NIL {

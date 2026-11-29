@@ -188,15 +188,16 @@ impl CProbeStore for DirStore {
 /// In-memory [`CProbeStore`] for tests and isolated runs.
 pub struct MemCProbeStore {
     rows: Mutex<OwnVec<(ProbeKey, OwnVec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>>,
-}
-
-impl Default for MemCProbeStore {
-    fn default() -> Self {
-        Self { rows: Mutex::new(OwnVec::new_in(SharedAlloc::global())) }
-    }
+    /// Where each stored answer's bytes are copied: the caller's (a test's root).
+    alloc: SharedAlloc<'static>,
 }
 
 impl MemCProbeStore {
+    /// An empty store whose rows and answers live in `alloc`.
+    pub fn new_in(alloc: SharedAlloc<'static>) -> Self {
+        Self { rows: Mutex::new(OwnVec::new_in(alloc)), alloc }
+    }
+
     pub fn len(&self) -> usize {
         crate::host::lock(&self.rows).len()
     }
@@ -208,7 +209,7 @@ impl MemCProbeStore {
     /// Replaces the stored answer for `key` (test helper for rule 23 selective-invalidation proofs).
     #[cfg(test)]
     pub fn overwrite(&self, key: ProbeKey, bytes: &[u8]) {
-        let mut owned = OwnVec::with_capacity_in(bytes.len(), SharedAlloc::global());
+        let mut owned = OwnVec::with_capacity_in(bytes.len(), self.alloc);
         owned.extend_from_slice(bytes);
         let mut rows = crate::host::lock(&self.rows);
         if let Some((_, held)) = rows.iter_mut().find(|(have, _)| *have == key) {
@@ -235,7 +236,7 @@ impl CProbeStore for MemCProbeStore {
             Some((_, held)) if held.as_slice() == bytes => Ok(()),
             Some(_) => Err(CProbeStoreError::Twice(*key)),
             None => {
-                let mut owned = OwnVec::with_capacity_in(bytes.len(), SharedAlloc::global());
+                let mut owned = OwnVec::with_capacity_in(bytes.len(), self.alloc);
                 owned.extend_from_slice(bytes);
                 rows.push((*key, owned));
                 Ok(())
@@ -476,6 +477,9 @@ pub struct HermeticClangProbe {
     deadline: Duration,
     verify_flight: bstd::sync::Flight<(), VerifiedClang, OwnArc<str, SharedAlloc<'static>>, SharedAlloc<'static>>,
     root_reader: Mutex<Option<bstd::procs::hermetic::RootReader>>,
+    /// The command's shared allocator, handed in at the edge: the verified binary's handle and
+    /// a verification's failure text are made in it.
+    shared: SharedAlloc<'static>,
 }
 
 #[cfg(target_os = "linux")]
@@ -607,7 +611,7 @@ impl HermeticClangProbe {
         let Ok(prog) = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23") else {
             return Ok(None);
         };
-        let shelf_hex = hex_bytes(&pin.sha256, alloc);
+        let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
         let clang_path = Path::new(home)
             .join(crate::native_setting::SHELF_DIR)
             .join(shelf_hex.as_str())
@@ -634,25 +638,26 @@ impl HermeticClangProbe {
         elf_record_dir: Option<bstd::fs::Dir<bstd::fs::ReadWrite>>,
         work_rel: &str,
         work_root: PathBuf,
+        shared: SharedAlloc<'static>,
         alloc: Alloc<'a>,
     ) -> Result<(HermeticClangProbe, [u8; 32]), AString<'a>> {
         let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
-        let shelf_hex = hex_bytes(&pin.sha256, alloc);
+        let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
         let shelf_path = Path::new(home).join(crate::native_setting::SHELF_DIR).join(shelf_hex.as_str());
         let prog = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23").map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
         let clang_candidate = shelf_path.join(prog.shelf_path);
-        let shelf_str = path_utf8(&shelf_path, alloc)?;
-        let clang_str = path_utf8(&clang_candidate, alloc)?;
-        let work_str = path_utf8(&work_root, alloc)?;
+        let shelf_str = path_utf8(&shelf_path, shared, alloc)?;
+        let clang_str = path_utf8(&clang_candidate, shared, alloc)?;
+        let work_str = path_utf8(&work_root, shared, alloc)?;
         let (sdk_dir, sdk_digest) = match sdk {
             Some((dir, id)) if !dir.is_empty() => {
                 let dig = ContentId::of(SDK_ROOT_DOMAIN, id.as_bytes()).0;
-                (Some(OwnString::from_str_in(dir, SharedAlloc::global())), Some(dig))
+                (Some(OwnString::from_str_in(dir, shared)), Some(dig))
             }
             _ => (None, None),
         };
         let probe = HermeticClangProbe {
-            host: OwnString::from_str_in(host, SharedAlloc::global()),
+            host: OwnString::from_str_in(host, shared),
             clang_path: clang_str,
             shelf_dir: shelf_str,
             shelf_digest: pin.sha256,
@@ -662,15 +667,12 @@ impl HermeticClangProbe {
             shelf_dir_cap,
             work_base_dir,
             elf_record_dir,
-            work_rel: OwnString::from_str_in(work_rel, SharedAlloc::global()),
+            work_rel: OwnString::from_str_in(work_rel, shared),
             work_root: work_str,
             deadline: PROBE_DEADLINE,
-            verify_flight: bstd::sync::Flight::with_capacity_in(
-                "c-probe.clang.verify",
-                NonZeroUsize::MIN,
-                SharedAlloc::global(),
-            ),
+            verify_flight: bstd::sync::Flight::with_capacity_in("c-probe.clang.verify", NonZeroUsize::MIN, shared),
             root_reader: Mutex::new(None),
+            shared,
         };
         Ok((probe, pin.sha256))
     }
@@ -689,24 +691,25 @@ impl HermeticClangProbe {
         host: &str,
         sdk: Option<(&Path, &str)>,
         work_root: PathBuf,
+        shared: SharedAlloc<'static>,
         alloc: Alloc<'a>,
     ) -> Result<HermeticClangProbe, AString<'a>> {
         let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
         let prog = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23").map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
         let clang_candidate = shelf_dir.join(prog.shelf_path);
-        let shelf_str = path_utf8(shelf_dir, alloc)?;
-        let clang_str = path_utf8(&clang_candidate, alloc)?;
-        let work_str = path_utf8(&work_root, alloc)?;
+        let shelf_str = path_utf8(shelf_dir, shared, alloc)?;
+        let clang_str = path_utf8(&clang_candidate, shared, alloc)?;
+        let work_str = path_utf8(&work_root, shared, alloc)?;
         let (sdk_dir, sdk_digest) = match sdk {
             Some((dir, id)) => {
-                let dir_str = path_utf8(dir, alloc)?;
+                let dir_str = path_utf8(dir, shared, alloc)?;
                 let dig = ContentId::of(SDK_ROOT_DOMAIN, id.as_bytes()).0;
                 (Some(dir_str), Some(dig))
             }
             None => (None, None),
         };
         Ok(HermeticClangProbe {
-            host: OwnString::from_str_in(host, SharedAlloc::global()),
+            host: OwnString::from_str_in(host, shared),
             clang_path: clang_str,
             shelf_dir: shelf_str,
             shelf_digest: pin.sha256,
@@ -716,15 +719,12 @@ impl HermeticClangProbe {
             shelf_dir_cap,
             work_base_dir,
             elf_record_dir,
-            work_rel: OwnString::from_str_in(work_rel, SharedAlloc::global()),
+            work_rel: OwnString::from_str_in(work_rel, shared),
             work_root: work_str,
             deadline: PROBE_DEADLINE,
-            verify_flight: bstd::sync::Flight::with_capacity_in(
-                "c-probe.clang.verify",
-                NonZeroUsize::MIN,
-                SharedAlloc::global(),
-            ),
+            verify_flight: bstd::sync::Flight::with_capacity_in("c-probe.clang.verify", NonZeroUsize::MIN, shared),
             root_reader: Mutex::new(None),
+            shared,
         })
     }
 
@@ -766,13 +766,13 @@ impl HermeticClangProbe {
         alloc: Alloc<'a>,
     ) -> Result<VerifiedClang, AString<'a>> {
         let (verify_cx, _rem) = self.make_cx(bound, clock, began, "before clang verification", alloc)?;
-        let shared = SharedAlloc::global();
+        let shared = self.shared;
         self.verify_flight
             .ask(&verify_cx, (), |vcx| {
                 let fail = |msg: AString<'_>| OwnArc::from_str_in(msg.as_str(), shared);
                 let prog = shelf_pins::shelf_program(CLANG_JSON, self.host.as_str(), "clang-23")
                     .map_err(|e| fail(own_fmt(format_args!("{e}"), alloc)))?;
-                let shelf_hex = hex_bytes(&self.shelf_digest, alloc);
+                let shelf_hex = blaze_hex::encode_in(&self.shelf_digest, alloc);
                 let clang_rel = bstd::path::Path::new(prog.shelf_path)
                     .map_err(|_| fail(own_fmt(format_args!("invalid shelf path `{}`", prog.shelf_path), alloc)))?;
                 let mut hasher = blaze_sha256::Sha256::new();
@@ -825,7 +825,23 @@ pub fn open_command_c_probes<'a>(
     sdk: Option<(&str, &str)>,
     alloc: Alloc<'a>,
 ) -> CProbeSetting {
-    let shared = SharedAlloc::global();
+    // The old form, kept for blaze-cli scripts.rs until it hands its shared allocator
+    // (`open_command_c_probes_in`; tools/switches.txt).
+    open_command_c_probes_in(cx, fs, home, host, sdk, SharedAlloc::global(), alloc)
+}
+
+/// [`open_command_c_probes`] with the command's shared allocator `shared` named: the setting,
+/// its records' handle, the answerer and every text it keeps live in it; `alloc` holds only
+/// the call's scratch.
+pub fn open_command_c_probes_in<'a>(
+    cx: &bstd::cx::Cx,
+    fs: &bstd::fs::Fs,
+    home: &str,
+    host: &str,
+    sdk: Option<(&str, &str)>,
+    shared: SharedAlloc<'static>,
+    alloc: Alloc<'a>,
+) -> CProbeSetting {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (cx, fs, home, host, sdk, alloc);
@@ -866,7 +882,7 @@ pub fn open_command_c_probes<'a>(
         // root directly (matching `sweep.rs` reading `v2/build-script/records/c-probe/<hex>`).
         let records: OwnArc<dyn CProbeStore, SharedAlloc<'static>> =
             OwnArc::new_in(DirStore::build_scripts(io.spawner(), io.boot().ok(), &blaze_v2), shared);
-        let shelf_hex = hex_bytes(&pin.sha256, alloc);
+        let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
         let shelf_sub_str = own_fmt(format_args!("toolchain/clang/{}", shelf_hex.as_str()), alloc);
         let Ok(shelf_sub) = bstd::path::Path::new(shelf_sub_str.as_str()) else {
             return CProbeSetting::Unavailable(OwnArc::from_str_in("invalid c-probe shelf path", shared));
@@ -901,6 +917,7 @@ pub fn open_command_c_probes<'a>(
             elf_record_dir,
             work_rel.as_str(),
             work_root,
+            shared,
             alloc,
         ) {
             Ok(pair) => pair,
@@ -1606,29 +1623,11 @@ fn own_fmt<'a>(args: fmt::Arguments<'_>, alloc: Alloc<'a>) -> AString<'a> {
 }
 
 #[cfg(target_os = "linux")]
-fn path_utf8<'a>(path: &Path, alloc: Alloc<'a>) -> Result<SharedStr, AString<'a>> {
+fn path_utf8<'a>(path: &Path, shared: SharedAlloc<'static>, alloc: Alloc<'a>) -> Result<SharedStr, AString<'a>> {
     match path.to_str() {
-        Some(s) => Ok(OwnString::from_str_in(s, SharedAlloc::global())),
+        Some(s) => Ok(OwnString::from_str_in(s, shared)),
         None => Err(own_fmt(format_args!("{}: path is not UTF-8", path.display()), alloc)),
     }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn hex_nibble(n: u8) -> char {
-    match n & 15 {
-        d @ 0..=9 => char::from(b'0' + d),
-        d => char::from(b'a' + (d - 10)),
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn hex_bytes<'a>(bytes: &[u8; 32], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = OwnString::with_capacity_in(64, alloc);
-    for byte in bytes {
-        out.push(hex_nibble(byte >> 4));
-        out.push(hex_nibble(byte & 15));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1649,7 +1648,7 @@ mod tests {
     use super::HermeticClangProbe;
     use super::{
         CProbeSetting, CProbeStore as _, CacheAdapter, MemCProbeStore, c_probe_reply_now,
-        open_command_c_probes, resolve_source_date_epoch,
+        open_command_c_probes_in, resolve_source_date_epoch,
     };
 
     /// Differential test (Rule 25 + D174): requires the unpacked Linux ARM64 `clang-23` shelf
@@ -1664,7 +1663,7 @@ mod tests {
         let home = std::env::var("HOME").expect("HOME must be set");
         let alloc = blaze_own::testing::heap().alloc();
         let pin = clang_pin(CLANG_JSON, host).expect("linux arm64 pin");
-        let pin_hex = super::hex_bytes(&pin.sha256, alloc);
+        let pin_hex = blaze_hex::encode_in(&pin.sha256, alloc);
         let shelf = Path::new(&home).join(crate::native_setting::SHELF_DIR).join(pin_hex.as_str());
         assert!(shelf.join("bin/clang-23").is_file(), "expected unpacked shelf binary at {}", shelf.join("bin/clang-23").display());
         let work_name = format!("blaze-cprobe-diff-{}", std::process::id());
@@ -1684,20 +1683,21 @@ mod tests {
             host,
             None,
             work.clone(),
+            blaze_own::testing::heap().shared(),
             alloc,
         )
         .expect("open hermetic probe");
-        let store = Arc::new(MemCProbeStore::default());
+        let store = Arc::new(MemCProbeStore::new_in(blaze_own::testing::heap().shared()));
         let cache = CacheAdapter(store.as_ref());
 
         let raw_json = blaze_pins::CLANG_ANSWERS_JSON;
         let table = Table::parse(raw_json.as_bytes(), alloc).expect("table parses");
         let flag_src: &[u8] = b"int main(void) { return 0; }";
         let flag_sha = blaze_sha256::digest(flag_src);
-        let flag_hex = super::hex_bytes(&flag_sha, alloc);
+        let flag_hex = blaze_hex::encode_in(&flag_sha, alloc);
         let family_src: &[u8] = b"#ifdef __clang__\n#pragma message \"clang\"\n#endif\n\n#ifdef __GNUC__\n#pragma message \"gcc\"\n#endif\n\n#ifdef __EMSCRIPTEN__\n#pragma message \"emscripten\"\n#endif\n\n#ifdef __VXWORKS__\n#pragma message \"VxWorks\"\n#endif\n";
         let family_sha = blaze_sha256::digest(family_src);
-        let family_hex = super::hex_bytes(&family_sha, alloc);
+        let family_hex = blaze_hex::encode_in(&family_sha, alloc);
 
         let mut checked = 0usize;
         for row in table.rows() {
@@ -1885,7 +1885,7 @@ mod tests {
         }
 
         let alloc = blaze_own::testing::heap().alloc();
-        let store = MemCProbeStore::default();
+        let store = MemCProbeStore::new_in(blaze_own::testing::heap().shared());
         let cache = CacheAdapter(&store);
         let pin = [7u8; 32];
         let src = b"int main(void) { return 0; }";
@@ -1932,12 +1932,12 @@ mod tests {
             .expect_err("store read failure must propagate from c_probe_reply_now");
         assert!(store_err.as_str().contains("already held"), "unexpected store error: {store_err}");
         let failing_probes = super::CScriptProbes {
-            answerer: blaze_own::Arc::new_in(StubAnswerer, super::SharedAlloc::global()),
+            answerer: blaze_own::Arc::new_in(StubAnswerer, blaze_own::testing::heap().shared()),
             #[cfg(target_os = "linux")]
             hermetic: None,
-            records: blaze_own::Arc::new_in(FailingCProbeStore, super::SharedAlloc::global()),
-            sdk_dir: blaze_own::Arc::from_str_in("", super::SharedAlloc::global()),
-            sdk_id: blaze_own::Arc::from_str_in("macos-sdk-15.2", super::SharedAlloc::global()),
+            records: blaze_own::Arc::new_in(FailingCProbeStore, blaze_own::testing::heap().shared()),
+            sdk_dir: blaze_own::Arc::from_str_in("", blaze_own::testing::heap().shared()),
+            sdk_id: blaze_own::Arc::from_str_in("macos-sdk-15.2", blaze_own::testing::heap().shared()),
             sdk_digest: sdk_a,
             clang_sha256: pin,
         };
@@ -1974,7 +1974,7 @@ mod tests {
         let _ = &tmp_dir;
         let tmp_fs = tmp_io.fs().expect("tmp fs");
         let tmp_cx = tmp_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("tmp cx");
-        let unsupported = open_command_c_probes(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "riscv64-unknown-linux-gnu", None, alloc);
+        let unsupported = open_command_c_probes_in(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "riscv64-unknown-linux-gnu", None, blaze_own::testing::heap().shared(), alloc);
         assert!(matches!(unsupported, CProbeSetting::Unavailable(_)), "unsupported host must return Unavailable");
         // Opening a native world over a non-directory file must fail loudly (ENOTDIR), while a
         // not-yet-created directory is allowed (matching `blaze-core` lazy folder creation on a
@@ -1997,9 +1997,9 @@ mod tests {
         std::fs::create_dir_all(&empty_home).expect("recreate clean empty home");
         #[cfg(target_os = "linux")]
         {
-            let x64_ready = open_command_c_probes(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "x86_64-unknown-linux-gnu", None, alloc);
+            let x64_ready = open_command_c_probes_in(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "x86_64-unknown-linux-gnu", None, blaze_own::testing::heap().shared(), alloc);
             assert!(matches!(x64_ready, CProbeSetting::Ready(_)), "x86_64-unknown-linux-gnu must be Ready");
-            let missing = open_command_c_probes(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "aarch64-unknown-linux-gnu", None, alloc);
+            let missing = open_command_c_probes_in(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "aarch64-unknown-linux-gnu", None, blaze_own::testing::heap().shared(), alloc);
             let CProbeSetting::Ready(missing_probes) = missing else {
                 panic!("supported host setup must defer shelf check until first probe miss");
             };
@@ -2009,7 +2009,7 @@ mod tests {
             missing_probes.records.put(&sample_key, b"sample-record").expect("put sample c-probe");
             let expected_path = empty_home
                 .join(".blaze/v2/build-script/records/c-probe")
-                .join(super::hex_bytes(&sample_key.0.0, alloc).as_str());
+                .join(blaze_hex::encode_in(&sample_key.0.0, alloc).as_str());
             assert!(
                 expected_path.is_file(),
                 "c-probe store must write directly under .blaze/v2/build-script/records/c-probe/, missing {}",
@@ -2021,7 +2021,7 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let non_linux = open_command_c_probes(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "aarch64-apple-darwin", None, alloc);
+            let non_linux = open_command_c_probes_in(&tmp_cx, &tmp_fs, &empty_home.to_string_lossy(), "aarch64-apple-darwin", None, blaze_own::testing::heap().shared(), alloc);
             assert!(matches!(non_linux, CProbeSetting::Unavailable(_)), "non-Linux hosts keep pinned-table route");
         }
         let _ = std::fs::remove_dir_all(&empty_home);
@@ -2237,9 +2237,9 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let dummy = Arc::new(HermeticClangProbe {
-                host: OwnString::from_str_in("aarch64-unknown-linux-gnu", super::SharedAlloc::global()),
-                clang_path: OwnString::from_str_in("/nonexistent/clang-23", super::SharedAlloc::global()),
-                shelf_dir: OwnString::from_str_in("/nonexistent", super::SharedAlloc::global()),
+                host: OwnString::from_str_in("aarch64-unknown-linux-gnu", blaze_own::testing::heap().shared()),
+                clang_path: OwnString::from_str_in("/nonexistent/clang-23", blaze_own::testing::heap().shared()),
+                shelf_dir: OwnString::from_str_in("/nonexistent", blaze_own::testing::heap().shared()),
                 shelf_digest: [0u8; 32],
                 sdk_dir: None,
                 sdk_digest: None,
@@ -2247,15 +2247,16 @@ mod tests {
                 shelf_dir_cap: tmp_dir.clone(),
                 work_base_dir: tmp_dir.clone(),
                 elf_record_dir: None,
-                work_rel: OwnString::new_in(super::SharedAlloc::global()),
-                work_root: OwnString::from_str_in(&std::env::temp_dir().to_string_lossy(), super::SharedAlloc::global()),
+                work_rel: OwnString::new_in(blaze_own::testing::heap().shared()),
+                work_root: OwnString::from_str_in(&std::env::temp_dir().to_string_lossy(), blaze_own::testing::heap().shared()),
                 deadline: super::Duration::from_millis(25),
                 verify_flight: bstd::sync::Flight::with_capacity_in(
                     "c-probe.clang.verify.test",
                     super::NonZeroUsize::MIN,
-                    super::SharedAlloc::global(),
+                    blaze_own::testing::heap().shared(),
                 ),
                 root_reader: super::Mutex::new(None),
+                shared: blaze_own::testing::heap().shared(),
             });
             let clock = tmp_io.need_clock().expect("clock");
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -2267,7 +2268,7 @@ mod tests {
                 let _ = holder.verify_flight.ask(&holder_cx, (), |_vcx| {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
-                    Err(blaze_own::Arc::from_str_in("simulated holder failure", super::SharedAlloc::global()))
+                    Err(blaze_own::Arc::from_str_in("simulated holder failure", blaze_own::testing::heap().shared()))
                 });
             });
             entered_rx.recv().expect("holder entered flight compute");
@@ -2635,9 +2636,10 @@ mod tests {
                 z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
                 z ^ (z >> 31)
             };
-            let mut core: ReaperCore<(usize, bool)> = ReaperCore::new(MAX_WORKERS, MAX_PENDING, plant);
+            let mut core: ReaperCore<(usize, bool)> =
+                ReaperCore::new(MAX_WORKERS, MAX_PENDING, plant, blaze_own::testing::heap().shared());
             // Active simulated workers: `(item_id, permanently_wedged)`.
-            let mut workers = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
+            let mut workers = blaze_own::Vec::new_in(blaze_own::testing::heap().shared());
             let mut reaped = 0usize;
             let mut stuck_total = 0usize;
             let mut retired = 0usize;
@@ -2768,7 +2770,8 @@ mod tests {
         // while `pending == 0` must reserve every slot so the next admission is refused BEFORE
         // any of them wedge, and retiring all reserved owners keeps `active + pending + reserved`
         // strictly bounded at `MAX_WORKERS + MAX_PENDING`.
-        let mut cap_core: ReaperCore<usize> = ReaperCore::new(MAX_WORKERS, MAX_PENDING, plant);
+        let mut cap_core: ReaperCore<usize> =
+            ReaperCore::new(MAX_WORKERS, MAX_PENDING, plant, blaze_own::testing::heap().shared());
         for _ in 0..(MAX_WORKERS + MAX_PENDING) {
             if !cap_core.try_reserve() {
                 return Err("reaper oracle: try_reserve failed before MAX_WORKERS + MAX_PENDING");
@@ -2835,7 +2838,8 @@ mod tests {
                 rng ^= rng << 17;
                 rng
             };
-            let mut core = StandbyReaperCore::<u64>::new(MAX_WORKERS, MAX_PENDING, plant);
+            let mut core =
+                StandbyReaperCore::<u64>::new(MAX_WORKERS, MAX_PENDING, plant, blaze_own::testing::heap().shared());
             let mut spawning_queue: VecDeque<bool> = VecDeque::new();
             let mut live_reserved = 0usize;
             let mut live_idle_workers = 0usize;
@@ -3006,7 +3010,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn run_lock_runtime_dst(plant: bstd::procs::hermetic::LockPlant) -> Result<u64, &'static str> {
-        use bstd::procs::hermetic::{AttemptSignal, LockBackend, LockRuntime};
+        use bstd::procs::hermetic::{AttemptSignal, LockBackend, LockFault, LockRuntime, LockRuntimeOpts};
         use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::collections::VecDeque;
         use std::sync::{Arc as StdArc, Mutex as StdMutex};
@@ -3091,7 +3095,7 @@ mod tests {
         }
 
         impl LockBackend<TrackedHandle> for SimLockBackend {
-            fn open_and_try_lock(&self) -> Result<Option<TrackedHandle>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+            fn open_and_try_lock(&self) -> Result<Option<TrackedHandle>, LockFault> {
                 let r = self.state.lock().expect("sim state lock").next_u64();
                 if r % 5 == 0 {
                     // Contended attempt.
@@ -3107,7 +3111,7 @@ mod tests {
                 }))
             }
 
-            fn unlock_and_close(&self, handle: TrackedHandle) -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+            fn unlock_and_close(&self, handle: TrackedHandle) -> Result<(), LockFault> {
                 handle.unlocked.store(true, Ordering::Release);
                 drop(handle);
                 Ok(())
@@ -3184,7 +3188,12 @@ mod tests {
             let dropped_on_caller = StdArc::new(AtomicUsize::new(0));
             // Small cap (`max_workers = 2, max_pending = 4`) deterministically saturates workers,
             // queues reapers, and exercises spawn failures on every seed.
-            let rt = LockRuntime::new(2, 4, plant);
+            let rt = LockRuntime::new(LockRuntimeOpts {
+                max_workers: 2,
+                max_pending: 4,
+                plant,
+                alloc: blaze_own::testing::heap().shared(),
+            });
             let backend = blaze_own::Arc::new_in(
                 SimLockBackend {
                     state: StdMutex::new(SimState {
@@ -3202,7 +3211,7 @@ mod tests {
                     rt_slot: std::sync::OnceLock::new(),
                     self_slot: std::sync::OnceLock::new(),
                 },
-                blaze_own::SharedAlloc::global(),
+                blaze_own::testing::heap().shared(),
             );
             let _ = backend.rt_slot.set(blaze_own::Share::share(&rt));
             let _ = backend.self_slot.set(blaze_own::Share::share(&backend));
@@ -3305,10 +3314,10 @@ mod tests {
 
         static TEST_ACTIVE: AtomicUsize = AtomicUsize::new(0);
         for iter in 0..100usize {
-            let in_flight = blaze_own::Arc::new_in(AtomicUsize::new(1), blaze_own::SharedAlloc::global());
+            let in_flight = blaze_own::Arc::new_in(AtomicUsize::new(1), blaze_own::testing::heap().shared());
             TEST_ACTIVE.store(1, Ordering::Release);
-            let slot = blaze_own::Arc::new_in(StdMutex::new(Option::<usize>::None), blaze_own::SharedAlloc::global());
-            let signal = blaze_own::Arc::new_in(AttemptSignal::new(), blaze_own::SharedAlloc::global());
+            let slot = blaze_own::Arc::new_in(StdMutex::new(Option::<usize>::None), blaze_own::testing::heap().shared());
+            let signal = blaze_own::Arc::new_in(AttemptSignal::new(), blaze_own::testing::heap().shared());
             let handshake = LockedIoHandshake::new(
                 blaze_own::Share::share(&in_flight),
                 &TEST_ACTIVE,
@@ -3418,7 +3427,7 @@ mod tests {
                 Ok(())
             }
         }
-        let shared = super::SharedAlloc::global();
+        let shared = blaze_own::testing::heap().shared();
         let probes = super::CScriptProbes {
             answerer: super::OwnArc::new_in(FailingAnswerer, shared),
             #[cfg(target_os = "linux")]
@@ -3482,7 +3491,7 @@ mod tests {
         if let Ok(home) = std::env::var("HOME")
             && let Ok(pin) = clang_pin(CLANG_JSON, host)
         {
-            let pin_hex = super::hex_bytes(&pin.sha256, alloc);
+            let pin_hex = blaze_hex::encode_in(&pin.sha256, alloc);
             let candidate = Path::new(&home)
                 .join(crate::native_setting::SHELF_DIR)
                 .join(pin_hex.as_str())
@@ -3842,7 +3851,7 @@ mod tests {
                 ctime_sec: NOW_SEC - 3600 - i64::try_from(idx).unwrap_or(0) * 10,
                 ctime_nsec: 123_456,
             };
-            let shared = super::SharedAlloc::global();
+            let shared = blaze_own::testing::heap().shared();
             let mut interp = blaze_own::Vec::new_in(shared);
             interp.extend_from_slice(b"/lib/ld-linux-aarch64.so.1");
             let mut runpath = blaze_own::Vec::new_in(shared);
@@ -3995,7 +4004,7 @@ mod tests {
                     ctime_sec: NOW_SEC - 3600,
                     ctime_nsec: 1,
                 };
-                let shared = super::SharedAlloc::global();
+                let shared = blaze_own::testing::heap().shared();
                 let mut interp = blaze_own::Vec::new_in(shared);
                 interp.extend_from_slice(b"/lib/ld-linux-aarch64.so.1");
                 let mut needed = blaze_own::Vec::new_in(shared);
@@ -4048,7 +4057,7 @@ mod tests {
             }
 
             let k0_buf = rec0.stamp.record_key_hex();
-            let k0_str = std::str::from_utf8(&k0_buf).unwrap();
+            let k0_str = core::str::from_utf8(&k0_buf).unwrap();
             let k0 = bstd::path::Path::new(k0_str).map_err(|_| "k0")?;
 
             // Bit-flip -> EBADMSG (catches SkipChecksum).
@@ -4180,7 +4189,7 @@ mod tests {
             ),
             #[cfg(target_os = "linux")]
             hermetic: None,
-            records: OwnArc::new_in(super::MemCProbeStore::default(), shared),
+            records: OwnArc::new_in(super::MemCProbeStore::new_in(shared), shared),
             sdk_dir: OwnArc::from_str_in("", shared),
             sdk_id: OwnArc::from_str_in("", shared),
             sdk_digest: [0; 32],
@@ -4250,6 +4259,7 @@ mod tests {
                 "x86_64-unknown-linux-gnu",
                 None,
                 Path::new("/work/tasks").to_path_buf(),
+                shared,
                 alloc,
             )
             .expect("construct HermeticClangProbe");
@@ -4257,7 +4267,7 @@ mod tests {
             let hermetic_probes = super::CScriptProbes {
                 answerer: OwnArc::new_in(super::SharedHermetic(blaze_own::Share::share(&hermetic_arc)), shared),
                 hermetic: Some(blaze_own::Share::share(&hermetic_arc)),
-                records: OwnArc::new_in(super::MemCProbeStore::default(), shared),
+                records: OwnArc::new_in(super::MemCProbeStore::new_in(shared), shared),
                 sdk_dir: OwnArc::from_str_in("", shared),
                 sdk_id: OwnArc::from_str_in("", shared),
                 sdk_digest: [0; 32],
@@ -4330,12 +4340,13 @@ mod tests {
         let tmp_fs = tmp_io.fs().expect("tmp fs");
         let tmp_cx = tmp_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("tmp cx");
 
-        let setting = open_command_c_probes(
+        let setting = super::open_command_c_probes_in(
             &tmp_cx,
             &tmp_fs,
             &base.to_string_lossy(),
             "x86_64-unknown-linux-gnu",
             None,
+            heap.shared(),
             alloc,
         );
         let CProbeSetting::Ready(probes) = setting else {
@@ -4450,6 +4461,7 @@ mod tests {
                 "x86_64-unknown-linux-gnu",
                 None,
                 Path::new("/work/tasks").to_path_buf(),
+                heap.shared(),
                 alloc,
             )
             .map_err(|e| std::format!("from_shelf_dir: {e}"))?;
@@ -4546,12 +4558,13 @@ mod tests {
         let bad_elf_path = bad_home.join(".blaze/v2").join(ELF_INODE_RECORD_SUBDIR);
         std::fs::create_dir_all(bad_elf_path.parent().expect("parent")).expect("create parent");
         std::fs::write(&bad_elf_path, b"not-a-dir").expect("write blocking file");
-        let refused = open_command_c_probes(
+        let refused = super::open_command_c_probes_in(
             &tmp_cx,
             &tmp_fs,
             &bad_home.to_string_lossy(),
             "x86_64-unknown-linux-gnu",
             None,
+            heap.shared(),
             alloc,
         );
         match refused {

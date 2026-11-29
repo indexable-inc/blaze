@@ -2,7 +2,8 @@
 //! and numbers. Text is lent from the tree; a literal's value is built only when unescaping
 //! changes it.
 
-use std::{borrow::Cow, num::ParseIntError, ops::Range};
+use core::{num::ParseIntError, ops::Range};
+use std::borrow::Cow;
 
 use parser::unescape::{
     EscapeError, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char,

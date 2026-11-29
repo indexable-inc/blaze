@@ -189,7 +189,7 @@ fn plan(tape: &Tape) -> (Vec<Step>, usize) {
 /// `step` made through `table`, its bytes put in the exchange first.
 #[expect(unsafe_code, reason = "a program's calls through the host's table")]
 fn make(hosting: &Hosting, table: &HostTable, step: &Step) -> Answer {
-    let mut effect = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
+    let mut effect = blaze_own::Vec::new_in(blaze_own::testing::heap().shared());
     // SAFETY: the table's own entries and pointer, its `Hosting` alive for the test; every
     // range is inside the exchange.
     unsafe {
@@ -304,7 +304,7 @@ fn the_run_spec_picks_the_holding() {
         Holding::of_spec(spec, record, ask, fakes).map(|holding| (holding.hold, holding.dry, holding.ask.is_some()))
     };
     let clock = || Fakes { clock: Some(5), ..Fakes::default() };
-    let alloc = blaze_own::SharedAlloc::global();
+    let alloc = blaze_own::testing::heap().shared();
     let mut spec = RunSpec::defaults(blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc), blaze_own::String::new_in(alloc), alloc);
     assert!(matches!(of(&spec, None, false, Fakes::default()), Ok((Hold::Real, false, false))));
     assert!(matches!(of(&spec, None, false, clock()), Err(HoldError::FakeNotAsked)));

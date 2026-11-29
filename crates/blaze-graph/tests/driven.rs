@@ -132,7 +132,7 @@ fn a_driven_pools_stall_fails_its_waiting_jobs() {
     let pool = Arc::new(Pool::driven(&Topology::flat(1)).expect("a driven pool"));
     let at = Key([0x5a; 32]);
     let failed = Arc::new(Lock::new("graph.test.driven.failed", Vec::new()));
-    let message = |panic: &(dyn std::any::Any + Send)| {
+    let message = |panic: &(dyn core::any::Any + Send)| {
         panic
             .downcast_ref::<String>()
             .cloned()

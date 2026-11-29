@@ -30,10 +30,14 @@
 //! writes the result and jumps on, its unwind edge to a fresh landing block that takes the
 //! exception and jumps to the body's cleanup block with it and the values. Under
 //! [`blaze_build::Panic::Abort`] every call is plain and no cleanup block is built (D119 point 2).
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api)]
 
-
+// blaze-build's `Built` (and `BuiltCoroutine`) hold `refs`, `statics`, `thread_locals`,
+// `vtables` and `traps` in Rust's `alloc` `Vec` (its prelude's), and the `Cx` columns moved into
+// them must be that type: this alias follows blaze-build's field type, and goes with it in the
+// collections phase (phase 2 of the bstd wave). The tests name `alloc::alloc::Global` for the
+// same reason (blaze-build's `Adts::promoted_value`).
 extern crate alloc;
 use alloc::vec::Vec as AllocVec;
 use blaze_own::Vec;
@@ -112,6 +116,10 @@ pub enum BuildError {
     Lir(blaze_lir::BuildError),
     /// The LIR coroutine split pass refused the coroutine body.
     Coroutine(blaze_lir::coroutine::CoroutineError),
+    /// Row `stmt` is a `become` (`StmtKind::TailCall`) that cannot be a real tail call, named
+    /// by `why` (term.rs `tail_call`). Never built as a call and a return instead: that keeps
+    /// the caller's frame, so a recursive `become` grows the stack.
+    Become { stmt: Stmt, why: blaze_build::BecomeRefusal },
 }
 
 impl fmt::Display for BuildError {
@@ -138,6 +146,9 @@ impl fmt::Display for BuildError {
             BuildError::NoConstVtable { stmt, key } => write!(f, "row {} of the body: no vtable for const reloc {:?}", stmt.0, key.0),
             BuildError::Lir(error) => write!(f, "the LIR function: {error}"),
             BuildError::Coroutine(error) => write!(f, "the coroutine split pass: {error}"),
+            BuildError::Become { stmt, why } => {
+                write!(f, "row {} of the body: `become` is not built as a tail call: {why} (a call and a return would keep the caller's frame)", stmt.0)
+            }
         }
     }
 }

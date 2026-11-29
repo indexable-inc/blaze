@@ -231,7 +231,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::kitty::glyph::request::{Parser, Request};
     use crate::kitty::storage::tests::alloc;
-    use std::format;
+    use alloc::format;
 
     pub(crate) const TRIANGLE: &str = "AAEAZABkA4QDhAACAAABAQEB9P5wAyADhPzgAAA=";
 
@@ -255,7 +255,7 @@ pub(crate) mod tests {
         Entry::new(&triangle_req(cp), alloc()).unwrap()
     }
 
-    fn order(g: &Glossary<'_>) -> std::vec::Vec<u32> {
+    fn order(g: &Glossary<'_>) -> alloc::vec::Vec<u32> {
         g.codepoints().collect()
     }
 

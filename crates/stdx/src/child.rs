@@ -7,10 +7,10 @@
 //! The wait itself is `blaze_core::wait`'s: on Linux `exited`, one wait on the child's exit to
 //! the deadline; elsewhere a `try_wait` between sleeps of at most [`STEP`] to the deadline.
 
+use core::time::Duration;
 use std::{
     io::Read,
     process::{Child, ExitStatus, Output},
-    time::Duration,
 };
 
 use blaze_core::wait::{Clock as _, Deadline, Monotonic};
@@ -78,7 +78,8 @@ fn drain(
 #[cfg(target_os = "linux")]
 fn exited_by(child: &mut Child, what: &'static str, deadline: Deadline, clock: &Monotonic) -> bool {
     use blaze_core::wait::Waited;
-    let pid = libc::pid_t::try_from(child.id()).expect("a child's pid fits a pid_t");
+    // `pid_t` is `i32` on Linux; blaze-core's `exited` takes it.
+    let pid = i32::try_from(child.id()).expect("a child's pid fits a pid_t");
     match blaze_core::wait::exited(what, pid, Some(deadline), clock) {
         Ok(Waited::Ready(())) => true,
         Ok(Waited::Deadline) => false,

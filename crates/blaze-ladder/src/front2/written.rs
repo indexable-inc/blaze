@@ -30,6 +30,7 @@ use std::{alloc::Global, vec::Vec};
 
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::{View, form as lf, head};
+use blaze_own::{AVec, Alloc};
 use blaze_surface::Range;
 use blaze_typeck::{List, Name, PNode, PTy, PortableTys};
 
@@ -54,8 +55,8 @@ enum Subject {
 
 /// The trait bounds written on `subject` in `v`'s header, as the types that name them, in
 /// writing order; `?Trait` and `!Trait` declare nothing of the subject and are left out.
-fn written_bounds(v: &View<'_>, subject: Subject, out: &mut Vec<lf::TypeId, Global>) -> Result<(), Why> {
-    let mut lists: Vec<lf::List, Global> = Vec::new_in(Global);
+fn written_bounds(v: &View<'_>, subject: Subject, out: &mut AVec<'_, lf::TypeId>) -> Result<(), Why> {
+    let mut lists: AVec<'_, lf::List> = AVec::new_in(*out.allocator());
     match subject {
         Subject::TraitSelf => lists.push(v.list(head::BOUNDS)),
         Subject::Param(want) => {
@@ -96,10 +97,10 @@ fn written_bounds(v: &View<'_>, subject: Subject, out: &mut Vec<lf::TypeId, Glob
 impl<'b, 'n, H: Heads, S: super::source::NamesSource<'n>> Builder<'b, H, S> {
     /// Whether `tr` or one of its supertraits (through theirs, a work list) declares an
     /// associated type `name`: by name only, from the heads; no argument is read.
-    fn declares(&self, tr: LibKey, name: Name, r: Range) -> Result<bool, Why> {
-        let mut todo: Vec<LibKey, Global> = Vec::new_in(Global);
+    fn declares(&self, tr: LibKey, name: Name, r: Range, alloc: Alloc<'_>) -> Result<bool, Why> {
+        let mut todo: AVec<'_, LibKey> = AVec::new_in(alloc);
         todo.push(tr);
-        let mut seen: Vec<LibKey, Global> = Vec::new_in(Global);
+        let mut seen: AVec<'_, LibKey> = AVec::new_in(alloc);
         for _ in 0..MOST_SUPERS {
             let Some(t) = todo.pop() else { return Ok(false) };
             if seen.contains(&t) {
@@ -124,11 +125,11 @@ impl<'b, 'n, H: Heads, S: super::source::NamesSource<'n>> Builder<'b, H, S> {
     /// `Builder::predicates`'s, and reading them here would ask for more than the language
     /// does to find a name's trait). `Fn(A) -> B` gives the one tuple argument, as
     /// [`segment_args`] reads it.
-    fn positional(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, seg: &lf::Segment, r: Range) -> Result<Vec<PTy, Global>, Why> {
+    fn positional<'t>(&self, tys: &mut PortableTys<'t>, env: &Env<'_>, v: &View<'_>, seg: &lf::Segment, r: Range) -> Result<Vec<PTy, Alloc<'t>>, Why> {
         if seg.parenthesized || seg.return_notation {
             return Ok(segment_args(tys, v, seg, r, &mut |tys, t| self.ty(tys, env, v, t))?.0);
         }
-        let mut given = Vec::new_in(Global);
+        let mut given = Vec::new_in(tys.alloc());
         if !seg.has_args {
             return Ok(given);
         }
@@ -149,9 +150,10 @@ impl<'b, 'n, H: Heads, S: super::source::NamesSource<'n>> Builder<'b, H, S> {
     /// `name`; `None` when no written bound declares it; two are the language's ambiguity.
     #[expect(clippy::too_many_arguments, reason = "the path, where it is written, and whose bounds are read")]
     fn written_assoc(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, subject: Subject, me: PTy, name: Name, own: &[PTy], r: Range, shown: &str) -> Result<Option<PTy>, Why> {
-        let mut bounds = Vec::new_in(Global);
+        let scratch = tys.alloc();
+        let mut bounds = AVec::new_in(scratch);
         written_bounds(v, subject, &mut bounds)?;
-        let mut found: Vec<(LibKey, List), Global> = Vec::new_in(Global);
+        let mut found: AVec<'_, (LibKey, List)> = AVec::new_in(scratch);
         for &ty in &bounds {
             let lf::TypeRef::Path(p) = v.ty(ty)? else { continue };
             let (abs, texts, segs, pr) = path_texts_of(v, p, true)?;
@@ -162,14 +164,14 @@ impl<'b, 'n, H: Heads, S: super::source::NamesSource<'n>> Builder<'b, H, S> {
                 Bounded::Alias(alias) => {
                     let head = self.heads.trait_alias(alias).ok_or(Why::Need(alias))?;
                     for &(t, _) in &head.traits {
-                        if self.declares(t, name, r)? {
+                        if self.declares(t, name, r, scratch)? {
                             return Err(Why::Unsupported("a type-relative path (`T::X`, `Self::X`) declared through a trait alias bound, read while that header's bounds are lowered", r));
                         }
                     }
                     continue;
                 }
             };
-            if !self.declares(key, name, r)? {
+            if !self.declares(key, name, r, scratch)? {
                 continue;
             }
             let Some(depth) = self.heads.written_depth() else {
@@ -183,7 +185,7 @@ impl<'b, 'n, H: Heads, S: super::source::NamesSource<'n>> Builder<'b, H, S> {
             depth.set(d + 1);
             let given = match segs.last() {
                 Some(last) => self.positional(tys, env, v, last, pr),
-                None => Ok(Vec::new_in(Global)),
+                None => Ok(Vec::new_in(tys.alloc())),
             };
             depth.set(d);
             let (key, args) = self.trait_args(tys, key, pr, me, &given?)?;

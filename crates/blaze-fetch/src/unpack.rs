@@ -330,40 +330,7 @@ pub fn crate_record_in<'a, S: Sink>(
                         builder.append(bytes).map_err(UnpackError::Pack)?;
                     }
                 }
-                Some(Event::Entry(entry)) => {
-                    keeping = false;
-                    let inside = if entry.path == folder {
-                        Some("")
-                    } else {
-                        entry.path.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/'))
-                    };
-                    let path = match inside {
-                        Some(path) => path,
-                        None if planted(Plant::EntryOutside) => entry.path,
-                        None => return Err(UnpackError::Outside { path: Cut::of(entry.path.as_bytes()) }),
-                    };
-                    match entry.kind {
-                        TarKind::Dir => {}
-                        TarKind::File => {
-                            if path.is_empty() {
-                                return Err(UnpackError::Outside { path: Cut::of(entry.path.as_bytes()) });
-                            }
-                            let mode = if entry.mode & 0o111 != 0 { Mode::Exec } else { Mode::File };
-                            builder.begin(path, mode, entry.size).map_err(UnpackError::Pack)?;
-                            keeping = true;
-                        }
-                        TarKind::Symlink { target, resolved } => {
-                            let stays = resolved == folder || resolved.strip_prefix(folder).is_some_and(|r| r.starts_with('/'));
-                            if !stays || path.is_empty() {
-                                return Err(UnpackError::Outside { path: Cut::of(entry.path.as_bytes()) });
-                            }
-                            builder.file(path, Mode::Link, target.as_bytes()).map_err(UnpackError::Pack)?;
-                        }
-                        TarKind::HardLink { .. } => {
-                            return Err(UnpackError::HardLink { path: Cut::of(entry.path.as_bytes()) });
-                        }
-                    }
-                }
+                Some(Event::Entry(entry)) => keeping = place(&mut builder, &entry, Some(folder))?,
             }
         }
         // The member ended, or the archive did (then `finish` says it was cut short).
@@ -382,6 +349,49 @@ pub fn crate_record_in<'a, S: Sink>(
     let (files, bytes) = builder.counts();
     let record = builder.finish().map_err(UnpackError::Pack)?;
     Ok((record, Made { files, bytes, cache: None }))
+}
+
+/// One tar entry into `builder`, the one rule of every archive a record is made from (a
+/// `.crate`, a native input's tar): with `folder`, every entry must lie under it and it is
+/// stripped; without, the entries' own paths are kept (blaze-tar has already refused absolute
+/// paths, `..` and links leaving the archive). A file is begun (its bytes follow, so `true`
+/// is returned: keep the data events), a symbolic link kept when its target stays inside, a
+/// folder passed over, and a hard link refused.
+pub(crate) fn place<S: Sink>(builder: &mut Builder<'_, S>, entry: &blaze_tar::Entry<'_>, folder: Option<&str>) -> Result<bool, UnpackError> {
+    let outside = || UnpackError::Outside { path: Cut::of(entry.path.as_bytes()) };
+    let inside = match folder {
+        None => Some(entry.path),
+        Some(folder) if entry.path == folder => Some(""),
+        Some(folder) => entry.path.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/')),
+    };
+    let path = match inside {
+        Some(path) => path,
+        None if planted(Plant::EntryOutside) => entry.path,
+        None => return Err(outside()),
+    };
+    match entry.kind {
+        TarKind::Dir => Ok(false),
+        TarKind::File => {
+            if path.is_empty() {
+                return Err(outside());
+            }
+            let mode = if entry.mode & 0o111 != 0 { Mode::Exec } else { Mode::File };
+            builder.begin(path, mode, entry.size).map_err(UnpackError::Pack)?;
+            Ok(true)
+        }
+        TarKind::Symlink { target, resolved } => {
+            let stays = match folder {
+                None => true,
+                Some(folder) => resolved == folder || resolved.strip_prefix(folder).is_some_and(|r| r.starts_with('/')),
+            };
+            if !stays || path.is_empty() {
+                return Err(outside());
+            }
+            builder.file(path, Mode::Link, target.as_bytes()).map_err(UnpackError::Pack)?;
+            Ok(false)
+        }
+        TarKind::HardLink { .. } => Err(UnpackError::HardLink { path: Cut::of(entry.path.as_bytes()) }),
+    }
 }
 
 #[derive(Clone, Copy)]

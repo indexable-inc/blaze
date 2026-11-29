@@ -10,7 +10,7 @@ use blaze_own::Alloc;
 use blaze_spawn::{Executor, Files, Seen, SpawnAnswer, SpawnRefused, SpawnRequest, Written};
 
 use crate::record::DirStore;
-use crate::spawn_route::hex;
+use blaze_hex::Hex;
 
 /// `inner` with its answers kept in `records` by request key.
 pub struct Recorded<'s, E> {
@@ -34,18 +34,18 @@ impl<E: Executor> Executor for Recorded<'_, E> {
             Ok(Some(bytes)) => {
                 return match SpawnAnswer::decode(&bytes, alloc) {
                     Ok(decoded) => Ok(rehome(&decoded, alloc)),
-                    Err(why) => Err(refused(format!("the spawn record {} is not an answer: {why:?}", hex(&key.0)))),
+                    Err(why) => Err(refused(format!("the spawn record {} is not an answer: {why:?}", Hex(&key.0)))),
                 };
             }
             Ok(None) => {}
-            Err(error) => return Err(refused(format!("the spawn record {}: {error}", hex(&key.0)))),
+            Err(error) => return Err(refused(format!("the spawn record {}: {error}", Hex(&key.0)))),
         }
         let answer = self.inner.answer(request, files, alloc)?;
         let mut encoded = blaze_own::Vec::new_in(alloc);
         answer.encode(&mut encoded);
         self.records
             .put_spawn(&key, encoded.as_slice())
-            .map_err(|error| refused(format!("the spawn record {}: {error}", hex(&key.0))))?;
+            .map_err(|error| refused(format!("the spawn record {}: {error}", Hex(&key.0))))?;
         Ok(answer)
     }
 }

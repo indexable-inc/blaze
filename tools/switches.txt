@@ -1,0 +1,56 @@
+# The ledger of unfinished replacements: code meant to replace other code while both are live
+# (AGENTS.md rules 24 whole-ports and 30 one-concept-one-home). A change that adds code meant to
+# replace existing code adds its row in the same change; a row is removed by the change that
+# deletes the old path. Against `base`, the rows whose new path the base already had only fall:
+# a new row is taken when its new path is new in the change and its old path already existed at
+# the base (opening a switch is allowed, opening one silently is not). A row whose old or new
+# path does not exist is refused. Checked by scripts/src/bin/homes.rs
+# (`{"command": "switches-check", "base": ".."}`) in the gate. One path a field, from the root.
+# old path	new path	decision or doc	what deletes the old
+crates/blaze-borrow/src/inst.rs	crates/blaze-query	D225 (query-answers.md)	`Selected`'s eight bool facts (relates_nothing, is_auto_trait, ..) answer blaze_query::Answer with flow-lower `Facts`; the trait marked #[blaze::query]
+crates/blaze-build/src/lib.rs	crates/blaze-query	D225 (query-answers.md)	`Adts`' 33 Option and 2 Result<Option> facts answer blaze_query::Answer; the trait marked #[blaze::query]
+crates/blaze-build/src/walk.rs	crates/blaze-body-build	D119 (backend-next.md "One lowering", P7)	P7: front2 builds each instance from the body through blaze-body-build; the walk is deleted
+crates/blaze-build/src/walk.rs	crates/blaze-body-drops	D119 (backend-next.md "One lowering", P7)	P7: drops elaborated body to body by blaze-body-drops; the walk's own drop lowering goes with the walk
+crates/blaze-build/src/walk.rs	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: a checked body is lowered once by blaze-body-lower; the walk's lowering is deleted
+crates/blaze-cast	crates/blaze-int	rule 30: two homes of named number casts; no decision row names the survivor	blaze::as_cast's fixes and every blaze-cast caller ported to blaze-int's methods; the crate deleted
+crates/blaze-cli-spec/src/app.rs	crates/blaze-std/src/cli.rs	AGENTS.md scope (`bstd::cli` for CLI binaries); no decision row names the survivor	every CLI parses with bstd::cli; app.rs deleted
+crates/blaze-cli/src/engine_check.rs	crates/blaze-engine/src/kinds.rs	D157 (end-state.md; cli-split.md Wave 0e)	each stage of engine_check.rs's seven-way `checking` becomes a TaskKind run by blaze-engine (D157's order: Outline, Script, Lint, Body, Head, CrateNames, UnitGraph, Manifest); `checking`, HeadsOnce, member rows, listing records, the journal checkpoint and work::Record deleted
+crates/blaze-consteval/src/machine	crates/blaze-body-eval	D119 rule 7 (backend-next.md "One lowering", P5, P7)	P7: constants evaluated over the body by blaze-body-eval; the machine's own compiler deleted (its memory stays)
+crates/blaze-consteval/src/machine.rs	crates/blaze-query	D225 (query-answers.md)	the machine's own `Answer<T>{Done, Need}` and `Stop::Need` are blaze_query::Answer and Needed; `ConstWorld`'s 6 Option and 1 bool facts answer Answer; the trait marked #[blaze::query]
+crates/blaze-drive/src/answers.rs	crates/blaze-answer	D157 (end-state.md)	the answer table read and written through blaze-answer; answers.rs deleted
+crates/blaze-emit/src/sota/isel.rs	crates/blaze-emit/src/sota/misel.rs	docs/v2/plan/design/sota-a64-architecture.md (V3)	the Sota tier selects through MFunc (misel); V2's isel.rs deleted
+crates/blaze-emit/src/sota/regalloc.rs	crates/blaze-emit/src/sota/mra.rs	docs/v2/plan/design/sota-a64-architecture.md (V3)	the Sota tier allocates on MFunc (mra); V2's regalloc.rs deleted
+crates/blaze-engine/src/pages.rs	crates/blaze-answer	D157 (end-state.md)	the engine's stored answer written through blaze-answer; pages.rs deleted
+crates/blaze-facts/src/answer.rs	crates/blaze-query	D225 (query-answers.md)	blaze-facts' `Answer` (Missing / Unknown) is blaze_query::Answer with its own need; answer.rs deleted
+crates/blaze-flow-lower	crates/blaze-body-flow	D119 (backend-next.md "One lowering", P7)	P7: the borrow check reads blaze-body-flow's projection of the body; blaze-flow-lower, its oracle until then, deleted
+crates/blaze-flow-lower	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: the one lowering is blaze-body-lower; blaze-flow-lower deleted
+crates/blaze-flow-lower/src/lib.rs	crates/blaze-query	D225 (query-answers.md)	`Facts`' 27 Option and 13 bool facts (assoc_item, rpitit_opaque, impl_fn, trait_lifetimes, ..) answer blaze_query::Answer; the trait marked #[blaze::query]
+crates/blaze-format/src/hex.rs	crates/blaze-hex	rule 30: one home of hex text	blaze-cas/src/plain/{driven,core}.rs call blaze_format::hex::decode; port them to blaze_hex::decode_array and delete hex.rs
+crates/blaze-inproc	crates/blaze-launchdocs/v2/plan/design/launcher.md	dev runs and tests place code through blaze-launch; blaze-inproc's CodeMemory deleted
+crates/blaze-inproc	crates/blaze-launch-rt	docs/v2/plan/design/launcher.md	the launched program's side is blaze-launch-rt; blaze-inproc deleted
+crates/blaze-ladder/src/front2/program/lazy/shared.rs	crates/blaze-std/src/sync/memo.rs	D226 (shared-memo.md)	`SharedLazyFront`'s sharded `ReadLock` maps (puts dropped at the cap) become `bstd::sync::Memo`s; Records' remaining RefCell memos (marks, local_starts) move with the log per make; the Immutable bound replaces AssumedPure once &Records is a shared read-only view
+crates/blaze-ladder/src/front2/program/tabled.rs	crates/blaze-ladder/src/front2/program/lazy	docs/v2/plan/design/one-front-end.md (ladder-split.md D3)	the ladders, the survey and the suite run over LazyProgram; Front2Program, tabled.rs, suite.rs, walk_report.rs, left_out.rs and reach/ deleted
+crates/blaze-ladder/src/place.rs	crates/blaze-run	D159 (ladder-split.md D3)	rungs run through blaze-run's Parent; place.rs, trap.rs, stub.rs, argv.rs, build_from and run/run_built deleted
+crates/blaze-ladder/src/seam.rs	crates/blaze-query	D225 (query-answers.md)	`FrontEnd`'s 42 Option, 2 bool and 11 Result<Option|bool> facts answer blaze_query::Answer; the trait marked #[blaze::query]
+crates/blaze-mem/src/frame.rs	crates/blaze-mem/src/bound.rs	D228 (bounds-have-parents.md)	`Frame::with_reserve` as a sub-allocator becomes `Frame::child(ChildOpts { name, share }, tag)`: the tree-wide port of every root constructor outside the entry, the scheduler and tests, with blaze::freestanding_bound's ratchet at zero
+crates/blaze-proc-macro/src/server.rscrates/blaze-macro-run/src/server.rs	D175 (D193 point 1, piece 0)	proc macros run through blaze-macro-run's session; blaze-proc-macro's server deleted
+crates/blaze-scope/src/resolve.rs	crates/blaze-scope/src/cells	D158	names decided by module cells on demand; CrateScope and the per-module core in resolve.rs deleted
+crates/blaze-std/src/sync/memo.rs	crates/blaze-effects	D231 (effect-check.md)	`Memo::get_or_compute`'s `F: Immutable` bound and `AssumedPure::new` replaced by `#[blaze::pure] F` checked at each call by blaze-effects' check_bound_args; `Immutable`, `AssumedPure` and their impls deleted when the effect check runs on bstd in `blaze check`
+crates/blaze-typeck/src/region_facts.rs	crates/blaze-query	D225 (query-answers.md)	`RegionFacts`' reads answer Result<Answer<T, HeadNeed>, RegionsUnread>: `UnreadWhy::NoHead` (not filed and no such part at once) split into the need and an error; blaze-borrow `head_read` deleted
+crates/blaze-typeck/src/world.rs	crates/blaze-query	D225 (query-answers.md)	typeck `World`'s Option and bool facts answer blaze_query::Answer; the trait marked #[blaze::query]
+#
+# Item-level switches the path rows cannot hold: the old and new forms are in ONE file, or the
+# new form is in a file the base already had (a row would be a rise the check refuses). One
+# line each: <file of the old item> <old> -> <new> [<file of the new item>]; what deletes the
+# old is the same in every case: its last caller ported, then the old form deleted.
+# crates/blaze-file-items/src/lib.rs: free outline, outline_fed_by, outline_tokens, outline_item, outline_with, outline_with_extensions, outline_auto_extensions, outline_hashed_by -> OutlineScratch methods (crates/blaze-file-items/src/walk.rs)
+# crates/blaze-format-core/src/writer.rs: Writer::on_the_global_heap_until_ported -> Writer::new; Aligned -> AlignedIn
+# crates/blaze-h1/src/out.rs: impl Out for alloc::vec::Vec<u8> -> impl Out for blaze_own::Vec<u8, B>
+# crates/blaze-ids/src/fuse.rs: Fuse8::of, decode, encode -> of_in, decode_in, encode_into
+# crates/blaze-launch/src/sink.rs: impls for alloc's Vec -> impls for blaze_own::Vec
+# crates/blaze-mem/src/frame.rs (and arena.rs's ArenaLocal): Frame::alloc_slice_copy -> frame.arena().put_slice; Frame::alloc_str -> put_str (a `&str`: 0 callers write through the `&mut str`, so no put_str_mut); alloc_slice_fill_with, alloc_slice_from_iter -> put_iter (no-drop) or FrameBox::from_iter_in (crates/blaze-own/src/brand.rs, frame_box.rs)
+# crates/blaze-own/src/alloc_ref.rs: Bump::alloc_val -> Arena::put; Bump::alloc_slice_copy -> Arena::put_slice; Bump::alloc_str -> Arena::put_str (a `&str`; a caller that writes through the `&mut str` takes put_slice of the bytes) (crates/blaze-own/src/brand.rs)
+# crates/blaze-sim/src/tape.rs: RecordIn::values_into -> values_in
+# crates/blaze-sim/src/text.rs: parse -> parse_in; print -> write_tape
+# crates/blaze-std/src/io/native_in.rs: Io::native_in (and until_switched) -> Io::native_in_heap; blocked on blaze-launcher's main taking a Heap grant
+# crates/blaze-surface/src/column.rs: RecordBytes -> blaze_own::AVec (crates/blaze-own)

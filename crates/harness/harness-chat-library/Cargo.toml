@@ -1,14 +1,24 @@
 [package]
 name = "harness-chat-library"
-version = "0.1.0"
-edition = "2024"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
-harness-proto = { path = "../harness-proto" }
-rusqlite = { version = "0.41.1", features = ["bundled"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+blaze-data.workspace = true
+blaze-hash.workspace = true
+blaze-json.workspace = true
+blaze-own.workspace = true
+blaze-std.workspace = true
+blaze-sys.workspace = true
+blaze-text.workspace = true
+harness-proto.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
-blaze-sim = { path = "../../blaze-sim" }
-rusqlite = { version = "0.41.1", features = ["bundled", "serialize"] }
+blaze-sim.workspace = true
+rusqlite = { workspace = true, features = ["serialize"] }

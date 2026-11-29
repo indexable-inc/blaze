@@ -163,7 +163,7 @@ blaze-core's drivers move call by call from `libc` and `std::fs` to blaze-sys be
 boundaries they have, so the tree compiles at every save point (rule whole-ports). The ban:
 `libc::`, `std::fs`, `std::net`, `std::thread`, `std::process` and `std::time::{Instant,
 SystemTime}` are named only in blaze-sys. `harness/v2/nostd.json` lists every file (blaze-core,
-bstd) or crate (the rest) that still names one, with why, and `harness/v2/nostd.py` holds
+bstd) or crate (the rest) that still names one, with why, and `scripts/src/bin/nostd.rs` holds
 the list to the tree: `progress` fails when an unlisted file names a banned path or a listed one
 no longer does; `check` passes only when the list is empty, every crate is
 `#![no_std]`, none says `extern crate std`, and the lock file's closure is blaze's crates and

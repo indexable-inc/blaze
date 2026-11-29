@@ -27,7 +27,7 @@
 //! header, ELF's first load), which the loader slides as a whole. The layout's bytes depend on
 //! nothing but its input: no map order, no machine.
 
-use blaze_code::a64::{ADD64, ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, up, write32};
+use blaze_code::a64::{self, ADD64, ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, up, write32};
 use blaze_code::record::{CodeView, NO_TARGET, OWN_CODE, OWN_RELRO, SiteKind, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_hash::{FixedState, Map, MapOpts};
@@ -1219,19 +1219,12 @@ fn is_trap_stub<M: LayoutMember>(m: &M) -> bool {
             continue;
         };
         let inst = u32::from_le_bytes(bytes);
-        // `ret` / `ret xN` (`0xD65F_0000` mask `0xFFFF_FC1F`), `retaa` / `retab`
-        // (`0xD65F_0BFF` / `0xD65F_0FFF`), unconditional tail branch `b imm26`
-        // (`0x1400_0000` mask `0xFC00_0000`), indirect tail branch `br xN`
-        // (`0xD61F_0000` mask `0xFFFF_FC1F`).
-        if (inst & 0xFFFF_FC1F) == 0xD65F_0000
-            || (inst & 0xFFFF_FBFF) == 0xD65F_0BFF
-            || (inst & 0xFC00_0000) == 0x1400_0000
-            || (inst & 0xFFFF_FC1F) == 0xD61F_0000
-        {
+        // `ret` / `ret xN` / `retaa` / `retab`, the tail branch `b imm26`, the indirect tail
+        // branch `br xN`.
+        if a64::is_ret(inst) || inst & a64::B.0 == a64::B.1 || inst & a64::BR.0 == a64::BR.1 {
             return false;
         }
-        // `brk #imm16` (`0xD420_0000` mask `0xFFE0_001F`).
-        if !has_brk && (inst & 0xFFE0_001F) == 0xD420_0000 {
+        if !has_brk && a64::brk_code(inst).is_some() {
             has_brk = true;
         }
     }
@@ -2269,17 +2262,13 @@ mod bolt_tests {
     use crate::optimized::{Member02, lay_out_records, v1_to_v2};
     use crate::{elf, macho};
 
-    const STP_FP_LR: u32 = 0xA9BF_7BFD;
-    const MOV_FP_SP: u32 = 0x9100_03FD;
-    const LDP_FP_LR: u32 = 0xA8C1_7BFD;
-    const RET: u32 = 0xD65F_03C0;
+    use blaze_code::a64::{self, BLR_X16, LDP_FP_LR, MOV_FP_SP, NOP, RET, Reg, STP_FP_LR};
+
     const ADRP_X16: u32 = 0x9000_0010;
     const LDR_X16: u32 = 0xF940_0210;
-    const BLR_X16: u32 = 0xD63F_0200;
     const ADRP_X0: u32 = 0x9000_0000;
     const LDR_X0: u32 = 0xF940_0000;
-    const BRK_1: u32 = 0xD420_0020;
-    const NOP: u32 = 0xD503_201F;
+    const BRK_1: u32 = a64::brk(1);
 
     fn sym(name: &str) -> Symbol {
         Symbol::of_name(name)
@@ -2290,7 +2279,7 @@ mod bolt_tests {
     }
 
     fn mov_w0(imm: u16) -> u32 {
-        0x5280_0000 | (u32::from(imm) << 5)
+        a64::movz_w(Reg::new(0), imm, 0)
     }
 
     struct TestDeclares;

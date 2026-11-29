@@ -28,27 +28,48 @@
 //! 3. project: `.agents/skills` and `.claude/skills` at the git root of the session's directory (blaze's own skills),
 //!    the same file through both counted once.
 use crate::paths;
+use crate::proto::{H, Value};
 use anyhow::{Context, anyhow, bail};
+use blaze_data::{ToValue, value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Where a skill came from (the module doc's list, in its order of precedence).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Harness,
     User,
     Project,
 }
 
+impl Source {
+    /// Its name in `HARNESS_SKILLS`, lower case.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Harness => "harness",
+            Self::User => "user",
+            Self::Project => "project",
+        }
+    }
+}
+
 /// One skill as the index and the kernel see it; its body stays in its file until `skill(name)` reads it.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub source: Source,
     /// The Markdown file: `<name>.md`, or a folder skill's `SKILL.md`.
     pub path: PathBuf,
+}
+
+/// `{name, description, source, path}`, in that order (what serde's derive wrote), `source` its lower-case name and
+/// `path` its text.
+impl ToValue<H> for Skill {
+    fn to_value(&self, a: H) -> Value {
+        value!(in a; {"name": self.name, "description": self.description, "source": self.source.name(), "path": self.path})
+    }
 }
 
 /// The skills one launch offers, by name.
@@ -65,20 +86,21 @@ impl Skills {
     ///
     /// # Errors
     /// The kernel's root is unknown, its skills folder can't be read, or a skill breaks a rule (named with its file).
-    pub fn discover(cwd: &Path) -> anyhow::Result<Self> {
+    pub fn discover(cwd: &Path, a: H) -> anyhow::Result<Self> {
         let mut dirs = vec![(Source::Harness, paths::root()?.join("skills")), (Source::User, paths::home().join("skills"))];
         if let Some(git) = cwd.ancestors().find(|d| d.join(".git").exists()) {
             dirs.push((Source::Project, git.join(".agents/skills")));
             dirs.push((Source::Project, git.join(".claude/skills")));
         }
-        Self::from_dirs(&dirs)
+        Self::from_dirs(&dirs, a)
     }
 
-    /// The skills in these folders, a later folder's skill replacing an earlier one's of the same name from another source.
-    fn from_dirs(dirs: &[(Source, PathBuf)]) -> anyhow::Result<Self> {
+    /// The skills in these folders, a later folder's skill replacing an earlier one's of the same name from another
+    /// source; quoted values read in `a`.
+    fn from_dirs(dirs: &[(Source, PathBuf)], a: H) -> anyhow::Result<Self> {
         let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
         for (source, dir) in dirs {
-            for skill in read_dir(*source, dir)? {
+            for skill in read_dir(*source, dir, a)? {
                 match by_name.get(&skill.name) {
                     // The same file through two folders (blaze's .claude/skills links to .agents/skills).
                     Some(had) if same_file(&had.path, &skill.path) => {}
@@ -116,10 +138,20 @@ impl Skills {
         s
     }
 
-    /// `HARNESS_SKILLS` for the kernel: the list as JSON, `[{ name, description, source, path }]`.
+    /// `HARNESS_SKILLS` for the kernel: the list as compact JSON, `[{ name, description, source, path }]`, each map's
+    /// keys in that order; built in `a`.
+    ///
+    /// # Panics
+    /// A skill's path is not UTF-8 (serde_json refused it too): JSON has no bytes.
     #[must_use]
-    pub fn env(&self) -> String {
-        serde_json::to_string(&self.0).expect("skills are plain strings")
+    pub fn env(&self, a: H) -> String {
+        const AS_SERDE_WROTE: blaze_json::WriteOptions = blaze_json::WriteOptions {
+            style: blaze_json::Style::Compact,
+            keys: blaze_json::KeyOrder::Insertion,
+            bytes: blaze_json::BytesAs::Refuse,
+        };
+        let text = blaze_json::to_string_of_in(self.0.as_slice(), AS_SERDE_WROTE, a).expect("a skill is text and a UTF-8 path");
+        text.as_str().to_owned()
     }
 }
 
@@ -128,7 +160,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The skills directly in `dir`, by file name. A missing folder has none, except the kernel's own, which must exist.
-fn read_dir(source: Source, dir: &Path) -> anyhow::Result<Vec<Skill>> {
+fn read_dir(source: Source, dir: &Path, a: H) -> anyhow::Result<Vec<Skill>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && source != Source::Harness => return Ok(Vec::new()),
@@ -153,7 +185,7 @@ fn read_dir(source: Source, dir: &Path) -> anyhow::Result<Vec<Skill>> {
     let mut out = Vec::with_capacity(found.len());
     for (name, path) in found {
         let text = std::fs::read_to_string(&path).with_context(|| format!("skill {}: reading it", path.display()))?;
-        let fm = front_matter(&text).map_err(|why| anyhow!("skill {}: {why}", path.display()))?;
+        let fm = front_matter(&text, a).map_err(|why| anyhow!("skill {}: {why}", path.display()))?;
         if fm.name != name {
             bail!(
                 "skill {}: its front matter names it {:?}, but a skill's name is its file's or folder's name, {name:?}",
@@ -176,7 +208,7 @@ struct FrontMatter {
 }
 
 /// The `name` and `description` of a skill file's front matter, or the rule it breaks.
-fn front_matter(text: &str) -> Result<FrontMatter, String> {
+fn front_matter(text: &str, a: H) -> Result<FrontMatter, String> {
     let mut lines = text.lines();
     if lines.next().map(str::trim_end) != Some("---") {
         return Err("no front matter: a skill starts with a `---` line, then `name:` and `description:` lines, then `---`".into());
@@ -209,7 +241,7 @@ fn front_matter(text: &str) -> Result<FrontMatter, String> {
         if slot.is_some() {
             return Err(format!("`{key}` is given twice"));
         }
-        *slot = Some(scalar(key, value.trim())?);
+        *slot = Some(scalar(key, value.trim(), a)?);
     }
     if !closed {
         return Err("its front matter has no closing `---` line".into());
@@ -221,10 +253,12 @@ fn front_matter(text: &str) -> Result<FrontMatter, String> {
     }
 }
 
-/// One front matter value: plain, 'single-quoted' ('' is a quote) or "double-quoted" (JSON's escapes), never empty.
-fn scalar(key: &str, v: &str) -> Result<String, String> {
+/// One front matter value: plain, 'single-quoted' ('' is a quote) or "double-quoted" (JSON's escapes, read in `a`),
+/// never empty.
+fn scalar(key: &str, v: &str, a: H) -> Result<String, String> {
     let s = if v.starts_with('"') {
-        serde_json::from_str::<String>(v).map_err(|e| format!("`{key}`: {v} is not one closed double-quoted string ({e})"))?
+        blaze_json::from_slice_in::<String, H>(v.as_bytes(), blaze_json::Limits::SHIPPED, a)
+            .map_err(|e| format!("`{key}`: {v} is not one closed double-quoted string ({e})"))?
     } else if let Some(inner) = v.strip_prefix('\'') {
         inner.strip_suffix('\'').ok_or_else(|| format!("`{key}`: {v} has no closing quote"))?.replace("''", "'")
     } else if v.is_empty() || v.starts_with(['|', '>']) {
@@ -242,11 +276,30 @@ fn scalar(key: &str, v: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    fn h() -> H {
+        blaze_own::testing::heap().shared()
+    }
+
+    /// `HARNESS_SKILLS` is the shape serde's derive wrote: each skill's keys in field order, `source` lower case.
+    #[test]
+    fn env_is_the_kernels_shape() {
+        let s = Skills(vec![Skill {
+            name: "gh".into(),
+            description: "Say \"hi\"".into(),
+            source: Source::Project,
+            path: PathBuf::from("/r/.agents/skills/gh.md"),
+        }]);
+        assert_eq!(
+            s.env(h()),
+            r#"[{"name":"gh","description":"Say \"hi\"","source":"project","path":"/r/.agents/skills/gh.md"}]"#
+        );
+    }
+
     /// harness's own skills (mcp/skills) all load, so a launch never stops on one, and each gives the index one line.
     #[test]
     fn harness_skills_load() {
         let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp/skills"));
-        let skills = Skills::from_dirs(&[(Source::Harness, dir)]).unwrap();
+        let skills = Skills::from_dirs(&[(Source::Harness, dir)], h()).unwrap();
         let names: Vec<&str> = skills.list().iter().map(|s| s.name.as_str()).collect();
         for want in ["github", "gmail", "ui"] {
             assert!(names.contains(&want), "{want} missing from {names:?}");
@@ -258,7 +311,7 @@ mod tests {
     /// The front matter rules, each refusal naming the rule.
     #[test]
     fn front_matter_rules() {
-        let fm = |s: &str| front_matter(s);
+        let fm = |s: &str| front_matter(s, h());
         assert_eq!(
             fm("---\nname: a\ndescription: \"Say \\\"hi\\\"\"\nlicense: MIT\nmetadata:\n  k: v\n---\nbody"),
             Ok(FrontMatter { name: "a".into(), description: "Say \"hi\"".into() })

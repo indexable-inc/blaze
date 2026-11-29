@@ -14,14 +14,16 @@
 //! Cost: a small allocation is a bump in the local block (about 2 ns); a block refill is one
 //! compare-and-swap on the arena; a chunk refill is one pop from the cache.
 
+use core::alloc::{AllocError, Allocator, Layout};
 use core::{
-    alloc::{AllocError, Allocator, Layout},
     cell::Cell,
     mem::{ManuallyDrop, MaybeUninit},
     ptr::{self, NonNull},
     slice, str,
     sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
+
+use blaze_own::{Headed, Header};
 
 use crate::{
     MemError, Region, Tag,
@@ -101,7 +103,12 @@ impl Arena {
 
     /// A bump allocator into this arena, for one task or worker.
     pub fn local(&self) -> ArenaLocal<'_> {
-        ArenaLocal { arena: self, block: Cell::new(ptr::null_mut()), used: Cell::new(0) }
+        ArenaLocal {
+            header: Header::of::<ArenaLocal<'_>>(),
+            arena: self,
+            block: Cell::new(ptr::null_mut()),
+            used: Cell::new(0),
+        }
     }
 
     /// Bytes of chunks and regions it holds.
@@ -270,7 +277,14 @@ fn offset(base: NonNull<u8>, by: usize) -> NonNull<u8> {
 
 /// One task's bump allocator into an [`Arena`]. What it allocates lives as long as the arena.
 /// Not `Sync`; it may move to another thread with its task.
+///
+/// `#[repr(C)]` with its [`Header`] first, so a handle to it is its address ([`Headed`]):
+/// [`ArenaLocal::as_arena`].
+#[repr(C)]
 pub struct ArenaLocal<'a> {
+    /// The handles' table, made by `Header::of::<ArenaLocal>()` in [`Arena::local`], the one
+    /// place a local is made, and never written after.
+    header: Header,
     arena: &'a Arena,
     /// The block it bumps in (null: none yet) and the bytes of it used.
     block: Cell<*mut u8>,
@@ -282,8 +296,18 @@ pub struct ArenaLocal<'a> {
 unsafe impl Send for ArenaLocal<'_> {}
 
 impl<'a> ArenaLocal<'a> {
+    /// The [`Arena`] it allocates from (not a `blaze_own::Arena`: that is
+    /// [`ArenaLocal::as_arena`]).
     pub fn arena(&self) -> &'a Arena {
         self.arena
+    }
+
+    /// The local as a `blaze_own::Arena`, for blaze-own's arena containers (`FrameVec`,
+    /// `FrameString`, `FrameMap`, `Arena::put`): what they hold lives while the local is
+    /// borrowed (its blocks live as long as the arena, longer still).
+    #[inline]
+    pub fn as_arena(&self) -> blaze_own::Arena<'_> {
+        blaze_own::Arena::of_frame(self)
     }
 
     /// Takes `layout`'s bytes, aligned, for as long as the arena lives.
@@ -395,7 +419,7 @@ impl<'a> ArenaLocal<'a> {
 
     /// Keeps what `vec` holds for the arena's life, as a slice: a vector built in the arena
     /// and then frozen.
-    pub fn keep<T>(&self, vec: Vec<T, &ArenaLocal<'a>>) -> &'a mut [T] {
+    pub fn keep<T>(&self, vec: blaze_own::Vec<T, &ArenaLocal<'a>>) -> &'a mut [T] {
         let mut vec = ManuallyDrop::new(vec);
         let len = vec.len();
         let ptr = vec.as_mut_ptr();
@@ -422,6 +446,45 @@ impl<'a> ArenaLocal<'a> {
 // SAFETY: `ArenaLocal` bump-allocates from its parent `Arena`, whose chunks are reclaimed in bulk
 // when the arena resets or drops; forgetting a handle never leaks memory past the arena.
 unsafe impl blaze_own::BumpAlloc for ArenaLocal<'_> {}
+
+// SAFETY: `#[repr(C)]` with `header: Header::of::<ArenaLocal>()` its first field, made in
+// `Arena::local` (the only constructor) and never written after: the field is private, and no
+// method replaces it. For every `'a`, as `BumpAlloc`'s impl is.
+unsafe impl Headed for ArenaLocal<'_> {}
+
+// Sound under `min_specialization`: a concrete type, its lifetime standing once. `grow`'s
+// in-place branch without its move: only the block that ends where the local block's free part
+// begins (`is_top`), so a block of the arena's other locals, of another arena or frame, or an
+// earlier block of this local is `Ok(None)`.
+impl blaze_own::ExtendTop for ArenaLocal<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> blaze_own::Extension {
+        // `is_top` holds only with a block (it checks the block is not null).
+        let Some(block) = NonNull::new(self.block.get()) else {
+            return Ok(None);
+        };
+        if old.size() == 0 || !self.is_top(ptr, old.size()) || ptr.as_ptr().align_offset(new.align()) != 0 {
+            return Ok(None);
+        }
+        let from = self.offset_in_block(ptr);
+        match from.checked_add(new.size()) {
+            Some(end) if end <= BLOCK => {
+                self.used.set(end);
+                // The local block's pointer, so the block's provenance covers its new bytes.
+                Ok(Some(NonNull::slice_from_raw_parts(offset(block, from), new.size())))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+impl blaze_own::ExtendTop for &ArenaLocal<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> blaze_own::Extension {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { blaze_own::ExtendTop::extend_top(*self, ptr, old, new) }
+    }
+}
 
 // SAFETY: blocks come from the local's own block or from blocks and regions the arena hands
 // out once each, disjoint and committed. Each stays valid until the arena resets or drops, both

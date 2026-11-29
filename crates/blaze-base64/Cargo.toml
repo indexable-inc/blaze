@@ -1,6 +1,6 @@
 [package]
 name = "blaze-base64"
-description = "base64 (RFC 4648) with no dependencies: the standard and URL-safe alphabets, padded and unpadded, encoded into the caller's buffer, decoded canonically with typed errors that name the byte offset; `no_std`, no `alloc`"
+description = "base64 (RFC 4648) with no dependencies: the standard and URL-safe alphabets, padded and unpadded, encoded into the caller's buffer, decoded canonically with typed errors that name the byte offset (and WHATWG's forgiving reading, in place, for third-party input specified so); `no_std`, no `alloc`"
 publish = false
 
 version.workspace = true

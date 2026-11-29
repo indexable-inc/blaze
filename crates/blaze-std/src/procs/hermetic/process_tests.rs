@@ -518,129 +518,144 @@ fn run_served_confined_child() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn start_served_confined_enforces_readonly_landlock_and_seccomp_over_child_fd() {
-    use crate::{
-        args::ArgList,
-        env::Vars,
-        io::{Io, Limits, NativeWorld},
-        mem::TASK_FRAME,
-        procs::{Input, Message, Output, PREFIX, ParentDeath, RunChild as _, RunSpec, Streams},
-    };
-
-    let folder = Folder::new("served-confined");
-    let exe = this_binary();
-    let inside_dir = folder.path("inside");
-    let inside_file = folder.path("inside/inside.txt");
-    let outside_file = folder.path("outside.txt");
-    let write_target = folder.path("inside/should_fail.txt");
-
-    let io = Io::native(NativeWorld {
-        root: Path::new("/"),
-        threads: 1,
-        env: Vars::given(StdVec::new()),
-        args: ArgList::given(StdVec::new()),
-        host_name: alloc::sync::Arc::from(""),
-        seed: Some(0),
-        above: 0,
-        limits: Limits::USUAL,
-    })
-    .expect("native world");
-    let spawner = io.need_host().expect("host").spawner().expect("spawner");
-    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("cx");
-
-    let budget = Budget { cpu: Duration::from_secs(10), memory: 4 << 30, steps: None };
-    let prepared = super::prepare_read_only(&exe, &[&inside_dir], budget, heap()).expect("prepare_read_only");
-    let env = [(ATTEMPT, "@served_confined")];
-    let spec = RunSpec {
-        program: &exe,
-        arg0: None,
-        args: &CHILD_ARGS,
-        env: &env,
-        dir: &inside_dir,
-        streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
-        own_group: false,
-        parent_death: ParentDeath::Channel,
-    };
-    let started = spawner
-        .start_served_confined(&cx, &spec, &prepared.confine())
-        .expect("start_served_confined");
-    let mut child = started.child;
-
-    let send_and_recv = |child: &mut crate::procs::Served, payload: &str| -> String {
-        let mut frame = StdVec::new();
-        frame.extend_from_slice(&u32::try_from(payload.len()).expect("len").to_be_bytes());
-        frame.extend_from_slice(payload.as_bytes());
-        let deadline = Deadline::after(child.now(), Duration::from_secs(10));
-        child.send(&frame, deadline).expect("send");
-        let mut inbox = blaze_own::Vec::new_in(heap());
-        let Message::Whole { len } = child.recv_message(&mut inbox, 1 << 20, deadline).expect("recv") else {
-            panic!("expected whole reply message");
+blaze_sim::kind_test! {
+    process fn start_served_confined_enforces_readonly_landlock_and_seccomp_over_child_fd() {
+        use crate::{
+            args::ArgList,
+            env::Vars,
+            io::{Io, Limits, NativeWorld},
+            mem::TASK_FRAME,
+            procs::{Input, Message, Output, PREFIX, ParentDeath, RunChild as _, RunSpec, Streams},
         };
-        core::str::from_utf8(&inbox[PREFIX..len]).expect("utf8 reply").into()
-    };
 
-    let parent_pid = std::process::id();
-    let abi = blaze_sys::linux::landlock_abi().expect("landlock abi");
-    let expected_self = if abi >= 6 { "ok" } else { "eperm" };
-    let req = std::format!("{inside_file}\n{outside_file}\n{write_target}\n{parent_pid}");
-    let reply = send_and_recv(&mut child, &req);
-    let expected = std::format!(
-        "read_inside=ok;read_outside=eacces;write_inside=eacces;socket_inet=eperm;kill_parent=eperm;kill_self={expected_self};panic_caught=ok;thread=42"
-    );
-    assert_eq!(
-        reply,
-        expected,
-        "unexpected confined child report (landlock abi={abi}): {reply}"
-    );
-    // Second round-trip proves persistent bidirectional IPC over CHILD_FD stays healthy.
-    assert_eq!(send_and_recv(&mut child, "ping"), "pong");
+        let folder = Folder::new("served-confined");
+        let exe = this_binary();
+        let inside_dir = folder.path("inside");
+        let inside_file = folder.path("inside/inside.txt");
+        let outside_file = folder.path("outside.txt");
+        let write_target = folder.path("inside/should_fail.txt");
 
-    let reaped = child.kill().expect("kill and reap confined child");
-    assert!(matches!(reaped.exit, crate::procs::Exit::Signaled(_) | crate::procs::Exit::Exited(_)));
+        let io = Io::native(NativeWorld {
+            root: Path::new("/"),
+            threads: 1,
+            env: Vars::given(StdVec::new()),
+            args: ArgList::given(StdVec::new()),
+            host_name: alloc::sync::Arc::from(""),
+            seed: Some(0),
+            above: 0,
+            limits: Limits::USUAL,
+        })
+        .expect("native world");
+        let spawner = io.need_host().expect("host").spawner().expect("spawner");
+        let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("cx");
+
+        let budget = Budget { cpu: Duration::from_secs(10), memory: 4 << 30, steps: None };
+        let prepared = super::prepare_read_only(&exe, &[&inside_dir], budget, heap()).expect("prepare_read_only");
+        let env = [(ATTEMPT, "@served_confined")];
+        let spec = RunSpec {
+            program: &exe,
+            arg0: None,
+            args: &CHILD_ARGS,
+            env: &env,
+            dir: &inside_dir,
+            streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+            own_group: false,
+            parent_death: ParentDeath::Channel,
+        };
+        let started = spawner
+            .start_served_confined(&cx, &spec, &prepared.confine())
+            .expect("start_served_confined");
+        let mut child = started.child;
+
+        let send_and_recv = |child: &mut crate::procs::Served, payload: &str| -> String {
+            let mut frame = StdVec::new();
+            frame.extend_from_slice(&u32::try_from(payload.len()).expect("len").to_be_bytes());
+            frame.extend_from_slice(payload.as_bytes());
+            let deadline = Deadline::after(child.now(), Duration::from_secs(10));
+            child.send(&frame, deadline).expect("send");
+            let mut inbox = blaze_own::Vec::new_in(heap());
+            let Message::Whole { len } = child.recv_message(&mut inbox, 1 << 20, deadline).expect("recv") else {
+                panic!("expected whole reply message");
+            };
+            core::str::from_utf8(&inbox[PREFIX..len]).expect("utf8 reply").into()
+        };
+
+        let parent_pid = std::process::id();
+        let abi = blaze_sys::linux::landlock_abi().expect("landlock abi");
+        let expected_self = if abi >= 6 { "ok" } else { "eperm" };
+        let req = std::format!("{inside_file}\n{outside_file}\n{write_target}\n{parent_pid}");
+        let reply = send_and_recv(&mut child, &req);
+        let expected = std::format!(
+            "read_inside=ok;read_outside=eacces;write_inside=eacces;socket_inet=eperm;kill_parent=eperm;kill_self={expected_self};panic_caught=ok;thread=42"
+        );
+        assert_eq!(
+            reply,
+            expected,
+            "unexpected confined child report (landlock abi={abi}): {reply}"
+        );
+        // Second round-trip proves persistent bidirectional IPC over CHILD_FD stays healthy.
+        assert_eq!(send_and_recv(&mut child, "ping"), "pong");
+
+        let reaped = child.kill().expect("kill and reap confined child");
+        assert!(matches!(reaped.exit, crate::procs::Exit::Signaled(_) | crate::procs::Exit::Exited(_)));
+    }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn start_served_read_only_rejects_unmetered_steps_budget() {
-    use crate::{
-        args::ArgList,
-        env::Vars,
-        io::{Io, Limits, NativeWorld},
-        mem::TASK_FRAME,
-        procs::{Input, Output, ParentDeath, RunSpec, Streams},
-    };
-
-    let io = Io::native(NativeWorld {
-        root: Path::new("/"),
-        threads: 1,
-        env: Vars::given(StdVec::new()),
-        args: ArgList::given(StdVec::new()),
-        host_name: alloc::sync::Arc::from(""),
-        seed: Some(0),
-        above: 0,
-        limits: Limits::USUAL,
-    })
-    .expect("native world");
-    let spawner = io.need_host().expect("host").spawner().expect("spawner");
-    let cx = io.cx(Duration::from_secs(5), TASK_FRAME).expect("cx");
-    let exe = this_binary();
-    let spec = RunSpec {
-        program: &exe,
-        arg0: None,
-        args: &[],
-        env: &[],
-        dir: "/",
-        streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
-        own_group: false,
-        parent_death: ParentDeath::Channel,
-    };
-
+fn prepare_read_only_rejects_unmetered_steps_budget() {
     for steps in [Some(100), Some(0)] {
         let budget = Budget { cpu: Duration::from_secs(5), memory: 1 << 30, steps };
-        let res = super::start_served_read_only(&spawner, &cx, &spec, &[], budget, heap());
+        let res = super::prepare_read_only("/bin/true", &[], budget, heap());
         assert!(
             matches!(res, Err(Fault::StepsNotMetered)),
             "expected StepsNotMetered for steps={steps:?}"
         );
+    }
+}
+
+blaze_sim::kind_test! {
+    process fn start_served_read_only_rejects_unmetered_steps_budget() {
+        use crate::{
+            args::ArgList,
+            env::Vars,
+            io::{Io, Limits, NativeWorld},
+            mem::TASK_FRAME,
+            procs::{Input, Output, ParentDeath, RunSpec, Streams},
+        };
+
+        let io = Io::native(NativeWorld {
+            root: Path::new("/"),
+            threads: 1,
+            env: Vars::given(StdVec::new()),
+            args: ArgList::given(StdVec::new()),
+            host_name: alloc::sync::Arc::from(""),
+            seed: Some(0),
+            above: 0,
+            limits: Limits::USUAL,
+        })
+        .expect("native world");
+        let spawner = io.need_host().expect("host").spawner().expect("spawner");
+        let cx = io.cx(Duration::from_secs(5), TASK_FRAME).expect("cx");
+        let exe = this_binary();
+        let spec = RunSpec {
+            program: &exe,
+            arg0: None,
+            args: &[],
+            env: &[],
+            dir: "/",
+            streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+            own_group: false,
+            parent_death: ParentDeath::Channel,
+        };
+
+        for steps in [Some(100), Some(0)] {
+            let budget = Budget { cpu: Duration::from_secs(5), memory: 1 << 30, steps };
+            let res = super::start_served_read_only(&spawner, &cx, &spec, &[], budget, heap());
+            assert!(
+                matches!(res, Err(Fault::StepsNotMetered)),
+                "expected StepsNotMetered for steps={steps:?}"
+            );
+        }
     }
 }

@@ -1,12 +1,13 @@
 // Follows `src/tools/rustfmt/src/config/config_type.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::alloc::{Allocator, Global};
+use core::alloc::Allocator;
 use std::collections::HashSet;
-use std::fmt;
+use core::fmt;
 use std::path::PathBuf;
-use std::str::FromStr;
+use core::str::FromStr;
 
 use blaze_data::{Int, Map, Value};
+use blaze_own::Alloc;
 use blaze_toml::{Item, Kind};
 
 use crate::config::file_lines::FileLines;
@@ -31,8 +32,8 @@ pub(crate) trait ConfigType: Sized {
     /// another shape is refused, naming where in the item.
     fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal>;
 
-    /// The option's value as TOML, for `--print-config`.
-    fn to_toml(&self) -> Result<Value<Global>, NoTomlForm>;
+    /// The option's value as TOML in `alloc`, for `--print-config`.
+    fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm>;
 }
 
 /// Why a rustfmt.toml option's value was refused: the byte offset of the part refused, the
@@ -141,9 +142,9 @@ impl fmt::Display for NoTomlForm {
     }
 }
 
-/// `text` as a TOML string value.
-pub(crate) fn toml_text(text: &str) -> Value<Global> {
-    Value::Text(blaze_own::String::from_str_in(text, Global))
+/// `text` as a TOML string value in `alloc`.
+pub(crate) fn toml_text<'a>(text: &str, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+    Value::Text(blaze_own::String::from_str_in(text, alloc))
 }
 
 /// The strings of a TOML array, each refused by its index when it is not one.
@@ -163,11 +164,11 @@ fn toml_strings<'d, A: Allocator>(
         .collect() // alloc: the strings of one option's array, read once
 }
 
-/// `texts` as a TOML array of strings.
-fn toml_list<'s>(texts: impl Iterator<Item = &'s str>) -> Value<Global> {
-    let mut list = blaze_own::Vec::new_in(Global);
+/// `texts` as a TOML array of strings in `alloc`.
+fn toml_list<'s, 'a>(texts: impl Iterator<Item = &'s str>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+    let mut list = blaze_own::Vec::new_in(alloc);
     for text in texts {
-        list.push(toml_text(text));
+        list.push(toml_text(text, alloc));
     }
     Value::List(list)
 }
@@ -182,7 +183,7 @@ impl ConfigType for bool {
             .ok_or_else(|| OptionRefusal::expected(item, "a boolean"))
     }
 
-    fn to_toml(&self) -> Result<Value<Global>, NoTomlForm> {
+    fn to_toml<'a>(&self, _alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
         Ok(Value::Bool(*self))
     }
 }
@@ -199,7 +200,7 @@ impl ConfigType for usize {
         usize::try_from(n).map_err(|_| OptionRefusal::new(item, Refusal::NotUnsigned(n)))
     }
 
-    fn to_toml(&self) -> Result<Value<Global>, NoTomlForm> {
+    fn to_toml<'a>(&self, _alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
         Ok(Value::Int(Int::from_u64(*self as u64)))
     }
 }
@@ -216,7 +217,7 @@ impl ConfigType for isize {
         isize::try_from(n).map_err(|_| OptionRefusal::new(item, Refusal::NotSigned(n)))
     }
 
-    fn to_toml(&self) -> Result<Value<Global>, NoTomlForm> {
+    fn to_toml<'a>(&self, _alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
         Ok(Value::Int(Int::from_i64(*self as i64)))
     }
 }
@@ -232,8 +233,8 @@ impl ConfigType for String {
             .ok_or_else(|| OptionRefusal::expected(item, "a string"))
     }
 
-    fn to_toml(&self) -> Result<Value<Global>, NoTomlForm> {
-        Ok(toml_text(self))
+    fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
+        Ok(toml_text(self, alloc))
     }
 }
 
@@ -246,7 +247,7 @@ impl ConfigType for FileLines {
         Err(OptionRefusal::new(item, Refusal::CliOnly))
     }
 
-    fn to_toml(&self) -> Result<Value<Global>, NoTomlForm> {
+    fn to_toml<'a>(&self, _alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
         Err(NoTomlForm::CliOnly)
     }
 }
@@ -267,9 +268,9 @@ impl ConfigType for MacroSelectors {
         Ok(MacroSelectors(selectors))
     }
 
-    fn to_toml(&self) -> Result<Value<Global>, NoTomlForm> {
+    fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
         let names: Vec<String> = self.0.iter().map(ToString::to_string).collect(); // alloc: the selectors as text, written once
-        Ok(toml_list(names.iter().map(String::as_str)))
+        Ok(toml_list(names.iter().map(String::as_str), alloc))
     }
 }
 
@@ -311,7 +312,7 @@ impl ConfigType for WidthHeuristics {
         })
     }
 
-    fn to_toml(&self) -> Result<Value<Global>, NoTomlForm> {
+    fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
         let widths = [
             self.fn_call_width,
             self.attr_fn_like_width,
@@ -322,11 +323,11 @@ impl ConfigType for WidthHeuristics {
             self.single_line_if_else_max_width,
             self.single_line_let_else_max_width,
         ];
-        let mut map = Map::new_in(Global);
+        let mut map = Map::new_in(alloc);
         for (name, width) in WIDTH_HEURISTICS.iter().zip(widths) {
             map.insert(
-                blaze_own::String::from_str_in(name, Global),
-                width.to_toml()?,
+                blaze_own::String::from_str_in(name, alloc),
+                width.to_toml(alloc)?,
             );
         }
         Ok(Value::Map(map))
@@ -358,7 +359,7 @@ impl ConfigType for IgnoreList {
         Ok(IgnoreList::from_paths(paths))
     }
 
-    fn to_toml(&self) -> Result<Value<Global>, NoTomlForm> {
+    fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
         let paths: Vec<&str> = self
             .into_iter()
             .map(|path| {
@@ -366,7 +367,7 @@ impl ConfigType for IgnoreList {
                     .ok_or_else(|| NoTomlForm::NotUtf8(path.to_owned()))
             })
             .collect::<Result<_, _>>()?; // alloc: the paths as text, written once
-        Ok(toml_list(paths.into_iter()))
+        Ok(toml_list(paths.into_iter(), alloc))
     }
 }
 
@@ -412,7 +413,7 @@ macro_rules! create_config {
             /// The options of the rustfmt.toml `file`, whose text `text` is and whose root table
             /// `root` is, each read by its type's `ConfigType::from_toml`. Every key is an option:
             /// `refused_options` refuses the file otherwise, before this runs.
-            fn read_toml<A: ::std::alloc::Allocator>(
+            fn read_toml<A: ::core::alloc::Allocator>(
                 root: ::blaze_toml::Item<'_, '_, A>,
                 text: &str,
                 file: &Path,
@@ -447,18 +448,22 @@ macro_rules! create_config {
                 Ok(parsed)
             }
 
-            /// The options that are set, as one TOML table in the order they are declared.
-            fn toml_map(&self) -> Result<::blaze_data::Map<::std::alloc::Global>, ToTomlError> {
-                let mut map = ::blaze_data::Map::new_in(::std::alloc::Global);
+            /// The options that are set, as one TOML table in `alloc`, in the order they are
+            /// declared.
+            fn toml_map<'a>(
+                &self,
+                alloc: ::blaze_own::Alloc<'a>,
+            ) -> Result<::blaze_data::Map<::blaze_own::Alloc<'a>>, ToTomlError<'a>> {
+                let mut map = ::blaze_data::Map::new_in(alloc);
                 $(
                     if let Some(value) = &self.$i {
-                        let value = $crate::config::config_type::ConfigType::to_toml(value)
+                        let value = $crate::config::config_type::ConfigType::to_toml(value, alloc)
                             .map_err(|why| ToTomlError::NoTomlForm {
                                 option: stringify!($i),
                                 why,
                             })?;
                         map.insert(
-                            ::blaze_own::String::from_str_in(stringify!($i), ::std::alloc::Global),
+                            ::blaze_own::String::from_str_in(stringify!($i), alloc),
                             value,
                         );
                     }
@@ -748,7 +753,7 @@ macro_rules! create_config {
             #[allow(unreachable_pub)]
             pub fn print_docs(out: &mut impl Write, include_unstable: bool) {
                 let style_edition = StyleEdition::Edition2015;
-                use std::cmp;
+                use core::cmp;
                 let max = 0;
                 $( let max = cmp::max(max, stringify!($i).len()+1); )+
                 let space_str = " ".repeat(max);
@@ -1041,7 +1046,7 @@ pub(crate) fn is_stable_option_and_value<T>(
     option_value: &T,
 ) -> bool
 where
-    T: PartialEq + std::fmt::Debug + ConfigType,
+    T: PartialEq + core::fmt::Debug + ConfigType,
 {
     let nightly = crate::is_nightly_channel!();
     let variant_stable = option_value.stable_variant();

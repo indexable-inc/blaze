@@ -81,7 +81,6 @@ pub fn symbol(link_name: Option<&str>) -> Result<&str, Refused> {
 #[cfg(test)]
 mod tests {
     use blaze_lower::{Cfg, CfgAnswer};
-    use blaze_own::Alloc;
     use blaze_surface::Edition;
 
     use super::super::foreign_locals::{ForeignKind, Refused as LocalRefused, declared};
@@ -129,7 +128,7 @@ mod tests {
     #[test]
     fn body_block_cfg_attr() {
         let block = "unsafe extern \"llvm-intrinsic\" {\n    #[cfg_attr(\n        any(target_arch = \"aarch64\", target_arch = \"arm64ec\"),\n        link_name = \"llvm.aarch64.neon.tbl1.v16i8\"\n    )]\n    fn _vqtbl1q(a: int8x16_t, b: uint8x16_t) -> int8x16_t;\n}";
-        let (abi, decls) = declared(block, Edition::E2024, &mut CrateCfg::atoms_only(AARCH64), Alloc::global()).expect("the block reads");
+        let (abi, decls) = declared(block, Edition::E2024, &mut CrateCfg::atoms_only(AARCH64), blaze_own::testing::heap().alloc()).expect("the block reads");
         assert_eq!(abi, "\"llvm-intrinsic\"");
         assert_eq!(decls.len(), 1);
         let d = decls[0];
@@ -151,7 +150,7 @@ mod tests {
     #[test]
     fn body_block_cfg_removes() {
         let block = "unsafe extern \"C\" {\n    #[cfg(target_arch = \"arm\")]\n    fn on_arm(x: i32) -> i32;\n    #[cfg(any(target_arch = \"aarch64\", target_arch = \"arm64ec\"))]\n    fn on_aarch64(x: i32) -> i32;\n    #[cfg_attr(target_arch = \"aarch64\", cfg(target_os = \"none\"))]\n    fn on_bare_aarch64(x: i32) -> i32;\n}";
-        let (abi, decls) = declared(block, Edition::E2024, &mut CrateCfg::atoms_only(AARCH64), Alloc::global()).expect("the block reads");
+        let (abi, decls) = declared(block, Edition::E2024, &mut CrateCfg::atoms_only(AARCH64), blaze_own::testing::heap().alloc()).expect("the block reads");
         assert_eq!(abi, "\"C\"");
         assert_eq!(decls.len(), 1, "one declaration stays");
         assert_eq!(decls[0].name, "on_aarch64");
@@ -163,7 +162,7 @@ mod tests {
     #[test]
     fn body_block_cfg_unknown_atom() {
         let block = "extern \"C\" {\n    #[cfg(target_arch = \"aarch64\")]\n    fn f();\n}";
-        let got = declared(block, Edition::E2024, &mut Unknown, Alloc::global());
+        let got = declared(block, Edition::E2024, &mut Unknown, blaze_own::testing::heap().alloc());
         assert_eq!(got.err(), Some(LocalRefused::CfgAtom));
     }
 }

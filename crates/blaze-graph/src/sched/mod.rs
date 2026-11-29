@@ -52,7 +52,8 @@ pub mod stack;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::VecDeque, fmt};
+use core::fmt;
+use std::collections::VecDeque;
 
 use blaze_core::wheel::Wheel;
 
@@ -303,7 +304,7 @@ impl fmt::Display for Stopped {
             StopReason::Stuck { .. } => write!(f, "stuck: job {} fails: ", self.job.0)?,
             _ => write!(f, "pool stopped: job {} can never wake, so it fails: ", self.job.0)?,
         }
-        say_waits(f, std::slice::from_ref(&(self.job, self.wait)))?;
+        say_waits(f, core::slice::from_ref(&(self.job, self.wait)))?;
         match self.reason {
             StopReason::Dropper { dropper, panicking } => {
                 write!(f, "; its waits lead to job {}, the thread dropping its pool", dropper.0)?;
@@ -389,10 +390,7 @@ fn say_waits(f: &mut fmt::Formatter<'_>, waits: &[(JobId, StallWait)]) -> fmt::R
         match wait {
             StallWait::Job(other) => write!(f, "job {}", other.0)?,
             StallWait::Key { key, claimer } => {
-                f.write_str("key ")?;
-                for byte in key.0 {
-                    write!(f, "{byte:02x}")?;
-                }
+                write!(f, "key {}", blaze_hex::Hex(&key.0))?;
                 match claimer {
                     Some(claimer) => write!(f, ", claimed by job {}", claimer.0)?,
                     None => f.write_str(", claimed by no job (an event a thread fires)")?,
@@ -426,7 +424,7 @@ impl fmt::Display for Cycle {
     }
 }
 
-impl std::error::Error for Cycle {}
+impl core::error::Error for Cycle {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -830,7 +828,7 @@ impl Place {
 
     fn advance_clock(&mut self, now: u64) {
         self.now = self.now.max(now);
-        let mut fired = std::mem::take(&mut self.scratch);
+        let mut fired = core::mem::take(&mut self.scratch);
         fired.clear();
         self.timers.advance(self.now, |_, job| fired.push(job));
         for &job in &fired {
@@ -874,7 +872,7 @@ impl Place {
             self.ready(waiter);
             if at == 0 {
                 self.jobs[waiter as usize].core = core;
-                let before = std::mem::replace(&mut self.slot[c], waiter);
+                let before = core::mem::replace(&mut self.slot[c], waiter);
                 if before != NONE {
                     self.enqueue(core, before);
                 }
@@ -1067,13 +1065,13 @@ impl Place {
     #[blaze::nonblocking]
     fn take_own(&mut self, core: u32) -> Option<u32> {
         let c = core as usize;
-        let reserved = std::mem::replace(&mut self.reserved[c], NONE);
+        let reserved = core::mem::replace(&mut self.reserved[c], NONE);
         if reserved != NONE {
             return Some(reserved);
         }
         if self.slot[c] != NONE && self.lifo_runs[c] < LIFO_RUNS {
             self.lifo_runs[c] += 1;
-            let job = std::mem::replace(&mut self.slot[c], NONE);
+            let job = core::mem::replace(&mut self.slot[c], NONE);
             self.refresh(core);
             return Some(job);
         }
@@ -1082,7 +1080,7 @@ impl Place {
             .pop_front()
             .or_else(|| self.urgent[c].pop_back())
             .or_else(|| self.queue[c].pop_back())
-            .or_else(|| (self.slot[c] != NONE).then(|| std::mem::replace(&mut self.slot[c], NONE)))
+            .or_else(|| (self.slot[c] != NONE).then(|| core::mem::replace(&mut self.slot[c], NONE)))
             .or_else(|| self.later[c].pop_front());
         self.refresh(core);
         job
@@ -1136,7 +1134,7 @@ impl Place {
         } else if let Some(job) = self.inbox[v].pop_front() {
             job
         } else {
-            let job = std::mem::replace(&mut self.slot[v], NONE);
+            let job = core::mem::replace(&mut self.slot[v], NONE);
             assert!(job != NONE, "a stealable core has a job");
             job
         };
@@ -1152,7 +1150,7 @@ impl Place {
             .pop_front()
             .or_else(|| self.queue[c].pop_front())
             .or_else(|| self.inbox[c].pop_front())
-            .or_else(|| (self.slot[c] != NONE).then(|| std::mem::replace(&mut self.slot[c], NONE)))
+            .or_else(|| (self.slot[c] != NONE).then(|| core::mem::replace(&mut self.slot[c], NONE)))
             .or_else(|| self.later[c].pop_front())
             .expect("a stealable core has a job");
         self.refresh(core);
@@ -1422,7 +1420,7 @@ impl World {
         let mut jobs = Vec::new(); // alloc: a join of two schedulers, rare
         let mut counters = Vec::new(); // alloc: as above
         self.graph.absorb(
-            std::mem::replace(&mut other.graph, Graph::new(0)),
+            core::mem::replace(&mut other.graph, Graph::new(0)),
             &mut jobs,
             &mut counters,
         );
@@ -1440,7 +1438,7 @@ impl World {
         self.stalled.append(&mut other.stalled);
         self.stopped.append(&mut other.stopped);
         if self.stall.is_empty() {
-            self.stall = std::mem::take(&mut other.stall);
+            self.stall = core::mem::take(&mut other.stall);
         }
         self.own_now = self.own_now.max(other.own_now);
         if let Some(mut timers) = other.own_timers.take() {
@@ -1490,7 +1488,7 @@ impl World {
         if !self.stuck(quiet) {
             return 0;
         }
-        let mut woken = std::mem::take(&mut self.woken);
+        let mut woken = core::mem::take(&mut self.woken);
         woken.clear();
         self.graph.wake_all(&mut woken);
         // alloc: a stall, once
@@ -1507,7 +1505,7 @@ impl World {
         if self.has_drivers() {
             return false;
         }
-        let mut waits = std::mem::take(&mut self.stall);
+        let mut waits = core::mem::take(&mut self.stall);
         let stuck = self.graph.stuck(&mut waits, quiet);
         self.stall = waits;
         stuck
@@ -1569,7 +1567,7 @@ impl World {
         };
         let mut unwaited = Vec::new(); // alloc: a pool's stop, once per round of it
         self.graph.unwait_member(member, dropper, &mut unwaited);
-        let mut woken = std::mem::take(&mut self.woken);
+        let mut woken = core::mem::take(&mut self.woken);
         woken.clear();
         for (job, wait, cycle) in unwaited {
             woken.push(job.0);
@@ -1589,7 +1587,7 @@ impl World {
         let Some(wait) = self.graph.unwait_one(job) else { return false };
         let reason = StopReason::Stuck { still_ns };
         self.stopped.push(Stopped { job, wait, reason, cycle: None });
-        let mut woken = std::mem::take(&mut self.woken);
+        let mut woken = core::mem::take(&mut self.woken);
         woken.clear();
         woken.push(job.0);
         self.woken = woken;
@@ -1861,7 +1859,7 @@ impl World {
 
     /// Lets go of a [`World::hold`]; the counter's waiters wake if it was the last count.
     pub(crate) fn release(&mut self, counter: CounterId) {
-        let mut woken = std::mem::take(&mut self.woken);
+        let mut woken = core::mem::take(&mut self.woken);
         woken.clear();
         self.graph.release(counter, &mut woken);
         self.woken = woken;
@@ -1990,7 +1988,7 @@ impl World {
         let Some(timers) = &mut self.own_timers else {
             return;
         };
-        let mut woken = std::mem::take(&mut self.woken);
+        let mut woken = core::mem::take(&mut self.woken);
         woken.clear();
         timers.advance(self.own_now, |_, job| woken.push(job));
         self.woken = woken;
@@ -2006,8 +2004,8 @@ impl World {
     /// The woken jobs in `self.woken` of `member` into `self.here` (local ids), the others
     /// handed to their members.
     fn split(&mut self, member: Option<u32>) {
-        let mut woken = std::mem::take(&mut self.woken);
-        let mut here = std::mem::take(&mut self.here);
+        let mut woken = core::mem::take(&mut self.woken);
+        let mut here = core::mem::take(&mut self.here);
         here.clear();
         for &job in &woken {
             let home = self.graph.home(JobId(job));
@@ -2043,7 +2041,7 @@ impl World {
     pub(crate) fn done(&mut self, member: u32, job: JobId) {
         let (home, local) = self.assert_running(job, "done");
         assert_eq!(home, member, "job {} done on a member not its own", job.0);
-        let mut woken = std::mem::take(&mut self.woken);
+        let mut woken = core::mem::take(&mut self.woken);
         woken.clear();
         self.graph.end(job, &mut woken);
         self.woken = woken;
@@ -2058,7 +2056,7 @@ impl World {
             return;
         }
         self.split(Some(member));
-        let here = std::mem::take(&mut self.here);
+        let here = core::mem::take(&mut self.here);
         self.place_mut(member).done(local, &here);
         self.here = here;
         self.touch(member);
@@ -2069,7 +2067,7 @@ impl World {
     /// the first in its slot; every other, and each of a flight of a driver's, on the core it
     /// last ran on.
     pub(crate) fn key_done(&mut self, key: Key) {
-        let mut woken = std::mem::take(&mut self.woken);
+        let mut woken = core::mem::take(&mut self.woken);
         woken.clear();
         let claimer = self.graph.key_done(key, &mut woken);
         self.woken = woken;
@@ -2084,7 +2082,7 @@ impl World {
                     claimer.0
                 );
                 self.split(Some(member));
-                let here = std::mem::take(&mut self.here);
+                let here = core::mem::take(&mut self.here);
                 let place = self.place_mut(member);
                 let core = place.jobs[local as usize].core;
                 place.woken_on(core, &here);

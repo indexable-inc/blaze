@@ -5,7 +5,7 @@
 //! when it has one). blaze always captures them unbounded, so every port is the allocator case.
 
 use super::*;
-use std::vec::Vec;
+use alloc::vec::Vec;
 
 fn sizing(s: &[u8]) -> TextSizing<'_> {
     match p(s) {
@@ -388,8 +388,8 @@ fn osc_5522_password_2() {
 /// The examples: input, payload, and the options set.
 fn example(input: &[u8], payload: Option<&[u8]>, want: Opts<'_>) {
     let c = clip(input);
-    assert_eq!(c.payload, payload, "{}", std::string::String::from_utf8_lossy(input));
-    assert_eq!(opts(&c), want, "{}", std::string::String::from_utf8_lossy(input));
+    assert_eq!(c.payload, payload, "{}", alloc::string::String::from_utf8_lossy(input));
+    assert_eq!(opts(&c), want, "{}", alloc::string::String::from_utf8_lossy(input));
 }
 
 const MIME: &[u8] = b"dGV4dC9wbGFpbg==";

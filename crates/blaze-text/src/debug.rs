@@ -32,6 +32,12 @@
 //! A `#[repr(packed)]` struct implements [`DebugForm`]: its fields are not aligned, and the
 //! walk reads a field in place.
 //!
+//! Layout. Structs, tuples, lists, sets and maps are written by the builders below
+//! ([`DebugStruct`], [`DebugTuple`], [`DebugList`], [`DebugMap`]), the walk's and every own
+//! form's alike, so one place holds `core::fmt::builders`' layout. A sink that is
+//! [`Put::pretty`] gets `{:#?}`'s: each field on its own line through `Indent`, as `core`'s
+//! `PadAdapter`, and an address with every hex digit, as `{:#p}`.
+//!
 //! Strings and characters are escaped exactly as `{:?}` escapes them, non-ASCII included
 //! (`char::escape_debug`: non-printable and grapheme-extending characters as `\u{..}`).
 //!
@@ -200,17 +206,16 @@ unsafe fn walk(form: Form, at: *const u8, variant: u128, out: &mut dyn Put, plan
             }
             Form::Array { element, stride, len } => elements(at, len, stride, element, out, plant),
             Form::To(write) => field(at.cast::<*const u8>().read(), write, out, plant),
-            Form::Address => {
-                out.put_str("0x");
-                out.hex(at.cast::<usize>().read());
-            }
+            Form::Address => address(at.cast::<usize>().read(), out),
+            // `()`: `core` writes it as the text `()`, not as a tuple of nothing.
+            Form::Tuple([]) => out.put_str("()"),
             Form::Tuple(fields) => {
-                out.put_byte(b'(');
-                list(at, fields, out, plant);
-                if fields.len() == 1 {
-                    out.put_byte(b',');
+                let mut tuple = DebugTuple::new(out, "");
+                for f in fields {
+                    // The field's offset in a live tuple, per the caller.
+                    tuple.field_with(|o| field(at.add(f.offset), f.write, o, plant));
                 }
-                out.put_byte(b')');
+                tuple.finish();
             }
             Form::Struct(parts) => self::parts(at, parts, out, plant),
             Form::Enum { type_name, variants } => match usize::try_from(variant).ok().and_then(|i| variants.get(i)) {
@@ -237,59 +242,51 @@ unsafe fn elements(
     out: &mut dyn Put,
     plant: TextPlant,
 ) {
-    out.put_byte(b'[');
+    let mut list = DebugList::new(out, b'[', b']');
     for i in 0..len {
-        if i > 0 {
-            out.put_str(", ");
-        }
         // SAFETY: element `i` of `len`, per the caller.
-        unsafe { field(at.add(i * stride), write, out, plant) };
+        list.entry_with(|o| unsafe { field(at.add(i * stride), write, o, plant) });
     }
-    out.put_byte(b']');
+    list.finish();
 }
 
-/// `Name`, `Name(a, b)` or `Name { x: a, y: b }`.
+/// `Name`, `Name(a, b)` or `Name { x: a, y: b }` (or their pretty forms).
 ///
 /// # Safety
 ///
 /// `at` points at a live value with these parts.
 unsafe fn parts(at: *const u8, parts: Parts, out: &mut dyn Put, plant: TextPlant) {
-    out.put_str(parts.name);
     if parts.fields.is_empty() {
+        out.put_str(parts.name);
         return;
     }
     match parts.named {
         true => {
-            out.put_str(" { ");
-            // SAFETY: per the caller.
-            unsafe { list(at, parts.fields, out, plant) };
-            out.put_str(" }");
+            let mut form = DebugStruct::new(out, parts.name);
+            for f in parts.fields {
+                // SAFETY: the field's offset in a live value, per the caller.
+                form.field_with(field_name(f.name, plant), |o| unsafe { field(at.add(f.offset), f.write, o, plant) });
+            }
+            form.finish();
         }
         false => {
-            out.put_byte(b'(');
-            // SAFETY: per the caller.
-            unsafe { list(at, parts.fields, out, plant) };
-            out.put_byte(b')');
+            let mut form = DebugTuple::new(out, parts.name);
+            for f in parts.fields {
+                // SAFETY: the field's offset in a live value, per the caller.
+                form.field_with(|o| unsafe { field(at.add(f.offset), f.write, o, plant) });
+            }
+            form.finish();
         }
     }
 }
 
-/// The fields, `, `-separated, each named when it has a name that is not its index.
-///
-/// # Safety
-///
-/// `at` points at a live value with these fields.
-unsafe fn list(at: *const u8, fields: &[Field], out: &mut dyn Put, plant: TextPlant) {
-    for (i, f) in fields.iter().enumerate() {
-        if i > 0 {
-            out.put_str(", ");
-        }
-        if !is_index(f.name) {
-            out.put_str(field_name(f.name, plant));
-            out.put_str(": ");
-        }
-        // SAFETY: the field's offset in a live value, per the caller.
-        unsafe { field(at.add(f.offset), f.write, out, plant) };
+/// An address as `{:?}` writes a pointer: `0x` and its hex; in `{:#?}`, every hex digit of a
+/// `usize` (`{:#p}`'s zero padding, which the alternate flag turns on).
+fn address(addr: usize, out: &mut dyn Put) {
+    out.put_str("0x");
+    match out.pretty() {
+        true => _ = out.hex_full(addr),
+        false => _ = out.hex(addr),
     }
 }
 
@@ -311,10 +308,6 @@ unsafe fn field(at: *const u8, write: DynMetadata<dyn Reflect>, out: &mut dyn Pu
     // SAFETY: per the caller; `write` is that type's vtable for `Reflect`.
     let value: &dyn Reflect = unsafe { &*ptr::from_raw_parts::<dyn Reflect>(at.cast::<()>(), write) };
     value.reflect(out, plant);
-}
-
-fn is_index(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A `char` as `{:?}` writes it: `'a'`, `'\''`, `'"'`, `'\n'`, `'\u{1b}'`, `'\u{301}'`.
@@ -619,42 +612,383 @@ fn short_name(name: &'static str) -> &'static str {
     }
 }
 
+// The builders: `core::fmt::builders`' layouts, plain and pretty, byte for byte. Plain is
+// `Name { a: 1, b: 2 }`, `Name(1, 2)`, `[1, 2]`, `{1, 2}`, `{k: v}`; pretty (the sink's
+// [`Put::pretty`], `{:#?}`) puts each field on its own line, four spaces deeper, each ended by
+// `,`. A field is written through [`Indent`], which indents every line it starts, so a nested
+// form indents again, as `core`'s `PadAdapter` does.
+
+/// A sink indenting each line by four spaces, written lazily before a line's first byte (so a
+/// field's text that ends in a line feed leaves the next line unindented until it is written).
+/// It is pretty, as everything inside a pretty form is.
+struct Indent<'a> {
+    inner: &'a mut dyn Put,
+    on_newline: bool,
+}
+
+impl<'a> Indent<'a> {
+    #[inline]
+    fn new(inner: &'a mut dyn Put) -> Indent<'a> {
+        Indent { inner, on_newline: true }
+    }
+}
+
+impl Put for Indent<'_> {
+    fn put_str(&mut self, text: &str) {
+        for line in text.split_inclusive('\n') {
+            if self.on_newline {
+                self.inner.put_str("    ");
+            }
+            self.on_newline = line.ends_with('\n');
+            self.inner.put_str(line);
+        }
+    }
+
+    fn put_byte(&mut self, byte: u8) {
+        if self.on_newline {
+            self.inner.put_str("    ");
+        }
+        self.on_newline = byte == b'\n';
+        self.inner.put_byte(byte);
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        self.inner.reserve(additional);
+    }
+
+    #[inline]
+    fn pretty(&self) -> bool {
+        true
+    }
+}
+
+/// The sink of [`Writes::debug_pretty`] and a `{:#?}` bridge: what it wraps, made pretty.
+pub(crate) struct Pretty<'a> {
+    pub(crate) inner: &'a mut dyn Put,
+}
+
+impl Put for Pretty<'_> {
+    #[inline]
+    fn put_str(&mut self, text: &str) {
+        self.inner.put_str(text);
+    }
+
+    #[inline]
+    fn put_byte(&mut self, byte: u8) {
+        self.inner.put_byte(byte);
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        self.inner.reserve(additional);
+    }
+
+    #[inline]
+    fn pretty(&self) -> bool {
+        true
+    }
+}
+
+/// `Name { a: 1, b: 2 }`, from [`Writes::debug_struct`]:
+/// `out.debug_struct("Pair", |s| s.field("a", &self.a).field("b", &self.b))`. With no field
+/// it is `Name`; [`DebugStruct::non_exhaustive`] ends it `, .. }` (` { .. }` with none).
+pub struct DebugStruct<'o> {
+    out: &'o mut dyn Put,
+    pretty: bool,
+    fields: bool,
+    exhaustive: bool,
+}
+
+impl<'o> DebugStruct<'o> {
+    pub(crate) fn new(out: &'o mut dyn Put, name: &str) -> DebugStruct<'o> {
+        out.put_str(name);
+        DebugStruct { pretty: out.pretty(), out, fields: false, exhaustive: true }
+    }
+
+    /// A field, written in its debug form.
+    #[inline]
+    pub fn field<T: ?Sized>(&mut self, name: &str, value: &T) -> &mut Self {
+        self.field_with(name, |o| debug(value, o))
+    }
+
+    /// A field written by `write` (a [`crate::Show`], a writer chain).
+    pub fn field_with(&mut self, name: &str, write: impl FnOnce(&mut dyn Put)) -> &mut Self {
+        match self.pretty {
+            true => {
+                if !self.fields {
+                    self.out.put_str(" {\n");
+                }
+                let mut pad = Indent::new(&mut *self.out);
+                pad.put_str(name);
+                pad.put_str(": ");
+                write(&mut pad);
+                pad.put_str(",\n");
+            }
+            false => {
+                self.out.put_str(if self.fields { ", " } else { " { " });
+                self.out.put_str(name);
+                self.out.put_str(": ");
+                write(&mut *self.out);
+            }
+        }
+        self.fields = true;
+        self
+    }
+
+    /// Ends it with `..`: there are fields not shown (`finish_non_exhaustive`).
+    #[inline]
+    pub fn non_exhaustive(&mut self) -> &mut Self {
+        self.exhaustive = false;
+        self
+    }
+
+    pub(crate) fn finish(&mut self) {
+        match (self.exhaustive, self.fields, self.pretty) {
+            (true, false, _) => {}
+            (true, true, true) => self.out.put_byte(b'}'),
+            (true, true, false) => self.out.put_str(" }"),
+            (false, false, _) => self.out.put_str(" { .. }"),
+            (false, true, true) => {
+                Indent::new(&mut *self.out).put_str("..\n");
+                self.out.put_byte(b'}');
+            }
+            (false, true, false) => self.out.put_str(", .. }"),
+        }
+    }
+}
+
+/// `Name(1, 2)`, from [`Writes::debug_tuple`]: `out.debug_tuple("Id", |t| t.field(&self.0))`.
+/// With no field it is `Name`; a tuple's own form is the name `""`, so one field is `(1,)`.
+/// [`DebugTuple::non_exhaustive`] ends it `, ..)` (`(..)` with none).
+pub struct DebugTuple<'o> {
+    out: &'o mut dyn Put,
+    pretty: bool,
+    fields: usize,
+    empty_name: bool,
+    exhaustive: bool,
+}
+
+impl<'o> DebugTuple<'o> {
+    pub(crate) fn new(out: &'o mut dyn Put, name: &str) -> DebugTuple<'o> {
+        out.put_str(name);
+        DebugTuple { pretty: out.pretty(), out, fields: 0, empty_name: name.is_empty(), exhaustive: true }
+    }
+
+    /// A field, written in its debug form.
+    #[inline]
+    pub fn field<T: ?Sized>(&mut self, value: &T) -> &mut Self {
+        self.field_with(|o| debug(value, o))
+    }
+
+    /// A field written by `write`.
+    pub fn field_with(&mut self, write: impl FnOnce(&mut dyn Put)) -> &mut Self {
+        match self.pretty {
+            true => {
+                if self.fields == 0 {
+                    self.out.put_str("(\n");
+                }
+                let mut pad = Indent::new(&mut *self.out);
+                write(&mut pad);
+                pad.put_str(",\n");
+            }
+            false => {
+                self.out.put_str(if self.fields == 0 { "(" } else { ", " });
+                write(&mut *self.out);
+            }
+        }
+        self.fields += 1;
+        self
+    }
+
+    /// Ends it with `..`: there are fields not shown.
+    #[inline]
+    pub fn non_exhaustive(&mut self) -> &mut Self {
+        self.exhaustive = false;
+        self
+    }
+
+    pub(crate) fn finish(&mut self) {
+        match (self.exhaustive, self.fields, self.pretty) {
+            (true, 0, _) => {}
+            (true, n, pretty) => {
+                if n == 1 && self.empty_name && !pretty {
+                    self.out.put_byte(b',');
+                }
+                self.out.put_byte(b')');
+            }
+            (false, 0, _) => self.out.put_str("(..)"),
+            (false, _, true) => {
+                Indent::new(&mut *self.out).put_str("..\n");
+                self.out.put_byte(b')');
+            }
+            (false, _, false) => self.out.put_str(", ..)"),
+        }
+    }
+}
+
+/// `[1, 2]` from [`Writes::debug_list`] or `{1, 2}` from [`Writes::debug_set`]:
+/// `out.debug_list(|l| l.entries(self.iter()))`. [`DebugList::non_exhaustive`] ends it `, ..]`
+/// (`..]` with none).
+pub struct DebugList<'o> {
+    out: &'o mut dyn Put,
+    pretty: bool,
+    fields: bool,
+    exhaustive: bool,
+    close: u8,
+}
+
+impl<'o> DebugList<'o> {
+    /// `open` and `close` are `[` and `]`, or `{` and `}`.
+    pub(crate) fn new(out: &'o mut dyn Put, open: u8, close: u8) -> DebugList<'o> {
+        out.put_byte(open);
+        DebugList { pretty: out.pretty(), out, fields: false, exhaustive: true, close }
+    }
+
+    /// An entry, written in its debug form.
+    #[inline]
+    pub fn entry<T: ?Sized>(&mut self, value: &T) -> &mut Self {
+        self.entry_with(|o| debug(value, o))
+    }
+
+    /// Every item, each an entry.
+    pub fn entries<'a, T: ?Sized + 'a>(&mut self, items: impl IntoIterator<Item = &'a T>) -> &mut Self {
+        for item in items {
+            self.entry(item);
+        }
+        self
+    }
+
+    /// An entry written by `write`.
+    pub fn entry_with(&mut self, write: impl FnOnce(&mut dyn Put)) -> &mut Self {
+        match self.pretty {
+            true => {
+                if !self.fields {
+                    self.out.put_byte(b'\n');
+                }
+                let mut pad = Indent::new(&mut *self.out);
+                write(&mut pad);
+                pad.put_str(",\n");
+            }
+            false => {
+                if self.fields {
+                    self.out.put_str(", ");
+                }
+                write(&mut *self.out);
+            }
+        }
+        self.fields = true;
+        self
+    }
+
+    /// Ends it with `..`: there are entries not shown.
+    #[inline]
+    pub fn non_exhaustive(&mut self) -> &mut Self {
+        self.exhaustive = false;
+        self
+    }
+
+    pub(crate) fn finish(&mut self) {
+        etc(&mut *self.out, self.exhaustive, self.fields, self.pretty);
+        self.out.put_byte(self.close);
+    }
+}
+
+/// A list's, a set's or a map's `..` before its close, when it is not exhaustive.
+fn etc(out: &mut dyn Put, exhaustive: bool, fields: bool, pretty: bool) {
+    match (exhaustive, fields, pretty) {
+        (true, _, _) => {}
+        (false, false, _) => out.put_str(".."),
+        (false, true, true) => Indent::new(out).put_str("..\n"),
+        (false, true, false) => out.put_str(", .."),
+    }
+}
+
+/// `{k: v, k: v}`, from [`Writes::debug_map`]: `out.debug_map(|m| m.entries(self.iter()))`.
+/// [`DebugMap::non_exhaustive`] ends it `, ..}` (`..}` with none).
+pub struct DebugMap<'o> {
+    out: &'o mut dyn Put,
+    pretty: bool,
+    fields: bool,
+    exhaustive: bool,
+}
+
+impl<'o> DebugMap<'o> {
+    pub(crate) fn new(out: &'o mut dyn Put) -> DebugMap<'o> {
+        out.put_byte(b'{');
+        DebugMap { pretty: out.pretty(), out, fields: false, exhaustive: true }
+    }
+
+    /// An entry, its key and value in their debug forms.
+    #[inline]
+    pub fn entry<K: ?Sized, V: ?Sized>(&mut self, key: &K, value: &V) -> &mut Self {
+        self.entry_with(|o| debug(key, o), |o| debug(value, o))
+    }
+
+    /// Every pair, each an entry.
+    pub fn entries<'a, K: ?Sized + 'a, V: ?Sized + 'a>(&mut self, pairs: impl IntoIterator<Item = (&'a K, &'a V)>) -> &mut Self {
+        for (k, v) in pairs {
+            self.entry(k, v);
+        }
+        self
+    }
+
+    /// An entry whose key and value `key` and `value` write. Pretty, both go through one
+    /// indenting sink, as `core`'s key and value share one `PadAdapter` state: a key ending in a
+    /// line feed leaves its value's first line indented.
+    pub fn entry_with(&mut self, key: impl FnOnce(&mut dyn Put), value: impl FnOnce(&mut dyn Put)) -> &mut Self {
+        match self.pretty {
+            true => {
+                if !self.fields {
+                    self.out.put_byte(b'\n');
+                }
+                let mut pad = Indent::new(&mut *self.out);
+                key(&mut pad);
+                pad.put_str(": ");
+                value(&mut pad);
+                pad.put_str(",\n");
+            }
+            false => {
+                if self.fields {
+                    self.out.put_str(", ");
+                }
+                key(&mut *self.out);
+                self.out.put_str(": ");
+                value(&mut *self.out);
+            }
+        }
+        self.fields = true;
+        self
+    }
+
+    /// Ends it with `..`: there are entries not shown.
+    #[inline]
+    pub fn non_exhaustive(&mut self) -> &mut Self {
+        self.exhaustive = false;
+        self
+    }
+
+    pub(crate) fn finish(&mut self) {
+        etc(&mut *self.out, self.exhaustive, self.fields, self.pretty);
+        self.out.put_byte(b'}');
+    }
+}
+
 // Own forms: types whose fields are not what a reader should see.
 
 /// `[a, b]`.
 fn seq<'a, T: 'a>(items: impl Iterator<Item = &'a T>, out: &mut dyn Put) {
-    out.put_byte(b'[');
-    for (i, item) in items.enumerate() {
-        if i > 0 {
-            out.put_str(", ");
-        }
-        out.debug(item);
-    }
-    out.put_byte(b']');
+    DebugList::new(out, b'[', b']').entries(items).finish();
 }
 
 /// `{a, b}`.
 fn set<'a, T: 'a>(items: impl Iterator<Item = &'a T>, out: &mut dyn Put) {
-    out.put_byte(b'{');
-    for (i, item) in items.enumerate() {
-        if i > 0 {
-            out.put_str(", ");
-        }
-        out.debug(item);
-    }
-    out.put_byte(b'}');
+    DebugList::new(out, b'{', b'}').entries(items).finish();
 }
 
 /// `{k: v, k: v}`.
 fn map<'a, K: 'a, V: 'a>(entries: impl Iterator<Item = (&'a K, &'a V)>, out: &mut dyn Put) {
-    out.put_byte(b'{');
-    for (i, (k, v)) in entries.enumerate() {
-        if i > 0 {
-            out.put_str(", ");
-        }
-        out.debug(k).str(": ").debug(v);
-    }
-    out.put_byte(b'}');
+    DebugMap::new(out).entries(entries).finish();
 }
 
 impl<A: Allocator> DebugForm for String<A> {
@@ -766,7 +1100,7 @@ impl<T> DebugForm for RangeInclusive<T> {
 /// The address, as `{:?}` writes it.
 impl<T: ?Sized> DebugForm for NonNull<T> {
     fn debug_form(&self, out: &mut dyn Put) {
-        out.str("0x").hex(self.as_ptr().addr());
+        address(self.as_ptr().addr(), out);
     }
 }
 

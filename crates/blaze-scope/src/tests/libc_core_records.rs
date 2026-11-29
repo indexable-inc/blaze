@@ -128,7 +128,7 @@ fn a_no_core_crates_macro_written_core_reads_the_same_from_records() {
     let (solved, _) = resolve_by_records(&inputs, Sysroot::default(), &TEXTS, &Serial, &Ready::serial(WAIT), g).unwrap_or_else(|e| panic!("solve: {e:?}"));
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
-    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(n, g).unwrap_or_else(|e| panic!("encode: {e:?}")), g)).collect();
+    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(blaze_own::testing::arena(), n).unwrap_or_else(|e| panic!("encode: {e:?}")), g)).collect();
     let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();
     let read = RecordNames::new(&keys, Loaded(records), g);
 

@@ -38,7 +38,7 @@ use blaze_build::{Adts, AsyncItems, BuildError, CoroutineFacts, CoroutineOf, Ins
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::{Checked, ItemKey, LangItem, List, Name, PNode, PTy, PTys, PortableTys};
 
-use crate::front::FnLang;
+use crate::front_words::FnLang;
 use crate::seam::FrontEnd;
 
 /// Every async block's facts ([`LayoutFacts::coroutine`]), sorted by (owner, ordinal). A block

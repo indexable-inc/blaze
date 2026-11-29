@@ -248,7 +248,7 @@ impl fmt::Display for DepsError {
     }
 }
 
-impl std::error::Error for DepsError {}
+impl core::error::Error for DepsError {}
 
 /// Where the files are read from: the checkout, the base commit, or a selftest's strings.
 trait Tree {
@@ -1105,7 +1105,7 @@ impl fmt::Display for ListError {
     }
 }
 
-impl std::error::Error for ListError {}
+impl core::error::Error for ListError {}
 
 /// The base could not be read: which base, and what of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1128,7 +1128,7 @@ impl fmt::Display for BaseError {
     }
 }
 
-impl std::error::Error for BaseError {}
+impl core::error::Error for BaseError {}
 
 /// The list's rows, the total's included.
 fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {

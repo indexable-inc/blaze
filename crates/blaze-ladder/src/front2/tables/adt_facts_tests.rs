@@ -33,7 +33,7 @@ fn wrapper(text: &'static str) -> (ContentId, CoherenceMarks) {
     let built = freeze(names, sized, Pointers::NOT_LOOKED_UP, Want::Adt(lib), frame, a(), a()).expect("freeze Wrapper");
     let frozen = FrozenHead::read(&built.bytes).expect("read frozen Wrapper");
     let store = Store::new(sized, frame, a());
-    let keys = Keys::new();
+    let keys = Keys::new_in(a());
     let wrong = Want::Fn(lib);
     let error = file_frozen(names, wrong, frozen, &store, &keys, a()).expect_err("a body can only import the requested cell");
     assert!(matches!(error, FreezeError::Read { want, error: FrozenError::WrongCell { found } } if want == wrong && found == Want::Adt(lib)));

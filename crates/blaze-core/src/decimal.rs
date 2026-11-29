@@ -13,7 +13,7 @@ pub fn decimal(mut n: u64, digits: &mut [u8; 20]) -> &str {
             break;
         }
     }
-    std::str::from_utf8(&digits[at..]).expect("decimal digits are UTF-8")
+    core::str::from_utf8(&digits[at..]).expect("decimal digits are UTF-8")
 }
 
 #[cfg(test)]

@@ -326,7 +326,7 @@ impl Control<'_, '_> {
         self.reader = Some(reader);
         let hello = Ask::Hello {
             program: self.program,
-            pid: u64::from(std::process::id()),
+            pid: u64::from(blaze_sys::posix::thread::getpid().cast_unsigned()),
             arch: ARCH,
             os: OS,
             page: page as u32,
@@ -462,7 +462,7 @@ impl Control<'_, '_> {
     /// The other side welcomed a launcher that holds its start: every slot whose stub waits
     /// is asked for, under the thread that first fired it.
     fn ask_waiting(&mut self) -> Result<(), ControlError> {
-        for (slot, thread) in std::mem::take(&mut self.unasked) {
+        for (slot, thread) in core::mem::take(&mut self.unasked) {
             self.ask(None, &Ask::Need { slot, thread })?;
         }
         Ok(())

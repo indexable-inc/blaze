@@ -20,8 +20,12 @@
 //! merge: an import that closed a cycle); the old groups those modules were in are replaced. A
 //! cycle the records show between a new group and the groups it reads (a read added that closes
 //! one, which a solve of one side alone cannot see) is a merge the driver finds itself and asks
-//! as one group. A solver that cannot solve a group alone refuses by type
-//! ([`EditError::SolveWhole`]): the caller then solves the crate whole, a planned path.
+//! as one group. A solver that cannot solve a group alone refuses by type, and the driver
+//! sorts the refusal once ([`MemberRefusalOf`]): a construct the one-group solve does not read
+//! from a record yet is [`EditError::NotIncremental`] naming the construct and the module
+//! ([`NotIncremental`]); every other refusal is [`EditError::Solve`], a failure of the crate.
+//! The driver never chooses a whole solve: a caller that solves the crate whole on
+//! `NotIncremental` decides so itself and reports the reason with the run (rule 3).
 
 #![blaze::sans_io]
 
@@ -33,8 +37,9 @@ use super::groups::{ABSENT, NameGroup, RecordError, globs_cell, scope_in};
 /// The one-group solve the driver asks: `members`' scopes from their text and, for every other
 /// module of the crate, the record of the group that holds it now (`records`).
 pub trait GroupSolver<'a> {
-    /// Why a group could not be solved alone (the caller then solves the crate whole).
-    type Refusal: core::fmt::Debug;
+    /// Why a group could not be solved alone; the [`MemberRefusal`] it carries, if any, says
+    /// whether that is a construct not solved incrementally yet or a failure.
+    type Refusal: core::fmt::Debug + MemberRefusalOf;
 
     /// The groups `members` are in now, each with its record: together they hold every one of
     /// `members` (a split answers with several), and may hold others (a merge).
@@ -99,8 +104,10 @@ impl Members<'_> {
     }
 }
 
-/// Why a crate solve could not solve its members alone, naming the module (rule 19): the
-/// planned path to a whole solve ([`EditError::SolveWhole`]), never a failure of the crate.
+/// Why a crate solve could not solve its members alone, naming the module (rule 19). Some are
+/// constructs the one-group solve does not read from a record yet
+/// ([`MemberRefusal::not_incremental`]); the rest are records that did not read or a solve
+/// asked wrongly, failures (rule 3: never a reason to solve the crate whole).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemberRefusal {
     /// A `macro_rules!` lookup walked into the text of `module`, outside the group (its
@@ -149,6 +156,67 @@ impl MemberRefusal {
             MemberRefusal::DecideCheck | MemberRefusal::TreeRecord { .. } | MemberRefusal::TreeCrateRoot => None,
         }
     }
+
+    /// The construct this refusal names when it is one the one-group solve does not solve
+    /// incrementally yet; `None` for a failure (a record that did not read, a check asked with
+    /// members). The one place the two are told apart; every arm is named, none defaulted.
+    pub fn not_incremental(&self) -> Option<NotIncremental> {
+        match *self {
+            MemberRefusal::Textual { module } => Some(NotIncremental::TextualOutside { module }),
+            MemberRefusal::NoRecord { module } => Some(NotIncremental::NoRecord { module }),
+            MemberRefusal::MacroExports { module } => Some(NotIncremental::MacroExports { module }),
+            MemberRefusal::Ambiguous { module } => Some(NotIncremental::Ambiguous { module }),
+            MemberRefusal::GlobSource { module, source } => Some(NotIncremental::GlobSource { module, source }),
+            MemberRefusal::Record { .. }
+            | MemberRefusal::Scope { .. }
+            | MemberRefusal::NoGlobsCell { .. }
+            | MemberRefusal::DecideCheck
+            | MemberRefusal::TreeRecord { .. }
+            | MemberRefusal::TreeCrateRoot => None,
+        }
+    }
+}
+
+/// A construct the one-group solve does not solve from records yet, naming the module (and
+/// for a glob, its source): what [`EditError::NotIncremental`] carries. Each is a gap of the
+/// cell core to close (D158), not a failure of the crate; a caller that answers one with a
+/// whole solve chooses so and reports this value with the run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotIncremental {
+    /// A `macro_rules!` lookup walked out of the members into `module`'s text, which its
+    /// record does not give the sequence of ([`MemberRefusal::Textual`]).
+    TextualOutside { module: ItemKey },
+    /// A member read `module`, which has no record yet (a module just added that the edit
+    /// driver did not solve first; the demand driver, lazy.rs, solves it first).
+    NoRecord { module: ItemKey },
+    /// `module`'s scope holds `#[macro_export]` macros an expansion wrote, published to the
+    /// root's scope and not read from a record yet.
+    MacroExports { module: ItemKey },
+    /// `module`'s record holds an ambiguous binding of its own.
+    Ambiguous { module: ItemKey },
+    /// A glob of `module` names `source`, an enum or module no record here holds.
+    GlobSource { module: ItemKey, source: ItemKey },
+}
+
+/// A solver's refusal that may carry a [`MemberRefusal`]: how [`re_solve`] tells a construct
+/// not solved incrementally yet from a failure, and how [`super::lazy::demand`] finds the
+/// module read with no record. A refusal with none is a failure of the solve.
+pub trait MemberRefusalOf {
+    fn member_refusal(&self) -> Option<MemberRefusal>;
+
+    /// The module read with no record, when that is the refusal: the demand lazy.rs answers.
+    fn no_record(&self) -> Option<ItemKey> {
+        match self.member_refusal() {
+            Some(MemberRefusal::NoRecord { module }) => Some(module),
+            _ => None,
+        }
+    }
+}
+
+impl MemberRefusalOf for MemberRefusal {
+    fn member_refusal(&self) -> Option<MemberRefusal> {
+        Some(*self)
+    }
 }
 
 /// What a crate solve asked with [`Members`] answers: the members' groups, and the module tree
@@ -186,10 +254,20 @@ pub enum OneGroupRefusal<R> {
     Widened { most: usize },
 }
 
+impl<R: MemberRefusalOf> MemberRefusalOf for OneGroupRefusal<R> {
+    fn member_refusal(&self) -> Option<MemberRefusal> {
+        match self {
+            OneGroupRefusal::Crate(r) => r.member_refusal(),
+            // A bound passed (rule 18): a failure, never a construct to solve whole.
+            OneGroupRefusal::Widened { .. } => None,
+        }
+    }
+}
+
 /// The most widenings one [`OneGroup::solve`] takes.
 pub const MOST_WIDENINGS: usize = 64;
 
-impl<'a, R: core::fmt::Debug, F: FnMut(Members<'_>) -> Result<Solved<'a>, R>> GroupSolver<'a> for OneGroup<'a, F> {
+impl<'a, R: core::fmt::Debug + MemberRefusalOf, F:FnMut(Members<'_>) -> Result<Solved<'a>, R>> GroupSolver<'a> for OneGroup<'a, F> {
     type Refusal = OneGroupRefusal<R>;
 
     fn solve(&mut self, members: &[ItemKey], records: &dyn GroupRecords) -> Result<AVec<'a, NameGroup<'a>>, Self::Refusal> {
@@ -285,8 +363,13 @@ pub struct Edited<'a> {
 /// Why an edit's names were not brought up to date by group, naming the modules (rule 19).
 #[derive(Debug)]
 pub enum EditError<'a, R> {
-    /// The solver could not solve `members` alone: the caller solves the crate whole.
-    SolveWhole { members: AVec<'a, ItemKey>, refusal: R },
+    /// `members` hold a construct the one-group solve does not solve from records yet, named
+    /// with its module. The driver solves nothing whole: a caller that does chooses so and
+    /// reports `why` with the run.
+    NotIncremental { members: AVec<'a, ItemKey>, why: NotIncremental },
+    /// The solve of `members` failed (a record that did not read, a bound passed, the crate's
+    /// own failure): an error of the crate, never a reason to solve it whole.
+    Solve { members: AVec<'a, ItemKey>, error: R },
     /// The solver's answer left out `member`, one of those asked.
     Lost { member: ItemKey },
     /// `own` is not sorted by key, each once.
@@ -493,7 +576,12 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
             entered.push(asked.clone());
             let got = match solver.solve(&asked, &now) {
                 Ok(got) => got,
-                Err(refusal) => return Err(EditError::SolveWhole { members: asked, refusal }),
+                Err(error) => {
+                    return Err(match error.member_refusal().and_then(|r| r.not_incremental()) {
+                        Some(why) => EditError::NotIncremental { members: asked, why },
+                        None => EditError::Solve { members: asked, error },
+                    });
+                }
             };
             for &m in asked.iter() {
                 if !got.iter().any(|g| g.members.binary_search(&m).is_ok()) {

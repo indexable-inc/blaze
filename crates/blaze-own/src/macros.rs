@@ -23,6 +23,19 @@ macro_rules! format_in {
     };
 }
 
+/// `format!` into the arena given first: `frame_format!(arena, "{name}-{n}")` is a
+/// [`FrameString<'a>`](crate::FrameString) for an `arena: Arena<'a>` (or `&Arena<'a>`), the
+/// unmanaged form of `format_in!` (`.into_str()` when it is finished). The whole text in one
+/// call: `blaze_text::text_in_arena` when the parts are `Put` writes instead of `Display`.
+#[macro_export]
+macro_rules! frame_format {
+    ($arena:expr, $($arg:tt)*) => {{
+        // A coercion site: `&Arena` as it is, `&&Arena` by auto-deref.
+        let arena: &$crate::Arena<'_> = &$arena;
+        $crate::frame_string::frame_format(arena, ::core::format_args!($($arg)*))
+    }};
+}
+
 /// `format!` appended to the caller's buffer, in place of a new string: `format_into!(&mut
 /// buf, "{name}-{n}")` writes into `buf` (a [`String<A>`](crate::String) or any `fmt::Write`),
 /// so a loop that formats reuses one buffer and allocates only when it grows.

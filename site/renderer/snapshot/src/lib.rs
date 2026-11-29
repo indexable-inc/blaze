@@ -60,7 +60,7 @@ pub extern "C" fn snap_alloc(len: usize) -> *mut u8 {
 /// `ptr` and `len` from one `snap_alloc`, freed once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn snap_free(ptr: *mut u8, len: usize) {
-    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
+    drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) });
 }
 
 #[unsafe(no_mangle)]
@@ -80,7 +80,7 @@ pub unsafe extern "C" fn snap_drop(h: *mut Handle) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn snap_build(h: *mut Handle, ptr: *const u8, len: usize) -> i32 {
     let h = unsafe { &mut *h };
-    let input = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
+    let input = if len == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(ptr, len) } };
     match build(input) {
         Ok(out) => {
             h.out = out;

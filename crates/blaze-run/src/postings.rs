@@ -202,8 +202,8 @@ fn le32(bytes: &[u8], at: usize) -> u32 {
 impl fmt::Display for Ask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Ask::Fn(FnName(name)) => write!(f, "function {}", Hex(name)),
-            Ask::Read(ReadName(name)) => write!(f, "read {}", Hex(name)),
+            Ask::Fn(FnName(name)) => write!(f, "function {}", Hex(&name[..8])),
+            Ask::Read(ReadName(name)) => write!(f, "read {}", Hex(&name[..8])),
         }
     }
 }

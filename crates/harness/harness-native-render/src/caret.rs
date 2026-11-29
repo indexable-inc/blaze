@@ -42,7 +42,7 @@ impl Glide {
         let p = (now - self.start) / span;
         (p < 1.0).then(|| {
             let e = 1.0 - (1.0 - p.max(0.0)).powi(3);
-            std::array::from_fn(|i| from[i] + (to[i] - from[i]) * e)
+            core::array::from_fn(|i| from[i] + (to[i] - from[i]) * e)
         })
     }
 
@@ -132,11 +132,11 @@ impl Carets {
 
     /// After a frame: forget carets not drawn and report animation owned by the visible caret primitives.
     pub fn end_frame(&mut self) -> Activity {
-        self.glides.retain(|_, (_, seen)| std::mem::take(seen));
+        self.glides.retain(|_, (_, seen)| core::mem::take(seen));
         let (now, span) = (self.now, self.span);
         Activity {
             gliding: span > 0.0 && self.glides.values().any(|(g, _)| g.active(now, span)),
-            blinking: std::mem::take(&mut self.blink_seen),
+            blinking: core::mem::take(&mut self.blink_seen),
         }
     }
 }

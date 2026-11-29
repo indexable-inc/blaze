@@ -593,13 +593,15 @@ pub struct ReaperCore<T> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<T> ReaperCore<T> {
-    pub fn new(max_workers: usize, max_pending: usize, plant: ReaperPlant) -> Self {
+    /// `alloc` holds the pending queue (it may be handed between threads with the core): the
+    /// maker's heap, or a test's root.
+    pub fn new(max_workers: usize, max_pending: usize, plant: ReaperPlant, alloc: blaze_own::SharedAlloc<'static>) -> Self {
         Self {
             max_workers: max_workers.max(1),
             max_pending: max_pending.max(1),
             active: 0,
             reserved: 0,
-            pending: blaze_own::VecDeque::new_in(blaze_own::SharedAlloc::global()),
+            pending: blaze_own::VecDeque::new_in(alloc),
             plant,
         }
     }
@@ -741,7 +743,9 @@ pub struct StandbyReaperCore<T> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<T> StandbyReaperCore<T> {
-    pub fn new(max_workers: usize, max_pending: usize, plant: StandbyReaperPlant) -> Self {
+    /// `alloc` holds the pending queue (shared by the pool's threads): the maker's heap, or a
+    /// test's root.
+    pub fn new(max_workers: usize, max_pending: usize, plant: StandbyReaperPlant, alloc: blaze_own::SharedAlloc<'static>) -> Self {
         Self {
             max_workers: max_workers.max(1),
             max_pending: max_pending.max(1),
@@ -749,7 +753,7 @@ impl<T> StandbyReaperCore<T> {
             idle: 0,
             spawning: 0,
             reserved: 0,
-            pending: blaze_own::VecDeque::new_in(blaze_own::SharedAlloc::global()),
+            pending: blaze_own::VecDeque::new_in(alloc),
             plant,
         }
     }
@@ -867,7 +871,10 @@ pub use landlock::{
     parse_ld_so_cache_match, validate_rpath_entry, x86_64_fhs_hwcap_subdirs,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use crate::rt::{AttemptSignal, LockBackend, LockPlant, LockRuntime, LockedIoHandshake, LockedIoPlant, NativeLockErr};
+pub use crate::rt::{
+    AttemptSignal, LockBackend, LockFault, LockIoError, LockPlant, LockRuntime, LockRuntimeOpts, LockStep, LockedIoHandshake,
+    LockedIoPlant, LockedOp, NativeLockErr,
+};
 pub use execution::{Absent, BlazeLauncher, EXECUTION_BACKENDS, ExecutionBackend, HypervisorSandbox};
 pub use machine::{Effect, Event, HermeticMachine, MachineOpts, State, Stream, Usage};
 pub use plan::{Access, Plan, PlanOpts, Rule as PlanRule, Why};

@@ -12,6 +12,8 @@ use crate::config::{Config, EmitMode};
 use std::io::{self, Write};
 use std::path::Path;
 
+use blaze_own::Alloc;
+
 mod checkstyle;
 mod diff;
 mod files;
@@ -33,19 +35,21 @@ pub(crate) struct EmitterResult {
     pub(crate) has_diff: bool,
 }
 
-/// The session's emitter, one variant per emit mode.
-pub(crate) enum Emitter {
+/// The session's emitter, one variant per emit mode; the JSON one holds the allocator its
+/// footer is written in.
+pub(crate) enum Emitter<'a> {
     Files(FilesEmitter),
     FilesWithBackup(FilesWithBackupEmitter),
     Stdout(StdoutEmitter),
-    Json(JsonEmitter),
+    Json(JsonEmitter<'a>),
     ModifiedLines(ModifiedLinesEmitter),
     Checkstyle(CheckstyleEmitter),
     Diff(DiffEmitter),
 }
 
-impl Emitter {
-    pub(crate) fn new(config: &Config) -> Emitter {
+impl<'a> Emitter<'a> {
+    /// The emitter of `config`'s emit mode; a JSON one writes its footer in `alloc`.
+    pub(crate) fn new(config: &Config, alloc: Alloc<'a>) -> Emitter<'a> {
         match config.emit_mode() {
             EmitMode::Files if config.make_backup() => {
                 Emitter::FilesWithBackup(FilesWithBackupEmitter::default())
@@ -56,7 +60,7 @@ impl Emitter {
             EmitMode::Stdout | EmitMode::Coverage => {
                 Emitter::Stdout(StdoutEmitter::new(config.verbose()))
             }
-            EmitMode::Json => Emitter::Json(JsonEmitter::default()),
+            EmitMode::Json => Emitter::Json(JsonEmitter::new(alloc)),
             EmitMode::ModifiedLines => Emitter::ModifiedLines(ModifiedLinesEmitter::default()),
             EmitMode::Checkstyle => Emitter::Checkstyle(CheckstyleEmitter::default()),
             EmitMode::Diff => Emitter::Diff(DiffEmitter::new(config.clone())),

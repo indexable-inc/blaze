@@ -4,6 +4,7 @@
 
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
+use std::vec::Vec;
 
 use super::*;
 use crate::Fd;

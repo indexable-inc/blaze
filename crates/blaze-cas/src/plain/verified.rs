@@ -28,7 +28,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_core::{FileName, Mapping};
 use blaze_own::Share;
@@ -37,7 +37,7 @@ use blaze_keyed::store::{ENTRY, Generation, SegmentId, SegmentProof, StoreError}
 use super::bloom::BLOOM_ALLOC;
 use super::format::{self, Entry, Segment, record_crc};
 use super::par::{Par, Serial};
-use crate::{Corrupt, Key};
+use crate::{Corrupt, CorruptWhy, Key};
 
 /// What a read returns as its segment's proof ([`blaze_keyed::store::SegmentProof`]): the
 /// segment and the generation the reading process mapped, made only from a [`Verified`]
@@ -267,7 +267,7 @@ impl Verified {
         let entry = match Entry::decode(&run[i * ENTRY..(i + 1) * ENTRY]) {
             Ok(entry) => entry,
             Err(what) => {
-                out.push(Corrupt { key: Key(blaze_ids::ContentId(run[i * ENTRY..i * ENTRY + 32].try_into().expect("32 bytes"))), pack: self.file.share(), what: what.to_owned() });
+                out.push(Corrupt { key: Key(blaze_ids::ContentId(run[i * ENTRY..i * ENTRY + 32].try_into().expect("32 bytes"))), pack: self.file.share(), what: CorruptWhy::Entry(what) });
                 return;
             }
         };
@@ -276,7 +276,7 @@ impl Verified {
             out.push(Corrupt {
                 key: Key(entry.key),
                 pack: self.file.share(),
-                what: format!("its {} bytes at {} fail their CRC-32C {:08x}: changed on the disk after the segment was proved", entry.len, entry.at, entry.crc),
+                what: CorruptWhy::Crc { len: entry.len, at: entry.at, crc: entry.crc },
             });
         }
     }

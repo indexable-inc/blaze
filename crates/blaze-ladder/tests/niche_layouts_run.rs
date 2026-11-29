@@ -1,5 +1,5 @@
 //! NICHE LAYOUTS as rustc makes them, run: each program is `#![no_core]`, built by the new front
-//! end and run whole (`run_with`), and `main` returns 250 when every check passed, else the
+//! end and run whole (`run::run`), and `main` returns 250 when every check passed, else the
 //! number of the first check that failed (each named in its program).
 //!
 //! A niche's VALUE is not blaze's to choose: std's compiled code and a user's `transmute` read
@@ -22,7 +22,7 @@
 //! read the attribute as a refusal flag), with `_end` beside it, (5) core's `NonZeroCharInner`,
 //! a pattern type over `char`.
 //!
-//! The run's heap is one `blaze_mem::Root` made at the file's top and leaked for `run_with`'s
+//! The run's heap is one `blaze_mem::Root` made at the file's top and leaked for `run::run`'s
 //! `SharedAlloc<'static>` (`Root::leak`, counted by the heap ratchet).
 
 use std::sync::OnceLock;
@@ -205,7 +205,7 @@ fn run_whole(rest: &str) -> (String, Result<u8, String>) {
     let text = format!("{HEAD}{rest}");
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text: &text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-    let ran = blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), shared()).map_err(|e| e.to_string());
+    let ran = blaze_ladder::run::run(&files, "src/main.rs", None, new, shared()).map_err(|e| e.to_string());
     (text, ran)
 }
 

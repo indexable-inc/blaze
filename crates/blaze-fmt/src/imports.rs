@@ -1,8 +1,8 @@
 // Follows `src/tools/rustfmt/src/imports.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
-use std::fmt;
+use core::cmp::Ordering;
+use core::fmt;
 
 use core::hash::{Hash, Hasher};
 
@@ -28,7 +28,7 @@ use crate::utils::{is_same_visibility, mk_sp, rewrite_ident};
 use crate::visitor::FmtVisitor;
 
 /// Returns a name imported by a `use` declaration.
-/// E.g., returns `Ordering` for `std::cmp::Ordering` and `self` for `std::cmp::self`.
+/// E.g., returns `Ordering` for `core::cmp::Ordering` and `self` for `core::cmp::self`.
 pub(crate) fn path_to_imported_ident(path: &ast::Path) -> symbol::Ident {
     path.segments.last().unwrap().ident
 }

@@ -18,8 +18,10 @@
 
 pub(crate) mod png;
 
-use alloc::vec::Vec;
-use core::{alloc::Allocator, fmt};
+use core::alloc::Allocator;
+use core::fmt;
+
+use blaze_own::Vec;
 
 /// The most a PNG's width or height may be (2^31 - 1, the PNG spec's).
 pub const MAX_SIDE: u32 = (1 << 31) - 1;

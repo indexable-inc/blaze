@@ -8,15 +8,18 @@ execution at the hardware's floor.
 
 - **Tradeoff order:** when goals conflict the earlier wins: incremental + lints > memory > cold
   compile > non-blocking GC > disk. The remote cache is supported but unranked.
+- **Writers are models:** models write nearly all code here, so weigh EVERY tradeoff by a model's
+  costs, never typing effort: hidden state, a mistake no type or check catches, text a later session
+  must reload. Choose the explicit, typed, locally checkable form, even at several times the length.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** one content-addressed record per
   item, written once and read in place (the page cache is the only cache); stateless commands with
   optional expiry helper; forward wake without an in-memory dependency graph; JIT on first call plus
   persisted PGO (the `build` default); fetched `std` records off unless chosen; a home upgrade runs
   no migration.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS and Linux, bare-metal and
-  unikernel VMs; the commands `check`, `build`, `run`, `test`. EVERY internal crate is `#![no_std]`
-  and sans-IO on `bstd`/`blaze-own` with an explicit `Alloc`; CLI binaries use `bstd::cli`. **Not
-  now:** `blaze watch`/build-on-save, Windows, Buck/Bazel, remote runs.
+  unikernel VMs; the commands `check`, `build`, `run`, `test`. The end state (new code now, the rest
+  as `tools/ratchets/` fall): EVERY crate is `#![no_std]` and sans-IO on `bstd` with a named
+  `Alloc`. **Not now:** `blaze watch`/build-on-save, Windows, Buck/Bazel, remote runs.
 - **Autonomy:** Make uncontested improvements without asking. Stop only for a tradeoff the owner
   would contest or a change of direction that cannot be undone. Choose the design that is best in
   the long run, as if time were unlimited, even when it is unlike anything you have seen. When
@@ -48,7 +51,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
-- **11. bump-allocate**: Use `bstd`/`blaze-own`; name the `Alloc` (a frame, the `Heap` grant); never `std`/`alloc`/`.leak()`.
+- **11. bump-allocate**: Use `bstd`/`blaze-own`/`blaze-text`; name the `Alloc`; never `std`/`alloc`/`core::fmt`/`.leak()`.
 - **50. one-memory-measure**: Footprint is the measure, the kernel's limit the ceiling; nothing admits work by memory.
 - **51. outputs-are-records**: What outlives a task is a record written once, read in place; no cache but the page cache.
 
@@ -83,7 +86,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Delete replaced APIs completely, never deprecate; port all callers in one batch so it builds.
-- **30. one-concept-one-home**: One home per concept; for duplicated logic, a subagent extracts a shared crate and ports every copy.
+- **30. one-concept-one-home**: One home per concept (`tools/homes.txt`); extract duplicates; gate: homes, switches, orphans, dups.
 - **54. guard-the-cause**: For each problem find >=3 like cases, name the class, fix the class at its cause, sweep the tree.
 - **62. sota-first**: Build the end design first, within 10% of the oracle floor; stop at a 2nd fix to one mechanism.
 - **72. edit-rust-by-syntax**: Only the edit tools, astlog rules or `ast-grep`; never a heredoc, `sed` or a script.
@@ -127,8 +130,8 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   crashes, fails syncs and interleaves it, with an oracle and a planted bug (`dst-not-review`);
   reasoning is a lead, not a substitute.
 - **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside the sandbox
-  by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths) not
-  through a documented opt-out.
+  by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths): there
+  is no opt-out, and a native library or tool comes in only as a pinned native input.
 - **Trust.** Flag bytes trusted unverified: a fetched record mapped before its signed statement,
   digest and size limits are checked; a shared namespace written by anything but a trusted builder
   (CI, the remote workers); private code, read lists or names leaving their namespace; a path

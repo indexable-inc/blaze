@@ -114,7 +114,7 @@ fn a_names_record_answers_in_place_with_no_allocation() {
         assert!(c.notes.is_empty(), "crate {i}: notes {:?}", c.notes);
     }
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
-    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(n, g).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
+    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(blaze_own::Arena::of(bump), n).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
     let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();
     let roots: Vec<ItemKey> = (0..all.len()).map(|i| fresh.root(i)).collect();
 

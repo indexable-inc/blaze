@@ -8,6 +8,15 @@ use std::{
     time::Duration,
 };
 
+use blaze_sys::{
+    Errno, Fd,
+    posix::{
+        io::{PollEvents, PollFd},
+        signal,
+        types::pid_t,
+    },
+};
+
 use super::{Exit, Link, LinkPlant, LinkedChild, Waited, start_linked};
 use crate::{
     Command, Sandbox,
@@ -33,25 +42,22 @@ fn command() -> Command {
 
 /// A connected pair of Unix stream sockets, both closed on exec.
 fn socket_pair() -> (OwnedFd, OwnedFd) {
-    let mut ends = [0; 2];
-    // SAFETY: two descriptors written by the call.
-    let made = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, ends.as_mut_ptr()) };
-    assert_eq!(made, 0, "socketpair: {}", std::io::Error::last_os_error());
+    use blaze_sys::posix::net::{AF_UNIX, SOCK_STREAM, socketpair};
+    let ends = socketpair(AF_UNIX, SOCK_STREAM, 0).expect("socketpair");
     for end in ends {
-        crate::net::set_cloexec(end).expect("FD_CLOEXEC on a socket end");
+        crate::net::set_cloexec(end.raw()).expect("FD_CLOEXEC on a socket end");
     }
     // SAFETY: the call made both; each owned once from here.
-    unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) }
+    unsafe { (OwnedFd::from_raw_fd(ends[0].raw()), OwnedFd::from_raw_fd(ends[1].raw())) }
 }
 
 /// `bytes` written whole to `fd`.
 fn write_all(fd: &OwnedFd, bytes: &[u8]) {
     let mut at = 0;
     while at < bytes.len() {
-        // SAFETY: a live slice and an open descriptor.
-        let wrote = unsafe { libc::write(fd.as_raw_fd(), bytes[at..].as_ptr().cast(), bytes.len() - at) };
-        assert!(wrote > 0, "write: {}", std::io::Error::last_os_error());
-        at += wrote as usize;
+        let wrote = blaze_sys::posix::io::write(Fd::new(fd.as_raw_fd()), &bytes[at..]).expect("write");
+        assert!(wrote > 0, "write took nothing");
+        at += wrote;
     }
 }
 
@@ -61,16 +67,16 @@ fn read_line(fd: &OwnedFd) -> Vec<u8> {
     let deadline = Deadline::after(clock.now(), Duration::from_secs(5));
     let mut line = Vec::new();
     while !line.ends_with(b"\n") {
-        let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        let mut fds = [PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::IN)];
         match crate::wait::readable("the child's echo on its socket", &mut fds, Some(deadline), &clock) {
             Ok(crate::wait::Waited::Ready(_)) => {}
             other => panic!("no echo from the child by 5 s: {other:?}"),
         }
         let mut chunk = [0u8; 64];
-        // SAFETY: a live buffer and an open descriptor.
-        let got = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
-        assert!(got > 0, "read: the socket ended or failed ({})", std::io::Error::last_os_error());
-        line.extend_from_slice(&chunk[..got as usize]);
+        let got = blaze_sys::posix::io::read(Fd::new(fd.as_raw_fd()), &mut chunk);
+        let got = got.unwrap_or_else(|errno| panic!("read: the socket failed ({errno:?})"));
+        assert!(got > 0, "read: the socket ended");
+        line.extend_from_slice(&chunk[..got]);
     }
     line
 }
@@ -83,9 +89,8 @@ fn group_gone(pgid: u32, within: Duration) -> bool {
     let clock = Monotonic::new();
     let deadline = Deadline::after(clock.now(), within);
     loop {
-        // SAFETY: no pointers; signal 0 only asks whether the group has a member.
-        let sent = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
-        if sent != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        // Signal 0 only asks whether the group has a member.
+        if signal::kill(-(pgid as pid_t), 0) == Err(Errno::Srch) {
             return true;
         }
         if deadline.passed(clock.now()) {
@@ -119,7 +124,7 @@ fn linked_child_echoes_on_fd_3_and_its_group_is_killed() {
     // The real kill: the shell and its sleep both gone.
     let (child, _ours) = started_and_echoed();
     let pgid = child.pid();
-    assert_eq!(child.kill_group().expect("the group killed"), Exit::Signaled(libc::SIGKILL), "the leader ended by SIGKILL");
+    assert_eq!(child.kill_group().expect("the group killed"), Exit::Signaled(signal::SIGKILL), "the leader ended by SIGKILL");
     assert!(group_gone(pgid, Duration::from_secs(2)), "a member of group {pgid} is left after kill_group");
 
     // The plant: only the leader killed, so its sleep is left, and the oracle sees it.
@@ -128,8 +133,8 @@ fn linked_child_echoes_on_fd_3_and_its_group_is_killed() {
     let _leader = child.kill_with(LinkPlant::KillLeaderOnly).expect("the leader killed");
     let caught = !group_gone(pgid, Duration::from_millis(500));
     // What the plant left: killed here, so no `sleep 60` outlives the test.
-    // SAFETY: no pointers; the group still has its sleep as a member, so the id is its.
-    unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+    // The group still has its sleep as a member, so the id is its.
+    _ = signal::kill(-(pgid as pid_t), signal::SIGKILL);
     assert!(caught, "plant KillLeaderOnly was not caught: group {pgid} had no member left");
     println!("linked: fd 3 echoed; group of 2 killed at the deadline; plant KillLeaderOnly caught");
 }

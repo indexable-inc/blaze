@@ -2,8 +2,9 @@
 //! (a proxy tunnel's, written by [`crate::proxy`] itself).
 
 #![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
 
-use std::fmt;
+use core::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Method {

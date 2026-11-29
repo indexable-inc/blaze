@@ -1650,6 +1650,12 @@ fn effective_call_clobbers(view: &View<'_>, inst: usize, callee: CallClobbers) -
         return CallClobbers::C_ABI_ARM64;
     };
     let sig = view.sig(SigId(sig_word));
+    // A C-variadic callee's `...` values take registers past the named ones on Linux
+    // (pass/variadic.rs), which the walk below does not count: its call clobbers what the C ABI
+    // lets any callee clobber.
+    if sig.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
+        return CallClobbers::C_ABI_ARM64;
+    }
     let mut ng = 0u8;
     let mut nf = 0u8;
     for p in sig.params {

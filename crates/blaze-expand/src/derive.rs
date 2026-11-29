@@ -504,14 +504,14 @@ impl<'a> W<'_, '_, 'a> {
     }
 
     /// A `match` of `self` and `other` against each of `arms`' two patterns, with the arm
-    /// `body` writes for it, and `fallback` if none matches. Of one variant whose arm is
-    /// written (a struct, an enum of one variant) the match has no fallback, which nothing
-    /// could reach: rustc's derives write none there.
+    /// `body` writes for it, and the `catch_all` arm's body if none matches. Of one variant
+    /// whose arm is written (a struct, an enum of one variant) the match has no catch-all arm,
+    /// which nothing could reach: rustc's derives write none there.
     fn match_both<'v>(
         &mut self,
         arms: impl Iterator<Item = &'v Variant>,
         body: impl Fn(&mut Self, &Variant) -> Written,
-        fallback: impl FnOnce(&mut Self) -> Written,
+        catch_all: impl FnOnce(&mut Self) -> Written,
     ) -> Written {
         let adt = self.adt;
         if adt.packed_struct() {
@@ -535,7 +535,7 @@ impl<'a> W<'_, '_, 'a> {
         }
         if !(adt.variants.len() == 1 && written == 1) {
             self.code("_unused =>")?;
-            fallback(self)?;
+            catch_all(self)?;
         }
         self.code("}")
     }

@@ -110,12 +110,9 @@ impl fmt::Debug for KeyFile {
 /// The name of `key`'s request or answer file: all 64 lowercase hex digits of the key, then
 /// `.req` or `.ans`.
 pub(crate) fn key_file(key: ContentId, end: KeyFileEnd) -> KeyFile {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; 68];
-    for (at, byte) in key.0.iter().enumerate() {
-        bytes[2 * at] = DIGITS[usize::from(byte >> 4)];
-        bytes[2 * at + 1] = DIGITS[usize::from(byte & 0x0f)];
-    }
+    let digits: [u8; 64] = blaze_hex::encode_array(&key.0);
+    bytes[..64].copy_from_slice(&digits);
     let tail: &[u8; 4] = match end {
         KeyFileEnd::Request => b".req",
         KeyFileEnd::Answer => b".ans",

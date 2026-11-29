@@ -58,8 +58,8 @@ struct Memory(StdMap<StdString, StdVec<u8>>);
 impl Shelf for Memory {
     type Error = &'static str;
     type Bytes = StdVec<u8>;
-    fn place(&self) -> &str {
-        "/shelf"
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
         Ok(self.0.get(name).map(|b| b.len() as u64))

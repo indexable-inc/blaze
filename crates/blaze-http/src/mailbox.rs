@@ -1,7 +1,11 @@
-//! The handles' side of the drivers ([`crate::driver`], and h3's under `h3`): what an asker
-//! on another thread hands a driver's loop, and how it waits for the loop's answer. No future,
-//! waker or executor is under it: a driver's thread runs a plain blocking loop over its
-//! sans-IO machine, and an asker makes one timed receive.
+//! Driver: the handles' side of the drivers ([`crate::driver`], and h3's under `h3`), on
+//! blaze-core's channel, lock and waker: what an asker on another thread hands a driver's
+//! loop, and how it waits for the loop's answer. No future, waker or executor is under it: a
+//! driver's thread runs a plain blocking loop over its sans-IO machine, and an asker makes one
+//! timed receive. It names no `std`: a latch's shared value is a blaze-own [`Arc`] in the
+//! allocator its maker hands [`latch`] (a `SharedAlloc`: it crosses threads), and
+//! [`Inbox::take`] fills the caller's vector in the caller's allocator. It reads no clock or
+//! environment: every wait takes how long it may last from its caller.
 //!
 //! - [`Inbox`]: the asks a driver's thread drains at the top of each turn, posted from any
 //!   thread on blaze-core's one channel ([`blaze_core::chan`], rule standard-structures), each
@@ -14,12 +18,13 @@
 //!   stream's stop): the value under a named lock, beside a channel that never carries one
 //!   whose one sender the set drops, so every waiter's timed receive ends at the set.
 
-use std::{alloc::Global, convert::Infallible, sync::Arc, time::Duration};
+use core::{convert::Infallible, time::Duration};
 
 use blaze_core::{
     chan::{self, Receiver, RecvTimeoutError, Sender},
     lock::Lock,
 };
+use blaze_own::{Arc, SharedAlloc};
 
 /// Why an asker's wait for the loop ended with no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +33,8 @@ pub enum Unanswered {
     TimedOut { what: &'static str, within: Duration },
 }
 
-impl std::fmt::Display for Unanswered {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Unanswered::TimedOut { what, within } => {
                 write!(f, "waiting for {what}: no answer in {within:?} (rule bounded-progress)")
@@ -38,7 +43,7 @@ impl std::fmt::Display for Unanswered {
     }
 }
 
-impl std::error::Error for Unanswered {}
+impl core::error::Error for Unanswered {}
 
 /// The next item of `from` within `within`, waiting for `what`: `Ok(None)` once every sender is
 /// gone and every item read (the loop stopped, or it said all it will).
@@ -51,26 +56,26 @@ pub fn answer<T>(what: &'static str, from: &Receiver<T>, within: Duration) -> Re
 }
 
 /// A latch's one setter: [`Setter::set`] spends it; dropped unset, its waiters read `None`.
-pub struct Setter<T> {
-    value: Arc<Lock<Option<T>>, Global>,
+pub struct Setter<'a, T> {
+    value: Arc<Lock<Option<T>>, SharedAlloc<'a>>,
     /// Never sends: its drop, after the value is in, is what ends every waiter's receive.
     _open: Sender<Infallible>,
 }
 
 /// A latch's waiters' side, cloned to each.
-pub struct Latch<T> {
-    value: Arc<Lock<Option<T>>, Global>,
+pub struct Latch<'a, T> {
+    value: Arc<Lock<Option<T>>, SharedAlloc<'a>>,
     set: Receiver<Infallible>,
 }
 
-/// A value set once, read by every waiter.
-pub fn latch<T>() -> (Setter<T>, Latch<T>) {
+/// A value set once, read by every waiter; the value's cell is in `alloc`.
+pub fn latch<'a, T>(alloc: SharedAlloc<'a>) -> (Setter<'a, T>, Latch<'a, T>) {
     let (open, set) = chan::bounded(1);
-    let value = Arc::new_in(Lock::new("http.mailbox.latch", None), Global);
+    let value = Arc::new_in(Lock::new("http.mailbox.latch", None), alloc);
     (Setter { value: Arc::clone(&value), _open: open }, Latch { value, set })
 }
 
-impl<T> Setter<T> {
+impl<T> Setter<'_, T> {
     /// Sets the value, then (as the setter drops) wakes every waiter: the value is in before
     /// any waiter's receive ends.
     pub fn set(self, value: T) {
@@ -78,13 +83,13 @@ impl<T> Setter<T> {
     }
 }
 
-impl<T> Clone for Latch<T> {
-    fn clone(&self) -> Latch<T> {
+impl<'a, T> Clone for Latch<'a, T> {
+    fn clone(&self) -> Latch<'a, T> {
         Latch { value: Arc::clone(&self.value), set: self.set.clone() }
     }
 }
 
-impl<T: Clone> Latch<T> {
+impl<T: Clone> Latch<'_, T> {
     /// The value once it is set, waiting at most `within` for `what`; `Ok(None)` when its
     /// setter went away unset.
     pub fn wait(&self, what: &'static str, within: Duration) -> Result<Option<T>, Unanswered> {
@@ -124,17 +129,18 @@ impl<M> Inbox<M> {
         self.waker.wake();
     }
 
-    /// Moves everything posted so far into `into`.
-    pub fn take(&self, into: &mut Vec<M, Global>) {
+    /// Moves everything posted so far into `into`, in `into`'s allocator.
+    pub fn take<A: core::alloc::Allocator>(&self, into: &mut blaze_own::Vec<M, A>) {
         into.extend(self.from.try_iter());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use core::time::Duration;
 
     use blaze_core::Driver;
+    use blaze_own::testing::heap;
 
     use super::*;
 
@@ -166,12 +172,12 @@ mod tests {
     /// unset; and while it is neither, a wait ends at `within` in the typed timeout.
     #[test]
     fn a_latch_is_read_by_every_waiter() {
-        let (set, latch) = latch();
+        let (set, latch) = latch(heap().shared());
         let other = latch.clone();
         assert_eq!(latch.wait("the test's latch", NEVER), Err(Unanswered::TimedOut { what: "the test's latch", within: NEVER }));
         set.set(4);
         assert_eq!((latch.wait("the test's latch", THERE), other.wait("the test's latch", THERE)), (Ok(Some(4)), Ok(Some(4))));
-        let (set, latch) = super::latch::<u8>();
+        let (set, latch) = super::latch::<u8>(heap().shared());
         drop(set);
         assert_eq!(latch.wait("the test's latch", THERE), Ok(None));
     }
@@ -186,7 +192,7 @@ mod tests {
         let inbox = Inbox::new(waker);
         inbox.post(1);
         inbox.post(2);
-        let mut taken = Vec::new_in(Global);
+        let mut taken = blaze_own::Vec::new_in(heap().shared());
         inbox.take(&mut taken);
         assert_eq!(taken.as_slice(), &[1, 2]);
         inbox.post(3);

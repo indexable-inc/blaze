@@ -226,6 +226,12 @@ fn class(error: &TierError) -> AString<'static> {
         }
         TierError::TooLarge { what, .. } => format_in!(a, "too large: {what}"),
         TierError::Machine { .. } | TierError::Record { .. } => numbers_out(&format_in!(a, "{error}")),
+        // A pass that fails or breaks verify is a bug of blaze, not a form the tier refuses:
+        // the class says so and names the pass.
+        TierError::Pass { pass, error, .. } => numbers_out(&format_in!(a, "BUG: pass `{pass}` failed: {error}")),
+        TierError::PassBrokeVerify { pass, why, .. } => {
+            format_in!(a, "BUG: pass `{pass}` made a function that is not LIR: {}", why.rule)
+        }
     }
 }
 

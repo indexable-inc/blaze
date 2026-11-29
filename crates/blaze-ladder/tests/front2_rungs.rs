@@ -32,15 +32,15 @@
 
 mod rungs;
 
-use blaze_ladder::run::{FrontChoice, run_with};
+use blaze_ladder::run::run;
 use rungs::{ladder, x};
 
-/// One rung to its verdict in this process, the toolchain library resolved here (`run_with`):
+/// One rung to its verdict in this process, the toolchain library resolved here (`run::run`):
 /// the word and rest a child prints after `VERDICT `. The rungs' logic is rungs/x.rs's.
 fn verdict_of(rung: &str) -> (&'static str, String) {
     let dir = ladder().join("front2").join(rung);
     let shelf = x::shelf();
-    let verdict = x::run_one(&dir, Some(shelf.as_str()), |views, new| run_with(views, x::ROOT, None, FrontChoice::New(new), blaze_own::testing::heap().shared()));
+    let verdict = x::run_one(&dir, Some(shelf.as_str()), |views, new| run(views, x::ROOT, None, new, blaze_own::testing::heap().shared()));
     x::verdict_line(&dir, verdict)
 }
 

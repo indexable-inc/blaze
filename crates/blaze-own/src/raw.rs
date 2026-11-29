@@ -10,7 +10,7 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use crate::error::{AllocFailure, fail};
+use crate::error::{AllocFailure, fail_in};
 
 /// Room for `capacity` values of `T` in `A`, uninitialized.
 ///
@@ -73,11 +73,13 @@ impl<T, A: Allocator> RawBuf<T, A> {
         Ok(buf)
     }
 
-    /// Room for at least `capacity` values; panics with the [`AllocFailure`] when there is none.
+    /// Room for at least `capacity` values; panics with the [`AllocFailure`] and the allocator's
+    /// own account of it (`Describe::refusal`) when there is none.
     pub fn with_capacity_in(capacity: usize, alloc: A) -> RawBuf<T, A> {
-        match RawBuf::try_with_capacity_in(capacity, alloc) {
-            Ok(buf) => buf,
-            Err(failure) => fail(failure),
+        let mut buf = RawBuf::new_in(alloc);
+        match buf.try_reserve_exact(0, capacity) {
+            Ok(()) => buf,
+            Err(failure) => fail_in(failure, &buf.alloc),
         }
     }
 
@@ -173,7 +175,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
     #[inline(never)]
     fn reserve_cold(&mut self, len: usize, additional: usize) {
         if let Err(failure) = self.try_reserve_cold(len, additional) {
-            fail(failure);
+            fail_in(failure, &self.alloc);
         }
     }
 
@@ -248,8 +250,97 @@ impl<T, A: Allocator> RawBuf<T, A> {
     /// [`RawBuf::try_shrink_to`], panicking with the [`AllocFailure`].
     pub fn shrink_to(&mut self, cap: usize) {
         if let Err(failure) = self.try_shrink_to(cap) {
-            fail(failure);
+            fail_in(failure, &self.alloc);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::alloc::{AllocError, Allocator, Layout};
+    use core::panic::Location;
+    use core::ptr::NonNull;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::string::String as StdString;
+
+    use super::RawBuf;
+    use crate::alloc_ref::{Describe, Full, Parent, Who};
+
+    /// An allocator that refuses every take and says why, as a full child of a parent would.
+    struct FullChild;
+
+    const PARENT: Parent = Parent { name: "test task frame", bound: 1 << 20 };
+
+    // SAFETY: it hands out no block, so it frees none.
+    unsafe impl Allocator for FullChild {
+        fn allocate(&self, _: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            Err(AllocError)
+        }
+        unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {}
+    }
+
+    impl Describe for FullChild {
+        fn refusal(&self) -> Option<Full> {
+            let who = Who { name: "names arena", at: Location::caller(), parent: Some(PARENT) };
+            Some(Full { who, bound: 4096, used: 4000, wanted: 1640 })
+        }
+    }
+
+    impl Describe for &FullChild {
+        fn refusal(&self) -> Option<Full> {
+            FullChild.refusal()
+        }
+    }
+
+    /// The same refusals, with no account: the control.
+    struct Mute;
+
+    // SAFETY: as `FullChild`'s.
+    unsafe impl Allocator for Mute {
+        fn allocate(&self, _: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            Err(AllocError)
+        }
+        unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {}
+    }
+
+    fn message_of(run: impl FnOnce()) -> StdString {
+        let payload = match catch_unwind(AssertUnwindSafe(run)) {
+            Ok(()) => panic!("the growth did not panic"),
+            Err(payload) => payload,
+        };
+        match (payload.downcast_ref::<StdString>(), payload.downcast_ref::<&str>()) {
+            (Some(text), _) => text.clone(),
+            (None, Some(text)) => StdString::from(*text),
+            (None, None) => panic!("a panic without text"),
+        }
+    }
+
+    /// An infallible growth's panic names the allocator, its bound, its use, what it wanted and
+    /// its parent. Replacing `fail_in` by `fail` in `RawBuf::reserve_cold` flips this.
+    #[test]
+    fn a_full_childs_panic_names_it_its_bound_and_its_parent() {
+        let words = message_of(|| {
+            let mut buf = RawBuf::<u8, &FullChild>::new_in(&FullChild);
+            buf.reserve(0, 1640);
+        });
+        assert!(words.contains("1640 bytes aligned to 1 for `u8`"), "{words}");
+        assert!(words.contains("`names arena`"), "{words}");
+        assert!(words.contains("a share of `test task frame`'s 1048576 bytes"), "{words}");
+        assert!(words.contains("4000 of its 4096 bytes used, 1640 more wanted"), "{words}");
+        let words = message_of(|| drop(RawBuf::<u8, &FullChild>::with_capacity_in(8, &FullChild)));
+        assert!(words.contains("`names arena`"), "with_capacity_in names it too: {words}");
+    }
+
+    /// The control: an allocator that keeps no account panics with the failure alone (the
+    /// blanket `Describe` answers `None`), so the words above come from the allocator.
+    #[test]
+    fn an_allocator_without_an_account_panics_with_the_failure_alone() {
+        let words = message_of(|| {
+            let mut buf = RawBuf::<u8, &Mute>::new_in(&Mute);
+            buf.reserve(0, 1640);
+        });
+        assert!(words.contains("for `u8`"), "{words}");
+        assert!(!words.contains("is full"), "{words}");
     }
 }
 

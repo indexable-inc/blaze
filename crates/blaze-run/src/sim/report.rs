@@ -19,7 +19,6 @@
 //! test result: FAILED. ran 3: 2 passed, 1 failed; 2 reused from kept results; 1 not kept (1 read the real clock); 1 ignored; 1 benches not run; 2 filtered out; 2 flaky
 //! ```
 
-use blaze_own::Alloc;
 use blaze_sim::{Broke, Config as SimConfig, Tape, check};
 
 use super::{harness, key, oracle};
@@ -63,7 +62,7 @@ fn findings() -> Vec<Finding> {
 
 fn render(style: Style, entries: &[Entry<'_>], flaky: &[Finding], filtered_out: u32) -> String {
     let mut out = String::new();
-    summary(&mut out, style, entries, filtered_out, flaky, Alloc::global()).expect("the summary is written");
+    summary(&mut out, style, entries, filtered_out, flaky, blaze_own::testing::heap().alloc()).expect("the summary is written");
     out
 }
 

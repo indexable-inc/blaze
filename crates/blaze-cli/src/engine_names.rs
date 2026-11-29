@@ -37,6 +37,67 @@ use crate::names::{DepExports, Names, Resolution, Resolved, ScopeJob};
 use crate::work;
 use crate::CliError;
 
+/// Why engine_names.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A stop met after the one the wave returns.
+    AfterStop,
+    /// A fault met after the first one a slot keeps ([`keep_first`]): the first is returned.
+    AfterFirstFault,
+    /// A failed task's read of a dependency's exports, named by its whole cell instead.
+    CoarserRead,
+    /// The kept snapshot's refusal of a key, answered by taking a fresh snapshot.
+    FreshSnapshot,
+    /// The error's words are kept in the refusal said for it.
+    SaidInRefusal,
+    /// A snapshot read for a bitmap, read again at the dependency's verify, where it is said.
+    SaidAtVerify,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterStop => "after-stop: the pass (the Names wave, the Names and Scripts stages' drain, a check's outline wave) already stops with an earlier error in the order its caller ranks them, which is returned; this one was met after it on the way out",
+            Ignore::AfterFirstFault => "after-first-fault: a slot that keeps the first fault of a pass (a pool, a store read inside a decoder's callback) already holds one, which the pass returns; this later one was met on the way out",
+            Ignore::CoarserRead => "coarser-read: a failed task names the reads it failed under; a dependency whose exports' record does not read from the snapshot is named by its whole cell, which every change of its exports also moves, so no change is missed; the failure itself is the task's answer",
+            Ignore::FreshSnapshot => "fresh-snapshot: the kept snapshot refused the dependency's key, so a fresh snapshot is taken and the record read from it, where a refusal is returned or said",
+            Ignore::SaidInRefusal => "said-in-refusal: the error's words are kept in the dependency's `Unreadable` row and the crate's refusal (\"the record of its dependency\"); the crate is refused, never checked as if it had read",
+            Ignore::SaidAtVerify => "said-at-verify: the module bitmap is an aid to the rebind; the same key is read again where the dependency's exports are verified, and that refusal is the crate's failure, in words",
+        }
+    }
+}
+
+/// The first error of `stops` (in the order the caller ranks them: the Names wave's end, the
+/// Names and Scripts stages' drain, a pool's join before a pass's first stop), the rest ignored
+/// by name: one error is returned and none is dropped unread (`a.and(b)` and a `?` per stop each dropped the later ones).
+pub(crate) fn first_stop<const N: usize>(stops: [Result<(), CliError>; N]) -> Result<(), CliError> {
+    let mut first = Ok(());
+    for stop in stops {
+        first = match (first, stop) {
+            (Err(first), Err(later)) => {
+                bstd::error::ignored(later, Ignore::AfterStop);
+                Err(first)
+            }
+            (Ok(()), stop) => stop,
+            (Err(first), Ok(())) => Err(first),
+        };
+    }
+    first
+}
+
+/// Keeps the first fault of a pass in `slot` (a callback's store read, a pool's run): an empty
+/// slot takes `fault`; a full one keeps its first and `fault` is ignored by name. The one form
+/// for "the first error wins" where the error is met inside a callback that cannot return it:
+/// `slot.get_or_insert(e)` dropped the later one unread, and `*slot = Some(e)` behind a
+/// reference dropped the earlier one (linear.md rule 2).
+pub(crate) fn keep_first(slot: &mut Option<CliError>, fault: CliError) {
+    if let Some(first) = slot.replace(fault) {
+        if let Some(later) = slot.replace(first) {
+            bstd::error::ignored(later, Ignore::AfterFirstFault);
+        }
+    }
+}
+
 /// Where the rule that refuses a crate on this path is.
 const RULE: &str = "engine_names.rs";
 
@@ -766,7 +827,7 @@ impl<'f> NamesStage<'f> {
                     };
                     let script_bytes = match (gate.is_ok(), script) {
                         (true, Some((input, _))) => {
-                            let read = work::payload(&cx, store, &input, &own)?;
+                            let read = work::crate_payload(&cx, store, &input, blaze_world::crate_list::CrateGraph::name(names.list(), at), &own)?;
                             Some((input, own.alloc(read).payload()))
                         }
                         _ => None,
@@ -894,13 +955,16 @@ impl<'f> NamesStage<'f> {
                                     self.memory.scope_bytes(answer.scope_bytes);
                                     answered.push((i, answer));
                                 }
-                                Err(why) => { error.get_or_insert(why); }
+                                Err(why) => keep_first(&mut error, why),
                             },
-                            Ok(Err(why)) => { error.get_or_insert(why.into()); }
+                            Ok(Err(why)) => keep_first(&mut error, why.into()),
                             Err(work::Panicked) => {
                                 let deps = match inputs.dependencies(at, name, wave) {
                                     Ok(deps) => deps,
-                                    Err(why) => { error.get_or_insert(why.into()); continue; }
+                                    Err(why) => {
+                                        keep_first(&mut error, why.into());
+                                        continue;
+                                    }
                                 };
                                 let reads = failure_reads(&deps, None, script, macro_module, alloc);
                                 answered.push((i, Completion {
@@ -914,11 +978,14 @@ impl<'f> NamesStage<'f> {
                     Err(why) => { stopped.get_or_insert(why); }
                 }
             }
-            scope.join(&cx).map_err(CliError::Pool)?;
-            dispatch?;
-            waited?;
-            if let Some(why) = stopped { return Err(CliError::Pool(why)); }
-            if let Some(why) = error { return Err(why); }
+            // The first stop in this order is returned and the later ones ignored by name (each
+            // `?` here dropped the ones after it).
+            let joined = scope.join(&cx).map_err(CliError::Pool);
+            let failed = match error {
+                Some(why) => Err(why),
+                None => Ok(()),
+            };
+            first_stop([joined, dispatch, waited, stopped.map_or(Ok(()), |why| Err(CliError::Pool(why))), failed])?;
         }
         order_completions(&mut answered);
         for (i, answer) in answered {
@@ -1028,7 +1095,7 @@ pub(crate) enum NamesFrom<'h> {
 #[derive(Clone, Copy)]
 pub(crate) struct Stood<'h> {
     pub(crate) pages: &'h dyn blaze_engine::StoredPages,
-    pub(crate) missing: &'h OnceLock<Name>,
+    pub(crate) missing: &'h bstd::sync::PublishOnce<Name>,
 }
 
 impl Stood<'_> {
@@ -1366,7 +1433,13 @@ impl<'j> LazyUncommitted<'j> {
         if let Some(Ok((_, digest))) = self.checked.get() {
             return Some(*digest);
         }
-        let record = snap?.get(key).ok().flatten()?;
+        let record = match snap?.get(key) {
+            Ok(record) => record?,
+            Err(refused) => {
+                bstd::error::ignored(refused, Ignore::CoarserRead);
+                return None;
+            }
+        };
         let end = self.offset.checked_add(self.len)?;
         let slice = record.get(self.offset..end)?;
         Some(exports_digest(slice))
@@ -1633,7 +1706,15 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         while self.running.len() < self.width && self.slots.free() && let Some(waiting) = self.waiting.pop() {
             self.slots.take();
             let name = waiting.task.planned.name;
-            self.running.insert(name, waiting.start(self.frame));
+            // A name runs once: `Admissions::admit` refuses a second admission, so a running
+            // task under this name is the coordinator's bug, and its handle is never overwritten
+            // (an overwrite dropped the live task unjoined).
+            match self.running.entry(name) {
+                blaze_own::btree::Entry::Vacant(slot) => {
+                    slot.insert(waiting.start(self.frame));
+                }
+                blaze_own::btree::Entry::Occupied(_) => panic!("Names dispatch: `{name:?}` is already running; `Admissions::admit` admits a name once (engine_names.rs `dispatch`)"),
+            }
         }
     }
 
@@ -1819,7 +1900,13 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                             let use_snapshot = matches!(route, crate::engine_memory::ExportsRoute::InPlace);
                             if use_snapshot {
                                 let has_key = match &self.uncommitted_snap {
-                                    Some((_, snap)) => snap.get(input.at).ok().flatten().is_some(),
+                                    Some((_, snap)) => match snap.get(input.at) {
+                                        Ok(got) => got.is_some(),
+                                        Err(refused) => {
+                                            bstd::error::ignored(refused, Ignore::FreshSnapshot);
+                                            false
+                                        }
+                                    },
                                     None => false,
                                 };
                                 if !has_key {
@@ -1843,6 +1930,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                                     Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                                     Err(error) => {
                                         let why = blaze_own::format_in!(self.frame, "{error}").into_bump_str();
+                                        bstd::error::ignored(error, Ignore::SaidInRefusal);
                                         if let Some(slot) = self.uncommitted_mapped.get_mut(g) {
                                             *slot = Some((input, UncommittedMapped::Unreadable(why)));
                                         }
@@ -1868,6 +1956,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                                     Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                                     Err(error) => {
                                         let why = blaze_own::format_in!(self.frame, "{error}").into_bump_str();
+                                        bstd::error::ignored(error, Ignore::SaidInRefusal);
                                         if let Some(slot) = self.mapped.get_mut(g) {
                                             *slot = Some((input, Mapped::Unreadable(why)));
                                         }
@@ -1881,6 +1970,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                         Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                         Err(error) => {
                             let why = blaze_own::format_in!(self.frame, "{error}").into_bump_str();
+                            bstd::error::ignored(error, Ignore::SaidInRefusal);
                             if let Some(slot) = self.mapped.get_mut(g) {
                                 *slot = Some((input, Mapped::Unreadable(why)));
                             }
@@ -2163,12 +2253,28 @@ impl<'a> WorkerAnswer<'a> {
     }
 }
 
+/// A names worker's error returns from its thread, and it holds the whole [`EngineCheckError`]:
+/// both must be `Send`. Said here, at the types, so a variant that holds frame memory (a
+/// `CliError`, a box in an `Alloc`) is refused where it is written, not at the distant spawn.
+const _: () = {
+    const fn crosses_a_thread<T: Send>() {}
+    crosses_a_thread::<WorkerError>();
+    crosses_a_thread::<crate::engine_check::EngineCheckError>();
+    crosses_a_thread::<crate::names::NamesError>();
+};
+
 enum WorkerError {
     Engine(EngineCheckError),
     Finding(&'static str),
     /// A file the crate's names found could not be read to be outlined ([`Job::run`]): the
     /// request stops on it, as the walk's plan does on a file it reaches (engine_check.rs `plan`).
     Unread(crate::work::Unread),
+    /// An outlined record's payload could not be read where a data-include reader's cell is
+    /// chosen (engine_tasks.rs `data_digest_of`: it was already released, or is no outline).
+    /// The plain error, not a `CliError` (which holds frame-allocated parts and is not `Send`):
+    /// it crosses from the worker and becomes a `CliError` on the command thread
+    /// (`From<WorkerError> for CliError`).
+    Payload(crate::engine_tasks::DataDigestError),
 }
 
 impl From<EngineCheckError> for WorkerError {
@@ -2181,6 +2287,7 @@ impl From<WorkerError> for CliError {
             WorkerError::Engine(error) => error.into(),
             WorkerError::Finding(what) => CliError::Text { what },
             WorkerError::Unread(error) => error.into(),
+            WorkerError::Payload(error) => error.into(),
         }
     }
 }
@@ -2206,10 +2313,16 @@ impl Job<'_, '_> {
             Vec::with_capacity_in(uncommitted_count, alloc);
         if let Some(snap) = snap_ref {
             for (idx, dep) in self.deps.iter().enumerate() {
-                if let Some(ExportRef::LazyInSnapshot(lazy)) = dep.exports
-                    && let Ok(Some(record)) = snap.get(dep.input.at)
-                    && let Some(slice) = lazy.offset.checked_add(lazy.len).and_then(|end| record.get(lazy.offset..end))
-                {
+                let Some(ExportRef::LazyInSnapshot(lazy)) = dep.exports else { continue };
+                let record = match snap.get(dep.input.at) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => continue,
+                    Err(refused) => {
+                        bstd::error::ignored(refused, Ignore::SaidAtVerify);
+                        continue;
+                    }
+                };
+                if let Some(slice) = lazy.offset.checked_add(lazy.len).and_then(|end| record.get(lazy.offset..end)) {
                     uncommitted_bitmaps.push((idx, ModuleBitmap::for_bytes(slice)));
                 }
             }
@@ -2244,7 +2357,11 @@ impl Job<'_, '_> {
                         let record = match snap.get(dep.input.at) {
                             Ok(Some(bytes)) => bytes,
                             Ok(None) => return Err(blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} absent from snapshot", krate.input.name)),
-                            Err(why) => return Err(blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} snapshot error: {why}", krate.input.name)),
+                            Err(why) => {
+                                let words = blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} snapshot error: {why}", krate.input.name);
+                                bstd::error::ignored(why, Ignore::SaidInRefusal);
+                                return Err(words);
+                            }
                         };
                         let Some(slice) = lazy.offset.checked_add(lazy.len).and_then(|end| record.get(lazy.offset..end)) else {
                             return Err(blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} exports slice out of bounds", krate.input.name));
@@ -2383,6 +2500,15 @@ impl Job<'_, '_> {
         let (resolved, ok, unresolved, oracle) = match resolution {
             Resolution::Made { resolved, ok, unresolved, oracle } => (resolved, ok, unresolved, oracle),
             Resolution::Need(keys) => return need(&keys),
+            // A panic stays a panic (it stands on no reads), with the words saying which
+            // allocator refused (names/scope.rs `resolve_metered`).
+            Resolution::Panicked { used, words } => {
+                return Ok(WorkerAnswer {
+                    done: crate::engine_tasks::failed_with(task, failure_reads(self.deps, snap_ref, script_input.map(|s| (s, false)), self.macro_module, alloc), alloc),
+                    result: Err((TaskFailure { name, why: Why::Panicked { used, limit: crate::names::SCOPE_FRAME as u64 } }, Some(blaze_own::String::from_str_in(&words, alloc)))),
+                    scope_bytes,
+                });
+            }
         };
         // THE NEED (D161): the files the resolution read that no outline holds, with the resolved
         // crate still in hand, served here: each outlined on this worker as the walk outlines a
@@ -2626,7 +2752,7 @@ fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>,
         // A dual-included Rust source file defines its raw bytes digest on `DATA` (`WHOLE` is its
         // outline parts digest, which comment/whitespace edits do not move); a pure `DATA_FILE`
         // defines `data_out` / `absent_out` directly on `WHOLE`.
-        let (cell, out) = match crate::engine_tasks::data_digest_of(record_of) {
+        let (cell, out) = match crate::engine_tasks::data_digest_of(record_of).map_err(WorkerError::Payload)? {
             Some(digest) => (crate::engine_tasks::DATA, digest),
             None => (WHOLE, record_of.out),
         };
@@ -3086,8 +3212,8 @@ pub(crate) mod schedule_test {
             },
         ];
         let solved = resolve_crates(&crates, Sysroot::default(), &sources, &blaze_scope::task::Serial, bump).expect("resolve_crates");
-        let user_names = blaze_scope::names_record::encode(solved.krate(1), alloc).expect("encode user names");
-        let normal_names = blaze_scope::names_record::encode(solved.krate(2), alloc).expect("encode normal names");
+        let user_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(1)).expect("encode user names");
+        let normal_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(2)).expect("encode normal names");
 
         assert!(has_shadowed_test_attr(&user_names, bump), "crate importing user #[proc_macro_attribute] pub fn test must trigger definition_cell reads");
         assert!(!has_shadowed_test_attr(&normal_names, bump), "normal crate using built-in #[test] must not trigger definition_cell reads");
@@ -3164,10 +3290,10 @@ pub(crate) mod schedule_test {
             mk("normal", "/normal/lib.rs", &[]),
         ];
         let solved = resolve_crates(&crates, Sysroot::default(), &sources, &blaze_scope::task::Serial, bump).expect("resolve_crates");
-        let local_names = blaze_scope::names_record::encode(solved.krate(1), alloc).expect("encode local");
-        let import_names = blaze_scope::names_record::encode(solved.krate(2), alloc).expect("encode import");
-        let noprelude_names = blaze_scope::names_record::encode(solved.krate(3), alloc).expect("encode noprelude");
-        let normal_names = blaze_scope::names_record::encode(solved.krate(4), alloc).expect("encode normal");
+        let local_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(1)).expect("encode local");
+        let import_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(2)).expect("encode import");
+        let noprelude_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(3)).expect("encode noprelude");
+        let normal_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(4)).expect("encode normal");
 
         assert!(has_shadowed_expr_macro(&local_names, &[], bump), "local macro_rules! assert_eq must trigger expr-macro shadow guard");
         assert!(has_shadowed_expr_macro(&import_names, &[], bump), "imported use dep_macros::println must trigger expr-macro shadow guard");
@@ -3511,7 +3637,6 @@ mod proc_macro_reads_tests {
             decls: std::string::String::from("_DECLS"),
             dir: std::path::PathBuf::new(),
             compiled: std::path::PathBuf::new(),
-            native_dylib: None,
             native_bin: None,
         };
         let runner = env.runner(std::vec![

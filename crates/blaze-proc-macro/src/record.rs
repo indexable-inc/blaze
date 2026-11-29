@@ -29,7 +29,7 @@ use core::time::Duration;
 use bstd::path::Path as BPath;
 
 use blaze_expand::{
-    Ctx, Delim, Edition, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, Produced, Raw, ReadAnswer, Reads, Spacing, Text,
+    CallPath, Ctx, Delim, Edition, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, Produced, Raw, ReadAnswer, Reads, Spacing, Text,
     TokenKind, TokenOrigin, TokenStream, Transparency,
 };
 use blaze_ids::{ContentId, Hasher};
@@ -445,12 +445,9 @@ impl DirStore {
     fn named(kind: &[u8], key: &ContentId) -> RecordName {
         let mut name = RecordName { bytes: [0; 72], len: 0 };
         name.bytes[..kind.len()].copy_from_slice(kind);
-        let mut at = kind.len();
-        for byte in key.0 {
-            name.bytes[at] = b"0123456789abcdef"[usize::from(byte >> 4)];
-            name.bytes[at + 1] = b"0123456789abcdef"[usize::from(byte & 15)];
-            at += 2;
-        }
+        let at = kind.len() + 64;
+        let digits: [u8; 64] = blaze_hex::encode_array(&key.0);
+        name.bytes[kind.len()..at].copy_from_slice(&digits);
         name.len = at as u8;
         name
     }
@@ -778,9 +775,11 @@ fn stream_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
 /// `CARGO_MANIFEST_DIR` back to virtual mount root in emitted string literals (D60/D96). 5: native
 /// bridge materializes all safe relative files of `Files::Listed` into `$CARGO_MANIFEST_DIR`, not
 /// only `Cargo.toml`. 6: native bridge preserves non-invisible root subtree delimiters
-/// (`Paren`/`Brace`/`Bracket`) in `FlatTree` replies (e.g. `paste::paste! {{ ... }}`). 7: doc
-/// comments carry provenance (`LitKind::DocStrRaw`) and arrive as cooked `LitKind::Str` literals.
-pub const HOST_VERSION: u32 = 7;
+/// (`Paren`/`Brace`/`Bracket`) in `FlatTree` replies (e.g. `paste::paste! {{ ... }}`). 7:
+/// `Span::file` of `call_site` / `mixed_site` answered for a written call; the key holds where
+/// each token and the call's path were written. 8: doc comments carry provenance
+/// (`LitKind::DocStrRaw`) and arrive as cooked `LitKind::Str` literals.
+pub const HOST_VERSION: u32 = 8;
 
 /// The base of `call`'s record: computed from text, before the run.
 pub fn base_key(module_wasm_sha256: &str, export: &Exported, edition: Edition, call: &ProcCall<'_>) -> ContentId {
@@ -812,7 +811,40 @@ pub(crate) fn base_key_under(host_version: u32, module_wasm_sha256: &str, export
             hasher.update(&[0]);
         }
     }
+    // Where each token and the call's path were written: what `Span::file` answers or
+    // refuses (server.rs `file_of`), so an input of the answer the text above does not name.
+    // The same item text from a written call and from a `macro_rules!`-made one (`$i:item`
+    // under a made `#[derive]`) is two keys.
+    hasher.update(&[match call.call_path {
+        CallPath::Written => 0,
+        CallPath::Made => 1,
+    }]);
+    written_pieces(call.input, |piece| {
+        hasher.update(piece);
+    });
+    if let Some(attr) = call.attr_args {
+        written_pieces(attr, |piece| {
+            hasher.update(piece);
+        });
+    }
     hasher.finish()
+}
+
+/// `stream`'s tokens' written flags (a root context: no expansion made the token), eight to
+/// a byte, after the count.
+fn written_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
+    out(&(stream.len() as u32).to_le_bytes());
+    let mut byte = 0u8;
+    for (at, token) in stream.tokens().iter().enumerate() {
+        byte |= u8::from(token.ctx.root_edition().is_some()) << (at % 8);
+        if at % 8 == 7 {
+            out(&[byte]);
+            byte = 0;
+        }
+    }
+    if stream.len() % 8 != 0 {
+        out(&[byte]);
+    }
 }
 
 fn origin_bytes(out: &mut Vec<u8>, origin: TokenOrigin) {
@@ -943,7 +975,7 @@ impl<'b> Cursor<'b> {
 
     fn str(&mut self, what: &'static str) -> Result<&'b str, Corrupt> {
         let len = self.u32(what)? as usize;
-        std::str::from_utf8(self.take(len, what)?).map_err(|_| Corrupt(what))
+        core::str::from_utf8(self.take(len, what)?).map_err(|_| Corrupt(what))
     }
 
     fn origin(&mut self) -> Result<TokenOrigin, Corrupt> {
@@ -1035,8 +1067,8 @@ pub enum RecordError {
     NoRoom { base: ContentId, bytes: usize },
 }
 
-impl std::fmt::Display for RecordError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RecordError::Corrupt { base, what } => write!(f, "the expansion record of base {base:x}: {what}"),
             RecordError::Unkeepable { base, read } => {
@@ -1058,7 +1090,7 @@ impl std::fmt::Display for RecordError {
     }
 }
 
-impl std::error::Error for RecordError {}
+impl core::error::Error for RecordError {}
 
 #[path = "table.rs"]
 pub mod table;

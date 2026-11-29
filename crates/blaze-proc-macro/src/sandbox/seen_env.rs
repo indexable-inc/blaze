@@ -45,8 +45,8 @@ pub struct SeenMismatch {
     pub row: String,
 }
 
-impl std::fmt::Display for SeenMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for SeenMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "the package's environment gives {}={}, but its files are served at {} (its mount row, decision D96): a path variable is derived from the row, never given apart from it",
@@ -55,7 +55,7 @@ impl std::fmt::Display for SeenMismatch {
     }
 }
 
-impl std::error::Error for SeenMismatch {}
+impl core::error::Error for SeenMismatch {}
 
 impl Package {
     /// The package served as `files`, its macros shown the variables `env`. A set variable of
@@ -100,7 +100,7 @@ mod tests {
 
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicU32, Ordering};
 
     use blaze_expand::ProcLimit;
     use blaze_wasi::{Open, ROOT_FD, System};

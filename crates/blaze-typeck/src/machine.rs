@@ -91,6 +91,11 @@ pub(crate) enum Plant {
     /// (`suite::deferred_place::a_deferred_projection_is_at_the_relating_expression`).
     #[cfg(test)]
     ObligationsWithoutPlace,
+    /// Every trait in a written `dyn` taken as dyn compatible, the state before the rule was
+    /// wired (`suite::dyn_objects::control_dyn_incompatible_unreported`), through
+    /// `dyn_compat::DynPlant::AllCompatible`.
+    #[cfg(test)]
+    DynAllCompatible,
 }
 
 /// What the context expects of an expression (rustc's `Expectation`).
@@ -444,6 +449,7 @@ pub(crate) struct MachineSnapshot<S> {
     union_pats: usize,
     inferred_err_coercions: usize,
     deferred_try_obs: usize,
+    tail_calls: usize,
     deferred_dyn_unsizes: usize,
 }
 
@@ -703,6 +709,12 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// finalized in `finish_body`, preventing `impl<T> From<T> for T` from binding `inferred_err_var`
     /// prematurely to the first `?` error type.
     pub deferred_try_obs: Vec<(ItemKey, TyList, Cause), Alloc<'a>>,
+    /// The owner's signature as the body sees it (rules/control.rs `start_body`): its inputs
+    /// and its output, when the owner is a fn. What a `become`'s callee must match.
+    pub own_sig: Option<(TyList, Ty)>,
+    /// Each `become`'s callee signature, compared with `own_sig` over the settled types
+    /// (rules/tail_call.rs `tail_call_signatures`).
+    pub tail_calls: Vec<crate::rules::tail_call::PendingTailCall, Alloc<'a>>,
     /// Unsizing pairs `(source, target)` deferred while `source` held an unresolved variable,
     /// alias, or opaque type facing a `dyn` object (`coerce_unsized` / `coerce_unsized_adt`):
     /// consulted by `resolve_dyn_metadata_unsized` when a pending `<V as Pointee>::Metadata ==
@@ -846,6 +858,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             inferred_err_var: None,
             inferred_err_coercions: Vec::new_in(alloc),
             deferred_try_obs: Vec::new_in(alloc),
+            own_sig: None,
+            tail_calls: Vec::new_in(alloc),
             deferred_dyn_unsizes: Vec::new_in(alloc),
             alloc,
         })
@@ -1050,6 +1064,27 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// `CoerceMany::coerce` (and `coerce_forced_unit` for [`Source::Unit`]). A mismatch is
     /// reported at the source's own expression: the forced `()` names the block, `break` or
     /// `return` it stands for, so no finding of a site has an empty place.
+    /// The hint a site's next source is checked with (`coerce.expected_ty()` in rustc's
+    /// `check_expr_array`, `check_expr_break` and `check_return_or_body_tail`). While the site's
+    /// expected type is an unresolved type variable, the merged type so far is the hint: rustc
+    /// binds that variable when the first source is coerced to it, but `coerce_many_push` leaves
+    /// it unbound on source 0 so later sources may widen the LUB (#2889). Without this a later
+    /// tuple `(b"xy", &w)` after `(b"ab" as &[u8], &v)` had no field-wise expectation, kept
+    /// `&[u8; 2]`, and was refused (E0308 IncompatibleArms). The hint only guides the source's
+    /// own coercions (a tuple's fields, a closure's signature, a literal's type); the source
+    /// still joins the site through `coerce_many_push`.
+    pub(crate) fn coerce_many_hint(&mut self, site: u32) -> Ty {
+        let cm = self.coerce_many[site as usize];
+        let expected = self.ty.shallow_resolve(cm.expected);
+        if !self.is_ty_var(expected) {
+            return expected;
+        }
+        match cm.final_ty {
+            Some(t) if !self.is_err(t) => t,
+            _ => expected,
+        }
+    }
+
     pub(crate) fn coerce_many_push(&mut self, site: u32, source: Source, ty: Ty) -> Result<(), Stop> {
         let (e, at) = match source {
             Source::Expr(e) => (Some(e), At::Expr(e)),
@@ -2303,6 +2338,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             union_pats: self.union_pats.len(),
             inferred_err_coercions: self.inferred_err_coercions.len(),
             deferred_try_obs: self.deferred_try_obs.len(),
+            tail_calls: self.tail_calls.len(),
             deferred_dyn_unsizes: self.deferred_dyn_unsizes.len(),
         }
     }
@@ -2336,6 +2372,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.union_pats.truncate(s.union_pats);
         self.inferred_err_coercions.truncate(s.inferred_err_coercions);
         self.deferred_try_obs.truncate(s.deferred_try_obs);
+        self.tail_calls.truncate(s.tail_calls);
         self.deferred_dyn_unsizes.truncate(s.deferred_dyn_unsizes);
     }
 
@@ -2551,6 +2588,47 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.mk_list(&v)
     }
 
+    /// Checks written `ConstValue` generic arguments on an ADT in a body against the ADT's
+    /// declared const-parameter types (e.g. `let _: S<N>;` where `S<const B: bool>` and
+    /// `const N: u8 = 1` must report E0308). Only reads `const_params(k)` when at least one
+    /// argument is a `ConstValue`.
+    fn check_adt_const_args(&mut self, k: ItemKey, args: TyList, cause: Cause) -> Result<TyList, Stop> {
+        let len = self.ty.list_len(args);
+        let mut has_const_val = false;
+        for i in 0..len {
+            if matches!(self.view(self.ty.list_get(args, i)), TyView::ConstValue { .. }) {
+                has_const_val = true;
+                break;
+            }
+        }
+        if !has_const_val {
+            return Ok(args);
+        }
+        let consts = self.reads.const_params(k)?;
+        let use_site = if matches!(cause, Cause::Body) { At::Expr(self.body.root) } else { At::of(cause) };
+        let empty = self.mk_list(&[])?;
+        let mut replaced: Option<Vec<Ty, Alloc<'a>>> = None;
+        for i in 0..len {
+            let arg = self.ty.list_get(args, i);
+            let TyView::ConstValue { ty: found, .. } = self.view(arg) else { continue };
+            let Some(declared) = consts.type_of(i) else { continue };
+            let d = self.lower(consts.types, declared, Lower::Args(empty), cause)?;
+            if !self.demand_eq(use_site, d, found)? {
+                let fresh = self.ty.fresh(VarKind::Const)?;
+                let list = replaced.get_or_insert_with(|| self.list(args));
+                if let Ok(idx) = usize::try_from(i)
+                    && let Some(slot) = list.get_mut(idx)
+                {
+                    *slot = fresh;
+                }
+            }
+        }
+        match replaced {
+            Some(v) => self.mk_list(&v),
+            None => Ok(args),
+        }
+    }
+
     fn lower_node(&mut self, at: PTy, node: PNode, types: PTys<'_>, memo: &mut Lowered<'a>, mode: Lower, cause: Cause) -> Result<Ty, Stop> {
         // A trait fn's `impl Trait` at a concrete `Self` (rules/rpitit_use.rs): the projection
         // it is in Rust (RFC 3425; the Reference, "Impl trait"), which the impl's row
@@ -2592,7 +2670,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             PNode::Slice(t) => TyView::Slice(Self::lowered(memo, t)?),
             PNode::Pat(t, l) => TyView::Pat(Self::lowered(memo, t)?, self.lowered_list(memo, types, l)?),
-            PNode::Adt(k, l) => TyView::Adt(k, self.lowered_list(memo, types, l)?),
+            PNode::Adt(k, l) => {
+                let args = self.lowered_list(memo, types, l)?;
+                let args = if matches!(mode, Lower::Body) { self.check_adt_const_args(k, args, cause)? } else { args };
+                TyView::Adt(k, args)
+            }
             PNode::FnDef(k, l) => TyView::FnDef(k, self.lowered_list(memo, types, l)?),
             PNode::FnPtr(l, h) => TyView::FnPtr(self.lowered_list(memo, types, l)?, h),
             // A closure of another body: its identity from the record, its signature and kind
@@ -2858,7 +2940,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if self.dyn_seen.contains(&principal) {
             return Ok(());
         }
-        match crate::dyn_compat::verdict(&mut self.reads, principal)? {
+        let plant = match self.plant {
+            #[cfg(test)]
+            Plant::DynAllCompatible => crate::dyn_compat::DynPlant::AllCompatible,
+            _ => crate::dyn_compat::DynPlant::None,
+        };
+        match crate::dyn_compat::verdict_planted(&mut self.reads, principal, plant)? {
             crate::dyn_compat::Verdict::Compatible => {}
             crate::dyn_compat::Verdict::Not { trait_, by, member, rule } => {
                 self.errors += 1;
@@ -2987,6 +3074,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             self.missing_lang(item, at);
         }
         Ok(got)
+    }
+
+    /// What the value path or ctor at expression `x` resolved to, if the walk recorded it
+    /// (`defs`, the last row for `x`).
+    pub(crate) fn expr_def(&self, x: ExprId) -> Option<Def> {
+        self.defs.iter().rev().find(|(at, _)| matches!(at, At::Expr(y) if *y == x)).map(|&(_, d)| d)
     }
 
     /// Records `DiagCode::MissingLangItem` naming `item` at `at`. The body is tainted.
@@ -3223,7 +3316,7 @@ fn normalization_follows_a_variable_bound_to_a_projection() {
     use blaze_solve::term::Ty as SolverTy;
     use blaze_solve::tys::Relate;
 
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut world = Fx::new();
     let trait_ = world.tr("HasOutput", 1, std::vec![], &["Output"]);
     let boolean = world.ty(PNode::Bool);

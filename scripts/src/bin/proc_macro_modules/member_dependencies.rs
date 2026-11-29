@@ -54,7 +54,7 @@ pub(super) fn implicit_features<'d, 't, 'a>(doc: &'d Document<'t, Alloc<'a>>, ki
     }
     let mut out = ASortedSet::new_in(alloc);
     let targets = root.get("target").into_iter().flat_map(|table| table.children());
-    for scope in std::iter::once(root).chain(targets) {
+    for scope in core::iter::once(root).chain(targets) {
         for table in kinds.iter().filter_map(|kind| scope.get(kind)) {
             for dep in table.children() {
                 let declared = features.and_then(|table| table.get(dep.key())).is_some();
@@ -176,7 +176,7 @@ impl<'d, 't, 'a> MemberDependencies<'d, 't, 'a> {
             closure: Closure { enabled: ASortedMap::new_in(alloc), forwards: AVec::new_in(alloc) },
         };
         let targets = root.get("target").into_iter().flat_map(|table| table.children());
-        for scope in std::iter::once(root).chain(targets) {
+        for scope in core::iter::once(root).chain(targets) {
             if let Some(dev) = scope.get("dev-dependencies") {
                 selection.removed_keys.extend(dev.children().map(|dep| dep.key()));
                 selection.removed.push(dev);

@@ -54,11 +54,13 @@ blaze-proc-macro = { workspace = true, features = ["runtime"] }
 # records read by blaze-world's `ScriptRecords`, laid over the host by `ScriptCx`.
 blaze-world = { workspace = true, features = ["procs-run"] }
 blaze-build-script.workspace = true
-# `run::refusals`: names, check, build and emit of one small program, for the `extensions`
+# `run::build_new` and `RunError::refusals`: names, check, build and emit of one small program, for the `extensions`
 # example's probe of each language extension. By path, as blaze-lower.
 blaze-ladder.workspace = true
 # The frame `Front2::new` keeps a body's local items in (tempo_front).
 blaze-mem.workspace = true
+# examples/names_load: a source record's file name, its key's digits.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

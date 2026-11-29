@@ -139,14 +139,15 @@ impl<A: Allocator + Copy> Imports<A> {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-    use std::cell::Cell;
+    use core::cell::Cell;
+
+    use blaze_own::testing::TestHeap;
 
     use super::{Absent, BadName, Imports, SymbolId};
 
     #[test]
     fn each_name_is_one_symbol_resolved_once() {
-        let mut i = Imports::new_in(Global);
+        let mut i = Imports::new_in(TestHeap);
         let write = i.intern("write").unwrap();
         let exit = i.intern("exit").unwrap();
         assert_eq!(i.intern("write"), Ok(write), "a name named twice is one symbol");
@@ -162,7 +163,7 @@ mod tests {
                         _ => None,
                     }
                 },
-                Global,
+                TestHeap,
             )
             .unwrap();
         assert_eq!((r.get(write), r.get(exit), asked.get()), (0x1000, 0x2000, 2), "one lookup per symbol");
@@ -172,11 +173,11 @@ mod tests {
 
     #[test]
     fn an_absent_symbol_is_refused_by_name() {
-        let mut i = Imports::new_in(Global);
+        let mut i = Imports::new_in(TestHeap);
         for n in ["write", "blaze_absent_one", "blaze_absent_two"] {
             i.intern(n).unwrap();
         }
-        let Err(e) = i.resolve(|n| (n == "write").then_some(8), Global) else { panic!("resolved") };
+        let Err(e) = i.resolve(|n| (n == "write").then_some(8), TestHeap) else { panic!("resolved") };
         assert_eq!(e, Absent { name: "blaze_absent_one", others: 1 });
         assert_eq!(e.to_string(), "the program imports `blaze_absent_one`, which no loaded library defines (1 more imported symbols are absent)");
     }

@@ -16,25 +16,79 @@
 //! The scene is loaded into the app's own world (`harness_native::scene::world`: the app's tokens, the `ui.*` prims with
 //! the `cue.*` moves and `voice.*` voices, and the `hn.*` widgets), so a video names the same tokens and is made of the
 //! same parts as the app, and declares only what is its own. Its directory holds the media its `Picture`s name.
+//!
+//! A driver over Metal, VideoToolbox and AVFoundation, entered through bstd (`run_with_heap`: its arguments, its standard
+//! error and the process heap are grants `main` hands down; every collection here is in that heap). PNGs are bstd's
+//! (`bstd::image::encode`). The files it writes (the wav, the pngs, the old mp4's removal) go through `main`'s `Fs` grant
+//! ([`place`]: an absolute path's directory as a second tree, `Fs::home`; a relative one beneath where the command
+//! started), and the encoder's waits through its `Clock` grant. Left on std: the scene's directory, a `std::path` the
+//! painter takes (`Painter::media`, harness-native-render's), and the mp4's path, which AVAssetWriter takes as a URL.
+//!
+//! macOS only (Metal, VideoToolbox): every item is gated on it, and off macOS the binary is the stub `main` below, so
+//! blaze's workspace check and tests on Linux pass over it.
+#[cfg(target_os = "macos")]
 mod encode;
+#[cfg(target_os = "macos")]
 mod hdr;
 
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
 
+#[cfg(target_os = "macos")]
+use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+#[cfg(target_os = "macos")]
+use blaze_text::{Put, PutDisplay, Show, Shown, Writes, show_with};
+#[cfg(target_os = "macos")]
+use bstd::clock::Clock as HostClock;
+#[cfg(target_os = "macos")]
+use bstd::entry::{Exit, Os, Status};
+#[cfg(target_os = "macos")]
+use bstd::fs::{Content, Dir, Fs, FsError, HomeError, ReadWrite, Unsynced};
+#[cfg(target_os = "macos")]
+use bstd::path::PathError;
+#[cfg(target_os = "macos")]
+use bstd::image::{Color, Depth, Image, ImageError};
+#[cfg(target_os = "macos")]
+use bstd::io::Missing;
+#[cfg(target_os = "macos")]
+use bstd::mem::Heap;
+#[cfg(target_os = "macos")]
+use bstd::out::{Out, OutError};
+#[cfg(target_os = "macos")]
+use bstd::{Cx, Io};
+#[cfg(target_os = "macos")]
 use harness_native_api::Clock;
+#[cfg(target_os = "macos")]
 use harness_native_flecs::prelude::*;
+#[cfg(target_os = "macos")]
 use harness_native_render::draw::Draw;
-use harness_native_render::gpu::{Dest, Renderer};
+#[cfg(target_os = "macos")]
+use harness_native_render::gpu::{Dest, Renderer, RendererError};
+#[cfg(target_os = "macos")]
 use harness_native_render::pack::Frame;
-use harness_native_render::paint::Painter;
+#[cfg(target_os = "macos")]
+use harness_native_render::paint::{Painter, PainterOpts, Upload};
+#[cfg(target_os = "macos")]
 use harness_native_render::text::TypeLook;
+#[cfg(target_os = "macos")]
 use harness_native_ui_draw_api::Paint;
+#[cfg(target_os = "macos")]
 use harness_native_ui_layout_api::Viewport;
+#[cfg(target_os = "macos")]
 use harness_native_ui_node_api::Laid;
+#[cfg(target_os = "macos")]
+use harness_native_ui_timeline::CueErrors;
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("harness-video: videos are rendered with Metal and VideoToolbox, on macOS only (README.md)");
+    std::process::exit(1)
+}
 
 /// A scene's video: the root node it is on is the frame, `width` by `height` points drawn at `scale` device pixels a
 /// point, `fps` frames a second for `seconds`.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[cfg(target_os = "macos")]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Video {
     pub width: f32,
     pub height: f32,
@@ -43,23 +97,128 @@ pub struct Video {
     pub scale: f32,
 }
 
+/// The heap's text, for the paths an error names.
+#[cfg(target_os = "macos")]
+type Text = OwnString<Alloc<'static>>;
+
+/// What the command could not do. `'a` is the command line's: an argument an error names is borrowed from it.
+#[cfg(target_os = "macos")]
+enum VideoError<'a> {
+    /// The arguments are none of the four forms.
+    Usage,
+    /// AT or EVERY is not a number.
+    NotANumber { arg: &'a str },
+    /// The scene's path has no directory to find its media in.
+    NoDirectory { scene: &'a str },
+    /// The app's scene world, a scene file or the painter refused; harness-native and harness-native-render say why in
+    /// text today (their errors become this variant's type when those crates type them).
+    App { why: std::string::String },
+    NoVideo { scene: &'a str },
+    ManyVideos { scene: &'a str, paths: OwnVec<Text, Alloc<'static>> },
+    /// A side, the rate, the length or the scale is not above 0.
+    BadVideo { scene: &'a str, video: Video },
+    /// 4:2:0 needs whole, even sides in pixels.
+    OddPixels { scene: &'a str, video: Video, pw: f32, ph: f32 },
+    /// A `Sound` under the frame with a value out of its range.
+    BadSound { path: Text, at: f32, dur: f32, freq: f32, amp: f32, pos: f32 },
+    ManyMarks { paths: OwnVec<Text, Alloc<'static>> },
+    /// The timeline's cues at a frame.
+    Cues(CueErrors<'static>),
+    /// The painter could not draw nodes of a frame.
+    Painted { frame: u32, time: f32, why: OwnVec<std::string::String, Alloc<'static>> },
+    /// The glyph atlas overflowed: the frame would miss glyphs.
+    AtlasOverflow { frame: u32, time: f32 },
+    NoSoundtrack { scene: &'a str },
+    /// A file (the wav, a png, the old mp4's removal) could not be written at `path`.
+    Write { path: Text, why: WriteWhy },
+    Png { path: Text, why: ImageError },
+    NoMetal,
+    /// The renderer could not be made on the device: a shader, a brand mark or a Metal object.
+    Renderer(RendererError),
+    NoFrames,
+    /// The mp4's encoder, at `out`.
+    Encode { out: &'a str, error: encode::EncodeError },
+    Hdr(hdr::HdrError),
+    /// Standard error refused a line.
+    Said(OutError),
+}
+
+#[cfg(target_os = "macos")]
+const USAGE: &str = "usage: harness-video SCENE.flecs OUT.mp4 | OUT.png AT | DIR/ EVERY | OUT.wav";
+
+#[cfg(target_os = "macos")]
+impl Show for VideoError<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            VideoError::Usage => _ = out.str(USAGE),
+            VideoError::NotANumber { arg } => _ = out.debug(*arg).str(": not a number; ").str(USAGE),
+            VideoError::NoDirectory { scene } => _ = out.str(scene).str(": no directory"),
+            VideoError::App { why } => _ = out.str(why),
+            VideoError::NoVideo { scene } => {
+                out.str(scene).str(": no entity has a Video (the root node of the frame carries one)");
+            }
+            VideoError::ManyVideos { scene, paths } => {
+                out.str(scene).str(": ").int(paths.len()).str(" entities have a Video (").join(paths.iter(), ", ");
+                out.str("); a scene is one video");
+            }
+            VideoError::BadVideo { scene, video } => {
+                out.str(scene).str(": Video ").debug(video).str(": width, height, fps, seconds and scale must all be above 0");
+            }
+            VideoError::OddPixels { scene, video, pw, ph } => {
+                out.str(scene).str(": Video ").debug(video).str(" is ").float(*pw).byte(b'x').float(*ph);
+                out.str(" pixels; 4:2:0 needs whole, even sides");
+            }
+            VideoError::BadSound { path, at, dur, freq, amp, pos } => {
+                out.show(path).str(": sound at ").float(*at).str(" for ").float(*dur).str(" s, ").float(*freq);
+                out.str(" Hz, gain ").float(*amp).str(", pan ").float(*pos);
+                out.str(": Onset, Lasts, Pitch and Gain must be at least 0 and Pan's pos within -1 to 1");
+            }
+            VideoError::ManyMarks { paths } => {
+                out.int(paths.len()).str(" BlazeMarks (").join(paths.iter(), ", ").str("): the soundtrack follows one");
+            }
+            VideoError::Cues(cues) => _ = out.show(cues),
+            VideoError::Painted { frame, time, why } => {
+                out.str("frame ").int(*frame).str(" (").float_fixed(*time, 3).str(" s):\n");
+                out.join(why.iter().map(std::string::String::as_str), "\n");
+            }
+            VideoError::AtlasOverflow { frame, time } => {
+                out.str("frame ").int(*frame).str(" (").float_fixed(*time, 3);
+                out.str(" s): the glyph atlas overflowed; the frame would miss glyphs");
+            }
+            VideoError::NoSoundtrack { scene } => _ = out.str(scene).str(": no BlazeMark and no Sound, so no soundtrack"),
+            VideoError::Write { path, why } => _ = out.show(path).str(": ").show(why),
+            VideoError::Png { path, why } => _ = out.show(path).str(": ").put_display(why),
+            VideoError::NoMetal => _ = out.str("no Metal device"),
+            VideoError::Renderer(e) => _ = out.show(e),
+            VideoError::NoFrames => _ = out.str("no frames to draw"),
+            VideoError::Encode { out: path, error } => _ = out.str(path).str(": ").show(error),
+            VideoError::Hdr(e) => _ = out.show(e),
+            VideoError::Said(e) => _ = out.str("standard error: ").put_display(e),
+        }
+    }
+}
+
 /// The world with the scene loaded, its painter, and the Video it found.
+#[cfg(target_os = "macos")]
 struct Stage {
     world: World,
     painter: Painter,
     video: Video,
     /// The entity that carries the Video: the frame, and what the soundtrack's sounds are under.
     root: u64,
+    /// The heap `main` was granted: the stage's lists and its errors' text.
+    alloc: Alloc<'static>,
 }
 
+#[cfg(target_os = "macos")]
 impl Stage {
-    fn load(scene: &Path) -> Result<Self, String> {
+    fn load(scene: &str, alloc: Alloc<'static>) -> Result<Self, VideoError<'_>> {
+        let app = |why| VideoError::App { why };
         // The app's own world (its tokens, the prims and the `hn.*` widgets), so a video is made of what the app is.
-        let world = harness_native::scene::world()?;
+        let world = harness_native::scene::world().map_err(app)?;
         world.component::<Video>().writable();
-        let dir = scene.parent().ok_or_else(|| format!("{}: no directory", scene.display()))?;
-        let path = scene.to_str().ok_or_else(|| format!("{}: not UTF-8", scene.display()))?;
-        harness_native::scene::load_file(&world, "video", path)?;
+        let dir = Path::new(scene).parent().ok_or(VideoError::NoDirectory { scene })?;
+        harness_native::scene::load_file(&world, "video", scene).map_err(app)?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
@@ -67,67 +226,61 @@ impl Stage {
         harness_native_ui_draw::install(w);
         // The inline components' labels, for the typesetter (which reads no world).
         harness_native_render::inline::install(w);
-        let mut videos = Vec::new();
-        world.new_query::<&Video>().each_entity(|e, v| videos.push((e.path(), (*e.id(), *v))));
+        let mut videos = OwnVec::new_in(alloc);
+        world.new_query::<&Video>().each_entity(|e, v| videos.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), (*e.id(), *v))));
         let (root, video) = match videos.as_slice() {
             [(_, v)] => *v,
-            [] => {
-                return Err(format!(
-                    "{path}: no entity has a Video (the root node of the frame carries one)"
-                ));
-            }
-            many => {
-                return Err(format!(
-                    "{path}: {} entities have a Video ({}); a scene is one video",
-                    many.len(),
-                    many.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
-                ));
+            [] => return Err(VideoError::NoVideo { scene }),
+            _ => {
+                let mut paths = OwnVec::with_capacity_in(videos.len(), alloc);
+                for (p, _) in videos {
+                    paths.push(p);
+                }
+                return Err(VideoError::ManyVideos { scene, paths });
             }
         };
-        if !(video.width > 0.0
-            && video.height > 0.0
-            && video.fps > 0.0
-            && video.seconds > 0.0
-            && video.scale > 0.0)
-        {
-            return Err(format!(
-                "{path}: Video {video:?}: width, height, fps, seconds and scale must all be above 0"
-            ));
+        if !(video.width > 0.0 && video.height > 0.0 && video.fps > 0.0 && video.seconds > 0.0 && video.scale > 0.0) {
+            return Err(VideoError::BadVideo { scene, video });
         }
         let (pw, ph) = (video.width * video.scale, video.height * video.scale);
         if pw.fract() != 0.0 || ph.fract() != 0.0 || pw as u32 % 2 != 0 || ph as u32 % 2 != 0 {
-            return Err(format!(
-                "{path}: Video {video:?} is {pw}x{ph} pixels; 4:2:0 needs whole, even sides"
-            ));
+            return Err(VideoError::OddPixels { scene, video, pw, ph });
         }
-        let mut painter =
-            Painter::new(TypeLook { code_scale: 1.0, plain: true, ..TypeLook::default() });
+        let mut painter = Painter::new(PainterOpts {
+            look: TypeLook { code_scale: 1.0, plain: true, ..TypeLook::default() },
+            forms: harness_native_render::inline::forms(world.world_ref()),
+            alloc,
+        });
         painter.media = Some(dir.to_path_buf());
-        Ok(Self { world, painter, video, root })
+        Ok(Self { world, painter, video, root, alloc })
     }
 
     /// The soundtrack at `sr` Hz: the one `BlazeMark`'s score (if any) and every `Sound` the scene declares, or None for
     /// a scene with neither.
-    fn sound(&self, sr: u32) -> Result<Option<Vec<[f32; 2]>>, String> {
+    fn sound(&self, sr: u32) -> Result<Option<Vec<[f32; 2]>>, VideoError<'static>> {
         use harness_native_blaze::sound::{Note, Voice as V};
         use harness_native_ui_text_api::{BlazeMark, Text};
         use harness_native_ui_timeline_api::{Gain, GlyphsIn, Lasts, Onset, Pan, Pitch, Sound, Voice};
-        let mut marks = Vec::new();
-        self.world.new_query::<&BlazeMark>().each_entity(|e, m| marks.push((e.path(), *m)));
+        let alloc = self.alloc;
+        let mut marks = OwnVec::new_in(alloc);
+        self.world.new_query::<&BlazeMark>().each_entity(|e, m| marks.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), *m)));
         // Each glyph that arrives (a `GlyphsIn`) rings as it does, in time order.
-        let mut glints = Vec::new();
+        let mut glints = OwnVec::new_in(alloc);
         self.world.new_query::<(&GlyphsIn, &Text)>().each(|(g, t)| {
             let n = t.s.as_str().chars().filter(|c| !c.is_whitespace()).count();
-            glints.extend((0..n).map(|i| g.at + g.per * i as f32));
+            for i in 0..n {
+                glints.push(g.at + g.per * i as f32);
+            }
         });
-        glints.sort_by(f32::total_cmp);
+        // Equal times are the same number, so an unstable sort gives the same order every run.
+        glints.sort_unstable_by(f32::total_cmp);
         // The scene's own sounds (a `Sound` and its `Onset` under the frame; the rest default as the voice's prefab would leave them),
         // sorted by time then path so the mix is the same every run.
-        let mut notes = Vec::new();
+        let mut notes = OwnVec::new_in(alloc);
         let mut bad = None;
         self.world.new_query::<(&Sound, &Onset)>().each_entity(|e, (s, o)| {
             // Only the video's own: the app's scene has sounds too (its cues, `hn.sound`).
-            if !std::iter::successors(e.parent(), |p| p.parent()).any(|p| *p.id() == self.root) {
+            if !core::iter::successors(e.parent(), |p| p.parent()).any(|p| *p.id() == self.root) {
                 return;
             }
             let dur = e.try_get::<&Lasts>(|l| l.dur).unwrap_or(0.0);
@@ -135,12 +288,7 @@ impl Stage {
             let amp = e.try_get::<&Gain>(|g| g.amp).unwrap_or(0.0);
             let Pan { pos, sweep } = e.try_get::<&Pan>(|p| *p).unwrap_or_default();
             if !(o.at >= 0.0 && dur >= 0.0 && amp >= 0.0 && freq >= 0.0 && (-1.0..=1.0).contains(&pos)) && bad.is_none() {
-                bad = Some(format!(
-                    "{}: sound at {} for {dur} s, {freq} Hz, gain {amp}, pan {pos}: Onset, Lasts, Pitch and Gain must be \
-                     at least 0 and Pan's pos within -1 to 1",
-                    e.path(),
-                    o.at
-                ));
+                bad = Some(VideoError::BadSound { path: blaze_text::text_in(alloc, |o| o.show(&e.path())), at: o.at, dur, freq, amp, pos });
             }
             let voice = match s.voice {
                 Voice::Bell => V::Bell,
@@ -151,45 +299,41 @@ impl Stage {
                 Voice::Whoosh => V::Whoosh,
                 Voice::Fire => V::Fire,
             };
-            notes.push((e.path(), Note { voice, at: o.at, dur, freq, amp, pan: pos, sweep }));
+            notes.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), Note { voice, at: o.at, dur, freq, amp, pan: pos, sweep }));
         });
         if let Some(err) = bad {
             return Err(err);
         }
-        notes.sort_by(|a, b| a.1.at.total_cmp(&b.1.at).then_with(|| a.0.cmp(&b.0)));
-        let notes: Vec<Note> = notes.into_iter().map(|(_, n)| n).collect();
+        // Paths are unique, so (time, path) is a total order and an unstable sort gives the same mix every run.
+        notes.sort_unstable_by(|a, b| a.1.at.total_cmp(&b.1.at).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+        let mut played = OwnVec::with_capacity_in(notes.len(), alloc);
+        for (_, n) in notes {
+            played.push(n);
+        }
         let mark = match marks.as_slice() {
             [] => None,
             [(_, m)] => Some((m.start, (m.exit > m.start).then_some(m.exit))),
-            many => {
-                return Err(format!(
-                    "{} BlazeMarks ({}): the soundtrack follows one",
-                    many.len(),
-                    many.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
-                ));
+            _ => {
+                let mut paths = OwnVec::with_capacity_in(marks.len(), alloc);
+                for (p, _) in marks {
+                    paths.push(p);
+                }
+                return Err(VideoError::ManyMarks { paths });
             }
         };
-        if mark.is_none() && notes.is_empty() {
+        if mark.is_none() && played.is_empty() {
             return Ok(None);
         }
-        let glints = if mark.is_some() { glints } else { Vec::new() };
-        Ok(Some(harness_native_blaze::sound::soundtrack(sr, self.video.seconds, mark, &glints, &notes, 7)))
+        let glints: &[f32] = if mark.is_some() { &glints } else { &[] };
+        Ok(Some(harness_native_blaze::sound::soundtrack(sr, self.video.seconds, mark, glints, &played, 7)))
     }
 
     fn pixels(&self) -> (u32, u32) {
-        (
-            (self.video.width * self.video.scale) as u32,
-            (self.video.height * self.video.scale) as u32,
-        )
+        ((self.video.width * self.video.scale) as u32, (self.video.height * self.video.scale) as u32)
     }
 
     /// Step the world to frame `i` (`dt` since the last step) and flatten it into a Draw.
-    fn frame(
-        &mut self,
-        i: u32,
-        dt: f32,
-        upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8]),
-    ) -> Result<Draw, String> {
+    fn frame(&mut self, i: u32, dt: f32, upload: &mut Upload<'_>) -> Result<Draw, VideoError<'static>> {
         let v = self.video;
         let time = i as f32 / v.fps;
         let w = self.world.world_ref();
@@ -197,7 +341,7 @@ impl Stage {
         let next = w.try_get::<&Paint>(|p| p.frame).unwrap_or(0).wrapping_add(1);
         self.world.set(Paint { frame: next });
         self.world.set(Clock { time, moving: false });
-        harness_native_ui_timeline::apply(w, time)?;
+        harness_native_ui_timeline::apply(w, time, self.alloc).map_err(VideoError::Cues)?;
         self.painter.typeset(w);
         self.world.progress_time(dt);
         // Words whose size changed lay out again in this frame (bounded, as the app's frame is).
@@ -207,7 +351,7 @@ impl Stage {
             }
             self.world.progress_time(0.0);
         }
-        harness_native_ui_input::end_frame(w);
+        harness_native_ui_input::end_frame_in(w, self.alloc);
         let sc = v.scale;
         let mut d = Draw {
             frame: Frame {
@@ -224,12 +368,11 @@ impl Stage {
             clear: [0.0, 0.0, 0.0, 1.0],
             ..Draw::default()
         };
-        let mut errors = Vec::new();
-        for (id, p) in harness_native_ui_draw::painted(w) {
+        let mut errors = OwnVec::new_in(self.alloc);
+        for &(id, p) in harness_native_ui_draw::painted_in(w, self.alloc).iter() {
             let e = w.entity_from_id(id);
             let Some(laid) = e.try_cloned::<&Laid>() else { continue };
-            let laid =
-                if p.w > 0.0 || p.h > 0.0 { Laid { x: p.x, y: p.y, w: p.w, h: p.h } } else { laid };
+            let laid = if p.w > 0.0 || p.h > 0.0 { Laid { x: p.x, y: p.y, w: p.w, h: p.h } } else { laid };
             if p.alpha <= 0.002 || (p.clipped && (p.clip_w <= 0.0 || p.clip_h <= 0.0)) {
                 continue;
             }
@@ -238,177 +381,327 @@ impl Stage {
             }
         }
         if !errors.is_empty() {
-            return Err(format!("frame {i} ({time:.3} s):\n{}", errors.join("\n")));
+            return Err(VideoError::Painted { frame: i, time, why: errors });
         }
         if self.painter.end_frame() {
-            return Err(format!(
-                "frame {i} ({time:.3} s): the glyph atlas overflowed; the frame would miss glyphs"
-            ));
+            return Err(VideoError::AtlasOverflow { frame: i, time });
         }
         Ok(d)
     }
 }
 
 /// What the command line asked for.
-enum Out {
-    Video(PathBuf),
-    Still(PathBuf, f32),
-    Sheet(PathBuf, f32),
-    Audio(PathBuf),
+#[cfg(target_os = "macos")]
+enum Want<'a> {
+    Video(&'a str),
+    Still(&'a str, f32),
+    Sheet(&'a str, f32),
+    Audio(&'a str),
 }
 
-fn parse(args: &[String]) -> Result<(PathBuf, Out), String> {
-    let usage = "usage: harness-video SCENE.flecs OUT.mp4 | OUT.png AT | DIR/ EVERY | OUT.wav";
-    let num = |s: &String| s.parse::<f32>().map_err(|e| format!("{s:?}: {e}; {usage}"));
-    match args {
-        [scene, out] if out.ends_with(".mp4") => Ok((scene.into(), Out::Video(out.into()))),
-        [scene, out] if out.ends_with(".wav") => Ok((scene.into(), Out::Audio(out.into()))),
-        [scene, out, at] if out.ends_with(".png") => {
-            Ok((scene.into(), Out::Still(out.into(), num(at)?)))
-        }
-        [scene, out, every] if out.ends_with('/') => {
-            Ok((scene.into(), Out::Sheet(out.into(), num(every)?)))
-        }
-        _ => Err(usage.into()),
+#[cfg(target_os = "macos")]
+fn parse<'a>(args: &[&'a str]) -> Result<(&'a str, Want<'a>), VideoError<'a>> {
+    let num = |s: &'a str| s.parse::<f32>().map_err(|_| VideoError::NotANumber { arg: s });
+    match *args {
+        [scene, out] if out.ends_with(".mp4") => Ok((scene, Want::Video(out))),
+        [scene, out] if out.ends_with(".wav") => Ok((scene, Want::Audio(out))),
+        [scene, out, at] if out.ends_with(".png") => Ok((scene, Want::Still(out, num(at)?))),
+        [scene, out, every] if out.ends_with('/') => Ok((scene, Want::Sheet(out, num(every)?))),
+        _ => Err(VideoError::Usage),
     }
 }
 
 /// RGBA8 as read back, over black (the video has no alpha).
+#[cfg(target_os = "macos")]
 fn opaque(px: &mut [u8]) {
     for c in px.chunks_exact_mut(4) {
         c[3] = 255;
     }
 }
 
-fn write_png(path: &Path, px: &[u8], (w, h): (u32, u32)) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()
-        .and_then(|mut wr| wr.write_image_data(px))
-        .map_err(|e| format!("{}: {e}", path.display()))
+/// Why a file named on the command line could not be written ([`place`], then the write).
+#[cfg(target_os = "macos")]
+enum WriteWhy {
+    /// The path is empty or ends in `/`: it names no file.
+    NoName,
+    /// A file directly in `/`: bstd's `Fs` opens no second tree at the root itself.
+    AtRoot,
+    /// A part of the path bstd's `Path` refuses (`.`, `..`, an empty part).
+    Path(PathError),
+    /// The absolute directory could not be opened as a second tree.
+    Home(HomeError),
+    Fs(FsError),
 }
 
-fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (scene, out) = parse(&args)?;
-    let mut stage = Stage::load(&scene)?;
+#[cfg(target_os = "macos")]
+impl Show for WriteWhy {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            WriteWhy::NoName => _ = out.str("names no file"),
+            WriteWhy::AtRoot => _ = out.str("a file directly in / cannot be written (bstd's Fs opens no tree at the root)"),
+            WriteWhy::Path(e) => _ = out.put_display(e),
+            WriteWhy::Home(e) => _ = out.put_display(e),
+            WriteWhy::Fs(e) => _ = out.put_display(e),
+        }
+    }
+}
+
+/// Where a file named on the command line is: its directory through `main`'s `Fs` grant, and its name in it. An
+/// absolute path's directory is a second tree (`Fs::home` over its parent); a relative one is beneath the directory the
+/// command started in (`Fs::root`). A directory not there yet is made by the first file written in it.
+#[cfg(target_os = "macos")]
+struct Place {
+    dir: Dir<ReadWrite>,
+    leaf: bstd::path::Path,
+}
+
+#[cfg(target_os = "macos")]
+fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
+    let (folder, name) = raw.rsplit_once('/').unwrap_or(("", raw));
+    if name.is_empty() {
+        return Err(WriteWhy::NoName);
+    }
+    let leaf = bstd::path::Path::new(name).map_err(WriteWhy::Path)?;
+    let dir = if raw.starts_with('/') {
+        // `/a/b/out.png`: the tree over `/a`, folder `b`; `/a/out.png`: the tree over `/`, folder `a`.
+        let (parent, base) = folder.rsplit_once('/').ok_or(WriteWhy::AtRoot)?;
+        if base.is_empty() {
+            return Err(WriteWhy::AtRoot);
+        }
+        let parent = if parent.is_empty() { "/" } else { parent };
+        fs.home(cx, parent, &bstd::path::Path::new(base).map_err(WriteWhy::Path)?).map_err(WriteWhy::Home)?
+    } else if folder.is_empty() {
+        fs.root()
+    } else {
+        fs.open_dir(cx, &bstd::path::Path::new(folder).map_err(WriteWhy::Path)?).map_err(WriteWhy::Fs)?
+    };
+    Ok(Place { dir, leaf })
+}
+
+/// `bytes` as the whole file at `raw` (a path from the command line), unsynced, as a derived output: a crash may leave
+/// the old file or a prefix, and the command is run again.
+#[cfg(target_os = "macos")]
+fn write_file(cx: &Cx, fs: &Fs, raw: &str, bytes: &[u8], alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+    let fail = |why| VideoError::Write { path: OwnString::from_str_in(raw, alloc), why };
+    let Place { dir, leaf } = place(cx, fs, raw).map_err(fail)?;
+    dir.publish_unsynced(cx, &leaf, Content::bytes(bytes), Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))?;
+    Ok(())
+}
+
+/// The file at `raw` gone, when it is there (AVAssetWriter refuses to write over one).
+#[cfg(target_os = "macos")]
+fn remove_file(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+    let fail = |why| VideoError::Write { path: OwnString::from_str_in(raw, alloc), why };
+    let Place { dir, leaf } = place(cx, fs, raw).map_err(fail)?;
+    dir.remove_unsynced(cx, &leaf, Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))
+}
+
+/// `px` (RGBA8, `w x h`) as a PNG at `path`, encoded by bstd in `alloc`.
+#[cfg(target_os = "macos")]
+fn write_png(cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+    let mut pixels = OwnVec::with_capacity_in(px.len(), alloc);
+    pixels.extend_from_slice(px);
+    let bytes = Image::new(w, h, Color::Rgba, Depth::Eight, pixels).and_then(|image| bstd::image::encode(&image, alloc));
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(why) => return Err(VideoError::Png { path, why }),
+    };
+    write_file(cx, fs, path.as_str(), bytes.as_slice(), alloc)
+}
+
+/// What stops the command before or after its own work: a capability its entry did not grant, or standard error refusing
+/// the line that says why it failed.
+#[cfg(target_os = "macos")]
+enum Entry {
+    Missing(Missing),
+    Said(OutError),
+}
+
+#[cfg(target_os = "macos")]
+impl Show for Entry {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Entry::Missing(m) => _ = out.str("harness-video: ").put_display(m),
+            Entry::Said(e) => _ = out.str("harness-video: standard error: ").put_display(e),
+        }
+    }
+}
+
+/// The bridge bstd's entry needs (it writes a failure's `Display`): the text is `Show`'s.
+#[cfg(target_os = "macos")]
+impl core::fmt::Display for Entry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> Exit {
+    bstd::entry::run_with_heap(Os::process(), run)
+}
+
+/// The grants out of `io` (the arguments, standard error, the file tree and the clock) and the heap, then the command;
+/// its failure said on standard error, `harness-video: ` first.
+#[cfg(target_os = "macos")]
+fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
+    let args = io.need_args().map_err(Entry::Missing)?;
+    let err = io.need_err().map_err(Entry::Missing)?;
+    let fs = io.need_fs().map_err(Entry::Missing)?;
+    let clock = io.need_clock().map_err(Entry::Missing)?;
+    // Nothing below holds the whole world.
+    drop(io);
+    let alloc = heap.alloc();
+    let mut words = OwnVec::new_in(alloc);
+    for word in args.each().skip(1) {
+        words.push(word);
+    }
+    match video(cx, &words, Grants { err: &err, fs: &fs, clock }, alloc) {
+        Ok(()) => Ok(Status::OK),
+        Err(e) => {
+            err.line(cx, show_with(|o| _ = o.str("harness-video: ").show(&e))).map_err(Entry::Said)?;
+            Ok(Status::FAILED)
+        }
+    }
+}
+
+/// What [`video`] is granted by `main` beside its heap.
+#[cfg(target_os = "macos")]
+struct Grants<'g> {
+    /// Progress and the closing line.
+    err: &'g Out,
+    /// The files it writes.
+    fs: &'g Fs,
+    /// The encoder's bounded waits.
+    clock: HostClock,
+}
+
+/// The command: what `args` asks for, made from the scene; progress and the closing line on `err`.
+#[cfg(target_os = "macos")]
+fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static>) -> Result<(), VideoError<'a>> {
+    let Grants { err, fs, clock } = grants;
+    let say = |line: &dyn Fn(&mut dyn Put)| err.line(cx, show_with(line)).map_err(VideoError::Said);
+    let (scene, want) = parse(args)?;
+    let mut stage = Stage::load(scene, alloc)?;
     let v = stage.video;
     const SR: u32 = 48_000;
-    if let Out::Audio(path) = &out {
-        let sound = stage
-            .sound(SR)?
-            .ok_or_else(|| format!("{}: no BlazeMark and no Sound, so no soundtrack", scene.display()))?;
-        std::fs::write(path, harness_native_blaze::sound::wav(SR, &sound))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        eprintln!("harness-video: wrote {} ({} s at {SR} Hz)", path.display(), v.seconds);
+    if let Want::Audio(path) = want {
+        let sound = stage.sound(SR)?.ok_or(VideoError::NoSoundtrack { scene })?;
+        write_file(cx, fs, path, harness_native_blaze::sound::wav_in(alloc, SR, &sound).as_slice(), alloc)?;
+        say(&|o| _ = o.str("harness-video: wrote ").str(path).str(" (").float(v.seconds).str(" s at ").int(SR).str(" Hz)"))?;
         return Ok(());
     }
     let (pw, ph) = stage.pixels();
-    let mut renderer =
-        Renderer::new(objc2_metal::MTLCreateSystemDefaultDevice().ok_or("no Metal device")?);
+    let mut renderer = Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or(VideoError::NoMetal)?, alloc)
+        .map_err(VideoError::Renderer)?;
     let tex = renderer.offscreen(pw as usize, ph as usize);
     let total = (v.seconds * v.fps).round() as u32;
     let dt = 1.0 / v.fps;
     // Which frames to write: every one, one, or one every so often. Every frame before the last wanted one is stepped,
     // so springs and transitions are where they would be in the video.
-    let wanted: Vec<u32> = match &out {
-        Out::Video(_) => (0..total).collect(),
-        Out::Audio(_) => unreachable!("written above"),
-        Out::Still(_, at) => vec![((at * v.fps).round() as u32).min(total.saturating_sub(1))],
-        Out::Sheet(_, every) => {
-            let step = ((every * v.fps).round() as u32).max(1);
-            (0..total).step_by(step as usize).collect()
+    let mut wanted = OwnVec::new_in(alloc);
+    match want {
+        Want::Video(_) => {
+            for i in 0..total {
+                wanted.push(i);
+            }
         }
-    };
-    let last = *wanted.last().ok_or("no frames to draw")?;
-    let mut encoder = match &out {
-        Out::Video(path) => Some(encode::Encoder::new(
-            renderer.device(),
-            path,
-            (pw, ph),
-            v.fps,
-            stage.sound(SR)?.map(|s| (SR, s)),
-        )?),
+        Want::Audio(_) => unreachable!("written above"),
+        Want::Still(_, at) => wanted.push(((at * v.fps).round() as u32).min(total.saturating_sub(1))),
+        Want::Sheet(_, every) => {
+            let step = ((every * v.fps).round() as u32).max(1);
+            for i in (0..total).step_by(step as usize) {
+                wanted.push(i);
+            }
+        }
+    }
+    let last = *wanted.last().ok_or(VideoError::NoFrames)?;
+    let mut encoder = match want {
+        Want::Video(out) => {
+            let sound = stage.sound(SR)?.map(|s| (SR, s));
+            remove_file(cx, fs, out, alloc)?;
+            Some(encode::Encoder::new(renderer.device(), out, (pw, ph), v.fps, sound, clock).map_err(|error| VideoError::Encode { out, error })?)
+        }
         _ => None,
     };
-    if let Out::Sheet(dir, _) = &out {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    let hdr = match &out {
-        Out::Video(_) => Some(hdr::P010::new(renderer.device(), pw, ph)?),
+    // A sheet's directory is made by its first png (`place`).
+    let hdr = match want {
+        Want::Video(_) => Some(hdr::P010::new(renderer.device(), pw, ph).map_err(VideoError::Hdr)?),
         _ => None,
     };
     let mut next = wanted.iter().peekable();
     for i in 0..=last {
         let r = &renderer;
-        let draw = stage.frame(i, if i == 0 { 0.0 } else { dt }, &mut |x, y, gw, gh, b| {
-            r.upload_atlas(x, y, gw, gh, b)
-        })?;
+        let draw = stage.frame(i, if i == 0 { 0.0 } else { dt }, &mut |x, y, gw, gh, b| r.upload_atlas(x, y, gw, gh, b))?;
         if next.peek() != Some(&&i) {
             continue;
         }
         next.next();
         renderer.render(&draw, Dest::Texture(tex.clone()));
-        if let Some(enc) = encoder.as_mut() {
-            let target = enc.target()?;
-            hdr.as_ref().ok_or("hdr: no P010 pass")?.convert(&tex, &target.luma, &target.chroma)?;
-            enc.encode(target, i)?;
+        if let (Some(enc), Want::Video(out)) = (encoder.as_mut(), want) {
+            let encoding = |error| VideoError::Encode { out, error };
+            let target = enc.target().map_err(encoding)?;
+            hdr.as_ref().ok_or(VideoError::NoFrames)?.convert(&tex, &target.luma, &target.chroma).map_err(VideoError::Hdr)?;
+            enc.encode(cx, target, i).map_err(encoding)?;
             if i % 60 == 0 {
-                eprintln!("harness-video: frame {i}/{total}");
+                say(&|o| _ = o.str("harness-video: frame ").int(i).byte(b'/').int(total))?;
             }
             continue;
         }
         let mut px = renderer.read(&tex);
         opaque(&mut px);
-        match &out {
-            Out::Video(_) => unreachable!("encoded above"),
-            Out::Still(path, _) => write_png(path, &px, (pw, ph))?,
-            Out::Sheet(dir, _) => write_png(
-                &dir.join(format!("{:05}.png", (i as f32 / v.fps * 1000.0).round() as u32)),
-                &px,
-                (pw, ph),
-            )?,
-            Out::Audio(_) => unreachable!("written above"),
+        match want {
+            Want::Video(_) => unreachable!("encoded above"),
+            Want::Still(path, _) => write_png(cx, fs, OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
+            Want::Sheet(dir, _) => {
+                let ms = (i as f32 / v.fps * 1000.0).round() as u32;
+                let sep = if dir.ends_with('/') { "" } else { "/" };
+                let path = blaze_text::text_in(alloc, |o| o.str(dir).str(sep).int_zeros(ms, 5).str(".png"));
+                write_png(cx, fs, path, &px, (pw, ph), alloc)?;
+            }
+            Want::Audio(_) => unreachable!("written above"),
         }
     }
-    if let Some(enc) = encoder {
-        enc.finish()?;
+    if let (Some(enc), Want::Video(out)) = (encoder, want) {
+        enc.finish(cx).map_err(|error| VideoError::Encode { out, error })?;
     }
     let peak = hdr.as_ref().map_or(0.0, hdr::P010::peak_nits);
-    let what = match &out {
-        Out::Video(p) => format!(
-            "{} ({total} frames, {pw}x{ph} at {} fps, HDR10, brightest pixel {peak:.0} nits)",
-            p.display(),
-            v.fps
-        ),
-        Out::Still(p, at) => format!("{} (at {at} s)", p.display()),
-        Out::Sheet(d, _) => format!("{} ({} frames)", d.display(), wanted.len()),
-        Out::Audio(_) => unreachable!("written above"),
-    };
-    eprintln!("harness-video: wrote {what}");
+    say(&|o| {
+        o.str("harness-video: wrote ");
+        match want {
+            Want::Video(p) => {
+                o.str(p).str(" (").int(total).str(" frames, ").int(pw).byte(b'x').int(ph).str(" at ").float(v.fps);
+                o.str(" fps, HDR10, brightest pixel ").float_fixed(peak, 0).str(" nits)");
+            }
+            Want::Still(p, at) => _ = o.str(p).str(" (at ").float(at).str(" s)"),
+            Want::Sheet(d, _) => _ = o.str(d).str(" (").int(wanted.len()).str(" frames)"),
+            Want::Audio(_) => unreachable!("written above"),
+        }
+    })?;
     Ok(())
-}
-
-fn main() {
-    if let Err(e) = run() {
-        eprintln!("harness-video: {e}");
-        std::process::exit(1);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The test heap (blaze-own's `testing`), in place of the grant `main` is handed.
+    fn heap() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
+    /// Show `e` as text, for a test's panic.
+    fn said(e: &VideoError<'_>) -> Text {
+        blaze_text::text_in(heap(), |o| o.show(e))
+    }
+
     /// The shipped video loads into the app's scene: a token or prim it names that the app renamed fails here, not at
-    /// render. `cargo test -p harness-video`.
+    /// render. `blaze test crates/harness/harness-video`.
     #[test]
     fn launch_loads() {
         let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("scene/launch.flecs");
-        let stage = Stage::load(&scene).unwrap_or_else(|e| panic!("{e}"));
-        assert!(stage.sound(8_000).unwrap_or_else(|e| panic!("{e}")).is_some(), "the mark has a soundtrack");
+        let scene = scene.to_str().unwrap_or_else(|| panic!("{}: not UTF-8", scene.display()));
+        let stage = Stage::load(scene, heap()).unwrap_or_else(|e| panic!("{}", said(&e)));
+        assert!(stage.sound(8_000).unwrap_or_else(|e| panic!("{}", said(&e))).is_some(), "the mark has a soundtrack");
     }
 
     /// A video is made of what the app is: an app widget (`hn.*`) on the app's tokens, moved by a shared `cue.*`, with a
@@ -424,18 +717,19 @@ mod tests {
                  Fill: $tone_ground\n  badge : hn.Badge {{\n    cue.FadeIn show(at: 0.2, dur: 0.5)\n  }}\n{inside}}}\n"
             )
         };
+        let path = scene.to_str().unwrap_or_else(|| panic!("{}: not UTF-8", scene.display()));
         let load = |src: String| {
             std::fs::write(&scene, src).unwrap_or_else(|e| panic!("{}: {e}", scene.display()));
-            Stage::load(&scene).unwrap_or_else(|e| panic!("{e}"))
+            Stage::load(path, heap()).unwrap_or_else(|e| panic!("{}", said(&e)))
         };
         let silent = load(video(""));
-        assert!(silent.sound(8_000).unwrap_or_else(|e| panic!("{e}")).is_none(), "the app's own sounds are not the video's");
+        assert!(silent.sound(8_000).unwrap_or_else(|e| panic!("{}", said(&e))).is_none(), "the app's own sounds are not the video's");
         let mut rings = load(video("  ding : voice.Bell {\n    Onset: {at: 0.1}\n  }\n"));
-        let sound = rings.sound(8_000).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("the bell is silent"));
+        let sound = rings.sound(8_000).unwrap_or_else(|e| panic!("{}", said(&e))).unwrap_or_else(|| panic!("the bell is silent"));
         assert!(sound.iter().any(|s| s[0] != 0.0 || s[1] != 0.0), "the bell is silent");
         // The cue moves the app's widget: faded out before it starts, there after it ends.
         let fade = |stage: &mut Stage, i: u32| {
-            stage.frame(i, 0.1, &mut |_, _, _, _, _| {}).unwrap_or_else(|e| panic!("{e}"));
+            stage.frame(i, 0.1, &mut |_, _, _, _, _| {}).unwrap_or_else(|e| panic!("{}", said(&e)));
             let badge = stage.world.world_ref().lookup("clip::badge");
             badge.try_get::<&harness_native_ui_motion_api::Pose>(|p| p.fade).unwrap_or_else(|| panic!("clip.badge has no Pose"))
         };

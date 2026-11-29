@@ -12,6 +12,11 @@
 //!   app's and the host's messages are handled on their main threads, where AppKit, Metal's textures and CEF's UI
 //!   thread are, with no thread of ours blocking in the kernel.
 //!
+//! Driver over Mach, bootstrap, libdispatch and IOSurface: every call here is an FFI call into libsystem or a
+//! framework, and the one piece of logic, the message layout, is the sans-IO [`codec`]. Memory comes from the caller:
+//! a send encodes into the `Alloc` it is handed, a receive copies the body into the `Alloc` it is handed, and a
+//! [`Source`] keeps the `Alloc<'static>` it was built with for its buffer, its context and each message's body.
+//!
 //! Private interfaces (rule macos-private-apis): `bootstrap_check_in` for a name no launchd plist declares is
 //! undocumented, and wins over the alternatives: XPC's mach services need a launchd job, global IOSurfaces
 //! (`kIOSurfaceIsGlobal`, deprecated) are readable by any process of any user, and passing ports to a spawned child
@@ -23,8 +28,18 @@
 //! [`SendError::Full`] (the host drops that frame) instead of stalling the sender's main thread. Each receive port's queue
 //! is [`QUEUE_LIMIT`] deep.
 #![cfg(target_vendor = "apple")]
-use std::ffi::{CString, c_char, c_int, c_void};
-use std::fmt;
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
+
+use core::ffi::{CStr, c_char, c_int, c_void};
+
+use blaze_own::{ABox, AVec, Alloc, AllocFailure, Box, FixedVec, OsStr, Vec};
+use blaze_text::{Put, Show, Writes};
 
 pub mod codec;
 pub mod iosurface;
@@ -43,6 +58,8 @@ pub const QUEUE_LIMIT: u32 = 1024;
 /// The most messages one [`Source`] callback drains before it returns to the queue (dispatch calls it again while more
 /// wait), so one busy sender cannot starve the main thread.
 const DRAIN_MAX: usize = 256;
+/// bootstrap's `name_t`: a service name and its NUL (`BOOTSTRAP_MAX_NAME_LEN`, servers/bootstrap_defs.h).
+const BOOTSTRAP_MAX_NAME_LEN: usize = 128;
 
 const KERN_SUCCESS: kern_return_t = 0;
 const MACH_PORT_NULL: mach_port_t = 0;
@@ -80,60 +97,187 @@ fn task() -> mach_port_t {
     unsafe { mach_task_self_ }
 }
 
-fn kr_text(kr: kern_return_t) -> String {
-    // SAFETY: mach_error_string returns a static C string for any code.
-    let s = unsafe { std::ffi::CStr::from_ptr(mach_error_string(kr)) };
-    format!("{} (0x{kr:x})", s.to_string_lossy())
-}
+/// A `kern_return_t` a Mach call gave; its text is the kernel's words (`mach_error_string`) and the code in hex.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Kern(pub i32);
 
-/// Why a Mach call failed, naming the call, the service or port, and the kernel's words.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(pub String);
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+impl Show for Kern {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        // SAFETY: mach_error_string returns a static NUL-terminated C string for any code.
+        let words = unsafe { CStr::from_ptr(mach_error_string(self.0)) };
+        out.show(OsStr::from_bytes(words.to_bytes())).str(" (0x").hex(self.0 as u32).str(")");
     }
 }
 
-impl std::error::Error for Error {}
-
-/// Why a send failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SendError {
-    /// The receiver's queue is full (it stopped draining): nothing was sent.
-    Full,
-    /// The receiver is gone (its receive right was destroyed): nothing was sent, and nothing will be.
-    Dead,
-    /// The message is too big ([`MAX_BODY`], [`MAX_PORTS`]), or the kernel refused it: the words name which.
-    Other(String),
+/// Why a Mach call failed, naming the call and the port, with the kernel's words. A bootstrap error does not repeat
+/// the service's name: the caller passed it and names it in its own context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The bootstrap service name holds a NUL at byte `at`.
+    NameNul { at: usize },
+    /// The bootstrap service name is `len` bytes, past `name_t`'s 127 and its NUL.
+    NameTooLong { len: usize },
+    /// `mach_port_allocate(receive)` refused.
+    Allocate { kr: Kern },
+    /// `mach_port_set_attributes(qlimit QUEUE_LIMIT)` on `port` refused.
+    QueueLimit { port: u32, kr: Kern },
+    /// `bootstrap_check_in`: another process already serves the name.
+    CheckInActive,
+    /// `bootstrap_check_in`: this process is in another bootstrap namespace than its launchd session.
+    CheckInNotPrivileged,
+    /// `bootstrap_check_in` refused for another reason.
+    CheckIn { kr: Kern },
+    /// `bootstrap_look_up`: no process serves the name.
+    LookUpUnknown,
+    /// `bootstrap_look_up` refused for another reason.
+    LookUp { kr: Kern },
+    /// `mach_port_insert_right(make send)` on `port` refused.
+    MakeSend { port: u32, kr: Kern },
+    /// `mach_msg(receive)` on `port` refused.
+    Receive { port: u32, kr: Kern },
+    /// A message on `port` is not one of harness's.
+    Message { port: u32, why: codec::DecodeError },
+    /// A receive on `port` had no memory for its buffer or the message's body.
+    NoMemory { port: u32, why: AllocFailure },
+    /// `dispatch_source_create(mach recv)` for `port` returned NULL.
+    DispatchSource { port: u32 },
+    /// `IOSurfaceCreateMachPort` returned MACH_PORT_NULL.
+    SurfacePort,
+    /// `IOSurfaceLookupFromMachPort(port)` found no surface.
+    SurfaceLookup { port: u32 },
 }
 
-impl fmt::Display for SendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Full => f.write_str("the receiver's Mach queue is full (it is not draining)"),
-            Self::Dead => f.write_str("the receiver's Mach port is dead (its process ended or dropped it)"),
-            Self::Other(s) => f.write_str(s),
+impl Show for Error {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            Self::NameNul { at } => _ = out.str("the bootstrap service name has a NUL at byte ").int(at),
+            Self::NameTooLong { len } => {
+                out.str("the bootstrap service name is ").int(len).str(" bytes, past bootstrap's ").int(BOOTSTRAP_MAX_NAME_LEN - 1);
+            }
+            Self::Allocate { kr } => _ = out.str("mach_port_allocate(receive): ").show(&kr),
+            Self::QueueLimit { port, kr } => {
+                out.str("mach_port_set_attributes(qlimit ").int(QUEUE_LIMIT).str(") on port ").int(port).str(": ").show(&kr);
+            }
+            Self::CheckInActive => {
+                out.str("the bootstrap service is already served by another process (another harness browser host for this HARNESS_HOME is running)");
+            }
+            Self::CheckInNotPrivileged => {
+                out.str("bootstrap_check_in: not privileged (this process is in another bootstrap namespace than its launchd session; start the daemon from the logged-in session, not over ssh)");
+            }
+            Self::CheckIn { kr } => _ = out.str("bootstrap_check_in: ").show(&kr),
+            Self::LookUpUnknown => {
+                out.str("the bootstrap service is not served (the harness browser host is not running, or runs in another bootstrap namespace)");
+            }
+            Self::LookUp { kr } => _ = out.str("bootstrap_look_up: ").show(&kr),
+            Self::MakeSend { port, kr } => _ = out.str("mach_port_insert_right(make send) on port ").int(port).str(": ").show(&kr),
+            Self::Receive { port, kr } => _ = out.str("mach_msg(receive) on port ").int(port).str(": ").show(&kr),
+            Self::Message { port, why } => _ = out.str("a message on port ").int(port).str(": ").show(&why),
+            Self::NoMemory { port, why } => {
+                out.str("a receive on port ").int(port).str(" had no memory: ").str(why.what()).str(" refused");
+            }
+            Self::DispatchSource { port } => _ = out.str("dispatch_source_create(mach recv) for port ").int(port).str(" returned NULL"),
+            Self::SurfacePort => _ = out.str("IOSurfaceCreateMachPort returned MACH_PORT_NULL"),
+            Self::SurfaceLookup { port } => _ = out.str("IOSurfaceLookupFromMachPort(port ").int(port).str(") found no surface"),
         }
     }
 }
 
-impl std::error::Error for SendError {}
+/// The bridge `{}` and `core::error::Error` need; the text is [`Show`]'s.
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+/// For `unwrap` in tests: the same text.
+impl core::fmt::Debug for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// Why a send failed. Nothing was sent in any case.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    /// The receiver's queue is full (it stopped draining).
+    Full,
+    /// The receiver is gone (its receive right was destroyed), and nothing will be sent to it.
+    Dead,
+    /// The sender holds no send right to a receiver yet (the other side has not linked).
+    NoRight,
+    /// The message is `body` bytes and `ports` rights, over [`MAX_BODY`] or [`MAX_PORTS`].
+    TooBig { body: usize, ports: usize },
+    /// No memory to lay the message out in.
+    NoMemory { why: AllocFailure },
+    /// `mach_msg(send)` to `port` refused for another reason.
+    Kernel { port: u32, kr: Kern },
+}
+
+impl Show for SendError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            Self::Full => _ = out.str("the receiver's Mach queue is full (it is not draining)"),
+            Self::Dead => _ = out.str("the receiver's Mach port is dead (its process ended or dropped it)"),
+            Self::NoRight => _ = out.str("no send right to the receiver is held (the other side has not linked)"),
+            Self::TooBig { body, ports } => {
+                out.str("a Mach message of ")
+                    .int(body)
+                    .str(" bytes and ")
+                    .int(ports)
+                    .str(" ports is over the limit (")
+                    .int(MAX_BODY)
+                    .str(" bytes, ")
+                    .int(MAX_PORTS)
+                    .str(" ports)");
+            }
+            Self::NoMemory { why } => _ = out.str("no memory to lay out a Mach message: ").str(why.what()).str(" refused"),
+            Self::Kernel { port, kr } => _ = out.str("mach_msg(send) to port ").int(port).str(": ").show(&kr),
+        }
+    }
+}
+
+/// The bridge `{}` and `core::error::Error` need; the text is [`Show`]'s.
+impl core::fmt::Display for SendError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+/// For `assert_eq!` and `unwrap` in tests: the same text.
+impl core::fmt::Debug for SendError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+impl core::error::Error for SendError {}
 
 /// A receive right this process owns (destroyed on drop).
-#[derive(Debug)]
 pub struct RecvPort(mach_port_t);
 
 /// A send right this process owns (its reference released on drop).
-#[derive(Debug)]
 pub struct SendRight(mach_port_t);
 
-/// One message received: its bytes and the send rights it carried, in order.
-#[derive(Debug)]
-pub struct Msg {
-    pub body: Vec<u8>,
-    pub ports: Vec<SendRight>,
+/// One message received: its bytes, in the allocator the receive was handed, and the send rights it carried, in order.
+pub struct Msg<'a> {
+    pub body: AVec<'a, u8>,
+    pub ports: FixedVec<SendRight, MAX_PORTS>,
+}
+
+/// `service` as bootstrap's `name_t`: its bytes and a NUL, refused naming the NUL or the length.
+fn name_t(service: &str) -> Result<[u8; BOOTSTRAP_MAX_NAME_LEN], Error> {
+    let bytes = service.as_bytes();
+    if let Some(at) = bytes.iter().position(|&b| b == 0) {
+        return Err(Error::NameNul { at });
+    }
+    if bytes.len() >= BOOTSTRAP_MAX_NAME_LEN {
+        return Err(Error::NameTooLong { len: bytes.len() });
+    }
+    let mut name = [0u8; BOOTSTRAP_MAX_NAME_LEN];
+    name[..bytes.len()].copy_from_slice(bytes);
+    Ok(name)
 }
 
 fn set_qlimit(port: mach_port_t) -> Result<(), Error> {
@@ -141,7 +285,7 @@ fn set_qlimit(port: mach_port_t) -> Result<(), Error> {
     // SAFETY: MACH_PORT_LIMITS_INFO takes one natural_t (mach_port_limits_t { mpl_qlimit }).
     let kr = unsafe { mach_port_set_attributes(task(), port, MACH_PORT_LIMITS_INFO, &mut limit, 1) };
     if kr != KERN_SUCCESS {
-        return Err(Error(format!("mach_port_set_attributes(qlimit {QUEUE_LIMIT}) on port {port}: {}", kr_text(kr))));
+        return Err(Error::QueueLimit { port, kr: Kern(kr) });
     }
     Ok(())
 }
@@ -153,29 +297,30 @@ impl RecvPort {
         // SAFETY: out-pointer to a local.
         let kr = unsafe { mach_port_allocate(task(), MACH_PORT_RIGHT_RECEIVE, &mut name) };
         if kr != KERN_SUCCESS {
-            return Err(Error(format!("mach_port_allocate(receive): {}", kr_text(kr))));
+            return Err(Error::Allocate { kr: Kern(kr) });
         }
         let port = Self(name);
         set_qlimit(name)?;
         Ok(port)
     }
 
-    /// Check in bootstrap service `service`: its receive right, which only this process then holds. Fails naming the
-    /// service when another process already serves it (another host for the same `HARNESS_HOME`) or launchd refuses.
+    /// Check in bootstrap service `service`: its receive right, which only this process then holds. Fails when another
+    /// process already serves it (another host for the same `HARNESS_HOME`) or launchd refuses; the caller names the
+    /// service.
     pub fn check_in(service: &str) -> Result<Self, Error> {
-        let c = CString::new(service).map_err(|_| Error(format!("bootstrap service name {service:?} has a NUL")))?;
+        let c = name_t(service)?;
         let mut name = MACH_PORT_NULL;
-        // SAFETY: a NUL-terminated name and an out-pointer to a local; bootstrap_port is libsystem's, set before main.
-        let kr = unsafe { bootstrap_check_in(bootstrap_port, c.as_ptr(), &mut name) };
+        // SAFETY: a NUL-terminated name_t and an out-pointer to a local; bootstrap_port is libsystem's, set before main.
+        let kr = unsafe { bootstrap_check_in(bootstrap_port, c.as_ptr().cast(), &mut name) };
         match kr {
             KERN_SUCCESS => {
                 let port = Self(name);
                 set_qlimit(name)?;
                 Ok(port)
             }
-            BOOTSTRAP_SERVICE_ACTIVE => Err(Error(format!("bootstrap service {service} is already served by another process (another harness browser host for this HARNESS_HOME is running)"))),
-            BOOTSTRAP_NOT_PRIVILEGED => Err(Error(format!("bootstrap_check_in({service}): not privileged (this process is in another bootstrap namespace than its launchd session; start the daemon from the logged-in session, not over ssh)"))),
-            kr => Err(Error(format!("bootstrap_check_in({service}): {}", kr_text(kr)))),
+            BOOTSTRAP_SERVICE_ACTIVE => Err(Error::CheckInActive),
+            BOOTSTRAP_NOT_PRIVILEGED => Err(Error::CheckInNotPrivileged),
+            kr => Err(Error::CheckIn { kr: Kern(kr) }),
         }
     }
 
@@ -184,27 +329,38 @@ impl RecvPort {
         // SAFETY: inserting a send right for a receive right we hold, under the same name.
         let kr = unsafe { mach_port_insert_right(task(), self.0, self.0, MACH_MSG_TYPE_MAKE_SEND) };
         if kr != KERN_SUCCESS {
-            return Err(Error(format!("mach_port_insert_right(make send) on port {}: {}", self.0, kr_text(kr))));
+            return Err(Error::MakeSend { port: self.0, kr: Kern(kr) });
         }
         Ok(SendRight(self.0))
     }
 
     /// The next message, waiting at most `timeout_ms` (0: only what is queued now). `Ok(None)`: none came by then.
-    pub fn recv(&self, timeout_ms: u32) -> Result<Option<Msg>, Error> {
-        self.recv_with(&mut codec::RecvBuf::new(), timeout_ms)
+    /// The receive buffer and the body are both in `alloc` (a drain loop keeps one buffer: [`Self::recv_with`]).
+    pub fn recv<'a>(&self, timeout_ms: u32, alloc: Alloc<'a>) -> Result<Option<Msg<'a>>, Error> {
+        let mut buf = codec::RecvBuf::new_in(alloc).map_err(|why| Error::NoMemory { port: self.0, why })?;
+        self.recv_with(&mut buf, timeout_ms, alloc)
     }
 
-    /// [`Self::recv`] into a buffer the caller keeps between receives (a drain loop's).
-    pub fn recv_with(&self, buf: &mut codec::RecvBuf, timeout_ms: u32) -> Result<Option<Msg>, Error> {
+    /// [`Self::recv`] into a buffer the caller keeps between receives (a drain loop's); the body is copied into `alloc`.
+    pub fn recv_with<'a>(&self, buf: &mut codec::RecvBuf<'_>, timeout_ms: u32, alloc: Alloc<'a>) -> Result<Option<Msg<'a>>, Error> {
         // SAFETY: buf is RecvBuf::LEN bytes, 8-aligned, and the kernel writes at most that (it refuses a larger message).
         let kr = unsafe { mach_msg(buf.as_mut_ptr(), MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, codec::RecvBuf::LEN as u32, self.0, timeout_ms, MACH_PORT_NULL) };
         match kr {
             KERN_SUCCESS => {}
             MACH_RCV_TIMED_OUT => return Ok(None),
-            kr => return Err(Error(format!("mach_msg(receive) on port {}: {}", self.0, kr_text(kr)))),
+            kr => return Err(Error::Receive { port: self.0, kr: Kern(kr) }),
         }
-        let d = buf.decode().map_err(|e| Error(format!("a message on port {}: {e}", self.0)))?;
-        Ok(Some(Msg { body: d.body, ports: d.ports.into_iter().map(SendRight).collect() }))
+        let d = buf.decode().map_err(|why| Error::Message { port: self.0, why })?;
+        // The rights first, so a refused body below still releases them on drop.
+        let mut ports = FixedVec::new();
+        for &name in d.ports.iter() {
+            // Both hold MAX_PORTS: a refusal would be the decoder's own count, over MAX_PORTS.
+            ports.push(SendRight(name)).map_err(|_| Error::Message { port: self.0, why: codec::DecodeError::Descriptors { n: d.ports.len() } })?;
+        }
+        let mut body = Vec::try_with_capacity_in(d.body.len(), alloc).map_err(|why| Error::NoMemory { port: self.0, why })?;
+        // Within the capacity just reserved: no second allocation.
+        body.extend_from_slice(d.body);
+        Ok(Some(Msg { body, ports }))
     }
 
     #[must_use]
@@ -221,35 +377,41 @@ impl Drop for RecvPort {
 }
 
 impl SendRight {
-    /// Look up bootstrap service `service`. Fails naming it when no process serves it (the host is not running).
+    /// Look up bootstrap service `service`. Fails when no process serves it (the host is not running); the caller
+    /// names the service.
     pub fn look_up(service: &str) -> Result<Self, Error> {
-        let c = CString::new(service).map_err(|_| Error(format!("bootstrap service name {service:?} has a NUL")))?;
+        let c = name_t(service)?;
         let mut name = MACH_PORT_NULL;
         // SAFETY: as in check_in.
-        let kr = unsafe { bootstrap_look_up(bootstrap_port, c.as_ptr(), &mut name) };
+        let kr = unsafe { bootstrap_look_up(bootstrap_port, c.as_ptr().cast(), &mut name) };
         match kr {
             KERN_SUCCESS => Ok(Self(name)),
-            BOOTSTRAP_UNKNOWN_SERVICE => Err(Error(format!("bootstrap service {service} is not served (the harness browser host is not running, or runs in another bootstrap namespace)"))),
-            kr => Err(Error(format!("bootstrap_look_up({service}): {}", kr_text(kr)))),
+            BOOTSTRAP_UNKNOWN_SERVICE => Err(Error::LookUpUnknown),
+            kr => Err(Error::LookUp { kr: Kern(kr) }),
         }
     }
 
-    /// Send `body` and `ports` (each send right copied: the caller keeps its own, dropped as usual). Never blocks.
-    pub fn send(&self, body: &[u8], ports: &[&SendRight]) -> Result<(), SendError> {
+    /// Send `body` and `ports` (each send right copied: the caller keeps its own, dropped as usual), laid out in
+    /// `alloc` (scratch: freed when this returns; a frame is the right one). Never blocks.
+    pub fn send(&self, body: &[u8], ports: &[&SendRight], alloc: Alloc<'_>) -> Result<(), SendError> {
         if body.len() > MAX_BODY || ports.len() > MAX_PORTS {
-            return Err(SendError::Other(format!("a Mach message of {} bytes and {} ports is over the limit ({MAX_BODY} bytes, {MAX_PORTS} ports)", body.len(), ports.len())));
+            return Err(SendError::TooBig { body: body.len(), ports: ports.len() });
         }
-        let names: Vec<u32> = ports.iter().map(|p| p.0).collect(); // alloc: at most MAX_PORTS names, once per message
-        let mut buf = codec::encode(self.0, &names, body);
+        let mut names: FixedVec<u32, MAX_PORTS> = FixedVec::new();
+        for p in ports {
+            // ports.len() <= MAX_PORTS was checked above.
+            names.push(p.0).map_err(|_| SendError::TooBig { body: body.len(), ports: ports.len() })?;
+        }
+        let mut buf = codec::encode(self.0, &names, body, alloc).map_err(|why| SendError::NoMemory { why })?;
         // The size mach_msg takes is in bytes; the buffer is words.
-        let size = std::mem::size_of_val(buf.as_slice()) as u32;
+        let size = core::mem::size_of_val(buf.as_slice()) as u32;
         // SAFETY: buf is a whole message codec::encode laid out (header, body count, descriptors, bytes), 4-aligned.
         let kr = unsafe { mach_msg(buf.as_mut_ptr().cast(), MACH_SEND_MSG | MACH_SEND_TIMEOUT, size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL) };
         match kr {
             KERN_SUCCESS => Ok(()),
             MACH_SEND_TIMED_OUT => Err(SendError::Full),
             MACH_SEND_INVALID_DEST => Err(SendError::Dead),
-            kr => Err(SendError::Other(format!("mach_msg(send) to port {}: {}", self.0, kr_text(kr)))),
+            kr => Err(SendError::Kernel { port: self.0, kr: Kern(kr) }),
         }
     }
 
@@ -292,21 +454,24 @@ unsafe extern "C" {
     fn dispatch_release(object: *mut c_void);
 }
 
-/// What a [`Source`] hands each message to, or the error that ended its port.
-pub type Handler = Box<dyn FnMut(Result<Msg, Error>)>; // alloc: one per source, for its life
+/// What a [`Source`] hands each message to, or the error that ended its port; boxed in the source's `Alloc<'static>`
+/// (dispatch frees the context after the [`Source`] is dropped, so the allocator must outlive any borrow).
+pub type Handler = ABox<'static, dyn FnMut(Result<Msg<'static>, Error>)>;
 
 struct Ctx {
     port: RecvPort,
-    buf: codec::RecvBuf,
+    buf: codec::RecvBuf<'static>,
     handler: Handler,
+    /// The allocator each message's body is copied into, and the one this context is boxed in (freed in on_cancel).
+    alloc: Alloc<'static>,
 }
 
 extern "C" fn on_event(ctx: *mut c_void) {
-    // SAFETY: ctx is the Box<Ctx> `Source::on_main_queue` leaked; dispatch calls this on the main queue only, never
+    // SAFETY: ctx is the Box<Ctx> `Source::on_main_queue` gave up; dispatch calls this on the main queue only, never
     // after the cancel handler has run, and never twice at once.
     let ctx = unsafe { &mut *ctx.cast::<Ctx>() };
     for _ in 0..DRAIN_MAX {
-        match ctx.port.recv_with(&mut ctx.buf, 0) {
+        match ctx.port.recv_with(&mut ctx.buf, 0, ctx.alloc) {
             Ok(Some(m)) => (ctx.handler)(Ok(m)),
             Ok(None) => return,
             Err(e) => return (ctx.handler)(Err(e)),
@@ -315,8 +480,12 @@ extern "C" fn on_event(ctx: *mut c_void) {
 }
 
 extern "C" fn on_cancel(ctx: *mut c_void) {
-    // SAFETY: the Box<Ctx> leaked in on_main_queue; dispatch runs the cancel handler once, after the last event.
-    drop(unsafe { Box::from_raw(ctx.cast::<Ctx>()) });
+    let ctx = ctx.cast::<Ctx>();
+    // SAFETY: the Box<Ctx> given up in on_main_queue, boxed in its own `alloc` field; dispatch runs the cancel handler
+    // once, after the last event, so nothing else reads it.
+    let alloc = unsafe { (*ctx).alloc };
+    // SAFETY: as above: the pointer and allocator into_raw_with_allocator gave, freed once.
+    drop(unsafe { Box::from_raw_in(ctx, alloc) });
 }
 
 /// A receive port drained on the main dispatch queue: `handler` gets each message there. Dropping it cancels the
@@ -325,15 +494,18 @@ pub struct Source(*mut c_void);
 
 impl Source {
     /// Drain `port` on the main queue. The handler runs on the main thread, so it may touch AppKit, Metal objects made
-    /// there, and CEF's UI-thread objects.
-    pub fn on_main_queue(port: RecvPort, handler: Handler) -> Result<Self, Error> {
+    /// there, and CEF's UI-thread objects. `alloc` holds the receive buffer, the source's context and each message's
+    /// body; dispatch's callbacks have no place to pass one, so the context keeps it.
+    pub fn on_main_queue(port: RecvPort, handler: Handler, alloc: Alloc<'static>) -> Result<Self, Error> {
         let raw = port.raw();
+        let buf = codec::RecvBuf::new_in(alloc).map_err(|why| Error::NoMemory { port: raw, why })?;
+        let ctx = Box::try_new_in(Ctx { port, buf, handler, alloc }, alloc).map_err(|refused| Error::NoMemory { port: raw, why: refused.why })?;
         // SAFETY: dispatch's mach-receive source type and main queue are libdispatch statics; `raw` is our receive right.
         let src = unsafe { dispatch_source_create(&raw const _dispatch_source_type_mach_recv, raw as usize, 0, &raw const _dispatch_main_q) };
         if src.is_null() {
-            return Err(Error(format!("dispatch_source_create(mach recv) for port {raw} returned NULL")));
+            return Err(Error::DispatchSource { port: raw });
         }
-        let ctx = Box::into_raw(Box::new(Ctx { port, buf: codec::RecvBuf::new(), handler })); // alloc: the source's context, freed in on_cancel
+        let (ctx, _) = Box::into_raw_with_allocator(ctx); // freed in on_cancel through ctx.alloc
         // SAFETY: src is a fresh, suspended source; ctx lives until on_cancel frees it.
         unsafe {
             dispatch_set_context(src, ctx.cast());
@@ -366,34 +538,43 @@ mod tests {
             fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         }
         const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
-        for sym in ["bootstrap_check_in", "bootstrap_look_up", "_dispatch_source_type_mach_recv", "IOSurfaceCreateMachPort", "IOSurfaceLookupFromMachPort"] {
-            let c = CString::new(sym).unwrap();
+        for sym in [c"bootstrap_check_in", c"bootstrap_look_up", c"_dispatch_source_type_mach_recv", c"IOSurfaceCreateMachPort", c"IOSurfaceLookupFromMachPort"] {
             // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name.
-            let p = unsafe { dlsym(RTLD_DEFAULT, c.as_ptr()) };
-            assert!(!p.is_null(), "harness-mach: the symbol {sym} no longer resolves on this macOS");
+            let p = unsafe { dlsym(RTLD_DEFAULT, sym.as_ptr()) };
+            assert!(!p.is_null(), "harness-mach: the symbol {sym:?} no longer resolves on this macOS");
         }
     }
 
     #[test]
     fn a_message_crosses_a_port_with_a_right() {
+        let alloc = blaze_own::testing::heap().alloc();
         let a = RecvPort::new().unwrap();
         let b = RecvPort::new().unwrap();
         let to_a = a.make_send().unwrap();
         let to_b = b.make_send().unwrap();
-        to_a.send(b"hello", &[&to_b]).unwrap();
-        let m = a.recv(1000).unwrap().expect("the message");
-        assert_eq!(m.body, b"hello");
+        to_a.send(b"hello", &[&to_b], alloc).unwrap();
+        let m = a.recv(1000, alloc).unwrap().expect("the message");
+        assert_eq!(m.body.as_slice(), b"hello");
         assert_eq!(m.ports.len(), 1);
-        m.ports[0].send(b"back", &[]).unwrap();
-        assert_eq!(b.recv(1000).unwrap().unwrap().body, b"back");
-        assert!(a.recv(0).unwrap().is_none());
+        m.ports[0].send(b"back", &[], alloc).unwrap();
+        assert_eq!(b.recv(1000, alloc).unwrap().expect("the reply").body.as_slice(), b"back");
+        assert!(a.recv(0, alloc).unwrap().is_none());
     }
 
     #[test]
     fn a_dead_receiver_is_dead() {
+        let alloc = blaze_own::testing::heap().alloc();
         let a = RecvPort::new().unwrap();
         let to_a = a.make_send().unwrap();
         drop(a);
-        assert_eq!(to_a.send(b"x", &[]), Err(SendError::Dead));
+        assert_eq!(to_a.send(b"x", &[], alloc), Err(SendError::Dead));
+    }
+
+    #[test]
+    fn a_service_name_is_refused_by_what_is_wrong() {
+        assert!(matches!(RecvPort::check_in("a\0b"), Err(Error::NameNul { at: 1 })));
+        let long = [b'x'; BOOTSTRAP_MAX_NAME_LEN];
+        let long = core::str::from_utf8(&long).unwrap();
+        assert!(matches!(SendRight::look_up(long), Err(Error::NameTooLong { len: BOOTSTRAP_MAX_NAME_LEN })));
     }
 }

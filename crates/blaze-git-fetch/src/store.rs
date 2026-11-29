@@ -139,7 +139,7 @@ impl<'i> Idx<'i> {
         let Ok(want) = <[u8; 20]>::try_from(trailer) else {
             return Err((0, StoreWhy::IdxShort));
         };
-        if crate::sha1::sha1(body) != want {
+        if blaze_sha1::digest(body) != want {
             return Err((u64::try_from(body_len).unwrap_or(u64::MAX), StoreWhy::Id { want: Oid(want) }));
         }
         Ok(())
@@ -333,7 +333,7 @@ pub fn loose<A: Allocator + Clone>(file: &[u8], want: &Oid, most: u64, alloc: A,
     if size != (out.len() - nul - 1) as u64 {
         return Err((0, StoreWhy::Entry(PackWhy::Size { declared: size, got: (out.len() - nul - 1) as u64 })));
     }
-    if crate::sha1::sha1(out) != want.0 {
+    if blaze_sha1::digest(out) != want.0 {
         return Err((0, StoreWhy::Id { want: *want }));
     }
     Ok((kind, nul + 1))

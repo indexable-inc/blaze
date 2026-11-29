@@ -847,6 +847,7 @@ pub fn check_fail_class<'n, S: NamesSource<'n>>(names: S, keys: &Keys, e: &super
         }
         CheckFail::ReadsDiffer { .. } => String::from("checked again, the body read other answers than its first check (rule 21)"),
         CheckFail::InlineFor { why, .. } => (*why).into(),
+        CheckFail::Frame { error, .. } => format!("a check round's scratch frame could not be made: {error}"),
     }
 }
 

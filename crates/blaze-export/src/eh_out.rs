@@ -235,13 +235,13 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
         Some(_) => f.extend_from_slice(b"zPLR\0"),
         None => f.extend_from_slice(b"zR\0"),
     }
-    eh::uleb(f, CODE_ALIGN);
-    eh::sleb(f, DATA_ALIGN);
-    eh::uleb(f, u64::from(reg::LR));
+    blaze_leb128::write_u64_in(f, CODE_ALIGN);
+    blaze_leb128::write_i64_in(f, DATA_ALIGN);
+    blaze_leb128::write_u64_in(f, u64::from(reg::LR));
     match personality {
         Some(routine) => {
             // P: its encoding and the pointer; L: the FDEs' LSDA encoding; R: their pc encoding.
-            eh::uleb(f, 1 + 4 + 1 + 1);
+            blaze_leb128::write_u64_in(f, 1 + 4 + 1 + 1);
             f.push(PCREL_SDATA4);
             patches.push((f.len(), PatchTo::Image(routine)));
             f.extend_from_slice(&[0; 4]);
@@ -249,13 +249,13 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, patches: &mut AVec<'_, (u
             f.push(PCREL_SDATA4);
         }
         None => {
-            eh::uleb(f, 1);
+            blaze_leb128::write_u64_in(f, 1);
             f.push(PCREL_SDATA4);
         }
     }
     f.push(CFA_DEF_CFA);
-    eh::uleb(f, u64::from(reg::SP));
-    eh::uleb(f, 0);
+    blaze_leb128::write_u64_in(f, u64::from(reg::SP));
+    blaze_leb128::write_u64_in(f, 0);
     finish(f, start)
 }
 
@@ -480,11 +480,11 @@ fn tables<'a>(
         f.extend_from_slice(&c.unwind.code_len().to_le_bytes());
         match given[k].lsda {
             Some(lsda) => {
-                eh::uleb(&mut f, 4);
+                blaze_leb128::write_u64_in(&mut f, 4);
                 patches.push((f.len(), PatchTo::Lsda(lsda)));
                 f.extend_from_slice(&[0; 4]);
             }
-            None => eh::uleb(&mut f, 0),
+            None => blaze_leb128::write_u64_in(&mut f, 0),
         }
         eh::frame_program(frame, &mut f);
         finish(&mut f, start)?;

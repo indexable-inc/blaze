@@ -2,7 +2,7 @@
 //! thin-pack-capable unpacker into any [`ObjectStore`].
 //!
 //! 100% wire-compatible with `git index-pack`, `git unpack-objects`, `git-upload-pack`, and
-//! `git-receive-pack`, using `blaze-deflate` (zlib + CRC-32) and `blaze-git-fetch::sha1` with
+//! `git-receive-pack`, using `blaze-deflate` (zlib + CRC-32) and `blaze-sha1` with
 //! zero `std` and zero third-party crates.
 
 #![blaze::sans_io]
@@ -10,10 +10,10 @@
 use blaze_deflate::{Crc32, Level as DeflateLevel, ZlibEncoder};
 use blaze_git_fetch::{
     Kind as ObjectKind, Oid, PackLimits,
-    sha1::{Sha1, sha1},
     store::{self, Base},
 };
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts};
+use blaze_sha1::Sha1;
 use blaze_own::{
     AVec, Alloc, Vec,
     planted::{NoPlant, Planted},
@@ -84,19 +84,6 @@ pub fn write_ofs_back<'a>(mut back: u64, out: &mut AVec<'a, u8>) {
     out.extend_from_slice(&buf[pos..]);
 }
 
-fn write_delta_varint<'a>(mut n: usize, out: &mut AVec<'a, u8>) {
-    loop {
-        let mut b = (n & 0x7f) as u8;
-        n >>= 7;
-        if n > 0 {
-            b |= 0x80;
-        }
-        out.push(b);
-        if n == 0 {
-            break;
-        }
-    }
-}
 
 /// Encodes a standard Git binary delta transforming `base` into `target`.
 ///
@@ -114,8 +101,10 @@ pub fn encode_delta<'a>(
         return false;
     }
     out.clear();
-    write_delta_varint(base.len(), out);
-    write_delta_varint(target.len(), out);
+    // The delta's base and target sizes: unsigned LEB128 (the entry header and `OFS_DELTA`
+    // above are git's own forms).
+    blaze_leb128::write_u64_in(out, base.len() as u64);
+    blaze_leb128::write_u64_in(out, target.len() as u64);
 
     // Index non-overlapping 16-byte chunks of `base` by a fast 64-bit fingerprint.
     let mut index: Map<u64, u32, FixedState, Alloc<'a>> = Map::new(MapOpts {
@@ -373,7 +362,7 @@ pub fn assemble_pack_from_chunks<'a>(
             });
         }
     }
-    let trailer = sha1(out);
+    let trailer = blaze_sha1::digest(out);
     out.extend_from_slice(&trailer);
     Ok(entries)
 }
@@ -491,7 +480,7 @@ pub fn write_pack_from_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted
         entries.push(WrittenPackEntry { oid, offset: entry_start as u64, crc32: crc.finish() });
     }
 
-    let mut trailer = sha1(out);
+    let mut trailer = blaze_sha1::digest(out);
     if plant.has(GitEnginePlant::CorruptPackTrailer) {
         trailer[0] ^= 0xff;
     }
@@ -540,7 +529,7 @@ pub fn encode_loose_object<'a>(
     raw.extend_from_slice(len_slice);
     raw.push(0);
     raw.extend_from_slice(body);
-    let oid = Oid(sha1(&raw));
+    let oid = Oid(blaze_sha1::digest(&raw));
     out.clear();
     zlib_append(&raw, DeflateLevel::Fast, alloc, out)?;
     Ok(oid)
@@ -615,7 +604,7 @@ pub fn write_pack_index_v2<'a>(
         out.extend_from_slice(&loff.to_be_bytes());
     }
     out.extend_from_slice(pack_sha);
-    let idx_sha = sha1(out);
+    let idx_sha = blaze_sha1::digest(out);
     out.extend_from_slice(&idx_sha);
     Ok(())
 }

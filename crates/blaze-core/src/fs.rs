@@ -61,7 +61,7 @@ pub(crate) fn temporary_next_to(path: &Path) -> PathBuf {
 
 /// [`temporary_next_to`] into `into`, which is emptied first: a name made in a reused buffer.
 fn temporary_into(path: &Path, into: &mut PathBuf) {
-    use std::fmt::Write as _;
+    use core::fmt::Write as _;
     let n = TEMPORARY.fetch_add(1, Ordering::Relaxed);
     into.as_mut_os_string().clear();
     if let Some(parent) = path.parent() {
@@ -75,7 +75,14 @@ fn temporary_into(path: &Path, into: &mut PathBuf) {
 }
 
 /// What tells this process's temporary names from every other's: its id.
-#[cfg(not(target_os = "wasi"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn writer() -> u32 {
+    blaze_sys::posix::thread::getpid().cast_unsigned()
+}
+
+/// What tells this process's temporary names from every other's on Windows: its id (no
+/// blaze-sys form of `GetCurrentProcessId` yet).
+#[cfg(windows)]
 fn writer() -> u32 {
     std::process::id()
 }
@@ -89,12 +96,12 @@ fn writer() -> u64 {
 
 /// `f` of a NUL-terminated copy of `path`, made in the thread's byte buffer.
 #[cfg(unix)]
-fn with_c_path<R>(path: &Path, f: impl FnOnce(&std::ffi::CStr) -> io::Result<R>) -> io::Result<R> {
+fn with_c_path<R>(path: &Path, f: impl FnOnce(&core::ffi::CStr) -> io::Result<R>) -> io::Result<R> {
     use std::os::unix::ffi::OsStrExt as _;
     blaze_mem::scratch::with_bytes(|bytes| {
         bytes.extend_from_slice(path.as_os_str().as_bytes());
         bytes.push(0);
-        let path = std::ffi::CStr::from_bytes_with_nul(bytes)
+        let path = core::ffi::CStr::from_bytes_with_nul(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
         f(path)
     })
@@ -108,7 +115,7 @@ fn child_name(
     name: &std::ffi::OsStr,
     path: impl FnOnce() -> PathBuf,
 ) -> io::Result<FileName> {
-    use std::fmt::Write as _;
+    use core::fmt::Write as _;
     let file = blaze_mem::scratch::with_string(|joined| {
         let name = name.to_str()?;
         _ = write!(joined, "{dir}/{name}");
@@ -556,7 +563,7 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     // SAFETY: a new read-only mapping of an open file at an address the kernel picks; nothing
     // is read or written through it, and it is unmapped below before this returns.
     let at = unsafe {
-        libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, like.as_raw_fd(), 0)
+        libc::mmap(core::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, like.as_raw_fd(), 0)
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     if at == libc::MAP_FAILED {

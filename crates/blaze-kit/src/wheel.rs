@@ -35,7 +35,8 @@
 //! ns per timer inserted and fired, at the example's three sizes: 15.2, 18.6, 62.6 against a
 //! `BinaryHeap` with a set of cancelled timers beside it: 45.8, 106.4, 126.6.
 
-use core::{alloc::Allocator, any::type_name};
+use core::alloc::Allocator;
+use core::any::type_name;
 
 use blaze_int::Int;
 use blaze_own::{AllocFailure, Refused, Vec};

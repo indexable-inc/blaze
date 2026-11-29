@@ -766,38 +766,55 @@ pub fn format_compact_count_in<'a>(n: u64, alloc: Alloc<'a>) -> AString<'a> {
     out
 }
 
-/// Parse a raw JSON HTTP response body for `provider` into completion candidates allocated in `alloc`.
+/// A response body that is not the JSON `provider` answers (an HTML error page, a cut-off body,
+/// nesting past the scanner's bound): where in the `len` bytes the scanner stopped. Never read
+/// as "no candidates", which looks like a query that matched nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteParseError {
+    pub provider: RemoteProvider,
+    /// The byte the scanner stopped at.
+    pub at: usize,
+    /// The body's length.
+    pub len: usize,
+}
+
+impl core::fmt::Display for RemoteParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the {:?} response is not the JSON it answers: the scan stopped at byte {} of {}", self.provider, self.at, self.len)
+    }
+}
+
+/// Parse a raw JSON HTTP response body for `provider` into completion candidates allocated in
+/// `alloc`. A body that does not parse is [`RemoteParseError`], never the candidates read
+/// before the scan stopped.
 pub fn parse_response<'a>(
     provider: RemoteProvider,
     body: &[u8],
     alloc: Alloc<'a>,
-) -> AVec<'a, RemoteCandidate<'a>> {
+) -> Result<AVec<'a, RemoteCandidate<'a>>, RemoteParseError> {
     let mut out = Vec::new_in(alloc);
     let mut scanner = JsonScanner::new(body);
-    match provider {
-        RemoteProvider::GitHubRepo { insert_git_url } => {
-            parse_github_response(&mut scanner, insert_git_url, alloc, &mut out);
-        }
-        RemoteProvider::CratesIo => {
-            parse_crates_response(&mut scanner, alloc, &mut out);
-        }
-        RemoteProvider::NpmRegistry => {
-            parse_npm_response(&mut scanner, alloc, &mut out);
-        }
-        RemoteProvider::Homebrew => {
-            parse_homebrew_response(&mut scanner, alloc, &mut out);
-        }
+    let parsed = match provider {
+        RemoteProvider::GitHubRepo { insert_git_url } => parse_github_response(&mut scanner, insert_git_url, alloc, &mut out),
+        RemoteProvider::CratesIo => parse_crates_response(&mut scanner, alloc, &mut out),
+        RemoteProvider::NpmRegistry => parse_npm_response(&mut scanner, alloc, &mut out),
+        RemoteProvider::Homebrew => parse_homebrew_response(&mut scanner, alloc, &mut out),
+    };
+    if !parsed {
+        return Err(RemoteParseError { provider, at: scanner.pos, len: body.len() });
     }
-    out
+    Ok(out)
 }
 
+/// Whether the body parsed (each `parse_*_response`): `false` is the scan stopped at `pos`.
+#[must_use]
 fn parse_github_response<'a>(
     scanner: &mut JsonScanner<'_>,
     insert_git_url: bool,
     alloc: Alloc<'a>,
     out: &mut AVec<'a, RemoteCandidate<'a>>,
-) {
-    let _ = scanner.visit_object(alloc, |key, sc| {
+) -> bool {
+    scanner.visit_object(alloc, |key, sc| {
         if key == "items" {
             if sc.peek_non_ws() == Some(b'[') {
                 return sc.visit_array(|sc| {
@@ -935,15 +952,16 @@ fn parse_github_response<'a>(
         } else {
             sc.skip_value()
         }
-    });
+    })
 }
 
+#[must_use]
 fn parse_crates_response<'a>(
     scanner: &mut JsonScanner<'_>,
     alloc: Alloc<'a>,
     out: &mut AVec<'a, RemoteCandidate<'a>>,
-) {
-    let _ = scanner.visit_object(alloc, |key, sc| {
+) -> bool {
+    scanner.visit_object(alloc, |key, sc| {
         if key == "crates" {
             if sc.peek_non_ws() == Some(b'[') {
                 return sc.visit_array(|sc| {
@@ -1039,15 +1057,16 @@ fn parse_crates_response<'a>(
         } else {
             sc.skip_value()
         }
-    });
+    })
 }
 
+#[must_use]
 fn parse_npm_response<'a>(
     scanner: &mut JsonScanner<'_>,
     alloc: Alloc<'a>,
     out: &mut AVec<'a, RemoteCandidate<'a>>,
-) {
-    let _ = scanner.visit_object(alloc, |key, sc| {
+) -> bool {
+    scanner.visit_object(alloc, |key, sc| {
         if key == "objects" {
             if sc.peek_non_ws() == Some(b'[') {
                 return sc.visit_array(|sc| {
@@ -1138,14 +1157,15 @@ fn parse_npm_response<'a>(
         } else {
             sc.skip_value()
         }
-    });
+    })
 }
 
+#[must_use]
 fn parse_homebrew_response<'a>(
     scanner: &mut JsonScanner<'_>,
     alloc: Alloc<'a>,
     out: &mut AVec<'a, RemoteCandidate<'a>>,
-) {
+) -> bool {
     let mut name: Option<AString<'a>> = None;
     let mut stable: Option<AString<'a>> = None;
     let mut desc: Option<AString<'a>> = None;
@@ -1209,6 +1229,7 @@ fn parse_homebrew_response<'a>(
             popularity: 0,
         });
     }
+    ok
 }
 
 /// Minimal, zero-unsafe, `#![no_std]` streaming recursive-descent JSON scanner.
@@ -2024,7 +2045,8 @@ mod tests {
                 },
                 body,
                 alloc,
-            );
+            )
+            .expect("the search body parses");
             assert_eq!(git_items.len(), 2);
             assert_eq!(git_items[0].label.as_str(), "BurntSushi/ripgrep");
             assert_eq!(
@@ -2062,7 +2084,8 @@ mod tests {
                 },
                 body,
                 alloc,
-            );
+            )
+            .expect("the search body parses");
             assert_eq!(gh_items[0].insert.as_str(), "BurntSushi/ripgrep");
             assert_eq!(gh_items[1].insert.as_str(), "foo/bar");
         });
@@ -2090,7 +2113,7 @@ mod tests {
                     }
                 ]
             }"#;
-            let crates = parse_response(RemoteProvider::CratesIo, crates_body, alloc);
+            let crates = parse_response(RemoteProvider::CratesIo, crates_body, alloc).expect("the crates body parses");
             assert_eq!(crates.len(), 2);
             assert_eq!(crates[0].label.as_str(), "serde");
             assert_eq!(crates[0].insert.as_str(), "serde");
@@ -2114,7 +2137,7 @@ mod tests {
                     }
                 ]
             }"#;
-            let npm = parse_response(RemoteProvider::NpmRegistry, npm_body, alloc);
+            let npm = parse_response(RemoteProvider::NpmRegistry, npm_body, alloc).expect("the npm body parses");
             assert_eq!(npm.len(), 1);
             assert_eq!(npm[0].label.as_str(), "zod");
             assert_eq!(npm[0].insert.as_str(), "zod");
@@ -2127,7 +2150,7 @@ mod tests {
                 "desc": "Search tool like grep and The Silver Searcher",
                 "versions": { "stable": "14.1.1", "head": "HEAD", "bottle": true }
             }"#;
-            let brew = parse_response(RemoteProvider::Homebrew, brew_body, alloc);
+            let brew = parse_response(RemoteProvider::Homebrew, brew_body, alloc).expect("the brew body parses");
             assert_eq!(brew.len(), 1);
             assert_eq!(brew[0].label.as_str(), "ripgrep");
             assert_eq!(brew[0].insert.as_str(), "ripgrep");
@@ -2137,8 +2160,7 @@ mod tests {
                 "Search tool like grep and The Silver Searcher"
             );
 
-            // Malformed / 404 / deeply nested responses return empty gracefully without panicking.
-            assert!(parse_response(RemoteProvider::Homebrew, b"<html>404</html>", alloc).is_empty());
+            // A JSON answer with no candidates (a rate-limit message) is no candidates.
             assert!(
                 parse_response(
                     RemoteProvider::GitHubRepo {
@@ -2147,10 +2169,29 @@ mod tests {
                     br#"{"message":"API rate limit exceeded"}"#,
                     alloc
                 )
+                .expect("a rate-limit answer is JSON")
                 .is_empty()
             );
+        });
+    }
+
+    /// A body that is not the provider's JSON is refused where the scan stopped, never read as
+    /// "nothing matched" or as the candidates read before it stopped. Fails with
+    /// `parse_response`'s old `let _ = scanner.visit_object(..)` back in each parser.
+    #[test]
+    fn a_body_that_does_not_parse_is_refused_where_it_stopped() {
+        with_test_alloc(|alloc| {
+            let html = b"<html>404</html>";
+            assert_eq!(
+                parse_response(RemoteProvider::Homebrew, html, alloc).map(|c| c.len()),
+                Err(RemoteParseError { provider: RemoteProvider::Homebrew, at: 0, len: html.len() })
+            );
             let deep = b"{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}";
-            assert!(parse_response(RemoteProvider::Homebrew, deep, alloc).is_empty());
+            assert!(parse_response(RemoteProvider::Homebrew, deep, alloc).is_err(), "nesting past the bound");
+            // Cut off after one whole candidate: the one read before the cut is not answered.
+            let cut = br#"{"crates": [{"name": "serde", "max_version": "1.0.0", "downloads": 1}, {"name": "ser"#;
+            let refused = parse_response(RemoteProvider::CratesIo, cut, alloc).map(|c| c.len());
+            assert!(matches!(refused, Err(RemoteParseError { provider: RemoteProvider::CratesIo, len, .. }) if len == cut.len()), "{refused:?}");
         });
     }
 }

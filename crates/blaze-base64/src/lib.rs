@@ -13,6 +13,10 @@
 //! [`DecodeError`] naming the byte offset. Line breaks are not skipped (MIME's form is not
 //! read): a caller that has them removes them first.
 //!
+//! [`Forgiving`] ([`STANDARD_FORGIVING`]) is the one non-canonical reading, for input a third
+//! party specifies so (WHATWG forgiving-base64, simdutf's loose `base64_to_binary`): whitespace
+//! skipped, padding optional, trailing bits dropped, decoded in place.
+//!
 //! The tables and the quantum loop are adapted from makepad/relax (MIT), `libs/base64/src/base64.rs`;
 //! its decoder read `=` as a zero symbol anywhere and did not check the trailing bits, both of
 //! which are refused here.
@@ -116,6 +120,96 @@ pub const STANDARD_NO_PAD: Engine = Engine::new(&STANDARD_TABLE, Padding::Unpadd
 pub const URL_SAFE: Engine = Engine::new(&URL_SAFE_TABLE, Padding::Padded);
 /// The URL-safe alphabet, unpadded: what a name in a URL or a path uses.
 pub const URL_SAFE_NO_PAD: Engine = Engine::new(&URL_SAFE_TABLE, Padding::Unpadded);
+
+/// The forgiving reading of an alphabet: WHATWG Infra's forgiving-base64 decode, which is
+/// simdutf's `base64_to_binary` with its loose last chunk (the kitty graphics protocol's payload,
+/// as ghostty reads it). Decode only: an encoding is written by an [`Engine`].
+///
+/// ASCII whitespace (space, tab, LF, FF, CR) is skipped anywhere; padding is optional, but when
+/// present it is at most two `=` at the end (whitespace between them allowed) and completes the
+/// symbols to a multiple of four; bits past the last whole byte are dropped unchecked. So several
+/// texts mean the same bytes: this is the form for a third party's input that is specified so,
+/// never for blaze's own records.
+#[derive(Clone, Copy, Debug)]
+pub struct Forgiving {
+    alphabet: &'static Alphabet,
+}
+
+/// The standard alphabet, read forgivingly.
+pub const STANDARD_FORGIVING: Forgiving = Forgiving { alphabet: &STANDARD_TABLE };
+
+impl Forgiving {
+    /// Decodes `buf` in place into its own start (the decoded bytes are never more than the
+    /// symbols already read); the bytes written. On an error, what `buf` holds is unspecified.
+    /// Offsets in the error are into `buf`; `Length`'s `len` counts the symbols, whitespace
+    /// and padding left out.
+    pub fn decode_in_place(&self, buf: &mut [u8]) -> Result<usize, DecodeError> {
+        let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r');
+        // The padding off the end, through whitespace: `end` is past the last symbol.
+        let mut end = buf.len();
+        let mut pads = 0usize;
+        let mut first_pad = end;
+        while let Some(at) = end.checked_sub(1) {
+            match buf[at] {
+                b if is_space(b) => {}
+                b'=' if pads == 2 => return Err(DecodeError::Padding { at }),
+                b'=' => {
+                    pads += 1;
+                    first_pad = at;
+                }
+                _ => break,
+            }
+            end = at;
+        }
+        let values = &self.alphabet.values;
+        let (mut acc, mut held, mut o, mut symbols) = (0u32, 0usize, 0usize, 0usize);
+        for at in 0..end {
+            let byte = buf[at];
+            if is_space(byte) {
+                continue;
+            }
+            let v = match values[usize::from(byte)] {
+                NOT_A_SYMBOL if byte == b'=' => return Err(DecodeError::Padding { at }),
+                NOT_A_SYMBOL => return Err(DecodeError::NotASymbol { at, byte }),
+                v => v,
+            };
+            acc = (acc << 6) | u32::from(v);
+            held += 1;
+            symbols += 1;
+            if held == 4 {
+                // Four symbols are 24 bits; the output index trails the input's, so this writes
+                // only bytes already read.
+                let [_, b0, b1, b2] = acc.to_be_bytes();
+                buf[o] = b0;
+                buf[o + 1] = b1;
+                buf[o + 2] = b2;
+                o += 3;
+                (acc, held) = (0, 0);
+            }
+        }
+        match held {
+            0 => {}
+            // 12 bits: one byte, four bits dropped.
+            2 => {
+                let [.., b0] = (acc >> 4).to_be_bytes();
+                buf[o] = b0;
+                o += 1;
+            }
+            // 18 bits: two bytes, two bits dropped.
+            3 => {
+                let [.., b0, b1] = (acc >> 2).to_be_bytes();
+                buf[o] = b0;
+                buf[o + 1] = b1;
+                o += 2;
+            }
+            _ => return Err(DecodeError::Length { len: symbols + pads }),
+        }
+        if pads > 0 && (symbols + pads) % 4 != 0 {
+            return Err(DecodeError::Padding { at: first_pad });
+        }
+        Ok(o)
+    }
+}
 
 /// The caller's buffer is shorter than the output.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -279,6 +373,26 @@ impl Engine {
             match core::str::from_utf8(&buf[..n]) {
                 Ok(text) => out.push_str(text),
                 Err(error) => unreachable!("base64 symbols are ASCII: {error}"),
+            }
+        }
+    }
+
+    /// Appends `input` encoded to `out`, bytes in the caller's allocator: [`Engine::encode_append`]
+    /// for a writer that builds a wire message (an HTTP header, a protocol frame) as bytes.
+    pub fn encode_append_bytes<A: Allocator>(&self, input: &[u8], out: &mut Vec<u8, A>) {
+        if let Some(need) = self.encoded_len(input.len()) {
+            out.reserve(need);
+        }
+        let mut buf = [0u8; 64];
+        let mut pieces = input.chunks(48).peekable();
+        while let Some(piece) = pieces.next() {
+            let engine = match pieces.peek() {
+                Some(_) => Engine { padding: Padding::Unpadded, ..*self },
+                None => *self,
+            };
+            match engine.encode_into(piece, &mut buf) {
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(small) => unreachable!("64 symbols hold 48 bytes: {small}"),
             }
         }
     }

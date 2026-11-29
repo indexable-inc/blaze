@@ -27,7 +27,8 @@
 //! ns per unify and find against a naive union-find (no rank, no halving): 20.1 against 66.8; 31.0
 //! inside a snapshot that is rolled back.
 
-use core::{alloc::Allocator, any::type_name, marker::PhantomData};
+use core::alloc::Allocator;
+use core::{any::type_name, marker::PhantomData};
 
 use blaze_int::Int;
 use blaze_own::{AllocFailure, Refused, Vec};

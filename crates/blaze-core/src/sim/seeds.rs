@@ -32,7 +32,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::{
+use core::{
     fmt::{self, Write as _},
     hash::Hasher as _,
     time::Duration,
@@ -143,9 +143,10 @@ impl Given {
     /// Nothing given: the test's own seeds.
     pub const NOTHING: Given = Given { seed: None, count: None };
 
-    /// What [`SEED_VAR`] and [`SEEDS_VAR`] hold, typed. A value that is no number is refused,
-    /// naming the variable: a seed misread would be another run that passes.
-    pub fn parse(seed: Option<&str>, count: Option<&str>) -> Result<Given, String> {
+    /// What [`SEED_VAR`] and [`SEEDS_VAR`] hold, typed, as the caller read them from its own
+    /// `Env` (nothing here reads an environment). A value that is no number is refused, naming
+    /// the variable and the value: a seed misread would be another run that passes.
+    pub fn read<'a>(seed: Option<&'a str>, count: Option<&'a str>) -> Result<Given, GivenError<'a>> {
         let seed = match seed {
             None => None,
             Some(raw) => {
@@ -153,46 +154,47 @@ impl Given {
                     Some(hex) => u64::from_str_radix(hex, 16),
                     None => raw.parse(),
                 };
-                // alloc: an error's message.
-                Some(parsed.map_err(|error| format!("{SEED_VAR}={raw:?} is no seed: {error}"))?)
+                Some(parsed.map_err(|why| GivenError::NotASeed { raw, why })?)
             }
         };
         let count = match count {
             None => None,
             Some(raw) => match raw.parse::<u32>() {
-                Ok(0) | Err(_) => {
-                    // alloc: an error's message.
-                    return Err(format!("{SEEDS_VAR}={raw:?} is no count of seeds (1 or more)"));
-                }
+                Ok(0) | Err(_) => return Err(GivenError::NotACount { raw }),
                 Ok(count) => Some(count),
             },
         };
         Ok(Given { seed, count })
     }
 
-    /// What the process's environment gives: the read a test's entry does once, before
-    /// [`run`]. A variable that is not set gives nothing; one that is not text, or no number,
-    /// is refused.
-    ///
-    /// Ambient (rule 75): reads this process's environment from nowhere. The capability form is
-    /// [`Given::parse`] of the two values its caller read from its `Env`. Deleted by batch
-    /// P5-seeds once its caller (bstd's `simtest`) has moved.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test's entry reads its two settings here, once and typed: the test harness \
-                  hands a test nothing else"
-    )]
-    pub fn from_env() -> Result<Given, String> {
-        let read = |name: &str| match std::env::var(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            // alloc: an error's message.
-            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is set and is not text")),
-        };
-        let (seed, count) = (read(SEED_VAR)?, read(SEEDS_VAR)?);
-        Given::parse(seed.as_deref(), count.as_deref())
+    /// [`Given::read`] with its error made text: the old form, kept while its callers outside
+    /// blaze-core (blaze-std `simtest`) take a `String`; delete it once they take
+    /// [`GivenError`].
+    pub fn parse(seed: Option<&str>, count: Option<&str>) -> Result<Given, String> {
+        // alloc: an error's message.
+        Given::read(seed, count).map_err(|why| why.to_string())
     }
 }
+
+/// Why [`Given::read`] refused what the person running a test gave.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum GivenError<'a> {
+    /// [`SEED_VAR`] holds `raw`, which is no seed (decimal, or hex after `0x`).
+    NotASeed { raw: &'a str, why: core::num::ParseIntError },
+    /// [`SEEDS_VAR`] holds `raw`, which is no count of seeds (1 or more).
+    NotACount { raw: &'a str },
+}
+
+impl fmt::Display for GivenError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GivenError::NotASeed { raw, why } => write!(f, "{SEED_VAR}={raw:?} is no seed: {why}"),
+            GivenError::NotACount { raw } => write!(f, "{SEEDS_VAR}={raw:?} is no count of seeds (1 or more)"),
+        }
+    }
+}
+
+impl core::error::Error for GivenError<'_> {}
 
 /// What one seed injects.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -392,7 +394,7 @@ impl Sim {
     /// simulation that is not armed.
     pub fn cut_due(&mut self) -> bool {
         let Some(armed) = self.armed.as_deref_mut() else { return false };
-        let due = std::mem::take(&mut armed.due);
+        let due = core::mem::take(&mut armed.due);
         armed.cutting |= due;
         due
     }
@@ -672,7 +674,7 @@ impl fmt::Display for Failed {
     }
 }
 
-impl std::error::Error for Failed {}
+impl core::error::Error for Failed {}
 
 /// Where `first` and `second` first differ, as the lines there.
 fn diverged(first: &str, second: &str) -> Replay {

@@ -44,7 +44,6 @@ use blaze_own::{Alloc, Vec};
 
 use crate::body::Expr;
 use crate::columns::AdjustKind;
-use crate::diag::At;
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, PatId};
 use crate::machine::{Lower, Machine};
@@ -222,11 +221,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.promotable_value(op, has_deref)
     }
 
-    /// What value path or ctor `x` resolved to, if the walk recorded it.
-    fn promote_def(&self, x: ExprId) -> Option<Def> {
-        self.defs.iter().rev().find(|(at, _)| matches!(at, At::Expr(y) if *y == x)).map(|&(_, d)| d)
-    }
-
     /// Whether `op` is a promotable operand whose constructed value holds no interior mutability
     /// and needs no drop (the Reference, "Constant promotion": value-based where possible, e.g.
     /// `&[CrateType::Bin]` or `&None::<String>` when another variant has `Drop` or `!Freeze`,
@@ -265,7 +259,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 Expr::Paren(i) | Expr::Ref { mutbl: Mutbl::Not, operand: i } => work.push(i),
-                Expr::Path(_) => match self.promote_def(x) {
+                Expr::Path(_) => match self.expr_def(x) {
                     Some(Def::Fn(_)) | Some(Def::Ctor { kind: CtorKind::Tuple, .. }) => {}
                     Some(Def::Const(_)) => {
                         let Some(&ty) = self.expr_ty.get(x.ix()) else {
@@ -348,7 +342,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         let variant = match adt.kind {
                             AdtKind::Struct => 0u32,
-                            AdtKind::Enum => match self.promote_def(x) {
+                            AdtKind::Enum => match self.expr_def(x) {
                                 Some(Def::Ctor { adt: ak, variant, .. }) if ak == k => variant,
                                 _ => return Ok(false),
                             },
@@ -412,7 +406,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !matches!(self.body.expr(c)?, Expr::Path(_)) {
             return Ok(PromotableCallee::No);
         }
-        if let Some(Def::Ctor { adt, kind: CtorKind::Tuple, .. }) = self.promote_def(c) {
+        if let Some(Def::Ctor { adt, kind: CtorKind::Tuple, .. }) = self.expr_def(c) {
             return Ok(PromotableCallee::TupleCtor(adt));
         }
         let t = self.ty.resolve(self.expr_ty[c.ix()])?;

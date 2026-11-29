@@ -852,7 +852,7 @@ pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
         // 2. Seeded freeze + re-import round-trip (the Stage-2 path that hit `NoHead`):
         // freezing `Want::Impl` must remake `FROM_SOURCE` (`[Row; Row::COUNT - 1]`) and export its
         // `FnHead` so a fresh seeded store has it in `store.fns` and checks its body cleanly.
-        let index = Index::from_source(names, &[1]).expect("index");
+        let index = Index::from_source_in(names, &[1], a()).expect("index");
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         let mut store_consts = StoreConsts { names, index: &index, prepared: &prepared };
@@ -869,7 +869,7 @@ pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
         });
         let frozen = seeded.frozen(Want::Impl(impl_lib)).expect("freeze `impl Row`");
         let fresh = Store::new(sized, frame, a());
-        let keys = Keys::new();
+        let keys = Keys::new_in(a());
         file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()).expect("import frozen `impl Row`");
         let from_source_key = member_key_of(impl_ck, MemberKind::Const, "FROM_SOURCE");
         assert!(fresh.fns.contains_key(&from_source_key), "`Row::FROM_SOURCE` head missing after freeze/import");
@@ -894,7 +894,7 @@ impl Bad {
 
         // Freezing `impl Bad` must either refuse the impl or export `Bad::A`'s `FnRefused` gap
         // so a seeded store never reports a silent `NoHead`.
-        let index = Index::from_source(names, &[1]).expect("index");
+        let index = Index::from_source_in(names, &[1], a()).expect("index");
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         let mut store_consts = StoreConsts { names, index: &index, prepared: &prepared };
@@ -911,7 +911,7 @@ impl Bad {
         });
         if let Ok(frozen) = seeded.frozen(Want::Impl(impl_lib)) {
             let fresh = Store::new(sized, frame, a());
-            let keys = Keys::new();
+            let keys = Keys::new_in(a());
             file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()).expect("import frozen `impl Bad`");
             let a_key = member_key_of(impl_ck, MemberKind::Const, "A");
             assert!(fresh.fn_gaps.contains_key(&a_key), "refused `Bad::A` must preserve its fn_gaps entry across freeze, not drop to NoHead");

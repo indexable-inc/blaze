@@ -50,4 +50,7 @@ See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-
 repository paths in backticks and `BLAZE_*` settings, against the tree, and refuses a `.py` file
 that is not on `tools/python-allowed.txt`; `blaze run -q -p scripts --bin docs -- write` regenerates the index,
 docs/README.md. The gate runs it from the cargo-built scripts (`tools/gate.txt`; still built through cargo, a gap). The front-matter fields
-are in `scripts/src/bin/docs.rs`'s module comment.
+are in `scripts/src/bin/docs.rs`'s module comment. A `current` or `plan` doc that names a `crates/...`
+path in backticks that does not exist is refused, so a deleted crate is never described as built;
+a plan lists the crate paths still to come under its `unbuilt` front-matter field (a listed path
+that exists, or that the doc does not name, is refused too).

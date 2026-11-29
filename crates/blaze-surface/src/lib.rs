@@ -39,15 +39,16 @@
 //!
 //! # `no_std`
 //!
-//! The code names only `core` and blaze-own. `std` is linked for one reason: blaze-format's
-//! `record!` writes `::std::vec::Vec` into each record's impl, and a builder's output is that
-//! type ([`RecordBytes`]). Both go when blaze-format moves to blaze-own.
+//! The code names only `core` and blaze-own. `std` is linked for one reason: a builder's output
+//! is `std`'s vector ([`RecordBytes`], what `Writer<Alloc>` hands back). It goes when
+//! `RecordBytes` is `blaze_own::Vec<u8, Alloc>` (each builder on `Writer<Own<Alloc>>`), one port
+//! with the crates that hold it (blaze-ladder, blaze-scope, blaze-expand, blaze-file-items).
 
 #![cfg_attr(not(test), no_std)]
 #![feature(allocator_api, register_tool)]
 #![register_tool(blaze)]
 
-// `record!` names `::std`; see the crate docs.
+// `RecordBytes` names `std`'s vector; see the crate docs.
 #[cfg(not(test))]
 extern crate std;
 
@@ -86,7 +87,9 @@ pub use crate::crate_graph::{
     CrateFlags, CrateGraphView, CrateIndex, CrateInput, DepEdge, DepInput, EdgeFlags,
     GRAPH_SCHEMA, GraphError, MAX_CRATES, MAX_EXTERN_NAME, Members, build_crate_graph,
 };
-pub use crate::crate_root::{CrateRootBuilder, CrateRootHead, CrateRootView, DEFAULT_RECURSION_LIMIT, Dep};
+pub use crate::crate_root::{
+    CrateRootBuilder, CrateRootHead, CrateRootView, DEFAULT_RECURSION_LIMIT, Dep, MacroUseCrate,
+};
 pub use crate::error::{BuildError, NotBuilt, SurfaceError};
 pub use crate::file_items::{
     Attr, AttrKind, AttrSpan, ChildItems, ErrorOrigin, FileItem, FileItems, FileItemsView, Item,
@@ -128,7 +131,7 @@ pub use crate::module_scope::{
     Unresolved, UseSite, globs_digest, textual_digest, GLOBS_DOMAIN, TEXTUAL_DOMAIN,
 };
 pub use crate::names::{ModuleFile, ModuleFileView, TextualEntry, TextualEntryView};
-pub use crate::path::{ExternTarget, Path, PathKind, PathView, Rename, UseForm};
+pub use crate::path::{ExternTarget, MacroUse, NameListView, Path, PathKind, PathView, Rename, UseForm};
 pub use crate::proof::HasText;
 pub use crate::shape::{
     FloatWidth, IntWidth, Mutability, SelfShape, Shape, ShapeError, UintWidth,

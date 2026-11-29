@@ -1,34 +1,46 @@
 //! flecs script entities: a named entity holding a script (`EcsScript`), run once when made and updated in place
 //! (`ecs_script_update`: what the old source made is deleted, the new source runs). A failure leaves its message in the script's
 //! `error` field (read it with `get::<&flecs::Script>`).
+use crate::string::{CText, CTextOpts, OnNul};
+use crate::world::NAME;
 use crate::{Entity, EntityView, IntoId, World, WorldRef};
+use blaze_text::{Put, Show, Shown, Writes};
+use core::fmt;
 use hyperion_ecs::sys;
-use std::ffi::CString;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// flecs reads a script's error through its log capture (`ecs_log_start_capture`), which swaps the process-wide log hook and
 /// counts depth in a global: two scripts parsed at once on different threads lose each other's errors. One script runs at a
 /// time in the process, whatever world it is in.
+///
+/// A std `Mutex` still: bstd's `Lock` waits only through a `Cx`, and none of these calls is handed one (the gap in the report).
 static CAPTURE: Mutex<()> = Mutex::new(());
 
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     CAPTURE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Script source and file names: a NUL becomes a space, so flecs's error positions stay where the author sees them.
+const SOURCE: CTextOpts = CTextOpts { nul: OnNul::Space, dots_as_scopes: false };
+
+/// A script variable's path (`a.b` is flecs's `a::b`).
+#[cfg(feature = "json")]
+const VARIABLE: CTextOpts = CTextOpts { nul: OnNul::Refuse, dots_as_scopes: true };
+
 pub struct ScriptBuilder<'a> {
     world: WorldRef<'a>,
-    path: String,
+    path: CText,
 }
 
 impl<'a> ScriptBuilder<'a> {
     pub(crate) fn new(world: WorldRef<'a>, path: &str) -> Self {
-        Self { world, path: path.to_owned() }
+        Self { world, path: CText::new(path, NAME).expect("a script path without NUL") }
     }
 
     /// Make the script entity and run `code` in it.
     pub fn build_from_code(self, code: &str) -> ScriptEntityView<'a> {
-        let e = self.world.entity_named(&self.path);
-        let code = CString::new(code.replace('\0', " ")).expect("NUL removed");
+        let e = self.world.entity_named_c(&self.path);
+        let code = CText::new(code, SOURCE).expect("flecs's allocator for the script's source");
         let _one = one_at_a_time();
         // SAFETY: zeroed desc; the entity is live; flecs copies the code before returning.
         unsafe {
@@ -43,8 +55,8 @@ impl<'a> ScriptBuilder<'a> {
     /// Make the script entity and run the file at `filename` in it (one `harness_native_ecs::embed_files` serves, or one on
     /// disk). Its `include`s resolve next to that name and load as managed scripts of their own.
     pub fn build_from_file(self, filename: &str) -> ScriptEntityView<'a> {
-        let e = self.world.entity_named(&self.path);
-        let file = CString::new(filename.replace('\0', " ")).expect("NUL removed");
+        let e = self.world.entity_named_c(&self.path);
+        let file = CText::new(filename, SOURCE).expect("flecs's allocator for the script's file name");
         let _one = one_at_a_time();
         // SAFETY: zeroed desc; the entity is live; flecs copies the filename and reads the file before returning.
         unsafe {
@@ -58,7 +70,7 @@ impl<'a> ScriptBuilder<'a> {
 }
 
 /// A value for one prop of a script template (`prop name: string`), set from the host by the prop's name.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Prop<'s> {
     Str(&'s str),
     Int(i64),
@@ -79,7 +91,7 @@ impl core::hash::Hash for Prop<'_> {
     }
 }
 
-/// Write `v` at the cursor's member; false when the member's type refuses it.
+/// Write `v` at the cursor's member; false when the member's type refuses it (or a string could not be handed to flecs).
 ///
 /// # Safety
 /// `c` is a cursor positioned on a member.
@@ -88,7 +100,7 @@ unsafe fn put(c: &mut sys::ecs_meta_cursor_t, v: Prop<'_>) -> bool {
     unsafe {
         match v {
             Prop::Str(s) => {
-                let s = CString::new(s.replace('\0', "")).unwrap_or_default();
+                let Ok(s) = CText::new(s, CTextOpts { nul: OnNul::Drop, dots_as_scopes: false }) else { return false };
                 sys::ecs_meta_set_string(c, s.as_ptr()) == 0
             }
             Prop::Int(i) => sys::ecs_meta_set_int(c, i) == 0,
@@ -99,11 +111,67 @@ unsafe fn put(c: &mut sys::ecs_meta_cursor_t, v: Prop<'_>) -> bool {
     }
 }
 
+/// Why [`EntityView::set_props`] refused some or all of the props.
+#[derive(Clone, Copy)]
+pub enum SetPropsError<'p> {
+    /// The template entity has no type: it is not a template.
+    NotTemplate,
+    /// Props the template does not have, or whose type refused the value: the rest were set. Each prop of `props` that
+    /// `refused` marks (bit `i` for prop `i`; props past the 64th are refused together in `more`).
+    Refused { props: &'p [(&'p str, Prop<'p>)], refused: u64, more: bool },
+}
+
+impl Show for SetPropsError<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            SetPropsError::NotTemplate => {
+                out.str("not a template");
+            }
+            SetPropsError::Refused { props, refused, more } => {
+                out.str("no prop [");
+                let mut first = true;
+                for (i, (name, _)) in props.iter().enumerate().take(64) {
+                    if refused & (1 << i) != 0 {
+                        if !first {
+                            out.str(", ");
+                        }
+                        first = false;
+                        out.escaped(name);
+                    }
+                }
+                if more {
+                    out.str(", and more past the 64th");
+                }
+                out.str("]");
+            }
+        }
+    }
+}
+
+/// For `{:?}`, `unwrap` and `expect`: the text is `Show`'s.
+impl fmt::Debug for SetPropsError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+/// The bridge `{e}` and `core::error::Error` need: the text is `Show`'s.
+impl fmt::Display for SetPropsError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for SetPropsError<'_> {}
+
 impl<'a> EntityView<'a> {
     /// Set props of `template` (a script's `template Name { prop ... }`) on this entity, by name, keeping the ones not named:
     /// the first set instantiates the template on it, a later one re-runs only what reads a prop that changed (flecs compares
     /// the old and new values member by member). A name the template does not have is skipped and named in the error.
-    pub fn set_props(self, template: Entity, props: &[(&str, Prop<'_>)]) -> Result<(), String> {
+    ///
+    /// # Errors
+    /// [`SetPropsError`], naming every prop skipped.
+    pub fn set_props<'p>(self, template: Entity, props: &'p [(&'p str, Prop<'p>)]) -> Result<(), SetPropsError<'p>> {
         let (w, t) = (self.w.as_ptr(), template.0);
         let _one = one_at_a_time();
         // SAFETY: a live world and entity; `t` is a component with a reflected struct type (a template is), so a value of it can
@@ -111,24 +179,31 @@ impl<'a> EntityView<'a> {
         unsafe {
             let ti = sys::ecs_get_type_info(w, t);
             if ti.is_null() {
-                return Err("not a template".into());
+                return Err(SetPropsError::NotTemplate);
             }
             let cur = sys::ecs_get_id(w, self.id, t);
             let mut v = if cur.is_null() { sys::ecs_value_new(w, t) } else { sys::ecs_value_init(w, t, cur) };
             let mut c = sys::ecs_meta_cursor(w, t, v.ptr);
-            let mut bad = Vec::new();
+            let (mut refused, mut more) = (0u64, false);
             sys::ecs_meta_push(&mut c);
-            for (name, val) in props {
-                let n = CString::new(*name).unwrap_or_default();
+            for (i, (name, val)) in props.iter().enumerate() {
                 // An unknown member leaves the cursor where it was: writing then would land on the previous member.
-                if sys::ecs_meta_member(&mut c, n.as_ptr()) != 0 || !put(&mut c, *val) {
-                    bad.push(*name);
+                let set = match CText::new(name, NAME) {
+                    Ok(n) => sys::ecs_meta_member(&mut c, n.as_ptr()) == 0 && put(&mut c, *val),
+                    Err(_) => false,
+                };
+                if !set {
+                    if i < 64 {
+                        refused |= 1 << i;
+                    } else {
+                        more = true;
+                    }
                 }
             }
             sys::ecs_meta_pop(&mut c);
             sys::ecs_set_id(w, self.id, t, (*ti).size as usize, v.ptr);
             sys::ecs_value_fini(w, &mut v);
-            if bad.is_empty() { Ok(()) } else { Err(format!("no prop {bad:?}")) }
+            if refused == 0 && !more { Ok(()) } else { Err(SetPropsError::Refused { props, refused, more }) }
         }
     }
 }
@@ -140,7 +215,7 @@ impl<'a> WorldRef<'a> {
     /// value does not fit its type.
     pub fn set_mut_var(self, path: &str, json: &str) -> bool {
         let w = self.raw().as_ptr();
-        let (Ok(p), Ok(j)) = (CString::new(path.replace('.', "::")), CString::new(json)) else { return false };
+        let (Ok(p), Ok(j)) = (CText::new(path, VARIABLE), CText::new(json, NAME)) else { return false };
         let _one = one_at_a_time();
         // SAFETY: a live world; the variable's value is a live value of its type, which ptr_from_json writes in place.
         unsafe {
@@ -157,11 +232,11 @@ impl<'a> WorldRef<'a> {
         true
     }
 
-    /// The script variable at `path` as JSON (an `export const` or `export mut`), None when there is none.
+    /// The script variable at `path` as JSON (an `export const` or `export mut`) in `alloc`, None when there is none.
     #[must_use]
-    pub fn var_json(self, path: &str) -> Option<String> {
+    pub fn var_json_in<'s>(self, path: &str, alloc: blaze_own::Alloc<'s>) -> Option<blaze_own::String<blaze_own::Alloc<'s>>> {
         let w = self.raw().as_ptr();
-        let p = CString::new(path.replace('.', "::")).ok()?;
+        let p = CText::new(path, VARIABLE).ok()?;
         // SAFETY: a live world; the JSON string is flecs's, copied and freed.
         unsafe {
             let e = sys::ecs_lookup_path_w_sep(w, 0, p.as_ptr(), c"::".as_ptr(), c"::".as_ptr(), true);
@@ -177,7 +252,7 @@ impl<'a> WorldRef<'a> {
             if s.is_null() {
                 return None;
             }
-            let out = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+            let out = blaze_text::text_in(alloc, |o| o.show(blaze_own::OsStr::from_bytes(core::ffi::CStr::from_ptr(s).to_bytes())));
             if let Some(free) = sys::ecs_os_api.free_ {
                 free(s.cast());
             }
@@ -187,7 +262,7 @@ impl<'a> WorldRef<'a> {
 }
 
 /// A script entity.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct ScriptEntityView<'a>(EntityView<'a>);
 
 impl<'a> core::ops::Deref for ScriptEntityView<'a> {
@@ -204,12 +279,12 @@ impl<'a> ScriptEntityView<'a> {
     }
 
     /// Replace the script's source with `code` and run it (in `instance` for a template, else the script itself). False on a parse
-    /// or evaluation error; what the old source made is gone either way.
+    /// or evaluation error, or source holding a NUL; what the old source made is gone either way.
     #[must_use]
     pub fn update(&self, _world: &World, instance: Option<impl IntoId>, code: &str) -> bool {
         let e = self.0;
         let instance = instance.map_or(0, |i| i.into_id(e.w));
-        let Ok(code) = CString::new(code) else { return false };
+        let Ok(code) = CText::new(code, NAME) else { return false };
         let _one = one_at_a_time();
         // SAFETY: live world and script entity; flecs copies the code.
         unsafe { sys::ecs_script_update(e.w.as_ptr(), e.id, instance, code.as_ptr()) == 0 }

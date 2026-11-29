@@ -21,7 +21,7 @@ A statement is a doc comment on the item that states or checks it, opening with 
     /// The reference model: <what it is the simple truth of>   on the model's type or function
 
 and running to the end of the doc comment. It is the doc comment's first line, so the words in the
-middle of other prose are not a statement. `crates/harness`, a workspace of its own, is not read. An invariant or a refinement is proved only with a
+middle of other prose are not a statement. An invariant or a refinement is proved only with a
 control beside it: a test in the same file named `the_oracle_catches_<the planted bug>`, which
 plants a bug and requires the oracle to find it (rule dst-not-review: a green test with a blind
 oracle proves nothing).
@@ -78,8 +78,9 @@ use std::{
 };
 
 use blaze_script::{
-    fail, git,
+    Value, fail, git,
     input::{self, Fields, Input, InputError},
+    json,
     pystr::{lstrip, splitlines, strip},
     read_text,
     regex::Regex,
@@ -465,15 +466,15 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
 fn theorems(root: &Path) -> (BTreeSet<String>, Vec<Claim>) {
     const FILE: &str = "lean/theorems.json";
     let Some(text) = read_text(&root.join(FILE)) else { fail(SCRIPT, &format!("{FILE} is not readable")) };
-    let value: serde_json::Value =
-        serde_json::from_str(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("{FILE} is not JSON: {e}")));
-    let Some(listed) = value.get("theorems").and_then(serde_json::Value::as_array) else {
+    // Strict: a key given twice in the file is refused.
+    let value = json::parse(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("{FILE} is not JSON: {e}")));
+    let Some(listed) = value.get("theorems").and_then(Value::as_list) else {
         fail(SCRIPT, &format!("{FILE} has no `theorems` list"))
     };
     let mut names = BTreeSet::new();
     let mut contracts = Vec::new();
     for theorem in listed {
-        let Some(name) = theorem.get("name").and_then(serde_json::Value::as_str) else {
+        let Some(name) = theorem.get("name").and_then(Value::as_str) else {
             fail(SCRIPT, &format!("{FILE}: a theorem has no `name`"))
         };
         names.insert(name.to_owned());
@@ -481,7 +482,7 @@ fn theorems(root: &Path) -> (BTreeSet<String>, Vec<Claim>) {
             let mut segments = path.split('.');
             let krate = segments.next().unwrap_or_default().replace('_', "-");
             let item: Vec<&str> = segments.collect();
-            let says = theorem.get("says").and_then(serde_json::Value::as_str).unwrap_or_default();
+            let says = theorem.get("says").and_then(Value::as_str).unwrap_or_default();
             contracts.push(Claim {
                 krate,
                 item: item.join("::"),
@@ -647,17 +648,15 @@ fn claim_problems(found: &Found, theorems: &BTreeSet<String>, base: Option<(BTre
 
 /// Every claim as JSON, one object per claim.
 fn claims_json(found: &Found) -> String {
-    let all: Vec<serde_json::Value> = found
-        .claims
-        .iter()
-        .map(|c| {
-            serde_json::json!({
-                "id": c.id(), "crate": c.krate, "item": c.item, "held": c.held, "level": c.level,
-                "claim": c.text, "evidence": c.evidence, "path": c.path, "line": c.line,
-            })
+    // Strings, a list of strings and an integer: no float, so the bytes are the two-space pretty
+    // form they always were.
+    let all = json::list(found.claims.iter().map(|c| {
+        blaze_script::json!({
+            "id": c.id(), "crate": c.krate, "item": c.item, "held": c.held, "level": c.level,
+            "claim": c.text, "evidence": c.evidence, "path": c.path, "line": c.line,
         })
-        .collect();
-    serde_json::to_string_pretty(&all).unwrap_or_else(|e| fail(SCRIPT, &format!("the claims are not JSON: {e}")))
+    }));
+    json::to_string_pretty(&all)
 }
 
 fn find(p: &Patterns, root: &Path) -> Found {
@@ -673,9 +672,6 @@ fn find(p: &Patterns, root: &Path) -> Found {
     let mut claims: Vec<Claim> = Vec::new();
     let mut tests: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for path in listed {
-        if path.starts_with("crates/harness/") {
-            continue;
-        }
         let Some(text) = read_text(&root.join(path)) else { continue };
         let (claimed, its_tests) = scan_claims(p, path, &text);
         claims.extend(claimed);
@@ -956,6 +952,25 @@ fn selftest(p: &Patterns) {
         Err(e) => expect(e.contains("certain"), &e),
     }
     claims_selftest(p);
+    let refused = input::of::<Args>(&blaze_script::json!({"command": "check", "bases": "x"}), "").err().map(|it| it.0);
+    expect(
+        refused.as_deref().is_some_and(|it| it.starts_with("no field bases (the fields are ")),
+        &format!("an unknown field is refused by name: {refused:?}"),
+    );
+    let one = Claim {
+        krate: "blaze-x".to_owned(),
+        item: "f".to_owned(),
+        n: 1,
+        held: "proved".to_owned(),
+        level: "proved".to_owned(),
+        text: "a \"b\"".to_owned(),
+        evidence: vec!["Lean X".to_owned()],
+        path: "a.rs".to_owned(),
+        line: 3,
+    };
+    let listed = Found { entries: vec![], controls: BTreeMap::new(), claims: vec![one], tests: BTreeMap::new() };
+    let want = "[\n  {\n    \"id\": \"blaze-x::f#1\",\n    \"crate\": \"blaze-x\",\n    \"item\": \"f\",\n    \"held\": \"proved\",\n    \"level\": \"proved\",\n    \"claim\": \"a \\\"b\\\"\",\n    \"evidence\": [\n      \"Lean X\"\n    ],\n    \"path\": \"a.rs\",\n    \"line\": 3\n  }\n]";
+    expect(claims_json(&listed) == want, &format!("the claims' JSON is its bytes: {:?}", claims_json(&listed)));
     println!("{SCRIPT} selftest: ok");
 }
 

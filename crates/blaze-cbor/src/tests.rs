@@ -18,7 +18,7 @@ use crate::{
 
 fn hex<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
     let digits = Vec::from_iter_in(text.bytes().filter(|b| !b.is_ascii_whitespace()), alloc);
-    Vec::from_iter_in(digits.chunks(2).map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap()), alloc)
+    blaze_hex::decode_in(&digits, alloc).unwrap()
 }
 
 fn read<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
@@ -216,6 +216,35 @@ fn bounds_are_parameters_and_refused() {
     assert_eq!(refused("a16161", alloc), Error { at: 3, why: why::END_AT_VALUE });
 }
 
+/// `check` says of bytes what `read_in` says, building nothing: each input below, canonical
+/// or breaking one rule or one bound, is taken by both or refused by both with the same
+/// offset and reason. The control: a key out of order, refused at its offset by name.
+#[test]
+fn check_agrees_with_the_reader() {
+    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    let inputs = [
+        "00", "17", "1818", "3bfffffffffffffffe", "f4", "f5", "f6", "f97e00", "f93800", "fb3e7ad7f29abcaf48",
+        "40", "4401020304", "60", "6449455446", "80", "83010203", "a0", "a2 6162 01 626161 02",
+        "a1 6161 81 a1 6162 f6", "1817", "5800", "9800", "b800", "1c", "5fff", "bfff", "ff", "9fff",
+        "a2 626161 02 6162 01", "a2 6161 01 6161 02", "a201020304", "fa3f800000", "f97e01", "c11a514b67b0",
+        "f7", "3bffffffffffffffff", "0000", "", "9affffffff00", "a2616100", "62c3", "61ff", "1903",
+        "a16161",
+    ];
+    for limits in [Limits::DEFAULT, Limits { most_depth: 1, most_bytes: 4 }] {
+        for text in inputs {
+            let bytes = hex(text, alloc);
+            let read = read_in(&bytes, limits, alloc).map(drop);
+            assert_eq!(crate::check(&bytes, limits, alloc), read, "{text} within {limits:?}");
+        }
+    }
+    let swapped = hex("a2 6161 01 6162 02 ", alloc);
+    assert_eq!(crate::check(&swapped, Limits::DEFAULT, alloc), Ok(()));
+    let swapped = hex("a2 6162 02 6161 01", alloc);
+    assert_eq!(crate::check(&swapped, Limits::DEFAULT, alloc), Err(Error { at: 4, why: why::KEY_ORDER }));
+}
+
 /// `body` on a thread with a 64 KiB stack, where a recursion on depth overflows long before a
 /// million levels.
 fn small_stack(body: impl FnOnce() + Send + 'static) {
@@ -389,6 +418,11 @@ fn round_trip(tape: &Tape, alloc: Alloc<'_>, plant: impl Planted<CborPlant>) -> 
     let v = draw_value(tape, 3, alloc);
     let mut bytes = Vec::new_in(alloc);
     write_into_planted(&v, &mut bytes, alloc, plant);
+    // `check` takes what was written, as the reader below must (and refuses a planted breach
+    // with the reader's error).
+    crate::check(bytes.as_slice(), Limits::SHIPPED, alloc).map_err(|error| {
+        Broken::Oracle(TripBroken::Unread { value: format!("{v:?}"), bytes: bytes.as_slice().to_vec(), error })
+    })?;
     let back = read_in(bytes.as_slice(), Limits::SHIPPED, alloc).map_err(|error| {
         Broken::Oracle(TripBroken::Unread { value: format!("{v:?}"), bytes: bytes.as_slice().to_vec(), error })
     })?;

@@ -1,7 +1,7 @@
 //! DCS: ghostty's dcs.zig and tmux/control.zig tests by name, one test per vt-inventory.md §8
 //! row, the parser driving the handler end to end, and properties.
 
-use std::vec::Vec as StdVec;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::{Erased, Inline, testing};
 
@@ -260,7 +260,7 @@ fn an_allocation_refusal_drops_the_request_and_is_counted() {
 /// A sink that hands DCS to the handler and keeps each command's debug text.
 struct ToHandler<'a> {
     h: DcsHandler<'a>,
-    seen: StdVec<std::string::String>,
+    seen: StdVec<alloc::string::String>,
 }
 
 impl Sink for ToHandler<'_> {
@@ -272,15 +272,15 @@ impl Sink for ToHandler<'_> {
     fn osc_put(&mut self, _: u8) {}
     fn osc_end(&mut self, _: Terminator) {}
     fn dcs_hook(&mut self, dcs: &Dcs<'_>) {
-        let c = self.h.hook(dcs).map(|c| std::format!("{c:?}"));
+        let c = self.h.hook(dcs).map(|c| alloc::format!("{c:?}"));
         self.seen.extend(c);
     }
     fn dcs_put(&mut self, b: u8) {
-        let c = self.h.put(b).map(|c| std::format!("{c:?}"));
+        let c = self.h.put(b).map(|c| alloc::format!("{c:?}"));
         self.seen.extend(c);
     }
     fn dcs_unhook(&mut self) {
-        let c = self.h.unhook().map(|c| std::format!("{c:?}"));
+        let c = self.h.unhook().map(|c| alloc::format!("{c:?}"));
         self.seen.extend(c);
     }
     fn apc_start(&mut self) {}
@@ -288,7 +288,7 @@ impl Sink for ToHandler<'_> {
     fn apc_end(&mut self) {}
 }
 
-fn through_parser(bytes: &[u8]) -> StdVec<std::string::String> {
+fn through_parser(bytes: &[u8]) -> StdVec<alloc::string::String> {
     let mut s = ToHandler { h: handler(), seen: StdVec::new() };
     Parser::new().feed(bytes, &mut s);
     s.seen
@@ -503,14 +503,14 @@ fn tmux_client_session_changed() {
 fn line(bytes: &[u8]) -> Option<StdVec<u8>> {
     let mut c = parser();
     feed_none(&mut c, bytes);
-    c.put(b'\n').expect("no refusal").map(|n| std::format!("{n:?}").into_bytes())
+    c.put(b'\n').expect("no refusal").map(|n| alloc::format!("{n:?}").into_bytes())
 }
 
 #[test]
 fn tmux_greedy_groups_split_where_the_regex_splits() {
     // `(.+) (.+) (.*)$`: group 2 longest, group 4 after the last space (possibly empty).
     let n = |l: &[u8], v: &[u8], f: &[u8]| {
-        std::format!(
+        alloc::format!(
             "{:?}",
             Note::LayoutChange { window: WindowId(1), layout: l, visible_layout: v, raw_flags: f }
         )
@@ -524,7 +524,7 @@ fn tmux_greedy_groups_split_where_the_regex_splits() {
     assert_eq!(
         line(b"%client-session-changed a $1 b $2 c"),
         Some(
-            std::format!(
+            alloc::format!(
                 "{:?}",
                 Note::ClientSessionChanged { client: b"a $1 b", session: SessionId(2), name: b"c" }
             )
@@ -534,7 +534,7 @@ fn tmux_greedy_groups_split_where_the_regex_splits() {
     assert_eq!(
         line(b"%client-session-changed a $1 b $2x c"),
         Some(
-            std::format!(
+            alloc::format!(
                 "{:?}",
                 Note::ClientSessionChanged {
                     client: b"a",
@@ -563,7 +563,7 @@ fn tmux_unmatched_and_unknown_lines_give_nothing_and_stay_idle() {
     ] {
         let mut c = parser();
         feed_none(&mut c, l);
-        assert_eq!(c.put(b'\n'), Ok(None), "{}", std::string::String::from_utf8_lossy(l));
+        assert_eq!(c.put(b'\n'), Ok(None), "{}", alloc::string::String::from_utf8_lossy(l));
         assert!(!c.is_broken());
         feed_none(&mut c, b"%sessions-changed");
         assert_eq!(c.put(b'\n'), Ok(Some(Note::SessionsChanged)), "still parses after");
@@ -587,7 +587,7 @@ fn tmux_block_terminator_numbers_as_zig_parses_them() {
         feed_none(&mut c, b"%begin 1 2 3\n");
         feed_none(&mut c, term);
         let got = c.put(b'\n').expect("no refusal");
-        assert_eq!(got.is_some(), ends, "{}", std::string::String::from_utf8_lossy(term));
+        assert_eq!(got.is_some(), ends, "{}", alloc::string::String::from_utf8_lossy(term));
     }
 }
 

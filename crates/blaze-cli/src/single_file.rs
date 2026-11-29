@@ -239,9 +239,7 @@ pub(crate) fn prepare<'f>(
     // Deterministic workspace directory under `<home>/.blaze/v2/scripts/<pkg>-<hash16>`.
     let id = ContentId::of(SCRIPT_PATH_DOMAIN, key_str.as_bytes());
     let mut hex = OwnString::with_capacity_in(16, frame);
-    for b in &id.0[..8] {
-        let _ = write!(hex, "{b:02x}");
-    }
+    blaze_hex::encode_append(&id.0[..8], &mut hex);
     let rel_ws = bstd::mem::format_in!(frame, "v2/scripts/{}-{}", synth.package_name.as_str(), hex.as_str());
     let manifest_rel = bstd::mem::format_in!(frame, "{}/Cargo.toml", rel_ws.as_str());
     let main_rel = bstd::mem::format_in!(frame, "{}/src/main.rs", rel_ws.as_str());

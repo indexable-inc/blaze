@@ -1,6 +1,6 @@
 [package]
 name = "blaze-wasi"
-description = "WASI preview 1 as blaze serves it to a wasm guest: one implementation of every call's memory layout, for 32-bit (wasm32-wasip1) and 64-bit (memory64) pointers, over a System that says what each call does (the macro sandbox's, the seed runner's)"
+description = "WASI preview 1 as blaze serves it to a wasm guest: one implementation of every call's memory layout, for 32-bit (wasm32-wasip1) and 64-bit (memory64) pointers, over a System that says what each call does (the macro sandbox's, the build script sandbox's)"
 publish = false
 
 version.workspace = true
@@ -12,12 +12,6 @@ repository.workspace = true
 
 [lib]
 doctest = false
-
-[features]
-# The seed's own calls (`seed::link`), for the seed runner: its fibers run on Wasmtime's async
-# fibers, which no wasm build of Wasmtime has, so the macro host (built into the seed too) goes
-# without.
-seed = ["wasmtime/async"]
 
 [dependencies]
 wasmtime.workspace = true

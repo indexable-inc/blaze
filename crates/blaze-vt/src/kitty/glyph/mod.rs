@@ -131,8 +131,8 @@ mod tests {
 
     const ZERO: &[u8] = b"AAAAAAAAAAAAAA==";
 
-    fn reg(cp: &str) -> std::vec::Vec<u8> {
-        let mut v = std::format!("r;cp={cp};").into_bytes();
+    fn reg(cp: &str) -> alloc::vec::Vec<u8> {
+        let mut v = alloc::format!("r;cp={cp};").into_bytes();
         v.extend_from_slice(ZERO);
         v
     }

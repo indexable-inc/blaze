@@ -1,10 +1,12 @@
 // Follows `src/tools/rustfmt/src/config/mod.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::alloc::Global;
-use std::cell::Cell;
+use core::cell::Cell;
+
+use blaze_own::Alloc;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::{env, fmt, fs};
+use core::fmt;
+use std::{env, fs};
 
 use crate::config::config_type::ConfigType;
 #[allow(unreachable_pub)]
@@ -209,19 +211,20 @@ create_config! {
          files that would be formatted when used with `--check` mode. ";
 }
 
-/// A config that could not be written out as TOML.
+/// A config that could not be written out as TOML; a write error's path is in the allocator
+/// the config was written in.
 #[derive(Debug)]
-pub enum ToTomlError {
+pub enum ToTomlError<'a> {
     /// The value of `option` has no TOML form.
     NoTomlForm {
         option: &'static str,
         why: NoTomlForm,
     },
     /// blaze-toml could not write the table.
-    Write(blaze_toml::WriteError<Global>),
+    Write(blaze_toml::WriteError<Alloc<'a>>),
 }
 
-impl fmt::Display for ToTomlError {
+impl fmt::Display for ToTomlError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ToTomlError::NoTomlForm { option, why } => {
@@ -232,14 +235,9 @@ impl fmt::Display for ToTomlError {
     }
 }
 
-impl core::error::Error for ToTomlError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            ToTomlError::NoTomlForm { .. } => None,
-            ToTomlError::Write(error) => Some(error),
-        }
-    }
-}
+// No `source`: the write error borrows its allocator, so it is no `'static` error; `Display`
+// says it whole.
+impl core::error::Error for ToTomlError<'_> {}
 
 /// A rustfmt.toml that could not be found, read or used; each names the file, and a refused
 /// value its option and line.
@@ -360,7 +358,8 @@ impl core::error::Error for ConfigError {
 }
 
 impl PartialConfig {
-    pub fn to_toml(&self) -> Result<String, ToTomlError> {
+    /// The options as a rustfmt.toml's text, written in `alloc`.
+    pub fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<String, ToTomlError<'a>> {
         // Non-user-facing options can't be specified in TOML
         let mut cloned = self.clone();
         cloned.file_lines = None;
@@ -371,8 +370,8 @@ impl PartialConfig {
         cloned.fn_args_layout = None;
         cloned.hide_parse_errors = None;
 
-        let map = cloned.toml_map()?;
-        let mut out = blaze_own::String::new_in(Global);
+        let map = cloned.toml_map(alloc)?;
+        let mut out = blaze_own::String::new_in(alloc);
         blaze_toml::write_document(&map, &mut out, blaze_toml::DocumentOptions::CARGO)
             .map_err(ToTomlError::Write)?;
         Ok(out.as_str().to_owned())
@@ -394,18 +393,19 @@ impl PartialConfig {
     }
 }
 
-fn check_semver_version(range_requirement: &str, actual: &str) -> bool {
+/// Whether `actual` meets `range_requirement`, both read in `alloc`.
+fn check_semver_version(range_requirement: &str, actual: &str, alloc: Alloc<'_>) -> bool {
     // A bare version (no comparator prefix) is a caret requirement, as Cargo treats
     // dependency version requirements.
     let limits = blaze_semver::Limits::CARGO;
-    let version_req = match blaze_semver::VersionReq::parse_in(range_requirement, limits, Global) {
+    let version_req = match blaze_semver::VersionReq::parse_in(range_requirement, limits, alloc) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Error: failed to parse required version {range_requirement:?}: {e}");
             return false;
         }
     };
-    let actual_version = match blaze_semver::Version::parse_in(actual, limits, Global) {
+    let actual_version = match blaze_semver::Version::parse_in(actual, limits, alloc) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: failed to parse current version {actual:?}: {e}");
@@ -441,11 +441,12 @@ impl Config {
         }
     }
 
-    pub(crate) fn version_meets_requirement(&self) -> bool {
+    /// Whether rustfmt's version meets `required_version`, the versions read in `alloc`.
+    pub(crate) fn version_meets_requirement(&self, alloc: Alloc<'_>) -> bool {
         if self.was_set().required_version() {
             let version = crate::RUSTFMT_VERSION;
             let required_version = self.required_version();
-            if !check_semver_version(&required_version, version) {
+            if !check_semver_version(&required_version, version, alloc) {
                 eprintln!(
                     "Error: rustfmt version ({}) doesn't match the required version ({})",
                     version, required_version
@@ -463,15 +464,16 @@ impl Config {
     /// searches parents for a `rustfmt.toml` see `from_resolved_toml_path`.
     ///
     /// Returns a `Config` if the config could be read and parsed from
-    /// the file, otherwise errors.
+    /// the file, otherwise errors. The file is parsed in `alloc`.
     pub(super) fn from_toml_path(
         file_path: &Path,
         edition: Option<Edition>,
         style_edition: Option<StyleEdition>,
         version: Option<Version>,
+        alloc: Alloc<'_>,
     ) -> Result<Config, ConfigError> {
         let toml = fs::read_to_string(file_path).map_err(ConfigError::io("reading", file_path))?;
-        Config::from_toml_for_style_edition(&toml, file_path, edition, style_edition, version)
+        Config::from_toml_for_style_edition(&toml, file_path, edition, style_edition, version, alloc)
     }
 
     /// Resolves the config for input in `dir`.
@@ -482,12 +484,13 @@ impl Config {
     /// default `Config` will be returned (and the returned path will be empty).
     ///
     /// Returns the `Config` to use, and the path of the project file if there was
-    /// one.
+    /// one. The file is parsed in `alloc`.
     pub(super) fn from_resolved_toml_path(
         dir: &Path,
         edition: Option<Edition>,
         style_edition: Option<StyleEdition>,
         version: Option<Version>,
+        alloc: Alloc<'_>,
     ) -> Result<(Config, Option<PathBuf>), ConfigError> {
         let path = match resolve_project_file(dir)? {
             Some(path) => Some(path),
@@ -499,24 +502,30 @@ impl Config {
                 Config::default_for_possible_style_edition(style_edition, edition, version),
                 None,
             )),
-            Some(path) => Config::from_toml_path(&path, edition, style_edition, version)
+            Some(path) => Config::from_toml_path(&path, edition, style_edition, version, alloc)
                 .map(|config| (config, Some(path))),
         }
     }
 
     #[allow(dead_code)]
-    pub(super) fn from_toml(toml: &str, file_path: &Path) -> Result<Config, ConfigError> {
-        Self::from_toml_for_style_edition(toml, file_path, None, None, None)
+    pub(super) fn from_toml(
+        toml: &str,
+        file_path: &Path,
+        alloc: Alloc<'_>,
+    ) -> Result<Config, ConfigError> {
+        Self::from_toml_for_style_edition(toml, file_path, None, None, None, alloc)
     }
 
+    /// The config the rustfmt.toml text `toml` (of `file_path`) says, parsed in `alloc`.
     pub(crate) fn from_toml_for_style_edition(
         toml: &str,
         file_path: &Path,
         edition: Option<Edition>,
         style_edition: Option<StyleEdition>,
         version: Option<Version>,
+        alloc: Alloc<'_>,
     ) -> Result<Config, ConfigError> {
-        let doc = blaze_toml::Document::parse_in(toml, blaze_toml::Limits::CARGO, Global)
+        let doc = blaze_toml::Document::parse_in(toml, blaze_toml::Limits::CARGO, alloc)
             .map_err(|error| {
                 let (line, column) = error.line_col(toml);
                 ConfigError::Toml {
@@ -546,7 +555,10 @@ impl Config {
 /// The options of a rustfmt.toml that blaze fmt refuses, each with why and its line: a name
 /// that is none of rustfmt 1.11.0's options (the pinned nightly's), and a non-empty `ignore`,
 /// whose gitignore matching is not ported (`ignore_path`).
-fn refused_options(table: blaze_toml::Item<'_, '_, Global>, text: &str) -> Vec<String> {
+fn refused_options<A: core::alloc::Allocator>(
+    table: blaze_toml::Item<'_, '_, A>,
+    text: &str,
+) -> Vec<String> {
     let mut refused = Vec::new(); // alloc: the refused options of one config file, for its error
     for item in table.children() {
         let key = item.key();
@@ -614,10 +626,12 @@ fn config_from_user_dirs() -> Result<Option<PathBuf>, ConfigError> {
 }
 
 /// Loads a config by checking the client-supplied options and if appropriate, the
-/// file system (including searching the file system for overrides).
+/// file system (including searching the file system for overrides). A rustfmt.toml is parsed in
+/// `alloc`.
 pub fn load_config<O: CliOptions>(
     file_path: Option<&Path>,
     options: Option<O>,
+    alloc: Alloc<'_>,
 ) -> Result<(Config, Option<PathBuf>), ConfigError> {
     let (over_ride, edition, style_edition, version) = match options {
         Some(ref opts) => (
@@ -630,10 +644,10 @@ pub fn load_config<O: CliOptions>(
     };
 
     let result = if let Some(over_ride) = over_ride {
-        Config::from_toml_path(over_ride.as_ref(), edition, style_edition, version)
+        Config::from_toml_path(over_ride.as_ref(), edition, style_edition, version, alloc)
             .map(|p| (p, Some(over_ride.to_owned())))
     } else if let Some(file_path) = file_path {
-        Config::from_resolved_toml_path(file_path, edition, style_edition, version)
+        Config::from_resolved_toml_path(file_path, edition, style_edition, version, alloc)
     } else {
         Ok((
             Config::default_for_possible_style_edition(style_edition, edition, version),

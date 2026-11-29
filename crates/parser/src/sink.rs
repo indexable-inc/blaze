@@ -11,7 +11,8 @@
 //! Handles are `u32`s whose meaning is the sink's own: one for an open node ([`Sink::start`]),
 //! and for a finished node its start and its end ([`Done`]).
 
-use std::{borrow::Cow, num::NonZeroU32};
+use core::num::NonZeroU32;
+use std::borrow::Cow;
 
 use crate::{
     SyntaxKind::{self, TOMBSTONE},
@@ -20,7 +21,9 @@ use crate::{
     input::Tokens,
 };
 
-/// A syntax error's message: a fixed one is borrowed, a formatted one owned.
+/// A syntax error's message: a fixed one is borrowed, a formatted one owned. The one home of
+/// the type: every other module of the crate (the lexer's, the cook's, the parser's and the
+/// output's errors) names it as `crate::Message`.
 pub type Message = Cow<'static, str>;
 
 /// A finished node's two handles, as its sink made them.
@@ -107,7 +110,7 @@ pub struct EventSink {
     pub(crate) events: blaze_mem::scratch::Lent<Events>,
     /// Side table of error messages. `Event::Error { err }` carries an index
     /// into this vec, keeping `Event` itself a flat 8-byte enum.
-    pub(crate) errors: Vec<Cow<'static, str>>,
+    pub(crate) errors: Vec<Message>,
 }
 
 impl EventSink {
@@ -186,7 +189,7 @@ impl Sink for EventSink {
         open
     }
 
-    fn error(&mut self, message: Cow<'static, str>, _at: u32) {
+    fn error(&mut self, message: Message, _at: u32) {
         let err = self.errors.len() as u32;
         self.errors.push(message);
         self.events.push(Event::Error { err });

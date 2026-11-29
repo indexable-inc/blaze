@@ -5,7 +5,7 @@
 use blaze_body::{BinOp, Operand, Ops};
 use blaze_consteval::arith::{self, Plant};
 use blaze_consteval::mem::{Origin, PTR, Pointer, Scalar};
-use blaze_consteval::{Intrinsic, Layout, LayoutCx, Op, PanicPart, Refusal};
+use blaze_consteval::{Intrinsic, Layout, LayoutCx, Op, PanicPart, Refusal, frt_hash};
 use blaze_own::{String, Vec};
 use blaze_typeck::{AdtKind, List, Mutbl, Name, PNode, PTy};
 
@@ -1151,7 +1151,7 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
         match self.type_ids.iter().find(|&&(k, _)| k == bits).map(|&(_, v)| v) {
             Some(TypeIdTarget::Ty(ty)) => Ok(ty),
             Some(TypeIdTarget::Field { .. }) => Err(malformed("expected a type's `TypeId`, found a `FieldRepresentingType`").into()),
-            None => Err(unsupported("a `TypeId` whose type was not produced in this constant evaluation").into()),
+            None => Err(unsupported("a `TypeId` neither made in this evaluation nor named by a record it read (bits made from no type: a transmuted integer)").into()),
         }
     }
 
@@ -1159,7 +1159,7 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
         match self.type_ids.iter().find(|&&(k, _)| k == bits).map(|&(_, v)| v) {
             Some(TypeIdTarget::Field { base, variant, field }) => Ok((base, variant, field)),
             Some(TypeIdTarget::Ty(_)) => Err(malformed("expected a `FieldRepresentingType` `TypeId`, found a type").into()),
-            None => Err(unsupported("a `FieldRepresentingType` `TypeId` not produced in this constant evaluation").into()),
+            None => Err(unsupported("a `FieldRepresentingType` `TypeId` neither made in this evaluation nor named by a record it read").into()),
         }
     }
 
@@ -1270,20 +1270,3 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
     }
 }
 
-/// Deterministic 128-bit identifier for a `FieldRepresentingType` `(base_type_id, variant, field)`
-/// during constant evaluation (`type_id_field_representing_type`).
-fn frt_hash(base: u128, variant: u32, field: u32) -> u128 {
-    let mix = |mut z: u64| -> u64 {
-        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = base.to_le_bytes();
-    let lo_in = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-    let hi_in = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
-    let vf = (u64::from(variant) << 32) | u64::from(field);
-    let lo = mix(lo_in ^ vf ^ 0x6672_745f_6c6f_3031);
-    let hi = mix(hi_in ^ lo ^ vf.rotate_left(17) ^ 0x6672_745f_6869_3032);
-    u128::from(lo) | (u128::from(hi) << 64)
-}

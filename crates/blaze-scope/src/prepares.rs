@@ -3,8 +3,7 @@
 //! found before any work. The one home for item-position expansions (resolve.rs) and for the
 //! calls in function bodies (blaze-lower's `scoped`).
 
-use std::sync::Mutex;
-
+use blaze_core::lock::{Lock, LockGuard};
 use blaze_expand::{Call, ExpandCx, ExpandError, Expanded, MacroDefinition, Prepared, expand, expand_prepared, prepare};
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
@@ -18,19 +17,22 @@ use blaze_own::{Alloc, Bump};
 /// once build equal values and the first kept is the one every call uses.
 pub struct Prepares<'d> {
     alloc: Bump<'d>,
-    by_item: Mutex<HashMap<ItemKey, Kept<'d>, Alloc<'d>>>,
+    by_item: Lock<HashMap<ItemKey, Kept<'d>, Alloc<'d>>>,
     /// Per definition, by the same key: whether its text may write an item
     /// ([`Prepares::may_declare`]). A property of the definition alone (rule 65).
-    declares: Mutex<HashMap<ItemKey, bool, Alloc<'d>>>,
+    declares: Lock<HashMap<ItemKey, bool, Alloc<'d>>>,
 }
 
-/// One definition as an expansion takes it: compiled once, or as written (its rules do not
-/// compile, so each call reports the error as an unprepared expansion does; or a builtin or a
-/// proc macro, which has nothing to compile).
+/// One definition as an expansion takes it: compiled once, as written (a builtin or a proc
+/// macro, which has nothing to compile; [`Prepares`] never keeps one), or failed to compile.
 #[derive(Clone, Copy)]
 pub enum Kept<'d> {
     Prepared(&'d Prepared<'d>),
     Written(&'d MacroDefinition<'d>),
+    /// Its rules do not compile: the error [`prepare`] gave, kept once by the definition's key.
+    /// Every call of it answers this error (what an unprepared [`expand`] gives first), never a
+    /// compile tried again at each call.
+    Failed { def: &'d MacroDefinition<'d>, error: ExpandError },
 }
 
 impl<'d> Kept<'d> {
@@ -38,16 +40,17 @@ impl<'d> Kept<'d> {
     pub fn def(self) -> &'d MacroDefinition<'d> {
         match self {
             Kept::Prepared(prepared) => prepared.def(),
-            Kept::Written(def) => def,
+            Kept::Written(def) | Kept::Failed { def, .. } => def,
         }
     }
 
-    /// `call` of this definition expanded: [`expand_prepared`] when it is compiled, else
-    /// [`expand`] (which prepares it for this call only).
+    /// `call` of this definition expanded: [`expand_prepared`] when it is compiled, [`expand`]
+    /// of one as written, and the kept compile error of one that failed.
     pub fn expand<'a>(self, call: &Call<'_>, cx: &impl ExpandCx, alloc: Alloc<'a>) -> Result<Expanded<'a>, ExpandError> {
         match self {
             Kept::Prepared(prepared) => expand_prepared(prepared, call, cx, alloc),
             Kept::Written(def) => expand(def, call, cx, alloc),
+            Kept::Failed { error, .. } => Err(error),
         }
     }
 }
@@ -57,7 +60,11 @@ impl<'d> Prepares<'d> {
     /// and every user borrows it for that long).
     pub fn new_in(alloc: Bump<'d>) -> &'d Prepares<'d> {
         let a = alloc.alloc();
-        alloc.alloc_val(Prepares { alloc, by_item: Mutex::new(HashMap::new_in(a)), declares: Mutex::new(HashMap::new_in(a)) })
+        alloc.alloc_val(Prepares {
+            alloc,
+            by_item: Lock::new("names.prepares.by_item", HashMap::new_in(a)),
+            declares: Lock::new("names.prepares.declares", HashMap::new_in(a)),
+        })
     }
 
     /// Whether the definition kept under `item`, whose text `text` is (a `macro_rules!`'s
@@ -74,8 +81,8 @@ impl<'d> Prepares<'d> {
         *self.declares_held().entry(item).or_insert(answer)
     }
 
-    fn declares_held(&self) -> std::sync::MutexGuard<'_, HashMap<ItemKey, bool, Alloc<'d>>> {
-        self.declares.lock().unwrap_or_else(|poisoned| panic!("the macro definitions' may-declare lock was poisoned by a panic while held: {poisoned}"))
+    fn declares_held(&self) -> LockGuard<'_, HashMap<ItemKey, bool, Alloc<'d>>> {
+        self.declares.lock()
     }
 
     /// The allocator the definitions are kept in.
@@ -102,18 +109,18 @@ impl<'d> Prepares<'d> {
         self.held().get(&item).copied()
     }
 
-    /// `def` prepared and kept under `item`; the one kept first when another thread kept it
-    /// meanwhile.
+    /// `def` prepared and kept under `item` (a compile error kept as [`Kept::Failed`]); the one
+    /// kept first when another thread kept it meanwhile.
     pub fn keep(&self, item: ItemKey, def: MacroDefinition<'d>) -> Kept<'d> {
         let def: &'d MacroDefinition<'d> = self.alloc.alloc_val(def);
         let kept = match prepare(def) {
             Ok(prepared) => Kept::Prepared(self.alloc.alloc_val(prepared)),
-            Err(_) => Kept::Written(def),
+            Err(error) => Kept::Failed { def, error },
         };
         *self.held().entry(item).or_insert(kept)
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<ItemKey, Kept<'d>, Alloc<'d>>> {
-        self.by_item.lock().unwrap_or_else(|poisoned| panic!("the prepared macro definitions' lock was poisoned by a panic while held: {poisoned}"))
+    fn held(&self) -> LockGuard<'_, HashMap<ItemKey, Kept<'d>, Alloc<'d>>> {
+        self.by_item.lock()
     }
 }

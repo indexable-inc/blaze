@@ -24,9 +24,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::{alloc::Global, collections::BTreeMap};
+use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_own::{BTreeMap, Vec};
 
 use crate::Hasher;
 
@@ -86,13 +87,14 @@ enum Under {
 
 /// A set of entries by key and its Merkle tree. The invariant: a node is kept for exactly
 /// each prefix that two entries or more share, under the prefix's depth and least key, and it
-/// is the hash of its two halves.
+/// is the hash of its two halves. Its entries and nodes are in `A`, the allocator its maker
+/// names ([`Keyed::new_in`]).
 #[derive(Clone)] // clone: a set kept for one build moved to the next's, no hash made again
-pub struct Keyed {
+pub struct Keyed<A: Allocator + Clone> {
     /// Each entry's value and leaf, by key.
     // BTreeMap: the entries under a prefix are a range of it.
-    entries: BTreeMap<Hash, (Hash, Hash)>,
-    nodes: Map<(u16, Hash), Hash, FixedState, Global>,
+    entries: BTreeMap<Hash, (Hash, Hash), A>,
+    nodes: Map<(u16, Hash), Hash, FixedState, A>,
     /// The bytes hashed since it was made: 64 a leaf or a node.
     hashed: u64,
     /// The planted bug of `the_oracle_catches_a_removed_entry_left_in_the_root`: a removal
@@ -101,36 +103,35 @@ pub struct Keyed {
     pub(crate) plant_keeps_removed: bool,
 }
 
-impl Default for Keyed {
-    fn default() -> Keyed {
-        Keyed::new()
-    }
-}
-
-impl Keyed {
-    /// The empty set.
-    pub fn new() -> Keyed {
+impl<A: Allocator + Clone> Keyed<A> {
+    /// The empty set, its entries and nodes to be in `alloc`; nothing is allocated until an
+    /// entry is set.
+    pub fn new_in(alloc: A) -> Keyed<A> {
         Keyed {
             // alloc: none until an entry is set, then kept as long as the set
-            entries: BTreeMap::new(),
+            entries: BTreeMap::new_in(alloc.clone()),
             // alloc: none until two entries are set, then kept as long as the set
-            nodes: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
+            nodes: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             hashed: 0,
             #[cfg(test)]
             plant_keeps_removed: false,
         }
     }
 
-    /// The set of `entries`, every leaf and node hashed: what a set kept through edits is
-    /// checked against. A key given twice keeps its last value.
-    pub fn of(entries: impl IntoIterator<Item = (Hash, Hash)>) -> Keyed {
-        let mut made = Keyed::new();
+    /// The set of `entries` in `alloc`, every leaf and node hashed: what a set kept through
+    /// edits is checked against. A key given twice keeps its last value. The leaves' key-order
+    /// copy the build walks is in `alloc` too, freed before it returns.
+    pub fn of_in(entries: impl IntoIterator<Item = (Hash, Hash)>, alloc: A) -> Keyed<A> {
+        let mut made = Keyed::new_in(alloc.clone());
         for (key, value) in entries {
             made.entries.insert(key, (value, leaf(&key, &value)));
         }
         made.hashed = 64 * made.entries.len() as u64;
         // alloc: once per set made whole, its leaves in key order
-        let leaves: Vec<(Hash, Hash)> = made.entries.iter().map(|(key, it)| (*key, it.1)).collect();
+        let mut leaves: Vec<(Hash, Hash), A> = Vec::with_capacity_in(made.entries.len(), alloc);
+        for (key, it) in made.entries.iter() {
+            leaves.push((*key, it.1));
+        }
         made.build(&leaves, 0);
         made
     }
@@ -277,8 +278,22 @@ impl Keyed {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // The model is std's map and the tapes' vectors std's; they shadow blaze-own's names the
+    // glob brings.
+    use std::{collections::BTreeMap, vec::Vec};
+
+    use blaze_own::testing::TestHeap;
     use blaze_sim::{Config, Tape};
+
+    use super::*;
+
+    fn empty() -> Keyed<TestHeap> {
+        Keyed::new_in(TestHeap)
+    }
+
+    fn whole(entries: impl IntoIterator<Item = (Hash, Hash)>) -> Keyed<TestHeap> {
+        Keyed::of_in(entries, TestHeap)
+    }
 
     /// One edit of a set.
     #[derive(Clone, Debug)]
@@ -309,7 +324,7 @@ mod tests {
     /// `plant` leaves a removed entry's nodes.
     fn kept_is_whole(ops: &[Op], plant: bool) -> Result<(), String> {
         let mut model: BTreeMap<Hash, Hash> = BTreeMap::new();
-        let mut kept = Keyed::new();
+        let mut kept = empty();
         kept.plant_keeps_removed = plant;
         for (step, op) in ops.iter().enumerate() {
             match op {
@@ -322,18 +337,18 @@ mod tests {
                     assert_eq!(kept.remove(key), had, "step {step} ({op:?})");
                 }
             }
-            let whole = Keyed::of(model.iter().map(|(key, value)| (*key, *value)));
-            if kept.root() != whole.root() {
+            let made = whole(model.iter().map(|(key, value)| (*key, *value)));
+            if kept.root() != made.root() {
                 return Err(format!(
                     "after step {step} ({op:?}): the kept root differs from the root of the {} entries",
                     model.len()
                 ));
             }
-            if kept.nodes() != whole.nodes() {
+            if kept.nodes() != made.nodes() {
                 return Err(format!(
                     "after step {step} ({op:?}): {} nodes kept, {} in the set made whole: not canonical",
                     kept.nodes(),
-                    whole.nodes()
+                    made.nodes()
                 ));
             }
         }
@@ -378,21 +393,21 @@ mod tests {
     #[test]
     fn the_root_is_of_the_entries_alone() {
         let (a, b, c) = (keyed(0, 0), keyed(0, 1), keyed(2, 0));
-        let mut one = Keyed::new();
+        let mut one = empty();
         for key in [a, b, c] {
             one.set(key, [7; 32]);
         }
-        let mut other = Keyed::new();
+        let mut other = empty();
         for key in [c, a, b, keyed(1, 1)] {
             other.set(key, [7; 32]);
         }
         other.remove(&keyed(1, 1));
         assert_eq!(one.root(), other.root());
         assert_eq!(one.nodes(), other.nodes());
-        assert_ne!(Keyed::of([(a, [7; 32])]).root(), Keyed::of([(b, [7; 32])]).root(), "the key");
-        assert_ne!(Keyed::of([(a, [7; 32])]).root(), Keyed::of([(a, [8; 32])]).root(), "the value");
-        assert_ne!(Keyed::new().root(), Keyed::of([(EMPTY, EMPTY)]).root(), "the count");
-        assert_eq!(Keyed::of([]).nodes(), 0);
+        assert_ne!(whole([(a, [7; 32])]).root(), whole([(b, [7; 32])]).root(), "the key");
+        assert_ne!(whole([(a, [7; 32])]).root(), whole([(a, [8; 32])]).root(), "the value");
+        assert_ne!(empty().root(), whole([(EMPTY, EMPTY)]).root(), "the count");
+        assert_eq!(whole([]).nodes(), 0);
     }
 
     /// One entry set among many hashes its leaf and the nodes of its path, not the set: the
@@ -403,12 +418,12 @@ mod tests {
         let mut cost = [0u64; 2];
         let many = if cfg!(miri) { 1_000 } else { 10_000 };
         for (slot, count) in [100u32, many].into_iter().enumerate() {
-            let mut kept = Keyed::of((0..count).map(entry));
+            let mut kept = whole((0..count).map(entry));
             let before = kept.hashed();
             let (key, _) = entry(7);
             assert!(kept.set(key, [2; 32]));
             cost[slot] = kept.hashed() - before;
-            assert_eq!(kept.root(), Keyed::of((0..count).map(entry).map(|it| match it.0 == key {
+            assert_eq!(kept.root(), whole((0..count).map(entry).map(|it| match it.0 == key {
                 true => (key, [2; 32]),
                 false => it,
             })).root());

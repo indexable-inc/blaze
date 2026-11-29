@@ -1,11 +1,37 @@
 //! Command-O's local conversation library. One worker owns the index and source IO; the frame thread only consumes
 //! snapshots. The mailbox coalesces progress and search results while the window is tucked away.
 use super::*;
-use harness_chat_library::{Hit, Index, Parsed, Roots};
+use harness_chat_library::{RootVars, Roots};
 use std::sync::{Mutex, mpsc};
 
+use crate::proto::{H, owned};
+
+/// The library's values in the app's protocol allocator ([`crate::proto::H`]): `Send`, so the worker's hits and reads
+/// cross to the frame thread as they are.
+type Hit = harness_chat_library::Hit<H>;
+type Index = harness_chat_library::Index<H>;
+pub(super) type Parsed = harness_chat_library::Parsed<H>;
+pub(super) type Session = harness_chat_library::Session<H>;
+
+/// Each provider's place, from the variables `main` read (`App::config`): nothing here reads the environment.
+fn roots(config: &crate::config::Config, a: H) -> Result<Roots<H>, String> {
+    use crate::config::Var;
+    let vars = RootVars {
+        home: config.get(Var::Home),
+        claude_config_dir: config.get(Var::ClaudeConfigDir),
+        codex_home: config.get(Var::CodexHome),
+        harness_home: config.get(Var::HarnessHome),
+    };
+    Roots::new(vars, a).map_err(|e| blaze_text::Shown(&e).to_string())
+}
+
+/// What a source the index could not read says, one line each.
+fn diagnostics(index: &Index) -> Vec<String> {
+    index.diagnostics().iter().map(|d| blaze_text::Shown(d).to_string()).collect() // alloc: the sources that failed, said once a refresh
+}
+
 const LIMIT: usize = 40;
-const LIVE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+const LIVE_POLL: core::time::Duration =core::time::Duration::from_secs(2);
 
 fn metadata_priority(query: &str, title: &str, ids: [&str; 2]) -> u8 {
     if query.is_empty() { return 3; }
@@ -58,21 +84,29 @@ pub(super) struct Library {
     next_request: u64,
     pending_open: Option<u64>,
     source_errors: HashMap<String, String>,
-    highlight: std::cell::RefCell<Option<String>>,
+    highlight: core::cell::RefCell<Option<String>>,
     worker_failed: bool,
-    scroll: std::cell::RefCell<[view::field::FieldScroll; 2]>,
+    scroll: core::cell::RefCell<[view::field::FieldScroll; 2]>,
 }
 
 impl Library {
-    fn start(&mut self, wake: Wake) {
+    fn start(&mut self, wake: Wake, config: &crate::config::Config, a: H) {
         if self.worker_failed { return; }
         if self.commands.is_some() {
             self.send(Command::Refresh);
             return;
         }
+        let roots = match roots(config, a) {
+            Ok(r) => r,
+            Err(e) => {
+                self.error = Some(e);
+                self.worker_failed = true;
+                return;
+            }
+        };
         let (tx, rx) = mpsc::sync_channel(8);
         let mail = self.mail.clone();
-        match std::thread::Builder::new().name("harness-chat-library".to_owned()).spawn(move || run(rx, mail, wake)) {
+        match std::thread::Builder::new().name("harness-chat-library".to_owned()).spawn(move || run(rx, mail, wake, roots, a)) {
             Ok(_) => {
                 self.commands = Some(tx);
                 self.progress = Some((0, 0));
@@ -121,10 +155,10 @@ impl Library {
 }
 
 fn state(index: &Index, query: &str, progress: Option<(usize, usize)>, error: Option<String>, mail: &Mutex<Mail>, wake: &Wake) {
-    let error = error.or_else(|| (!index.diagnostics().is_empty()).then(|| format!("{} chat source(s) need attention:\n{}", index.diagnostics().len(), index.diagnostics().join("\n"))));
+    let error = error.or_else(|| (!index.diagnostics().is_empty()).then(|| format!("{} chat source(s) need attention:\n{}", index.diagnostics().len(), diagnostics(index).join("\n"))));
     let (hits, error) = match index.search(query, LIMIT) {
-        Ok(hits) => (hits, error),
-        Err(e) => (Vec::new(), Some(e)),
+        Ok(hits) => (hits.into_iter().collect(), error), // alloc: at most LIMIT hits, handed to the frame thread
+        Err(e) => (Vec::new(), Some(e.to_string())),
     };
     mail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).state = Some(Snapshot { query: query.to_owned(), hits, progress, error, fatal: false });
     wake();
@@ -135,16 +169,17 @@ fn stamp(path: &std::path::Path) -> Result<(u64, std::time::SystemTime), String>
     Ok((m.len(), m.modified().map_err(|e| format!("Reading chat source time {}: {e}", path.display()))?))
 }
 
-fn open(index: &Index, key: &str, request: u64, changed_only: bool, seen: &mut HashMap<String, (u64, std::time::SystemTime)>, mail: &Mutex<Mail>, wake: &Wake) {
+#[expect(clippy::too_many_arguments, reason = "the worker's state, passed down rather than held in a second struct")]
+fn open(index: &Index, roots: &Roots<H>, key: &str, request: u64, changed_only: bool, seen: &mut HashMap<String, (u64, std::time::SystemTime)>, mail: &Mutex<Mail>, wake: &Wake) {
     // Read metadata before parsing so a source that grows during parsing is seen again on the next poll.
-    let result = index.search(key, LIMIT).and_then(|hits| {
-        let session = hits.into_iter().find(|h| h.session.key == key).map(|h| h.session)
+    let result = index.search(key, LIMIT).map_err(|e| e.to_string()).and_then(|hits| {
+        let session = hits.into_iter().find(|h| h.session.key.as_str() == key).map(|h| h.session)
             .ok_or_else(|| format!("The indexed chat {key} is no longer available"))?;
-        let before = stamp(&session.path)?;
+        let before = stamp(std::path::Path::new(session.path.as_str()))?;
         if changed_only && seen.get(key) == Some(&before) {
             return Ok(None);
         }
-        let parsed = index.read(key)?;
+        let parsed = index.read(key, roots).map_err(|e| e.to_string())?;
         seen.insert(key.to_owned(), before);
         Ok(Some(parsed))
     });
@@ -164,14 +199,13 @@ fn open(index: &Index, key: &str, request: u64, changed_only: bool, seen: &mut H
     wake();
 }
 
-fn run(rx: mpsc::Receiver<Command>, mail: Arc<Mutex<Mail>>, wake: Wake) {
-    let init = Roots::user().and_then(|roots| {
-        let path = roots.harness.join("cache/chat-library.sqlite");
-        let dir = path.parent().ok_or("The chat index has no parent directory")?;
-        std::fs::create_dir_all(dir).map_err(|e| format!("Creating chat index directory {}: {e}", dir.display()))?;
-        Index::open(&path).map(|index| (roots, index))
-    });
-    let (roots, mut index) = match init {
+fn run(rx: mpsc::Receiver<Command>, mail: Arc<Mutex<Mail>>, wake: Wake, roots: Roots<H>, a: H) {
+    let init = (|| {
+        let dir = format!("{}/cache", roots.harness.trim_end_matches('/'));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Creating chat index directory {dir}: {e}"))?;
+        Index::open(&format!("{dir}/chat-library.sqlite"), a).map_err(|e| e.to_string())
+    })();
+    let mut index = match init {
         Ok(v) => v,
         Err(e) => {
             mail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).state = Some(Snapshot { query: String::new(), hits: Vec::new(), progress: None, error: Some(e), fatal: true });
@@ -185,11 +219,11 @@ fn run(rx: mpsc::Receiver<Command>, mail: Arc<Mutex<Mail>>, wake: Wake) {
     let mut polled = std::time::Instant::now();
     loop {
         // This service waits only for a UI request; dropping the UI's sender ends the worker.
-        let command = match rx.recv_timeout(if watching.is_some() { LIVE_POLL } else { std::time::Duration::from_secs(60) }) {
+        let command = match rx.recv_timeout(if watching.is_some() { LIVE_POLL } else { core::time::Duration::from_secs(60) }) {
             Ok(c) => c,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(key) = &watching {
-                    open(&index, key, 0, true, &mut seen, &mail, &wake);
+                    open(&index, &roots, key, 0, true, &mut seen, &mail, &wake);
                     polled = std::time::Instant::now();
                 }
                 continue;
@@ -201,14 +235,14 @@ fn run(rx: mpsc::Receiver<Command>, mail: Arc<Mutex<Mail>>, wake: Wake) {
                 query = q;
                 state(&index, &query, None, None, &mail, &wake);
             }
-            Command::Open { key, request } => open(&index, &key, request, false, &mut seen, &mail, &wake),
+            Command::Open { key, request } => open(&index, &roots, &key, request, false, &mut seen, &mail, &wake),
             Command::Watch(key) => watching = key,
             Command::Refresh => {
                 let result = index.refresh_with_progress(&roots, |index, done, total| {
                     for command in rx.try_iter().take(8) {
                         match command {
                             Command::Query(q) => query = q,
-                            Command::Open { key, request } => open(index, &key, request, false, &mut seen, &mail, &wake),
+                            Command::Open { key, request } => open(index, &roots, &key, request, false, &mut seen, &mail, &wake),
                             Command::Watch(key) => watching = key,
                             // A refresh already in progress covers another request to refresh.
                             Command::Refresh => {}
@@ -216,14 +250,14 @@ fn run(rx: mpsc::Receiver<Command>, mail: Arc<Mutex<Mail>>, wake: Wake) {
                     }
                     if polled.elapsed() >= LIVE_POLL {
                         if let Some(key) = &watching {
-                            open(index, key, 0, true, &mut seen, &mail, &wake);
+                            open(index, &roots, key, 0, true, &mut seen, &mail, &wake);
                         }
                         polled = std::time::Instant::now();
                     }
-                    let error = (!index.diagnostics().is_empty()).then(|| format!("{} chat source(s) need attention. {}", index.diagnostics().len(), index.diagnostics()[0]));
+                    let error = index.diagnostics().first().map(|d| format!("{} chat source(s) need attention. {}", index.diagnostics().len(), blaze_text::Shown(d)));
                     state(index, &query, Some((done, total)), error, &mail, &wake);
                 });
-                state(&index, &query, None, result.err(), &mail, &wake);
+                state(&index, &query, None, result.err().map(|e| e.to_string()), &mail, &wake);
             }
         }
     }
@@ -237,7 +271,8 @@ impl App {
             self.palette = None;
             return;
         }
-        self.library.start(self.link.waker());
+        let wake = self.link.waker();
+        self.library.start(wake, &self.config, self.shared);
         self.library.query("");
         self.palette = Some(Palette { mode: Mode::Chats, ..Palette::new(self.time) });
         self.poke();
@@ -286,7 +321,7 @@ impl App {
                 }
             }
         }
-        let key = self.selected().and_then(|e| self.session_of(e)).and_then(|sid| self.external_session(sid)).map(|s| s.key.clone());
+        let key = self.selected().and_then(|e| self.session_of(e)).and_then(|sid| self.external_session(sid)).map(|s| owned(&s.key));
         if key != self.library.watching {
             self.library.watching = key.clone();
             self.library.send(Command::Watch(key));
@@ -309,9 +344,10 @@ impl App {
         let points_per_pixel = 1.0 / f64::from(self.grid.scale.max(0.5));
         let mut moving = false;
         {
+            let now = self.now_ns();
             let mut scroll = self.library.scroll.borrow_mut();
             for (i, name) in ["results", "preview"].into_iter().enumerate() {
-                if let Some(area) = body.part(name) { moving |= scroll[i].step(area.entity(), if i == 0 { line } else { None }, points_per_pixel); }
+                if let Some(area) = body.part(name) { moving |= scroll[i].step_at(now, area.entity(), if i == 0 { line } else { None }, points_per_pixel); }
             }
         }
         if moving { self.poke(); }
@@ -329,7 +365,7 @@ impl App {
             })
         }).is_some_and(|(i, area)| {
             let k = if ev.precise { 1.0 / z } else { 1.0 };
-            self.library.scroll.borrow_mut()[i].wheel(area.entity(), [ev.dx * k, ev.dy * k], ev.precise, ev.phase, ev.momentum)
+            self.library.scroll.borrow_mut()[i].wheel_at(self.now_ns(), area.entity(), [ev.dx * k, ev.dy * k], ev.precise, ev.phase, ev.momentum)
         });
         if took { self.poke(); }
         true
@@ -379,9 +415,10 @@ impl App {
             if let Some(sid) = s.harness_id {
                 ids.insert(sid);
             }
-            let priority = metadata_priority(&q, &s.title, [&s.chat_id, &s.key]);
-            let recent = std::cmp::Reverse(if q.is_empty() { s.updated_ms } else { 0 });
-            ranked.push((priority, recent, ranked.len(), (s.key.clone(), PalGlyph::Kind(s.agent.clone()), s.title.clone(), format!("{} · {}", capitalised(&s.agent), folder_of(&s.cwd)), entity.map_or_else(|| Do::OpenChat(s.key.clone()), Do::Select))));
+            let priority = metadata_priority(&q, &s.title, [s.chat_id.as_str(), s.key.as_str()]);
+            let recent = core::cmp::Reverse(if q.is_empty() { s.updated_ms } else { 0 });
+            let meta = format!("{} · {}", capitalised(&s.agent), folder_of(self.config.home(), &s.cwd));
+            ranked.push((priority, recent, ranked.len(), (owned(&s.key), PalGlyph::Kind(owned(&s.agent)), owned(&s.title), meta, entity.map_or_else(|| Do::OpenChat(owned(&s.key)), Do::Select))));
         }
         // Current Harness chats are available immediately while a first external scan is still running.
         let mut local = Vec::new(); // alloc: current model objects, no transcript IO
@@ -397,11 +434,11 @@ impl App {
                 return;
             }
             let cwd = e.try_cloned::<&model::Cwd>().map(|c| c.s.as_str().to_owned()).unwrap_or_default();
-            local.push((model::when(e), priority, (key, PalGlyph::Kind(model::kind_name(e).to_owned()), name, format!("{} · {} · {id}", capitalised(model::kind_name(e)), folder_of(&cwd)), Do::Select(*e.id()))));
+            local.push((model::when(e), priority, (key, PalGlyph::Kind(model::kind_name(e).to_owned()), name, format!("{} · {} · {id}", capitalised(model::kind_name(e)), folder_of(self.config.home(), &cwd)), Do::Select(*e.id()))));
         });
         local.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.0.cmp(&b.2.0)));
         for (updated, priority, row) in local {
-            ranked.push((priority, std::cmp::Reverse(if q.is_empty() { updated } else { 0 }), ranked.len(), row));
+            ranked.push((priority, core::cmp::Reverse(if q.is_empty() { updated } else { 0 }), ranked.len(), row));
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         ranked.into_iter().take(LIMIT).map(|(_, _, _, row)| row).collect()
@@ -455,11 +492,11 @@ impl App {
                 if let PalGlyph::Kind(kind) = glyph { crate::look::kind_mark(w, icon.entity(), kind); }
             }
             if let Some(words) = row.part("words") {
-                if let Some(name) = words.part("name") { name.text(&library_title(title)); }
+                if let Some(name) = words.part("name") { name.text(&library_title(title, &self.forms, &mut self.formulas.borrow_mut())); }
                 if let Some(label) = words.part("meta") { label.text(meta); }
             }
-            if let Some(hit) = self.library.hits.iter().find(|h| h.session.key == *key) {
-                row.set(harness_native_ui_input_api::Tooltip { text: format!("{}\n{}\n{}", hit.session.title, hit.session.chat_id, hit.session.path.display()).as_str().into() });
+            if let Some(hit) = self.library.hits.iter().find(|h| h.session.key.as_str() == key.as_str()) {
+                row.set(harness_native_ui_input_api::Tooltip { text: format!("{}\n{}\n{}", hit.session.title, hit.session.chat_id, hit.session.path).as_str().into() });
             }
         });
         if let Some(preview) = body.part("preview") {
@@ -468,17 +505,17 @@ impl App {
                 self.library.scroll.borrow_mut()[1] = Default::default();
             }
             if let Some(content) = preview.part("content") {
-                let hit = selected.and_then(|row| self.library.hits.iter().find(|h| h.session.key == row.0));
+                let hit = selected.and_then(|row| self.library.hits.iter().find(|h| h.session.key.as_str() == row.0));
                 if let Some(source) = content.part("source") {
                     source.text(selected.map_or("Conversation preview", |row| row.3.as_str()));
                 }
-                if let Some(title) = content.part("title") { title.text(&selected.map_or_else(|| "Find a conversation".to_owned(), |row| library_title(&row.2))); }
+                if let Some(title) = content.part("title") { title.text(&selected.map_or_else(|| "Find a conversation".to_owned(), |row| library_title(&row.2, &self.forms, &mut self.formulas.borrow_mut()))); }
                 if let Some(identity) = content.part("identity") { identity.text(hit.map_or("", |h| h.session.chat_id.as_str())); }
                 if let Some(excerpt) = content.part("excerpt") {
                     let text = hit.map_or_else(|| if selected.is_some() { "Open this chat to view its conversation." } else { "Search your Claude, Codex and Harness chats by title, ID, or anything said in the conversation." }, |h| h.snippet.as_str());
                     let mut paint = self.paint.borrow_mut();
                     let mut measure = |s: &str, style: &harness_native_ui_look_api::TextStyle, md: bool| paint.width(s, style, md);
-                    chat::fill_markdown(excerpt, text, &mut measure);
+                    chat::fill_markdown(excerpt, text, &mut measure, self.inline_cx());
                 }
             }
         }
@@ -486,10 +523,14 @@ impl App {
 }
 
 /// Search titles are labels, not raw Markdown. A task's quoted name stands on its own; the full source stays in its tooltip.
-fn library_title(source: &str) -> String {
+fn library_title(
+    source: &str,
+    forms: &harness_native_ui_inline::Forms,
+    formulas: &mut harness_native_render::math::Formulas<'static>,
+) -> String {
     let source = source.trim();
     let task = source.strip_prefix("Task:").map(str::trim);
     let source = task.and_then(|t| t.strip_prefix('"').and_then(|t| t.split_once('"').map(|(name, _)| name))).unwrap_or(source);
     let source = source.trim_start_matches('#').trim();
-    harness_native_render::markdown::inline(source).text.split_whitespace().collect::<Vec<_>>().join(" ")
+    harness_native_render::markdown::inline(source, forms, formulas).text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

@@ -10,8 +10,9 @@
 //! blaze-audit pins sources by these; the fetch of a lock's crates checks its SHA-256 directly
 //! ([`crate::fetch`]).
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use core::fmt;
+
+use blaze_own::FixedString;
 
 /// An algorithm a pin may be in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -56,44 +57,66 @@ pub struct Digest {
     bytes: [u8; 64],
 }
 
-/// Why a text is not a [`Digest`]: each names the text and what it lacks.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// A weak algorithm a digest was written in, refused by name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WeakAlgo {
+    Md5,
+    /// `sha1` or `sha-1`, of any case.
+    Sha1,
+}
+
+impl WeakAlgo {
+    pub const fn name(self) -> &'static str {
+        match self {
+            WeakAlgo::Md5 => "md5",
+            WeakAlgo::Sha1 => "sha1",
+        }
+    }
+
+    /// `name` (any case) as a weak algorithm, if it is one.
+    fn named(name: &str) -> Option<WeakAlgo> {
+        match () {
+            _ if name.eq_ignore_ascii_case("md5") => Some(WeakAlgo::Md5),
+            _ if name.eq_ignore_ascii_case("sha1") || name.eq_ignore_ascii_case("sha-1") => Some(WeakAlgo::Sha1),
+            _ => None,
+        }
+    }
+}
+
+/// Why a text is not a [`Digest`]: what it lacks. The text is the caller's, which names it
+/// (the error holds no copy of it, so a refusal allocates nothing).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DigestRefused {
     /// No `<algo>:` before the hex.
-    NoAlgo { text: String },
+    NoAlgo,
     /// md5 or sha1: collisions can be made for both, so neither pins anything.
-    Weak { algo: String, text: String },
-    /// An algorithm blaze does not take.
-    Unknown { algo: String, text: String },
+    Weak { algo: WeakAlgo },
+    /// An algorithm blaze does not take, named before the `:`.
+    Unknown,
     /// The part after `:` is not hex.
-    NotHex { algo: Algo, text: String },
+    NotHex { algo: Algo },
     /// The hex is not as long as a digest of `algo`.
-    Length { algo: Algo, text: String, digits: usize },
+    Length { algo: Algo, digits: usize },
 }
 
 impl fmt::Display for DigestRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let taken = "sha256, sha512 or blake3";
         match self {
-            DigestRefused::NoAlgo { text } => {
-                write!(f, "`{text}` is no digest: a digest is `<algo>:<hex>`, the algo {taken}")
-            }
-            DigestRefused::Weak { algo, text } => write!(
+            DigestRefused::NoAlgo => write!(f, "a digest is `<algo>:<hex>`, the algo {taken}"),
+            DigestRefused::Weak { algo } => write!(
                 f,
-                "`{text}` is a digest in {algo}, which is refused as weak (collisions can be made \
-                 for it, so it pins nothing): pin the bytes by {taken}"
+                "its algorithm, {}, is refused as weak (collisions can be made for it, so it pins \
+                 nothing): pin the bytes by {taken}",
+                algo.name()
             ),
-            DigestRefused::Unknown { algo, text } => write!(
-                f,
-                "`{text}` is a digest in `{algo}`, which blaze does not take: the algo is {taken}, \
-                 in lower case"
-            ),
-            DigestRefused::NotHex { algo, text } => {
-                write!(f, "`{text}`: the part after `{}:` is not hex", algo.name())
+            DigestRefused::Unknown => {
+                write!(f, "its algorithm is not one blaze takes: the algo is {taken}, in lower case")
             }
-            DigestRefused::Length { algo, text, digits } => write!(
+            DigestRefused::NotHex { algo } => write!(f, "the part after `{}:` is not hex", algo.name()),
+            DigestRefused::Length { algo, digits } => write!(
                 f,
-                "`{text}` has {digits} hex digits, and a {} digest has {}",
+                "it has {digits} hex digits, and a {} digest has {}",
                 algo.name(),
                 algo.len() * 2
             ),
@@ -117,26 +140,25 @@ impl Digest {
     /// `<algo>:<hex>`, as [`Digest`]'s `Display` writes it; hex digits of either case.
     pub fn parse(text: &str) -> Result<Digest, DigestRefused> {
         let Some((name, hex)) = text.split_once(':') else {
-            return Err(DigestRefused::NoAlgo { text: text.to_owned() }); // alloc: error path
+            return Err(DigestRefused::NoAlgo);
         };
         let Some(algo) = Algo::named(name) else {
-            let lower = name.to_ascii_lowercase();
-            let weak = matches!(lower.as_str(), "md5" | "sha1" | "sha-1");
-            return Err(match weak {
-                true => DigestRefused::Weak { algo: name.to_owned(), text: text.to_owned() }, // alloc: error path
-                false => DigestRefused::Unknown { algo: name.to_owned(), text: text.to_owned() }, // alloc: error path
+            return Err(match WeakAlgo::named(name) {
+                Some(algo) => DigestRefused::Weak { algo },
+                None => DigestRefused::Unknown,
             });
         };
         if !hex.bytes().all(|it| it.is_ascii_hexdigit()) {
-            return Err(DigestRefused::NotHex { algo, text: text.to_owned() }); // alloc: error path
+            return Err(DigestRefused::NotHex { algo });
         }
-        let refused = || DigestRefused::Length { algo, text: text.to_owned(), digits: hex.len() }; // alloc: error path
-        let bytes: Option<Vec<u8>> = match algo.len() {
-            32 => blaze_format::hex::decode::<32>(hex).map(|it| it.to_vec()), // alloc: once per pin read
-            64 => blaze_format::hex::decode::<64>(hex).map(|it| it.to_vec()), // alloc: once per pin read
+        let refused = || DigestRefused::Length { algo, digits: hex.len() };
+        // Every digit was checked above, so a decode refuses only the length: `refused`.
+        let digest = match algo.len() {
+            32 => blaze_hex::decode_array::<32>(hex.as_bytes()).ok().and_then(|it| Digest::new(algo, &it)),
+            64 => blaze_hex::decode_array::<64>(hex.as_bytes()).ok().and_then(|it| Digest::new(algo, &it)),
             _ => None,
         };
-        bytes.and_then(|it| Digest::new(algo, &it)).ok_or_else(refused)
+        digest.ok_or_else(refused)
     }
 
     /// The digest of `bytes` in `algo`, in one pass.
@@ -154,15 +176,15 @@ impl Digest {
         &self.bytes[..self.algo.len()]
     }
 
-    /// The hex digits, lower case, without the algo.
-    pub fn hex(&self) -> String {
-        blaze_format::hex::encode(self.bytes())
+    /// The hex digits, lower case, without the algo: inline, at most 128 (SHA-512's).
+    pub fn hex(&self) -> FixedString<128> {
+        hex_inline(self.bytes())
     }
 }
 
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.algo.name(), self.hex())
+        write!(f, "{}:{}", self.algo.name(), blaze_hex::Hex(self.bytes()))
     }
 }
 
@@ -180,6 +202,22 @@ impl core::str::FromStr for Digest {
     }
 }
 
+/// `bytes` as lower-case hex in an inline string of `N` digits; every caller passes at most
+/// `N / 2` bytes (a digest's length), so it always fits.
+fn hex_inline<const N: usize>(bytes: &[u8]) -> FixedString<N> {
+    let mut digits = [0u8; N];
+    let mut out = FixedString::new();
+    match blaze_hex::encode_into(bytes, &mut digits) {
+        Ok(text) => {
+            if out.try_push_str(text).is_err() {
+                unreachable!("{} digits fit the {N} a digest's hex holds", text.len());
+            }
+        }
+        Err(_) => unreachable!("{} bytes of digest are at most {N} hex digits", bytes.len()),
+    }
+    out
+}
+
 /// Plain BLAKE3 of some bytes, as `b3sum` prints it: what the store files an object by.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Blake3(pub [u8; 32]);
@@ -195,14 +233,15 @@ impl Blake3 {
         blaze_ids::ContentId(self.0)
     }
 
-    pub fn hex(&self) -> String {
-        blaze_format::hex::encode(&self.0)
+    /// The 64 hex digits, lower case, inline.
+    pub fn hex(&self) -> FixedString<64> {
+        hex_inline(&self.0)
     }
 }
 
 impl fmt::Display for Blake3 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blake3:{}", self.hex())
+        write!(f, "blake3:{}", blaze_hex::Hex(&self.0))
     }
 }
 

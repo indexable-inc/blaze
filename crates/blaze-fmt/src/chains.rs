@@ -58,7 +58,7 @@
 //! ```
 
 use std::borrow::Cow;
-use std::cmp::min;
+use core::cmp::min;
 
 use crate::ast;
 use crate::span::{BytePos, Span, symbol};

@@ -1,10 +1,10 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! [`lower_type_text`]'s tests: a type from its text equals, node for node, the same text's
 //! type in a fixture signature; trailing tokens and an empty text are refused by name.
 
 use std::format;
 use std::string::String;
-
-use blaze_own::Alloc;
 
 use crate::form::*;
 use crate::{Cfg, CfgAnswer, Edition, Lowered, TypeTextRefused, head, lower_signature, lower_type_text};
@@ -39,7 +39,7 @@ const TYPES: [&str; 13] = [
 
 fn dump_type_of(l: &Lowered<'_, '_>, t: TypeId) -> String {
     let mut out = String::new();
-    crate::dump::dump_type(&l.view(), t, Alloc::global(), &mut out).expect("a String takes every write");
+    crate::dump::dump_type(&l.view(), t, blaze_own::testing::heap().alloc(), &mut out).expect("a String takes every write");
     out
 }
 
@@ -50,7 +50,7 @@ fn dump_type_of(l: &Lowered<'_, '_>, t: TypeId) -> String {
 #[test]
 fn a_type_text_equals_the_same_text_in_a_signature() {
     for text in TYPES {
-        let lone = match lower_type_text(text, Edition::E2024, &mut NoCfg, Alloc::global()) {
+        let lone = match lower_type_text(text, Edition::E2024, &mut NoCfg, blaze_own::testing::heap().alloc()) {
             Ok(l) => l,
             Err(why) => panic!("{text}: {why}"),
         };
@@ -60,7 +60,7 @@ fn a_type_text_equals_the_same_text_in_a_signature() {
         assert_eq!(unhandled, usize::from(text.contains('!')), "{text}: unhandled nodes");
 
         let fixture = format!("fn f(_: {text}) {{}}");
-        let sig = match lower_signature(&fixture, Edition::E2024, &mut NoCfg, Alloc::global()) {
+        let sig = match lower_signature(&fixture, Edition::E2024, &mut NoCfg, blaze_own::testing::heap().alloc()) {
             Ok(l) => l,
             Err(need) => panic!("{fixture}: needs {:?}", need.atoms),
         };
@@ -94,7 +94,7 @@ fn the_root_is_the_written_form() {
         ("  foo!(u8)  ", |t| matches!(t, TypeRef::Macro(_))),
     ];
     for (text, is) in cases {
-        let lone = match lower_type_text(text, Edition::E2024, &mut NoCfg, Alloc::global()) {
+        let lone = match lower_type_text(text, Edition::E2024, &mut NoCfg, blaze_own::testing::heap().alloc()) {
             Ok(l) => l,
             Err(why) => panic!("{text}: {why}"),
         };
@@ -109,7 +109,7 @@ fn the_root_is_the_written_form() {
 #[test]
 fn trailing_tokens_are_refused_at_their_offset() {
     for (text, at, token) in [("u32 x", 4, "x"), ("*const T, u8", 8, ","), ("Option<u8> >", 11, ">")] {
-        match lower_type_text(text, Edition::E2024, &mut NoCfg, Alloc::global()) {
+        match lower_type_text(text, Edition::E2024, &mut NoCfg, blaze_own::testing::heap().alloc()) {
             Err(TypeTextRefused::Trailing { offset, token: t }) => {
                 assert_eq!((offset, t), (at, token), "{text}");
             }
@@ -123,7 +123,7 @@ fn trailing_tokens_are_refused_at_their_offset() {
 #[test]
 fn an_empty_text_is_refused() {
     for text in ["", "   ", "/* only a comment */"] {
-        match lower_type_text(text, Edition::E2024, &mut NoCfg, Alloc::global()) {
+        match lower_type_text(text, Edition::E2024, &mut NoCfg, blaze_own::testing::heap().alloc()) {
             Err(TypeTextRefused::Empty) => {}
             Err(other) => panic!("{text:?}: refused as {other}, not as empty"),
             Ok(_) => panic!("{text:?}: lowered"),

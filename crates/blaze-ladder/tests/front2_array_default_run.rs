@@ -17,7 +17,7 @@
 //! satisfied"), a decided refusal, never a run.
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::NewFront;
 
 const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
 
@@ -100,7 +100,7 @@ impl Seedable for Rng {
 fn run(rest: &str) -> Result<u8, String> {
     let text = [HEAD, rest].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }, SourceFile { path: "src/prelude.rs", text: PRELUDE }];
-    run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).map_err(|e| format!("{e}").replace('\n', " "))
+    blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| format!("{e}").replace('\n', " "))
 }
 
 /// `<[u8; 4] as Default>::default()` (zeros), `make::<[D; 2]>()` (two `D { v: 7 }`) and

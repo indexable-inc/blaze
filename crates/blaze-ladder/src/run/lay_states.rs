@@ -209,6 +209,7 @@ pub(super) fn lay_and_build<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     asking: usize,
     roots: &[CoroutineOf],
     pull_plain: bool,
+    kept: Alloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<Lay<'a>, RunError> {
     let (all, laid_all) = match order_and_lay(program, consts, langs, bodies, query_cache, ground, layouts, asking, roots, true, alloc)? {
@@ -286,7 +287,7 @@ pub(super) fn lay_and_build<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     // forgets every state recorded above and not built into `stash`: one left recorded would be
     // skipped as made by the next lay, its functions never built.
     let before = stash.len();
-    let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, &all, &laid_all, &owner_of, &unchecked, alloc);
+    let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, &all, &laid_all, &owner_of, &unchecked, kept, alloc);
     if !matches!(out, Ok(Lay::Done)) {
         forget_laid(bodies, &all[stash.len() - before..], ground.view());
     }
@@ -310,6 +311,7 @@ pub(super) fn lay_and_build_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clo
     asking: usize,
     of: CoroutineOf,
     pull_plain: bool,
+    kept: Alloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<Lay<'a>, RunError> {
     let (all, laid_all) = match order_and_lay(program, consts, langs, bodies, query_cache, ground, layouts, asking, &[of], false, alloc)? {
@@ -403,7 +405,7 @@ pub(super) fn lay_and_build_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clo
             }
         }
     }
-    let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, &[of], of_laid, &owner_of, &unchecked, alloc);
+    let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, &[of], of_laid, &owner_of, &unchecked, kept, alloc);
     if !matches!(out, Ok(Lay::Done)) {
         forget_laid(bodies, &[of], ground.view());
     }
@@ -637,7 +639,8 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
 }
 
 /// Phase 3 of [`lay_and_build`]: each of `all` built into its laid state, in order, its three
-/// functions pushed to `stash`.
+/// functions pushed to `stash`. `kept` holds each coroutine's read log, stashed with its parts
+/// past this instance; `alloc` is the instance's scratch.
 #[expect(clippy::too_many_arguments, reason = "lay_and_build's tables, borrowed apart")]
 fn build_laid<'a, P: FrontEnd>(
     program: &P,
@@ -651,6 +654,7 @@ fn build_laid<'a, P: FrontEnd>(
     laid_all: &[(LaidState, AVec<'a, StateName>)],
     owner_of: &dyn Fn(CoroutineOf) -> Option<usize>,
     unchecked: &Cell<Option<ItemKey>>,
+    kept: Alloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<Lay<'a>, RunError> {
     for (&c, (laid, rows)) in all.iter().zip(laid_all.iter()) {
@@ -670,7 +674,7 @@ fn build_laid<'a, P: FrontEnd>(
         let plan = StatePlan { laid: *laid, names, plant: StatePlant::None };
         // Every question of the coroutine's build logged (F20), apart: its three parts' makes
         // each take these rows (BuiltParts::reads).
-        let reads = ReadLog::new(ReadPlant::None);
+        let reads = ReadLog::new(ReadPlant::None, kept);
         let built = {
             let recorded = Recorded::new(&adts, &reads);
             let mut subst = Subst { args: &args, ground: &mut *ground, scratch: alloc };
@@ -678,7 +682,9 @@ fn build_laid<'a, P: FrontEnd>(
         };
         let built = built.map_err(|error| {
             let range = match error {
-                BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } => body.expr_ranges.get(expr.0 as usize).copied(),
+                BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } | BuildError::Become { expr, .. } => {
+                    body.expr_ranges.get(expr.0 as usize).copied()
+                }
                 BuildError::UnsupportedPat { pat, .. } => body.pat_ranges.get(pat.0 as usize).copied(),
                 _ => None,
             };

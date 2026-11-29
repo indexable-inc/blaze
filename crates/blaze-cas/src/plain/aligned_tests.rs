@@ -83,7 +83,7 @@ enum Read {
     Absent,
     /// Lent, but from the arena or misaligned.
     NotInPlace(NotInPlace),
-    /// Lent in place with other bytes, or the get refused.
+    /// Lent in place with other bytes (a refused get panics with its error).
     Wrong,
 }
 
@@ -95,10 +95,9 @@ fn read(lent: &Store<'_>, n: u32) -> Read {
             Ok(_) => Read::Wrong,
             Err(why) => Read::NotInPlace(why),
         },
-        Err(error) => {
-            eprintln!("aligned: the get of key {n} was refused: {error:?}");
-            Read::Wrong
-        }
+        // A refused get fails the run with its error: no test here expects one (the planted
+        // layout's run is under `catch_unwind`, which counts this panic as the plant caught).
+        Err(error) => panic!("aligned: the get of key {n} was refused: {error:?}"),
     }
 }
 
@@ -223,8 +222,9 @@ fn every_record_is_aligned_after_commits_and_compactions() {
 }
 
 /// Every cut of the second command's commit, each with and without a power cut after it: how
-/// many recoveries read a record of either command misaligned, refused or with other bytes (a
-/// second command's record may be absent when its commit did not finish). Each cut is a run of
+/// many recoveries read a record of either command misaligned or with other bytes (a second
+/// command's record may be absent when its commit did not finish; a refused get panics with its
+/// error). Each cut is a run of
 /// its own, its three processes' arenas in a frame of that run, given back before the next.
 fn broken(core: Plant) -> (u32, u32) {
     let (mut broken, mut cuts) = (0, 0);
@@ -235,7 +235,7 @@ fn broken(core: Plant) -> (u32, u32) {
             command(&first, 0..40).expect("the first command");
             let second = process(first.into_store().into_driver(), 2, core, &root);
             second.cut(Some(Cut::After(at)));
-            let reached = command(&second, 100..160).is_ok();
+            let reached = super::lent::reached_or_cut(command(&second, 100..160)).expect("the second command refused by more than the cut");
             let mut sim = second.into_store().into_driver();
             if power {
                 sim.crash();
@@ -270,12 +270,13 @@ fn every_record_is_aligned_after_a_crash_at_every_cut() {
     println!("aligned: {cuts} cuts (process death and power cut, through the commit); every record that read back was in place and aligned");
     // The planted layout is caught at the first place that can see it: in a debug build that is the
     // store's own assertion where an entry is encoded (format.rs `Entry::encode_into`: an offset that is
-    // not a multiple of 16), before any recovery; in a release build the recoveries below see it.
+    // not a multiple of 16), before any recovery; in a release build the recoveries below see it
+    // (a misaligned read is counted, a refused get panics with its error).
     match std::panic::catch_unwind(|| broken(Plant::Unpadded)) {
         Ok((bad, _)) => {
             assert!(bad > 0, "the planted unpadded layout went unseen");
-            println!("aligned, planted Unpadded: caught ({bad} recoveries read a record misaligned or refused)");
+            println!("aligned, planted Unpadded: caught ({bad} recoveries read a record misaligned)");
         }
-        Err(_) => println!("aligned, planted Unpadded: caught by the store's alignment assertion at encode"),
+        Err(_) => println!("aligned, planted Unpadded: caught by a panic (the store's alignment assertion at encode, or a recovery's refused get)"),
     }
 }

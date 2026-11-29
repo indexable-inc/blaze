@@ -360,64 +360,14 @@ pub fn respond<A: Allocator>(out: &mut Vec<u8, A>, status: Status, cors: Cors<'_
     out.extend_from_slice(bytes);
 }
 
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// Appends `bytes` in standard base64 with padding: what an event's `data:` line carries.
-pub fn base64<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8]) {
-    for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(BASE64[(n >> 18) as usize & 63]);
-        out.push(BASE64[(n >> 12) as usize & 63]);
-        out.push(match chunk.len() > 1 {
-            true => BASE64[(n >> 6) as usize & 63],
-            false => b'=',
-        });
-        out.push(match chunk.len() > 2 {
-            true => BASE64[n as usize & 63],
-            false => b'=',
-        });
-    }
-}
-
-/// The bytes base64 of `len` bytes takes.
-pub const fn base64_len(len: usize) -> usize {
-    len.div_ceil(3) * 4
-}
-
-fn url_digit(c: u8) -> Option<u32> {
-    match c {
-        b'A'..=b'Z' => Some(u32::from(c - b'A')),
-        b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
-        b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
-        b'-' => Some(62),
-        b'_' => Some(63),
+/// A 32-byte key in base64url without padding (43 characters), as a page sends it; canonical
+/// (the two bits past the 32nd byte zero), so one key has one text.
+pub fn key_from_base64url(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    match blaze_base64::URL_SAFE_NO_PAD.decode_into(text.as_bytes(), &mut out) {
+        Ok(32) => Some(out),
         _ => None,
     }
-}
-
-/// A 32-byte key in base64url without padding (43 characters), as a page sends it.
-pub fn key_from_base64url(text: &str) -> Option<[u8; 32]> {
-    let text = text.as_bytes();
-    if text.len() != 43 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let mut bits = 0u32;
-    let mut held = 0u32;
-    let mut at = 0;
-    for c in text {
-        bits = (bits << 6) | url_digit(*c)?;
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            out[at] = (bits >> held) as u8;
-            at += 1;
-            bits &= (1 << held) - 1;
-        }
-    }
-    // 43 * 6 = 258 bits: 32 bytes and two bits, which must be zero (the canonical form).
-    (at == 32 && bits == 0).then_some(out)
 }
 
 /// The head of an event stream's response.
@@ -435,14 +385,17 @@ pub fn sse_event<A: Allocator>(out: &mut Vec<u8, A>, epoch: u64, seq: u64, name:
     out.extend_from_slice(b"\nevent: ");
     out.extend_from_slice(name.as_bytes());
     out.extend_from_slice(b"\ndata: ");
-    base64(out, payload);
+    blaze_base64::STANDARD.encode_append_bytes(payload, out);
     out.extend_from_slice(b"\n\n");
 }
 
 /// The bytes [`sse_event`] appends at most for a payload of `len` bytes and a name of `name`
 /// bytes: two 20-digit numbers.
 pub const fn sse_event_most(name: usize, len: usize) -> usize {
-    4 + 20 + 1 + 20 + 8 + name + 7 + base64_len(len) + 2
+    let Some(data) = blaze_base64::STANDARD.encoded_len(len) else {
+        panic!("an event's payload is too long to encode in base64");
+    };
+    4 + 20 + 1 + 20 + 8 + name + 7 + data + 2
 }
 
 /// A comment line: keeps a quiet stream open through proxies and tells the page it lives.
@@ -456,20 +409,3 @@ pub fn event_id(text: &str) -> Option<(u64, u64)> {
     Some((decimal(epoch)?, decimal(seq)?))
 }
 
-/// Bytes in lowercase hex, two characters a byte, from `text`.
-pub fn hex<const N: usize>(text: &str) -> Option<[u8; N]> {
-    let text = text.as_bytes();
-    if text.len() != 2 * N {
-        return None;
-    }
-    let digit = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0u8; N];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = (digit(text[2 * i])? << 4) | digit(text[2 * i + 1])?;
-    }
-    Some(out)
-}

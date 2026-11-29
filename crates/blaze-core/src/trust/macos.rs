@@ -14,7 +14,7 @@
 //! The user domain is asked before the admin domain, and the first decision wins. The system's
 //! anchors are trusted unless a domain denies them; a root a domain trusts is added.
 
-use std::{
+use core::{
     alloc::Allocator,
     ffi::{CStr, c_char, c_void},
 };
@@ -125,13 +125,13 @@ impl Frameworks {
             if ptr.is_null() || len == 0 {
                 return &[];
             }
-            std::slice::from_raw_parts(ptr, len)
+            core::slice::from_raw_parts(ptr, len)
         }
     }
 
     fn string(&self, text: &CStr) -> Option<Owned<'_>> {
         // SAFETY: a NUL-terminated UTF-8 string; the result is ours to release.
-        let made = unsafe { (self.string_create_with_c_string)(std::ptr::null(), text.as_ptr(), CF_STRING_ENCODING_UTF8) };
+        let made = unsafe { (self.string_create_with_c_string)(core::ptr::null(), text.as_ptr(), CF_STRING_ENCODING_UTF8) };
         Owned::new(self, made)
     }
 }
@@ -244,7 +244,7 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
     // Each domain's decisions, the user's first: (DER, decision), the first for a DER kept.
     let mut decided: Vec<(Owned<'_>, Decision)> = Vec::new();
     for (domain, name) in DOMAINS {
-        let mut certs: CfRef = std::ptr::null();
+        let mut certs: CfRef = core::ptr::null();
         // SAFETY: an out pointer to a local; the array, when given, is ours to release.
         let status = unsafe { (f.settings_copy_certificates)(domain, &raw mut certs) };
         match status {
@@ -261,7 +261,7 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
         let Some(certs) = Owned::new(f, certs) else { continue };
         let mut trusted = 0u32;
         for cert in f.items(certs.0) {
-            let mut settings: CfRef = std::ptr::null();
+            let mut settings: CfRef = core::ptr::null();
             // SAFETY: a live certificate of the array; the settings are ours to release.
             let status = unsafe { (f.settings_copy_trust_settings)(cert, domain, &raw mut settings) };
             let decision = match status {
@@ -293,7 +293,7 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
     // One read of the store made these: the count is the value's ([`Roots::reads`]).
     roots.reads = 1;
     let denied = |der: &[u8]| decided.iter().any(|(it, d)| *d == Decision::Deny && f.bytes(it) == der);
-    let mut anchors: CfRef = std::ptr::null();
+    let mut anchors: CfRef = core::ptr::null();
     // SAFETY: an out pointer to a local; the array, when given, is ours to release.
     let status = unsafe { (f.copy_anchor_certificates)(&raw mut anchors) };
     let place = Place::System("the system's anchors");

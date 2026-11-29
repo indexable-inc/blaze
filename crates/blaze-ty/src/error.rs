@@ -21,7 +21,7 @@ pub enum TypeError {
     BoundRegion { a: Node, b: Node },
 }
 
-/// Why a fold refused (substitution, shifting, instantiation, canonicalization, import).
+/// Why a fold refused (substitution, shifting, instantiation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FoldError {
     /// A parameter whose index the arguments do not have.
@@ -30,37 +30,7 @@ pub enum FoldError {
     ParamClass { param: Node },
     /// Shifting out a bound variable bound inside the shift.
     ShiftUnderflow { node: Node },
-    /// A parameter, or a free region from the caller, in a response to canonicalize.
-    InResponse { node: Node },
-    /// A canonical variable whose value the instantiation does not have.
-    CanonicalOutOfRange { node: Node, values: u32 },
 }
-
-/// Why a canonical response could not be applied.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ResponseError {
-    /// The response's value is not a list of variable values.
-    NotAList { node: Node },
-    /// The response has `response` values for `orig` original values.
-    Arity { response: u32, orig: usize },
-    Fold(FoldError),
-    Relate(TypeError),
-}
-
-impl fmt::Display for ResponseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ResponseError::NotAList { node } => write!(f, "response {:#x} is not a list of values", node.bits()),
-            ResponseError::Arity { response, orig } => {
-                write!(f, "a response of {response} values for {orig} original values")
-            }
-            ResponseError::Fold(e) => write!(f, "instantiating the response: {e}"),
-            ResponseError::Relate(e) => write!(f, "applying the response: {e}"),
-        }
-    }
-}
-
-impl core::error::Error for ResponseError {}
 
 impl fmt::Display for TypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,12 +67,6 @@ impl fmt::Display for FoldError {
             }
             FoldError::ShiftUnderflow { node } => {
                 write!(f, "bound variable {:#x} cannot be shifted out of its binder", node.bits())
-            }
-            FoldError::InResponse { node } => {
-                write!(f, "{:#x} cannot be in a canonical response", node.bits())
-            }
-            FoldError::CanonicalOutOfRange { node, values } => {
-                write!(f, "canonical variable {:#x} is past the {values} values given", node.bits())
             }
         }
     }

@@ -231,7 +231,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
         not_run: Vec::new_in(g),
         flaky: Vec::new_in(g),
         text: Vec::new_in(g),
-        status: Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0 },
+        status: Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false },
     };
     let mut status = None;
     {
@@ -330,7 +330,8 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
                     Pending::CannotBuild(i) => {
                         seen.not_run.push(i);
                         let why = crate::test_drive::refusal_tests::missing_code();
-                        machine.step(Event::CannotBuild { suite: SuiteId(0), test: id(i), why: &why }, now, &mut out).map_err(harness)?;
+                        let why = crate::test_drive::NotRunCause::Code(&why);
+                        machine.step(Event::NotRun { suite: SuiteId(0), test: id(i), why }, now, &mut out).map_err(harness)?;
                     }
                     Pending::Killed(i) => {
                         let ended = TestEnded {
@@ -405,7 +406,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
         world.head = head;
     }
     world.postings = new_postings.or(postings);
-    seen.status = status.unwrap_or(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0 });
+    seen.status = status.unwrap_or(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false });
     Ok(seen)
 }
 

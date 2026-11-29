@@ -36,7 +36,7 @@ use crate::{
     catalog::{BstdFeature, is_c_interop_crate, is_std_core_module, lookup_crate},
     questions::{AllocStrategy, CInteropChoice, ComptimeChoice, Decisions, DepChoice, SmLiftMode},
     sm_compiler::{
-        SmAllocMode, compile_file_functions_opts, compile_struct_sm, generate_blaze_c_toml_section,
+        SmAllocMode, SmRefusal, compile_file_functions_opts, compile_struct_sm, generate_blaze_c_toml_section,
         generate_c_interop_scaffold, generate_comptime_scaffold, write_newtypes_scaffold,
     },
 };
@@ -73,6 +73,13 @@ pub fn apply_span_edits(src: &str, mut edits: Vec<SpanEdit>) -> String {
     out
 }
 
+/// A file whose state-machine candidates were left as written: `refusal` names the function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedLift {
+    pub file: String,
+    pub refusal: SmRefusal,
+}
+
 /// Per-crate conversion summary.
 #[derive(Debug, Clone)]
 pub struct CrateConversionSummary {
@@ -86,6 +93,8 @@ pub struct CrateConversionSummary {
     pub added_blaze_crates: Vec<String>,
     pub ast_edits_applied: usize,
     pub lifted_machines: Vec<String>,
+    /// Files whose candidates were not lifted, each with the function that refused.
+    pub refused_lifts: Vec<RefusedLift>,
     pub refactored_structs: Vec<String>,
     pub comptime_scaffold_generated: bool,
     pub c_interop_scaffold_generated: bool,
@@ -112,11 +121,13 @@ pub struct ConversionResult {
 }
 
 /// Convert the whole workspace (or only crates matching `only_crates`) using `decisions`.
+/// `alloc` is the scratch each manifest is parsed and edited in ([`rewrite_manifest`]).
 pub fn convert_workspace(
     snapshot: &WorkspaceSnapshot,
     analysis: &WorkspaceAnalysis,
     decisions: &Decisions,
     only_crates: Option<&BTreeSet<String>>,
+    alloc: Alloc<'_>,
 ) -> ConversionResult {
     let mut out_files = snapshot.files.clone();
     let mut crate_summaries = Vec::new();
@@ -138,7 +149,7 @@ pub fn convert_workspace(
             }
         }
         let summary_idx = crate_summaries.len();
-        let summary = convert_one_crate(krate, decisions, &mut out_files);
+        let summary = convert_one_crate(krate, decisions, &mut out_files, alloc);
         let crate_ident = krate.name.replace('-', "_");
         for rs_path in &krate.rs_files {
             if let Some(src) = out_files.get(rs_path).cloned() {
@@ -230,6 +241,7 @@ fn convert_one_crate(
     krate: &CrateAnalysis,
     decisions: &Decisions,
     out_files: &mut BTreeMap<String, String>,
+    alloc: Alloc<'_>,
 ) -> CrateConversionSummary {
     let ext_normal: Vec<&str> = krate
         .deps
@@ -268,6 +280,7 @@ fn convert_one_crate(
     let mut ast_edits_applied = 0usize;
     let mut lifted_machines_code = String::new();
     let mut lifted_machines = Vec::new();
+    let mut refused_lifts = Vec::new();
     let mut used_machine_names: BTreeSet<String> = BTreeSet::new();
     let mut refactored_structs = Vec::new();
     let mut still_uses_std = false;
@@ -318,7 +331,15 @@ fn convert_one_crate(
                 .iter()
                 .any(|name| cand_fn_counts.get(name).copied().unwrap_or(0) > 1);
             let prefix = if any_collision { Some(file_stem.as_str()) } else { None };
-            let compiled = compile_file_functions_opts(&src, None, prefix, sm_alloc_mode);
+            // A function that cannot be lifted faithfully leaves its file's functions as written
+            // and is reported by name in the summary, never lifted with an invented return.
+            let compiled = match compile_file_functions_opts(&src, None, prefix, sm_alloc_mode) {
+                Ok(compiled) => compiled,
+                Err(refusal) => {
+                    refused_lifts.push(RefusedLift { file: rs_path.clone(), refusal });
+                    continue;
+                }
+            };
             for sm in compiled {
                 if !candidates_in_file.contains(&sm.fn_name.as_str()) {
                     continue;
@@ -440,6 +461,7 @@ fn convert_one_crate(
             &feat_names,
             &extra_list,
             blaze_c_toml_section.as_deref(),
+            alloc,
         );
     }
 
@@ -469,6 +491,7 @@ fn convert_one_crate(
         added_blaze_crates: extra_list,
         ast_edits_applied,
         lifted_machines,
+        refused_lifts,
         refactored_structs,
         comptime_scaffold_generated,
         c_interop_scaffold_generated,
@@ -965,19 +988,22 @@ pub fn rewrite_rust_source(
 ) -> (String, usize, bool) {
     let (pass_a, count_a, has_remaining_std) =
         rewrite_rust_source_expressions(src, crate_rewrites, alloc_strategy);
-    let mut bufs = vec![WorkspaceFile {
+    let mut bufs = [WorkspaceFile {
         summary_idx: 0,
         crate_ident: "local".to_owned(),
         path: "src/lib.rs".to_owned(),
         src: pass_a,
     }];
     let mut count_b = 0usize;
-    let _ = propagate_and_rewrite_workspace_capabilities(
+    // The count is of calls into another crate of the workspace: a one-file workspace has none.
+    let cross_crate = propagate_and_rewrite_workspace_capabilities(
         &mut bufs,
         alloc_strategy,
         &mut |_, edits| count_b += edits,
     );
-    (bufs.into_iter().next().map(|wf| wf.src).unwrap_or_default(), count_a + count_b, has_remaining_std)
+    assert_eq!(cross_crate, 0, "invariant one-crate-rewrite: rewrite_rust_source's one-file workspace forwarded {cross_crate} call(s) into another crate");
+    let [file] = bufs;
+    (file.src, count_a + count_b, has_remaining_std)
 }
 
 /// Pass A: rewrite paths, grouped `use`, direct implicit-alloc expressions, and direct capability
@@ -2408,7 +2434,8 @@ fn enclosing_threadable_fn(node: &syntax::SyntaxNode) -> Option<ast::Fn> {
     None
 }
 
-/// Losslessly rewrite a crate's `Cargo.toml` using `blaze-toml::Document` + `Edit`.
+/// Losslessly rewrite a crate's `Cargo.toml` using `blaze-toml::Document` + `Edit`, the
+/// document parsed and edited in `alloc` (scratch: nothing made in it outlives the call).
 #[expect(
     clippy::too_many_arguments,
     reason = "single manifest transformation entry point covering normal deps, build deps, bstd features, and blaze C units"
@@ -2422,8 +2449,8 @@ pub fn rewrite_manifest(
     bstd_features: &[String],
     extra_blaze_crates: &[String],
     blaze_c_section: Option<&str>,
+    alloc: Alloc<'_>,
 ) -> String {
-    let alloc = Alloc::global();
     let Ok(doc) = Document::parse_in(src, Limits::CARGO, alloc) else {
         return src.to_owned();
     };

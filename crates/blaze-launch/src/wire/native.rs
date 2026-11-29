@@ -9,7 +9,7 @@
 //! `{"Native": {"words": [pair, ..], "library": bytes(32)}}`, its keys in the order of their
 //! encodings (by length, then by bytes: "words" before "library").
 
-use core::alloc::Allocator;
+use crate::sink::Bytes;
 
 use super::cbor::{Reader, Writer};
 use super::run::Declared;
@@ -19,7 +19,7 @@ use super::{List, RecordId, WireError, id, variant};
 pub(super) const NAME: &str = "Native";
 
 /// Writes the variant's body: `{"Native": {"words": words, "library": library}}`.
-pub(super) fn write<A: Allocator>(to: &mut Writer<'_, A>, library: RecordId, words: List<'_, Declared>) {
+pub(super) fn write<O: Bytes>(to: &mut Writer<'_, O>, library: RecordId, words: List<'_, Declared>) {
     variant(to, NAME, 2);
     to.text("words");
     words.write(to);

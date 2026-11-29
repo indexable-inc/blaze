@@ -342,25 +342,7 @@ pub fn parse_http_request(buf: &[u8]) -> PeerRequest {
 
 /// Parses an exact 64-byte lowercase hexadecimal SHA-256 digest.
 pub fn parse_lower_hex_32(hex: &[u8]) -> Option<[u8; 32]> {
-    let (pairs, rem) = hex.as_chunks::<2>();
-    if pairs.len() != 32 || !rem.is_empty() {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (&[h, l], slot) in pairs.iter().zip(out.iter_mut()) {
-        let hi = lower_hex_nibble(h)?;
-        let lo = lower_hex_nibble(l)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-const fn lower_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
+    blaze_hex::decode_lower_array::<32>(hex).ok()
 }
 
 fn find_crlf(bytes: &[u8]) -> Option<usize> {

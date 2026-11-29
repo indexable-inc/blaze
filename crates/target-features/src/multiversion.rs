@@ -273,12 +273,18 @@ fn level_features<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-    use std::{format, string::String, string::ToString, vec::Vec};
-
+    use blaze_own::{Alloc, CollectIn, format_in};
     use blaze_sim::{Config, Tape};
 
     use super::*;
+
+    /// The tests' allocator: the test heap (D102).
+    type H = Alloc<'static>;
+    type String = OwnString<H>;
+
+    fn a() -> H {
+        blaze_own::testing::heap().alloc()
+    }
 
     const LINUX: &str = "x86_64-unknown-linux-gnu";
 
@@ -299,7 +305,14 @@ mod tests {
     /// `mask`'s features as a level: a comma-separated list.
     fn level(mask: u8) -> String {
         let names = UNIVERSE.iter().enumerate().filter(|(at, _)| mask & (1 << at) != 0);
-        names.map(|(_, name)| *name).collect::<Vec<_>>().join(",")
+        let mut level = String::new_in(a());
+        for (at, (_, name)) in names.enumerate() {
+            if at > 0 {
+                level.push(',');
+            }
+            level.push_str(name);
+        }
+        level
     }
 
     /// x86-64's baseline, which every unit of the tests has.
@@ -307,29 +320,31 @@ mod tests {
         ["fxsr", "sse", "sse2", "x87"].into_iter().map(feature).collect()
     }
 
-    fn plan<'a>(unit: &TargetFeatureSet, levels: &[&'a str]) -> Result<Plan<Global>, Refusal<'a>> {
-        Plan::new_in(LINUX, TargetArch::X86, unit, levels, Global)
+    fn plan<'a>(unit: &TargetFeatureSet, levels: &[&'a str]) -> Result<Plan<H>, Refusal<'a>> {
+        Plan::new_in(LINUX, TargetArch::X86, unit, levels, a())
     }
 
     /// The oracle, from the plan's public data alone: `selected` is a clone every added feature
     /// of which `has` holds, and no later clone is one; the baseline only when no clone is.
-    fn check(plan: &Plan<Global>, has: &TargetFeatureSet, selected: Selected) -> Result<(), String> {
-        let supported = |level: &Level<Global>| level.added.iter().all(|it| has.contains(it));
+    fn check(plan: &Plan<H>, has: &TargetFeatureSet, selected: Selected) -> Result<(), String> {
+        let supported = |level: &Level<H>| level.added.iter().all(|it| has.contains(it));
         let best = plan.clones().iter().rposition(supported);
         match selected {
             Selected::Clone(at) => {
                 let Some(clone) = plan.clones().get(at) else {
-                    return Err(format!("clone {at} of {} was selected", plan.clones().len()));
+                    return Err(format_in!(a(), "clone {at} of {} was selected", plan.clones().len()));
                 };
                 if let Some(lacks) = clone.added.iter().find(|it| !has.contains(*it)) {
-                    return Err(format!(
+                    return Err(format_in!(
+                        a(),
                         "clone `{}` was selected on a CPU without `{}`",
                         clone.name,
                         lacks.name()
                     ));
                 }
                 match best {
-                    Some(best) if best > at => Err(format!(
+                    Some(best) if best > at => Err(format_in!(
+                        a(),
                         "clone `{}` was selected though `{}`, declared after it, is supported",
                         clone.name,
                         plan.clones()[best].name
@@ -338,7 +353,8 @@ mod tests {
                 }
             }
             Selected::Baseline => match best {
-                Some(best) => Err(format!(
+                Some(best) => Err(format_in!(
+                    a(),
                     "the baseline was selected though clone `{}` is supported",
                     plan.clones()[best].name
                 )),
@@ -348,7 +364,7 @@ mod tests {
     }
 
     /// A planted bug: the most preferred clone, whatever the CPU has.
-    fn select_without_asking(plan: &Plan<Global>, _has: &TargetFeatureSet) -> Selected {
+    fn select_without_asking(plan: &Plan<H>, _has: &TargetFeatureSet) -> Selected {
         match plan.clones().len() {
             0 => Selected::Baseline,
             clones => Selected::Clone(clones - 1),
@@ -356,19 +372,18 @@ mod tests {
     }
 
     /// A planted bug: never a clone.
-    fn select_the_baseline(_plan: &Plan<Global>, _has: &TargetFeatureSet) -> Selected {
+    fn select_the_baseline(_plan: &Plan<H>, _has: &TargetFeatureSet) -> Selected {
         Selected::Baseline
     }
 
     /// A drawn case: a unit past the baseline, up to four levels, and what the CPU has (closed
     /// by what it implies, as a CPU's features are). `None` when the levels are no plan.
-    fn drawn(tape: &Tape) -> Option<(Plan<Global>, TargetFeatureSet)> {
+    fn drawn(tape: &Tape) -> Option<(Plan<H>, TargetFeatureSet)> {
         let unit = baseline().union(&subset(tape.int_in(0..=127u8, "unit mask")));
-        let masks: Vec<u8> =
-            tape.vec(0..=4, "level masks", |tape| tape.int_in(0..=126u8, "level mask"));
+        let masks = tape.vec(0..=4, "level masks", |tape| tape.int_in(0..=126u8, "level mask"));
         // A level names at least one feature: masks from 1.
-        let levels: Vec<String> = masks.iter().map(|&mask| level(mask + 1)).collect();
-        let levels: Vec<&str> = levels.iter().map(String::as_str).collect();
+        let levels = masks.iter().map(|&mask| level(mask + 1)).collect_in(a());
+        let levels = levels.iter().map(String::as_str).collect_in(a());
         // No levels would ask for the defaults: a drawn plan names its own.
         if levels.is_empty() {
             return None;
@@ -461,16 +476,16 @@ mod tests {
     }
 
     /// The oracle of [`clones_never_share_a_feature_set`].
-    fn distinct(unit: &TargetFeatureSet, clones: &[Level<Global>]) -> Result<(), String> {
+    fn distinct(unit: &TargetFeatureSet, clones: &[Level<H>]) -> Result<(), String> {
         for (at, clone) in clones.iter().enumerate() {
             if clone.features == *unit || clone.added.is_empty() {
-                return Err(format!("clone `{}` is compiled as the baseline is", clone.name));
+                return Err(format_in!(a(), "clone `{}` is compiled as the baseline is", clone.name));
             }
             if !clone.features.is_superset(unit) {
-                return Err(format!("clone `{}` lacks a feature of its unit", clone.name));
+                return Err(format_in!(a(), "clone `{}` lacks a feature of its unit", clone.name));
             }
             if let Some(same) = clones[..at].iter().find(|it| it.features == clone.features) {
-                return Err(format!("clones `{}` and `{}` have one set", same.name, clone.name));
+                return Err(format_in!(a(), "clones `{}` and `{}` have one set", same.name, clone.name));
             }
         }
         Ok(())
@@ -506,14 +521,14 @@ mod tests {
         // A unit that has a level already keeps no clone of it: a dev build for this machine.
         let unit = baseline().union(&subset(0b10));
         let kept =
-            super::Plan::new_in(LINUX, TargetArch::X86, &unit, &["avx", "avx2", "avx512f"], Global);
+            super::Plan::new_in(LINUX, TargetArch::X86, &unit, &["avx", "avx2", "avx512f"], a());
         let kept = kept.expect("three levels");
-        assert_eq!(kept.clones().iter().map(|it| it.name.as_str()).collect::<Vec<_>>(), ["avx512f"]);
+        assert_eq!(*kept.clones().iter().map(|it| it.name.as_str()).collect_in(a()), ["avx512f"]);
         let all = baseline().union(&subset(127));
         assert!(plan_of(&all, &["avx2", "avx512f"]).clones().is_empty());
     }
 
-    fn plan_of(unit: &TargetFeatureSet, levels: &[&str]) -> Plan<Global> {
+    fn plan_of(unit: &TargetFeatureSet, levels: &[&str]) -> Plan<H> {
         plan(unit, levels).unwrap_or_else(|why| panic!("{levels:?}: {why}"))
     }
 
@@ -521,8 +536,8 @@ mod tests {
     fn the_defaults_are_the_targets_levels() {
         // x86: the three levels, as the CPU table has them, each past the one before.
         let x86 = plan_of(&baseline(), &[]);
-        let names: Vec<&str> = x86.clones().iter().map(|it| it.name.as_str()).collect();
-        assert_eq!(names, ["x86-64-v2", "x86-64-v3", "x86-64-v4"]);
+        let names = x86.clones().iter().map(|it| it.name.as_str()).collect_in(a());
+        assert_eq!(*names, ["x86-64-v2", "x86-64-v3", "x86-64-v4"]);
         let [v2, v3, v4] = x86.clones() else { panic!("{x86:?}") };
         assert!(v2.features.contains(feature("sse4.2")) && !v2.features.contains(feature("avx")));
         assert!(v3.features.contains(feature("avx2")) && v3.features.is_superset(&v2.features));
@@ -532,9 +547,9 @@ mod tests {
         assert_eq!(x86.select(&baseline()), Selected::Baseline);
         // AArch64 and a target with no table: no level, so no clone.
         let neon: TargetFeatureSet = [feature("neon")].into_iter().collect();
-        let arm = Plan::new_in("aarch64-apple-darwin", TargetArch::AArch64, &neon, &[], Global);
+        let arm = Plan::new_in("aarch64-apple-darwin", TargetArch::AArch64, &neon, &[], a());
         assert!(arm.expect("no levels").clones().is_empty());
-        let other = Plan::new_in("avr-none", TargetArch::Avr, &TargetFeatureSet::EMPTY, &[], Global);
+        let other = Plan::new_in("avr-none", TargetArch::Avr, &TargetFeatureSet::EMPTY, &[], a());
         assert!(other.expect("no levels").clones().is_empty());
     }
 
@@ -546,15 +561,16 @@ mod tests {
         assert_eq!(refused(&[""]), Refusal::Empty { at: 0 });
         assert_eq!(refused(&["avx2", "avx2,,fma"]), Refusal::Empty { at: 1 });
         let unknown = refused(&["avx2", "avx9000"]);
-        assert!(unknown.to_string().contains("level `avx9000`"), "{unknown}");
-        assert!(unknown.to_string().contains(LINUX), "{unknown}");
+        let shown = format_in!(a(), "{unknown}");
+        assert!(shown.contains("level `avx9000`"), "{unknown}");
+        assert!(shown.contains(LINUX), "{unknown}");
         // A feature of another arch's table is none of this one's.
         let neon = refused(&["avx2,neon"]);
-        assert!(neon.to_string().contains("`neon` in level `avx2,neon`"), "{neon}");
+        assert!(format_in!(a(), "{neon}").contains("`neon` in level `avx2,neon`"), "{neon}");
         // `avx2` and `avx,avx2` are one set; so are a CPU and its features spelled out.
         let same = refused(&["avx2", "avx,avx2"]);
         assert_eq!(same, Refusal::Same { first: "avx2", second: "avx,avx2" });
-        assert!(same.to_string().contains("`avx2` and `avx,avx2`"), "{same}");
+        assert!(format_in!(a(), "{same}").contains("`avx2` and `avx,avx2`"), "{same}");
         let many = ["avx"; MOST_LEVELS + 1];
         assert_eq!(refused(&many), Refusal::TooMany { levels: MOST_LEVELS + 1 });
     }

@@ -14,14 +14,14 @@ use spring::{Spring, Tune};
 pub const APP: &str = "harness::app";
 
 /// The frame clock (singleton): seconds since launch, and whether a system saw something still moving.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Clock {
     pub time: f32,
     pub moving: bool,
 }
 
 /// How hovered a Hoverable is (0 to 1, on a spring) and since when the pointer has been on it.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct HoverAmt {
     pub spring: Spring,
     pub since: f32,
@@ -29,15 +29,15 @@ pub struct HoverAmt {
 
 /// A Hoverable whose hover spring follows [`Lit`] instead of the pointer: an item of a menu, whose one highlight the
 /// pointer and the arrow keys both move (its owner keeps `Lit` on the highlighted item; harness_native_ui_view::menu).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct HoverSteered;
 
 /// The highlighted item of a [`HoverSteered`] group (a tag).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Lit;
 
 /// How folded an agent's sub-agents are (0 open to 1 folded, on a spring): its chevron's turn.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Fold(pub Spring);
 
 /// An agent whose sub-agents are folded away in the sidebar.
@@ -48,7 +48,7 @@ pub struct Folded;
 /// on a spring lands at once (a matched-geometry slide such as the selection pill, the sidebar's rows folding and its
 /// chevrons turning, the tree's glide to the selection). The host keeps it in step with AppKit's
 /// `accessibilityDisplayShouldReduceMotion` (src/window.rs).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct ReduceMotion {
     pub on: bool,
 }

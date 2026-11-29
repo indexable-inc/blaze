@@ -11,7 +11,7 @@
 //! body is `{"ThreadLocals": {"ender": bytes32, "descriptor": bytes32}}`, the keys in the
 //! order of their encodings.
 
-use core::alloc::Allocator;
+use crate::sink::Bytes;
 
 use super::cbor::{Reader, Writer};
 use super::run::Symbol;
@@ -21,7 +21,7 @@ use super::{WireError, id, variant};
 pub(super) const NAME: &str = "ThreadLocals";
 
 /// Writes the variant's body.
-pub(super) fn write<A: Allocator>(to: &mut Writer<'_, A>, descriptor: Symbol, ender: Symbol) {
+pub(super) fn write<O: Bytes>(to: &mut Writer<'_, O>, descriptor: Symbol, ender: Symbol) {
     variant(to, NAME, 2);
     to.text("ender");
     to.bytes(&ender.0);

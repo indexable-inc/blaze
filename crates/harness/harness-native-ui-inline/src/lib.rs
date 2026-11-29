@@ -11,7 +11,8 @@
 //!
 //! What a self-closing tag shows, and whether a mark follows its label, is the vocabulary's too ([`Form`]), installed
 //! from the scene once it loads ([`install`]): `<PR repo="indexable-inc/ix" n={7652}/>` reads `#7652` because
-//! `ui.inline.PR` says `label: "#{n}"`. It is process-wide because the typesetter that sets the words has no world.
+//! `ui.inline.PR` says `label: "#{n}"`. The vocabulary is a value, [`Forms`], that its owner hands to what reads tags;
+//! [`install`] and the free functions over a process-wide one stay until the typesetter (which has no world) is handed it.
 //!
 //! A web address is read the same way backwards: a component whose form has an `href` format (`ui.inline.PR`:
 //! `https://github.com/{repo}/pull/{n}`) is what a link to such an address means, so `<Link href="https://github.com/
@@ -28,7 +29,7 @@ use std::sync::RwLock;
 /// shows (empty: its first prop's value, a path cut to its last part), `mark`, whether its label is followed by a mark
 /// its live state picks (a pull request's CI check), `href`, the format of the web address it opens (read backwards by
 /// [`from_url`]), and `url`, the prop that holds a web address when the component is a link (`ui.inline.Link`'s `href`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Form {
     pub label: String,
     pub mark: bool,
@@ -38,22 +39,53 @@ pub struct Form {
     pub url: String,
 }
 
-// alloc: the vocabulary lives for the process; the scene installs it once, words read it.
-static FORMS: RwLock<BTreeMap<String, Form>> = RwLock::new(BTreeMap::new());
-
-/// Make `forms` (by component name) the vocabulary's words, replacing what was installed.
-pub fn install(forms: BTreeMap<String, Form>) {
-    *FORMS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = forms;
+/// The vocabulary's words by component name: what reads a tag ([`Forms::tag`]), a link ([`Forms::from_url`]) or a name
+/// ([`Forms::known`]) is handed one by its owner, the host that read it from the scene (harness-native-render's
+/// `inline::install`), so nothing here is process state.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Forms {
+    by_name: BTreeMap<String, Form>,
 }
 
-/// Whether `name` is a component of the installed vocabulary (`Path`, `Cite`, ...).
+impl Forms {
+    /// The vocabulary of `by_name` (component name to its form).
+    #[must_use]
+    pub fn new(by_name: BTreeMap<String, Form>) -> Self {
+        Self { by_name }
+    }
+
+    /// Whether `name` is a component of this vocabulary (`Path`, `Cite`, ...).
+    #[must_use]
+    pub fn known(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    /// `name`'s form; a name the vocabulary lacks has the empty form (a chip of its first prop's value).
+    fn form(&self, name: &str) -> &Form {
+        static NONE: Form = Form { label: String::new(), mark: false, plain: false, href: String::new(), url: String::new() };
+        self.by_name.get(name).unwrap_or(&NONE)
+    }
+}
+
+// The process's vocabulary for the old free functions ([`install`], [`known`], [`tag`], [`from_url`]), each of which
+// calls its [`Forms`] method over it. It goes, with them, when their callers hold the `Forms` the host reads
+// (harness-native-render's inline.rs and markdown.rs, harness-native's chat.rs: the report lists each).
+static FORMS: RwLock<Forms> = RwLock::new(Forms { by_name: BTreeMap::new() });
+
+fn installed() -> std::sync::RwLockReadGuard<'static, Forms> {
+    FORMS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Make `forms` (by component name) the process's vocabulary, replacing what was installed. Old form: hand a
+/// [`Forms::new`] to what reads tags instead.
+pub fn install(forms: BTreeMap<String, Form>) {
+    *FORMS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Forms::new(forms);
+}
+
+/// [`Forms::known`] over the process's vocabulary (old form).
 #[must_use]
 pub fn known(name: &str) -> bool {
-    FORMS.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(name)
-}
-
-fn form(name: &str) -> Option<Form> {
-    FORMS.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).cloned()
+    installed().known(name)
 }
 
 /// The props that make `fmt` (an `href` format, `https://github.com/{repo}/pull/{n}`) read `url`: each `{prop}` takes
@@ -116,31 +148,45 @@ pub fn unformat(fmt: &str, url: &str) -> Option<Vec<(String, String)>> {
 /// component's address fits, or one fits whose label its props cannot fill.
 #[must_use]
 pub fn from_url(url: &str, words: Option<&str>) -> Option<Tag> {
-    let forms = FORMS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (name, form, props) = forms
-        .iter()
-        .filter(|(_, f)| !f.href.is_empty())
-        .find_map(|(n, f)| unformat(&f.href, url).map(|p| (n.clone(), f.clone(), p)))?;
-    drop(forms);
-    let props: Vec<(String, Prop)> = props
-        .into_iter()
-        .map(|(k, v)| {
-            let p = if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v.len() < 16 {
-                v.parse::<f64>().map_or(Prop::Text(v.clone()), Prop::Number)
-            } else {
-                Prop::Text(v)
-            };
-            (k, p)
-        })
-        .collect();
-    let mut tag = Tag { name, props, label: String::new(), mark: form.mark, plain: form.plain, meta: String::new() };
-    let words = words.map(str::trim).filter(|w| !w.is_empty() && !w.contains("://") && *w != bare(url));
-    tag.label = match words {
-        Some(w) => w.to_owned(),
-        None if form.label.is_empty() => return None,
-        None => format(&form.label, &tag).ok()?,
-    };
-    Some(tag)
+    installed().from_url(url, words)
+}
+
+/// The tag starting at `chars[at]` ([`Forms::tag`]) over the process's vocabulary (old form).
+#[must_use]
+pub fn tag(chars: &[char], at: usize) -> Option<(Tag, usize)> {
+    installed().tag(chars, at)
+}
+
+impl Forms {
+    /// The component a link to `url` is in this vocabulary: [`from_url`].
+    #[must_use]
+    pub fn from_url(&self, url: &str, words: Option<&str>) -> Option<Tag> {
+        let (name, form, props) = self
+            .by_name
+            .iter()
+            .filter(|(_, f)| !f.href.is_empty())
+            .find_map(|(n, f)| unformat(&f.href, url).map(|p| (n, f, p)))?;
+        let name = name.clone();
+        let props: Vec<(String, Prop)> = props
+            .into_iter()
+            .map(|(k, v)| {
+                let p = if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v.len() < 16 {
+                    v.parse::<f64>().map_or(Prop::Text(v.clone()), Prop::Number)
+                } else {
+                    Prop::Text(v)
+                };
+                (k, p)
+            })
+            .collect();
+        let mut tag = Tag { name, props, label: String::new(), mark: form.mark, plain: form.plain, meta: String::new() };
+        let words = words.map(str::trim).filter(|w| !w.is_empty() && !w.contains("://") && *w != bare(url));
+        tag.label = match words {
+            Some(w) => w.to_owned(),
+            None if form.label.is_empty() => return None,
+            None => format(&form.label, &tag).ok()?,
+        };
+        Some(tag)
+    }
 }
 
 /// A web address's host, `www.` off (`https://www.example.com/a` gives `example.com`).
@@ -160,13 +206,14 @@ pub fn bare(url: &str) -> &str {
 }
 
 /// What a tag whose form is a link's (`url` names its prop) becomes: the component its address is, when one's `href`
-/// fits ([`from_url`]: its words kept), else itself with its host after its words (none when its words are the address).
-fn as_link(mut tag: Tag, form: &Form, own_words: bool) -> Tag {
+/// fits ([`Forms::from_url`]: its words kept), else itself with its host after its words (none when its words are the
+/// address).
+fn as_link(forms: &Forms, mut tag: Tag, form: &Form, own_words: bool) -> Tag {
     let Ok(url) = tag.prop(&form.url) else { return tag };
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return tag;
     }
-    if let Some(t) = from_url(&url, own_words.then_some(tag.label.as_str())) {
+    if let Some(t) = forms.from_url(&url, own_words.then_some(tag.label.as_str())) {
         return t;
     }
     if own_words && tag.label != bare(&url) && !tag.label.contains("://") {
@@ -179,7 +226,7 @@ fn as_link(mut tag: Tag, form: &Form, own_words: bool) -> Tag {
 
 /// `fmt` with each `{prop}` replaced by `tag`'s prop of that name ([`Tag::prop`]); an error naming the tag and the prop
 /// when it has none or it is an expression. `{{` and `}}` are a brace.
-pub fn format(fmt: &str, tag: &Tag) -> Result<String, String> {
+pub fn format(fmt: &str, tag: &Tag) -> Result<String, Refused> {
     let mut out = String::new(); // alloc: the formatted words outlive this call.
     let mut rest = fmt;
     while let Some(i) = rest.find(['{', '}']) {
@@ -191,13 +238,51 @@ pub fn format(fmt: &str, tag: &Tag) -> Result<String, String> {
             continue;
         }
         let Some(end) = tail.find('}').filter(|_| tail.starts_with('{')) else {
-            return Err(format!("<{}>'s format {fmt:?} has an unmatched brace", tag.name));
+            return Err(Refused::UnmatchedBrace { tag: tag.name.clone(), fmt: fmt.to_owned() });
         };
         out.push_str(&tag.prop(&tail[1..end])?);
         rest = &tail[end + 1..];
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Why a tag gives no words or no place: each names the tag (or the target) and what in it. Shown, it reads as the
+/// strings these errors were before 2026-11-27; `impl From<Refused> for String` keeps callers that still return a
+/// `String` error (harness-native-render's `inline::target`) building until they carry it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// `<tag>` has no prop `prop`.
+    NoProp { tag: String, prop: String },
+    /// `<tag> prop={expr}`: an expression the words cannot evaluate.
+    Expr { tag: String, prop: String, expr: String },
+    /// `<tag> prop` is not a line number (1 or more).
+    NotALine { tag: String, prop: String },
+    /// `<tag>`'s format `fmt` has an unmatched brace.
+    UnmatchedBrace { tag: String, fmt: String },
+    /// `loc` is neither a path nor an http(s) link.
+    NotATarget { loc: String },
+}
+
+impl core::fmt::Display for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NoProp { tag, prop } => write!(f, "<{tag}> has no {prop} prop"),
+            Self::Expr { tag, prop, expr } => write!(
+                f,
+                "<{tag}> {prop}={{{expr}}} is an expression the words cannot evaluate: write the value as a string, {prop}=\"...\""
+            ),
+            Self::NotALine { tag, prop } => write!(f, "<{tag}> {prop} is not a line number (1 or more)"),
+            Self::UnmatchedBrace { tag, fmt } => write!(f, "<{tag}>'s format {fmt:?} has an unmatched brace"),
+            Self::NotATarget { loc } => write!(f, "{loc:?} is not a path or an http(s) link"),
+        }
+    }
+}
+
+impl From<Refused> for String {
+    fn from(r: Refused) -> String {
+        r.to_string()
+    }
 }
 
 /// A prop's value as written.
@@ -227,25 +312,22 @@ pub struct Tag {
 
 impl Tag {
     /// Prop `name` as a string (a number written as one), or an error naming the tag, the prop and why.
-    pub fn prop(&self, name: &str) -> Result<String, String> {
+    pub fn prop(&self, name: &str) -> Result<String, Refused> {
         match self.props.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
             Some(Prop::Text(s)) => Ok(s.clone()),
             Some(Prop::Number(n)) => Ok(fmt_number(*n)),
-            Some(Prop::Expr(e)) => Err(format!(
-                "<{}> {name}={{{e}}} is an expression the words cannot evaluate: write the value as a string, {name}=\"...\"",
-                self.name
-            )),
-            None => Err(format!("<{}> has no {name} prop", self.name)),
+            Some(Prop::Expr(e)) => Err(Refused::Expr { tag: self.name.clone(), prop: name.to_owned(), expr: e.clone() }),
+            None => Err(Refused::NoProp { tag: self.name.clone(), prop: name.to_owned() }),
         }
     }
 
     /// Prop `name` as a line number, when there is one.
-    pub fn line(&self, name: &str) -> Result<Option<u32>, String> {
+    pub fn line(&self, name: &str) -> Result<Option<u32>, Refused> {
         match self.props.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
             None => Ok(None),
             Some(Prop::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) => Ok(Some(*n as u32)),
             Some(Prop::Text(s)) if s.parse::<u32>().is_ok_and(|n| n >= 1) => Ok(s.parse().ok()),
-            Some(_) => Err(format!("<{}> {name} is not a line number (1 or more)", self.name)),
+            Some(_) => Err(Refused::NotALine { tag: self.name.clone(), prop: name.to_owned() }),
         }
     }
 }
@@ -254,9 +336,16 @@ fn fmt_number(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { n.to_string() }
 }
 
-/// The tag starting at `chars[at]` (a `<`), and the index just past it; None when what is there is not a whole tag.
-#[must_use]
-pub fn tag(chars: &[char], at: usize) -> Option<(Tag, usize)> {
+impl Forms {
+    /// The tag starting at `chars[at]` (a `<`), read with this vocabulary, and the index just past it; None when what is
+    /// there is not a whole tag.
+    #[must_use]
+    pub fn tag(&self, chars: &[char], at: usize) -> Option<(Tag, usize)> {
+        read_tag(self, chars, at)
+    }
+}
+
+fn read_tag(forms: &Forms, chars: &[char], at: usize) -> Option<(Tag, usize)> {
     if chars.get(at) != Some(&'<') || !chars.get(at + 1).is_some_and(char::is_ascii_uppercase) {
         return None;
     }
@@ -270,7 +359,7 @@ pub fn tag(chars: &[char], at: usize) -> Option<(Tag, usize)> {
                 if chars.get(i + 1) != Some(&'>') {
                     return None;
                 }
-                let form = form(&name).unwrap_or_default();
+                let form = forms.form(&name);
                 let mut tag = Tag { name, props, label: String::new(), mark: form.mark, plain: form.plain, meta: String::new() };
                 // A label its props cannot fill (a missing prop) leaves the tag as words, shown as written.
                 tag.label = if form.label.is_empty() && !form.url.is_empty() {
@@ -285,7 +374,7 @@ pub fn tag(chars: &[char], at: usize) -> Option<(Tag, usize)> {
                 } else {
                     format(&form.label, &tag).ok()?
                 };
-                let tag = if form.url.is_empty() { tag } else { as_link(tag, &form, false) };
+                let tag = if form.url.is_empty() { tag } else { as_link(forms, tag, form, false) };
                 return Some((tag, i + 2));
             }
             '>' => {
@@ -316,9 +405,9 @@ pub fn tag(chars: &[char], at: usize) -> Option<(Tag, usize)> {
             if label.is_empty() {
                 return None;
             }
-            let form = form(&name).unwrap_or_default();
+            let form = forms.form(&name);
             let tag = Tag { name, props, label, mark: form.mark, plain: form.plain, meta: String::new() };
-            let tag = if form.url.is_empty() { tag } else { as_link(tag, &form, true) };
+            let tag = if form.url.is_empty() { tag } else { as_link(forms, tag, form, true) };
             return Some((tag, i + close.len()));
         }
         i += 1;
@@ -387,7 +476,7 @@ pub fn tail(path: &str) -> String {
 /// What a press on a component opens, as the host's `open:` action takes it (src/open.rs): a web link as written, else a
 /// path made absolute (`~` from `home`, a relative one from `cwd`, the session's directory), with `:<line>` before it when
 /// the tag gives one. A target that is neither is an error naming it.
-pub fn open_target(loc: &str, line: Option<u32>, cwd: &str, home: &str) -> Result<String, String> {
+pub fn open_target(loc: &str, line: Option<u32>, cwd: &str, home: &str) -> Result<String, Refused> {
     if loc.starts_with("https://") || loc.starts_with("http://") {
         return Ok(loc.to_owned());
     }
@@ -398,7 +487,7 @@ pub fn open_target(loc: &str, line: Option<u32>, cwd: &str, home: &str) -> Resul
     } else if loc.starts_with('/') {
         loc.to_owned()
     } else if loc.is_empty() || loc.contains("://") {
-        return Err(format!("{loc:?} is not a path or an http(s) link"));
+        return Err(Refused::NotATarget { loc: loc.to_owned() });
     } else {
         format!("{}/{}", cwd.trim_end_matches('/'), loc.trim_start_matches("./"))
     };
@@ -412,37 +501,40 @@ pub fn open_target(loc: &str, line: Option<u32>, cwd: &str, home: &str) -> Resul
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> Option<(Tag, usize)> {
+    fn at(forms: &Forms, s: &str) -> Option<(Tag, usize)> {
         let c: Vec<char> = s.chars().collect();
-        tag(&c, 0)
+        forms.tag(&c, 0)
     }
 
     /// The grammar: JSX's prop forms, a self-closing tag's label, and the words that must stay words.
     #[test]
     fn tags_and_words() {
-        let (t, n) = at(r#"<Path loc="/Volumes/Projects/blaze">blaze</Path> repo"#).unwrap();
+        let v = Forms::default();
+        let (t, n) = at(&v, r#"<Path loc="/Volumes/Projects/blaze">blaze</Path> repo"#).unwrap();
         assert_eq!((t.name.as_str(), t.label.as_str(), n), ("Path", "blaze", 48));
         assert_eq!(t.prop("loc").unwrap(), "/Volumes/Projects/blaze");
-        let (t, _) = at("<Path loc={'~/a/b.rs'} line={12} />").unwrap();
+        let (t, _) = at(&v, "<Path loc={'~/a/b.rs'} line={12} />").unwrap();
         assert_eq!((t.label.as_str(), t.line("line").unwrap()), ("b.rs", Some(12)));
-        let (t, _) = at("<Path loc = {blazePath}>blaze</Path>").unwrap();
-        assert!(t.prop("loc").unwrap_err().contains("loc={blazePath} is an expression"));
+        let (t, _) = at(&v, "<Path loc = {blazePath}>blaze</Path>").unwrap();
+        let e = t.prop("loc").unwrap_err();
+        assert!(matches!(&e, Refused::Expr { prop, expr, .. } if prop == "loc" && expr == "blazePath"));
+        assert!(e.to_string().contains("loc={blazePath} is an expression"), "the words it shows are the old string's");
         for words in ["<T>", "Vec<T> and more", "<Path loc=\"x\">no close", "<Path loc=\"x\">a\nb</Path>", "< Path />", "<path loc=\"x\"/>"] {
-            assert!(at(words).is_none(), "{words:?} is words");
+            assert!(at(&v, words).is_none(), "{words:?} is words");
         }
     }
 
     /// A form's label over the props, its mark, and a tag its format cannot fill staying words.
     #[test]
     fn forms() {
-        install(vocabulary());
-        let (t, _) = at(r#"<PR repo="indexable-inc/ix" n={7652}/>"#).unwrap();
+        let v = Forms::new(vocabulary());
+        let (t, _) = at(&v, r#"<PR repo="indexable-inc/ix" n={7652}/>"#).unwrap();
         assert_eq!((t.label.as_str(), t.mark), ("#7652", true));
         assert_eq!(format("https://github.com/{repo}/pull/{n}", &t).unwrap(), "https://github.com/indexable-inc/ix/pull/7652");
         assert_eq!(format("{{n}}", &t).unwrap(), "{n}");
-        assert!(format("{n", &t).unwrap_err().contains("unmatched brace"));
-        assert!(at(r#"<PR repo="indexable-inc/ix"/>"#).is_none(), "no n: words");
-        let (t, _) = at(r#"<Path loc="a/b"/>"#).unwrap();
+        assert!(matches!(format("{n", &t), Err(Refused::UnmatchedBrace { .. })));
+        assert!(at(&v, r#"<PR repo="indexable-inc/ix"/>"#).is_none(), "no n: words");
+        let (t, _) = at(&v, r#"<Path loc="a/b"/>"#).unwrap();
         assert_eq!((t.label.as_str(), t.mark), ("b", false));
     }
 
@@ -465,23 +557,23 @@ mod tests {
     /// A link to a GitHub pull request or issue is one, its own words kept; other links show their host after them.
     #[test]
     fn links_become_what_they_point_at() {
-        install(vocabulary());
+        let v = Forms::new(vocabulary());
         let pr = "https://github.com/indexable-inc/blaze/pull/1770";
-        let t = from_url(pr, None).unwrap();
+        let t = v.from_url(pr, None).unwrap();
         assert_eq!((t.name.as_str(), t.label.as_str(), t.mark), ("PR", "#1770", true));
         assert_eq!((t.prop("repo").unwrap(), t.prop("n").unwrap()), ("indexable-inc/blaze".to_owned(), "1770".to_owned()));
-        assert_eq!(from_url(&format!("{pr}/files?w=1"), Some("the charts")).unwrap().label, "the charts");
-        assert_eq!(from_url("https://github.com/a/b/issues/9#top", None).unwrap().name, "Issue");
+        assert_eq!(v.from_url(&format!("{pr}/files?w=1"), Some("the charts")).unwrap().label, "the charts");
+        assert_eq!(v.from_url("https://github.com/a/b/issues/9#top", None).unwrap().name, "Issue");
         for no in ["https://github.com/a/b", "https://github.com/a/b/pull/", "https://gitlab.com/a/b/pull/1", "https://github.com/a/b/pulls"] {
-            assert!(from_url(no, None).is_none(), "{no} is no component");
+            assert!(v.from_url(no, None).is_none(), "{no} is no component");
         }
-        let (t, _) = at(&format!(r#"<Link href="{pr}">charts</Link>"#)).unwrap();
+        let (t, _) = at(&v, &format!(r#"<Link href="{pr}">charts</Link>"#)).unwrap();
         assert_eq!((t.name.as_str(), t.label.as_str()), ("PR", "charts"));
-        let (t, _) = at(&format!(r#"<Link href="{pr}"/>"#)).unwrap();
+        let (t, _) = at(&v, &format!(r#"<Link href="{pr}"/>"#)).unwrap();
         assert_eq!((t.name.as_str(), t.label.as_str()), ("PR", "#1770"));
-        let (t, _) = at(r#"<Link href="https://www.example.com/doc/">the design doc</Link>"#).unwrap();
+        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/">the design doc</Link>"#).unwrap();
         assert_eq!((t.name.as_str(), t.label.as_str(), t.meta.as_str()), ("Link", "the design doc", "example.com"));
-        let (t, _) = at(r#"<Link href="https://www.example.com/doc/"/>"#).unwrap();
+        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/"/>"#).unwrap();
         assert_eq!((t.label.as_str(), t.meta.as_str()), ("example.com/doc", ""));
     }
 
@@ -490,6 +582,17 @@ mod tests {
         assert_eq!(open_target("~/x", None, "/c", "/Users/a").unwrap(), "/Users/a/x");
         assert_eq!(open_target("src/main.rs", Some(3), "/c/", "/h").unwrap(), "3:/c/src/main.rs");
         assert_eq!(open_target("https://a.b/c", Some(3), "/c", "/h").unwrap(), "https://a.b/c");
-        assert!(open_target("ftp://x", None, "/c", "/h").is_err());
+        assert!(open_target("ftp://x", None, "/c", "/h") == Err(Refused::NotATarget { loc: "ftp://x".to_owned() }));
+    }
+
+    /// The old free functions read the process's vocabulary through the same `Forms` methods (the only test that
+    /// installs it, so no other test races it).
+    #[test]
+    fn the_old_forms_read_the_installed_vocabulary() {
+        install(vocabulary());
+        assert!(known("PR") && !known("Nope"));
+        let c: Vec<char> = r#"<PR repo="a/b" n={3}/>"#.chars().collect();
+        assert_eq!(tag(&c, 0).unwrap().0.label, "#3");
+        assert_eq!(from_url("https://github.com/a/b/pull/3", None).unwrap().name, "PR");
     }
 }

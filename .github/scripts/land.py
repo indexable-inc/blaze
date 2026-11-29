@@ -17,15 +17,17 @@ unknown fields refused (rule scripts-take-typed-input):
 The two older shapes are read as these: `land.py "what" [--no-wait]` is {"what": ..., "wait":
 ...} (refused, as it names no smoke quote), and `land.py --wait [N]` is {"follow": N or true}.
 
-Run it in the lane's worktree, on its branch, with everything committed and the local gate
+Run it in the checkout holding the branch (lanes share one directory; no worktree per lane), on
+that branch, with everything committed and the local gate
 passed. Nothing merges without the smoke quote of its exact tree (rule proof-before-merge): the
 branch must contain origin/main (`git merge origin/main` first), so the merge commit's tree is the
 head's; the quote must name that tree, clean, with verdict ok (smoke.rs decides, land.py only asks
 it: `smoke '{"verify": ...}'`). It pushes the branch, opens its pull request (titled "Merge
 <branch>: <what it does>", which with " (#N)" is the merge commit's subject) or takes the one
 already open, and puts the quote in its body. The pull request's run is the merge gate
-(blaze.yaml's `ci`: the script checks, actionlint, the Lean proofs, and cargo check and the unit
-tests on Linux AArch64, on ix runners). Once it passes, the waiting asks smoke.rs
+(blaze.yaml's `ci`, with no cargo: the gate's script checks, actionlint, the Lean proofs, and
+`blaze check` and `blaze test` on Linux AArch64, on ix runners). The smoke verify below still
+builds `scripts` with cargo (a gap). Once it passes, the waiting asks smoke.rs
 again about the body's quote and the head GitHub has, checks that main has not moved past the
 head, and merges with a merge commit, as `git merge --no-ff` would, pinned to that head.
 land.py waits until then and exits 0 with the commit main is at, or exits 1 and says why the pull request did not merge (a

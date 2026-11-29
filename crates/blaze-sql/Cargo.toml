@@ -17,6 +17,8 @@ doctest = false
 
 [dev-dependencies]
 blaze-sim.workspace = true
+# `testing::TestHeap`: the allocator the tests build and check their trees in (never `Global`).
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

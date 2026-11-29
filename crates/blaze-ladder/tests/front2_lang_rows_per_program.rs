@@ -106,7 +106,7 @@ fn allocator_of(roots: &[usize]) -> Result<Option<usize>, String> {
     let names = names();
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
     let linked = Linked::of(names, roots, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the roots {roots:?}: {e}"));
-    match Front2::for_program(names, &frame, &[], &linked) {
+    match Front2::for_program_in(names, &frame, &[], &linked, blaze_own::testing::heap().alloc()) {
         Ok(front) => Ok(front.index.lang("global_allocator").map(|key| names.crate_of(key).unwrap_or_else(|| panic!("the row {key:?} is of no crate")))),
         Err(e) => Err(format!("{e}")),
     }
@@ -140,7 +140,7 @@ fn a_dependency_s_allocator_beside_the_binary_s_is_declared_twice() {
     let names = names();
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
     let linked = Linked::of(names, &[3], blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
-    match Front2::for_program(names, &frame, &[], &linked) {
+    match Front2::for_program_in(names, &frame, &[], &linked, blaze_own::testing::heap().alloc()) {
         Ok(_) => panic!("bin_c's program has two `#[global_allocator]` and started"),
         Err(FrontError::Lang(twice)) => {
             assert_eq!(twice.name, "global_allocator");
@@ -197,7 +197,7 @@ fn the_macro_side_is_not_joined_into_the_target_program() {
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
     let app = Linked::of(names, &[0], alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(app.crates().collect::<Vec<usize>>(), [0, 1], "app links the target core, never the proc macro or its core");
-    match Front2::for_program(names, &frame, &[], &app) {
+    match Front2::for_program_in(names, &frame, &[], &app, blaze_own::testing::heap().alloc()) {
         Ok(front) => {
             assert_eq!(front.index.lang("sized").and_then(|k| names.crate_of(k)), Some(1), "app's `sized` is the target core's");
             // The impls likewise: the target core's `impl Word` is filed, the macro side's is not.
@@ -208,7 +208,7 @@ fn the_macro_side_is_not_joined_into_the_target_program() {
     }
     // CONTROL: both sides' cores in one table (what joining every crate did).
     let both = Linked::of(names, &[1, 3], alloc).unwrap_or_else(|e| panic!("{e}"));
-    match Front2::for_program(names, &frame, &[], &both) {
+    match Front2::for_program_in(names, &frame, &[], &both, blaze_own::testing::heap().alloc()) {
         Ok(_) => panic!("both cores in one table started"),
         Err(e) => assert!(format!("{e}").contains("the lang item `sized` is declared twice"), "{e}"),
     }

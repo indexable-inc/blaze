@@ -1,53 +1,109 @@
 //! Golden fixtures shared with the kernel: each typed value's deterministic CBOR (`fixtures/<name>.cbor`) and the same
-//! value as JSON (`fixtures/<name>.json`). This crate's test checks its encoder writes exactly the checked-in bytes;
+//! value as JSON (`fixtures/<name>.json`). This crate's test checks its encoder writes exactly the checked-in bytes, in
+//! the wire shape serde's derive gave them before (the files are unchanged by the move to blaze-data);
 //! `mcp/src/wire.test.ts` checks the kernel decodes each `.cbor` to its `.json` and encodes that back to the same bytes.
-//! `HARNESS_PROTO_BLESS=1 cargo test -p harness-proto` rewrites them after a deliberate schema change.
+//!
+//! The files are compiled in (`include_bytes!`), so the test reads no file system and no environment. After a
+//! deliberate schema change the failing test prints each stale fixture's new JSON; write the new files from the
+//! encoder's output by hand (there is no bless switch: rewriting the repository is not the test's to do).
+use blaze_data::{Map, Value};
+use blaze_own::testing::TestHeap;
+use blaze_own::{BTreeMap, DefaultIn, String, Vec};
+
 use crate::event::{Body, ContextCall, ContextPart, ContextUse, Detail, Effect, Event, Kind, ModelChoice, PlanWindow};
 use crate::msg::{Down, Reply, Request, RunReq, SessionInfo, Up};
-use serde::Serialize;
-use serde_json::{Value, json};
 
-fn one<T: Serialize>(name: &'static str, v: &T) -> (&'static str, Vec<u8>, Value) {
-    (name, crate::cbor::encode(v), serde_json::to_value(v).expect("a fixture is JSON"))
+const H: TestHeap = TestHeap;
+
+fn s(text: &str) -> String<TestHeap> {
+    String::from_str_in(text, H)
 }
 
-/// Every fixture: its name, its bytes, its JSON.
-#[must_use]
-pub fn all() -> Vec<(&'static str, Vec<u8>, Value)> {
-    let info = SessionInfo {
+fn list<T, const N: usize>(items: [T; N]) -> Vec<T, TestHeap> {
+    Vec::from_array_in(items, H)
+}
+
+fn map(v: Value<TestHeap>) -> Map<TestHeap> {
+    // `Value` has a `Drop` (a drop without recursion), so the map is taken out with `into_map`.
+    v.into_map().expect("a fixture's open record is written as a map")
+}
+
+/// One fixture: its name, its bytes, its value (what the JSON file holds).
+struct Fixture {
+    name: &'static str,
+    cbor: Vec<u8, TestHeap>,
+    value: Value<TestHeap>,
+}
+
+fn one<T: blaze_data::ToValue<TestHeap>>(name: &'static str, v: &T) -> Fixture {
+    Fixture { name, cbor: crate::cbor::encode(v, H), value: v.to_value(H) }
+}
+
+/// Every fixture's checked-in files, by name.
+macro_rules! files {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_bytes!(concat!("../fixtures/", $name, ".cbor")), include_str!(concat!("../fixtures/", $name, ".json")))),*]
+    };
+}
+
+const FILES: &[(&str, &[u8], &str)] = files![
+    "up-hello", "up-list", "up-attach", "up-run-read", "up-repl-task", "up-resize", "up-detach", "up-rename",
+    "up-set-model", "up-aside", "down-hello", "down-sessions", "down-attached", "down-ok", "down-aside", "down-record",
+    "down-error", "down-changed", "down-exit", "event-session", "event-models", "event-choice", "event-plan",
+    "event-context", "event-context-parts", "event-block", "event-tool-call", "event-tool-detail", "event-turn-end",
+];
+
+fn info() -> SessionInfo<TestHeap> {
+    SessionInfo {
         id: 7,
-        object: "s7".into(),
-        kind: "claude".into(),
+        object: s("s7"),
+        kind: s("claude"),
         name: None,
         label: None,
         parent: Some(3),
-        title: "count the files".into(),
-        cwd: Some("/tmp".into()),
-        argv: vec!["claude".into(), "-p".into()],
+        title: s("count the files"),
+        cwd: Some(s("/tmp")),
+        argv: list([s("claude"), s("-p")]),
         created_ms: Some(1_762_300_000_000),
         ended_ms: None,
         exit: None,
-        status: Some("running".into()),
+        status: Some(s("running")),
         attached: 1,
         cols: Some(120),
         rows: Some(40),
         busy: true,
-        mode: "chat".into(),
-        model: Some("opus".into()),
+        mode: s("chat"),
+        model: Some(s("opus")),
         effort: None,
         context: None,
         past: false,
-    };
-    vec![
-        one("up-hello", &Up::Hello { schema: crate::SCHEMA }),
-        one("up-list", &Up::Req(Request::List { all: false, chats: true })),
-        one("up-attach", &Up::Req(Request::Attach { id: 7, cols: Some(80), rows: Some(24), events: true })),
+    }
+}
+
+/// Every fixture, in [`FILES`]' order.
+fn all() -> Vec<Fixture, TestHeap> {
+    let mut models = BTreeMap::new_in(H);
+    models.insert(
+        s("claude"),
+        list([ModelChoice {
+            id: s("sonnet"),
+            model: s("claude-sonnet-5"),
+            name: s("Sonnet 5"),
+            about: s(""),
+            efforts: list([s("low"), s("high")]),
+            effort: None,
+        }]),
+    );
+    list([
+        one("up-hello", &Up::<TestHeap>::Hello { schema: crate::SCHEMA }),
+        one("up-list", &Up::<TestHeap>::Req(Request::List { all: false, chats: true })),
+        one("up-attach", &Up::<TestHeap>::Req(Request::Attach { id: 7, cols: Some(80), rows: Some(24), events: true })),
         one(
             "up-run-read",
             &Up::Req(Request::Runs(RunReq::RunRead {
-                id: "r12".into(),
+                id: s("r12"),
                 stage: Some(0),
-                stream: "ordered".into(),
+                stream: s("ordered"),
                 offset: 4096,
                 max_bytes: None,
                 wait_ms: 1000,
@@ -56,79 +112,73 @@ pub fn all() -> Vec<(&'static str, Vec<u8>, Value)> {
         one(
             "up-repl-task",
             &Up::Req(Request::ReplTask {
-                task: json!({"id": "t3", "repl": "r", "status": "done", "started_ms": 1_762_300_000_000u64,
+                task: map(blaze_data::value!(in H; {"id": "t3", "repl": "r", "status": "done", "started_ms": 1_762_300_000_000u64,
                     "ended_ms": 1_762_300_000_125u64, "value": {"t": "scalar", "type": "number", "v": 0.5},
-                    "effects": [], "neg": -40000, "big": 4_294_967_296u64}),
+                    "effects": [], "neg": -40000i64, "big": 4_294_967_296u64})),
             }),
         ),
-        one("up-resize", &Up::Resize { cols: 300, rows: 70 }),
-        one("up-detach", &Up::Detach),
-        one("up-rename", &Up::Req(Request::Rename { id: 7, title: "tidy the build".into() })),
-        one("up-set-model", &Up::Req(Request::SetModel { id: 7, model: Some("haiku".into()), effort: Some("xhigh".into()) })),
-        one("up-aside", &Up::Req(Request::Aside { id: 7, text: "what does flecs#2389 say?".into() })),
-        one("down-hello", &Down::Hello { schema: crate::SCHEMA, pid: 4242 }),
+        one("up-resize", &Up::<TestHeap>::Resize { cols: 300, rows: 70 }),
+        one("up-detach", &Up::<TestHeap>::Detach),
+        one("up-rename", &Up::Req(Request::Rename { id: 7, title: s("tidy the build") })),
+        one("up-set-model", &Up::Req(Request::SetModel { id: 7, model: Some(s("haiku")), effort: Some(s("xhigh")) })),
+        one("up-aside", &Up::Req(Request::Aside { id: 7, text: s("what does flecs#2389 say?") })),
+        one("down-hello", &Down::<TestHeap>::Hello { schema: crate::SCHEMA, pid: 4242 }),
+        one("down-sessions", &Down::Reply(Reply::Sessions { sessions: list([info()]), models })),
+        one("down-attached", &Down::Reply(Reply::Attached { info: info() })),
+        one("down-ok", &Down::<TestHeap>::Reply(Reply::Ok)),
+        one("down-aside", &Down::Reply(Reply::Aside { text: s("A token named like its entity **does not resolve**.") })),
         one(
-            "down-sessions",
-            &Down::Reply(Reply::Sessions {
-                sessions: vec![info.clone()],
-                models: [(
-                    "claude".to_owned(),
-                    vec![ModelChoice {
-                        id: "sonnet".into(),
-                        model: "claude-sonnet-5".into(),
-                        name: "Sonnet 5".into(),
-                        about: String::new(),
-                        efforts: vec!["low".into(), "high".into()],
-                        effort: None,
-                    }],
-                )]
-                .into(),
-            }),
+            "down-record",
+            &Down::Reply(Reply::Record(map(blaze_data::value!(in H; {"id": "r12", "exit_code": 0u64, "signal": null})))),
         ),
-        one("down-attached", &Down::Reply(Reply::Attached { info })),
-        one("down-ok", &Down::Reply(Reply::Ok)),
-        one("down-aside", &Down::Reply(Reply::Aside { text: "A token named like its entity **does not resolve**.".into() })),
-        one("down-record", &Down::Reply(Reply::Record(json!({"id": "r12", "exit_code": 0, "signal": null})))),
-        one("down-error", &Down::Error { error: "no session 99".into() }),
-        one("down-changed", &Down::Changed { generation: 70_000 }),
-        one("down-exit", &Down::Exit { code: -1 }),
+        one("down-error", &Down::Error { error: s("no session 99") }),
+        one("down-changed", &Down::<TestHeap>::Changed { generation: 70_000 }),
+        one("down-exit", &Down::<TestHeap>::Exit { code: -1 }),
         one(
             "event-session",
-            &Event { ts: 1, body: Body::Session { agent: "claude".into(), model: "opus".into(), session_id: Some("9f2c".into()), effort: Some("high".into()) } },
+            &Event {
+                ts: 1,
+                body: Body::Session {
+                    agent: s("claude"),
+                    model: s("opus"),
+                    session_id: Some(s("9f2c")),
+                    effort: Some(s("high")),
+                },
+            },
         ),
         one(
             "event-models",
             &Event {
                 ts: 1,
                 body: Body::Models {
-                    models: vec![
+                    models: list([
                         ModelChoice {
-                            id: "opus".into(),
-                            model: "claude-opus-5-5".into(),
-                            name: "Opus 5.5".into(),
-                            about: "For complex work".into(),
-                            efforts: vec!["low".into(), "high".into(), "max".into()],
+                            id: s("opus"),
+                            model: s("claude-opus-5-5"),
+                            name: s("Opus 5.5"),
+                            about: s("For complex work"),
+                            efforts: list([s("low"), s("high"), s("max")]),
                             effort: None,
                         },
-                        ModelChoice { id: "gpt-5.6".into(), effort: Some("medium".into()), ..ModelChoice::default() },
-                    ],
+                        ModelChoice { id: s("gpt-5.6"), effort: Some(s("medium")), ..ModelChoice::default_in(H) },
+                    ]),
                 },
             },
         ),
-        one("event-choice", &Event { ts: 2, body: Body::Choice { model: None, effort: Some("xhigh".into()) } }),
+        one("event-choice", &Event { ts: 2, body: Body::Choice { model: None, effort: Some(s("xhigh")) } }),
         one(
             "event-plan",
             &Event {
                 ts: 5,
                 body: Body::Plan {
-                    windows: vec![
-                        PlanWindow { name: "5h".into(), used: 0.08, resets_at: Some(1_794_253_800), warn: false, limited: false },
-                        PlanWindow { name: "week".into(), used: 0.79, resets_at: Some(1_794_470_400), warn: true, limited: false },
-                    ],
+                    windows: list([
+                        PlanWindow { name: s("5h"), used: 0.08, resets_at: Some(1_794_253_800), warn: false, limited: false },
+                        PlanWindow { name: s("week"), used: 0.79, resets_at: Some(1_794_470_400), warn: true, limited: false },
+                    ]),
                 },
             },
         ),
-        one("event-context", &Event { ts: 3, body: Body::Context(ContextUse { used: 46_200, window: 200_000, ..ContextUse::default() }) }),
+        one("event-context", &Event { ts: 3, body: Body::Context(ContextUse::new_in(46_200, 200_000, H)) }),
         one(
             "event-context-parts",
             &Event {
@@ -137,39 +187,55 @@ pub fn all() -> Vec<(&'static str, Vec<u8>, Value)> {
                     used: 31_289,
                     window: 1_000_000,
                     last: Some(ContextCall { input: 2, cache_read: 30_000, cache_write: 1_277, output: 10, thinking: Some(0) }),
-                    parts: vec![
-                        ContextPart { id: "system_prompt".into(), name: "System prompt".into(), tokens: 3_796, ..ContextPart::default() },
+                    parts: list([
+                        ContextPart { id: s("system_prompt"), name: s("System prompt"), tokens: 3_796, of: s(""), estimate: s("") },
                         ContextPart {
-                            id: "note.tools".into(),
-                            name: "tools".into(),
+                            id: s("note.tools"),
+                            name: s("tools"),
                             tokens: 240,
-                            of: "system_prompt".into(),
-                            estimate: "o200k_base".into(),
+                            of: s("system_prompt"),
+                            estimate: s("o200k_base"),
                         },
-                    ],
+                    ]),
                 }),
             },
         ),
-        one("event-block", &Event { ts: 5, body: Body::Block { block: "m:0".into(), kind: Kind::Thinking, text: "list them\n\u{2026}".into() } }),
+        one(
+            "event-block",
+            &Event { ts: 5, body: Body::Block { block: s("m:0"), kind: Kind::Thinking, text: s("list them\n\u{2026}") } },
+        ),
         one(
             "event-tool-call",
-            &Event { ts: 6, body: Body::ToolCall { block: "t1".into(), name: "ts".into(), input: json!({"code": "1+1", "timeout_ms": 2.0}) } },
+            &Event {
+                ts: 6,
+                body: Body::ToolCall {
+                    block: s("t1"),
+                    name: s("ts"),
+                    input: blaze_data::value!(in H; {"code": "1+1", "timeout_ms": 2.0}),
+                },
+            },
         ),
         one(
             "event-tool-detail",
             &Event {
                 ts: 7,
                 body: Body::ToolDetail(Detail {
-                    block: "t1".into(),
-                    cell: "r.t1".into(),
-                    status: "done".into(),
+                    block: s("t1"),
+                    cell: s("r.t1"),
+                    status: s("done"),
                     ms: Some(4),
-                    code: "await glob('src/*')".into(),
-                    effects: vec![Effect { kind: "search".into(), done: "Found 3".into(), status: "ok".into(), ..Effect::default() }],
+                    code: s("await glob('src/*')"),
+                    effects: list([Effect {
+                        kind: s("search"),
+                        done: s("Found 3"),
+                        status: s("ok"),
+                        ..Effect::default_in(H)
+                    }]),
                     effects_dropped: 0,
-                    value: json!({"t": "table", "cols": [{"name": "path", "type": "string"}], "rows": [["a"], ["b"]], "total": 2}),
+                    value: blaze_data::value!(in H; {"t": "table", "cols": [{"name": "path", "type": "string"}],
+                        "rows": [["a"], ["b"]], "total": 2u64}),
                     ui: Value::Null,
-                    logs: String::new(),
+                    logs: s(""),
                 }),
             },
         ),
@@ -179,75 +245,86 @@ pub fn all() -> Vec<(&'static str, Vec<u8>, Value)> {
                 ts: 9,
                 body: Body::TurnEnd {
                     ok: true,
-                    stop: "end_turn".into(),
+                    stop: s("end_turn"),
                     duration_ms: Some(900),
                     cost_usd: Some(0.02),
-                    usage: json!({"input_tokens": 1200, "output_tokens": 30}),
-                    text: "3 files.".into(),
+                    usage: blaze_data::value!(in H; {"input_tokens": 1200u64, "output_tokens": 30u64}),
+                    text: s("3 files."),
                 },
             },
         ),
-    ]
+    ])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// `v` as the JSON file holds it: two-space indent, keys sorted, a newline at the end.
+fn json(v: &Value<TestHeap>) -> String<TestHeap> {
+    let mut text = blaze_json::to_string_in(v, blaze_json::WriteOptions::PRETTY, H).expect("a fixture is JSON");
+    text.push_str("\n");
+    text
+}
 
-    /// The checked-in fixtures are exactly what this crate writes (and decode back to the value).
-    #[test]
-    fn fixtures_are_current() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-        let bless = std::env::var_os("HARNESS_PROTO_BLESS").is_some();
-        let mut stale = Vec::new();
-        for (name, bytes, json) in all() {
-            let (cb, js) = (dir.join(format!("{name}.cbor")), dir.join(format!("{name}.json")));
-            let text = serde_json::to_string_pretty(&json).unwrap() + "\n";
-            if bless {
-                std::fs::write(&cb, &bytes).unwrap();
-                std::fs::write(&js, &text).unwrap();
-            }
-            if std::fs::read(&cb).ok().as_deref() != Some(&bytes[..]) || std::fs::read_to_string(&js).ok().as_deref() != Some(&text) {
-                stale.push(name);
-            }
-            let back: Value = crate::cbor::decode(&bytes).unwrap();
-            assert_eq!(crate::cbor::encode(&back), bytes, "{name}: decoded and encoded again, the same bytes");
+/// The checked-in fixtures are exactly what this crate writes (and decode back to the value).
+#[test]
+fn fixtures_are_current() {
+    let all = all();
+    assert_eq!(all.len(), FILES.len(), "every fixture has its files, in the same order");
+    let mut stale = Vec::new_in(H);
+    // Each stale fixture's JSON now, printed in the failure (the test writes nothing itself).
+    let mut now = String::new_in(H);
+    for (f, &(name, cbor, text)) in all.iter().zip(FILES) {
+        assert_eq!(f.name, name, "fixtures and files in the same order");
+        let want = json(&f.value);
+        if f.cbor.as_slice() != cbor || want.as_str() != text {
+            now.push_str("stale fixture ");
+            now.push_str(name);
+            now.push_str("; its JSON now:\n");
+            now.push_str(want.as_str());
+            stale.push(name);
         }
-        assert!(stale.is_empty(), "stale fixtures {stale:?}: rerun with HARNESS_PROTO_BLESS=1 and commit them");
+        let back = crate::cbor::read(&f.cbor, H).unwrap();
+        assert!(crate::cbor::encode(&back, H).as_slice() == f.cbor.as_slice(), "{name}: decoded and encoded again, the same bytes");
     }
+    assert!(stale.is_empty(), "stale fixtures {:?}: write the printed files and commit them\n{}", stale.as_slice(), now.as_str());
+}
 
-    /// Older list rows omit context; a new row round-trips its bounded summary without transcript details.
-    #[test]
-    fn session_context_summary_is_optional_and_round_trips() {
-        let old = SessionInfo::default();
-        let encoded = crate::cbor::encode(&old);
-        assert_eq!(crate::cbor::decode::<SessionInfo>(&encoded).unwrap().context, None);
-        assert!(serde_json::to_value(&old).unwrap().get("context").is_none());
-        let summary = crate::msg::ContextSummary { used: 12000, window: 200000, updated_ms: 42 };
-        let row = SessionInfo { context: Some(summary), ..old };
-        let encoded = crate::cbor::encode(&row);
-        assert_eq!(crate::cbor::decode::<SessionInfo>(&encoded).unwrap(), row);
-        assert_eq!(serde_json::to_value(&row).unwrap()["context"], json!({"used": 12000, "window": 200000, "updated_ms": 42}));
-    }
+/// Older list rows omit context; a new row round-trips its bounded summary without transcript details.
+#[test]
+fn session_context_summary_is_optional_and_round_trips() {
+    let old = SessionInfo::default_in(H);
+    let encoded = crate::cbor::encode(&old, H);
+    assert!(crate::cbor::decode::<SessionInfo<_>, _>(&encoded, H).unwrap().context.is_none());
+    let value: Value<TestHeap> = blaze_data::ToValue::to_value(&old, H);
+    assert!(value.get("context").is_none());
+    let summary = crate::msg::ContextSummary { used: 12000, window: 200000, updated_ms: 42 };
+    let row = SessionInfo { context: Some(summary), ..old };
+    let encoded = crate::cbor::encode(&row, H);
+    assert!(crate::cbor::decode::<SessionInfo<_>, _>(&encoded, H).unwrap() == row);
+    let value: Value<TestHeap> = blaze_data::ToValue::to_value(&row, H);
+    assert!(value.get("context") == Some(&blaze_data::value!(in H; {"used": 12000u64, "window": 200000u64, "updated_ms": 42u64})));
+}
 
-    /// Each typed message decodes back to itself.
-    #[test]
-    fn typed_round_trip() {
-        let up = Up::Req(Request::Runs(RunReq::Runs { session: None, limit: Some(100), before: None, q: Some("x".into()) }));
-        assert_eq!(crate::cbor::decode::<Up>(&crate::cbor::encode(&up)).unwrap(), up);
-        let task = Up::Req(Request::ReplTask { task: json!({"id": "t1", "status": "running"}) });
-        assert_eq!(crate::cbor::decode::<Up>(&crate::cbor::encode(&task)).unwrap(), task);
-        for (name, bytes, _) in all() {
-            if name.starts_with("event-") {
-                let e: Event = crate::cbor::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(crate::cbor::encode(&e), bytes, "{name}");
-            } else if name.starts_with("down-") {
-                let d: Down = crate::cbor::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(crate::cbor::encode(&d), bytes, "{name}");
-            } else {
-                let u: Up = crate::cbor::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(crate::cbor::encode(&u), bytes, "{name}");
-            }
+/// Each typed message decodes back to itself, and an `op` no request has reads as a run request (serde's untagged
+/// variant), refused naming both lists when it is neither.
+#[test]
+fn typed_round_trip() {
+    let up = Up::Req(Request::Runs(RunReq::Runs { session: None, limit: Some(100), before: None, q: Some(s("x")) }));
+    assert!(crate::cbor::decode::<Up<_>, _>(&crate::cbor::encode(&up, H), H).unwrap() == up);
+    let task = Up::Req(Request::ReplTask { task: map(blaze_data::value!(in H; {"id": "t1", "status": "running"})) });
+    assert!(crate::cbor::decode::<Up<_>, _>(&crate::cbor::encode(&task, H), H).unwrap() == task);
+    let nothing = blaze_data::value!(in H; {"t": "req", "op": "no_such_op"});
+    assert!(crate::cbor::decode::<Up<_>, _>(&crate::cbor::encode(&nothing, H), H).is_err());
+    for f in all().iter() {
+        let name = f.name;
+        let bytes = f.cbor.as_slice();
+        if name.starts_with("event-") {
+            let e: Event<TestHeap> = crate::cbor::decode(bytes, H).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(crate::cbor::encode(&e, H).as_slice() == bytes, "{name}");
+        } else if name.starts_with("down-") {
+            let d: Down<TestHeap> = crate::cbor::decode(bytes, H).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(crate::cbor::encode(&d, H).as_slice() == bytes, "{name}");
+        } else {
+            let u: Up<TestHeap> = crate::cbor::decode(bytes, H).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(crate::cbor::encode(&u, H).as_slice() == bytes, "{name}");
         }
     }
 }

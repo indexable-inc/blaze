@@ -407,14 +407,14 @@ mod tests {
         let r = t.intern(PNode::Ref(Mutbl::Not, u)).unwrap();
         let io = t.intern_list(&[r, r, r]).unwrap();
         let f = t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
-        RegionCol::lay(t.view(), f, &NoNominal, slots, Alloc::global()).unwrap()
+        RegionCol::lay(t.view(), f, &NoNominal, slots, blaze_own::testing::heap().alloc()).unwrap()
     }
 
     /// A view reads what the owned column and parameters read; two columns that differ in one
     /// slot are not the same (the planted control).
     #[test]
     fn views_read_what_the_owned_types_read() {
-        let mut t = PortableTys::new_in(Alloc::global());
+        let mut t = PortableTys::new_in(blaze_own::testing::heap().alloc());
         let (a, b) = (Region::Param(0), Region::Param(1));
         let col = sig_of(&mut t, &[b, a, a]);
         // The same column laid again: the head below owns one, the view reads the other.
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(v.slot(0), Some(b));
         assert_eq!(v.slot(3), None);
 
-        let mut params = LifetimeParams::new_in(2, Alloc::global());
+        let mut params = LifetimeParams::new_in(2, blaze_own::testing::heap().alloc());
         params.set_late(1).unwrap();
         params.add_outlives(b, a).unwrap();
         let p = ParamsView::of(&params);
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(p.is_late(2), Err(RegionError::LifetimePast { index: 2, count: 2 }));
         assert_eq!(p.outlives(), [(b, a)]);
 
-        let mut head = HeadRegions::new_in(params, Alloc::global());
+        let mut head = HeadRegions::new_in(params, blaze_own::testing::heap().alloc());
         head.sig = Some(filed);
         let sig = head.sig_view().expect("a sig");
         assert!(sig.col.same(&v));
@@ -455,10 +455,10 @@ mod tests {
     /// Two heads are the same part by part; one outlives clause more is not (the control).
     #[test]
     fn heads_compare_part_by_part() {
-        let mut t = PortableTys::new_in(Alloc::global());
+        let mut t = PortableTys::new_in(blaze_own::testing::heap().alloc());
         let a = Region::Param(0);
         let make = |t: &mut PortableTys<'static>| {
-            let mut h = HeadRegions::new_in(LifetimeParams::new_in(1, Alloc::global()), Alloc::global());
+            let mut h = HeadRegions::new_in(LifetimeParams::new_in(1, blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc());
             h.sig = Some(sig_of(t, &[a, a, a]));
             h.outlives.push(Outlives::Type { clause: 0, region: Region::Static });
             h

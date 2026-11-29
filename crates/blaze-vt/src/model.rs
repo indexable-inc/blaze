@@ -6,8 +6,8 @@
 //! 22, 27, 30-37, 39. Each operation is written from ghostty's Terminal.zig as plainly as it
 //! can be, the row-flag quirks included (named where they are).
 
-use std::string::String;
-use std::vec::Vec as StdVec;
+use alloc::string::String;
+use alloc::vec::Vec as StdVec;
 
 use blaze_sim::Tape;
 
@@ -46,7 +46,7 @@ pub(crate) struct MRow {
 
 impl MRow {
     fn blank(cols: usize) -> MRow {
-        MRow { cells: std::vec![MCell::default(); cols], wrap: false, cont: false }
+        MRow { cells: alloc::vec![MCell::default(); cols], wrap: false, cont: false }
     }
 
     fn unwrap_flags(&mut self) {
@@ -83,6 +83,17 @@ impl Model {
                 cursor: (i == cursor_row).then_some(self.x),
             })
             .collect()
+    }
+}
+
+/// A byte buffer as a `core::fmt::Write` sink: what a drawn operation's bytes are written into
+/// with `write!` (core's, so the crate names no `std::io::Write`).
+pub(crate) struct ByteSink<'o>(pub(crate) &'o mut StdVec<u8>);
+
+impl core::fmt::Write for ByteSink<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
     }
 }
 
@@ -125,7 +136,8 @@ pub(crate) enum Op {
 
 impl Op {
     pub(crate) fn bytes(&self, out: &mut StdVec<u8>) {
-        use std::io::Write as _;
+        use core::fmt::Write as _;
+        let out = &mut ByteSink(out);
         let _ = match self {
             Op::Print(s) => write!(out, "{s}"),
             Op::Cr => write!(out, "\r"),

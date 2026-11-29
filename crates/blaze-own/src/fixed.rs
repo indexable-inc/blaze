@@ -433,6 +433,89 @@ impl fmt::Display for Overflow {
 
 impl core::error::Error for Overflow {}
 
+/// A text's first `N` bytes (at most 255), cut at a char boundary, and whether it was cut: a name
+/// or a path said in a small error without the error owning the text (its owner is gone by the
+/// time the error is printed). `N + 2` bytes, alignment 1: it is meant for a few bytes, where a
+/// [`FixedString`] (two `usize`s beside its bytes) is for a text kept whole.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct TextHead<const N: usize> {
+    head: [u8; N],
+    kept: u8,
+    cut: bool,
+}
+
+impl<const N: usize> TextHead<N> {
+    /// The first `N` bytes of `text` (fewer when a char would be split).
+    pub fn of(text: &str) -> TextHead<N> {
+        const { assert!(N <= 255, "a TextHead keeps at most 255 bytes: its length is one byte") };
+        let mut kept = text.len().min(N);
+        while !text.is_char_boundary(kept) {
+            kept -= 1;
+        }
+        let mut head = [0u8; N];
+        head[..kept].copy_from_slice(&text.as_bytes()[..kept]);
+        // `kept <= N <= 255` (the assert above).
+        TextHead { head, kept: kept as u8, cut: kept < text.len() }
+    }
+
+    /// The first `N` bytes of `value`'s `Display` form (fewer when a char would be split),
+    /// written straight into the head: nothing is allocated.
+    pub fn shown(value: &dyn fmt::Display) -> TextHead<N> {
+        const { assert!(N <= 255, "a TextHead keeps at most 255 bytes: its length is one byte") };
+        /// A sink that keeps the first `M` bytes and marks the rest cut.
+        struct Keep<const M: usize>(TextHead<M>);
+        impl<const M: usize> fmt::Write for Keep<M> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                let head = &mut self.0;
+                if head.cut {
+                    return Ok(());
+                }
+                let at = usize::from(head.kept);
+                let mut take = text.len().min(M - at);
+                while !text.is_char_boundary(take) {
+                    take -= 1;
+                }
+                head.head[at..at + take].copy_from_slice(&text.as_bytes()[..take]);
+                // `at + take <= M <= 255` (`shown`'s assert).
+                head.kept = (at + take) as u8;
+                head.cut = take < text.len();
+                Ok(())
+            }
+        }
+        let mut keep = Keep::<N>(TextHead { head: [0; N], kept: 0, cut: false });
+        // The sink never fails; a `Display` that fails stopped its text early, so what was kept
+        // is marked cut, not taken as whole.
+        if fmt::write(&mut keep, format_args!("{value}")).is_err() {
+            keep.0.cut = true;
+        }
+        keep.0
+    }
+
+    /// The bytes kept: whole chars of the text, so valid UTF-8 ([`TextHead::of`]).
+    pub fn kept(&self) -> &str {
+        match core::str::from_utf8(&self.head[..usize::from(self.kept)]) {
+            Ok(text) => text,
+            Err(_) => unreachable!("a TextHead keeps whole chars of a `str` (TextHead::of)"),
+        }
+    }
+
+    /// Whether the text was longer than what is kept.
+    pub fn is_cut(&self) -> bool {
+        self.cut
+    }
+}
+
+/// The kept bytes, then `...` when the text was cut.
+impl<const N: usize> fmt::Display for TextHead<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.kept())?;
+        if self.cut {
+            f.write_str("...")?;
+        }
+        Ok(())
+    }
+}
+
 /// Up to `N` bytes of UTF-8, inline (see the module).
 ///
 /// A refusal is sticky: once a write does not fit, every later write is refused too, until
@@ -698,5 +781,39 @@ unsafe impl<const BYTES: usize> Allocator for &Inline<BYTES> {
             self.top.set(start + new.size());
         }
         Ok(self.block(start, new.size()))
+    }
+}
+
+// Sound under `min_specialization`: a concrete type, its lifetime and length standing once.
+// The answer is decided on addresses alone, so a block of any other allocator (whose address
+// may lie anywhere, or before this buffer: hence the checked offset) is safe to ask about.
+impl<const BYTES: usize> crate::alloc_ref::ExtendTop for &Inline<BYTES> {
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::alloc_ref::Extension {
+        let Some(start) = ptr.addr().get().checked_sub(self.base().addr()) else {
+            return Ok(None);
+        };
+        // A block of this buffer ends at or below the top; one that ends exactly there is the
+        // newest (blocks never overlap). The planted bug of the two-vector control drops that
+        // check: any block of the buffer grows over whatever follows it.
+        #[cfg(test)]
+        let newest = if crate::plant::on(crate::plant::Plant::ExtendIgnoresTop) {
+            start.checked_add(old.size()).is_some_and(|end| end <= self.top.get())
+        } else {
+            start.checked_add(old.size()) == Some(self.top.get())
+        };
+        #[cfg(not(test))]
+        let newest = start.checked_add(old.size()) == Some(self.top.get());
+        if old.size() == 0 || !newest || !ptr.addr().get().is_multiple_of(new.align()) {
+            return Ok(None);
+        }
+        match start.checked_add(new.size()) {
+            Some(end) if end <= BYTES => {
+                // The newest block ends at the top (or, planted, below it), so `start..end` is
+                // that block and free bytes of the buffer.
+                self.top.set(end.max(self.top.get()));
+                Ok(Some(self.block(start, new.size())))
+            }
+            _ => Ok(None),
+        }
     }
 }

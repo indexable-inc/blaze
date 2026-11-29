@@ -13,7 +13,8 @@
 //!   found (nothing half-visible: [`Bottomed::Differs`], [`Bottomed::NeverPut`]);
 //! - on [`OverBlock`], the head an open reads is one of the last two generations: the durable
 //!   one or the one a flip had started ([`Bottomed::Head`]);
-//! - an open or a commit that breaks on its own is [`Bottomed::Broke`], naming why.
+//! - an open or a commit that breaks on its own is [`Bottomed::Broke`], naming why; a refused put
+//!   is [`Bottomed::Put`], its typed error.
 
 use std::{alloc::System, collections::BTreeMap, fmt, path::Path, time::Duration};
 
@@ -29,7 +30,7 @@ use blaze_sim::{Broken, Config, Tape, check, controls};
 use super::{
     Liveness,
     bottom::{Bottom, BottomPlant, Generation, Limits, OverBlock, OverDir},
-    core::{PlainConfig, TAGS},
+    core::{PlainConfig, PutError, TAGS},
     driven::{Cut, Driven},
 };
 use crate::Key;
@@ -47,6 +48,8 @@ enum Bottomed {
     Head { got: Generation, durable: Generation, started: Generation },
     /// An open, a commit or a read broke on its own.
     Broke { what: &'static str, why: String },
+    /// The put of key `key` was refused: the store's typed error, moved in.
+    Put { key: u32, why: PutError },
 }
 
 impl fmt::Display for Bottomed {
@@ -59,6 +62,7 @@ impl fmt::Display for Bottomed {
                 write!(f, "an open read {got}: not the durable {durable} nor the started {started}")
             }
             Bottomed::Broke { what, why } => write!(f, "{what}: {why}"),
+            Bottomed::Put { key, why } => write!(f, "the put of key {key}: {why}"),
         }
     }
 }
@@ -221,7 +225,7 @@ fn run<R: Rig>(plan: &Plan, plant: BottomPlant) -> Result<Vec<Option<Vec<u8>>>, 
     for round in &plan.rounds {
         let first = ledger.next;
         for n in first..first + round.puts {
-            store.put(key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|e| broke("a put", format!("{e:?}")))?;
+            store.put(key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| Broken::Oracle(Bottomed::Put { key: n, why }))?;
             ledger.maybe.insert(n, ());
         }
         ledger.next = first + round.puts;
@@ -291,9 +295,9 @@ blaze_sim::kind_test! {
 blaze_sim::plants! {
     impl BottomPlant breaks Bottomed {
         None,
-        BothSlotsInOneStep => Bottomed::Head { .. } | Bottomed::Lost { .. } | Bottomed::Broke { .. },
-        FreedBeforeFlip => Bottomed::Lost { .. } | Bottomed::Differs { .. } | Bottomed::Broke { .. },
-        FreeMapTrusted => Bottomed::Lost { .. } | Bottomed::Differs { .. } | Bottomed::Broke { .. },
+        BothSlotsInOneStep => Bottomed::Head { .. } | Bottomed::Lost { .. } | Bottomed::Broke { .. } | Bottomed::Put { .. },
+        FreedBeforeFlip => Bottomed::Lost { .. } | Bottomed::Differs { .. } | Bottomed::Broke { .. } | Bottomed::Put { .. },
+        FreeMapTrusted => Bottomed::Lost { .. } | Bottomed::Differs { .. } | Bottomed::Broke { .. } | Bottomed::Put { .. },
     }
 }
 

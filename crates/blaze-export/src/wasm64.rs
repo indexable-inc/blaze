@@ -318,83 +318,25 @@ pub struct Wasm64Check {
     pub has_profile_section: bool,
 }
 
-// ---- LEB128 helpers -------------------------------------------------------------------------
-
-#[inline]
-pub(crate) fn push_u32_leb(out: &mut AVec<'_, u8>, mut v: u32) {
-    loop {
-        let mut byte = (v & 0x7F) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if v == 0 {
-            break;
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn push_u64_leb(out: &mut AVec<'_, u8>, mut v: u64) {
-    loop {
-        let mut byte = (v & 0x7F) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if v == 0 {
-            break;
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn push_i32_leb(out: &mut AVec<'_, u8>, mut v: i32) {
-    loop {
-        let byte = (v & 0x7F) as u8;
-        v >>= 7;
-        let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
-        out.push(if done { byte } else { byte | 0x80 });
-        if done {
-            break;
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn push_i64_leb(out: &mut AVec<'_, u8>, mut v: i64) {
-    loop {
-        let byte = (v & 0x7F) as u8;
-        v >>= 7;
-        let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
-        out.push(if done { byte } else { byte | 0x80 });
-        if done {
-            break;
-        }
-    }
-}
-
 #[inline]
 fn push_name(out: &mut AVec<'_, u8>, name: &str) {
-    push_u32_leb(out, name.len() as u32);
+    blaze_leb128::write_u64_in(out, u64::from(name.len() as u32));
     out.extend_from_slice(name.as_bytes());
 }
 
 fn push_section(out: &mut AVec<'_, u8>, id: u8, payload: &[u8]) {
     out.push(id);
-    push_u32_leb(out, payload.len() as u32);
+    blaze_leb128::write_u64_in(out, u64::from(payload.len() as u32));
     out.extend_from_slice(payload);
 }
 
 fn push_functype(out: &mut AVec<'_, u8>, params: &[ValType], results: &[ValType]) {
     out.push(0x60);
-    push_u32_leb(out, params.len() as u32);
+    blaze_leb128::write_u64_in(out, u64::from(params.len() as u32));
     for &p in params {
         out.push(p as u8);
     }
-    push_u32_leb(out, results.len() as u32);
+    blaze_leb128::write_u64_in(out, u64::from(results.len() as u32));
     for &r in results {
         out.push(r as u8);
     }
@@ -480,7 +422,7 @@ pub fn export_wasm64<'a>(
     sec.clear();
     let type_count =
         import_count + program.funcs.len() as u32 + program.extra_types.len() as u32;
-    push_u32_leb(&mut sec, type_count);
+    blaze_leb128::write_u64_in(&mut sec, u64::from(type_count));
     if !program.omit_blaze_host_v1 {
         for &(params, results) in &HOST_IMPORT_SIGS {
             push_functype(&mut sec, params, results);
@@ -500,54 +442,54 @@ pub fn export_wasm64<'a>(
     // ---- 2. Import Section -----------------------------------------------------------------
     if import_count > 0 {
         sec.clear();
-        push_u32_leb(&mut sec, import_count);
+        blaze_leb128::write_u64_in(&mut sec, u64::from(import_count));
         if !program.omit_blaze_host_v1 {
             for (name, ty_idx) in [("submit_wait", 0u32), ("host_caps", 1u32), ("host_log", 2u32)] {
                 push_name(&mut sec, HOST_MODULE);
                 push_name(&mut sec, name);
                 sec.push(0x00); // func import
-                push_u32_leb(&mut sec, ty_idx);
+                blaze_leb128::write_u64_in(&mut sec, u64::from(ty_idx));
             }
         }
         for (i, imp) in program.extra_imports.iter().enumerate() {
             push_name(&mut sec, imp.module);
             push_name(&mut sec, imp.field);
             sec.push(0x00); // func import
-            push_u32_leb(&mut sec, base_imports + i as u32);
+            blaze_leb128::write_u64_in(&mut sec, u64::from(base_imports + i as u32));
         }
         push_section(out, SEC_IMPORT, &sec);
     }
 
     // ---- 3. Function Section ---------------------------------------------------------------
     sec.clear();
-    push_u32_leb(&mut sec, program.funcs.len() as u32);
+    blaze_leb128::write_u64_in(&mut sec, u64::from(program.funcs.len() as u32));
     for i in 0..program.funcs.len() {
-        push_u32_leb(&mut sec, import_count + i as u32);
+        blaze_leb128::write_u64_in(&mut sec, u64::from(import_count + i as u32));
     }
     push_section(out, SEC_FUNCTION, &sec);
 
     // ---- 4. Table Section (funcref, 32-bit limits; slot 0 reserved as null trap) -----------
     if !program.indirect_table.is_empty() {
         sec.clear();
-        push_u32_leb(&mut sec, 1);
+        blaze_leb128::write_u64_in(&mut sec, 1);
         sec.push(FUNCREF);
         sec.push(0x00); // table32 limits: min only (table indices remain i32 in memory64)
-        push_u32_leb(&mut sec, 1 + program.indirect_table.len() as u32);
+        blaze_leb128::write_u64_in(&mut sec, u64::from(1 + program.indirect_table.len() as u32));
         push_section(out, SEC_TABLE, &sec);
     }
 
     // ---- 5. Memory Section (`memory64`: flags 0x04 or 0x05, u64 LEB128 pages) --------------
     sec.clear();
-    push_u32_leb(&mut sec, 1);
+    blaze_leb128::write_u64_in(&mut sec, 1);
     match program.opts.max_pages {
         None => {
             sec.push(MEM64_MIN_ONLY);
-            push_u64_leb(&mut sec, program.opts.min_pages);
+            blaze_leb128::write_u64_in(&mut sec, program.opts.min_pages);
         }
         Some(max_pages) => {
             sec.push(MEM64_MIN_MAX);
-            push_u64_leb(&mut sec, program.opts.min_pages);
-            push_u64_leb(&mut sec, max_pages);
+            blaze_leb128::write_u64_in(&mut sec, program.opts.min_pages);
+            blaze_leb128::write_u64_in(&mut sec, max_pages);
         }
     }
     push_section(out, SEC_MEMORY, &sec);
@@ -558,24 +500,24 @@ pub fn export_wasm64<'a>(
     // Global 2: $blaze_ring_abi_version (const i32)
     // Globals 3..3+G: extra exported globals (`program.extra_globals`)
     sec.clear();
-    push_u32_leb(&mut sec, 3 + program.extra_globals.len() as u32);
+    blaze_leb128::write_u64_in(&mut sec, u64::from(3 + program.extra_globals.len() as u32));
     // Global 0: mut i64
     sec.push(ValType::I64 as u8);
     sec.push(0x01); // mut
     sec.push(0x42); // i64.const
-    push_i64_leb(&mut sec, program.opts.stack_top as i64);
+    blaze_leb128::write_i64_in(&mut sec, program.opts.stack_top as i64);
     sec.push(0x0B); // end
     // Global 1: const i64
     sec.push(ValType::I64 as u8);
     sec.push(0x00); // const
     sec.push(0x42); // i64.const
-    push_i64_leb(&mut sec, program.opts.heap_base as i64);
+    blaze_leb128::write_i64_in(&mut sec, program.opts.heap_base as i64);
     sec.push(0x0B); // end
     // Global 2: const i32
     sec.push(ValType::I32 as u8);
     sec.push(0x00); // const
     sec.push(0x41); // i32.const
-    push_i32_leb(&mut sec, RING_ABI_VERSION);
+    blaze_leb128::write_i64_in(&mut sec, i64::from(RING_ABI_VERSION));
     sec.push(0x0B); // end
     // Extra globals
     for g in program.extra_globals {
@@ -584,11 +526,11 @@ pub fn export_wasm64<'a>(
         match g.val_type {
             ValType::I32 => {
                 sec.push(0x41); // i32.const
-                push_i32_leb(&mut sec, g.init_i64 as i32);
+                blaze_leb128::write_i64_in(&mut sec, i64::from(g.init_i64 as i32));
             }
             ValType::I64 => {
                 sec.push(0x42); // i64.const
-                push_i64_leb(&mut sec, g.init_i64);
+                blaze_leb128::write_i64_in(&mut sec, g.init_i64);
             }
             ValType::F32 => {
                 sec.push(0x43); // f32.const
@@ -606,60 +548,60 @@ pub fn export_wasm64<'a>(
     // ---- 7. Export Section -----------------------------------------------------------------
     let export_count = 2u32 + exported_funcs + program.extra_globals.len() as u32;
     sec.clear();
-    push_u32_leb(&mut sec, export_count);
+    blaze_leb128::write_u64_in(&mut sec, u64::from(export_count));
     // Export memory 0
     push_name(&mut sec, "memory");
     sec.push(0x02); // memory
-    push_u32_leb(&mut sec, 0);
+    blaze_leb128::write_u64_in(&mut sec, 0);
     // Export global 2 ("blaze_ring_abi_version")
     push_name(&mut sec, "blaze_ring_abi_version");
     sec.push(0x03); // global
-    push_u32_leb(&mut sec, 2);
+    blaze_leb128::write_u64_in(&mut sec, 2);
     // Export guest functions (function indices start at `import_count`)
     for (i, f) in program.funcs.iter().enumerate() {
         if let Some(name) = f.export_name {
             push_name(&mut sec, name);
             sec.push(0x00); // func
-            push_u32_leb(&mut sec, import_count + i as u32);
+            blaze_leb128::write_u64_in(&mut sec, u64::from(import_count + i as u32));
         }
     }
     // Export extra globals (global indices start at 3)
     for (i, g) in program.extra_globals.iter().enumerate() {
         push_name(&mut sec, g.name);
         sec.push(0x03); // global
-        push_u32_leb(&mut sec, 3 + i as u32);
+        blaze_leb128::write_u64_in(&mut sec, u64::from(3 + i as u32));
     }
     push_section(out, SEC_EXPORT, &sec);
 
     // ---- 9. Element Section (active segment at i32.const 1 populating table 0) -------------
     if !program.indirect_table.is_empty() {
         sec.clear();
-        push_u32_leb(&mut sec, 1); // 1 element segment
+        blaze_leb128::write_u64_in(&mut sec, 1); // 1 element segment
         sec.push(0x00); // active segment, table 0, vec(funcidx)
         sec.push(0x41); // i32.const (table indices are 32-bit in memory64)
-        push_i32_leb(&mut sec, 1); // slot 0 reserved as null trap
+        blaze_leb128::write_i64_in(&mut sec, 1); // slot 0 reserved as null trap
         sec.push(0x0B); // end
-        push_u32_leb(&mut sec, program.indirect_table.len() as u32);
+        blaze_leb128::write_u64_in(&mut sec, u64::from(program.indirect_table.len() as u32));
         for &func_idx in program.indirect_table {
-            push_u32_leb(&mut sec, func_idx);
+            blaze_leb128::write_u64_in(&mut sec, u64::from(func_idx));
         }
         push_section(out, SEC_ELEMENT, &sec);
     }
 
     // ---- 10. Code Section ------------------------------------------------------------------
     sec.clear();
-    push_u32_leb(&mut sec, program.funcs.len() as u32);
+    blaze_leb128::write_u64_in(&mut sec, u64::from(program.funcs.len() as u32));
     let mut body_buf = Vec::new_in(alloc);
     for f in program.funcs {
         body_buf.clear();
-        push_u32_leb(&mut body_buf, f.locals.len() as u32);
+        blaze_leb128::write_u64_in(&mut body_buf, u64::from(f.locals.len() as u32));
         for &(count, ty) in f.locals {
-            push_u32_leb(&mut body_buf, count);
+            blaze_leb128::write_u64_in(&mut body_buf, u64::from(count));
             body_buf.push(ty as u8);
         }
         body_buf.extend_from_slice(f.body);
         body_buf.push(0x0B); // end
-        push_u32_leb(&mut sec, body_buf.len() as u32);
+        blaze_leb128::write_u64_in(&mut sec, u64::from(body_buf.len() as u32));
         sec.extend_from_slice(&body_buf);
     }
     push_section(out, SEC_CODE, &sec);
@@ -667,13 +609,13 @@ pub fn export_wasm64<'a>(
     // ---- 11. Data Section (active segments with `i64.const` offsets for memory64) ----------
     if !program.data.is_empty() {
         sec.clear();
-        push_u32_leb(&mut sec, program.data.len() as u32);
+        blaze_leb128::write_u64_in(&mut sec, u64::from(program.data.len() as u32));
         for seg in program.data {
             sec.push(0x00); // active segment, memory 0
             sec.push(0x42); // i64.const (required for memory64)
-            push_i64_leb(&mut sec, seg.offset as i64);
+            blaze_leb128::write_i64_in(&mut sec, seg.offset as i64);
             sec.push(0x0B); // end
-            push_u32_leb(&mut sec, seg.bytes.len() as u32);
+            blaze_leb128::write_u64_in(&mut sec, u64::from(seg.bytes.len() as u32));
             sec.extend_from_slice(seg.bytes);
         }
         push_section(out, SEC_DATA, &sec);
@@ -741,49 +683,15 @@ impl<'a> Reader<'a> {
     }
 
     fn u32_leb(&mut self) -> Result<u32, Wasm64Error> {
-        let mut out = 0u32;
-        let mut shift = 0u32;
-        loop {
-            let b = self.byte()?;
-            out |= u32::from(b & 0x7F) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(out);
-            }
-            shift += 7;
-            if shift >= 35 {
-                return Err(Wasm64Error::Truncated);
-            }
-        }
+        blaze_leb128::read_u32(self.bytes, &mut self.at).map_err(|_| Wasm64Error::Truncated)
     }
 
     fn u64_leb(&mut self) -> Result<u64, Wasm64Error> {
-        let mut out = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let b = self.byte()?;
-            out |= u64::from(b & 0x7F) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(out);
-            }
-            shift += 7;
-            if shift >= 70 {
-                return Err(Wasm64Error::Truncated);
-            }
-        }
+        blaze_leb128::read_u64(self.bytes, &mut self.at).map_err(|_| Wasm64Error::Truncated)
     }
 
     fn skip_sleb64(&mut self) -> Result<(), Wasm64Error> {
-        let mut shift = 0u32;
-        loop {
-            let b = self.byte()?;
-            if (b & 0x80) == 0 {
-                return Ok(());
-            }
-            shift += 7;
-            if shift >= 70 {
-                return Err(Wasm64Error::Truncated);
-            }
-        }
+        blaze_leb128::skip(self.bytes, &mut self.at).map_err(|_| Wasm64Error::Truncated)
     }
 
     fn name(&mut self) -> Result<&'a str, Wasm64Error> {
@@ -791,6 +699,107 @@ impl<'a> Reader<'a> {
         let raw = self.take(len)?;
         core::str::from_utf8(raw).map_err(|_| Wasm64Error::Truncated)
     }
+}
+
+/// Whether `bytes` imports the function `module`.`field`: what a builder asks of a module it
+/// just emitted when a call must reach the host (the wasm64 proc-macro reactor's environment
+/// reader imports `blaze_proc_macro_64.env_var`). Presence is not reachability: an import of a
+/// function nothing calls still shows.
+/// Walks only the import section; call it on bytes [`check_wasm64`] accepted.
+pub fn imports_func(bytes: &[u8], module: &str, field: &str) -> Result<bool, Wasm64Error> {
+    let mut r = Reader::new(bytes);
+    if r.take(4)? != WASM_MAGIC {
+        return Err(Wasm64Error::BadMagic);
+    }
+    if r.take(4)? != WASM_VERSION {
+        return Err(Wasm64Error::BadVersion);
+    }
+    while r.at < bytes.len() {
+        let sec_id = r.byte()?;
+        let sec_len = r.u32_leb()? as usize;
+        let payload = r.take(sec_len)?;
+        if sec_id != SEC_IMPORT {
+            continue;
+        }
+        let mut sr = Reader::new(payload);
+        let count = sr.u32_leb()?;
+        for _ in 0..count {
+            let m = sr.name()?;
+            let f = sr.name()?;
+            let kind = sr.byte()?;
+            match kind {
+                0x00 => {
+                    let _ty = sr.u32_leb()?;
+                    if m == module && f == field {
+                        return Ok(true);
+                    }
+                }
+                0x01 => {
+                    let _reftype = sr.byte()?;
+                    let flags = sr.byte()?;
+                    let _min = sr.u32_leb()?;
+                    if (flags & 0x01) != 0 {
+                        let _max = sr.u32_leb()?;
+                    }
+                }
+                0x02 => {
+                    let flags = sr.byte()?;
+                    if (flags & MEM64_MIN_ONLY) != 0 {
+                        let _min = sr.u64_leb()?;
+                        if (flags & 0x01) != 0 {
+                            let _max = sr.u64_leb()?;
+                        }
+                    } else {
+                        let _min = sr.u32_leb()?;
+                        if (flags & 0x01) != 0 {
+                            let _max = sr.u32_leb()?;
+                        }
+                    }
+                }
+                0x03 => {
+                    let _val_type = sr.byte()?;
+                    let _mutability = sr.byte()?;
+                }
+                _ => return Err(Wasm64Error::Truncated),
+            }
+        }
+        // One import section per module (sections are ordered and unique).
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+/// Whether `bytes` exports a function named `field`. Walks only the export section; call it on
+/// bytes [`check_wasm64`] accepted.
+pub fn exports_func(bytes: &[u8], field: &str) -> Result<bool, Wasm64Error> {
+    let mut r = Reader::new(bytes);
+    if r.take(4)? != WASM_MAGIC {
+        return Err(Wasm64Error::BadMagic);
+    }
+    if r.take(4)? != WASM_VERSION {
+        return Err(Wasm64Error::BadVersion);
+    }
+    while r.at < bytes.len() {
+        let sec_id = r.byte()?;
+        let sec_len = r.u32_leb()? as usize;
+        let payload = r.take(sec_len)?;
+        if sec_id != SEC_EXPORT {
+            continue;
+        }
+        let mut sr = Reader::new(payload);
+        let count = sr.u32_leb()?;
+        for _ in 0..count {
+            let name = sr.name()?;
+            let kind = sr.byte()?;
+            let _index = sr.u32_leb()?;
+            if kind == 0x00 && name == field {
+                return Ok(true);
+            }
+        }
+        // One export section per module (sections are ordered and unique).
+        return Ok(false);
+    }
+    Ok(false)
 }
 
 /// Validates a written Wasmtime 64 (`.wasm`) binary against the WebAssembly `memory64` spec

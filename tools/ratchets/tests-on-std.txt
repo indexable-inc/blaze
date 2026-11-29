@@ -1,0 +1,124 @@
+# What each crate's TEST side takes from Rust's `std`, for the crates that meet
+# `[workspace.metadata.blaze] std = "bstd"` by their root marks (blaze-cli units.rs
+# `root_marks_gate`: a Rust-edition library, not a proc macro, no binary, off `std-allow-rust`
+# and `std-vendored-upstream`, whose root says `#![no_std]` and denies `blaze::std_use`), by
+# crate (its directory under crates/). Their shipped code names no Rust std; their tests may,
+# until tests of the blaze edition exist (docs std.md row S5b), and this counts what moves then.
+# Only shrinks; a crate with no row is held to 0.
+# The count, per crate: lines, with `//` and `/* */` comments removed (string literals kept),
+# that name `std` as a path's first segment (`std::`, `::std::`; not `x::std::`) or say
+# `extern crate std`, in the crate's test side: (1) the item under each `#[cfg(test)]` or
+# `#[cfg(all(test, ..))]` attribute in a shipped file, to its matching `}` or ending `;`;
+# (2) every file a `#[cfg(test)]` module declaration loads (`mod x;` as x.rs or x/mod.rs, or the
+# file its `#[path = ".."]` names, relative to the declaring file's directory) and every file
+# under such a module's directory; (3) any src/ file named tests.rs or test.rs, under a tests/
+# directory, or whose leading inner attributes hold `#![cfg(test)]`; (4) every .rs file under
+# the crate's tests/, examples/ and benches/. Rust's `alloc` (`alloc::`, `extern crate alloc`,
+# `vec!`/`format!`) is not counted. The same lines, for every crate and beside alloc and the
+# machine, are std-alloc-tests.txt's `std` column; this file is that column for the marks-met
+# crates alone, the ones the edition move waits on.
+# Seeded 2026-11-27 by a lexical scan of the rule above; no script writes or checks it yet.
+# crate	std
+blaze-algebra	1
+blaze-answer	10
+blaze-arrow-ipc	6
+blaze-ask	1
+blaze-base-tools	4
+blaze-base64	3
+blaze-bitflags	2
+blaze-blake3	13
+blaze-body-drops	1
+blaze-body-flow	6
+blaze-body-lower	13
+blaze-bzip2	8
+blaze-c	2
+blaze-cad	52
+blaze-cad-cloth	9
+blaze-cad-field	7
+blaze-cad-mesh	8
+blaze-cad-out	4
+blaze-cad-picture	9
+blaze-cbor	3
+blaze-cc	6
+blaze-cert	7
+blaze-cli-spec	1
+blaze-columns	55
+blaze-comptime	2
+blaze-comptime-sys	2
+blaze-cond	4
+blaze-cunit	2
+blaze-deflate	16
+blaze-diag-parse	1
+blaze-drive	23
+blaze-dust	1
+blaze-ed25519	6
+blaze-effects	3
+blaze-engine	17
+blaze-expand	74
+blaze-flow	46
+blaze-flow-lower	305
+blaze-git	14
+blaze-git-fetch	2
+blaze-git-meta	1
+blaze-glob	11
+blaze-h1	2
+blaze-h2	9
+blaze-hash	56
+blaze-hashcons	2
+blaze-hex	2
+blaze-impls	3
+blaze-int	4
+blaze-json	3
+blaze-kit	25
+blaze-leb128	3
+blaze-lex	21
+blaze-lint	55
+blaze-lower	198
+blaze-macro-run	1
+blaze-math	1
+blaze-memchr	3
+blaze-meter	13
+blaze-native	11
+blaze-parquet	26
+blaze-pbr	1
+blaze-phf	5
+blaze-preview	3
+blaze-query	1
+blaze-real	89
+blaze-record	2
+blaze-rng	3
+blaze-roots	6
+blaze-rung-tiers	4
+blaze-scope	688
+blaze-screen	4
+blaze-semver	2
+blaze-sh	14
+blaze-sha1	2
+blaze-sha256	7
+blaze-sniff	6
+blaze-sort	6
+blaze-spawn	1
+blaze-squeeze	24
+blaze-ssh	1
+blaze-swiss	14
+blaze-sys	115
+blaze-sysmon	1
+blaze-tar	4
+blaze-text	6
+blaze-tier	7
+blaze-tokens	1
+blaze-toml	3
+blaze-toolchain	4
+blaze-ty	4
+blaze-unicode	3
+blaze-units	2
+blaze-vim	1
+const-ast	12
+harness/harness-chat	1
+harness/harness-learn	1
+harness/harness-mach	1
+harness/harness-native-ui-look-api	1
+harness/harness-native-ui-motion-api	1
+harness/harness-native-ui-spring-api	1
+harness/harness-native-ui-text-api	1
+harness/harness-vt	3

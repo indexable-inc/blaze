@@ -161,7 +161,8 @@ fn an_argument_needing_a_coercion_rust_lacks_is_refused() {
 }
 
 /// World for trait-method return deref coercion under an expected `&str`
-/// (`blaze-source/src/interning.rs:37`, `InternedString { inner: strings.get(at) }`):
+/// (the deleted blaze-source's `interning.rs:37`, 2544cddab3: `InternedString { inner:
+/// strings.get(at) }`):
 ///
 /// ```text
 /// #[lang = "sized"] trait Sized {}

@@ -1,0 +1,102 @@
+# unmanaged conversion, pass 30: collection types inside a converting function (its signature
+# and body) and inside a converted struct's declaration.
+#
+# Run ONLY through the driver, which adds the `inside:` ranges; run raw it would rewrite every
+# AVec in the tree, HEAP ones too. `Vec<T, Alloc<'a>>` spelled out is the same type as
+# `AVec<'a, T>` and converts the same way.
+id: unmanaged-type-avec
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = AVec<$L, $T>;", selector: generic_type}
+    - pattern: {context: "type X = BVec<$L, $T>;", selector: generic_type}
+fix: FrameVec<$L, $T>
+---
+id: unmanaged-type-vec-alloc
+language: rust
+rule:
+  kind: generic_type
+  pattern: {context: "type X = Vec<$T, Alloc<$L>>;", selector: generic_type}
+fix: FrameVec<$L, $T>
+---
+id: unmanaged-type-astring
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = AString<$L>;", selector: generic_type}
+    - pattern: {context: "type X = BString<$L>;", selector: generic_type}
+    - pattern: {context: "type X = String<Alloc<$L>>;", selector: generic_type}
+fix: FrameString<$L>
+---
+id: unmanaged-type-adeque
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ADeque<$L, $T>;", selector: generic_type}
+    - pattern: {context: "type X = VecDeque<$T, Alloc<$L>>;", selector: generic_type}
+fix: FrameDeque<$L, $T>
+---
+id: unmanaged-type-map
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = HashMap<$K, $V, Alloc<$L>>;", selector: generic_type}
+    - pattern: {context: "type X = Map<$K, $V, Alloc<$L>>;", selector: generic_type}
+fix: FrameMap<$L, $K, $V>
+---
+id: unmanaged-type-set
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = HashSet<$K, Alloc<$L>>;", selector: generic_type}
+    - pattern: {context: "type X = Set<$K, Alloc<$L>>;", selector: generic_type}
+fix: FrameSet<$L, $K>
+---
+# An owned box stays owned and keeps its drop (crates/blaze-own/src/frame_box.rs); a box that
+# was leaked to a reference became `arena.put` in pass 10 and carries `&'a mut T` already.
+id: unmanaged-type-abox
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ABox<$L, $T>;", selector: generic_type}
+    - pattern: {context: "type X = BBox<$L, $T>;", selector: generic_type}
+fix: FrameBox<$L, $T>
+
+---
+id: unmanaged-type-sorted
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ASortedMap<$L, $K, $V>;", selector: generic_type}
+fix: FrameSortedMap<$L, $K, $V>
+---
+id: unmanaged-type-sorted-set
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ASortedSet<$L, $T>;", selector: generic_type}
+fix: FrameSortedSet<$L, $T>
+---
+id: unmanaged-type-texts
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ATexts<$L>;", selector: generic_type}
+fix: FrameTexts<$L>
+---
+id: unmanaged-type-lists
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ALists<$L, $T>;", selector: generic_type}
+fix: FrameLists<$L, $T>

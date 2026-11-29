@@ -10,29 +10,45 @@
 //!   or not, by a coin;
 //! - `crash_after`: after that many ops took effect, the client is dead: nothing more takes
 //!   effect, every answer is [`Reply::Failed`]. A crash at every step is a run per value.
+//!
+//! A test core on blaze-own, with no std: the store, its clients and every answer are in the
+//! allocator the store is made in ([`shared`]), the test's heap.
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use core::cell::RefCell;
 
+use blaze_own::{Alloc, BTreeMap, Rc, String, Vec, format_in};
 use blaze_sim::Tape;
 
-use crate::bucket::{Asked, Bucket, Cond, Counts, Op, Reply, Ticket};
+use crate::{
+    bucket::{Asked, Asks, Bucket, Cond, Counts, Op, Replies, Reply, Ticket},
+    name::ObjectName,
+};
 
 #[derive(Clone, Debug)]
-pub(crate) struct Object {
-    pub(crate) bytes: Vec<u8>,
+pub(crate) struct Object<'a> {
+    pub(crate) bytes: Vec<u8, Alloc<'a>>,
     pub(crate) version: u64,
 }
 
-impl Object {
-    fn etag(&self) -> String {
-        format!("\"v{}\"", self.version)
+impl<'a> Object<'a> {
+    fn etag(&self, alloc: Alloc<'a>) -> String<Alloc<'a>> {
+        format_in!(alloc, "\"v{}\"", self.version)
     }
 }
 
-#[derive(Clone, Default, Debug)]
-pub(crate) struct Store {
-    pub(crate) objects: BTreeMap<String, Object>,
-    uploads: BTreeMap<String, (String, BTreeMap<u32, Vec<u8>>)>,
+/// The etag of part `number`, `len` bytes long.
+fn part_etag(number: u32, len: usize, alloc: Alloc<'_>) -> String<Alloc<'_>> {
+    format_in!(alloc, "\"p{number}-{len}\"")
+}
+
+/// An upload begun: the object it is for, and its parts by number.
+type Upload<'a> = (ObjectName, BTreeMap<u32, Vec<u8, Alloc<'a>>, Alloc<'a>>);
+
+#[derive(Clone)]
+pub(crate) struct Store<'a> {
+    alloc: Alloc<'a>,
+    pub(crate) objects: BTreeMap<String<Alloc<'a>>, Object<'a>, Alloc<'a>>,
+    uploads: BTreeMap<String<Alloc<'a>>, Upload<'a>, Alloc<'a>>,
     next_version: u64,
     next_upload: u64,
     /// Requests asked of the bucket by every client.
@@ -42,94 +58,115 @@ pub(crate) struct Store {
     pub(crate) multipart: u64,
 }
 
-impl Store {
+impl<'a> Store<'a> {
+    /// No objects, everything in `alloc`.
+    pub(crate) fn new(alloc: Alloc<'a>) -> Store<'a> {
+        Store { alloc, objects: BTreeMap::new_in(alloc), uploads: BTreeMap::new_in(alloc), next_version: 0, next_upload: 0, requests: 0, parts: 0, multipart: 0 }
+    }
+
+    /// The allocator everything of the store is in.
+    pub(crate) fn alloc(&self) -> Alloc<'a> {
+        self.alloc
+    }
+
     fn version(&mut self) -> u64 {
         self.next_version += 1;
         self.next_version
     }
 
-    fn holds(&self, name: &str, cond: &Cond) -> bool {
+    fn holds(&self, name: &str, cond: &Cond<'_>) -> bool {
         match (cond, self.objects.get(name)) {
             (Cond::Any, _) => true,
             (Cond::Absent, found) => found.is_none(),
-            (Cond::Matches(etag), Some(it)) => it.etag() == *etag,
+            (Cond::Matches(etag), Some(it)) => it.etag(self.alloc) == *etag,
             (Cond::Matches(_), None) => false,
         }
     }
 
     /// `op` taking effect: its answer.
-    pub(crate) fn apply(&mut self, op: &Op) -> Reply {
+    pub(crate) fn apply(&mut self, op: &Op<'_>) -> Reply<'a> {
+        let alloc = self.alloc;
+        let name: &str = op.name();
         match op {
-            Op::Get { name, range, most } => {
+            Op::Get { range, most, .. } => {
                 let Some(it) = self.objects.get(name) else { return Reply::Missing };
                 let bytes = match range {
                     None => it.bytes.clone(),
-                    Some((at, len)) => match it.bytes.get(*at as usize..(*at + *len) as usize) {
-                        Some(part) => part.to_vec(),
-                        None => return Reply::Failed { why: format!("{name}: range outside the object") },
+                    Some((at, len)) => match it.bytes.as_slice().get(*at as usize..(*at + *len) as usize) {
+                        Some(part) => Vec::from_slice_in(part, alloc),
+                        None => return Reply::Failed { why: format_in!(alloc, "{name}: range outside the object") },
                     },
                 };
                 if bytes.len() as u64 > *most {
-                    return Reply::Failed { why: format!("{name}: {} bytes, more than the {most} asked at most", bytes.len()) };
+                    return Reply::Failed { why: format_in!(alloc, "{name}: {} bytes, more than the {most} asked at most", bytes.len()) };
                 }
-                Reply::Got { bytes, etag: it.etag() }
+                Reply::Got { bytes, etag: it.etag(alloc) }
             }
-            Op::Head { name } => self.objects.get(name).map_or(Reply::Missing, |it| Reply::Exists { len: it.bytes.len() as u64 }),
-            Op::Put { name, bytes, cond } => {
+            Op::Head { .. } => self.objects.get(name).map_or(Reply::Missing, |it| Reply::Exists { len: it.bytes.len() as u64 }),
+            Op::Put { bytes, cond, .. } => {
                 if !self.holds(name, cond) {
                     return Reply::Precondition;
                 }
                 let version = self.version();
-                let object = Object { bytes: bytes.clone(), version };
-                let etag = object.etag();
-                self.objects.insert(name.clone(), object);
+                let object = Object { bytes: Vec::from_slice_in(bytes, alloc), version };
+                let etag = object.etag(alloc);
+                self.objects.insert(String::from_str_in(name, alloc), object);
                 Reply::Done { etag }
             }
-            Op::Begin { name } => {
+            Op::Begin { .. } => {
                 self.next_upload += 1;
-                let upload = format!("upload-{}", self.next_upload);
-                self.uploads.insert(upload.clone(), (name.clone(), BTreeMap::new()));
+                let upload = format_in!(alloc, "upload-{}", self.next_upload);
+                self.uploads.insert(upload.clone(), (*op.name(), BTreeMap::new_in(alloc)));
                 Reply::Begun { upload }
             }
-            Op::Part { name, upload, number, bytes } => match self.uploads.get_mut(upload) {
-                Some((for_name, parts)) if for_name == name => {
-                    parts.insert(*number, bytes.clone());
+            Op::Part { name: object, upload, number, bytes } => match self.uploads.get_mut(upload.as_str()) {
+                Some((for_name, parts)) if *for_name == *object => {
+                    parts.insert(*number, Vec::from_slice_in(bytes, alloc));
                     self.parts += 1;
-                    Reply::Done { etag: format!("\"p{number}-{}\"", bytes.len()) }
+                    Reply::Done { etag: part_etag(*number, bytes.len(), alloc) }
                 }
-                _ => Reply::Failed { why: format!("{name}: no such upload") },
+                _ => Reply::Failed { why: format_in!(alloc, "{name}: no such upload") },
             },
-            Op::Finish { name, upload, parts, cond } => {
-                let Some((for_name, held)) = self.uploads.get(upload) else { return Reply::Failed { why: format!("{name}: no such upload") } };
-                if for_name != name || parts.iter().any(|(n, etag)| held.get(n).is_none_or(|it| format!("\"p{n}-{}\"", it.len()) != *etag)) || parts.len() != held.len() {
-                    return Reply::Failed { why: format!("{name}: parts not the ones uploaded") };
+            Op::Finish { name: object, upload, parts, cond } => {
+                let Some((for_name, held)) = self.uploads.get(upload.as_str()) else {
+                    return Reply::Failed { why: format_in!(alloc, "{name}: no such upload") };
+                };
+                let wrong = *for_name != *object || parts.len() != held.len() || parts.iter().any(|(n, etag)| held.get(n).is_none_or(|it| part_etag(*n, it.len(), alloc) != *etag));
+                if wrong {
+                    return Reply::Failed { why: format_in!(alloc, "{name}: parts not the ones uploaded") };
                 }
                 if !self.holds(name, cond) {
-                    self.uploads.remove(upload);
+                    self.uploads.remove(upload.as_str());
                     return Reply::Precondition;
                 }
-                let (_, held) = self.uploads.remove(upload).expect("just seen");
-                let bytes = held.into_values().flatten().collect();
+                let (_, held) = self.uploads.remove(upload.as_str()).expect("just seen");
+                let mut bytes = Vec::new_in(alloc);
+                for part in held.values() {
+                    bytes.extend_from_slice(part);
+                }
                 self.multipart += 1;
                 let version = self.version();
                 let object = Object { bytes, version };
-                let etag = object.etag();
-                self.objects.insert(name.clone(), object);
+                let etag = object.etag(alloc);
+                self.objects.insert(String::from_str_in(name, alloc), object);
                 Reply::Done { etag }
             }
         }
     }
 }
 
-pub(crate) type Shared = Rc<RefCell<Store>>;
+pub(crate) type Shared<'a> = Rc<RefCell<Store<'a>>, Alloc<'a>>;
 
-pub(crate) fn shared() -> Shared {
-    Rc::new(RefCell::new(Store::default()))
+/// An empty bucket, everything of it in `alloc`.
+pub(crate) fn shared(alloc: Alloc<'_>) -> Shared<'_> {
+    Rc::new_in(RefCell::new(Store::new(alloc)), alloc)
 }
 
 /// A copy of the bucket as it is: a run from this point that leaves the original as it was.
-pub(crate) fn fork(store: &Shared) -> Shared {
-    Rc::new(RefCell::new(store.borrow().clone()))
+pub(crate) fn fork<'a>(store: &Shared<'a>) -> Shared<'a> {
+    let copy = store.borrow().clone();
+    let alloc = copy.alloc;
+    Rc::new_in(RefCell::new(copy), alloc)
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -142,38 +179,48 @@ pub(crate) struct Faults {
     pub(crate) crash_after: Option<u64>,
 }
 
-struct Flying {
+struct Flying<'a> {
     ticket: Ticket,
-    op: Op,
+    op: Op<'a>,
     ready_ms: u64,
     deadline_ms: u64,
 }
 
-/// One client of the fake bucket.
-pub(crate) struct Fake {
-    store: Shared,
+impl Flying<'_> {
+    /// When it is delivered: when ready, or just past its deadline.
+    fn due(&self) -> u64 {
+        self.ready_ms.min(self.deadline_ms + 1)
+    }
+}
+
+/// One client of the fake bucket, answering in its store's allocator.
+pub(crate) struct Fake<'a> {
+    store: Shared<'a>,
+    alloc: Alloc<'a>,
     /// Where the client's latencies and faults are drawn from.
     tape: Tape,
     faults: Faults,
     now: u64,
-    flying: Vec<Flying>,
+    flying: Vec<Flying<'a>, Alloc<'a>>,
     applied: u64,
     counts: Counts,
 }
 
-impl Fake {
+impl<'a> Fake<'a> {
     /// A client drawing from `tape`. With `Faults::default()` it draws nothing.
-    pub(crate) fn new(store: &Shared, tape: &Tape, faults: Faults) -> Fake {
-        Fake { store: Rc::clone(store), tape: tape.clone(), faults, now: 0, flying: Vec::new(), applied: 0, counts: Counts::default() }
+    pub(crate) fn new(store: &Shared<'a>, tape: &Tape, faults: Faults) -> Fake<'a> {
+        let alloc = store.borrow().alloc;
+        Fake { store: Rc::clone(store), alloc, tape: tape.clone(), faults, now: 0, flying: Vec::new_in(alloc), applied: 0, counts: Counts::default() }
     }
 
     pub(crate) fn dead(&self) -> bool {
         self.faults.crash_after.is_some_and(|it| self.applied >= it)
     }
 
-    fn deliver(&mut self, it: Flying) -> (Ticket, Reply) {
+    fn deliver(&mut self, it: Flying<'a>) -> (Ticket, Reply<'a>) {
+        let alloc = self.alloc;
         if self.dead() {
-            return (it.ticket, Reply::Failed { why: "the client crashed".to_owned() });
+            return (it.ticket, Reply::Failed { why: String::from_str_in("the client crashed", alloc) });
         }
         let late = it.ready_ms > it.deadline_ms;
         if late {
@@ -185,12 +232,12 @@ impl Fake {
             return (it.ticket, Reply::TimedOut);
         }
         if self.tape.one_in(self.faults.fail_one_in, "the op fails") {
-            return (it.ticket, Reply::Failed { why: format!("{}: injected failure", it.op.name()) });
+            return (it.ticket, Reply::Failed { why: format_in!(alloc, "{}: injected failure", it.op.name()) });
         }
         self.applied += 1;
         let reply = self.store.borrow_mut().apply(&it.op);
         if self.tape.one_in(self.faults.ambiguous_one_in, "the answer is lost") {
-            return (it.ticket, Reply::Failed { why: format!("{}: injected failure after it took effect", it.op.name()) });
+            return (it.ticket, Reply::Failed { why: format_in!(alloc, "{}: injected failure after it took effect", it.op.name()) });
         }
         if let Reply::Got { bytes, .. } = &reply {
             self.counts.received += bytes.len() as u64;
@@ -199,14 +246,14 @@ impl Fake {
     }
 
     /// Delivers every answer ready by now, the earliest first; `None` with nothing in flight.
-    pub(crate) fn deliver_next(&mut self) -> Option<Vec<(Ticket, Reply)>> {
-        let first = self.flying.iter().map(|it| it.ready_ms.min(it.deadline_ms + 1)).min()?;
+    pub(crate) fn deliver_next(&mut self) -> Option<Replies<'a>> {
+        let first = self.flying.iter().map(Flying::due).min()?;
         self.now = self.now.max(first);
-        let mut out = Vec::new();
+        let mut out = Vec::new_in(self.alloc);
         let mut i = 0;
         while i < self.flying.len() {
-            if self.flying[i].ready_ms.min(self.flying[i].deadline_ms + 1) <= self.now {
-                let it = self.flying.remove(i);
+            if self.flying[i].due() <= self.now {
+                let it = self.flying.remove_shift(i);
                 out.push(self.deliver(it));
             } else {
                 i += 1;
@@ -216,12 +263,12 @@ impl Fake {
     }
 }
 
-impl Bucket for Fake {
+impl<'a> Bucket<'a> for Fake<'a> {
     fn now_ms(&mut self) -> u64 {
         self.now
     }
 
-    fn send(&mut self, asked: Vec<Asked>) {
+    fn send(&mut self, asked: Asks<'a>) {
         for Asked { ticket, op, deadline_ms } in asked {
             assert!(self.flying.iter().all(|it| it.ticket != ticket), "ticket {} asked twice while in flight", ticket.0);
             self.counts.requests += 1;
@@ -237,8 +284,9 @@ impl Bucket for Fake {
         self.flying.len()
     }
 
-    fn wait(&mut self) -> Vec<(Ticket, Reply)> {
-        self.deliver_next().unwrap_or_default()
+    fn wait(&mut self) -> Replies<'a> {
+        let alloc = self.alloc;
+        self.deliver_next().unwrap_or_else(|| Vec::new_in(alloc))
     }
 
     fn counts(&self) -> Counts {

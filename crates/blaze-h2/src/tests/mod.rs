@@ -29,14 +29,9 @@ pub(crate) fn alloc() -> Alloc<'static> {
 /// The bytes a hex string names; spaces are ignored.
 pub(crate) fn hex(text: &str) -> StdVec<u8> {
     let digits: StdVec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(digits.len() % 2 == 0, "odd hex string `{text}`");
-    let nibble = |d: u8| match d {
-        b'0'..=b'9' => d - b'0',
-        b'a'..=b'f' => d - b'a' + 10,
-        b'A'..=b'F' => d - b'A' + 10,
-        _ => panic!("not hex: `{}` in `{text}`", char::from(d)),
-    };
-    digits.chunks(2).map(|pair| nibble(pair[0]) << 4 | nibble(pair[1])).collect()
+    let mut out = std::vec![0; digits.len() / 2];
+    blaze_hex::decode_into(&digits, &mut out).unwrap_or_else(|why| panic!("`{text}` is not hex: {why:?}"));
+    out
 }
 
 /// The bytes of `pieces`, one after another.

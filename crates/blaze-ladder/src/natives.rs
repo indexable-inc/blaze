@@ -254,7 +254,7 @@ pub(crate) fn native_library<'a>(
     let alloc = bump.alloc();
     let (image, key, inputs_len, members_len) = native_layout_parts(inputs, seed, bump)?;
     let mut hex = [0u8; 64];
-    let identifier = hex_of(&key, &mut hex)?;
+    let identifier = blaze_hex::encode_array_str(&key.0, &mut hex);
     match inputs.platform {
         Platform::MacosArm64 => native_dylib::write(&image, identifier, out, alloc).map_err(NativeError::Write)?,
         Platform::LinuxArm64 => native_so::write(&image, identifier, out, alloc).map_err(NativeError::WriteSo)?,
@@ -613,16 +613,6 @@ fn key_of(inputs: &NativeInputs<'_, '_>, line: &LinkLine<'_>, linked: &[Linked<'
         h.part(library.install().as_bytes());
     }
     h.finish()
-}
-
-/// The key's 64 lowercase hex digits: the record's identifier (NATIVE.md 3.10).
-fn hex_of<'a, 'h>(key: &ContentId, buf: &'h mut [u8; 64]) -> Result<&'h str, NativeError<'a>> {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for (at, byte) in key.0.iter().enumerate() {
-        buf[2 * at] = DIGITS[usize::from(byte >> 4)];
-        buf[2 * at + 1] = DIGITS[usize::from(byte & 0xF)];
-    }
-    core::str::from_utf8(buf).map_err(|_| NativeError::Write(DylibError::Identifier { len: 64 }))
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@ use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
 
 use crate::read::form::{HEAD_DOMAIN, HeadCheck, Object, SignatureWhy};
-use crate::trust::PublicKey;
+use crate::trust::{Ledger, PublicKey};
 
 /// The domain a set's id is hashed under.
 pub const SET_DOMAIN: &str = "blaze-remote published set 1";
@@ -123,19 +123,21 @@ impl<'s> SetName<'s> {
 /// The reader's check of a set's head: signed by a key trusted for the origin (trust.rs
 /// `trusted_for`: the compiled-in `PUBLISHED_KEYS`, or one of `keys`, those the command named
 /// for it), over the set's id and the head, at a generation no lower than `seen` (the highest
-/// this home has taken for the set; 0 when none).
-pub struct SetCheck<'k> {
+/// this home has taken for the set; 0 when none). Each check is counted in `ledger`, the
+/// reader's (`'l` its allocator, apart from the borrow `'k`: a `Ledger` is invariant in it).
+pub struct SetCheck<'k, 'l> {
     pub set: ContentId,
     pub keys: &'k [PublicKey],
     pub seen: u64,
+    pub ledger: &'k Ledger<'l>,
 }
 
-impl HeadCheck for SetCheck<'_> {
+impl HeadCheck for SetCheck<'_, '_> {
     fn check(&self, namespace: Namespace, signer: &PublicKey, domain: &'static str, message: &[u8], signature: &[u8; 64]) -> Result<(), SignatureWhy> {
         if namespace != Namespace::PUBLIC || !crate::trust::trusted_for(signer, self.keys) {
             return Err(SignatureWhy::UnknownSigner);
         }
-        crate::trust::verify_bound(signer, domain, &self.set.0, message, signature).map_err(SignatureWhy::Invalid)?;
+        crate::trust::verify_bound(signer, domain, &self.set.0, message, signature, self.ledger).map_err(SignatureWhy::Invalid)?;
         // Believed only now that the signature stands: the head's generation (bytes 16..24,
         // read/form.rs).
         if domain == HEAD_DOMAIN && message.len() >= 24 {

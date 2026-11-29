@@ -1,3 +1,0 @@
-[alias]
-config = "build"
-b = ["build", "--release"]

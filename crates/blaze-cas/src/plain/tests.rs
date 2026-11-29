@@ -1012,7 +1012,7 @@ fn scenario_traced(
             let keys: Vec<u32> = (0..per).map(|k| next[i] + k).collect();
             next[i] += per;
             for &n in &keys {
-                actor.store.put(key(n), space(n), TAG, &value(n)).map_err(|it| it.to_string())?;
+                actor.store.put(key(n), space(n), TAG, &value(n)).map_err(|why| super::oracle_text("a put", why))?;
                 ledger.maybe.insert(n, space(n));
             }
             if let Some(trace) = trace {
@@ -2532,7 +2532,7 @@ const LITTER_FROM: u32 = 1 << 28;
 /// so far.
 fn tier_put(a: &mut Actor<'_>, ledger: &mut Ledger, keys: &[u32], sweeping: Option<&mut Sweeping>) -> Result<(), String> {
     for &n in keys {
-        a.store.put(key(n), space(n), TAG, &value(n)).map_err(|it| it.to_string())?;
+        a.store.put(key(n), space(n), TAG, &value(n)).map_err(|why| super::oracle_text("a put", why))?;
         ledger.maybe.insert(n, space(n));
     }
     let Some(sweeping) = sweeping else { return Ok(()) };
@@ -2542,7 +2542,7 @@ fn tier_put(a: &mut Actor<'_>, ledger: &mut Ledger, keys: &[u32], sweeping: Opti
     for _ in 0..3 * keys.len() + 2 {
         let n = LITTER_FROM + sweeping.litter;
         sweeping.litter += 1;
-        a.store.put(key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|it| it.to_string())?;
+        a.store.put(key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| super::oracle_text("a litter put", why))?;
     }
     let named: Vec<Key> = keys.iter().map(|&n| key(n)).collect();
     let index = a.store.index(&named).map_err(|it| it.to_string())?;
@@ -3051,7 +3051,7 @@ fn merge_cut_as_told(seed: u64, plant: Plant) -> Result<(), String> {
     let before: Vec<format::Segment> = a.store.named_rows().to_vec();
     let keys = local_keys(&mut next, 1);
     for &n in &keys {
-        a.store.put(key(n), space(n), TAG, &value(n)).map_err(|it| it.to_string())?;
+        a.store.put(key(n), space(n), TAG, &value(n)).map_err(|why| super::oracle_text("a put", why))?;
         ledger.maybe.insert(n, space(n));
     }
     a.store.commit(&[], sim.wall_ns(), &mut a.effects).map_err(|it| it.to_string())?;
@@ -3418,7 +3418,7 @@ fn sealing(seed: u64, rounds: u32, per: u32, cut_after: Option<u32>, fail_one_in
             let keys: Vec<u32> = (0..per).map(|k| next[i] + k).collect();
             next[i] += per;
             for &n in &keys {
-                actor.store.put(key(n), space(n), TAG, &value(n)).map_err(|it| it.to_string())?;
+                actor.store.put(key(n), space(n), TAG, &value(n)).map_err(|why| super::oracle_text("a put", why))?;
                 ledger.maybe.insert(n, space(n));
             }
             actor.store.commit(&[],sim.wall_ns(), &mut actor.effects).map_err(|it| it.to_string())?;
@@ -3731,9 +3731,15 @@ fn lanes(seed: u64, workers: u32, rounds: u32, cut_at: Option<Cut>, plant: Plant
             let mut keys: Vec<u32> = (0..3).map(|i| w * 10_000 + round * 10 + i).collect();
             keys.push(SHARED + round);
             for n in keys {
-                let got = store.put_in(lane, key(n), Namespace::LOCAL, TAG, &value(n));
-                if !matches!(got, Ok(Put::Written | Put::Same)) {
-                    return Err(format!("worker {w}'s put of record {n}: {got:?}"));
+                // Matched by variant: `matches!` left the must-handle `PutError` live on every
+                // later exit. Other bytes under the key are the oracle's finding (the store read
+                // back what it was not given); any other refusal is the harness's own failure (a
+                // LOCAL put of a short value, no I/O): a panic naming it.
+                match store.put_in(lane, key(n), Namespace::LOCAL, TAG, &value(n)) {
+                    Ok(Put::Written | Put::Same) => {}
+                    Ok(other) => return Err(format!("worker {w}'s put of record {n}: {other:?}")),
+                    Err(super::core::PutError::Mismatch(two)) => return Err(format!("worker {w}'s put of record {n}: other bytes under its key: {two:?}")),
+                    Err(why) => panic!("worker {w}'s put of record {n} was refused: {why:?}"),
                 }
                 if !store.get(Some(lane), &key(n), &root).is_some_and(|it| it.1 == value(n)) {
                     return Err(format!("worker {w} does not see its own put of record {n}"));
@@ -3964,7 +3970,8 @@ fn find_many_equals_find_by_for_every_key() {
             }
         }
         let at = |i: usize| &run[i * ENTRY..i * ENTRY + 32];
-        let many = format::find_many(count, &keys, at);
+        let root = test_root();
+        let many = format::find_many(count, &keys, at, &root);
         for (k, got) in keys.iter().zip(&many) {
             assert_eq!(*got, format::find_by(count, k, at), "{k:?} in a run of {n}");
         }
@@ -3985,11 +3992,17 @@ fn batch_pages(run: &[u8], keys: &[ContentId]) -> [(usize, usize); 3] {
         });
     }
     let mut many = (BTreeSet::new(), 0usize);
-    let found = format::find_many(count, keys, |i| {
-        many.0.insert(i * ENTRY / PAGE);
-        many.1 += 1;
-        &run[i * ENTRY..i * ENTRY + 32]
-    });
+    let root = test_root();
+    let found = format::find_many(
+        count,
+        keys,
+        |i| {
+            many.0.insert(i * ENTRY / PAGE);
+            many.1 += 1;
+            &run[i * ENTRY..i * ENTRY + 32]
+        },
+        &root,
+    );
     // The floor with a filter: the pages held keys live on. Without one: those, and the page
     // an absent key's neighbours are on, which a lookup must read to say it is absent.
     let held: BTreeSet<usize> = found.iter().flatten().map(|i| i * ENTRY / PAGE).collect();
@@ -4081,10 +4094,12 @@ fn a_record_naming_the_machine_never_reaches_a_shared_namespace() {
     leaky.extend_from_slice(MACHINE);
     leaky.extend_from_slice(b"/src/lib.rs");
     for space in [Namespace::PUBLIC, org()] {
-        let refused = w[0].store.put(key(1), space, TAG, &leaky);
-        assert!(matches!(refused, Err(super::core::PutError::Machine { at: 18, needle: 0, namespace, .. }) if namespace == space), "{refused:?}");
+        match w[0].store.put(key(1), space, TAG, &leaky) {
+            Err(super::core::PutError::Machine { at: 18, needle: 0, namespace, .. }) => assert_eq!(namespace, space, "the refusal names the namespace put to"),
+            other => panic!("not a refusal of the machine's path at byte 18: {other:?}"),
+        }
     }
-    assert!(w[0].store.put(key(1), Namespace::LOCAL, TAG, &leaky).is_ok(), "the local namespace keeps it");
+    w[0].store.put(key(1), Namespace::LOCAL, TAG, &leaky).expect("the local namespace keeps it");
     let mut batch = super::core::Batch::new(org());
     batch.put(key(2), TAG, &leaky).unwrap();
     let refused = w[0].store.commit(&[&batch],sim.wall_ns(), &mut w[0].effects);
@@ -4094,7 +4109,7 @@ fn a_record_naming_the_machine_never_reaches_a_shared_namespace() {
     open.machine.clear();
     let mut c = [Actor::new(open, &root, Plant::None)];
     settle(&mut sim, &mut c);
-    assert!(c[0].store.put(key(3), Namespace::PUBLIC, TAG, &leaky).is_ok());
+    c[0].store.put(key(3), Namespace::PUBLIC, TAG, &leaky).expect("a store listing no path of the machine keeps it in a shared namespace");
     let mut batch = super::core::Batch::new(org());
     batch.put(key(4), TAG, &leaky).unwrap();
     assert!(c[0].store.commit(&[&batch],sim.wall_ns(), &mut c[0].effects).is_ok());
@@ -4133,11 +4148,22 @@ fn a_startup_image_round_trips_and_reads_in_place_order() {
     assert_eq!(bytes, again, "decode then encode is the same bytes");
     assert_eq!(StartupImage::decode_in(&bytes, &manifest, &root).unwrap(), image);
     let other = ContentId::of("a program's manifest", b"another");
-    assert_eq!(StartupImage::decode_in(&bytes, &other, &root), Err(ImageError::Manifest { found: manifest, wanted: other }));
+    // Each refusal matched by variant: an `assert_eq!`/`matches!` on the `Result` drops the
+    // must-handle `ImageError` after comparing it.
+    match StartupImage::decode_in(&bytes, &other, &root) {
+        Err(ImageError::Manifest { found, wanted }) => assert_eq!((found, wanted), (manifest, other), "the refusal names both manifests"),
+        got => panic!("another program's image was not refused by its manifest: {got:?}"),
+    }
     let mut old = bytes.clone();
     old[4..8].copy_from_slice(&2u32.to_le_bytes());
-    assert_eq!(StartupImage::decode_in(&old, &manifest, &root), Err(ImageError::Format { found: 2, wanted: 1 }));
-    assert!(matches!(StartupImage::decode_in(&bytes[..bytes.len() - 1], &manifest, &root), Err(ImageError::Short { .. })));
+    match StartupImage::decode_in(&old, &manifest, &root) {
+        Err(ImageError::Format { found, wanted }) => assert_eq!((found, wanted), (2, 1), "the refusal names both formats"),
+        got => panic!("an image of another format was not refused by its format: {got:?}"),
+    }
+    match StartupImage::decode_in(&bytes[..bytes.len() - 1], &manifest, &root) {
+        Err(ImageError::Short { .. }) => {}
+        got => panic!("a short image was not refused as short: {got:?}"),
+    }
     let mut reads = Vec::new_in(&root);
     image.read_order(|k| w[0].store.locate(k), &mut reads);
     assert_eq!(reads.len(), 5, "the key the store does not hold is left out");
@@ -4318,7 +4344,7 @@ fn daemon_head_generation_on_disk_catches_external_commits() {
 /// 2. Every committed record reads back equal and the on-disk segment bytes match `seal_segment`
 ///    byte-for-byte.
 /// 3. A planted unbounded commit (`Plant::CommitWholeWindow`) is caught by the commit meter.
-fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
+fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), String> {
     use super::core::{COMMIT_PIECES_IN_FLIGHT, LentRecord};
     use super::driven::Driven;
     use super::format::{record_crc, seal_segment};
@@ -4342,12 +4368,12 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
     let mut batch = Batch::new(Namespace::LOCAL);
     let big_k = key(2000 + base);
     let big_v: blaze_own::Vec<u8, &blaze_mem::Frame> = blaze_own::Vec::from_iter_in((0..10_333usize).map(|j| ((j * 17 + seed as usize) & 0xff) as u8), &root);
-    batch.put(big_k, TAG, &big_v).map_err(|_| "batch put")?;
+    batch.put(big_k, TAG, &big_v).map_err(|why| super::oracle_text("batch put", why))?;
     expected.push((big_k, big_v));
     for i in 1..6u32 {
         let k = key(2000 + base + i);
         let v: blaze_own::Vec<u8, &blaze_mem::Frame> = blaze_own::Vec::from_iter_in((0..(1_300 + (i as usize) * 211)).map(|j| ((j * 13 + i as usize) & 0xff) as u8), &root);
-        batch.put(k, TAG, &v).map_err(|_| "batch put")?;
+        batch.put(k, TAG, &v).map_err(|why| super::oracle_text("batch put", why))?;
         expected.push((k, v));
     }
     // 3. Lent records (simulating shared arena records)
@@ -4378,7 +4404,7 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
     let mut meter = Meter::default();
     let mut done = Default::default();
     for (k, v) in expected.iter().take(12) {
-        actors[0].store.put(*k, Namespace::LOCAL, TAG, v).map_err(|_| "plain put")?;
+        actors[0].store.put(*k, Namespace::LOCAL, TAG, v).map_err(|why| super::oracle_text("plain put", why))?;
     }
     meter.on = true;
     actors[0]
@@ -4402,17 +4428,17 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
     }
     meter.on = false;
     if actors[0].store.broken().is_some() {
-        return Err("plain broken");
+        return Err("plain broken".into());
     }
     let committed = actors[0].store.take_committed().ok_or("commit did not settle")?.map_err(|_| "commit err")?;
     if meter.total <= window_cap {
-        return Err("fixture too small");
+        return Err("fixture too small".into());
     }
     if meter.alive_most > window_cap {
-        return Err("the commit meter: peak in-flight payload bytes exceeded cap");
+        return Err("the commit meter: peak in-flight payload bytes exceeded cap".into());
     }
     if meter.write_most > piece_bytes as u64 {
-        return Err("the commit meter: single WriteAt exceeded piece_bytes");
+        return Err("the commit meter: single WriteAt exceeded piece_bytes".into());
     }
     // Verify byte-for-byte equality with `seal_segment`!
     let refs: blaze_own::Vec<(RecordRef, &[u8]), &blaze_mem::Frame> = blaze_own::Vec::from_iter_in(
@@ -4425,20 +4451,20 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
     let seg_path = format!("plain/seg-{seg_id:016x}");
     let disk = sim.contents(&FileName::new(&seg_path).expect("seg path"));
     if disk.as_slice() != sealed_bytes.as_slice() {
-        return Err("segment bytes mismatch vs seal_segment");
+        return Err("segment bytes mismatch vs seal_segment".into());
     }
 
     // Also run `Driven::commit_records` end-to-end and verify every record reads back equal!
     let mut driven = Driven::with(Sim::new(seed, Faults::default()), Path::new("/sim"), cfg(1, 1, true, &root), &root).map_err(|_| "driven open")?;
     driven.core_mut().set_commit_piece_bytes(piece_bytes);
     for (k, v) in expected.iter().take(12) {
-        driven.put(*k, Namespace::LOCAL, TAG, v).map_err(|_| "driven put")?;
+        driven.put(*k, Namespace::LOCAL, TAG, v).map_err(|why| super::oracle_text("driven put", why))?;
     }
     let _ = driven.commit_records(&[&batch], &lent_recs).map_err(|_| "driven commit")?;
     for (k, v) in &expected {
         let got = driven.get(k).map_err(|_| "get")?.ok_or("missing key")?;
         if driven.got(got).bytes != v.as_slice() {
-            return Err("record payload mismatch");
+            return Err("record payload mismatch".into());
         }
     }
     Ok(())

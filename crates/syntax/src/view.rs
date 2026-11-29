@@ -18,7 +18,8 @@ mod traits;
 #[cfg(test)]
 mod tests;
 
-use std::{marker::PhantomData, sync::Arc};
+use core::marker::PhantomData;
+use std::sync::Arc;
 
 use stdx::Either;
 

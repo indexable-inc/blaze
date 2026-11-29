@@ -5,7 +5,7 @@
 //! 127.0.0.1:27750 and the stats it shows; nothing is imported, and nothing runs, without it.
 use harness_native_flecs::prelude::*;
 use hyperion_ecs::sys;
-use std::ffi::{CStr, c_char};
+use core::ffi::{CStr, c_char};
 use std::sync::Mutex;
 
 /// What scripts asked for since the last frame's actions: an action name and whether Option was down.
@@ -31,7 +31,7 @@ unsafe extern "C" fn act(
     // resolve and release once.
     unsafe {
         if argc == 2 {
-            let args = std::slice::from_raw_parts(argv, 2);
+            let args = core::slice::from_raw_parts(argv, 2);
             let name = *args[0].ptr.cast::<*const c_char>();
             let name = if name.is_null() {
                 String::new()
@@ -51,8 +51,15 @@ unsafe extern "C" fn act(
     }
 }
 
-/// Before the scene loads: flecs.script.input (`on.click`) and `hn.act`; the explorer when asked for.
-pub fn install(world: &World) {
+/// Whether flecs's REST explorer is served (`HARNESS_NATIVE_EXPLORER=1`, read once by `main` into the app's config).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Explorer {
+    Off,
+    On,
+}
+
+/// Before the scene loads: flecs.script.input (`on.click`) and `hn.act`; the explorer when `explorer` asks for it.
+pub fn install(world: &World, explorer: Explorer) {
     let w = world.world_ref().raw().as_ptr();
     // SAFETY: a live world, before any script runs; the descriptor's strings are static.
     unsafe {
@@ -80,13 +87,13 @@ pub fn install(world: &World) {
         d.callback = Some(act);
         sys::ecs_async_function_init(w, &d);
     }
-    if std::env::var("HARNESS_NATIVE_EXPLORER").as_deref() == Ok("1") {
-        explorer(world);
+    if explorer == Explorer::On {
+        serve_explorer(world);
     }
 }
 
 /// flecs's REST server and stats on 127.0.0.1 (open https://flecs.dev/explorer, or the Flecs Shell in it).
-fn explorer(world: &World) {
+fn serve_explorer(world: &World) {
     let w = world.world_ref().raw().as_ptr();
     // SAFETY: a live world; EcsRest's ipaddr is copied by its set hook (a static string either way).
     unsafe {
@@ -135,5 +142,5 @@ pub fn click(world: &World, target: u64, alt: bool) {
 
 /// What scripts asked for since the last call.
 pub fn drain() -> Vec<(String, bool)> {
-    std::mem::take(&mut *ACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    core::mem::take(&mut *ACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }

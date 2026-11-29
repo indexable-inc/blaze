@@ -40,7 +40,7 @@ use blaze_typeck::ExprId;
 
 use super::{V, Walk, malformed, unsupported};
 use crate::BuildError;
-use crate::data::{DataRecord, DataTarget};
+use crate::data::{DataRead, DataTarget};
 
 impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// Whether the checker listed borrow `e` as promoted (`Checked::promoted`, sorted).
@@ -52,7 +52,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn promoted_ref(&mut self, e: ExprId) -> Result<(), BuildError> {
         let adts = self.adts;
         let owner = self.body.owner;
-        let record = adts.promoted_value(owner, e, self.args).ok_or(BuildError::NoPromotedValue { expr: e, owner })?;
+        let record = adts.promoted_record(owner, e, self.args).ok_or(BuildError::NoPromotedValue { expr: e, owner })?;
         record.check().map_err(|_| malformed("a promoted borrow's record that breaks the data form"))?;
         let at = self.data_rows(e, record)?;
         self.push_val(V::Scalar(at), None);
@@ -64,7 +64,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn promoted_place(&mut self, e: ExprId) -> Result<(), BuildError> {
         let adts = self.adts;
         let owner = self.body.owner;
-        let record = adts.promoted_value(owner, e, self.args).ok_or(BuildError::NoPromotedValue { expr: e, owner })?;
+        let record = adts.promoted_record(owner, e, self.args).ok_or(BuildError::NoPromotedValue { expr: e, owner })?;
         record.check().map_err(|_| malformed("a promoted borrow's record that breaks the data form"))?;
         let at = self.data_rows(e, record)?;
         self.push_val(V::Place(at, 0), None);
@@ -78,10 +78,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// evaluator keyed (a fn the operand or the constant's own body names, or one a `const fn`
     /// it called made), else refused with [`BuildError::NoConstFnInstance`]. Rows are made
     /// targets first, by an explicit stack; a cycle among the allocations is refused.
-    pub(super) fn data_rows(&mut self, e: ExprId, record: &DataRecord<std::alloc::Global>) -> Result<Value, BuildError> {
+    pub(super) fn data_rows(&mut self, e: ExprId, record: &dyn DataRead) -> Result<Value, BuildError> {
         const TODO: u8 = 0;
         const OPEN: u8 = 1;
-        let n = record.allocs.len();
+        let n = record.allocs();
         let mut state: Vec<u8, A> = Vec::with_capacity_in(n, self.alloc);
         state.resize(n, TODO);
         let mut rows: Vec<Option<RefId>, A> = Vec::with_capacity_in(n, self.alloc);
@@ -94,7 +94,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 stack.pop();
                 continue;
             }
-            let a = &record.allocs[k];
+            let a = record.alloc(k).ok_or(malformed("a const's allocation index past its record"))?;
             if state[k] == TODO {
                 state[k] = OPEN;
                 for r in a.relocs.iter() {
@@ -146,7 +146,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 return Err(unsupported(e, "a const with a mutable allocation"));
             }
             let mut bytes: Vec<u8, A> = Vec::with_capacity_in(a.bytes.len(), self.alloc);
-            bytes.extend_from_slice(&a.bytes);
+            bytes.extend_from_slice(a.bytes);
             // The word's addend is in the relocation: the row's bytes hold zero there.
             for r in relocs.iter() {
                 bytes[r.offset as usize..r.offset as usize + 8].fill(0);

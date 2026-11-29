@@ -106,7 +106,7 @@ fn trait_const_has_one_value_per_instance() {
         ["S", "OUT_KIND", "CLOCK_KIND", "SELECTED", "OUT_NAME", "MANIFEST"].map(|n| key(Namespace::Values, n));
     let [tr, a, b, grant, out, clock] = ["Tr", "A", "B", "Grant", "Out", "Clock"].map(|n| key(Namespace::Types, n));
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let unit = |k: tc::ItemKey| tc::PNode::Adt(k, tc::List::EMPTY);
 
     // The local half: one crate, two impls.

@@ -26,27 +26,15 @@ pub(crate) const PROTOCOL_3_0: u32 = 3 << 16;
 /// header.
 pub(crate) const INT32_BYTES: usize = size_of::<i32>();
 
-/// The bytes base64 encodes as one group: 24 bits.
-const GROUP_BYTES: usize = 3;
-
-/// The characters of one base64 group: its 24 bits as four of [`CHAR_BITS`].
-const GROUP_CHARS: usize = 4;
-
-/// The bits of a group, [`GROUP_BYTES`] bytes of 8.
-const GROUP_BITS: u32 = 24;
-
-/// The bits one base64 character carries: its alphabet has 64.
-const CHAR_BITS: u32 = 6;
-
-/// The mask of one character's bits.
-const CHAR_MASK: u32 = (1 << CHAR_BITS) - 1;
-
 /// The bytes of SCRAM's raw client nonce, libpq's `SCRAM_RAW_NONCE_LEN`: a whole number of
 /// base64 groups, so its encoding has no padding.
 pub(crate) const NONCE_BYTES: usize = 18;
 
 /// The characters of the client nonce as base64.
-pub(crate) const NONCE_CHARS: usize = NONCE_BYTES / GROUP_BYTES * GROUP_CHARS;
+pub(crate) const NONCE_CHARS: usize = match blaze_base64::STANDARD.encoded_len(NONCE_BYTES) {
+    Some(chars) => chars,
+    None => panic!("18 bytes have a base64 length"),
+};
 
 /// The base 10 that counts are written and read in.
 pub(crate) const DECIMAL: u64 = 10;
@@ -282,45 +270,15 @@ pub(crate) fn put_cstr<A: Allocator>(out: &mut Vec<u8, A>, text: &[u8]) {
     out.push(0);
 }
 
-/// Standard base64 with padding (RFC 4648), the encoding SCRAM's attributes use. Decoding a
-/// server's attribute goes through the `base64` crate, which refuses what is not canonical;
-/// encoding our own bytes cannot fail, so it is written here without a `Result`.
+/// The client nonce's [`NONCE_BYTES`] as their [`NONCE_CHARS`] base64 characters (standard,
+/// with no padding: they are a whole number of groups).
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-pub(crate) fn put_base64<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8]) {
-    for group in bytes.chunks(GROUP_BYTES) {
-        out.extend_from_slice(&base64_group(group));
-    }
-}
-
-/// The client nonce's [`NONCE_BYTES`] as their [`NONCE_CHARS`] base64 characters (no padding:
-/// they are a whole number of groups).
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
-pub(crate) fn base64_18(bytes: &[u8; NONCE_BYTES]) -> [u8; NONCE_CHARS] {
+pub(crate) fn nonce_chars(bytes: &[u8; NONCE_BYTES]) -> [u8; NONCE_CHARS] {
     let mut out = [0u8; NONCE_CHARS];
-    for (group, chars) in bytes.chunks(GROUP_BYTES).zip(out.chunks_mut(GROUP_CHARS)) {
-        chars.copy_from_slice(&base64_group(group));
+    match blaze_base64::STANDARD.encode_into(bytes, &mut out) {
+        Ok(_) => out,
+        Err(small) => unreachable!("NONCE_CHARS is the nonce's base64 length: {small}"),
     }
-    out
-}
-
-/// One group of up to [`GROUP_BYTES`] bytes as [`GROUP_CHARS`] characters, padded with `=`:
-/// a group of `n` bytes is `n + 1` characters, then padding.
-fn base64_group(group: &[u8]) -> [u8; GROUP_CHARS] {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let char_of = |six: u32| ALPHABET[blaze_cast::usize_from_u32(six & CHAR_MASK)];
-    // The group's bytes, big-endian, in the low `GROUP_BITS` of a word; a missing byte is 0.
-    let word = (0..GROUP_BYTES)
-        .fold(0u32, |word, at| (word << u8::BITS) | group.get(at).copied().map_or(0, u32::from));
-    let mut chars = [b'='; GROUP_CHARS];
-    let written = group.len().max(1).saturating_add(1);
-    let mut shift = GROUP_BITS;
-    for slot in chars.iter_mut().take(written) {
-        shift = shift.saturating_sub(CHAR_BITS);
-        *slot = char_of(word >> shift);
-    }
-    chars
 }

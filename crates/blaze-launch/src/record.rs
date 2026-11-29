@@ -25,9 +25,7 @@
 //! an array of its fields in the order below (a record is read only by this module, of this
 //! [`LAYOUT`], so its fields need no names).
 
-use alloc::vec::Vec;
-use core::alloc::Allocator;
-
+use crate::sink::Bytes;
 use crate::wire::cbor::{Reader, Writer};
 use crate::wire::{Arch, List, Listed, WireError};
 
@@ -255,7 +253,7 @@ fn fields(from: &mut Reader<'_>, want: usize, what: &'static str) -> Result<(), 
 }
 
 impl Listed<'_> for Fixup {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.array(5);
         to.uint(u64::from(self.at));
         to.uint(self.kind as u64);
@@ -289,7 +287,7 @@ impl Listed<'_> for Fixup {
 }
 
 impl<'a> Listed<'a> for Place<'a> {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         match *self {
             Place::Function => to.uint(0),
             Place::Static => to.uint(1),
@@ -324,7 +322,7 @@ impl<'a> Listed<'a> for Place<'a> {
 }
 
 impl<'a> Listed<'a> for Datum<'a> {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.array(5);
         to.bytes(&self.id);
         to.uint(u64::from(self.align));
@@ -348,7 +346,7 @@ impl<'a> Listed<'a> for Datum<'a> {
 
 impl<'a> Record<'a> {
     /// Writes the record onto the end of `out`: its bytes, whose BLAKE3 hash is its id.
-    pub fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) {
+    pub fn encode<O: Bytes>(&self, out: &mut O) {
         let mut to = Writer::new(out);
         to.array(11);
         to.uint(u64::from(LAYOUT));

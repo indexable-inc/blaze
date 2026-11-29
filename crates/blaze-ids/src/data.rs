@@ -1,6 +1,6 @@
 //! [`ContentId`] and [`Fingerprint`] as blaze-data values: one byte string each, of exactly the
-//! type's length (32 and 16 bytes; a fingerprint's little-endian bytes), as `wire`'s serde form
-//! writes them. JSON has no bytes: a JSON writer is told how to write them (blaze-json's
+//! type's length (32 and 16 bytes; a fingerprint's little-endian bytes), as the serde form that
+//! came before wrote them. JSON has no bytes: a JSON writer is told how to write them (blaze-json's
 //! `BytesAs`), and the reader takes the form serde_json wrote, a list of exactly that many
 //! integers from 0 to 255, so a file written before the move still reads.
 
@@ -57,9 +57,9 @@ fn exact<A: Allocator + Clone, const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
     use blaze_data::{Cursor, Int, ToValue, Value};
+    // The test's root allocator (D102), a zero-sized `Copy` handle on the test heap.
+    use blaze_own::testing::TestHeap;
 
     use crate::{ContentId, Fingerprint};
 
@@ -67,23 +67,23 @@ mod tests {
     #[test]
     fn ids_are_byte_strings_and_read_the_old_json_form() {
         let id = ContentId::of("blaze-ids data test 1", b"x");
-        let value = id.to_value(Global);
+        let value = id.to_value(TestHeap);
         assert_eq!(value.as_bytes(), Some(&id.0[..]));
-        assert_eq!(Cursor::root(&value, Global).get::<ContentId>().unwrap(), id);
+        assert_eq!(Cursor::root(&value, TestHeap).get::<ContentId>().unwrap(), id);
         let fingerprint = Fingerprint(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
-        let value = fingerprint.to_value(Global);
-        assert_eq!(Cursor::root(&value, Global).get::<Fingerprint>().unwrap(), fingerprint);
+        let value = fingerprint.to_value(TestHeap);
+        assert_eq!(Cursor::root(&value, TestHeap).get::<Fingerprint>().unwrap(), fingerprint);
 
         let numbers = |len: usize| {
-            let mut list = blaze_own::Vec::new_in(Global);
+            let mut list = blaze_own::Vec::new_in(TestHeap);
             for at in 0..len {
                 list.push(Value::Int(Int::from(u64::from(id.0[at % 32]))));
             }
-            Value::<Global>::List(list)
+            Value::<TestHeap>::List(list)
         };
-        assert_eq!(Cursor::root(&numbers(32), Global).get::<ContentId>().unwrap(), id);
+        assert_eq!(Cursor::root(&numbers(32), TestHeap).get::<ContentId>().unwrap(), id);
         for len in [0, 31, 33] {
-            assert!(Cursor::root(&numbers(len), Global).get::<ContentId>().is_err(), "{len} numbers");
+            assert!(Cursor::root(&numbers(len), TestHeap).get::<ContentId>().is_err(), "{len} numbers");
         }
     }
 }

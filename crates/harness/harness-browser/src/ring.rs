@@ -2,7 +2,8 @@
 //! from the IOSurface CEF hands `OnAcceleratedPaint`, plus a select box's popup kept in a texture of its own and blitted
 //! over the view at its rect, so the app sees one picture.
 //!
-//! Which slot the host may write is the sans-IO core in slots.rs: never one the app latched or may still adopt.
+//! Which slot the host may write is the sans-IO core in slots.rs: never one the app latched or may still adopt. This
+//! file is its Metal driver: it holds no decision of its own but the blit clamp.
 //!
 //! Lifetimes (the unsafe assumptions):
 //! - CEF's IOSurface (`AcceleratedPaintInfo::shared_texture_io_surface`) belongs to CEF's pool and is valid only during
@@ -12,15 +13,20 @@
 //!   reference to the surface, so both live as long as the `Slot`. The app holds its own references through the ports
 //!   it was sent, so dropping a ring while the app still draws it is safe.
 //! - Everything here runs on the UI (main) thread, where the device and queue were made.
+//!
+//! The `extern` statics below are framework symbols (CF/IOSurface constants), not state of ours.
+use core::ffi::c_void;
+
+use blaze_text::{Put, PutDisplay, Show, Writes};
 use harness_mach::iosurface::Surface;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSError;
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLOrigin,
     MTLPixelFormat, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
-use std::ffi::c_void;
 
 pub type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
 
@@ -56,23 +62,63 @@ const K_CF_NUMBER_SINT32: isize = 3;
 /// 'BGRA' (kCVPixelFormatType_32BGRA).
 const BGRA: i32 = 0x4247_5241;
 
+/// What the GPU or the surface calls refused, naming the size.
+pub enum GpuError {
+    NoDictionary,
+    NoSurface { w: u32, h: u32 },
+    NoDevice,
+    NoQueue,
+    /// A surface pointer or size that cannot back a texture.
+    BadSurface { w: u32, h: u32, at: usize },
+    WrapRefused { w: u32, h: u32 },
+    Empty { w: u32, h: u32 },
+    PrivateRefused { w: u32, h: u32 },
+    NoCommandBuffer,
+    NoEncoder,
+    Blit { status: MTLCommandBufferStatus, error: Option<Retained<NSError>> },
+}
+
+impl Show for GpuError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::NoDictionary => out.str("CFDictionaryCreateMutable returned NULL"),
+            Self::NoSurface { w, h } => out.str("IOSurfaceCreate(").int(*w).str("x").int(*h).str(" BGRA8) returned NULL"),
+            Self::NoDevice => out.str("MTLCreateSystemDefaultDevice returned nil (no Metal device)"),
+            Self::NoQueue => out.str("the Metal device gave no command queue"),
+            Self::BadSurface { w, h, at } => out.str("an IOSurface ").int(*w).str("x").int(*h).str(" at 0x").hex(*at).str(" cannot back a texture"),
+            Self::WrapRefused { w, h } => out.str("newTextureWithDescriptor:iosurface:plane: refused an IOSurface ").int(*w).str("x").int(*h),
+            Self::Empty { w, h } => out.str("a ").int(*w).str("x").int(*h).str(" texture is empty"),
+            Self::PrivateRefused { w, h } => out.str("newTextureWithDescriptor refused a private ").int(*w).str("x").int(*h).str(" texture"),
+            Self::NoCommandBuffer => out.str("the Metal queue gave no command buffer"),
+            Self::NoEncoder => out.str("the command buffer gave no blit encoder"),
+            Self::Blit { status, error } => {
+                out.str("a ring blit ended in Metal status ").int(status.0);
+                match error {
+                    Some(e) => out.str(": ").put_display(&*e.localizedDescription()),
+                    None => out.str(" with no error"),
+                }
+            }
+        };
+    }
+}
+
 /// A new BGRA8 IOSurface `w` by `h`.
-fn create_surface(w: u32, h: u32) -> Result<Surface, String> {
+fn create_surface(w: u32, h: u32) -> Result<Surface, GpuError> {
     // SAFETY: CF calls with live CF objects we create and release here; the dictionary retains what it holds.
     unsafe {
-        let dict = CFDictionaryCreateMutable(std::ptr::null(), 4, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks);
+        let dict = CFDictionaryCreateMutable(core::ptr::null(), 4, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks);
         if dict.is_null() {
-            return Err("CFDictionaryCreateMutable returned NULL".into());
+            return Err(GpuError::NoDictionary);
         }
         for (key, v) in [(kIOSurfaceWidth, w as i32), (kIOSurfaceHeight, h as i32), (kIOSurfaceBytesPerElement, 4), (kIOSurfacePixelFormat, BGRA)] {
-            let n = CFNumberCreate(std::ptr::null(), K_CF_NUMBER_SINT32, (&raw const v).cast());
+            let n = CFNumberCreate(core::ptr::null(), K_CF_NUMBER_SINT32, (&raw const v).cast());
             CFDictionarySetValue(dict, key, n);
             CFRelease(n);
         }
         let s = IOSurfaceCreate(dict);
         CFRelease(dict);
         if s.is_null() {
-            return Err(format!("IOSurfaceCreate({w}x{h} BGRA8) returned NULL"));
+            return Err(GpuError::NoSurface { w, h });
         }
         Ok(Surface::from_owned(s))
     }
@@ -98,9 +144,9 @@ pub struct Copy<'a> {
 impl Gpu {
     /// # Errors
     /// No Metal device, or it gives no queue.
-    pub fn new() -> Result<Self, String> {
-        let device = MTLCreateSystemDefaultDevice().ok_or("MTLCreateSystemDefaultDevice returned nil (no Metal device)")?;
-        let queue = device.newCommandQueue().ok_or("the Metal device gave no command queue")?;
+    pub fn new() -> Result<Self, GpuError> {
+        let device = MTLCreateSystemDefaultDevice().ok_or(GpuError::NoDevice)?;
+        let queue = device.newCommandQueue().ok_or(GpuError::NoQueue)?;
         Ok(Self { device, queue })
     }
 
@@ -116,31 +162,31 @@ impl Gpu {
     ///
     /// # Safety
     /// `surface` is a live IOSurfaceRef for as long as the texture is used (see the module doc).
-    pub unsafe fn wrap(&self, surface: *mut c_void, w: u32, h: u32) -> Result<Tex, String> {
+    pub unsafe fn wrap(&self, surface: *mut c_void, w: u32, h: u32) -> Result<Tex, GpuError> {
         if surface.is_null() || w == 0 || h == 0 {
-            return Err(format!("an IOSurface {w}x{h} at {surface:?} cannot back a texture"));
+            return Err(GpuError::BadSurface { w, h, at: surface as usize });
         }
         // SAFETY: the caller's live IOSurfaceRef, viewed as objc2's opaque IOSurfaceRef type.
         let s: &IOSurfaceRef = unsafe { &*surface.cast::<IOSurfaceRef>() };
         // IOSurface-backed textures are managed storage on macOS (as cef-rs's own importer makes them).
         self.device
             .newTextureWithDescriptor_iosurface_plane(&Self::descriptor(w, h, MTLStorageMode::Managed), s, 0)
-            .ok_or_else(|| format!("newTextureWithDescriptor:iosurface:plane: refused an IOSurface {w}x{h}"))
+            .ok_or(GpuError::WrapRefused { w, h })
     }
 
     /// A private texture `w` by `h` (a popup's pixels).
-    pub fn private(&self, w: u32, h: u32) -> Result<Tex, String> {
+    pub fn private(&self, w: u32, h: u32) -> Result<Tex, GpuError> {
         if w == 0 || h == 0 {
-            return Err(format!("a {w}x{h} texture is empty"));
+            return Err(GpuError::Empty { w, h });
         }
-        self.device.newTextureWithDescriptor(&Self::descriptor(w, h, MTLStorageMode::Private)).ok_or_else(|| format!("newTextureWithDescriptor refused a private {w}x{h} texture"))
+        self.device.newTextureWithDescriptor(&Self::descriptor(w, h, MTLStorageMode::Private)).ok_or(GpuError::PrivateRefused { w, h })
     }
 
     /// Run `copies` in one command buffer and wait for it: well under a millisecond, and required, since a CEF surface
     /// among the sources is only valid during the paint callback.
-    pub fn blit(&self, copies: &[Copy<'_>]) -> Result<(), String> {
-        let cb = self.queue.commandBuffer().ok_or("the Metal queue gave no command buffer")?;
-        let enc = cb.blitCommandEncoder().ok_or("the command buffer gave no blit encoder")?;
+    pub fn blit(&self, copies: &[Copy<'_>]) -> Result<(), GpuError> {
+        let cb = self.queue.commandBuffer().ok_or(GpuError::NoCommandBuffer)?;
+        let enc = cb.blitCommandEncoder().ok_or(GpuError::NoEncoder)?;
         for c in copies {
             let (sw, sh) = (c.src.width() as u32, c.src.height() as u32);
             let (dw, dh) = (c.dst.width() as u32, c.dst.height() as u32);
@@ -171,7 +217,7 @@ impl Gpu {
         cb.waitUntilCompleted();
         let status = cb.status();
         if status != MTLCommandBufferStatus::Completed {
-            return Err(format!("a ring blit ended in Metal status {status:?}: {:?}", cb.error().map(|e| e.localizedDescription().to_string())));
+            return Err(GpuError::Blit { status, error: cb.error() });
         }
         Ok(())
     }
@@ -197,23 +243,25 @@ pub struct Slot {
 pub struct Ring {
     pub w: u32,
     pub h: u32,
-    pub slots: Vec<Slot>,
+    pub slots: [Slot; SLOTS],
     pub state: Slots,
 }
 
+const _: () = assert!(SLOTS == 3, "Ring::new makes three slots");
+
 impl Ring {
-    /// A new ring `w` by `h`.
+    /// A new ring `w` by `h`: no allocation of ours, the slots inline.
     ///
     /// # Errors
     /// A surface or texture that cannot be made, naming the size.
-    pub fn new(gpu: &Gpu, generation: u32, w: u32, h: u32) -> Result<Self, String> {
-        let mut slots = Vec::with_capacity(SLOTS); // alloc: one ring per watched view per size
-        for _ in 0..SLOTS {
+    pub fn new(gpu: &Gpu, generation: u32, w: u32, h: u32) -> Result<Self, GpuError> {
+        let slot = || -> Result<Slot, GpuError> {
             let surface = create_surface(w, h)?;
             // SAFETY: our own surface, held by the Slot beside the texture (the texture retains it too).
             let tex = unsafe { gpu.wrap(surface.as_ptr(), w, h)? };
-            slots.push(Slot { surface, tex });
-        }
+            Ok(Slot { surface, tex })
+        };
+        let slots = [slot()?, slot()?, slot()?];
         Ok(Self { w, h, slots, state: Slots::new(generation) })
     }
 }

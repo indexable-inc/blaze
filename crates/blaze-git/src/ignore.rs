@@ -20,7 +20,8 @@ pub struct IgnoreRule<'a> {
     /// True if the pattern contains no glob metacharacters (`*`, `?`, `[`, `\`), enabling O(1)
     /// byte-equality fast path.
     pub literal: bool,
-    pub pattern: AString<'a>,
+    /// The pattern's bytes as written (git matches ignore patterns bytewise; need not be UTF-8).
+    pub pattern: AVec<'a, u8>,
 }
 
 /// Rules parsed from one `.gitignore` or `info/exclude` file, scoped to `base_dir` (`""` = root).
@@ -216,33 +217,36 @@ fn parse_rule_line<'a>(
         return None;
     }
 
-    let text = core::str::from_utf8(rest).ok()?;
-    let (only_dir, without_trailing) = match text.strip_suffix('/') {
+    // Git matches ignore patterns as bytes, so a line that is not UTF-8 (a Latin-1 name, say) is
+    // still a rule; it used to be dropped silently.
+    let (only_dir, without_trailing) = match rest.strip_suffix(b"/") {
         Some(s) => (true, s),
-        None => (false, text),
+        None => (false, rest),
     };
     if without_trailing.is_empty() {
         return None;
     }
 
-    let anchored = without_trailing.contains('/');
-    let stripped = without_trailing.strip_prefix('/').unwrap_or(without_trailing);
+    let anchored = without_trailing.contains(&b'/');
+    let stripped = without_trailing.strip_prefix(b"/").unwrap_or(without_trailing);
     if stripped.is_empty() {
         return None;
     }
 
-    let literal = !stripped.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'));
+    let literal = !stripped.iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'));
+    let mut pattern = Vec::new_in(alloc);
+    pattern.extend_from_slice(stripped);
     Some(IgnoreRule {
         negated,
         only_dir,
         anchored,
         literal,
-        pattern: String::from_str_in(stripped, alloc),
+        pattern,
     })
 }
 
 fn rule_matches(rule: &IgnoreRule<'_>, rel: &str) -> bool {
-    let pat = rule.pattern.as_bytes();
+    let pat = rule.pattern.as_slice();
     let target = rel.as_bytes();
     if rule.literal {
         return if rule.anchored {
@@ -411,4 +415,26 @@ fn match_char_class(pat: &[u8], mut i: usize, ch: u8) -> Option<(bool, usize)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::planted::NoPlant;
+
+    use super::IgnoreStack;
+    use crate::Limits;
+
+    /// Class: an ignore line that is not UTF-8 is still a rule, matched bytewise as git does
+    /// (it used to be dropped). `\xe9*` matches a basename whose first byte is 0xE9, the lead
+    /// byte of U+9000..U+9FFF in UTF-8; the UTF-8 line `x*` beside it keeps working.
+    #[test]
+    fn non_utf8_ignore_lines_are_rules() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut stack = IgnoreStack::new(Limits::SHIPPED, alloc);
+        stack.add_folder_gitignore("", b"\xe9*\nx*\n", NoPlant);
+        assert!(stack.is_ignored("\u{9000}.txt", false), "a non-UTF-8 rule must match bytewise");
+        assert!(stack.is_ignored("dir/\u{9fff}", false));
+        assert!(stack.is_ignored("x.log", false));
+        assert!(!stack.is_ignored("\u{e9}.txt", false), "U+00E9 is C3 A9, not a 0xE9 lead byte");
+    }
 }

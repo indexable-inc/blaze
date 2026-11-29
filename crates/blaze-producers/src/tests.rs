@@ -4,6 +4,7 @@
 
 use blaze_ids::producer::Row;
 use blaze_own::{Alloc, Vec};
+use bstd::test::{Disp, replace, say, text};
 
 use crate::{Digest, Digests, Entry, ROWS, Refused, Step, Walk};
 
@@ -199,13 +200,14 @@ fn one_producers_source_moves_its_rows_alone() {
     let again = run(&tree(&[], alloc), true, alloc).expect("the workspace walks backwards");
     assert!(moved(&base, &again, alloc).is_empty(), "the same tree in another listing order");
     assert_eq!(base.rows.each_ref().map(|(row, _)| *row), Row::FROM_SOURCE);
-    let inner_moved = LOCK.replace("\"aa\"", "\"ab\"");
-    let unused_moved = LOCK.replace("\"cc\"", "\"cd\"");
-    let entry_moved = ROOT.replace(
+    let inner_moved = replace(LOCK, "\"aa\"", "\"ab\"");
+    let unused_moved = replace(LOCK, "\"cc\"", "\"cd\"");
+    let entry_moved = replace(
+        ROOT,
         "blaze-typeck = { path = \"crates/blaze-typeck\" }",
         "blaze-typeck = { path = \"crates/blaze-typeck\", default-features = false }",
     );
-    let edition_moved = ROOT.replace("edition = \"2024\"", "edition = \"2021\"");
+    let edition_moved = replace(ROOT, "edition = \"2024\"", "edition = \"2021\"");
     let all: &[&str] = &["expander", "lowering", "body-checker", "names", "code-builder"];
     let cases: &[(&str, &str, &[&str])] = &[
         ("crates/blaze-expand/src/lib.rs", "pub fn expand() { 1; }\n", &["expander", "lowering"]),
@@ -242,7 +244,7 @@ fn one_producers_source_moves_its_rows_alone() {
         let got = moved(&base, &edited, alloc);
         assert_eq!(&got[..], wanted, "an edit of {path}");
     }
-    std::println!("producers: {} edits each moved exactly their producers' rows", cases.len());
+    say!("producers: ", cases.len(), " edits each moved exactly their producers' rows");
 }
 
 #[test]
@@ -283,7 +285,7 @@ fn watch_names_the_digested_entries_and_every_manifest() {
         assert!(!has(path), "watch leaves out {path}");
     }
     assert!(made.watch.windows(2).all(|w| w[0].as_str() < w[1].as_str()), "watch sorted, each once");
-    std::println!("producers: watch holds {} paths, sorted", made.watch.len());
+    say!("producers: watch holds ", made.watch.len(), " paths, sorted");
 }
 
 #[test]
@@ -320,20 +322,20 @@ fn refusals_name_the_thing() {
         )]),
         Refused::NoWorkspaceDep { .. }
     ));
-    assert!(matches!(refused(&[("Cargo.toml", &*ROOT.replace("exclude = [\"crates/parked\"]\n", ""))]), Refused::Missing { .. }));
+    assert!(matches!(refused(&[("Cargo.toml", &*replace(ROOT, "exclude = [\"crates/parked\"]\n", ""))]), Refused::Missing { .. }));
     assert!(matches!(refused(&[("Cargo.toml", "[package]\nname = \"x\"\n")]), Refused::Shape { .. }));
     let own = "[package]\nname = \"blaze-cli\"\n[package.metadata.blaze]\nproducer-own = [\"body-checker\"]\n";
     match refused(&[("crates/blaze-cli/Cargo.toml", own)]) {
         why @ Refused::OwnFilesOnly { .. } => {
             assert_eq!(why.path(), Some("crates/blaze-cli/Cargo.toml"));
-            let shown = std::format!("{why}");
+            let shown = text!(Disp(&why));
             assert!(shown.contains("producer-own") && shown.contains("rule 21"), "{shown}");
         }
         other => panic!("`producer-own` read as {other:?}"),
     }
-    let text = std::format!("{}", refused(&[(scope, "[package]\nname = \"blaze-scope\"\n")]));
-    assert!(text.contains("names") && text.contains("producer-id.md"), "{text}");
-    std::println!("producers: eight refusals each named");
+    let named = text!(Disp(&refused(&[(scope, "[package]\nname = \"blaze-scope\"\n")])));
+    assert!(named.contains("names") && named.contains("producer-id.md"), "{named}");
+    say!("producers: eight refusals each named");
 }
 
 /// The class this crate closes (rule 21; 2026-11-17, two builds of blaze wrote two values under
@@ -390,7 +392,7 @@ fn a_row_covers_every_crate_its_producer_calls() {
         Err(Refused::OwnFilesOnly { path }) => assert_eq!(path.as_str(), "crates/cli/Cargo.toml"),
         other => panic!("`producer-own` walked: {:?}", other.map(|made| made.rows.map(|(row, _)| row))),
     }
-    std::println!("producers: an edit to each crate the producer calls moved its row; outside, none; `producer-own` refused");
+    say!("producers: an edit to each crate the producer calls moved its row; outside, none; `producer-own` refused");
 }
 
 /// A name a closure reaches that the lock lacks (a lock of another moment than the sources, as a
@@ -403,8 +405,8 @@ fn a_missing_lock_row_refuses_its_row_alone() {
     let alloc = blaze_own::testing::heap().alloc();
     let base = run(&tree(&[], alloc), false, alloc).expect("the workspace walks");
     assert!(base.rows.iter().all(|(_, digest)| digest.source().is_some()), "the whole lock refuses nothing");
-    let no_outside = LOCK.replace("name = \"outside\"", "name = \"elsewhere\"");
-    let unpatched = ROOT.replace("patched = { path = \"vendor/patched\" }\n", "");
+    let no_outside = replace(LOCK, "name = \"outside\"", "name = \"elsewhere\"");
+    let unpatched = replace(ROOT, "patched = { path = \"vendor/patched\" }\n", "");
     // The optional dependency's control: made required, the lock's lack of it refuses the row.
     let required = "[package]\nname = \"patched\"\nversion = \"0.3.0\"\n\n[dependencies.absent]\nversion = \"1\"\n";
     let cases = [
@@ -420,7 +422,7 @@ fn a_missing_lock_row_refuses_its_row_alone() {
                     if *row == Row::Names =>
                 {
                     assert_eq!(named.as_str(), name, "an edit of {path}");
-                    let shown = std::format!("{why}");
+                    let shown = text!(Disp(why));
                     assert!(shown.contains(name) && shown.contains("producer-id.md"), "{shown}");
                 }
                 Digest::Source(digest) if *row != Row::Names => {
@@ -430,7 +432,7 @@ fn a_missing_lock_row_refuses_its_row_alone() {
             }
         }
     }
-    std::println!("producers: a missing lock row, an unnamed path crate and a required unlocked dependency each refused the names row alone");
+    say!("producers: a missing lock row, an unnamed path crate and a required unlocked dependency each refused the names row alone");
 }
 
 fn drive_walk<'a>(files: &[(&str, &str)], walk: &mut Walk<'a>, alloc: Alloc<'a>) -> Result<(), Refused<'a>> {
@@ -523,7 +525,7 @@ fn producer_exclude_and_for_row_scope_code_builder_precisely() {
     assert_ne!(single_after_codegen.digest.source(), single.digest.source());
 
     // Excluding a nonexistent dependency key is refused by name (Rule 3, Rule 21).
-    let bad_exclude = ladder_with_export.replace("[\"blaze-export\"]", "[\"typo-crate\"]");
+    let bad_exclude = replace(ladder_with_export, "[\"blaze-export\"]", "[\"typo-crate\"]");
     let bad_tree = tree(&[("crates/blaze-ladder/Cargo.toml", bad_exclude.as_str())], alloc);
     match run(&bad_tree, false, alloc) {
         Err(Refused::UnknownExclude { path, dep }) => {

@@ -4,7 +4,7 @@
 //! [`Journaled`] batches an [`crate::Effect::Journal`] completes with, and the [`Stamp`]s of a
 //! sweep ([`crate::Effect::Stamp`]) that compares what a file is now with what it was.
 
-use std::fmt;
+use core::fmt;
 
 #[cfg(any(windows, test))]
 pub(crate) mod barrier;
@@ -75,7 +75,7 @@ impl Names {
                     let name = bytes.get(start as usize..end).unwrap_or_default();
                     name.split_last().is_some_and(|(nul, name)| {
                         *nul == 0
-                            && std::str::from_utf8(name)
+                            && core::str::from_utf8(name)
                                 .is_ok_and(|it| FileName::is_valid(it) && !it.contains('\0'))
                     })
                 }),
@@ -93,7 +93,7 @@ impl Names {
             self.bytes.push(b'/');
         }
         self.bytes.extend_from_slice(rest.as_bytes());
-        let ok = std::str::from_utf8(&self.bytes[start..])
+        let ok = core::str::from_utf8(&self.bytes[start..])
             .is_ok_and(|it| FileName::is_valid(it) && !it.as_bytes().contains(&0));
         if ok {
             self.bytes.push(0);
@@ -139,12 +139,12 @@ impl Names {
     /// The name at `at`.
     pub fn get(&self, at: usize) -> &str {
         let bytes = self.with_nul(at);
-        std::str::from_utf8(&bytes[..bytes.len() - 1]).expect("pushed as a str")
+        core::str::from_utf8(&bytes[..bytes.len() - 1]).expect("pushed as a str")
     }
 
     /// The name at `at` as a C string, for the system's calls.
-    pub fn c_str(&self, at: usize) -> &std::ffi::CStr {
-        std::ffi::CStr::from_bytes_with_nul(self.with_nul(at)).expect("one NUL, at the end")
+    pub fn c_str(&self, at: usize) -> &core::ffi::CStr {
+        core::ffi::CStr::from_bytes_with_nul(self.with_nul(at)).expect("one NUL, at the end")
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
@@ -175,7 +175,7 @@ pub struct Stamp {
     pub mode: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Stamp>() == 48);
+const _: () = assert!(core::mem::size_of::<Stamp>() == 48);
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;

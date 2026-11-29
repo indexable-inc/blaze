@@ -13,7 +13,10 @@
 //! icons' one-unit strokes a mitred corner and a round one differ by a fraction of a pixel); `clip-rule` matters only to
 //! a clip. Groups, transforms, clips, masks, gradients and text are refused: none of the set uses them, and a file that
 //! did would draw wrong, not merely plainer.
-use std::sync::OnceLock;
+//!
+//! A sans-IO core: [`Drawings::new`] reads the set into its owner's allocator (the painter's); [`Art::emit`] flattens
+//! into a scratch allocator for the frame.
+use blaze_own::{Alloc, Vec};
 
 use crate::draw::Draw;
 use crate::pack::{LineInst, PathInst};
@@ -25,21 +28,24 @@ const MAX_POINTS: usize = 20_000;
 /// A cubic's control distance for a quarter circle of radius 1.
 const KAPPA: f64 = 0.552_284_749_830_793_4;
 
+/// The most attributes one tag may carry (the set's busiest has nine).
+const MAX_ATTRS: usize = 32;
+
 /// One shape of a drawing and its paint: `fill` with its rule (`even_odd`), then `stroke` (its ink, and its width in
 /// user units) over it. Inks are straight sRGB with their opacity folded in.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Layer {
-    pub segs: Vec<Seg>,
+#[derive(Clone, PartialEq)]
+pub struct Layer<'a> {
+    pub segs: Vec<Seg, Alloc<'a>>,
     pub fill: Option<[f32; 4]>,
     pub even_odd: bool,
     pub stroke: Option<([f32; 4], f64)>,
 }
 
 /// A drawing: its view box (x, y, w, h, user units) and its layers, back to front.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Art {
+#[derive(Clone, PartialEq)]
+pub struct Art<'a> {
     pub view: [f64; 4],
-    pub layers: Vec<Layer>,
+    pub layers: Vec<Layer<'a>, Alloc<'a>>,
 }
 
 macro_rules! files {
@@ -60,27 +66,36 @@ const SOURCES: &[(&str, &str)] = files![
     "text", "text_dark", "toml", "toml_dark", "typeScript", "typeScript_dark", "xml", "xml_dark", "yaml", "yaml_dark",
 ];
 
-/// Every vendored drawing, read once. A file the reader refuses is a bug in the set: it panics naming the file and why.
-fn all() -> &'static [(&'static str, Art)] {
-    static ALL: OnceLock<Vec<(&'static str, Art)>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        // alloc: the vendored drawings, read once for the process
-        SOURCES
-            .iter()
-            .map(|&(name, svg)| (name, parse(svg).unwrap_or_else(|e| panic!("icons/files/{name}.svg: {e}"))))
-            .collect()
-    })
+/// Every vendored drawing, read once into its owner's allocator, in [`SOURCES`]' order.
+pub struct Drawings<'a> {
+    arts: Vec<Art<'a>, Alloc<'a>>,
 }
 
-/// Drawing `name` in an appearance: its `_dark` variant when `dark` and it has one, else itself. None for a name the
-/// set does not have.
-pub fn get(name: &str, dark: bool) -> Option<&'static Art> {
-    let find = |n: &str| all().iter().find(|(k, _)| *k == n).map(|(_, a)| a);
-    let own = find(name)?;
-    if dark && let Some(d) = all().iter().find(|(k, _)| k.strip_suffix("_dark") == Some(name)).map(|(_, a)| a) {
-        return Some(d);
+impl<'a> Drawings<'a> {
+    /// The whole set, read into `alloc`.
+    ///
+    /// # Panics
+    /// A file the reader refuses is a bug in the set: it panics naming the file and why (the tests hold that none does).
+    #[must_use]
+    pub fn new(alloc: Alloc<'a>) -> Self {
+        let mut arts = Vec::with_capacity_in(SOURCES.len(), alloc);
+        for &(name, svg) in SOURCES {
+            arts.push(parse(svg, alloc).unwrap_or_else(|e| panic!("icons/files/{name}.svg: {e}")));
+        }
+        Self { arts }
     }
-    Some(own)
+
+    /// Drawing `name` in an appearance: its `_dark` variant when `dark` and it has one, else itself. None for a name the
+    /// set does not have.
+    #[must_use]
+    pub fn get(&self, name: &str, dark: bool) -> Option<&Art<'a>> {
+        let at = |n: &str| SOURCES.iter().position(|(k, _)| *k == n);
+        let own = at(name)?;
+        if dark && let Some(d) = SOURCES.iter().position(|(k, _)| k.strip_suffix("_dark") == Some(name)) {
+            return Some(&self.arts[d]);
+        }
+        Some(&self.arts[own])
+    }
 }
 
 /// The names the set has, without their dark variants (an error lists them).
@@ -88,11 +103,11 @@ pub fn names() -> impl Iterator<Item = &'static str> {
     SOURCES.iter().map(|(n, _)| *n).filter(|n| !n.ends_with("_dark"))
 }
 
-impl Art {
+impl Art<'_> {
     /// Draw it into `rect` (points: x, y, w, h), its view box fitted and centred (SVG's `xMidYMid meet`), at `alpha`,
-    /// curves cut a quarter of a device pixel (`sc` pixels a point) off true at most. Err when it flattens to more
-    /// points than [`MAX_POINTS`].
-    pub fn emit(&self, d: &mut Draw, rect: [f32; 4], alpha: f32, sc: f32) -> Result<(), String> {
+    /// curves cut a quarter of a device pixel (`sc` pixels a point) off true at most, each layer flattened in `scratch`
+    /// and dropped once drawn. Err when it flattens to more points than [`MAX_POINTS`].
+    pub fn emit(&self, d: &mut Draw, rect: [f32; 4], alpha: f32, sc: f32, scratch: Alloc<'_>) -> Result<(), String> {
         let [vx, vy, vw, vh] = self.view;
         let (bw, bh) = (f64::from(rect[2].max(0.0)), f64::from(rect[3].max(0.0)));
         let s = (bw / vw).min(bh / vh);
@@ -101,29 +116,21 @@ impl Art {
         let to = |p: [f64; 2]| [(ox + p[0] * s) as f32, (oy + p[1] * s) as f32];
         let tol = 0.25 / sc.max(0.1);
         let mut budget = MAX_POINTS;
-        for layer in &self.layers {
-            let (rings, cut) = crate::vector::flatten(&layer.segs, to, tol, budget);
+        for layer in self.layers.iter() {
+            let (rings, cut) = crate::vector::flatten(&layer.segs, to, tol, budget, scratch);
             if cut {
                 return Err(format!("a drawing flattens to more than {MAX_POINTS} points"));
             }
             budget -= rings.iter().map(|r| r.pts.len()).sum::<usize>();
-            if let Some(ink) = layer.fill {
-                // alloc: this layer's rings as plain polygons, for one frame
-                let polys: Vec<Vec<[f32; 2]>> = rings.iter().map(|r| r.pts.clone()).collect();
-                if let Some(inst) = PathInst::fill(&polys, layer.even_odd, (ink, ink), alpha, &mut d.edges) {
-                    d.path(inst);
-                }
+            if let Some(ink) = layer.fill
+                && let Some(inst) = PathInst::fill(&rings, layer.even_odd, (ink, ink), alpha, &mut d.edges)
+            {
+                d.path(inst);
             }
             if let Some((ink, w)) = layer.stroke {
                 let w = (w * s) as f32;
-                for r in &rings {
-                    let mut pts = r.pts.clone(); // alloc: one ring's stroke points, for one frame
-                    if r.closed && pts.first() != pts.last() {
-                        pts.push(pts[0]);
-                    }
-                    for l in LineInst::stroke(&pts, w, (ink, ink), alpha) {
-                        d.line(l);
-                    }
+                for r in rings.iter() {
+                    LineInst::stroke(&r.pts, r.closed, w, (ink, ink), alpha, |l| d.line(l));
                 }
             }
         }
@@ -131,12 +138,14 @@ impl Art {
     }
 }
 
-/// Read `svg` (the subset the module doc lists) into a drawing. Err names the element or attribute it refuses.
-pub fn parse(svg: &str) -> Result<Art, String> {
+/// Read `svg` (the subset the module doc lists) into a drawing in `alloc`. Err names the element or attribute it
+/// refuses.
+pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
     let mut view = None;
     // The fill a shape that says none inherits from the `<svg>` (SVG's initial fill is black).
     let mut root_fill = Some([0.0, 0.0, 0.0, 1.0]);
-    let mut layers = Vec::new(); // alloc: the drawing's layers, kept with it for the process
+    let mut layers = Vec::new_in(alloc);
+    let mut attrs: [(&str, &str); MAX_ATTRS] = [("", ""); MAX_ATTRS];
     let mut rest = svg;
     while let Some(at) = rest.find('<') {
         rest = &rest[at..];
@@ -151,7 +160,9 @@ pub fn parse(svg: &str) -> Result<Art, String> {
         rest = after;
         let tag = tag.strip_suffix('/').unwrap_or(tag);
         let name_end = tag.find(|c: char| c.is_ascii_whitespace()).unwrap_or(tag.len());
-        let (name, attrs) = (&tag[..name_end], attributes(&tag[name_end..])?);
+        let name = &tag[..name_end];
+        let n_attrs = attributes(&tag[name_end..], &mut attrs)?;
+        let attrs = &attrs[..n_attrs];
         let attr = |k: &str| attrs.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
         let num = |k: &str| -> Result<f64, String> {
             attr(k).map_or(Ok(0.0), |v| v.trim().parse::<f64>().map_err(|_| format!("<{name}> {k}=\"{v}\" is not a number")))
@@ -162,19 +173,25 @@ pub fn parse(svg: &str) -> Result<Art, String> {
             rest = &rest[close + "</title>".len()..];
             continue;
         }
-        for (k, v) in &attrs {
+        for (k, v) in attrs {
             if !KNOWN.contains(k) {
                 return Err(format!("<{name}> {k}=\"{v}\": the drawing reader does not read {k}"));
             }
         }
         if name == "svg" {
-            let v: Vec<f64> = attr("viewBox")
-                .ok_or("<svg> has no viewBox")?
-                .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                .filter(|t| !t.is_empty())
-                .map(|t| t.parse::<f64>().map_err(|_| format!("<svg> viewBox has {t:?}, not a number")))
-                .collect::<Result<_, _>>()?;
-            let [x, y, w, h] = v[..] else { return Err(format!("<svg> viewBox has {} numbers, not 4", v.len())) };
+            let mut v = [0.0f64; 4];
+            let mut n = 0usize;
+            for t in attr("viewBox").ok_or("<svg> has no viewBox")?.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|t| !t.is_empty()) {
+                let x = t.parse::<f64>().map_err(|_| format!("<svg> viewBox has {t:?}, not a number"))?;
+                if let Some(slot) = v.get_mut(n) {
+                    *slot = x;
+                }
+                n += 1;
+            }
+            if n != 4 {
+                return Err(format!("<svg> viewBox has {n} numbers, not 4"));
+            }
+            let [x, y, w, h] = v;
             if w <= 0.0 || h <= 0.0 {
                 return Err(format!("<svg> viewBox is {w} by {h}"));
             }
@@ -185,22 +202,29 @@ pub fn parse(svg: &str) -> Result<Art, String> {
             continue;
         }
         let segs = match name {
-            "path" => crate::vector::segments(attr("d").ok_or("<path> has no d")?).map_err(|e| format!("<path> d: {e}"))?,
+            "path" => crate::vector::segments(attr("d").ok_or("<path> has no d")?, alloc).map_err(|e| format!("<path> d: {e}"))?,
             "rect" => {
                 let (rx, ry) = (attr("rx").map(|_| num("rx")).transpose()?, attr("ry").map(|_| num("ry")).transpose()?);
-                rect(num("x")?, num("y")?, num("width")?, num("height")?, rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0))
+                let mut segs = Vec::new_in(alloc);
+                rect(num("x")?, num("y")?, num("width")?, num("height")?, rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0), &mut segs);
+                segs
             }
-            "circle" => ellipse(num("cx")?, num("cy")?, num("r")?, num("r")?),
-            "ellipse" => ellipse(num("cx")?, num("cy")?, num("rx")?, num("ry")?),
-            "line" => vec![Seg::Move([num("x1")?, num("y1")?]), Seg::Line([num("x2")?, num("y2")?])],
+            "circle" | "ellipse" => {
+                let (rx, ry) = if name == "circle" { (num("r")?, num("r")?) } else { (num("rx")?, num("ry")?) };
+                Vec::from_slice_in(&ellipse(num("cx")?, num("cy")?, rx, ry), alloc)
+            }
+            "line" => Vec::from_slice_in(&[Seg::Move([num("x1")?, num("y1")?]), Seg::Line([num("x2")?, num("y2")?])], alloc),
             "polyline" | "polygon" => {
-                let n: Vec<f64> = attr("points")
-                    .unwrap_or("")
-                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                    .filter(|t| !t.is_empty())
-                    .map(|t| t.parse::<f64>().map_err(|_| format!("<{name}> points has {t:?}, not a number")))
-                    .collect::<Result<_, _>>()?;
-                let mut segs: Vec<Seg> = n.chunks_exact(2).enumerate().map(|(i, p)| if i == 0 { Seg::Move([p[0], p[1]]) } else { Seg::Line([p[0], p[1]]) }).collect();
+                let mut segs = Vec::new_in(alloc);
+                // The points two at a time; a lone last number is read past, as before.
+                let mut pending = None;
+                for t in attr("points").unwrap_or("").split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|t| !t.is_empty()) {
+                    let v = t.parse::<f64>().map_err(|_| format!("<{name}> points has {t:?}, not a number"))?;
+                    match pending.take() {
+                        None => pending = Some(v),
+                        Some(x) => segs.push(if segs.is_empty() { Seg::Move([x, v]) } else { Seg::Line([x, v]) }),
+                    }
+                }
                 if name == "polygon" {
                     segs.push(Seg::Close);
                 }
@@ -251,20 +275,22 @@ fn tag_end(s: &str) -> Option<usize> {
     None
 }
 
-/// A tag's `name="value"` pairs (either quote).
-fn attributes(mut s: &str) -> Result<Vec<(&str, &str)>, String> {
-    let mut out = Vec::new(); // alloc: one tag's attributes, while it is read
+/// A tag's `name="value"` pairs (either quote), written into `out` in order; how many there are.
+fn attributes<'s>(mut s: &'s str, out: &mut [(&'s str, &'s str); MAX_ATTRS]) -> Result<usize, String> {
+    let mut n = 0;
     loop {
         s = s.trim_start();
         if s.is_empty() {
-            return Ok(out);
+            return Ok(n);
         }
         let eq = s.find('=').ok_or_else(|| format!("attribute {s:?} has no value"))?;
         let name = s[..eq].trim();
         let v = s[eq + 1..].trim_start();
         let q = v.chars().next().filter(|c| matches!(c, '"' | '\'')).ok_or_else(|| format!("attribute {name} is not quoted"))?;
         let end = v[1..].find(q).ok_or_else(|| format!("attribute {name} is not closed"))?;
-        out.push((name, &v[1..1 + end]));
+        let slot = out.get_mut(n).ok_or_else(|| format!("a tag has more than {MAX_ATTRS} attributes"))?;
+        *slot = (name, &v[1..1 + end]);
+        n += 1;
         s = &v[end + 2..];
     }
 }
@@ -273,6 +299,11 @@ fn attributes(mut s: &str) -> Result<Vec<(&str, &str)>, String> {
 fn colour(v: &str) -> Result<Option<[f32; 4]>, String> {
     let v = v.trim();
     let hex = |s: &str| u8::from_str_radix(s, 16).map(|b| f32::from(b) / 255.0).map_err(|_| format!("colour {v:?} is not hex"));
+    // One hex digit `c` doubled (`#rgb`'s `c` is `cc`).
+    let digit = |c: u8| -> Result<f32, String> {
+        let d = char::from(c).to_digit(16).ok_or_else(|| format!("colour {v:?} is not hex"))?;
+        Ok((d * 17) as f32 / 255.0)
+    };
     Ok(Some(match v {
         "none" | "transparent" => return Ok(None),
         "white" => [1.0, 1.0, 1.0, 1.0],
@@ -280,23 +311,25 @@ fn colour(v: &str) -> Result<Option<[f32; 4]>, String> {
         _ => match v.strip_prefix('#') {
             Some(h) if h.len() == 6 && h.is_ascii() => [hex(&h[0..2])?, hex(&h[2..4])?, hex(&h[4..6])?, 1.0],
             Some(h) if h.len() == 3 && h.is_ascii() => {
-                let d = |i: usize| hex(&h[i..=i].repeat(2));
-                [d(0)?, d(1)?, d(2)?, 1.0]
+                let b = h.as_bytes();
+                [digit(b[0])?, digit(b[1])?, digit(b[2])?, 1.0]
             }
             _ => return Err(format!("colour {v:?}: the drawing reader reads #rgb, #rrggbb, none, white and black")),
         },
     }))
 }
 
-/// A rectangle with corners of radii `rx` by `ry` (each at most half its side), clockwise from its top edge.
-fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Seg> {
+/// A rectangle with corners of radii `rx` by `ry` (each at most half its side), clockwise from its top edge, appended
+/// to `out`.
+fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64, out: &mut Vec<Seg, Alloc<'_>>) {
     let (rx, ry) = (rx.clamp(0.0, w * 0.5), ry.clamp(0.0, h * 0.5));
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let (r, b) = (x + w, y + h);
     if rx == 0.0 || ry == 0.0 {
-        return vec![Seg::Move([x, y]), Seg::Line([r, y]), Seg::Line([r, b]), Seg::Line([x, b]), Seg::Close];
+        out.extend_from_slice(&[Seg::Move([x, y]), Seg::Line([r, y]), Seg::Line([r, b]), Seg::Line([x, b]), Seg::Close]);
+        return;
     }
-    vec![
+    out.extend_from_slice(&[
         Seg::Move([x + rx, y]),
         Seg::Line([r - rx, y]),
         Seg::Cubic([r - rx + kx, y], [r, y + ry - ky], [r, y + ry]),
@@ -307,13 +340,13 @@ fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Seg> {
         Seg::Line([x, y + ry]),
         Seg::Cubic([x, y + ry - ky], [x + rx - kx, y], [x + rx, y]),
         Seg::Close,
-    ]
+    ]);
 }
 
 /// An ellipse about `(cx, cy)`, four quarter cubics clockwise from its right.
-fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Seg> {
+fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> [Seg; 6] {
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
-    vec![
+    [
         Seg::Move([cx + rx, cy]),
         Seg::Cubic([cx + rx, cy + ky], [cx + kx, cy + ry], [cx, cy + ry]),
         Seg::Cubic([cx - kx, cy + ry], [cx - rx, cy + ky], [cx - rx, cy]),
@@ -326,14 +359,20 @@ fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Seg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_text::Writes;
+
+    fn alloc() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
 
     #[test]
     fn every_drawing_reads_and_draws_on_its_grid() {
+        let set = Drawings::new(alloc());
         for &(name, _) in SOURCES {
-            let art = get(name, false).unwrap_or_else(|| panic!("{name}"));
+            let art = set.get(name, false).unwrap_or_else(|| panic!("{name}"));
             assert!(!art.layers.is_empty(), "{name} draws something");
             let mut d = Draw::default();
-            art.emit(&mut d, [0.0, 0.0, 16.0, 16.0], 1.0, 2.0).unwrap();
+            art.emit(&mut d, [0.0, 0.0, 16.0, 16.0], 1.0, 2.0, alloc()).unwrap();
             assert!(!d.paths.is_empty() || !d.lines.is_empty(), "{name} paints");
             // All of it lands in its box (a stroke's half width past it at most).
             for e in &d.edges {
@@ -344,16 +383,18 @@ mod tests {
 
     #[test]
     fn every_file_kind_is_drawn_by_a_drawing_the_set_has() {
+        let set = Drawings::new(alloc());
         for (kind, name) in harness_native_ui_inline::files::KINDS {
-            assert!(get(name, false).is_some(), "file kind {kind} names drawing {name}, which icons/files lacks");
+            assert!(set.get(name, false).is_some(), "file kind {kind} names drawing {name}, which icons/files lacks");
         }
     }
 
     #[test]
     fn a_dark_appearance_takes_the_dark_variant_where_there_is_one() {
-        assert_ne!(get("rust", true), get("rust", false));
-        assert_eq!(get("gitignore", true), get("gitignore", false), "the light one where there is no dark one");
-        assert!(get("rust_dark", false).is_some() && get("no-such", false).is_none());
+        let set = Drawings::new(alloc());
+        assert!(set.get("rust", true) != set.get("rust", false));
+        assert!(set.get("gitignore", true) == set.get("gitignore", false), "the light one where there is no dark one");
+        assert!(set.get("rust_dark", false).is_some() && set.get("no-such", false).is_none());
         assert!(names().all(|n| !n.ends_with("_dark")) && names().any(|n| n == "folder"));
     }
 
@@ -366,10 +407,11 @@ mod tests {
             <circle cx="10" cy="6" r="1.5" stroke="#36F" stroke-width="1.2"/>
             <path fill-rule="evenodd" d="M0 0H4V4Z" fill="white" opacity="0.5"/>
             </svg>"##,
+            alloc(),
         )
         .unwrap();
         assert_eq!(art.view, [0.0, 0.0, 16.0, 16.0]);
-        let [rect, circle, path] = &art.layers[..] else { panic!("three layers: {:?}", art.layers.len()) };
+        let [rect, circle, path] = &art.layers[..] else { panic!("three layers: {}", art.layers.len()) };
         assert_eq!(rect.fill, Some([245.0 / 255.0, 248.0 / 255.0, 254.0 / 255.0, 1.0]));
         assert_eq!(rect.stroke.map(|s| s.1), Some(1.0), "a stroke is one unit unless it says");
         assert_eq!(circle.fill, None, "the root's fill=none is inherited");
@@ -380,29 +422,37 @@ mod tests {
 
     #[test]
     fn what_it_cannot_draw_is_refused_by_name() {
-        let refused = |body: &str| parse(&format!(r#"<svg viewBox="0 0 16 16">{body}</svg>"#)).unwrap_err();
+        let refused = |body: &str| {
+            let svg = blaze_text::text_in(alloc(), |out| out.str(r#"<svg viewBox="0 0 16 16">"#).str(body).str("</svg>"));
+            parse(&svg, alloc()).err().unwrap()
+        };
         assert!(refused(r#"<g clip-path="url(#c)"><path d="M0 0H1V1Z"/></g>"#).contains("clip-path"));
         assert!(refused(r#"<rect width="1" height="1" transform="rotate(90)"/>"#).contains("transform"));
         assert!(refused(r#"<g><path d="M0 0H1V1Z"/></g>"#).contains("<g>"));
         assert!(refused(r#"<path d="M0 0H1V1Z" fill="url(#grad)"/>"#).contains("url(#grad)"));
-        assert!(parse(r#"<path d="M0 0H1V1Z"/>"#).unwrap_err().contains("no <svg>"));
+        assert!(parse(r#"<path d="M0 0H1V1Z"/>"#, alloc()).err().unwrap().contains("no <svg>"));
     }
 
     #[test]
     fn a_rounded_rect_and_a_circle_have_their_true_areas() {
         // The shoelace sum of every ring. Chords sit inside the curve, so the flattened area is a little under the true
         // one (vector::flatten's own floor on its tolerance): within 0.1 of a 16-unit icon's, far under a pixel.
-        let area = |segs: Vec<Seg>| {
-            let (rings, _) = crate::vector::flatten(&segs, |p| [p[0] as f32, p[1] as f32], 0.001, 100_000);
+        let area = |segs: &[Seg]| {
+            let (rings, _) = crate::vector::flatten(segs, |p| [p[0] as f32, p[1] as f32], 0.001, 100_000, alloc());
             let ring = |pts: &[[f32; 2]]| {
                 let n = pts.len();
                 (0..n).map(|i| f64::from(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1])).sum::<f64>() * 0.5
             };
             rings.iter().map(|r| ring(&r.pts)).sum::<f64>().abs()
         };
-        let pi = std::f64::consts::PI;
-        assert!((area(rect(0.0, 0.0, 10.0, 6.0, 0.0, 0.0)) - 60.0).abs() < 1e-3);
-        assert!((area(rect(0.0, 0.0, 10.0, 6.0, 2.0, 2.0)) - (60.0 - 16.0 + 4.0 * pi)).abs() < 0.1);
-        assert!((area(ellipse(5.0, 5.0, 3.0, 2.0)) - 6.0 * pi).abs() < 0.1);
+        let rounded = |rx: f64, ry: f64| {
+            let mut segs = Vec::new_in(alloc());
+            rect(0.0, 0.0, 10.0, 6.0, rx, ry, &mut segs);
+            area(&segs)
+        };
+        let pi = core::f64::consts::PI;
+        assert!((rounded(0.0, 0.0) - 60.0).abs() < 1e-3);
+        assert!((rounded(2.0, 2.0) - (60.0 - 16.0 + 4.0 * pi)).abs() < 0.1);
+        assert!((area(&ellipse(5.0, 5.0, 3.0, 2.0)) - 6.0 * pi).abs() < 0.1);
     }
 }

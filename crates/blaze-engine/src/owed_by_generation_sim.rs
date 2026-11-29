@@ -18,9 +18,9 @@
 //! `Plant::StaleKeptOnTake` in the generation form's engine: the cell never settles, and the
 //! bound names it.
 
-use std::format;
+use ::alloc::format;
+use ::alloc::vec::Vec as StdVec;
 use std::println;
-use std::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Kind, Name, Tool};

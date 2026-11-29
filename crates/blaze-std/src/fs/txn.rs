@@ -183,7 +183,7 @@ impl<'dir> Txn<'dir> {
             }
         }
         // 2. Apply all renames and removals unsynced and collect unique parent directories in `cx.frame()`.
-        let mut dirs: Vec<DirName, &blaze_mem::Frame> = Vec::new_in(cx.frame());
+        let mut dirs: blaze_own::Vec<DirName, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
         let mut track_dir = |name: &FileName| {
             let dir_str = dir_of(name);
             let parent = if dir_str.is_empty() {

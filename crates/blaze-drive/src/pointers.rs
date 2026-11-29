@@ -58,19 +58,15 @@ impl PointerName {
             h.update(&tool.0.0).update(&shape.0);
         }
         let id: ContentId = h.finish();
-        let mut name = [0; 16];
-        for (at, byte) in id.0[..8].iter().enumerate() {
-            name[2 * at] = HEX[usize::from(byte >> 4)];
-            name[2 * at + 1] = HEX[usize::from(byte & 15)];
-        }
-        PointerName(name)
+        let head: [u8; 8] = core::array::from_fn(|at| id.0[at]);
+        PointerName(blaze_hex::encode_array(&head))
     }
 
     /// The name a folder entry `name` is, when it is a pointer's: exactly 16 lowercase hex
     /// digits. Anything else in the folder is not a pointer and is left alone.
     pub fn parse(name: &str) -> Option<PointerName> {
         let bytes: &[u8; 16] = name.as_bytes().try_into().ok()?;
-        bytes.iter().all(|byte| HEX.contains(byte)).then_some(PointerName(*bytes))
+        blaze_hex::decode_lower_array::<8>(bytes).is_ok().then_some(PointerName(*bytes))
     }
 
     /// The name's 16 hex digits.
@@ -78,8 +74,6 @@ impl PointerName {
         &self.0
     }
 }
-
-const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// The pointers to remove when `writing` is written: `held` is each pointer in the folder and
 /// when it was last written (any clock that orders writes: the file's modified stamp); after

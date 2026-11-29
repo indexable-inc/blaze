@@ -512,7 +512,8 @@ fn a_delta_pins_its_result_and_the_carried_payloads() {
     let facts = Facts { files: 0, printed: Printed { names: true, bodies_whole: true, replayable: true }, findings: 0, owed: 1 };
     let old_owed = with_store(&io, |cx, store, opts, lent| {
         let alloc = opts.heap.alloc();
-        for (key, bytes) in [(names_record, b"scope".as_slice()), (expansion, b"expansion"), (lines, b"output")] {
+        let scope = scope_record(krate, &[expansion], alloc);
+        for (key, bytes) in [(names_record, scope.as_slice()), (expansion, b"expansion"), (lines, b"output")] {
             store.put(cx, key, bytes).expect("store the payload");
         }
         store.index_beside(cx, names_record, &[expansion]).expect("the names record owns an expansion");
@@ -555,6 +556,144 @@ fn a_delta_pins_its_result_and_the_carried_payloads() {
         let shared = reached(lent, toolchain.as_str());
         assert!(shared.contains(&names_record) && shared.contains(&expansion), "the toolchain retains its names and expansion");
     });
+}
+
+/// A `CrateScope` record of `krate` whose expansions directory (blaze-scope expansion_records.rs,
+/// its form) names `expansions`, one call each, every other section empty: what
+/// `StoreSink::index_rows_into` reads a page's names record's expansion keys from.
+fn scope_record(krate: Name, expansions: &[Key], alloc: blaze_own::Alloc<'_>) -> List<u8> {
+    use blaze_scope::expansion_records::{DIRECTORY_FORM, DIRECTORY_ROW};
+    let count = u32::try_from(expansions.len()).expect("a u32 of calls");
+    let mut directory: List<u8> = List::new();
+    directory.extend_from_slice(&count.to_le_bytes());
+    directory.extend_from_slice(&DIRECTORY_FORM.to_le_bytes());
+    directory.extend_from_slice(&count.to_le_bytes());
+    directory.extend_from_slice(&0u32.to_le_bytes());
+    for key in expansions {
+        directory.extend_from_slice(&key.0.0);
+    }
+    for i in 0..count {
+        // Call keys sorted (the directory's order), record `i`, no text, no call part.
+        let mut row = [0u8; DIRECTORY_ROW];
+        row[..32].copy_from_slice(&[u8::try_from(i + 1).expect("a few calls"); 32]);
+        row[32..36].copy_from_slice(&i.to_le_bytes());
+        directory.extend_from_slice(&row);
+    }
+    let empty: &[u8] = &[];
+    let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, directory.as_slice(), empty, empty]);
+    let head = blaze_drive::record::write_plain_head(krate, krate.subject, ContentId::default(), &[], payload.len(), alloc);
+    let mut record: List<u8> = List::new();
+    record.extend_from_slice(&head);
+    record.extend_from_slice(&payload);
+    record
+}
+
+/// The page `page` of one names row `scope` (its kind's name and record) published as the
+/// answer's save publishes it: its reach index filed beside it (`StoreSink::index_rows_into`).
+fn publish_page<'m>(
+    cx: &bstd::Cx,
+    store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
+    opts: &engine_check::Opts<'static>,
+    lent: &'m crate::store::CommandLent,
+    page: Key,
+    scope: (Name, Key),
+) -> Result<(), crate::engine_answer_rows::PublishError> {
+    let mut sink = StoreSink { cx, store, lent, toolchain: opts.toolchain };
+    let mut cas_buf = blaze_own::Vec::new_in(opts.heap.alloc());
+    sink.index_rows_into(page, &[page, scope.1], &[scope], &mut cas_buf).map(|_| ())
+}
+
+/// The keys of the index filed beside `owner`, as the store holds it.
+fn beside_of(lent: &crate::store::CommandLent, owner: Key) -> List<Key> {
+    let index = blaze_cas::plain::beside_key(blaze_cas::Key(owner.0));
+    let held = lent.get(&index).expect("index lookup").expect("the index beside is held");
+    assert!(blaze_keyed::kind::ReservedTag::Index.is(held.tag), "the record beside is an index");
+    held.bytes.as_chunks::<32>().0.iter().map(|key| Key(ContentId(*key))).collect()
+}
+
+/// The history that stopped a whole-workspace `blaze check` (rule 21): a page's reach index is
+/// filed under the page's key alone, so it must be one value whatever the store held beside the
+/// page's names record. The first command publishes the page while the names record has NO index
+/// beside it (swept while the record was carried, or never filed); the second publishes it again
+/// once that index is held. Before the fix the first wrote {page, record} and the second
+/// {page, record, beside index, expansions}: two values under one key. Now both write the second,
+/// read from the record's own directory, and the index beside the record is filed again.
+/// Prints "page index: one value of N keys with and without the names record's index beside".
+#[test]
+fn a_page_index_is_one_value_whether_or_not_its_names_record_has_its_index_beside() {
+    let io = Io::simulated(SimWorld::new(12, Limits::USUAL));
+    let krate = Name::new(Kind::CrateScope, ContentId([7; 32]));
+    let page = Key(digest(1, 0));
+    let names_record = Key(digest(2, 0));
+    let expansions = [Key(digest(3, 0)), Key(digest(4, 0))];
+    let names_beside = Key(blaze_cas::plain::beside_key(blaze_cas::Key(names_record.0)).0);
+    let mut expected: List<Key> = [page, names_record, names_beside].into_iter().chain(expansions).collect();
+    expected.sort_unstable();
+    with_store(&io, |cx, store, opts, lent| {
+        let scope = scope_record(krate, &expansions, opts.heap.alloc());
+        for (key, bytes) in [(page, b"page".as_slice()), (names_record, scope.as_slice()), (expansions[0], b"one"), (expansions[1], b"two")] {
+            store.put(cx, key, bytes).expect("store the payload");
+        }
+        assert!(lent.get(&blaze_cas::Key(names_beside.0)).expect("index lookup").is_none(), "no index beside the names record yet");
+        publish_page(cx, store, opts, lent, page, (krate, names_record)).expect("the page publishes without the names record's index beside");
+        assert_eq!(beside_of(lent, page), expected, "the page's index holds the expansions without the index beside");
+        let mut owned: List<Key> = expansions.to_vec();
+        owned.sort_unstable();
+        assert_eq!(beside_of(lent, names_record), owned, "the index beside the names record is filed again from its directory");
+    });
+    with_store(&io, |cx, store, opts, lent| {
+        assert!(lent.get(&blaze_cas::Key(names_beside.0)).expect("index lookup").is_some(), "the index beside the names record is committed");
+        publish_page(cx, store, opts, lent, page, (krate, names_record)).expect("the page publishes again with the names record's index beside: one value");
+        assert_eq!(beside_of(lent, page), expected, "the same index");
+    });
+    std::println!("page index: one value of {} keys with and without the names record's index beside", expected.len());
+}
+
+/// The control (rule 23): the store's two-values stop still stops a genuine second value. The
+/// old writer's index (the page and its record only, the value it wrote while the names record
+/// had no index beside it) committed first, the page published again: refused by name. This is
+/// also why a home that holds such an index needs it gone (a fresh home, or its answer expired)
+/// before this page publishes there.
+/// Prints "page index control: <the refusal>".
+#[test]
+fn a_page_index_of_another_value_under_its_key_still_stops() {
+    let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
+    let krate = Name::new(Kind::CrateScope, ContentId([7; 32]));
+    let page = Key(digest(1, 0));
+    let names_record = Key(digest(2, 0));
+    let expansion = Key(digest(3, 0));
+    with_store(&io, |cx, store, opts, lent| {
+        let scope = scope_record(krate, &[expansion], opts.heap.alloc());
+        for (key, bytes) in [(page, b"page".as_slice()), (names_record, scope.as_slice()), (expansion, b"one")] {
+            store.put(cx, key, bytes).expect("store the payload");
+        }
+        lent.index_beside(blaze_cas::Key(page.0), &[blaze_cas::Key(page.0), blaze_cas::Key(names_record.0)]).expect("the old writer's short index");
+    });
+    let refused = with_store(&io, |cx, store, opts, lent| publish_page(cx, store, opts, lent, page, (krate, names_record)).expect_err("another value under the page's index key"));
+    std::println!("page index control: {refused}");
+    match refused {
+        crate::engine_answer_rows::PublishError::Cas(blaze_cas::plain::LentError::Store { why: blaze_keyed::store::StoreError::TwoValues(_), .. }) => {}
+        refused => panic!("the store's two-values stop: {refused}"),
+    }
+}
+
+/// A page whose names record the store does not hold is refused by name, never indexed short
+/// (rule 3). Prints "page index missing record: <the refusal>".
+#[test]
+fn a_page_index_refuses_a_names_record_the_store_lacks() {
+    let io = Io::simulated(SimWorld::new(14, Limits::USUAL));
+    let krate = Name::new(Kind::CrateScope, ContentId([7; 32]));
+    let page = Key(digest(1, 0));
+    let names_record = Key(digest(2, 0));
+    let refused = with_store(&io, |cx, store, opts, lent| {
+        store.put(cx, page, b"page").expect("store the page");
+        publish_page(cx, store, opts, lent, page, (krate, names_record)).expect_err("no names record held")
+    });
+    std::println!("page index missing record: {refused}");
+    match refused {
+        crate::engine_answer_rows::PublishError::ScopeRecord { record, why: crate::engine_answer_rows::ScopeRecordWhy::Missing } if record == names_record => {}
+        refused => panic!("refused naming the record: {refused}"),
+    }
 }
 
 fn payload_history(tape: &blaze_sim::Tape, omit_carried: bool) -> Result<(), blaze_sim::Broke> {

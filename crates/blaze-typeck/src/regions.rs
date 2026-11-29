@@ -574,7 +574,7 @@ mod tests {
     }
 
     fn table() -> PortableTys<'static> {
-        PortableTys::new_in(Alloc::global())
+        PortableTys::new_in(blaze_own::testing::heap().alloc())
     }
 
     fn reference(t: &mut PortableTys<'_>, to: PTy) -> PTy {
@@ -586,13 +586,13 @@ mod tests {
     }
 
     fn lay(t: &PortableTys<'_>, ty: PTy, col: &[Region]) -> Result<RegionCol<Alloc<'static>>, RegionError> {
-        RegionCol::lay(t.view(), ty, &Toy, col, Alloc::global())
+        RegionCol::lay(t.view(), ty, &Toy, col, blaze_own::testing::heap().alloc())
     }
 
     /// The node order of each slot of `ty`: which node laid it.
     fn slot_nodes(t: &PortableTys<'_>, ty: PTy) -> std::vec::Vec<PTy> {
         let mut out = std::vec::Vec::new();
-        each_slot_node(t.view(), ty, &Toy, Alloc::global(), &mut |n, _, own| {
+        each_slot_node(t.view(), ty, &Toy, blaze_own::testing::heap().alloc(), &mut |n, _, own| {
             for _ in 0..own {
                 out.push(n);
             }
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(region_arity(r, PNode::Ref(Mutbl::Not, foo), &Toy), Ok(1));
         assert_eq!(region_arity(foo, PNode::Adt(FOO, args), &Toy), Ok(2));
         assert_eq!(region_arity(p, PNode::Param(0), &Toy), Ok(0));
-        assert_eq!(slots(t.view(), r, &Toy, Alloc::global()), Ok(3));
+        assert_eq!(slots(t.view(), r, &Toy, blaze_own::testing::heap().alloc()), Ok(3));
         assert_eq!(slot_nodes(&t, r), [r, foo, foo]);
         let (a, b, c) = (Region::Param(0), Region::Param(1), Region::Param(2));
         let col = lay(&t, r, &[a, b, c]).unwrap();
@@ -631,7 +631,7 @@ mod tests {
         let io = t.intern_list(&[r, r]).unwrap();
         let f = t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
         assert_eq!(region_arity(f, PNode::FnPtr(io, FnPtrHeader::RUST), &Toy), Ok(0));
-        assert_eq!(slots(t.view(), f, &Toy, Alloc::global()), Ok(2));
+        assert_eq!(slots(t.view(), f, &Toy, blaze_own::testing::heap().alloc()), Ok(2));
         assert_eq!(slot_nodes(&t, f), [r, r]);
         let late = Region::Late { binder: 0, var: 0 };
         let col = lay(&t, f, &[late, late]).unwrap();
@@ -647,7 +647,7 @@ mod tests {
         let mut t = table();
         let principal = t.intern(PNode::ExTrait(TR, List::EMPTY)).unwrap();
         let d = t.dynamic(&[principal]).unwrap();
-        assert_eq!(slots(t.view(), d, &Toy, Alloc::global()), Ok(1));
+        assert_eq!(slots(t.view(), d, &Toy, blaze_own::testing::heap().alloc()), Ok(1));
         assert_eq!(slot_nodes(&t, d), [d]);
         assert_eq!(lay(&t, d, &[Region::Param(0)]).unwrap().own(), [Region::Param(0)]);
     }
@@ -662,7 +662,7 @@ mod tests {
         let rb = reference(&mut t, w);
         let l = t.intern_list(&[ra, rb]).unwrap();
         let tup = t.intern(PNode::Tuple(l)).unwrap();
-        assert_eq!(slots(t.view(), tup, &Toy, Alloc::global()), Ok(2));
+        assert_eq!(slots(t.view(), tup, &Toy, blaze_own::testing::heap().alloc()), Ok(2));
         assert_eq!(slot_nodes(&t, tup), [ra, rb]);
         let (a, b) = (Region::Param(0), Region::Param(1));
         let col = lay(&t, tup, &[a, b]).unwrap();
@@ -692,7 +692,7 @@ mod tests {
         let o = t.intern(PNode::Opaque(OPAQUE, List::EMPTY)).unwrap();
         let r = reference(&mut t, o);
         let want = RegionError::NotKnown(NotKnown { node: o, what: Unknown::OpaqueCaptures(OPAQUE) });
-        assert_eq!(slots(t.view(), r, &Toy, Alloc::global()), Err(want));
+        assert_eq!(slots(t.view(), r, &Toy, blaze_own::testing::heap().alloc()), Err(want));
         assert_eq!(lay(&t, r, &[Region::Static]).unwrap_err(), want);
     }
 
@@ -726,7 +726,7 @@ mod tests {
         assert_eq!(col.child(2), Some(&[Region::Param(1)][..]));
         assert_eq!(col.child(3), Some(&[Region::Param(1)][..]));
 
-        let mut lp = LifetimeParams::new_in(n.count().unwrap(), Alloc::global());
+        let mut lp = LifetimeParams::new_in(n.count().unwrap(), blaze_own::testing::heap().alloc());
         lp.set_late(1).unwrap();
         assert_eq!(lp.add_outlives(a, b), Ok(()));
         assert_eq!(lp.add_outlives(Region::Param(4), x), Err(RegionError::LifetimePast { index: 4, count: 4 }));

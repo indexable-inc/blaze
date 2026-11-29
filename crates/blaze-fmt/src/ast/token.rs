@@ -1,7 +1,7 @@
 // Follows `compiler/rustc_ast/src/token.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use std::borrow::Cow;
-use std::fmt;
+use core::fmt;
 
 use crate::ast::{self, ErrorGuaranteed};
 use crate::span::edition::Edition;

@@ -179,18 +179,13 @@ pub fn resolve_avatar_source<'a>(author_email: &str, alloc: Alloc<'a>) -> Avatar
 /// Deterministic 64-bit FNV-1a hex key (16 lowercase ASCII hex chars) over the normalized
 /// author email. Independent of machine hash seeds so the disk cache is stable across restarts.
 pub fn avatar_cache_key_hex(email: &str) -> [u8; 16] {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in email.trim().trim_matches(|c| c == '<' || c == '>').bytes() {
-        h ^= u64::from(b.to_ascii_lowercase());
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 16];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let shift = (15 - i) * 4;
-        *slot = HEX[((h >> shift) & 0xf) as usize];
-    }
-    out
+    let h = email
+        .trim()
+        .trim_matches(|c| c == '<' || c == '>')
+        .bytes()
+        .fold(blaze_hash::Fnv1a64::new(), |h, b| h.byte(b.to_ascii_lowercase()))
+        .get();
+    blaze_hex::encode_u64(h)
 }
 
 /// Format [`avatar_cache_key_hex`] as an explicit-allocator [`AString`].
@@ -237,11 +232,7 @@ pub fn author_badge_rgb(email_or_name: &str) -> [u8; 3] {
         [0xec, 0x77, 0xab], // rose
         [0x98, 0xc3, 0x79], // sage
     ];
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in email_or_name.trim().bytes() {
-        h ^= u64::from(b.to_ascii_lowercase());
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let h = email_or_name.trim().bytes().fold(blaze_hash::Fnv1a64::new(), |h, b| h.byte(b.to_ascii_lowercase())).get();
     PALETTE[(h as usize) % PALETTE.len()]
 }
 
@@ -614,7 +605,7 @@ mod tests {
 
     #[test]
     fn parses_github_remotes() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let ssh = parse_github_remote("git@github.com:indexable-inc/blaze.git", alloc).unwrap();
         assert_eq!(ssh.owner.as_str(), "indexable-inc");
         assert_eq!(ssh.repo.as_str(), "blaze");
@@ -628,7 +619,7 @@ mod tests {
 
     #[test]
     fn resolves_github_noreply_avatars() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         match resolve_avatar_source("7644264+andrewgazelka@users.noreply.github.com", alloc) {
             AvatarSource::GitHubUserId { id, login } => {
                 assert_eq!(id, 7_644_264);
@@ -648,7 +639,7 @@ mod tests {
 
     #[test]
     fn parses_batched_dir_log_first_commit_per_child() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let raw = "\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fAndrew\x1fa@b.c\x1f1700000002\x1fnewer touch\x1f\nsrc/main.rs\nCargo.toml\n\x1ebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x1fbbbbbbb\x1fBob\x1fb@b.c\x1f1700000001\x1folder touch\x1f\nsrc/lib.rs\nREADME.md\n";
         let got = parse_dir_commits_in(raw, "", 64, alloc);
         assert_eq!(got.len(), 3);
@@ -662,7 +653,7 @@ mod tests {
 
     #[test]
     fn parses_git_blame_porcelain_with_repeated_commits() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let raw = "\
 1111111111111111111111111111111111111111 1 1 2
 author Andrew Gazelka
@@ -689,7 +680,7 @@ filename src/main.rs
 
     #[test]
     fn avatar_index_round_trips() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut rows = Vec::new_in(alloc);
         rows.push(AvatarIndexRow {
             email_key: avatar_cache_key_in("Andrew@Indexable.com", alloc),
@@ -730,7 +721,7 @@ filename src/main.rs
 
     #[test]
     fn parses_git_log_commits_with_shortstat_and_limit() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let raw = "\
 \x1ea1b2c3d\x1f1700000100\x1ffeat commit two
  1 file changed, 2 insertions(+), 1 deletion(-)
@@ -780,7 +771,7 @@ filename src/main.rs
 
     #[test]
     fn parses_git_diff_numstat_text_and_skips_binary() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let raw = "12\t3\tsrc/prompt.rs\n-\t-\tassets/logo.png\n0\t5\told.md\r\n\n";
         let got = parse_git_diff_numstat_in(raw, alloc);
         assert_eq!(got.len(), 2);

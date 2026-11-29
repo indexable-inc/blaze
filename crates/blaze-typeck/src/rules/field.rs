@@ -18,7 +18,11 @@
 //! step, its `Output` the type. None at all is E0608. In a mutable place, the base's overloaded
 //! derefs become `DerefMut` and an overloaded index itself `IndexMut` after the walk
 //! (rules/mut_places.rs, rustc's `convert_place_derefs_to_mutable`; `Checked::index_mut`).
-//! Omitted: privacy.
+//!
+//! Privacy: autoderef passes a field the body may not name ([`World::member_visible`]) to find
+//! a visible one of the name at a later step; when none is found the first private match is
+//! taken with NO finding (OPEN: rustc's E0616 there). `offset_of!` refuses a private field as
+//! E0616.
 
 use crate::diag::{About, At, DiagCode};
 use crate::error::{CheckError, Malformed, ParamSite, Stop};
@@ -90,8 +94,8 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                                 // Skip inaccessible fields of wrapper structs (e.g.
                                 // `ManuallyDrop<ScopeGuard<T, F>>::value` is private in `core`, so
                                 // autoderef must continue to `ScopeGuard::value: T`). Remember the
-                                // first private match as a fallback if no later deref step has a
-                                // visible field of that name.
+                                // first private match: if no later deref step has a visible
+                                // field of that name, it is E0616 there.
                                 if !self.reads.member_visible(k, want)? {
                                     if first_private.is_none() {
                                         first_private = Some((i, k, args, at));
@@ -131,6 +135,11 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
             && let Some(v) = adt.variants.first()
             && let Some(field) = adt.fields.get(v.fields.range()).and_then(|fs| fs.get(at)).copied()
         {
+            // E0616 (rustc's `ban_private_field_access`: "field `{}` of {} `{}` is private"):
+            // autoderef found the field only where the body may not name it (the Reference,
+            // "Visibility and privacy"). The field's type is still given, so one private
+            // access reports once and nothing after it cascades.
+            self.diag(DiagCode::PrivateField, At::Expr(e), About::found_named(steps[i].ty, field.name));
             let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e)).map_err(|err| match err {
                 Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site: ParamSite::Lower { at: Some(at) } })) => {
                     let site = ParamSite::Field { owner: self.body.owner, expr: e, adt: k, field: field.name, at };
@@ -164,8 +173,12 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
     /// "allows `enum` variants to be traversed as if they were fields"): `usize`. Each step is
     /// looked up on the type the step before reached, with no autoderef (a reference's
     /// pointee is not inside it); a step that type lacks is E0609 naming the type and the
-    /// step, as is a path that ends on a variant. Omitted: privacy (the world gives no field's
-    /// visibility yet). The value is the layout's, not this crate's.
+    /// step, as is a path that ends on a variant. A struct's or union's field the body may not
+    /// name ([`World::member_visible`], the Reference, "Visibility and privacy": a private
+    /// field is visible in its module and those under it) is E0616 naming the type and the
+    /// step (rustc's `check_expr_offset_of`: "field `{}` of {} `{}` is private"). An enum
+    /// variant's fields are as public as the enum, so none is asked. The value is the
+    /// layout's, not this crate's.
     pub(crate) fn expr_offset_of(&mut self, e: ExprId, ty: crate::PTy, fields: crate::List) -> Result<Flow, Stop> {
         let at = At::Expr(e);
         let usize_ = self.common.usize_;
@@ -204,6 +217,12 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             None => &[],
                         };
                         match self.find_adt_field(k, var_idx as u32, fs, want).map(|i| i as usize) {
+                            Some(_) if adt.kind != AdtKind::Enum && !self.reads.member_visible(k, want)? => {
+                                // E0616: a field the body may not name. Not autoderef's
+                                // case: no later step can have it instead.
+                                self.diag(DiagCode::PrivateField, at, About::found_named(here, want));
+                                return Ok(Flow::Done(usize_));
+                            }
                             Some(i) => {
                                 variant = None;
                                 Some(self.lower(adt.types, fs[i].ty, Lower::Args(args), Cause::Expr(e))?)

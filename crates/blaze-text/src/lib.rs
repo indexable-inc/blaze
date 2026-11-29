@@ -14,10 +14,10 @@
 //! |---|---|
 //! | [`Put`] | a sink of UTF-8: [`String<A>`](blaze_own::String), blaze-own's [`FixedString<N>`](blaze_own::FixedString) (fixed, refuses when full, never truncates), [`Count`] (only measures, for count-then-fill) |
 //! | [`Writes`] | the chainable writers, on every `Put`: integers, hex, binary, floats, durations, byte counts, escapes, columns |
-//! | [`Show`] | a type's human form, in place of `Display` for blaze's own types; [`Fixed`], [`Hex`], [`Nanos`], [`Bytes`], [`Quoted`] make a writer's form a value, for columns |
+//! | [`Show`] | a type's human form, in place of `Display` for blaze's own types; [`Fixed`], [`Hex`], [`HexUpper`], [`Bin`], [`Oct`], [`Nanos`], [`Bytes`], [`Quoted`] make a writer's form a value, for columns |
 //! | [`Parse<'a>`] | a value and the rest of the text, the value free to borrow from it; combinators in [`parse`] |
 //! | [`adapt`] | the one module that names `core::fmt`: [`Shown`] makes a `Show` a `Display`; [`PutDisplay::put_display`] writes a foreign `Display` through `fmt`, named so its cost shows |
-//! | [`Writes::debug`], [`Dbg`], [`DebugForm`] | `{:?}` for any type, read by compile-time reflection, with no derive and no bound; a type supplies its own form by `DebugForm` |
+//! | [`Writes::debug`], [`Dbg`], [`DebugForm`] | `{:?}` for any type, read by compile-time reflection, with no derive and no bound; a type supplies its own form by `DebugForm`, written with [`DebugStruct`], [`DebugTuple`], [`DebugList`], [`DebugMap`]; [`Writes::debug_pretty`] is `{:#?}` |
 //! | [`show_with`] | a `Show` from a writing closure, for what was `format_args!` |
 //! | [`text_in`], [`text_exact_in`] | a string in an allocator from one chain; the exact form counts first and allocates once |
 //!
@@ -28,7 +28,21 @@
 //! | `format!("x = {x}")` | `text_in(alloc, \|out\| out.str("x = ").int(x))` |
 //! | `format_args!("x = {x}")` | `show_with(\|out\| _ = out.str("x = ").int(x))` |
 //! | `{x}` of a float | `.float(x)`: `{}`'s form (`1`, `0.1`, `1e300` in full) |
+//! | `{x}` of an integer bound by reference (`x: &u32`) | `.int(x)`: `&I` is an [`Integer`] too |
+//! | `f.pad(s)` in a `Display`; `{:>8.3}` of a converted type where code is not yet moved | `.str(s)` in its `Show`, and the bridge `Shown(x)`, which cuts to a precision and pads to a width as `Formatter::pad` does |
 //! | `{x:?}` | `.debug(&x)` (`.float_debug(x)` for a float alone: `1.0`, `1e16`) |
+//! | `{x:o}`, `{x:#o}`, `{x:08o}` | `.oct(x)`, `.str("0o").oct(x)`, `.oct_fixed(x, 8)` |
+//! | `{x:+}` | `.int_signed(x)`; a float's `.float_signed(x)` (`+0`, `-0`, `NaN` unsigned) |
+//! | `{x:e}`, `{x:E}` of a float | `.exp(x, false)`, `.exp(x, true)` (`1e0`, `1.5E-7`) |
+//! | `{x:^8}` | `.center(&x, 8)` (an odd space after) |
+//! | `{x:8x}`, `{x:8X}`, `{x:<8b}`, `{x:^8o}` | `.right(&Hex(x), 8)`, `.right(&HexUpper(x), 8)`, `.left(&Bin(x), 8)`, `.center(&Oct(x), 8)` |
+//! | `{p:p}` of a thin pointer or a reference | `.pointer(p)` |
+//! | `{x:#?}` | `.debug_pretty(&x)`: `core`'s multi-line form, byte for byte |
+//! | `f.debug_struct("P").field("a", &a).finish()` | `out.debug_struct("P", \|s\| s.field("a", &a))`; `.finish_non_exhaustive()` is `.non_exhaustive()` in the closure |
+//! | `f.debug_tuple("P").field(&a).finish()` | `out.debug_tuple("P", \|t\| t.field(&a))` |
+//! | `f.debug_list().entries(it).finish()`, `debug_set` | `out.debug_list(\|l\| l.entries(it))`, `out.debug_set(..)` |
+//! | `f.debug_map().entries(it).finish()` | `out.debug_map(\|m\| m.entries(it))` |
+//! | `{:?}` of a type borrowing (`struct S<'a> { name: &'a str }`) | `.debug(&s)`: reflection asks no `'static` |
 //! | `println!(..)` | bstd's `out.line_with(cx, \|o\| o.str(..))?` |
 //!
 //! # An error type: `impl Show`, and `Shown` at the border
@@ -152,6 +166,8 @@ mod big;
 // `debug_variants!` in textual scope for the modules below (the tests use it).
 #[macro_use]
 mod debug;
+// How far apart two names are, for "did you mean": rustc's and cargo's distance.
+pub mod edit;
 pub mod escape;
 pub mod float;
 pub mod human;
@@ -181,10 +197,10 @@ mod tests;
 
 pub use adapt::{PutDisplay, Shown};
 pub use plant::TextPlant;
-pub use debug::DebugForm;
+pub use debug::{DebugForm, DebugList, DebugMap, DebugStruct, DebugTuple};
 pub use float::Float;
 pub use int::Integer;
 pub use parse::{IntSyntax, Parse, ParseError, Unquoted, parse_all, parse_int, parse_quoted_in};
-pub use put::{Count, Put, text_exact_in, text_in};
-pub use show::{Bytes, Dbg, Fixed, Hex, Nanos, Quoted, Show, ShowWith, show_with};
+pub use put::{Count, Put, frame_text_in, text_exact_in, text_exact_in_arena, text_in, text_in_arena};
+pub use show::{Bin, Bytes, Dbg, Fixed, Hex, HexUpper, Nanos, Oct, Quoted, Show, ShowWith, show_with};
 pub use write::Writes;

@@ -1865,7 +1865,7 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
     let mut front = Front2::new(&names, &front_frame, &source_files, store_alloc).map_err(InspectError::Front)?;
     let prepared = Prepares::new_in(bump);
     let mut store = Store::new(front.index.lang("sized"), front.frame, store_alloc);
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(store_alloc));
 
     let name_table = NameTable::from_source(source, alloc);
     let line_index = LineIndex::new(source, alloc);

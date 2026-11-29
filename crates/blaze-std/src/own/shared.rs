@@ -15,8 +15,8 @@
 //! the handles released together, where `try_unwrap` could give it to none.
 
 use alloc::{rc::Rc, sync::Arc};
+use core::alloc::{AllocError, Allocator, Layout};
 use core::{
-    alloc::{AllocError, Allocator, Layout},
     borrow::Borrow,
     fmt,
     hash::{Hash, Hasher},

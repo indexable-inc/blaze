@@ -160,7 +160,7 @@ fn static_fields_ground_through_projections() {
     let arc_like = front.keys.item(arc_like).expect("ARC_LIKE's key");
     let bad = front.keys.item(bad).expect("BAD's key");
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
 
     // `Atom<u32>`'s one field is `<u32 as Prim>::Storage` = `Al8<u32>`: size 8, align 8. So
     // `Inner<[u8; 1]>` (repr C) is strong at 0, weak at 8, data at 16, size 24; `Holder`'s
@@ -291,7 +291,7 @@ pub const SUMMARY: Summary = Summary {
     let singleton = front.keys.item(lookup("SINGLETON")).expect("SINGLETON's key");
     let summary = front.keys.item(lookup("SUMMARY")).expect("SUMMARY's key");
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let rec = consts.value(&mut records, prepared, singleton).unwrap_or_else(|e| panic!("SINGLETON: {e}"));
     assert!(!rec.data.allocs.is_empty(), "SINGLETON evaluated to a record");
     let sum = consts.value(&mut records, prepared, summary).unwrap_or_else(|e| panic!("SUMMARY: {e}"));

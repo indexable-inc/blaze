@@ -84,8 +84,8 @@ pub enum AddWhy {
     Module(ModuleError),
 }
 
-impl std::fmt::Display for AddError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for AddError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match &self.why {
             AddWhy::Closure(e) => write!(f, "macro crate {} {}: its dependency closure: {e:?}", self.name, self.version),
             AddWhy::Module(e) => write!(f, "macro crate {} {}: {e}", self.name, self.version),
@@ -93,7 +93,7 @@ impl std::fmt::Display for AddError {
     }
 }
 
-impl std::error::Error for AddError {}
+impl core::error::Error for AddError {}
 
 /// The key a macro crate's definitions name it by: its module identity's key, hashed into the
 /// expander's crate key, so the same crate at the same identity is one crate everywhere.
@@ -118,10 +118,13 @@ pub enum Finding {
     Call { base: ContentId, error: ExpandError },
     /// The expansion ran but its record could not be read or kept.
     Record { base: ContentId, error: RecordError },
+    /// The comptime patch accepted the call's input and then did not finish: a bug in the
+    /// patch; the call failed and the real macro was not run (rule 3).
+    PatchBug(crate::comptime_patch::PatchBug),
 }
 
-impl std::fmt::Display for Finding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Finding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Finding::MissingModule { why, .. } => write!(f, "{why}"),
             Finding::Unloadable { krate, error } => write!(f, "the proc-macro module of {krate} does not load: {error}"),
@@ -130,6 +133,7 @@ impl std::fmt::Display for Finding {
             Finding::NoSuchMacro { krate, name, kind } => write!(f, "{krate} exports no {kind:?} macro `{name}`"),
             Finding::Call { base, error } => write!(f, "{error} (call {base:x})"),
             Finding::Record { base, error } => write!(f, "{error} (call {base:x})"),
+            Finding::PatchBug(bug) => write!(f, "{bug}"),
         }
     }
 }
@@ -200,20 +204,21 @@ pub struct ProcMacros<'r> {
     limits: Limits,
     crates: Vec<MacroCrate>,
     findings: Mutex<Vec<Finding>>,
-    /// Warm pool of native `rust-analyzer-proc-macro-srv` workers for zero-Wasm `.dylib`/`.so`
-    /// proc-macro modules (D175 fast path; spawned lazily only when a native module runs).
-    native_pool: Arc<crate::native_bridge::NativeServerPool>,
     /// Warm pool of confined Tier-2 standalone `native.bin` proc-macro workers speaking Blaze's
     /// binary bridge RPC over `CHILD_FD` (zero `rustc`, zero `rust-analyzer-proc-macro-srv`,
     /// zero `dlopen`; spawned lazily only when a `native.bin` module runs).
     native_bin_pool: crate::native_bin::NativeBinPool,
-    /// Whether the built-in comptime patch library (`crate::comptime_patch`: `serde_derive`,
-    /// `bytemuck_derive`, `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) is enabled.
-    /// Enabled by default; disable with `BLAZE_NO_COMPTIME_PATCH=1` or [`Self::set_comptime_patch`].
-    comptime_patch_enabled: bool,
-    patch_hits: AtomicU64,
-    patch_fallbacks: AtomicU64,
+    /// Monotonic staging sequence for private `Files::Listed` manifest materialization.
     stage_seq: AtomicU64,
+    /// Whether the built-in comptime patch library (`crate::comptime_patch`: `serde_derive`,
+    /// `bytemuck_derive`, `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) is consulted:
+    /// the caller's choice ([`ProcMacrosOpts::comptime_patch`]), never read from the environment.
+    comptime_patch: ComptimePatch,
+    /// Calls of patched macros by the route the patch's predicate chose
+    /// ([`crate::comptime_patch::ComptimePatchStats`]).
+    patch_hits: AtomicU64,
+    patch_declined: AtomicU64,
+    patch_bugs: AtomicU64,
     /// Each package a call was expanded in, with its crate name's results and its own
     /// verdicts on them: sorted by the package's address, which a slot keeps alive, so a
     /// package is found by identity with no hash of it a call.
@@ -245,42 +250,61 @@ pub struct KeptAll {
     pub bytes: usize,
 }
 
+/// Whether a hook consults the built-in comptime patch library ([`crate::comptime_patch`]) before
+/// a patched macro's real module: a choice every caller states ([`ProcMacrosOpts`], rule 83).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ComptimePatch {
+    /// A patched macro's call goes to the patch's predicate first ([`crate::comptime_patch::route`]).
+    On,
+    /// Every call is the real macro's: its module runs it, or the call is refused.
+    Off,
+}
+
+/// What a [`ProcMacros`] is made from: the runtime and record store every worker shares, the
+/// limits of one run, and whether the comptime patch is consulted.
+pub struct ProcMacrosOpts<'r> {
+    pub runtime: &'r Runtime,
+    pub store: &'r DirStore,
+    pub limits: Limits,
+    pub comptime_patch: ComptimePatch,
+}
+
 impl<'r> ProcMacros<'r> {
-    pub fn new(runtime: &'r Runtime, store: &'r DirStore, limits: Limits) -> ProcMacros<'r> {
-        let comptime_patch_enabled = std::env::var_os("BLAZE_NO_COMPTIME_PATCH").is_none();
+    pub fn new(opts: ProcMacrosOpts<'r>) -> ProcMacros<'r> {
+        let ProcMacrosOpts { runtime, store, limits, comptime_patch } = opts;
         ProcMacros {
             runtime,
             store,
             limits,
             crates: Vec::new(),
             findings: Mutex::new(Vec::new()),
-            native_pool: Arc::new(crate::native_bridge::NativeServerPool::new()),
             native_bin_pool: crate::native_bin::NativeBinPool::standard(),
-            comptime_patch_enabled,
-            patch_hits: AtomicU64::new(0),
-            patch_fallbacks: AtomicU64::new(0),
             stage_seq: AtomicU64::new(0),
+            comptime_patch,
+            patch_hits: AtomicU64::new(0),
+            patch_declined: AtomicU64::new(0),
+            patch_bugs: AtomicU64::new(0),
             slots: Mutex::new(Vec::new()),
             tables: Mutex::new(Vec::new()),
         }
     }
 
-    /// Enable or disable Blaze's default built-in comptime patch library (`serde_derive`,
-    /// `bytemuck_derive`, `thiserror-impl`, `derive_more`, `strum_macros`, `paste`).
-    pub fn set_comptime_patch(&mut self, enabled: bool) {
-        self.comptime_patch_enabled = enabled;
+    /// Whether this hook consults the built-in comptime patch library.
+    pub fn comptime_patch(&self) -> ComptimePatch {
+        self.comptime_patch
     }
 
-    /// Whether the built-in comptime patch library is enabled on this hook.
-    pub fn comptime_patch_enabled(&self) -> bool {
-        self.comptime_patch_enabled
+    /// Whether the patch is on and holds a patch for `kind` `name` of `macro_crate`.
+    fn patched(&self, macro_crate: &MacroCrate, kind: ProcKind, name: &str) -> bool {
+        self.comptime_patch == ComptimePatch::On && crate::comptime_patch::has_patch(&macro_crate.label, kind, name)
     }
 
-    /// Telemetry counters for comptime-patch hits and lossless fallbacks.
+    /// Calls of patched macros by the route the patch's predicate chose.
     pub fn comptime_patch_stats(&self) -> crate::comptime_patch::ComptimePatchStats {
         crate::comptime_patch::ComptimePatchStats {
             hits: self.patch_hits.load(Ordering::Relaxed),
-            fallbacks: self.patch_fallbacks.load(Ordering::Relaxed),
+            declined: self.patch_declined.load(Ordering::Relaxed),
+            bugs: self.patch_bugs.load(Ordering::Relaxed),
         }
     }
 
@@ -423,7 +447,7 @@ impl<'r> ProcMacros<'r> {
 
     /// The findings so far, taken, with the compiled records the runtime refused.
     pub fn take_findings(&self) -> Vec<Finding> {
-        let mut findings = std::mem::take(&mut *self.findings.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut findings = core::mem::take(&mut *self.findings.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         findings.extend(self.runtime.take_findings().into_iter().map(Finding::Compiled));
         findings
     }
@@ -433,12 +457,12 @@ impl<'r> ProcMacros<'r> {
     /// load is reported once, as its first call would. Gives how many modules were compiled
     /// (the rest came from their compiled records).
     pub fn load_all(&self, workers: usize) -> Result<u64, RuntimeError> {
-        // Skip native `.dylib` and Tier-2 `native.bin` modules — they do not run in Wasmtime.
+        // Skip Tier-2 `native.bin` modules — they do not run in Wasmtime.
         let modules: Vec<&ModuleRecord> = self
             .crates
             .iter()
             .filter_map(|it| it.module.as_ref().ok())
-            .filter(|m| m.native_dylib.is_none() && m.native_bin.is_none())
+            .filter(|m| m.native_bin.is_none())
             .collect();
         if modules.is_empty() {
             return Ok(0);
@@ -447,7 +471,7 @@ impl<'r> ProcMacros<'r> {
         let with = self
             .crates
             .iter()
-            .filter(|it| it.module.as_ref().is_ok_and(|m| m.native_dylib.is_none() && m.native_bin.is_none()));
+            .filter(|it| it.module.as_ref().is_ok_and(|m| m.native_bin.is_none()));
         for (macro_crate, loaded) in with.zip(self.runtime.load_all(&modules, workers)?) {
             if let Err(error) = loaded
                 && !macro_crate.reported.swap(true, Ordering::Relaxed)
@@ -473,6 +497,30 @@ impl<'r> ProcMacros<'r> {
         self.findings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(finding);
     }
 
+    /// A call of a patched macro, routed once by the patch's predicate and counted by route:
+    /// `Some`, the patch's expansion; `None`, declined (the real macro's call, which the
+    /// caller runs); `Err`, the patch accepted and failed: a bug, reported, the call failed,
+    /// the real macro never run after it.
+    fn patch_route<'a>(&self, macro_crate: &MacroCrate, kind: ProcKind, name: &str, call: &ProcCall<'_>, edition: Edition, alloc: Alloc<'a>) -> Result<Option<Produced<'a>>, RunRefused> {
+        match crate::comptime_patch::route(&macro_crate.label, kind, name, call, edition, alloc) {
+            Ok(crate::comptime_patch::Route::Patch(produced)) => {
+                self.patch_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(produced))
+            }
+            Ok(crate::comptime_patch::Route::Real(_)) => {
+                self.patch_declined.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+            Err(bug) => {
+                self.patch_bugs.fetch_add(1, Ordering::Relaxed);
+                let error = CallError::Failed(bug.to_string());
+                let refused = RunRefused { host: error.host_error(), call: Some(error) };
+                self.report(Finding::PatchBug(bug));
+                Err(refused)
+            }
+        }
+    }
+
     /// Why `def`'s crate cannot run it, when that is why a call of it was refused: the same
     /// finding [`ProcMacros::run`] files for it (the crate unregistered, its module missing under
     /// the key asked or unreadable, no such export, a module that does not load), so the caller
@@ -486,7 +534,7 @@ impl<'r> ProcMacros<'r> {
         let module = match macro_crate.resolve_module() {
             Ok(module) => module,
             Err(error) => {
-                if self.comptime_patch_enabled && crate::comptime_patch::has_patch(&macro_crate.label, kind, name) {
+                if self.patched(macro_crate, kind, name) {
                     return None;
                 }
                 let (name, version) = macro_crate.label.split_once(' ').unwrap_or((&macro_crate.label, ""));
@@ -494,12 +542,12 @@ impl<'r> ProcMacros<'r> {
             }
         };
         if module.find(kind, name).is_none() {
-            if self.comptime_patch_enabled && crate::comptime_patch::has_patch(&macro_crate.label, kind, name) {
+            if self.patched(macro_crate, kind, name) {
                 return None;
             }
             return Some(Finding::NoSuchMacro { krate: macro_crate.label.clone(), name: name.to_owned(), kind });
         }
-        if module.native_dylib.is_some() || module.native_bin.is_some() {
+        if module.native_bin.is_some() {
             return None;
         }
         match macro_crate.loaded(self.runtime, module) {
@@ -529,18 +577,13 @@ impl<'r> ProcMacros<'r> {
         let module = match macro_crate.resolve_module() {
             Ok(module) => module,
             Err(error) => {
-                // Default built-in comptime patch fast path: expand patched crates (`serde_derive`,
-                // `bytemuck_derive`, `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) in-process
-                // even when no `.dylib`/`.wasm` proc-macro module has been compiled!
-                if self.comptime_patch_enabled && crate::comptime_patch::has_patch(&macro_crate.label, kind, name) {
-                    match crate::comptime_patch::try_expand(&macro_crate.label, kind, name, call, edition, alloc) {
-                        crate::comptime_patch::PatchResult::Expanded(produced) => {
-                            self.patch_hits.fetch_add(1, Ordering::Relaxed);
-                            return Ok(produced);
-                        }
-                        crate::comptime_patch::PatchResult::Fallback => {
-                            self.patch_fallbacks.fetch_add(1, Ordering::Relaxed);
-                        }
+                // The comptime patch: patched crates (`serde_derive`, `bytemuck_derive`,
+                // `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) expand in-process
+                // even when no wasm module has been compiled.
+                if self.patched(macro_crate, kind, name) {
+                    // Declined: the real macro's call, and it has no module (below).
+                    if let Some(produced) = self.patch_route(macro_crate, kind, name, call, edition, alloc)? {
+                        return Ok(produced);
                     }
                 }
                 if !macro_crate.reported.swap(true, Ordering::Relaxed) {
@@ -554,19 +597,14 @@ impl<'r> ProcMacros<'r> {
             self.report(Finding::NoSuchMacro { krate: macro_crate.label.clone(), name: name.to_owned(), kind });
             return Err(refused);
         };
-        // Default built-in comptime patch fast path: expand in-process in microseconds without
-        // touching the disk proc-macro answer store (never polluting the real proc-macro's
-        // `base_key`), falling back losslessly to the cached/native/Wasm proc macro on exotic
-        // attributes or hygiene-sensitive macro_rules! inputs.
-        if self.comptime_patch_enabled && crate::comptime_patch::has_patch(&macro_crate.label, kind, &export.name) {
-            match crate::comptime_patch::try_expand(&macro_crate.label, kind, &export.name, call, edition, alloc) {
-                crate::comptime_patch::PatchResult::Expanded(produced) => {
-                    self.patch_hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(produced);
-                }
-                crate::comptime_patch::PatchResult::Fallback => {
-                    self.patch_fallbacks.fetch_add(1, Ordering::Relaxed);
-                }
+        // Default built-in comptime patch: the patch's predicate decides the call's one route
+        // before anything runs. Accepted: expanded in-process in microseconds without touching
+        // the disk proc-macro answer store (never the real proc macro's `base_key`). Declined:
+        // the real macro (its record, or its wasm module) runs it. Accepted and then failed:
+        // the call fails as a patch bug; the real macro is not run after it (rule 3).
+        if self.patched(macro_crate, kind, &export.name) {
+            if let Some(produced) = self.patch_route(macro_crate, kind, &export.name, call, edition, alloc)? {
+                return Ok(produced);
             }
         }
         let parts = self.runtime.parts();
@@ -607,7 +645,7 @@ impl<'r> ProcMacros<'r> {
                         (Some(member_joined.as_path()), Some(base))
                     }
                 }
-                crate::sandbox::Files::Listed(listed) => {
+                crate::sandbox::Files::Listed(listed) | crate::sandbox::Files::Repo { files: listed, .. } => {
                     if let Some((sub, commit)) = listed.iter().find_map(|(p, b)| match b {
                         crate::sandbox::ListedBytes::Submodule(c) => Some((p.as_str(), *c)),
                         _ => None,
@@ -638,7 +676,21 @@ impl<'r> ProcMacros<'r> {
                     let base_dir = native_manifest_stage_root(&module.compiled);
                     let seq = self.stage_seq.fetch_add(1, Ordering::Relaxed);
                     listed_dir = materialize_listed_in(&base_dir, &package.files, seq, alloc);
-                    (listed_dir.as_deref().map(Path::new), None)
+                    if let crate::sandbox::Files::Repo { root, .. } = &package.files {
+                        let seen = root.seen().to_string();
+                        let rel = seen.strip_prefix("/repo").unwrap_or("").trim_start_matches('/');
+                        let repo_base = listed_dir.as_deref().map(Path::new);
+                        if rel.is_empty() {
+                            (repo_base, repo_base)
+                        } else if let Some(b) = repo_base {
+                            member_joined = b.join(rel);
+                            (Some(member_joined.as_path()), Some(b))
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (listed_dir.as_deref().map(Path::new), None)
+                    }
                 }
             };
             let canon_str = |p: &Path| -> Option<blaze_own::AString<'_>> {
@@ -707,121 +759,7 @@ impl<'r> ProcMacros<'r> {
                 }
             }
         }
-        // Native zero-Wasm fast path (D175): expand directly via `NativeServerPool` on host `.dylib`/`.so`.
-        if let Some(ref dylib) = module.native_dylib {
-            let listed_dir: Option<blaze_own::AString<'_>>;
-            let member_joined;
-            let raw_dir: Option<&Path> = match &package.files {
-                crate::sandbox::Files::Folder(dir) => Some(dir.as_path()),
-                crate::sandbox::Files::Member { workspace, root } => {
-                    let seen = root.seen().to_string();
-                    let rel = seen.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
-                    let base = if workspace.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        workspace.as_path()
-                    };
-                    if rel.is_empty() {
-                        Some(base)
-                    } else {
-                        member_joined = base.join(rel);
-                        Some(member_joined.as_path())
-                    }
-                }
-                crate::sandbox::Files::Listed(listed) => {
-                    if let Some((sub, commit)) = listed.iter().find_map(|(p, b)| match b {
-                        crate::sandbox::ListedBytes::Submodule(c) => Some((p.as_str(), *c)),
-                        _ => None,
-                    }) {
-                        let mut hex = blaze_own::AString::new_in(alloc);
-                        for byte in commit {
-                            let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-                        }
-                        let why = format!(
-                            "package contains unpopulated git submodule `{sub}` at commit {hex}; native proc-macro materialization refuses unpopulated submodules"
-                        );
-                        let expand_err = ExpandError {
-                            krate: macro_crate.label.as_str().to_owned(),
-                            name: export.name.as_str().to_owned(),
-                            error: CallError::Failed(why.as_str().to_owned()),
-                        };
-                        let refused = RunRefused { host: expand_err.error.host_error(), call: Some(CallError::Failed(why)) };
-                        self.report(Finding::Call { base, error: expand_err });
-                        return Err(refused);
-                    }
-                    // Materialize all safe relative files from the fetched crate once by content
-                    // digest under the private store directory so proc macros (`proc-macro-crate`,
-                    // `i18n-embed-fl`, `jsonrpsee`, `rust-embed`, etc.) can read any package file
-                    // under `$CARGO_MANIFEST_DIR` without exposing sources in shared `/tmp`.
-                    let base = native_manifest_stage_root(&module.compiled);
-                    let seq = self.stage_seq.fetch_add(1, Ordering::Relaxed);
-                    listed_dir = materialize_listed_in(&base, &package.files, seq, alloc);
-                    listed_dir.as_deref().map(Path::new)
-                }
-            };
-            let real_dir: Option<String> = raw_dir.map(|dir| {
-                let canon = fs::canonicalize(dir);
-                let resolved = canon.as_deref().unwrap_or(dir);
-                resolved.to_string_lossy().into_owned()
-            });
-            let manifest_path = real_dir
-                .as_deref()
-                .map(|dir| Path::new(dir).join("Cargo.toml").to_string_lossy().into_owned());
-            let mut orig_manifest_dir = None;
-            let mut env_refs: Vec<(&str, &str)> = Vec::new();
-            let mut had_dir = false;
-            let mut had_path = false;
-            for (k, v) in package.env.vars() {
-                if let Some(dir) = real_dir.as_deref() {
-                    if k == "CARGO_MANIFEST_DIR" {
-                        orig_manifest_dir = Some(v);
-                        env_refs.push((k, dir));
-                        had_dir = true;
-                        continue;
-                    }
-                    if k == "CARGO_MANIFEST_PATH"
-                        && let Some(mp) = manifest_path.as_deref()
-                    {
-                        env_refs.push((k, mp));
-                        had_path = true;
-                        continue;
-                    }
-                }
-                env_refs.push((k, v));
-            }
-            if let Some(dir) = real_dir.as_deref() {
-                if !had_dir {
-                    env_refs.push(("CARGO_MANIFEST_DIR", dir));
-                }
-                if !had_path
-                    && let Some(mp) = manifest_path.as_deref()
-                {
-                    env_refs.push(("CARGO_MANIFEST_PATH", mp));
-                }
-            }
-            let path_remap = real_dir.as_deref().zip(orig_manifest_dir);
-            match self.native_pool.expand_macro(dylib, &export.name, call, edition, &env_refs, real_dir.as_deref(), path_remap, alloc) {
-                Ok(produced) => {
-                    let mut mark = parts.start();
-                    let kept = slot.results.insert(self.store, base, &produced);
-                    mark.lap(Part::Keep);
-                    if let Err(error) = kept {
-                        self.report(Finding::Record { base, error });
-                    }
-                    return Ok(produced);
-                }
-                Err(err) => {
-                    let expand_err = ExpandError {
-                        krate: macro_crate.label.clone(),
-                        name: export.name.clone(),
-                        error: CallError::Failed(err.to_string()),
-                    };
-                    let refused = RunRefused { host: expand_err.error.host_error(), call: Some(expand_err.error.clone()) };
-                    self.report(Finding::Call { base, error: expand_err });
-                    return Err(refused);
-                }
-            }
-        }
+        // Wasm route: its wasm in Wasmtime, in the package's sandbox.
         let loaded = macro_crate.loaded(self.runtime, module);
         mark.lap(Part::Load);
         let loaded = match loaded {
@@ -996,7 +934,7 @@ fn safe_rel_path(name: &str) -> bool {
 fn materialize_listed_in<'a>(base: &Path, files: &crate::sandbox::Files, seq: u64, alloc: Alloc<'a>) -> Option<blaze_own::AString<'a>> {
     use core::fmt::Write as _;
 
-    let crate::sandbox::Files::Listed(files) = files else {
+    let (crate::sandbox::Files::Listed(files) | crate::sandbox::Files::Repo { files, .. }) = files else {
         return None;
     };
     let mut entries: blaze_own::Vec<(&str, &[u8]), Alloc<'a>> = blaze_own::Vec::new_in(alloc);
@@ -1186,7 +1124,10 @@ mod listed_dir_tests {
 
         let _ = fs::remove_dir_all(root);
     }
+}
 
+#[cfg(test)]
+mod exports_tests {
     #[test]
     fn exports_distinguishes_loaded_empty_from_missing_or_unregistered() {
         use blaze_expand::ProcKind;
@@ -1200,7 +1141,7 @@ mod listed_dir_tests {
         let runtime = Runtime::new(heap).expect("runtime");
         let tmp = std::env::temp_dir();
         let store = DirStore::new(tmp.as_path());
-        let mut procs = super::ProcMacros::new(&runtime, &store, Limits::STANDARD);
+        let mut procs = super::ProcMacros::new(super::ProcMacrosOpts { runtime: &runtime, store: &store, limits: Limits::STANDARD, comptime_patch: super::ComptimePatch::Off });
 
         let key_with = CrateItemKey(ContentId([1; 32]));
         let key_empty = CrateItemKey(ContentId([2; 32]));
@@ -1216,7 +1157,6 @@ mod listed_dir_tests {
             decls: String::from("_DECLS"),
             dir: std::path::PathBuf::new(),
             compiled: std::path::PathBuf::new(),
-            native_dylib: None,
             native_bin: None,
         };
         let exported = vec![Exported { index: 0, kind: ProcKind::Derive, name: "Template".into(), helpers: vec!["template".into()] }];
@@ -1229,12 +1169,12 @@ mod listed_dir_tests {
             Err(ModuleError::Missing { name: "missing_macros".into(), version: "0.1.0".into(), key: "missing".into() }),
         );
 
-        assert_eq!(procs.exports(key_with).ok().flatten(), Some(exported.as_slice()));
-        assert_eq!(procs.exports(key_empty).ok().flatten(), Some(&[][..]));
+        assert!(matches!(procs.exports(key_with), Ok(Some(macros)) if macros == exported.as_slice()));
+        assert!(matches!(procs.exports(key_empty), Ok(Some(macros)) if macros.is_empty()));
         assert!(
             matches!(procs.exports(key_missing), Err(ModuleError::Missing { .. })),
             "missing registered module must return Err(ModuleError::Missing), not Ok(None)"
         );
-        assert_eq!(procs.exports(key_unknown).ok(), Some(None));
+        assert!(matches!(procs.exports(key_unknown), Ok(None)));
     }
 }

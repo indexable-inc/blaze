@@ -1,0 +1,208 @@
+//! The two languages it replaces, case by case: blaze-roots' declared-file globs and git's
+//! ignore patterns (git's `t3070-wildmatch.sh` rows that are about one path), every refusal,
+//! and the matcher against a naive recursive reference as a property.
+
+use std::{string::String as StdString, vec::Vec as StdVec};
+
+use blaze_sim::{Config, check};
+
+use super::*;
+
+fn pat(text: &str) -> PathPattern<'_> {
+    PathPattern::new(text).unwrap()
+}
+
+/// blaze-roots' cases, moved with its matcher.
+#[test]
+fn declared_file_globs() {
+    let cases: [(&str, &str, bool); 22] = [
+        ("src/lib.rs", "src/lib.rs", true),
+        ("src/lib.rs", "src/main.rs", false),
+        ("src/*.rs", "src/lib.rs", true),
+        ("src/*.rs", "src/a/lib.rs", false),
+        ("*.rs", "lib.rs", true),
+        ("*.rs", "src/lib.rs", false),
+        ("src/**", "src", false),
+        ("src/**", "src/lib.rs", true),
+        ("src/**", "src/a/b/c.rs", true),
+        ("src/**/*.rs", "src/lib.rs", true),
+        ("src/**/*.rs", "src/a/b/c.rs", true),
+        ("src/**/*.rs", "src/a/b/c.txt", false),
+        ("**/*.rs", "lib.rs", true),
+        ("**/*.rs", "a/b/lib.rs", true),
+        ("**", "a", true),
+        ("**", "a/b", true),
+        ("a/**/b", "a/b", true),
+        ("a/**/b", "a/x/y/b", true),
+        ("a/**/b", "a/x/y/c", false),
+        ("a/**/**/b", "a/b", true),
+        ("l?b.rs", "lib.rs", true),
+        ("l?b.rs", "liib.rs", false),
+    ];
+    for (pattern, path, want) in cases {
+        assert_eq!(pat(pattern).matches(path), want, "{pattern} on {path}");
+    }
+}
+
+#[test]
+fn reaches_only_directories_a_file_beneath_could_match() {
+    let cases: [(&str, &str, bool); 9] = [
+        ("src/**", "src", true),
+        ("src/**", "tests", false),
+        ("src/*.rs", "src", true),
+        ("src/*.rs", "src/a", false),
+        ("src/lib.rs", "src/lib.rs", false),
+        ("*/lib.rs", "anything", true),
+        ("**/x", "a/b/c", true),
+        ("a/b", "a", true),
+        ("a/b", "b", false),
+    ];
+    for (pattern, dir, want) in cases {
+        assert_eq!(pat(pattern).reaches(dir), want, "{pattern} reaching {dir}");
+    }
+}
+
+/// git's wildmatch rows (t3070) that use only path-segment semantics.
+#[test]
+fn gitignore_patterns() {
+    let cases: [(&str, &str, bool); 34] = [
+        ("foo", "foo", true),
+        ("bar", "foo", false),
+        ("???", "foo", true),
+        ("??", "foo", false),
+        ("*", "foo", true),
+        ("f*", "foo", true),
+        ("*f", "foo", false),
+        ("*foo*", "foo", true),
+        ("*ob*a*r*", "foobar", true),
+        ("*ab", "aaaaaaabababab", true),
+        ("foo\\*", "foo*", true),
+        ("foo\\*bar", "foobar", false),
+        ("f\\\\oo", "f\\oo", true),
+        ("*[al]?", "ball", true),
+        ("[ten]", "ten", false),
+        ("**[!te]", "ten", true),
+        ("**[!ten]", "ten", false),
+        ("t[a-g]n", "ten", true),
+        ("t[!a-g]n", "ten", false),
+        ("t[!a-g]n", "ton", true),
+        ("t[^a-g]n", "ton", true),
+        ("a[]]b", "a]b", true),
+        ("a[]-]b", "a-b", true),
+        ("a[]-]b", "a]b", true),
+        ("a[]-]b", "aab", false),
+        ("a[]a-]b", "aab", true),
+        ("]", "]", true),
+        ("foo*bar", "foo/baz/bar", false),
+        ("foo?bar", "foo/bar", false),
+        ("foo**bar", "foo/baz/bar", false),
+        ("foo/**/bar", "foo/baz/bar", true),
+        ("foo/**/bar", "foo/b/a/z/bar", true),
+        ("**/foo", "XXX/foo", true),
+        ("*/foo", "bar/baz/foo", false),
+    ];
+    for (pattern, path, want) in cases {
+        assert_eq!(pat(pattern).matches(path), want, "{pattern} on {path}");
+    }
+}
+
+#[test]
+fn posix_classes_and_characters() {
+    let cases: [(&str, &str, bool); 12] = [
+        ("[[:alpha:]][[:digit:]][[:upper:]]", "a1B", true),
+        ("[[:digit:][:upper:][:space:]]", "A", true),
+        ("[[:digit:][:upper:][:space:]]", "a", false),
+        ("[[:digit:][:upper:][:space:]]", " ", true),
+        ("[[:xdigit:]]", "f", true),
+        ("[[:xdigit:]]", "g", false),
+        ("[[:punct:]]", ",", true),
+        ("[a-c[:digit:]x-z]", "5", true),
+        ("[a-c[:digit:]x-z]", "y", true),
+        ("[a-c[:digit:]x-z]", "q", false),
+        ("?.txt", "é.txt", true),
+        ("[à-ÿ]", "é", true),
+    ];
+    for (pattern, path, want) in cases {
+        assert_eq!(pat(pattern).matches(path), want, "{pattern} on {path}");
+    }
+}
+
+#[test]
+fn refusals_name_their_offset() {
+    assert_eq!(PathPattern::new(""), Err(PathPatternError::Empty));
+    assert_eq!(PathPattern::new("a[bc"), Err(PathPatternError::UnclosedClass { at: 1 }));
+    assert_eq!(PathPattern::new("[!]"), Err(PathPatternError::UnclosedClass { at: 0 }));
+    assert_eq!(PathPattern::new("[[:alpha:]"), Err(PathPatternError::UnclosedClass { at: 0 }));
+    assert_eq!(PathPattern::new("x[[:word:]]"), Err(PathPatternError::UnknownClass { at: 2 }));
+    assert_eq!(PathPattern::new("a\\"), Err(PathPatternError::TrailingEscape { at: 1 }));
+    assert_eq!(PathPattern::new("a\\/b"), Err(PathPatternError::SlashInToken { at: 2 }));
+    assert_eq!(PathPattern::new("[a/b]"), Err(PathPatternError::SlashInToken { at: 2 }));
+    assert!(pat("src/lib.rs").is_literal());
+    assert!(!pat("src/*.rs").is_literal());
+    assert!(!pat("a\\b").is_literal());
+}
+
+/// A naive recursive matcher over the same language, the spec the iterative one is held to.
+mod reference {
+    pub fn matches(pattern: &str, path: &str) -> bool {
+        let pattern: Vec<&str> = pattern.split('/').collect();
+        let path: Vec<&str> = if path.is_empty() { Vec::new() } else { path.split('/').collect() };
+        segments(&pattern, &path)
+    }
+
+    use std::vec::Vec;
+
+    fn segments(pattern: &[&str], path: &[&str]) -> bool {
+        match pattern.split_first() {
+            None => path.is_empty(),
+            Some((&"**", [])) => !path.is_empty(),
+            Some((&"**", rest)) => (0..=path.len()).any(|skip| segments(rest, &path[skip..])),
+            Some((first, rest)) => match path.split_first() {
+                Some((name, tail)) => segment(first.as_bytes(), name.as_bytes()) && segments(rest, tail),
+                None => false,
+            },
+        }
+    }
+
+    /// ASCII only: `*`, `?`, literals (the property draws from that alphabet).
+    fn segment(pattern: &[u8], text: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some((b'*', rest)) => (0..=text.len()).any(|skip| segment(rest, &text[skip..])),
+            Some((b'?', rest)) => !text.is_empty() && segment(rest, &text[1..]),
+            Some((c, rest)) => text.first() == Some(c) && segment(rest, &text[1..]),
+        }
+    }
+}
+
+/// Patterns and paths drawn from a small alphabet (so they meet), matched both ways.
+#[test]
+fn property_matches_the_recursive_reference() {
+    check(Config::DEFAULT, |tape| {
+        let draw = |label: &'static str, wild: bool| -> StdString {
+            let count: usize = tape.int_in(1..=4, label);
+            let mut segments: StdVec<StdString> = StdVec::new();
+            for _ in 0..count {
+                let choice: u8 = tape.int_in(0..=if wild { 6 } else { 2 }, label);
+                let segment = match choice {
+                    0 => StdString::from("a"),
+                    1 => StdString::from("b"),
+                    2 => StdString::from("ab"),
+                    3 => StdString::from("*"),
+                    4 => StdString::from("**"),
+                    5 => StdString::from("a*"),
+                    _ => StdString::from("?b"),
+                };
+                segments.push(segment);
+            }
+            segments.join("/")
+        };
+        let pattern = draw("pattern", true);
+        let path = draw("path", false);
+        assert_eq!(
+            pat(&pattern).matches(&path),
+            reference::matches(&pattern, &path),
+            "{pattern} on {path}"
+        );
+    });
+}

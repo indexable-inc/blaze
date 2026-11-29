@@ -316,7 +316,7 @@ mod tests {
     const G: u128 = 0x67;
 
     fn a() -> Alloc<'static> {
-        Alloc::global()
+        blaze_own::testing::heap().alloc()
     }
 
     /// `fn g<T: 'static>(t: T)`'s bounds, read through `make` as `gather` reads them, with the

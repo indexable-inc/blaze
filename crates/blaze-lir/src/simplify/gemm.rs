@@ -29,7 +29,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled},
+    dce::{Item, NONE, each, filled, for_each_use},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -347,19 +347,6 @@ fn is_pure_op(op: Op) -> bool {
             | Op::PtrAdd
             | Op::SlotAddr
     )
-}
-
-fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
-    each(view, inst, |item| match item {
-        Item::Value(v) => f(v),
-        Item::Edge(edge) => {
-            if let Some((start, count)) = edge.args {
-                for k in 0..count {
-                    f(at(view.extra, start + k));
-                }
-            }
-        }
-    });
 }
 
 /// Returns `true` when `a` and `b` trace through `Op::PtrAdd` chains to provably non-aliasing

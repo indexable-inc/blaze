@@ -1,60 +1,128 @@
 //! The app's link: every [`AppUp`] from the Mach service, on the main queue (CEF's UI thread). State changes go through
 //! host.rs; CEF calls are made here, after the host has let go.
-use crate::host::{self, OpenSpec, WaiterSpec};
-use crate::keys;
+//!
+//! Errors are typed ([`LinkError`]); their text is made once, for the app's `Error` message.
+use blaze_text::{Put, Show, Writes};
 use cef::*;
 use harness_mach::{Error, Msg};
 use harness_proto::browser::{AppDown, AppUp, Ime, Nav, Pointer, PointerKind};
 use harness_proto::{SCHEMA, cbor};
-use std::collections::BTreeSet;
+
+use crate::disk::DiskError;
+use crate::extensions::ListError;
+use crate::host::{self, Al, HostError, OpenSpec, Text, WaiterSpec};
+use crate::keys::{self, UnknownKey};
 
 /// The size of an extension's action popup view, in points (Chrome's popups are at most 800 by 600 and size to their
 /// content; an off-screen view has one size, so it opens at this and the app floats it).
 pub const ACTION_POPUP_SIZE: [u32; 2] = [400, 600];
 
-/// The Mach source's handler.
-pub fn on_msg(m: Result<Msg, Error>) {
-    let m = match m {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("harness-browser: the Mach service's receive port failed: {e}");
-            return;
-        }
-    };
-    let up = match cbor::decode::<AppUp>(&m.body) {
-        Ok(u) => u,
-        Err(e) => return host::tell_app(AppDown::Error { req: None, error: format!("the app sent a Mach message that is no AppUp: {e}") }),
-    };
-    if let AppUp::Hello { schema } = up {
-        return hello(schema, m);
-    }
-    if !m.ports.is_empty() {
-        return host::tell_app(AppDown::Error { req: None, error: format!("the app sent {} port(s) with {}; only hello carries a port", m.ports.len(), kind(&up)) });
-    }
-    let req = request_of(&up);
-    if let Err(error) = handle(up) {
-        host::tell_app(AppDown::Error { req, error });
+/// What an app request was refused for, naming the view, the url or the extension.
+pub enum LinkError {
+    Host(HostError),
+    NotRunning,
+    Key { view: u64, error: UnknownKey },
+    NoFrame { view: u64, url: Text },
+    CloseNone { view: u64 },
+    /// manage.rs's words (its error borrows the request's url).
+    Manage { shown: Text },
+    Extensions(ListError<Al, DiskError>),
+    ActionNoView { extension: Text, view: u64 },
+    NoExtension { extension: Text, view: u64 },
+    Disabled { name: Text, extension: Text },
+    NoPopup { name: Text, extension: Text },
+    Button { view: u64, button: u8 },
+}
+
+impl From<HostError> for LinkError {
+    fn from(e: HostError) -> Self {
+        Self::Host(e)
     }
 }
 
-fn hello(schema: u32, m: Msg) {
+impl Show for LinkError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::Host(e) => out.show(e),
+            Self::NotRunning => out.str("the host is not running"),
+            Self::Key { view, error } => out.str("view ").int(*view).str(": ").show(error),
+            Self::NoFrame { view, url } => out.str("view ").int(*view).str(" has no main frame to load ").str(url).str(" in"),
+            Self::CloseNone { view } => out.str("the app closed view ").int(*view).str(", which does not exist"),
+            Self::Manage { shown } => out.str(shown),
+            Self::Extensions(e) => out.show(e),
+            Self::ActionNoView { extension, view } => {
+                out.str("extension ").str(extension).str("'s action popup is for view ").int(*view).str(", which does not exist")
+            }
+            Self::NoExtension { extension, view } => {
+                out.str("there is no extension ").str(extension).str(" installed (for view ").int(*view).str("'s action popup)")
+            }
+            Self::Disabled { name, extension } => out.str("extension ").str(name).str(" (").str(extension).str(") is disabled: its action popup does not open"),
+            Self::NoPopup { name, extension } => {
+                out.str("extension ").str(name).str(" (").str(extension).str(") has no action popup (manifest action.default_popup)")
+            }
+            Self::Button { view, button } => out
+                .str("the app pressed pointer button ")
+                .int(*button)
+                .str(" over view ")
+                .int(*view)
+                .str("; buttons are 0 (left), 1 (middle), 2 (right)"),
+        };
+    }
+}
+
+/// The Mach source's handler.
+pub fn on_msg(m: Result<Msg<'static>, Error>) {
+    let m = match m {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("harness-browser: the Mach service's receive port failed: {}", blaze_text::Shown(&e));
+            return;
+        }
+    };
+    let Some(alloc) = host::alloc() else { return };
+    let up = match cbor::decode::<AppUp<Al>, Al>(&m.body, alloc) {
+        Ok(u) => u,
+        Err(e) => {
+            let error = blaze_text::text_in(alloc, |out| out.str("the app sent a Mach message that is no AppUp: ").show(&e));
+            return host::tell_app(AppDown::Error { req: None, error });
+        }
+    };
+    if let AppUp::Hello { schema } = up {
+        return hello(schema, m, alloc);
+    }
+    if !m.ports.is_empty() {
+        let error = blaze_text::text_in(alloc, |out| {
+            out.str("the app sent ").int(m.ports.len()).str(" port(s) with ").str(kind(&up)).str("; only hello carries a port")
+        });
+        return host::tell_app(AppDown::Error { req: None, error });
+    }
+    let req = request_of(&up);
+    if let Err(e) = handle(up, alloc) {
+        host::tell_app(AppDown::Error { req, error: blaze_text::text_in(alloc, |out| out.show(&e)) });
+    }
+}
+
+fn hello(schema: u32, m: Msg<'static>, alloc: Al) {
     let mut ports = m.ports.into_iter();
     let (Some(port), None) = (ports.next(), ports.next()) else {
         eprintln!("harness-browser: the app's hello must carry exactly one port (its receive port); it was dropped");
         return;
     };
     if schema != SCHEMA {
-        let error = format!("the app speaks harness schema {schema}; this browser host speaks schema {SCHEMA}: update the older side");
-        eprintln!("harness-browser: {error}");
-        let _ = port.send(&cbor::encode(&AppDown::Error { req: None, error }), &[]);
+        let error = blaze_text::text_in(alloc, |out| {
+            out.str("the app speaks harness schema ").int(schema).str("; this browser host speaks schema ").int(SCHEMA).str(": update the older side")
+        });
+        eprintln!("harness-browser: {}", error.as_str());
+        // The app is told why on its own port; a failed send leaves only the log line above.
+        let _ = port.send(&cbor::encode(&AppDown::Error { req: None, error }, alloc), &[], alloc.local());
         return;
     }
-    for bh in host::app_hello(port) {
+    for bh in host::app_hello(port).into_iter().flatten() {
         bh.set_windowless_frame_rate(host::FPS_IDLE);
     }
 }
 
-fn kind(up: &AppUp) -> &'static str {
+fn kind(up: &AppUp<Al>) -> &'static str {
     match up {
         AppUp::Hello { .. } => "hello",
         AppUp::Watch { .. } => "watch",
@@ -74,14 +142,14 @@ fn kind(up: &AppUp) -> &'static str {
     }
 }
 
-fn request_of(up: &AppUp) -> Option<u64> {
+fn request_of(up: &AppUp<Al>) -> Option<u64> {
     match up {
         AppUp::Open { req, .. } | AppUp::Extensions { req } | AppUp::Action { req, .. } => Some(*req),
         _ => None,
     }
 }
 
-fn handle(up: AppUp) -> Result<(), String> {
+fn handle(up: AppUp<Al>, alloc: Al) -> Result<(), LinkError> {
     match up {
         AppUp::Hello { .. } => unreachable!("on_msg handles hello"),
         AppUp::Watch { view, on } => {
@@ -102,7 +170,7 @@ fn handle(up: AppUp) -> Result<(), String> {
         AppUp::Pointer { view, ev } => pointer(&host::host_of(view)?, view, &ev)?,
         AppUp::Key { view, ev } => {
             let bh = host::host_of(view)?;
-            for f in keys::events(&ev).map_err(|e| format!("view {view}: {e}"))? {
+            for f in keys::events(&ev).map_err(|error| LinkError::Key { view, error })? {
                 let type_ = match f.kind {
                     keys::Kind::RawKeyDown => KeyEventType::RAWKEYDOWN,
                     keys::Kind::KeyUp => KeyEventType::KEYUP,
@@ -133,7 +201,7 @@ fn handle(up: AppUp) -> Result<(), String> {
                 Nav::Reload => b.reload(),
                 Nav::Stop => b.stop_load(),
                 Nav::Go { url } => {
-                    let f = b.main_frame().ok_or_else(|| format!("view {view} has no main frame to load {url} in"))?;
+                    let Some(f) = b.main_frame() else { return Err(LinkError::NoFrame { view, url }) };
                     f.load_url(Some(&CefString::from(url.as_str())));
                 }
             }
@@ -141,48 +209,56 @@ fn handle(up: AppUp) -> Result<(), String> {
         AppUp::Open { req, url, ui } => {
             host::open(OpenSpec {
                 url,
-                owner: Some(if ui { "ui" } else { "app" }.into()),
+                owner: Some(Text::from_str_in(if ui { "ui" } else { "app" }, alloc)),
                 size: host::DEFAULT_SIZE,
                 opener: None,
                 keep: true,
-                attached: BTreeSet::new(),
+                attached: blaze_own::BTreeSet::new_in(alloc),
                 waiter: Some(WaiterSpec::App { req }),
                 ui,
             })?;
         }
         AppUp::Post { view, msg } => {
-            let (f, script) = host::ui_post(view, &msg)?;
+            let (f, script) = host::ui_post(view, msg.as_str())?;
             f.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
         }
         AppUp::Close { view } => {
             if !host::exists(view) {
-                return Err(format!("the app closed view {view}, which does not exist"));
+                return Err(LinkError::CloseNone { view });
             }
-            host::close(view, "the app closed it".into());
+            host::close(view, Text::from_str_in("the app closed it", alloc));
         }
-        AppUp::Manage { url } => crate::manage::open(url.as_deref())?,
+        AppUp::Manage { url } => {
+            crate::manage::open(url.as_ref().map(|u| u.as_str())).map_err(|e| LinkError::Manage { shown: blaze_text::text_in(alloc, |out| out.show(&e)) })?;
+        }
         AppUp::Extensions { req } => {
-            let extensions = crate::extensions::list(&host::config().dir)?;
+            let extensions = host::extensions().ok_or(LinkError::NotRunning)?.map_err(LinkError::Extensions)?;
             host::tell_app(AppDown::Extensions { req, extensions });
         }
         AppUp::Action { req, view, extension } => {
             if !host::exists(view) {
-                return Err(format!("extension {extension}'s action popup is for view {view}, which does not exist"));
+                return Err(LinkError::ActionNoView { extension, view });
             }
-            let all = crate::extensions::list(&host::config().dir)?;
-            let ext = all.iter().find(|e| e.id == extension).ok_or_else(|| format!("there is no extension {extension} installed (for view {view}'s action popup)"))?;
+            let all = host::extensions().ok_or(LinkError::NotRunning)?.map_err(LinkError::Extensions)?;
+            let Some(ext) = all.iter().find(|e| e.id.as_str() == extension.as_str()) else {
+                return Err(LinkError::NoExtension { extension, view });
+            };
             if !ext.enabled {
-                return Err(format!("extension {} ({extension}) is disabled: its action popup does not open", ext.name));
+                return Err(LinkError::Disabled { name: ext.name.clone_in(alloc), extension });
             }
-            let popup = ext.popup.as_deref().ok_or_else(|| format!("extension {} ({extension}) has no action popup (manifest action.default_popup)", ext.name))?;
-            let url = format!("chrome-extension://{extension}/{}", popup.trim_start_matches('/'));
+            let Some(popup) = ext.popup.as_ref() else {
+                return Err(LinkError::NoPopup { name: ext.name.clone_in(alloc), extension });
+            };
+            let url = blaze_text::text_in(alloc, |out| {
+                out.str("chrome-extension://").str(extension.as_str()).str("/").str(popup.as_str().trim_start_matches('/'))
+            });
             host::open(OpenSpec {
                 url,
-                owner: Some(format!("popup:{view}")),
+                owner: Some(blaze_text::text_in(alloc, |out| out.str("popup:").int(view))),
                 size: ACTION_POPUP_SIZE,
                 opener: None,
                 keep: true,
-                attached: BTreeSet::new(),
+                attached: blaze_own::BTreeSet::new_in(alloc),
                 waiter: Some(WaiterSpec::App { req }),
                 ui: false,
             })?;
@@ -191,13 +267,13 @@ fn handle(up: AppUp) -> Result<(), String> {
     Ok(())
 }
 
-fn pointer(bh: &BrowserHost, view: u64, ev: &Pointer) -> Result<(), String> {
+fn pointer(bh: &BrowserHost, view: u64, ev: &Pointer) -> Result<(), LinkError> {
     let me = MouseEvent { x: ev.x.round() as i32, y: ev.y.round() as i32, modifiers: ev.mods };
     let button = || match ev.button {
         0 => Ok(MouseButtonType::LEFT),
         1 => Ok(MouseButtonType::MIDDLE),
         2 => Ok(MouseButtonType::RIGHT),
-        b => Err(format!("the app pressed pointer button {b} over view {view}; buttons are 0 (left), 1 (middle), 2 (right)")),
+        button => Err(LinkError::Button { view, button }),
     };
     match ev.kind {
         PointerKind::Move => bh.send_mouse_move_event(Some(&me), 0),
@@ -217,10 +293,10 @@ fn range(r: Option<[u32; 2]>) -> Range {
     r.map_or(NO_RANGE, |[from, to]| Range { from, to })
 }
 
-fn ime(bh: &BrowserHost, ev: Ime) {
+fn ime(bh: &BrowserHost, ev: Ime<Al>) {
     match ev {
         Ime::Set { text, sel, replace } => {
-            let len = text.encode_utf16().count() as u32;
+            let len = text.as_str().encode_utf16().count() as u32;
             let underline = CompositionUnderline {
                 range: Range { from: 0, to: len },
                 color: 0xFF00_0000,

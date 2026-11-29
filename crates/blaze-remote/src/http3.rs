@@ -1,6 +1,7 @@
-//! Anonymous reads of the public cache over HTTP/3: a [`Bucket`] that runs blaze-http's sans-IO
-//! HTTP/3 core ([`Endpoint`]) itself, on a [`Wire`] (datagrams and a clock) a driver gives it.
-//! It is chosen by `bucket.transport = "h3"` ([`crate::settings::Transport`]).
+//! Driver: anonymous reads of the public cache over HTTP/3, a [`Bucket`] that runs blaze-http's
+//! sans-IO HTTP/3 core ([`Endpoint`]) itself, on a [`Wire`] (datagrams and a clock) its caller
+//! gives it, and waits on that wire ([`Bucket::wait`] blocks in [`Wire::wait`]). It is chosen by
+//! `bucket.transport = "h3"` ([`crate::settings::Transport`]).
 //!
 //! - Only an anonymous read goes here: a GET or HEAD of a `public/` object, to the bucket's
 //!   public address ([`crate::http::anonymous`]). Everything signed stays on HTTP/1.1
@@ -25,22 +26,24 @@
 //! bytes resume a session as this client. The file holds at most [`TICKETS_KEPT`] tickets, none
 //! older than [`TICKET_AGE_MOST_S`].
 //!
-//! This module does no IO and reads no clock: the [`Wire`] does both.
+//! Nothing here is ambient and nothing names `std`: the clock, its epoch (quinn-proto's
+//! `Instant`, [`Wire::epoch`]) and the network are the caller's [`Wire`]; the endpoint's tables
+//! are in the caller's `SharedAlloc` (`'s`, blaze-http's endpoint holds its tables in one), and
+//! every answer, in the machines' allocator `'a`. The tickets file's codec ([`encode_tickets`],
+//! [`decode_tickets`]) and [`origin`] are pure and allocate only in what they are handed.
 
-#![blaze::sans_io]
-#![deny(blaze::sans_io_core)]
-
-use core::net::SocketAddr;
-use std::{alloc::Global, collections::BTreeMap, time::Duration};
+use core::{fmt, net::SocketAddr, time::Duration};
 
 use blaze_http::h3::{
     self, ClientConfig, ConnId, Early, Endpoint, Event, Length, Range, RequestEnd, RequestId,
     ResponseHead, Trust, Wire,
 };
+use blaze_own::{Alloc, BTreeMap, SharedAlloc, String, Vec, format_in};
 
 use crate::{
-    bucket::{Asked, Bucket, Counts, Op, Reply, Ticket},
+    bucket::{Asked, Asks, Bucket, Counts, Failure, Misuse, Op, Replies, Reply, Ticket},
     http::{Want, anonymous, reply},
+    name::ObjectName,
     s3,
     settings::TRANSPORT_SETTING,
 };
@@ -88,102 +91,167 @@ pub const MIXED_SLICE: Duration = Duration::from_millis(2);
 /// HTTP/3 is reached on there.
 pub const HTTPS_PORT: u16 = 443;
 
-/// The public address's origin: its host (what TLS checks and tickets are kept by), its
-/// authority (`host[:port]`, the `:authority` sent) and its port. The address is
-/// `https://<host>[:<port>]` with no path, as [`crate::settings`] checks.
-pub fn origin(public_url: &str) -> Result<(String, String, u16), String> {
-    let refused = || format!("the public address {public_url:?} is not https://<host>[:<port>]");
-    let authority = public_url.strip_prefix("https://").ok_or_else(refused)?.trim_end_matches('/');
+/// A public address's origin, borrowed from the address: its host (what TLS checks and tickets
+/// are kept by), its authority (`host[:port]`, the `:authority` sent) and its port.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Origin<'u> {
+    pub host: &'u str,
+    pub authority: &'u str,
+    pub port: u16,
+}
+
+/// A public address that is not `https://<host>[:<port>]` with no path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NotAnOrigin<'u> {
+    pub public_url: &'u str,
+}
+
+impl fmt::Display for NotAnOrigin<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the public address {:?} is not https://<host>[:<port>]", self.public_url)
+    }
+}
+
+impl core::error::Error for NotAnOrigin<'_> {}
+
+/// The origin of `public_url`, which is `https://<host>[:<port>]` with no path, as
+/// [`crate::settings`] checks.
+pub fn origin(public_url: &str) -> Result<Origin<'_>, NotAnOrigin<'_>> {
+    let refused = NotAnOrigin { public_url };
+    let authority = public_url.strip_prefix("https://").ok_or(refused)?.trim_end_matches('/');
     if authority.is_empty() || authority.contains(['/', '@', '?', '#']) {
-        return Err(refused());
+        return Err(refused);
     }
     // An IPv6 literal is bracketed, as in a URL; otherwise a port follows the last colon.
     let (host, port) = match authority.strip_prefix('[') {
         Some(bracketed) => {
-            let (host, rest) = bracketed.split_once(']').ok_or_else(refused)?;
+            let (host, rest) = bracketed.split_once(']').ok_or(refused)?;
             match rest {
                 "" => (host, HTTPS_PORT),
                 _ => {
-                    let port = rest.strip_prefix(':').ok_or_else(refused)?;
-                    (host, port.parse::<u16>().map_err(|_| refused())?)
+                    let port = rest.strip_prefix(':').ok_or(refused)?;
+                    (host, port.parse::<u16>().map_err(|_| refused)?)
                 }
             }
         }
         None => match authority.rsplit_once(':') {
-            Some((host, port)) => (host, port.parse::<u16>().map_err(|_| refused())?),
+            Some((host, port)) => (host, port.parse::<u16>().map_err(|_| refused)?),
             None => (authority, HTTPS_PORT),
         },
     };
     if host.is_empty() {
-        return Err(refused());
+        return Err(refused);
     }
-    Ok((host.to_owned(), authority.to_owned(), port))
+    Ok(Origin { host, authority, port })
 }
 
-/// A read asked of the core, until it ends.
-struct Pending {
+/// A read asked of the core, until it ends: the body in the machines' allocator, the head in
+/// the endpoint's.
+struct Pending<'a, 's> {
     ticket: Ticket,
-    object: String,
+    object: ObjectName,
     want: Want,
-    head: Option<ResponseHead>,
-    body: Vec<u8>,
+    head: Option<ResponseHead<'s>>,
+    body: Vec<u8, Alloc<'a>>,
 }
 
-/// The bucket's anonymous reads over HTTP/3, on `W`.
-pub struct H3Bucket<W: Wire> {
+/// Why an ask was not handed to the core.
+enum NotAsked<'s> {
+    /// It is not an anonymous read: it must be signed, and goes over HTTP/1.1 only.
+    Signed,
+    /// The QUIC connection could not be opened.
+    Connect(h3::Error<'s>),
+    /// The core refused the request.
+    Request(h3::Error<'s>),
+}
+
+/// What an [`H3Bucket`] is made of.
+#[blaze::args]
+pub struct H3BucketOpts<'k, 'a, 's, W: Wire> {
+    /// The datagrams and the clock (and the clock's epoch, which the endpoint counts from).
+    pub wire: W,
+    /// The bucket's public address, `https://<host>[:<port>]`.
+    pub public_url: &'k str,
+    /// Where the driver resolved the address's host.
+    pub peer: SocketAddr,
+    /// How the server is trusted: the machine's roots, for a real bucket.
+    pub trust: Trust,
+    /// Tickets kept from an earlier process ([`decode_tickets`]); those for the host are used.
+    pub kept: &'k [h3::Ticket<'k>],
+    /// The endpoint's tables, buffers and events, and the tickets it hands out.
+    pub shared: SharedAlloc<'s>,
+    /// The machines' allocator: every answer, and the bucket's own tables.
+    pub alloc: Alloc<'a>,
+}
+
+/// The bucket's anonymous reads over HTTP/3, on `W`: answers in `'a` (the machines'), the
+/// endpoint in `'s`.
+pub struct H3Bucket<'a, 's, W: Wire> {
     wire: W,
-    endpoint: Endpoint,
+    endpoint: Endpoint<'s>,
+    shared: SharedAlloc<'s>,
+    alloc: Alloc<'a>,
     peer: SocketAddr,
-    host: String,
-    authority: String,
-    public_url: String,
+    host: String<Alloc<'a>>,
+    authority: String<Alloc<'a>>,
+    public_url: String<Alloc<'a>>,
     conn: Option<ConnId>,
-    pending: BTreeMap<RequestId, Pending>,
-    answered: Vec<(Ticket, Reply)>,
+    pending: BTreeMap<RequestId, Pending<'a, 's>, Alloc<'a>>,
+    answered: Replies<'a>,
     /// Tickets the server sent, newest last, at most [`TICKETS_KEPT`].
-    tickets: Vec<h3::Ticket, Global>,
+    tickets: Vec<h3::Ticket<'s>, SharedAlloc<'s>>,
+    /// The datagrams of one wait, copied out so the clock is advanced before the core is
+    /// handed them: their bytes end to end, and each one's sender and end. Kept between waits
+    /// (cleared at each), so a wait allocates only when it receives more than any before.
+    came: Vec<u8, SharedAlloc<'s>>,
+    came_ends: Vec<(SocketAddr, usize), SharedAlloc<'s>>,
     counts: Counts,
 }
 
-impl<W: Wire> H3Bucket<W> {
-    /// Reads of `public_url`, whose origin the driver resolved to `peer`, trusting `trust`
-    /// (the machine's roots, for a real bucket), resuming with the `kept` tickets for its host.
-    pub fn new(
-        wire: W,
-        public_url: &str,
-        peer: SocketAddr,
-        trust: Trust,
-        kept: &[h3::Ticket],
-    ) -> Result<H3Bucket<W>, String> {
-        let (host, authority, _) = origin(public_url)?;
+impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
+    /// Reads of `opts.public_url`, whose origin the driver resolved to `opts.peer`, trusting
+    /// `opts.trust`, resuming with the `opts.kept` tickets for its host. A refusal is
+    /// [`Failure::Misused`] ([`Misuse::Driver`]): the settings checked the address, so one
+    /// refused here, or a ticket file this blaze cannot read, is named, never worked around.
+    pub fn new(opts: H3BucketOpts<'_, 'a, 's, W>) -> Result<H3Bucket<'a, 's, W>, Failure<'a>> {
+        let H3BucketOpts { wire, public_url, peer, trust, kept, shared, alloc } = opts;
+        let driver = |what: &'static str, why: &dyn fmt::Display| Failure::Misused(Misuse::Driver { what, why: format_in!(alloc, "{why}") });
+        let Origin { host, authority, .. } = origin(public_url).map_err(|e| driver("the HTTP/3 reads (bucket.public_url)", &e))?;
         let transport = h3::Transport { idle: QUIC_IDLE, keep_alive: Some(QUIC_KEEP_ALIVE) };
         let config = ClientConfig { trust, transport };
-        let mut endpoint = Endpoint::new(wire.epoch(), None, Some(config))
-            .map_err(|e| format!("the HTTP/3 client for {host}: {e}"))?;
+        let mut endpoint = Endpoint::new(wire.epoch(), None, Some(config), shared)
+            .map_err(|e| driver("the HTTP/3 client", &format_args!("for {host}: {e}")))?;
         for ticket in kept.iter().filter(|it| it.server_name == host) {
             endpoint.add_ticket(ticket).map_err(|e| {
-                format!("{TICKETS_FILE}: a ticket for {host} is not one this blaze reads ({e}): delete the file")
+                driver(
+                    "the HTTP/3 tickets",
+                    &format_args!("{TICKETS_FILE}: a ticket for {host} is not one this blaze reads ({e}): delete the file"),
+                )
             })?;
         }
         Ok(H3Bucket {
             wire,
             endpoint,
+            shared,
+            alloc,
             peer,
-            host,
-            authority,
-            public_url: public_url.trim_end_matches('/').to_owned(),
+            host: String::from_str_in(host, alloc),
+            authority: String::from_str_in(authority, alloc),
+            public_url: String::from_str_in(public_url.trim_end_matches('/'), alloc),
             conn: None,
-            pending: BTreeMap::new(),
-            answered: Vec::new_in(Global),
-            tickets: Vec::new_in(Global),
+            pending: BTreeMap::new_in(alloc),
+            answered: Vec::new_in(alloc),
+            tickets: Vec::new_in(shared),
+            came: Vec::new_in(shared),
+            came_ends: Vec::new_in(shared),
             counts: Counts::default(),
         })
     }
 
     /// The tickets the server sent since the last call, oldest first: the driver writes them
     /// to [`TICKETS_FILE`].
-    pub fn take_tickets(&mut self) -> Vec<h3::Ticket, Global> {
-        std::mem::replace(&mut self.tickets, Vec::new_in(Global))
+    pub fn take_tickets(&mut self) -> Vec<h3::Ticket<'s>, SharedAlloc<'s>> {
+        core::mem::replace(&mut self.tickets, Vec::new_in(self.shared))
     }
 
     /// The wire, for a driver or a test to look at.
@@ -197,16 +265,15 @@ impl<W: Wire> H3Bucket<W> {
     }
 
     /// Asks `op` of the core by `deadline` (on the wire's clock); how to read its answer.
-    fn ask(&mut self, op: &Op, deadline: Duration) -> Result<(RequestId, Want), String> {
-        let name = op.name();
+    fn ask(&mut self, op: &Op<'_>, deadline: Duration) -> Result<(RequestId, Want), NotAsked<'s>> {
         if !anonymous(op) {
-            return Err(format!(
-                "{name}: only an anonymous read of a public object goes over HTTP/3; a signed request goes over HTTP/1.1"
-            ));
+            return Err(NotAsked::Signed);
         }
-        let url = s3::public(&self.public_url, name);
-        let path = url[self.public_url.len()..].to_owned();
-        let authority = self.authority.clone();
+        // The URL is made in the machines' allocator and dropped here; the core takes its
+        // path in its own.
+        let url = s3::public(&self.public_url, op.name(), self.alloc);
+        let path = String::from_str_in(&url[self.public_url.len()..], self.shared);
+        let authority = String::from_str_in(&self.authority, self.shared);
         let (early, want) = match *op {
             Op::Get { range: Some((at, len)), most, .. } => {
                 let range = Range { at, len: len.max(1) };
@@ -221,53 +288,68 @@ impl<W: Wire> H3Bucket<W> {
         let conn = match self.conn {
             Some(conn) => conn,
             None => {
-                let conn = self
-                    .endpoint
-                    .connect_requests(self.peer, &self.host)
-                    .map_err(|e| self.quic_failed(name, &e.to_string()))?;
+                let conn = self.endpoint.connect_requests(self.peer, &self.host).map_err(NotAsked::Connect)?;
                 self.conn = Some(conn);
                 conn
             }
         };
-        let request = self.endpoint.request_early(conn, early).map_err(|e| format!("{name}: {e}"))?;
+        let request = self.endpoint.request_early(conn, early).map_err(NotAsked::Request)?;
         Ok((request, want))
+    }
+
+    /// Why `object` was not asked, in the machines' allocator.
+    fn not_asked(&self, object: &ObjectName, why: &NotAsked<'_>) -> String<Alloc<'a>> {
+        match why {
+            NotAsked::Signed => format_in!(
+                self.alloc,
+                "{object}: only an anonymous read of a public object goes over HTTP/3; a signed request goes over HTTP/1.1"
+            ),
+            NotAsked::Connect(error) => self.quic_failed(object, error),
+            NotAsked::Request(error) => format_in!(self.alloc, "{object}: {error}"),
+        }
     }
 
     /// Why a read failed because its QUIC connection did: the object, the host, how, and the
     /// setting that chose HTTP/3.
-    fn quic_failed(&self, object: &str, why: &str) -> String {
-        format!(
+    fn quic_failed(&self, object: &ObjectName, why: &dyn fmt::Display) -> String<Alloc<'a>> {
+        format_in!(
+            self.alloc,
             "{object}: HTTP/3 to {}: {why}. Anonymous reads go over HTTP/3 because {TRANSPORT_SETTING} is \"h3\"; set it to \"h1\" to read over HTTP/1.1",
             self.host
         )
     }
 
     /// The reply to a read that ended `end`.
-    fn ended(&self, pending: Pending, end: RequestEnd) -> Reply {
+    fn ended(&self, pending: Pending<'a, 's>, end: RequestEnd<'s>) -> Reply<'a> {
         let Pending { object, want, head, body, .. } = pending;
         match end {
             RequestEnd::Done => {
                 let Some(head) = head else {
-                    return Reply::Failed { why: format!("{object}: the HTTP/3 answer ended with no head") };
+                    return Reply::Failed { why: format_in!(self.alloc, "{object}: the HTTP/3 answer ended with no head") };
                 };
-                let mut headers = Vec::new_in(Global);
-                if let Some(etag) = head.etag {
-                    headers.push(("etag".to_owned(), etag));
+                // The two fields the reply reads, as an HTTP/1.1 answer gives them.
+                let length = head.content_length.map(|len| format_in!(self.alloc, "{len}"));
+                let mut headers = [("", ""); 2];
+                let mut fields = 0;
+                if let Some(etag) = &head.etag {
+                    headers[fields] = ("etag", etag.as_str());
+                    fields += 1;
                 }
-                if let Some(len) = head.content_length {
-                    headers.push(("content-length".to_owned(), len.to_string()));
+                if let Some(length) = &length {
+                    headers[fields] = ("content-length", length.as_str());
+                    fields += 1;
                 }
-                reply(&object, want, head.status, &headers, body)
+                reply(&object, want, head.status, &headers[..fields], body, self.alloc)
             }
             RequestEnd::TimedOut => Reply::TimedOut,
             RequestEnd::NotStarted { why } => Reply::Failed { why: self.quic_failed(&object, &why) },
             RequestEnd::Lost(error) => Reply::Failed { why: self.quic_failed(&object, &error.why) },
-            RequestEnd::Failed(error) => Reply::Failed { why: format!("{object}: {error}") },
+            RequestEnd::Failed(error) => Reply::Failed { why: format_in!(self.alloc, "{object}: {error}") },
             RequestEnd::Reset { code } => Reply::Failed {
-                why: format!("{object}: {} reset the request (HTTP/3 error {code:#x})", self.host),
+                why: format_in!(self.alloc, "{object}: {} reset the request (HTTP/3 error {code:#x})", self.host),
             },
             // This bucket never cancels: a machine's ask is answered or times out.
-            RequestEnd::Cancelled => Reply::Failed { why: format!("{object}: the read was cancelled") },
+            RequestEnd::Cancelled => Reply::Failed { why: format_in!(self.alloc, "{object}: the read was cancelled") },
         }
     }
 
@@ -310,7 +392,8 @@ impl<W: Wire> H3Bucket<W> {
                 }
                 Event::Ticket { ticket } => {
                     if self.tickets.len() >= TICKETS_KEPT {
-                        self.tickets.remove(0);
+                        // At most TICKETS_KEPT (4): the shift is of three.
+                        self.tickets.remove_shift(0);
                     }
                     self.tickets.push(ticket);
                 }
@@ -321,70 +404,75 @@ impl<W: Wire> H3Bucket<W> {
     }
 
     /// Fails every read still waiting, saying `why`.
-    fn fail_pending(&mut self, why: &str) {
-        for (_, pending) in std::mem::take(&mut self.pending) {
-            let reply = Reply::Failed { why: format!("{}: {why}", pending.object) };
+    fn fail_pending(&mut self, why: &dyn fmt::Display) {
+        let pending = core::mem::replace(&mut self.pending, BTreeMap::new_in(self.alloc));
+        for (_, pending) in pending {
+            let reply = Reply::Failed { why: format_in!(self.alloc, "{}: {why}", pending.object) };
             self.answered.push((pending.ticket, reply));
         }
     }
 
     /// Waits until a read is answered, or the wire's clock reaches `cap`; every answer ready
     /// (none when `cap` came first).
-    pub fn wait_until(&mut self, cap: Option<Duration>) -> Vec<(Ticket, Reply)> {
+    pub fn wait_until(&mut self, cap: Option<Duration>) -> Replies<'a> {
         for _ in 0..TURNS_MOST_PER_WAIT {
             let now = self.wire.now();
             self.endpoint.advance_clock(now);
             self.pump();
             self.flush();
             if !self.answered.is_empty() || self.pending.is_empty() {
-                return std::mem::take(&mut self.answered);
+                return core::mem::replace(&mut self.answered, Vec::new_in(self.alloc));
             }
             if cap.is_some_and(|cap| now >= cap) {
-                return Vec::new_in(Global);
+                return Vec::new_in(self.alloc);
             }
             let Some(next) = self.endpoint.next_deadline() else {
-                self.fail_pending("the HTTP/3 core holds no deadline while reads wait on it (a bug in the core)");
+                self.fail_pending(&"the HTTP/3 core holds no deadline while reads wait on it (a bug in the core)");
                 continue;
             };
             let until = cap.map_or(next, |cap| cap.min(next));
             // Copied out, so the clock is advanced before the core is handed them (the driver
             // contract's first step).
-            let mut came = Vec::new_in(Global);
+            self.came.clear();
+            self.came_ends.clear();
+            let (came, came_ends) = (&mut self.came, &mut self.came_ends);
             Wire::wait(&mut self.wire, until, &mut |from, bytes| {
-                let mut copy = Vec::with_capacity_in(bytes.len(), Global);
-                copy.extend_from_slice(bytes);
-                came.push((from, copy));
+                came.extend_from_slice(bytes);
+                came_ends.push((from, came.len()));
             });
             let now = self.wire.now();
             self.endpoint.advance_clock(now);
-            for (from, bytes) in came {
-                self.endpoint.received(from, &bytes);
+            let mut start = 0;
+            for &(from, end) in self.came_ends.iter() {
+                self.endpoint.received(from, &self.came[start..end]);
+                start = end;
             }
         }
-        self.fail_pending(&format!(
-            "the HTTP/3 core made no progress in {TURNS_MOST_PER_WAIT} turns of one wait"
-        ));
-        std::mem::take(&mut self.answered)
+        self.fail_pending(&format_args!("the HTTP/3 core made no progress in {TURNS_MOST_PER_WAIT} turns of one wait"));
+        core::mem::replace(&mut self.answered, Vec::new_in(self.alloc))
     }
 }
 
-impl<W: Wire> Bucket for H3Bucket<W> {
+impl<'a, W: Wire> Bucket<'a> for H3Bucket<'a, '_, W> {
     fn now_ms(&mut self) -> u64 {
         self.wire.now().as_millis() as u64
     }
 
-    fn send(&mut self, asked: Vec<Asked>) {
+    fn send(&mut self, asked: Asks<'a>) {
         let now = self.wire.now();
         self.endpoint.advance_clock(now);
         for Asked { ticket, op, deadline_ms } in asked {
             self.counts.requests += 1;
+            let object = *op.name();
             match self.ask(&op, Duration::from_millis(deadline_ms)) {
                 Ok((request, want)) => {
-                    let object = op.name().to_owned();
-                    let body = Vec::new_in(Global);
+                    let body = Vec::new_in(self.alloc);
                     self.pending.insert(request, Pending { ticket, object, want, head: None, body });
                 }
-                Err(why) => self.answered.push((ticket, Reply::Failed { why })),
+                Err(why) => {
+                    let why = self.not_asked(&object, &why);
+                    self.answered.push((ticket, Reply::Failed { why }));
+                }
             }
         }
         self.pump();
@@ -395,7 +483,7 @@ impl<W: Wire> Bucket for H3Bucket<W> {
         self.pending.len() + self.answered.len()
     }
 
-    fn wait(&mut self) -> Vec<(Ticket, Reply)> {
+    fn wait(&mut self) -> Replies<'a> {
         self.wait_until(None)
     }
 
@@ -405,38 +493,38 @@ impl<W: Wire> Bucket for H3Bucket<W> {
 }
 
 /// A bucket that can say, without blocking, which of its asks are answered.
-pub trait Ready: Bucket {
+pub trait Ready<'a>: Bucket<'a> {
     /// Every answer ready now; none if none is.
-    fn ready(&mut self) -> Vec<(Ticket, Reply)>;
+    fn ready(&mut self) -> Replies<'a>;
 }
 
 /// One bucket over two transports: anonymous reads over HTTP/3, everything else over
 /// HTTP/1.1 (`S`, the [`crate::http::HttpBucket`]). Its clock is `S`'s; an ask's deadline is
 /// moved onto the wire's clock as it is routed there.
-pub struct Routed<W: Wire, S: Ready> {
-    h3: H3Bucket<W>,
+pub struct Routed<'a, 's, W: Wire, S: Ready<'a>> {
+    h3: H3Bucket<'a, 's, W>,
     h1: S,
 }
 
-impl<W: Wire, S: Ready> Routed<W, S> {
-    pub fn new(h3: H3Bucket<W>, h1: S) -> Routed<W, S> {
+impl<'a, 's, W: Wire, S: Ready<'a>> Routed<'a, 's, W, S> {
+    pub fn new(h3: H3Bucket<'a, 's, W>, h1: S) -> Routed<'a, 's, W, S> {
         Routed { h3, h1 }
     }
 
     /// The HTTP/3 side, for its tickets.
-    pub fn h3(&mut self) -> &mut H3Bucket<W> {
+    pub fn h3(&mut self) -> &mut H3Bucket<'a, 's, W> {
         &mut self.h3
     }
 }
 
-impl<W: Wire, S: Ready> Bucket for Routed<W, S> {
+impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
     fn now_ms(&mut self) -> u64 {
         self.h1.now_ms()
     }
 
-    fn send(&mut self, asked: Vec<Asked>) {
+    fn send(&mut self, asked: Asks<'a>) {
         let (h1_now, h3_now) = (self.h1.now_ms(), self.h3.now_ms());
-        let (mut to_h3, mut to_h1) = (Vec::new_in(Global), Vec::new_in(Global));
+        let (mut to_h3, mut to_h1) = (Vec::new_in(self.h3.alloc), Vec::new_in(self.h3.alloc));
         for mut it in asked {
             if anonymous(&it.op) {
                 it.deadline_ms = it.deadline_ms.saturating_sub(h1_now) + h3_now;
@@ -457,7 +545,7 @@ impl<W: Wire, S: Ready> Bucket for Routed<W, S> {
         self.h3.in_flight() + self.h1.in_flight()
     }
 
-    fn wait(&mut self) -> Vec<(Ticket, Reply)> {
+    fn wait(&mut self) -> Replies<'a> {
         // Bounded: each turn lasts MIXED_SLICE on the wire or ends with answers, and every ask
         // on either side is answered by its deadline.
         for _ in 0..TURNS_MOST_PER_WAIT {
@@ -485,21 +573,17 @@ impl<W: Wire, S: Ready> Bucket for Routed<W, S> {
     }
 }
 
-/// The tickets file's bytes for `tickets` (at most the [`TICKETS_KEPT`] newest, each within
-/// the bounds [`decode_tickets`] holds a file to).
-pub fn encode_tickets(tickets: &[h3::Ticket]) -> Vec<u8, Global> {
-    let mut fit = Vec::with_capacity_in(tickets.len(), Global);
-    fit.extend(
-        tickets
-            .iter()
-            .filter(|it| it.server_name.len() <= TICKET_NAME_MOST && it.bytes.len() <= TICKET_BYTES_MOST),
-    );
-    let kept = &fit[fit.len().saturating_sub(TICKETS_KEPT)..];
-    let mut out = Vec::new_in(Global);
+/// The tickets file's bytes for `tickets`, in `alloc`: at most the [`TICKETS_KEPT`] newest of
+/// those within the bounds [`decode_tickets`] holds a file to.
+pub fn encode_tickets<'o>(tickets: &[h3::Ticket<'_>], alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+    let fits = |it: &&h3::Ticket<'_>| it.server_name.len() <= TICKET_NAME_MOST && it.bytes.len() <= TICKET_BYTES_MOST;
+    let fitting = tickets.iter().filter(fits).count();
+    let kept = fitting.min(TICKETS_KEPT);
+    let mut out = Vec::new_in(alloc);
     out.extend_from_slice(TICKETS_MAGIC);
     out.push(TICKETS_LAYOUT);
-    out.push(kept.len() as u8);
-    for ticket in kept {
+    out.push(kept as u8);
+    for ticket in tickets.iter().filter(fits).skip(fitting - kept) {
         out.extend_from_slice(&(ticket.server_name.len() as u16).to_le_bytes());
         out.extend_from_slice(ticket.server_name.as_bytes());
         out.extend_from_slice(&ticket.issued_unix_s.to_le_bytes());
@@ -515,51 +599,103 @@ pub fn encode_tickets(tickets: &[h3::Ticket]) -> Vec<u8, Global> {
 pub const TICKETS_FILE_MOST: usize =
     TICKETS_MAGIC.len() + 2 + TICKETS_KEPT * (2 + TICKET_NAME_MOST + 8 + 4 + 4 + TICKET_BYTES_MOST);
 
-/// The tickets in a tickets file's `bytes` still usable at `now_unix_s`: one past its age
+/// Why a tickets file's bytes were refused. Each is said naming [`TICKETS_FILE`] and asking
+/// for it to be deleted: it holds only resumption tickets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TicketsRefused {
+    /// Past [`TICKETS_FILE_MOST`].
+    TooLong { len: usize },
+    /// It does not start with [`TICKETS_MAGIC`].
+    NotATicketsFile,
+    /// It ends before its layout byte.
+    NoLayout,
+    /// Its layout is not [`TICKETS_LAYOUT`].
+    Layout { layout: u8 },
+    /// It ends before its count byte.
+    NoCount,
+    /// It says it holds more than [`TICKETS_KEPT`].
+    TooMany { count: usize },
+    /// Ticket `ticket` (from 0) is cut short.
+    Cut { ticket: usize },
+    /// Ticket `ticket`'s server name is past [`TICKET_NAME_MOST`].
+    NameTooLong { ticket: usize, len: usize },
+    /// Ticket `ticket`'s server name is not UTF-8.
+    NameNotUtf8 { ticket: usize },
+    /// Ticket `ticket`'s bytes are past [`TICKET_BYTES_MOST`].
+    TicketTooLong { ticket: usize, len: usize },
+    /// `bytes` bytes follow its last ticket.
+    Trailing { bytes: usize },
+}
+
+impl fmt::Display for TicketsRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{TICKETS_FILE}: ")?;
+        match *self {
+            TicketsRefused::TooLong { len } => write!(f, "{len} bytes, past the {TICKETS_FILE_MOST} a tickets file may be")?,
+            TicketsRefused::NotATicketsFile => f.write_str("not a tickets file")?,
+            TicketsRefused::NoLayout => f.write_str("no layout byte")?,
+            TicketsRefused::Layout { layout } => write!(f, "layout {layout}, and this blaze reads layout {TICKETS_LAYOUT}")?,
+            TicketsRefused::NoCount => f.write_str("no count")?,
+            TicketsRefused::TooMany { count } => write!(f, "{count} tickets, past the {TICKETS_KEPT} kept")?,
+            TicketsRefused::Cut { ticket } => write!(f, "ticket {ticket} is cut short")?,
+            TicketsRefused::NameTooLong { ticket, len } => write!(f, "ticket {ticket}'s server name is {len} bytes, past {TICKET_NAME_MOST}")?,
+            TicketsRefused::NameNotUtf8 { ticket } => write!(f, "ticket {ticket}'s server name is not UTF-8")?,
+            TicketsRefused::TicketTooLong { ticket, len } => write!(f, "ticket {ticket} is {len} bytes, past {TICKET_BYTES_MOST}")?,
+            TicketsRefused::Trailing { bytes } => write!(f, "{bytes} bytes past its last ticket")?,
+        }
+        f.write_str(": delete it (it holds only resumption tickets)")
+    }
+}
+
+impl core::error::Error for TicketsRefused {}
+
+/// The tickets in a tickets file's `bytes` still usable at `now_unix_s`, in `alloc` (the
+/// endpoint's, which [`Endpoint::add_ticket`] takes them from): one past its age
 /// ([`TICKET_AGE_MOST_S`], or its own lifetime if shorter) is left out, as the server would
-/// refuse it. A file of another layout or out of bounds is refused, naming the file.
-pub fn decode_tickets(bytes: &[u8], now_unix_s: u64) -> Result<Vec<h3::Ticket, Global>, String> {
-    let bad = |why: &str| format!("{TICKETS_FILE}: {why}: delete it (it holds only resumption tickets)");
+/// refuse it. A file of another layout or out of bounds is refused.
+pub fn decode_tickets<'s>(bytes: &[u8], now_unix_s: u64, alloc: SharedAlloc<'s>) -> Result<Vec<h3::Ticket<'s>, SharedAlloc<'s>>, TicketsRefused> {
     if bytes.len() > TICKETS_FILE_MOST {
-        return Err(bad(&format!("{} bytes, past the {TICKETS_FILE_MOST} a tickets file may be", bytes.len())));
+        return Err(TicketsRefused::TooLong { len: bytes.len() });
     }
     let Some(rest) = bytes.strip_prefix(TICKETS_MAGIC.as_slice()) else {
-        return Err(bad("not a tickets file"));
+        return Err(TicketsRefused::NotATicketsFile);
     };
     let mut at = Reader { bytes: rest };
-    let layout = at.take(1).ok_or_else(|| bad("no layout byte"))?[0];
+    let layout = at.take(1).ok_or(TicketsRefused::NoLayout)?[0];
     if layout != TICKETS_LAYOUT {
-        return Err(bad(&format!("layout {layout}, and this blaze reads layout {TICKETS_LAYOUT}")));
+        return Err(TicketsRefused::Layout { layout });
     }
-    let count = usize::from(at.take(1).ok_or_else(|| bad("no count"))?[0]);
+    let count = usize::from(at.take(1).ok_or(TicketsRefused::NoCount)?[0]);
     if count > TICKETS_KEPT {
-        return Err(bad(&format!("{count} tickets, past the {TICKETS_KEPT} kept")));
+        return Err(TicketsRefused::TooMany { count });
     }
-    let mut out = Vec::with_capacity_in(count, Global);
+    let mut out = Vec::with_capacity_in(count, alloc);
     for i in 0..count {
-        let short = || bad(&format!("ticket {i} is cut short"));
-        let name_len = usize::from(at.u16().ok_or_else(short)?);
+        let short = TicketsRefused::Cut { ticket: i };
+        let name_len = usize::from(at.u16().ok_or(short)?);
         if name_len > TICKET_NAME_MOST {
-            return Err(bad(&format!("ticket {i}'s server name is {name_len} bytes, past {TICKET_NAME_MOST}")));
+            return Err(TicketsRefused::NameTooLong { ticket: i, len: name_len });
         }
-        let name = std::str::from_utf8(at.take(name_len).ok_or_else(short)?)
-            .map_err(|_| bad(&format!("ticket {i}'s server name is not UTF-8")))?
-            .to_owned();
-        let issued_unix_s = at.u64().ok_or_else(short)?;
-        let lifetime_s = at.u32().ok_or_else(short)?;
-        let len = at.u32().ok_or_else(short)? as usize;
+        let name = core::str::from_utf8(at.take(name_len).ok_or(short)?).map_err(|_| TicketsRefused::NameNotUtf8 { ticket: i })?;
+        let issued_unix_s = at.u64().ok_or(short)?;
+        let lifetime_s = at.u32().ok_or(short)?;
+        let len = at.u32().ok_or(short)? as usize;
         if len > TICKET_BYTES_MOST {
-            return Err(bad(&format!("ticket {i} is {len} bytes, past {TICKET_BYTES_MOST}")));
+            return Err(TicketsRefused::TicketTooLong { ticket: i, len });
         }
-        let mut ticket = Vec::with_capacity_in(len, Global);
-        ticket.extend_from_slice(at.take(len).ok_or_else(short)?);
+        let ticket = at.take(len).ok_or(short)?;
         let age_most = TICKET_AGE_MOST_S.min(u64::from(lifetime_s));
         if now_unix_s < issued_unix_s.saturating_add(age_most) {
-            out.push(h3::Ticket { server_name: name, issued_unix_s, lifetime_s, bytes: ticket });
+            out.push(h3::Ticket {
+                server_name: String::from_str_in(name, alloc),
+                issued_unix_s,
+                lifetime_s,
+                bytes: Vec::from_slice_in(ticket, alloc),
+            });
         }
     }
     if !at.bytes.is_empty() {
-        return Err(bad(&format!("{} bytes past its last ticket", at.bytes.len())));
+        return Err(TicketsRefused::Trailing { bytes: at.bytes.len() });
     }
     Ok(out)
 }

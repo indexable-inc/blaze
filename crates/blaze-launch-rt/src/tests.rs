@@ -125,7 +125,7 @@ impl Records for Table {
 /// A driver of a few slots and 64 pages of area.
 fn driver(slots: u32) -> Driver {
     let page = sys::page().expect("a page size") as u64;
-    Driver::new(Config { slots, area: 64 * page }).expect("a driver")
+    Driver::new_in(Config { slots, area: 64 * page }, blaze_own::testing::heap().shared()).expect("a driver")
 }
 
 /// Yields until `done`, or fails naming `what` after [`PATIENCE`].
@@ -537,7 +537,7 @@ fn a_launcher_starts_from_an_image_of_placed_code() {
     let (ours, mut daemon) = UnixStream::pair().expect("a socket pair");
     daemon.set_read_timeout(Some(PATIENCE)).expect("a read timeout");
     // A program's own launcher: an image is made for its mapping, not a test's small one.
-    let driver = Driver::new(Config::PROGRAM).expect("a launcher's mapping");
+    let driver = Driver::new_in(Config::PROGRAM, blaze_own::testing::heap().shared()).expect("a launcher's mapping");
     let shared = driver.shared();
     let (ready, entry) = crate::ready();
     let control = std::thread::spawn(move || {
@@ -634,7 +634,7 @@ fn an_image_of_another_geometry_is_refused() {
 
     let (ours, mut daemon) = UnixStream::pair().expect("a socket pair");
     daemon.set_read_timeout(Some(PATIENCE)).expect("a read timeout");
-    let driver = Driver::new(Config::PROGRAM).expect("a launcher's mapping");
+    let driver = Driver::new_in(Config::PROGRAM, blaze_own::testing::heap().shared()).expect("a launcher's mapping");
     let shared = driver.shared();
     let (ready, entry) = crate::ready();
     let control = std::thread::spawn(move || {

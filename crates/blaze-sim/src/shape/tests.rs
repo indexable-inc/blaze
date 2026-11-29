@@ -3,8 +3,7 @@
 
 #[cfg(feature = "edge-first")]
 mod edge_first {
-    use std::alloc::Global;
-
+    use blaze_own::testing::TestHeap;
     use blaze_rng::SplitMix64;
 
     use crate::search::{Broke, Config, Origin, Verdict};
@@ -105,8 +104,8 @@ mod edge_first {
             }
             let mut record = Record::new();
             subject.finish(&mut record);
-            let mut values = Vec::new_in(Global);
-            record.values_into(&mut values);
+            let mut values = blaze_own::Vec::new_in(TestHeap);
+            record.values_in(&mut values);
             let again = draw_all(&Tape::replay(&values));
             if again == first {
                 Ok(())
@@ -136,8 +135,8 @@ mod edge_first {
         let Verdict::Failed(failed) = &verdict else {
             panic!("no case of {} repeated a key: {verdict:?}", Config::DEFAULT.cases)
         };
-        let mut values = Vec::new_in(Global);
-        failed.least.values_into(&mut values);
+        let mut values = blaze_own::Vec::new_in(TestHeap);
+        failed.least.values_in(&mut values);
         let keys = keys_of(&Tape::replay(&values));
         let first = usize::try_from(failed.first_len).expect("a `u32` fits a 64-bit `usize`");
         println!(
@@ -197,7 +196,7 @@ mod edge_first {
             repetition,
         );
         let mut map = CountingMap::default();
-        let mut model: Vec<u64> = Vec::new_in(Global);
+        let mut model: Vec<u64, TestHeap> = Vec::new_in(TestHeap);
         for (at, &(kind, key)) in ops.iter().enumerate() {
             match kind {
                 0 => {

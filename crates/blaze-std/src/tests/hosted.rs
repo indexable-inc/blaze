@@ -79,8 +79,8 @@ fn keys_sign_verify_decrypt_and_fetch_and_hardware_keys_stay_put() {
     let (soft, hard) = (KeyName::new("deploy").expect("a name"), KeyName::new("enclave").expect("a name"));
     io.script(|host| {
         // clone: a test's names, refcounts.
-        host.keys.push(SimKey { name: soft.clone(), material: vec![1, 2, 3], hardware: false });
-        host.keys.push(SimKey { name: hard.clone(), material: vec![9], hardware: true });
+        host.keys.push(SimKey { name: soft.clone(), material: &[1, 2, 3], hardware: false });
+        host.keys.push(SimKey { name: hard.clone(), material: &[9], hardware: true });
     });
     let keys = io.need_keys().expect("the simulation has a keychain");
     let mut signature = cx.bytes();
@@ -93,11 +93,11 @@ fn keys_sign_verify_decrypt_and_fetch_and_hardware_keys_stay_put() {
     let mut opened = cx.bytes();
     assert_eq!(keys.decrypt(&cx, &soft, &sealed, &mut opened).expect("a decryption"), 4);
     assert_eq!(opened.as_slice(), b"open");
-    match keys.fetch(&cx, &soft) {
+    match keys.fetch(&cx, &soft, cx.bytes()) {
         Ok(secret) => assert_eq!(secret.expose(), [1, 2, 3]),
         Err(error) => panic!("a fetch: {error}"),
     }
-    match keys.fetch(&cx, &hard) {
+    match keys.fetch(&cx, &hard, cx.bytes()) {
         Ok(_) => panic!("a key in hardware was fetched"),
         Err(error) => assert!(matches!(error.kind, Refused::Host(_)), "{error}"),
     }

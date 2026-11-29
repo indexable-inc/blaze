@@ -5,10 +5,11 @@
 //!
 //! | module | what | stands in for |
 //! |---|---|---|
-//! | [`front`] | files to items (blaze-file-items), signatures and bodies (blaze-lower), and the checker's `World` over them; names resolved here | blaze-scope and the item layer's `World` over its records |
+//! | [`front`] | the words the seam ([`seam`]) and the front end ([`front2`]) share: function kinds, lang fns, literal values, repr parts | none: its home |
+//! | [`front2`] | files to the checked program over blaze-scope's names, behind the seam | the item layer's `World` over its records |
 //! | [`refusal`] | the program's files and a refusal as a finding, shared with blaze-cli's findings path | none: its home |
 //! | [`place`] | every body behind its launcher slot in this process, outside symbols by `dlsym`, the entry called | blaze-run's `Parent` launching a child with lazy stubs |
-//! | `run` | the straight line: lower, check, build, emit, place, call | the request machine's tasks |
+//! | `run` | the straight line: check, build, emit, place, call | the request machine's tasks |
 
 #![feature(allocator_api)]
 #![feature(thread_local)]
@@ -25,7 +26,7 @@ mod clone_shim;
 mod fn_item_resolve;
 pub mod crates;
 mod fn_shim;
-pub mod front;
+pub mod front_words;
 pub mod front2;
 pub mod library_set;
 mod natives;

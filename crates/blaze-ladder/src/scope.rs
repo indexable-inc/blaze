@@ -103,6 +103,7 @@ impl RunError {
             | RunError::Resolve { .. }
             | RunError::NoBuiltinCall { .. }
             | RunError::Vtable { .. }
+            | RunError::Poly { .. }
             | RunError::Place(_)
             | RunError::OneBody { .. }
             | RunError::StaticRecord { .. }
@@ -170,6 +171,8 @@ impl Front2Refusal {
             | Front2Refusal::Static { .. }
             | Front2Refusal::NoHead { .. }
             | Front2Refusal::Attrs { .. }
+            // The item's own `#[linkage]` attribute, refused by name: its text.
+            | Front2Refusal::Linkage { .. }
             | Front2Refusal::Unplaced { .. }
             | Front2Refusal::Abi { .. }
             | Front2Refusal::Literal { .. }
@@ -221,6 +224,11 @@ impl CheckFail {
     pub fn scope(&self) -> Scope {
         match self {
             CheckFail::Tables { .. } | CheckFail::ReadsDiffer { .. } => Scope::Suite,
+            // The engine's own round scratch (1 GiB reserved, `Store::round_scratch`) could not
+            // be reserved or committed: the machine's address space or memory, which no test's
+            // code causes and every later check shares; as one test's NOT RUN it would hide that
+            // the run cannot check at all.
+            CheckFail::Frame { .. } => Scope::Suite,
             // Each was `matches!`'s `false`.
             CheckFail::Gap { .. }
             | CheckFail::NothingToFill { .. }
@@ -269,7 +277,7 @@ mod tests {
         assert_eq!(suite().scope(), Scope::Suite, "control: the hosted start is the suite's");
         assert_eq!(row(suite()).scope(), Scope::Suite, "control: through a row's refusal");
         assert_eq!(carried(RunError::Front2(row(suite()))).scope(), Scope::Suite, "control: carried by `NotBuilt`");
-        let record = |error| RunError::CodeRecord { function: crate::run::Named { path: "lib::callee".into(), at: crate::front::At { file: 0, place: 80 } }, error };
+        let record = |error| RunError::CodeRecord { function: crate::run::Named { path: "lib::callee".into(), at: crate::front_words::At { file: 0, place: 80 } }, error };
         assert_eq!(record(CodeRecordError::NoTabledFn { tabled: item }).scope(), Scope::One, "a record with no tabled fn is the instance's");
         let store = CodeRecordError::Store(StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) });
         assert_eq!(carried(record(store)).scope(), Scope::Suite, "control: a carried store fault stops the suite");

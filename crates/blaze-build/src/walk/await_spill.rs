@@ -372,7 +372,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         RematConst::ConstBlock { expr } => {
                             let adts = self.adts;
                             let owner = self.body.owner;
-                            let record = adts.const_block_value(owner, expr, self.args).ok_or(BuildError::NoConstBlockValue { expr, owner })?;
+                            let record = adts.const_block_record(owner, expr, self.args).ok_or(BuildError::NoConstBlockValue { expr, owner })?;
                             self.const_record_value(expr, record)?
                         }
                         RematConst::StrLit { expr } => self.str_lit(expr)?,

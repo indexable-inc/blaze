@@ -3,7 +3,7 @@
 //! released. A `static` cell an earlier execution set stays set, as one set before the model:
 //! its initializer must do no operation the model sees.
 
-use std::{fmt, panic::Location, sync::atomic::AtomicU64 as Id};
+use core::{fmt, panic::Location, sync::atomic::AtomicU64 as Id};
 
 use crate::rt::{self, Kind, Op, Runtime, locks::Found};
 

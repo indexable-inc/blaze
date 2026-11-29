@@ -31,7 +31,6 @@ fn a_clean_body_never_records_an_unknown_type() {
     use crate::portable::PNode;
     use crate::world::Needs;
     use crate::InferCtx;
-    use blaze_own::Alloc;
     let mut fx = Fx::new();
     let unit = fx.unit();
     let err = fx.ty(PNode::Error);
@@ -44,8 +43,8 @@ fn a_clean_body_never_records_an_unknown_type() {
     let call = b.call(callee_e, &[]);
     let s0 = b.semi(call);
     let root = b.block(&[s0], None);
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let got = check_with(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(Alloc::global()), Plant::None, Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+    let got = check_with(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), Plant::None, blaze_own::testing::heap().alloc());
     match got {
         Err(CheckError::UnknownInCleanBody { at }) => assert_eq!(at, Recorded::ExprTy(call)),
         Ok(Outcome::Done(c)) => panic!("a clean record with an unknown type passed: {} diagnostics", c.diags.len()),
@@ -65,7 +64,6 @@ fn an_expression_no_list_holds_is_refused_by_name() {
     use crate::fixture::Fx;
     use crate::world::Needs;
     use crate::{InferCtx, check_with};
-    use blaze_own::Alloc;
     let mut fx = Fx::new();
     let unit = fx.unit();
     let owner = fx.func("f", 0, &[], unit, Vec::new());
@@ -73,8 +71,8 @@ fn an_expression_no_list_holds_is_refused_by_name() {
     let mut b = Bb::new();
     let orphan = b.int(None);
     let root = b.block(&[], None);
-    let mut cx = InferCtx::new_in(Alloc::global());
-    match check_with(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(Alloc::global()), Plant::None, Alloc::global()) {
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+    match check_with(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), Plant::None, blaze_own::testing::heap().alloc()) {
         Err(CheckError::Malformed(Malformed::Unreached(x))) => assert_eq!(x, orphan),
         other => panic!("an unplaced literal must be refused as unreached: {:?}", other.map(|_| ())),
     }
@@ -156,7 +154,6 @@ fn an_impl_header_with_self_first_is_refused_by_name() {
     use crate::error::CheckError;
     use crate::{InferCtx, Outcome, check_with};
     use crate::world::Needs;
-    use blaze_own::Alloc;
     let (mut fx, s) = rung_7c();
     let bad = fx.key_of("impl From<Missing> for Error");
     let from = fx.key_of("From");
@@ -172,8 +169,8 @@ fn an_impl_header_with_self_first_is_refused_by_name() {
     let unit = b.tuple(&[]);
     let call = b.call(ok, &[unit]);
     let root = b.block(&[s0], Some(call));
-    let mut cx = InferCtx::new_in(Alloc::global());
-    match check_with(&b.view(s.main, root), &fx, &mut cx, &Needs::new_in(Alloc::global()), Plant::None, Alloc::global()) {
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+    match check_with(&b.view(s.main, root), &fx, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), Plant::None, blaze_own::testing::heap().alloc()) {
         Err(CheckError::ImplTraitArity { impl_, trait_, expected, got }) => {
             assert_eq!((impl_, trait_, expected, got), (bad, from, 1, 2));
         }
@@ -411,7 +408,7 @@ fn question_mark_on_result_with_the_same_error_type() {
 fn selected_impl(fx: &crate::fixture::Fx, tr: crate::ids::ItemKey, mut c: crate::Checked<'static>) -> Option<crate::ids::ItemKey> {
     let i = c.callees.column::<0>().iter().position(|&x| x == ExprId(6)).expect("a callee at 6");
     let args: Vec<crate::portable::PTy> = c.types.view().list(c.callees.column::<2>()[i]).expect("the callee's arguments in the body's table").to_vec();
-    crate::instance::select_impl(fx, tr, &args, &mut c.types, blaze_own::Alloc::global()).expect("selects").map(|(imp, _)| imp)
+    crate::instance::select_impl(fx, tr, &args, &mut c.types, blaze_own::testing::heap().alloc()).expect("selects").map(|(imp, _)| imp)
 }
 
 /// The Reference, expr.try: "If applied to `None`, it returns `None` from the enclosing

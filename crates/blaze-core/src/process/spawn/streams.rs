@@ -39,7 +39,7 @@ pub(in crate::process) struct Start<'a> {
 }
 
 pub(in crate::process) struct Started {
-    pub(in crate::process) pid: libc::pid_t,
+    pub(in crate::process) pid: blaze_sys::posix::types::pid_t,
     #[cfg(target_os = "linux")]
     pub(in crate::process) pidfd: OwnedFd,
     /// The read ends of the streams asked as [`Output::Pipe`].
@@ -51,7 +51,7 @@ pub(in crate::process) struct Started {
 pub(in crate::process) fn spawn_streams(program: &Program<'_>, start: &Start<'_>) -> Result<Started, StartError> {
     let plan = Plan::named(program, start.arg0)?;
     let stdin_child = match start.streams.stdin {
-        Input::Null => open(c"/dev/null", libc::O_RDONLY)?,
+        Input::Null => open(c"/dev/null", blaze_sys::posix::io::OpenFlags::READ)?,
         Input::Inherit => inherited(0)?,
     };
     let (stdout, stdout_child) = output(start.streams.stdout, 1)?;
@@ -61,8 +61,8 @@ pub(in crate::process) fn spawn_streams(program: &Program<'_>, start: &Start<'_>
     #[cfg(target_os = "linux")]
     {
         // The pid the child checks `getppid` against after arming; 0: not armed.
-        // SAFETY: no arguments; always succeeds (getpid(2)).
-        let parent = if start.parent_death { unsafe { libc::getpid() } } else { 0 };
+        // No arguments; always succeeds (getpid(2)).
+        let parent = if start.parent_death { blaze_sys::posix::thread::getpid() } else { 0 };
         let child = super::ChildAsk { procs: -1, extra: start.extra, group: start.group, session: start.session, parent, confine: start.confine };
         match while_busy(|| super::clone(&plan, fds, &child))? {
             super::Cloned::Started { pid, pidfd } => Ok(Started { pid, pidfd, stdout, stderr }),
@@ -91,20 +91,18 @@ fn output(chosen: Output, own: RawFd) -> io::Result<(Option<OwnedFd>, OwnedFd)> 
             let (read, write) = pipe()?;
             Ok((Some(read), write))
         }
-        Output::Null => Ok((None, open(c"/dev/null", libc::O_WRONLY)?)),
+        Output::Null => Ok((None, open(c"/dev/null", blaze_sys::posix::io::OpenFlags::WRITE)?)),
         Output::Inherit => Ok((None, inherited(own)?)),
     }
 }
 
 /// A copy of this process's descriptor `own` (0, 1 or 2) past 2, closed on exec.
 fn inherited(own: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: no pointers; on a closed `own` the call fails with EBADF, which is returned.
-    let copied = unsafe { libc::fcntl(own, libc::F_DUPFD_CLOEXEC, 3) };
-    if copied < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call made it; owned once from here.
-    Ok(unsafe { OwnedFd::from_raw_fd(copied) })
+    // On a closed `own` the call fails with EBADF, which is returned.
+    let copied = blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(own), 3, true)
+        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    // SAFETY: the call made it; owned once from here, handed from blaze-sys's owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(copied.into_raw()) })
 }
 
 #[cfg(test)]
@@ -125,14 +123,14 @@ mod tests {
         let program = Program { program: Path::new("/bin/sh"), args: &args, env: &env, dir: Path::new("/") };
         let named = Plan::named(&program, Some(OsStr::new("tempo"))).expect("a plan");
         // SAFETY: argv[0] and argv[1] are NUL-terminated strings the plan keeps.
-        let first = unsafe { std::ffi::CStr::from_ptr(named.argv[0]) };
+        let first = unsafe { core::ffi::CStr::from_ptr(named.argv[0]) };
         // SAFETY: as above.
-        let second = unsafe { std::ffi::CStr::from_ptr(named.argv[1]) };
+        let second = unsafe { core::ffi::CStr::from_ptr(named.argv[1]) };
         assert_eq!(first.to_bytes(), b"tempo");
         assert_eq!(second.to_bytes(), b"one");
         let plain = Plan::named(&program, None).expect("a plan");
         // SAFETY: as above.
-        let first = unsafe { std::ffi::CStr::from_ptr(plain.argv[0]) };
+        let first = unsafe { core::ffi::CStr::from_ptr(plain.argv[0]) };
         assert_eq!(first.to_bytes(), b"/bin/sh");
         assert!(Plan::named(&program, Some(OsStr::new("a\0b"))).is_err(), "a NUL in argv[0] is refused");
         println!("spawn plan: argv[0] is the name asked, the path otherwise");

@@ -1,4 +1,4 @@
-//! A `&str` CONSTANT AS A PATTERN, run whole (`run_with`, the new front end) to a status.
+//! A `&str` CONSTANT AS A PATTERN, run whole (`run::run`) to a status.
 //!
 //! The stop (t1800, tempo's tests): serde_json 1.0.150's `serialize_struct(self, name:
 //! &'static str, ..)` (value/ser.rs:276) matches `match name { crate::number::TOKEN => ..,
@@ -55,7 +55,7 @@ fn pick(name: &'static str) -> i32 {
 fn run_whole(text: &str) -> u8 {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_ladder::run::OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("the whole program's run: {e}"))
 }
 

@@ -15,15 +15,17 @@
 //!   commits (every commit that returned, all of a cut commit or none of it, nothing put after
 //!   the last), and every record a later process finds by key reads its exact bytes.
 //!
-//! The planted controls, each caught in its own words: a view that reads what was published by
-//! the time of the read, not the take (`SnapshotPlant::SeesLater`), and a take whose block
-//! watermark misses the last record's bytes, as an index published before its bytes would
-//! leave it (`SnapshotPlant::ShortWatermark`). Chunk reuse while a reader holds the arena has no
+//! The planted controls, each caught as its own [`ArenaBroken`] variant (D165): a view that reads
+//! what was published by the time of the read, not the take (`SnapshotPlant::SeesLater`,
+//! [`ArenaBroken::Later`]), and a take whose block watermark misses the last record's bytes, as
+//! an index published before its bytes would leave it (`SnapshotPlant::ShortWatermark`,
+//! [`ArenaBroken::Unpublished`]). Chunk reuse while a reader holds the arena has no
 //! control here: it cannot be written in safe code (a shared `Arena` has no `&mut`, and a commit
 //! starts a new arena), the type is the guard (rule 73).
 //!
 //! The model is `value(n)` under `key(n)`, never another store's answer.
 
+use core::fmt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -36,16 +38,16 @@ use blaze_core::{
 use blaze_ids::ContentId;
 use blaze_keyed::{
     kind::{Namespace, Tag},
-    store::StoreError,
+    store::{Put, StoreError},
 };
 use blaze_mem::{Frame, Kept};
-use blaze_sim::{Broke, Config as SimConfig, Tape};
+use blaze_sim::{Broken, Config as SimConfig, Tape};
 
 use super::{
     Visibility,
     core::{Liveness, PlainConfig, Plant, TAGS},
     driven::{Cut, Driven},
-    lent::{Lent, LentError},
+    lent::{Lent, LentError, NotInPlace},
     snapshot::{Snapshot, SnapshotError, SnapshotPlant},
     test_root,
 };
@@ -57,12 +59,146 @@ const TAG: Tag = Tag(1);
 const KEYS: u32 = 40;
 const READERS: usize = 3;
 
-const OTHER_BYTES: &str = "read another key's bytes, or bytes no key was put with";
-const LATER: &str = "a snapshot taken at seq N saw a record put after it";
-const ABSENT: &str = "a key put before the take was absent through the snapshot";
-const UNPUBLISHED: &str = "a record the snapshot's runs name had bytes past its block watermark";
-const LOST: &str = "a kill lost a record of a commit that returned, or kept part of a commit";
-const KEPT_UNCOMMITTED: &str = "a kill kept a record put after the last commit";
+/// Where a read that broke the invariant was made.
+#[derive(Clone, Copy, Debug)]
+enum Through {
+    Snapshot,
+    Lent,
+    AfterKill,
+    AfterCutCommit,
+}
+
+/// What broke a history (D165): one variant per invariant, so a control names the one it must
+/// trip as a pattern, and the store's own refusals carried as their typed errors (moved in, so
+/// nothing is dropped: errors-must-be-handled.md). `Display` is only what a person reads.
+#[derive(Debug)]
+enum ArenaBroken {
+    /// A read gave another key's bytes, or bytes no key was put with.
+    OtherBytes { key: u32, through: Through },
+    /// A snapshot taken at seq N saw a record put after it.
+    Later { key: u32, arena_seen: (u32, u32), segments: usize },
+    /// A key put before the take was absent through the snapshot.
+    Absent { key: u32, arena_seen: (u32, u32), segments: usize },
+    /// A record the snapshot's runs name had bytes past its block watermark.
+    Unpublished { key: u32, arena_seen: (u32, u32) },
+    /// Through the `Lent`, a key read that was never put.
+    NeverPut { key: u32 },
+    /// Through the `Lent`, a key put and absent.
+    PutAbsent { key: u32 },
+    /// A key read from the arena after its commit.
+    ArenaAfterCommit { key: u32 },
+    /// An own put not lent in place under `InArena`.
+    NotInPlace { key: u32, why: NotInPlace },
+    /// An own put's in-place bytes are not the bytes lent.
+    InPlaceElsewhere { key: u32 },
+    /// A kill lost a record of a commit that returned.
+    Lost { key: u32 },
+    /// A cut commit kept part of itself, or one that returned lost any of it.
+    CutPartial { kept: usize, of: usize, returned: bool },
+    /// A kill kept a record put after the last commit.
+    KeptUncommitted { key: u32 },
+    /// The two visibilities' puts of one key said different things.
+    PutsDiffer { key: u32, after: Put, arena: Put },
+    /// The two visibilities' commit number `commit` wrote different segments.
+    SegmentsDiffer { commit: u32, after: usize, arena: usize },
+    /// The two visibilities read different bytes after the last commit.
+    VisibilitiesRead { key: u32 },
+    /// Checkpoints at drawn points and one commit hold different bytes.
+    CheckpointsRead { key: u32, boundaries: u32 },
+    /// Checkpoints at drawn points and one commit give different answer pointers.
+    PointerDiffers { checkpoints: Option<Key>, once: Option<Key>, boundaries: u32 },
+    /// The store names a root this history never set.
+    UnknownRoot { name: String },
+    /// A root that survived a kill names a record the store does not hold: its own (`key`
+    /// `None`) or key `key`.
+    Hole { root: String, key: Option<u32> },
+    /// A root names key `key`, which read another key's bytes.
+    RootOtherBytes { root: String, key: u32 },
+    /// The store did not open in process `process`.
+    Open { process: u64, why: StoreError },
+    /// The `Lent` refused a step of the history (`doing`, of key `key` where it has one).
+    Refused { doing: &'static str, key: Option<u32>, why: LentError },
+    /// The `Lent` refused a step about root `root` (`doing`, of key `key` where it has one).
+    RootRefused { root: String, doing: &'static str, key: Option<u32>, why: LentError },
+    /// A snapshot could not be taken (`key` `None`), or a read of key `key` through it was refused.
+    Snapshot { key: Option<u32>, why: SnapshotError },
+}
+
+impl fmt::Display for ArenaBroken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArenaBroken::OtherBytes { key, through } => write!(f, "{through:?}: key {key} read another key's bytes, or bytes no key was put with"),
+            ArenaBroken::Later { key, arena_seen, segments } => write!(f, "a snapshot taken at seq N saw a record put after it (key {key}, arena seen {arena_seen:?}, {segments} segments)"),
+            ArenaBroken::Absent { key, arena_seen, segments } => write!(f, "a key put before the take was absent through the snapshot (key {key}, arena seen {arena_seen:?}, {segments} segments)"),
+            ArenaBroken::Unpublished { key, arena_seen } => write!(f, "a record the snapshot's runs name had bytes past its block watermark (key {key}, arena seen {arena_seen:?})"),
+            ArenaBroken::NeverPut { key } => write!(f, "through the Lent, key {key} read but never put"),
+            ArenaBroken::PutAbsent { key } => write!(f, "through the Lent, key {key} put and absent"),
+            ArenaBroken::ArenaAfterCommit { key } => write!(f, "key {key} was read from the arena after its commit"),
+            ArenaBroken::NotInPlace { key, why } => write!(f, "an own put of key {key} was not in place under InArena: {why}"),
+            ArenaBroken::InPlaceElsewhere { key } => write!(f, "key {key}: in place is not the bytes lent"),
+            ArenaBroken::Lost { key } => write!(f, "a kill lost a record of a commit that returned (key {key})"),
+            ArenaBroken::CutPartial { kept, of, returned } => write!(f, "a cut commit kept {kept} of {of} (returned: {returned}): a commit is all or nothing, and all when it returned"),
+            ArenaBroken::KeptUncommitted { key } => write!(f, "a kill kept a record put after the last commit (key {key})"),
+            ArenaBroken::PutsDiffer { key, after, arena } => write!(f, "key {key}: AfterCommit's put said {after:?}, InArena's {arena:?}"),
+            ArenaBroken::SegmentsDiffer { commit, after, arena } => write!(f, "commit {commit}: AfterCommit wrote {after} segments, InArena {arena}, or other ones"),
+            ArenaBroken::VisibilitiesRead { key } => write!(f, "key {key}: the two visibilities read different bytes after the last commit"),
+            ArenaBroken::CheckpointsRead { key, boundaries } => write!(f, "key {key}: {boundaries} checkpoints and one commit hold different bytes"),
+            ArenaBroken::PointerDiffers { checkpoints, once, boundaries } => write!(f, "the answer pointer differs: {checkpoints:?} after {boundaries} checkpoints, {once:?} after one commit"),
+            ArenaBroken::UnknownRoot { name } => write!(f, "the store names a root `{name}` this history never set"),
+            ArenaBroken::Hole { root, key: None } => write!(f, "a root that survived a kill names a record the store does not hold: root `{root}`'s own record"),
+            ArenaBroken::Hole { root, key: Some(key) } => write!(f, "a root that survived a kill names a record the store does not hold: root `{root}` names key {key}"),
+            ArenaBroken::RootOtherBytes { root, key } => write!(f, "root `{root}` names key {key}, which read another key's bytes"),
+            ArenaBroken::Open { process, why } => write!(f, "the store did not open in process {process}: {why}"),
+            ArenaBroken::Refused { doing, key: None, why } => write!(f, "{doing} was refused: {why}"),
+            ArenaBroken::Refused { doing, key: Some(key), why } => write!(f, "{doing} of key {key} was refused: {why}"),
+            ArenaBroken::RootRefused { root, doing, key: None, why } => write!(f, "root `{root}`: {doing} was refused: {why}"),
+            ArenaBroken::RootRefused { root, doing, key: Some(key), why } => write!(f, "root `{root}`: {doing} (key {key}) was refused: {why}"),
+            ArenaBroken::Snapshot { key: None, why } => write!(f, "a snapshot could not be taken: {why}"),
+            ArenaBroken::Snapshot { key: Some(key), why } => write!(f, "a snapshot read of key {key} was refused: {why}"),
+        }
+    }
+}
+
+/// The oracle's finding.
+type Broke = Broken<ArenaBroken>;
+
+/// The `Lent`'s refusal of `doing` (of key `key`), as the oracle's finding: the error moved in.
+fn refused(doing: &'static str, key: Option<u32>, why: LentError) -> Broke {
+    Broken::Oracle(ArenaBroken::Refused { doing, key, why })
+}
+
+/// The `Lent`'s refusal of `doing` about root `root` (of key `key`): the error moved in.
+fn root_refused(root: &str, doing: &'static str, key: Option<u32>, why: LentError) -> Broke {
+    Broken::Oracle(ArenaBroken::RootRefused { root: String::from(root), doing, key, why })
+}
+
+/// A finding of the oracle's own.
+fn oracle(broken: ArenaBroken) -> Broke {
+    Broken::Oracle(broken)
+}
+
+blaze_sim::plants! {
+    /// The bugs of [`SnapshotPlant`] an `InArena` view can have (the others are
+    /// snapshot_tests.rs's: an arena history does not trip them, and [`blaze_sim::controls`]
+    /// runs every plant of the enum it is given).
+    enum ArenaPlant breaks ArenaBroken {
+        None,
+        /// [`SnapshotPlant::SeesLater`].
+        SeesLater => ArenaBroken::Later { .. },
+        /// [`SnapshotPlant::ShortWatermark`].
+        ShortWatermark => ArenaBroken::Unpublished { .. },
+    }
+}
+
+impl ArenaPlant {
+    fn snapshot(self) -> SnapshotPlant {
+        match self {
+            ArenaPlant::None => SnapshotPlant::None,
+            ArenaPlant::SeesLater => SnapshotPlant::SeesLater,
+            ArenaPlant::ShortWatermark => SnapshotPlant::ShortWatermark,
+        }
+    }
+}
 
 const REACH: &[&str] = &[
     "a key put and not committed was read through a snapshot",
@@ -111,7 +247,7 @@ fn open(sim: Sim, process: u64, boot: u64, root: &Frame, visibility: Visibility)
 }
 
 fn open_durable(sim: Sim, process: u64, boot: u64, root: &Frame, visibility: Visibility, durable: bool) -> Result<Store<'_>, Broke> {
-    let store = Driven::with(sim, Path::new("/sim"), cfg(process, boot, root, durable), root).map_err(|why| Broke::Oracle(format!("the store did not open in process {process}: {why}")))?;
+    let store = Driven::with(sim, Path::new("/sim"), cfg(process, boot, root, durable), root).map_err(|why| oracle(ArenaBroken::Open { process, why }))?;
     Ok(Lent::with_visibility(store, root, visibility))
 }
 
@@ -145,20 +281,19 @@ struct Reader<'f> {
 
 fn sweep(tape: &Tape, reader: &Reader<'_>, put: &BTreeSet<u32>, committed: &BTreeSet<u32>) -> Result<(), Broke> {
     for n in 0..=KEYS {
+        let arena_seen = reader.snapshot.arena_seen();
         let got = match reader.snapshot.get(&key(n)) {
             Ok(got) => got,
-            Err(SnapshotError::Unpublished { .. }) => return Err(Broke::Oracle(format!("{UNPUBLISHED} (key {n}, arena seen {:?})", reader.snapshot.arena_seen()))),
-            Err(why) => return Err(Broke::Oracle(format!("a snapshot read of key {n} was refused: {why}"))),
+            Err(SnapshotError::Unpublished { .. }) => return Err(oracle(ArenaBroken::Unpublished { key: n, arena_seen })),
+            Err(why) => return Err(oracle(ArenaBroken::Snapshot { key: Some(n), why })),
         };
         let was = reader.seen.contains(&n);
-        let why = match got {
-            Some(bytes) if bytes != value(n).as_slice() => Some(OTHER_BYTES),
-            Some(_) if !was => Some(LATER),
-            None if was => Some(ABSENT),
-            _ => None,
-        };
-        if let Some(why) = why {
-            return Err(Broke::Oracle(format!("{why} (key {n}, arena seen {:?}, {} segments)", reader.snapshot.arena_seen(), reader.snapshot.segments())));
+        let segments = reader.snapshot.segments();
+        match got {
+            Some(bytes) if bytes != value(n).as_slice() => return Err(oracle(ArenaBroken::OtherBytes { key: n, through: Through::Snapshot })),
+            Some(_) if !was => return Err(oracle(ArenaBroken::Later { key: n, arena_seen, segments })),
+            None if was => return Err(oracle(ArenaBroken::Absent { key: n, arena_seen, segments })),
+            _ => {}
         }
         if got.is_some() && !committed.contains(&n) {
             tape.reached("a key put and not committed was read through a snapshot");
@@ -174,25 +309,25 @@ fn sweep(tape: &Tape, reader: &Reader<'_>, put: &BTreeSet<u32>, committed: &BTre
 /// shared arena), every other key is absent.
 fn through_lent(tape: &Tape, lent: &Store<'_>, put: &BTreeSet<u32>, committed: &BTreeSet<u32>) -> Result<(), Broke> {
     for n in 0..=KEYS {
-        let got = lent.get(&key(n)).map_err(|why| Broke::Oracle(format!("a read of key {n} was refused: {why}")))?;
+        let got = lent.get(&key(n)).map_err(|why| refused("a read", Some(n), why))?;
         match got {
-            Some(got) if got.bytes != value(n).as_slice() => return Err(Broke::Oracle(format!("through the Lent, key {n} {OTHER_BYTES}"))),
+            Some(got) if got.bytes != value(n).as_slice() => return Err(oracle(ArenaBroken::OtherBytes { key: n, through: Through::Lent })),
             Some(got) => {
                 if !put.contains(&n) {
-                    return Err(Broke::Oracle(format!("through the Lent, key {n} read but never put")));
+                    return Err(oracle(ArenaBroken::NeverPut { key: n }));
                 }
                 if got.own {
                     if committed.contains(&n) {
-                        return Err(Broke::Oracle(format!("key {n} was read from the arena after its commit")));
+                        return Err(oracle(ArenaBroken::ArenaAfterCommit { key: n }));
                     }
-                    let in_place = got.in_place().map_err(|why| Broke::Oracle(format!("an own put of key {n} was not in place under InArena: {why}")))?;
+                    let in_place = got.in_place().map_err(|why| oracle(ArenaBroken::NotInPlace { key: n, why }))?;
                     if in_place.bytes().as_ptr() != got.bytes.as_ptr() {
-                        return Err(Broke::Oracle(format!("key {n}: in place is not the bytes lent")));
+                        return Err(oracle(ArenaBroken::InPlaceElsewhere { key: n }));
                     }
                     tape.reached("an own put was read in place from the shared arena");
                 }
             }
-            None if put.contains(&n) => return Err(Broke::Oracle(format!("through the Lent, key {n} put and absent"))),
+            None if put.contains(&n) => return Err(oracle(ArenaBroken::PutAbsent { key: n })),
             None => {}
         }
     }
@@ -200,7 +335,7 @@ fn through_lent(tape: &Tape, lent: &Store<'_>, put: &BTreeSet<u32>, committed: &
 }
 
 fn take<'f>(lent: &Store<'f>, plant: SnapshotPlant) -> Result<Snapshot<&'f Frame>, Broke> {
-    lent.snapshot_planted(*lent.alloc(), plant).map_err(|why| Broke::Oracle(format!("a snapshot could not be taken: {why}")))
+    lent.snapshot_planted(*lent.alloc(), plant).map_err(|why| oracle(ArenaBroken::Snapshot { key: None, why }))
 }
 
 fn reopen<'f>(lent: Store<'f>, power: bool, process: &mut u64, boot: &mut u64) -> Result<Store<'f>, Broke> {
@@ -220,18 +355,19 @@ fn reopen<'f>(lent: Store<'f>, power: bool, process: &mut u64, boot: &mut u64) -
 /// of `lost` (put after the last commit), and what it finds reads exact bytes.
 fn after_kill(lent: &Store<'_>, committed: &BTreeSet<u32>, lost: &BTreeSet<u32>) -> Result<(), Broke> {
     for n in 0..=KEYS {
-        let got = lent.get(&key(n)).map_err(|why| Broke::Oracle(format!("a read after a kill of key {n} was refused: {why}")))?;
+        let got = lent.get(&key(n)).map_err(|why| refused("a read after a kill", Some(n), why))?;
         match got {
-            Some(got) if got.bytes != value(n).as_slice() => return Err(Broke::Oracle(format!("after a kill, key {n} {OTHER_BYTES}"))),
-            Some(_) if lost.contains(&n) && !committed.contains(&n) => return Err(Broke::Oracle(format!("{KEPT_UNCOMMITTED} (key {n})"))),
-            None if committed.contains(&n) => return Err(Broke::Oracle(format!("{LOST} (key {n})"))),
+            Some(got) if got.bytes != value(n).as_slice() => return Err(oracle(ArenaBroken::OtherBytes { key: n, through: Through::AfterKill })),
+            Some(_) if lost.contains(&n) && !committed.contains(&n) => return Err(oracle(ArenaBroken::KeptUncommitted { key: n })),
+            None if committed.contains(&n) => return Err(oracle(ArenaBroken::Lost { key: n })),
             _ => {}
         }
     }
     Ok(())
 }
 
-fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
+fn history(tape: &Tape, plant: ArenaPlant) -> Result<(), Broke> {
+    let plant = plant.snapshot();
     let seed = tape.next_u64("sim seed");
     let ops = tape.vec(1..=60, "ops", op);
     let (mut process, mut boot) = (1u64, 1u64);
@@ -243,13 +379,13 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
     for op in ops {
         match op {
             Op::Put(n) => {
-                lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| Broke::Oracle(format!("a put of key {n} was refused: {why}")))?;
+                lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| refused("a put", Some(n), why))?;
                 if !committed.contains(&n) {
                     pending.insert(n);
                 }
             }
             Op::Commit => {
-                lent.commit().map_err(|why| Broke::Oracle(format!("a commit failed: {why}")))?;
+                lent.commit().map_err(|why| refused("a commit", None, why))?;
                 committed.append(&mut pending);
             }
             Op::Take(at) => {
@@ -271,19 +407,19 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
                 readers.iter_mut().for_each(|reader| *reader = None);
                 let cut: BTreeSet<u32> = core::mem::take(&mut pending);
                 lent.cut(Some(Cut::After(after)));
-                let returned = lent.commit().is_ok();
+                let returned = super::lent::reached_or_cut(lent.commit()).map_err(|why| refused("a cut commit (by more than the cut)", None, why))?;
                 lent = reopen(lent, true, &mut process, &mut boot)?;
                 // All of the cut commit or none of it (all when it returned: durable).
                 let mut kept = 0usize;
                 for &n in &cut {
-                    match lent.get(&key(n)).map_err(|why| Broke::Oracle(format!("a read after a cut commit was refused: {why}")))? {
-                        Some(got) if got.bytes != value(n).as_slice() => return Err(Broke::Oracle(format!("after a cut commit, key {n} {OTHER_BYTES}"))),
+                    match lent.get(&key(n)).map_err(|why| refused("a read after a cut commit", Some(n), why))? {
+                        Some(got) if got.bytes != value(n).as_slice() => return Err(oracle(ArenaBroken::OtherBytes { key: n, through: Through::AfterCutCommit })),
                         Some(_) => kept += 1,
                         None => {}
                     }
                 }
                 if (kept != 0 && kept != cut.len()) || (returned && kept != cut.len()) {
-                    return Err(Broke::Oracle(format!("{LOST} (a cut commit kept {kept} of {}, returned: {returned})", cut.len())));
+                    return Err(oracle(ArenaBroken::CutPartial { kept, of: cut.len(), returned }));
                 }
                 if kept == cut.len() {
                     committed.extend(cut);
@@ -306,19 +442,15 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
 /// prefix of whole commits whose every record reads its exact bytes.
 #[test]
 fn the_shared_arena_reads_every_put_before_the_take_and_a_kill_keeps_whole_commits() {
-    blaze_sim::check(SimConfig::DEFAULT.must_reach(REACH), |tape| history(tape, SnapshotPlant::None));
+    blaze_sim::check(SimConfig::DEFAULT.must_reach(REACH), |tape| history(tape, ArenaPlant::None));
 }
 
-/// Control: a view bounded by nothing it took sees a record put (and sealed) after its take.
+/// Controls: a view bounded by nothing it took sees a record put (and sealed) after its take
+/// ([`ArenaBroken::Later`]); a block watermark short of the last record's bytes, its run
+/// published first ([`ArenaBroken::Unpublished`]).
 #[test]
-fn the_oracle_catches_a_snapshot_that_sees_a_later_put() {
-    blaze_sim::control(SimConfig::cases(256), SnapshotPlant::None, SnapshotPlant::SeesLater, LATER, history);
-}
-
-/// Control: a block watermark short of the last record's bytes (its run published first).
-#[test]
-fn the_oracle_catches_a_run_published_before_its_bytes() {
-    blaze_sim::control(SimConfig::cases(256), SnapshotPlant::None, SnapshotPlant::ShortWatermark, UNPUBLISHED, history);
+fn the_oracle_catches_every_arena_plant() {
+    blaze_sim::controls(SimConfig::cases(256), history);
 }
 
 /// Under `InArena`, a snapshot of puts NOT committed is read from eight threads at once (only
@@ -388,27 +520,27 @@ fn the_two_visibilities_write_the_same_segments() {
         for op in ops.iter().copied().chain([None]) {
             match op {
                 Some(n) => {
-                    let a = after.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| Broke::Oracle(format!("AfterCommit put {n}: {why}")))?;
-                    let b = arena.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| Broke::Oracle(format!("InArena put {n}: {why}")))?;
+                    let a = after.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| refused("AfterCommit's put", Some(n), why))?;
+                    let b = arena.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| refused("InArena's put", Some(n), why))?;
                     if a != b {
-                        return Err(Broke::Oracle(format!("key {n}: AfterCommit's put said {a:?}, InArena's {b:?}")));
+                        return Err(oracle(ArenaBroken::PutsDiffer { key: n, after: a, arena: b }));
                     }
                 }
                 None => {
-                    let a = after.commit().map_err(|why| Broke::Oracle(format!("AfterCommit commit: {why}")))?;
-                    let b = arena.commit().map_err(|why| Broke::Oracle(format!("InArena commit: {why}")))?;
+                    let a = after.commit().map_err(|why| refused("AfterCommit's commit", None, why))?;
+                    let b = arena.commit().map_err(|why| refused("InArena's commit", None, why))?;
                     if a.segments[..] != b.segments[..] {
-                        return Err(Broke::Oracle(format!("commit {commits}: AfterCommit wrote segments {:x?}, InArena {:x?}", &a.segments[..], &b.segments[..])));
+                        return Err(oracle(ArenaBroken::SegmentsDiffer { commit: commits, after: a.segments.len(), arena: b.segments.len() }));
                     }
                     commits += 1;
                 }
             }
         }
         for n in 0..=KEYS {
-            let a = after.get(&key(n)).map_err(|why| Broke::Oracle(format!("AfterCommit get {n}: {why}")))?.map(|got| got.bytes.to_vec());
-            let b = arena.get(&key(n)).map_err(|why| Broke::Oracle(format!("InArena get {n}: {why}")))?.map(|got| got.bytes.to_vec());
+            let a = after.get(&key(n)).map_err(|why| refused("AfterCommit's get", Some(n), why))?.map(|got| got.bytes.to_vec());
+            let b = arena.get(&key(n)).map_err(|why| refused("InArena's get", Some(n), why))?.map(|got| got.bytes.to_vec());
             if a != b {
-                return Err(Broke::Oracle(format!("key {n}: the two visibilities read different bytes after the last commit")));
+                return Err(oracle(ArenaBroken::VisibilitiesRead { key: n }));
             }
         }
         Ok(())
@@ -431,30 +563,30 @@ fn checkpoints_at_any_points_give_the_same_records_and_answer_pointer() {
         let mut boundaries = 0u32;
         for &(n, checkpoint) in &puts {
             for lent in [&checkpoints, &once] {
-                lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| Broke::Oracle(format!("put {n}: {why}")))?;
+                lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| refused("a put", Some(n), why))?;
             }
             if checkpoint {
-                checkpoints.commit().map_err(|why| Broke::Oracle(format!("a checkpoint: {why}")))?;
+                checkpoints.commit().map_err(|why| refused("a checkpoint", None, why))?;
                 boundaries += 1;
             }
         }
         // The answer's pointer: to the last record put, written by the commit after the answer.
         let target = key(puts.last().expect("one put at least").0);
         for lent in [&checkpoints, &once] {
-            lent.point(TAG, &key(ANSWER), &target).map_err(|why| Broke::Oracle(format!("the answer's pointer: {why}")))?;
-            lent.commit().map_err(|why| Broke::Oracle(format!("the commit after the answer: {why}")))?;
+            lent.point(TAG, &key(ANSWER), &target).map_err(|why| refused("the answer's pointer", None, why))?;
+            lent.commit().map_err(|why| refused("the commit after the answer", None, why))?;
         }
         for n in 0..=KEYS {
-            let a = checkpoints.get(&key(n)).map_err(|why| Broke::Oracle(format!("get {n}: {why}")))?.map(|got| got.bytes.to_vec());
-            let b = once.get(&key(n)).map_err(|why| Broke::Oracle(format!("get {n}: {why}")))?.map(|got| got.bytes.to_vec());
+            let a = checkpoints.get(&key(n)).map_err(|why| refused("a get", Some(n), why))?.map(|got| got.bytes.to_vec());
+            let b = once.get(&key(n)).map_err(|why| refused("a get", Some(n), why))?.map(|got| got.bytes.to_vec());
             if a != b || a.as_ref().is_some_and(|bytes| bytes[..] != value(n)[..]) {
-                return Err(Broke::Oracle(format!("key {n}: {boundaries} checkpoints and one commit hold different bytes")));
+                return Err(oracle(ArenaBroken::CheckpointsRead { key: n, boundaries }));
             }
         }
-        let a = checkpoints.pointed(TAG, &key(ANSWER)).map_err(|why| Broke::Oracle(format!("pointed: {why}")))?;
-        let b = once.pointed(TAG, &key(ANSWER)).map_err(|why| Broke::Oracle(format!("pointed: {why}")))?;
+        let a = checkpoints.pointed(TAG, &key(ANSWER)).map_err(|why| refused("the answer's pointed", None, why))?;
+        let b = once.pointed(TAG, &key(ANSWER)).map_err(|why| refused("the answer's pointed", None, why))?;
         if a != b || a != Some(target) {
-            return Err(Broke::Oracle(format!("the answer pointer differs: {a:?} after {boundaries} checkpoints, {b:?} after one commit")));
+            return Err(oracle(ArenaBroken::PointerDiffers { checkpoints: a, once: b, boundaries }));
         }
         Ok(())
     });
@@ -468,8 +600,6 @@ fn checkpoints_at_any_points_give_the_same_records_and_answer_pointer() {
 // root with a hole is the breach. Histories of puts and commits, each commit setting a root
 // (in the same commit as records it names, or in the commit after them), process deaths and
 // power cuts at any step (one inside a commit), under both visibilities, durable or not.
-
-const HOLE: &str = "a root that survived a kill names a record the store does not hold";
 
 #[derive(Clone, Debug)]
 enum RootOp {
@@ -494,8 +624,8 @@ fn root_op(tape: &Tape) -> RootOp {
 fn held_now(lent: &Store<'_>) -> Result<BTreeSet<u32>, Broke> {
     let mut held = BTreeSet::new();
     for n in 0..KEYS {
-        match lent.get(&key(n)).map_err(|why| Broke::Oracle(format!("a read of key {n} after a kill was refused: {why}")))? {
-            Some(got) if got.bytes != value(n).as_slice() => return Err(Broke::Oracle(format!("after a kill, key {n} {OTHER_BYTES}"))),
+        match lent.get(&key(n)).map_err(|why| refused("a read after a kill", Some(n), why))? {
+            Some(got) if got.bytes != value(n).as_slice() => return Err(oracle(ArenaBroken::OtherBytes { key: n, through: Through::AfterKill })),
             Some(_) => {
                 held.insert(n);
             }
@@ -510,16 +640,16 @@ fn held_now(lent: &Store<'_>) -> Result<BTreeSet<u32>, Broke> {
 fn roots_whole(tape: &Tape, lent: &Store<'_>, set: &BTreeMap<String, BTreeSet<u32>>) -> Result<(), Broke> {
     for (name, record) in lent.roots().iter() {
         let Some(names) = set.get(name.as_str()) else {
-            return Err(Broke::Oracle(format!("the store names a root `{name}` this history never set")));
+            return Err(oracle(ArenaBroken::UnknownRoot { name: name.clone() }));
         };
-        if lent.get(record).map_err(|why| Broke::Oracle(format!("a read of root `{name}`'s record was refused: {why}")))?.is_none() {
-            return Err(Broke::Oracle(format!("{HOLE}: root `{name}`'s own record")));
+        if lent.get(record).map_err(|why| root_refused(name, "a read of its own record", None, why))?.is_none() {
+            return Err(oracle(ArenaBroken::Hole { root: name.clone(), key: None }));
         }
         for &n in names {
-            match lent.get(&key(n)).map_err(|why| Broke::Oracle(format!("a read of key {n} named by root `{name}` was refused: {why}")))? {
+            match lent.get(&key(n)).map_err(|why| root_refused(name, "a read of a key it names", Some(n), why))? {
                 Some(got) if got.bytes == value(n).as_slice() => {}
-                Some(_) => return Err(Broke::Oracle(format!("root `{name}` names key {n}, which {OTHER_BYTES}"))),
-                None => return Err(Broke::Oracle(format!("{HOLE}: root `{name}` names key {n}"))),
+                Some(_) => return Err(oracle(ArenaBroken::RootOtherBytes { root: name.clone(), key: n })),
+                None => return Err(oracle(ArenaBroken::Hole { root: name.clone(), key: Some(n) })),
             }
         }
         tape.reached("a root that survived a kill was walked whole");
@@ -542,18 +672,30 @@ fn killed<'f>(lent: Store<'f>, power: bool, process: &mut u64, boot: &mut u64, h
     open_rooted(sim, *process, *boot, root, how)
 }
 
+blaze_sim::plants! {
+    /// The bug of the store's [`Plant`] a rooted history is the control of.
+    enum RootPlant breaks ArenaBroken {
+        None,
+        /// [`Plant::KeepsHoledRoot`]: the open skips D200's unrooting.
+        KeepsHoledRoot => ArenaBroken::Hole { .. },
+    }
+}
+
 /// How a rooted history's store is made: its visibility, whether it syncs, and whether its
-/// open skips D200's unrooting (the control, [`Plant::KeepsHoledRoot`]).
+/// open skips D200's unrooting (the control, [`RootPlant::KeepsHoledRoot`]).
 #[derive(Clone, Copy, Debug)]
 struct Rooted {
     visibility: Visibility,
     durable: bool,
-    keeps_holed_root: bool,
+    plant: RootPlant,
 }
 
 fn open_rooted(sim: Sim, process: u64, boot: u64, root: &Frame, how: Rooted) -> Result<Store<'_>, Broke> {
-    let plant = if how.keeps_holed_root { Plant::KeepsHoledRoot } else { Plant::None };
-    let store = Driven::planted(sim, Path::new("/sim"), cfg(process, boot, root, how.durable), root, plant).map_err(|why| Broke::Oracle(format!("the store did not open in process {process}: {why}")))?;
+    let plant = match how.plant {
+        RootPlant::None => Plant::None,
+        RootPlant::KeepsHoledRoot => Plant::KeepsHoledRoot,
+    };
+    let store = Driven::planted(sim, Path::new("/sim"), cfg(process, boot, root, how.durable), root, plant).map_err(|why| oracle(ArenaBroken::Open { process, why }))?;
     Ok(Lent::with_visibility(store, root, how.visibility))
 }
 
@@ -579,7 +721,7 @@ fn rooted_history(tape: &Tape, how: Rooted) -> Result<(), Broke> {
     for op in ops {
         match op {
             RootOp::Put(n) => {
-                lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| Broke::Oracle(format!("a put of key {n} was refused: {why}")))?;
+                lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| refused("a put", Some(n), why))?;
                 if !held.contains(&n) {
                     pending.insert(n);
                 }
@@ -589,14 +731,14 @@ fn rooted_history(tape: &Tape, how: Rooted) -> Result<(), Broke> {
                 if same {
                     let keys: Vec<Key> = all.iter().map(|&n| key(n)).collect();
                     let name = name_root(&all, &mut set);
-                    lent.root(&name, &keys).map_err(|why| Broke::Oracle(format!("root `{name}` was refused: {why}")))?;
-                    lent.commit().map_err(|why| Broke::Oracle(format!("a commit with its root failed: {why}")))?;
+                    lent.root(&name, &keys).map_err(|why| root_refused(&name, "its set", None, why))?;
+                    lent.commit().map_err(|why| root_refused(&name, "the commit it is set in", None, why))?;
                 } else {
-                    lent.commit().map_err(|why| Broke::Oracle(format!("a commit failed: {why}")))?;
+                    lent.commit().map_err(|why| refused("a commit", None, why))?;
                     let keys: Vec<Key> = all.iter().map(|&n| key(n)).collect();
                     let name = name_root(&all, &mut set);
-                    lent.root(&name, &keys).map_err(|why| Broke::Oracle(format!("root `{name}` was refused: {why}")))?;
-                    lent.commit().map_err(|why| Broke::Oracle(format!("a root's own commit failed: {why}")))?;
+                    lent.root(&name, &keys).map_err(|why| root_refused(&name, "its set", None, why))?;
+                    lent.commit().map_err(|why| root_refused(&name, "its own commit", None, why))?;
                 }
                 held = all;
                 pending.clear();
@@ -611,9 +753,10 @@ fn rooted_history(tape: &Tape, how: Rooted) -> Result<(), Broke> {
                 let all: BTreeSet<u32> = held.union(&pending).copied().collect();
                 let keys: Vec<Key> = all.iter().map(|&n| key(n)).collect();
                 let name = name_root(&all, &mut set);
-                lent.root(&name, &keys).map_err(|why| Broke::Oracle(format!("root `{name}` was refused: {why}")))?;
+                lent.root(&name, &keys).map_err(|why| root_refused(&name, "its set", None, why))?;
                 lent.cut(Some(Cut::After(after)));
-                let _ = lent.commit();
+                // Reached or cut, the kill below decides what survives; any other refusal is a finding.
+                super::lent::reached_or_cut(lent.commit()).map_err(|why| root_refused(&name, "a cut commit it is set in (by more than the cut)", None, why))?;
                 lent = kill(lent, true, &mut process, &mut boot)?;
                 roots_whole(tape, &lent, &set)?;
                 held = held_now(&lent)?;
@@ -631,8 +774,8 @@ const ROOT_REACH: &[&str] = &["a root that survived a kill was walked whole"];
 #[test]
 fn a_durable_store_never_keeps_a_root_with_a_hole_under_either_visibility() {
     blaze_sim::check(SimConfig::DEFAULT.must_reach(ROOT_REACH), |tape| {
-        rooted_history(tape, Rooted { visibility: Visibility::AfterCommit, durable: true, keeps_holed_root: false })?;
-        rooted_history(tape, Rooted { visibility: IN_ARENA, durable: true, keeps_holed_root: false })
+        rooted_history(tape, Rooted { visibility: Visibility::AfterCommit, durable: true, plant: RootPlant::None })?;
+        rooted_history(tape, Rooted { visibility: IN_ARENA, durable: true, plant: RootPlant::None })
     });
 }
 
@@ -645,17 +788,18 @@ fn a_durable_store_never_keeps_a_root_with_a_hole_under_either_visibility() {
 #[test]
 fn a_store_that_is_not_durable_never_keeps_a_root_with_a_hole_under_either_visibility() {
     blaze_sim::check(SimConfig::DEFAULT.must_reach(ROOT_REACH), |tape| {
-        rooted_history(tape, Rooted { visibility: Visibility::AfterCommit, durable: false, keeps_holed_root: false })?;
-        rooted_history(tape, Rooted { visibility: IN_ARENA, durable: false, keeps_holed_root: false })
+        rooted_history(tape, Rooted { visibility: Visibility::AfterCommit, durable: false, plant: RootPlant::None })?;
+        rooted_history(tape, Rooted { visibility: IN_ARENA, durable: false, plant: RootPlant::None })
     });
 }
 
 /// Control: the open's unrooting skipped (`Plant::KeepsHoledRoot`), a power cut that tears a
-/// segment a root reaches leaves that root for a reader: the oracle names the hole.
+/// segment a root reaches leaves that root for a reader: the oracle names the hole
+/// ([`ArenaBroken::Hole`]).
 #[test]
 fn the_oracle_catches_an_open_that_keeps_a_root_with_a_hole() {
-    blaze_sim::control(SimConfig::cases(256), false, true, HOLE, |tape, keeps_holed_root| {
-        rooted_history(tape, Rooted { visibility: Visibility::AfterCommit, durable: false, keeps_holed_root })
+    blaze_sim::controls(SimConfig::cases(256), |tape, plant: RootPlant| {
+        rooted_history(tape, Rooted { visibility: Visibility::AfterCommit, durable: false, plant })
     });
 }
 
@@ -671,17 +815,28 @@ fn a_root_naming_a_key_never_put_is_refused_when_set_and_its_twin_is_set() {
             panic!("{visibility:?}: the store did not open");
         };
         lent.put(&key(1), Namespace::LOCAL, TAG, &value(1)).expect("a put");
-        lent.root("twin", &[key(1)]).unwrap_or_else(|why| panic!("{visibility:?}: a root naming this commit's own put was refused: {why}"));
+        // Each refusal matched by variant and panicked on: `unwrap_or_else` drops the `Err` by
+        // its kind (the checker cannot see that the closure only panics).
+        match lent.root("twin", &[key(1)]) {
+            Ok(_) => {}
+            Err(why) => panic!("{visibility:?}: a root naming this commit's own put was refused: {why}"),
+        }
         match lent.root("planted", &[key(1), key(2)]) {
             Err(LentError::Store { why: StoreError::RootNamesUnheld { root: name, key: at }, .. }) => {
                 assert_eq!((name.as_str(), at), ("planted", key(2).0), "{visibility:?}: the refusal names another root or key");
             }
             other => panic!("{visibility:?}: a root naming a key never put was not refused when set: {other:?}"),
         }
-        lent.commit().unwrap_or_else(|why| panic!("{visibility:?}: the commit failed: {why}"));
+        match lent.commit() {
+            Ok(_) => {}
+            Err(why) => panic!("{visibility:?}: the commit failed: {why}"),
+        }
         let named: Vec<String> = lent.roots().into_iter().map(|(name, _)| name).collect();
         assert_eq!(named, vec!["twin".to_owned()], "{visibility:?}: the refused root was set anyway");
-        lent.root("after", &[key(1)]).unwrap_or_else(|why| panic!("{visibility:?}: a root naming a committed key was refused: {why}"));
+        match lent.root("after", &[key(1)]) {
+            Ok(_) => {}
+            Err(why) => panic!("{visibility:?}: a root naming a committed key was refused: {why}"),
+        }
         assert!(lent.put_tally().disk.root_probes >= 4, "{visibility:?}: the root names looked for are not counted");
     }
     println!("set-time guard: a never-put name refused by root and key under both visibilities; the twin set");

@@ -49,8 +49,6 @@ pub mod native_bin;
 #[cfg(feature = "runtime")]
 pub mod native_bin_proto;
 #[cfg(feature = "runtime")]
-pub mod native_bridge;
-#[cfg(feature = "runtime")]
 pub mod native_c;
 #[cfg(feature = "runtime")]
 pub mod native_c_tasks;
@@ -82,6 +80,9 @@ pub mod spawn_records;
 pub mod spawn_route;
 #[cfg(feature = "runtime")]
 pub mod wasm64_runtime;
+// The one boundary to Wasmtime's std-shaped API: the hosts' typed faults and their limiter.
+#[cfg(feature = "runtime")]
+mod wasmtime_edge;
 #[cfg(feature = "runtime")]
 pub mod wire;
 

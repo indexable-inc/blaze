@@ -320,8 +320,8 @@ impl<C: Clock> NativeBinTransport for ChannelTransport<C> {
     }
 }
 
-fn fmt_err(args: fmt::Arguments<'_>) -> blaze_own::AString<'static> {
-    let mut out = AString::new_in(Alloc::global());
+fn fmt_err(args: fmt::Arguments<'_>) -> OwnString<SharedAlloc<'static>> {
+    let mut out = OwnString::new_in(SharedAlloc::global());
     let _ = fmt::Write::write_fmt(&mut out, args);
     out
 }
@@ -356,7 +356,8 @@ fn server_err_to_call_error(err: ServerError) -> CallError {
         },
         ServerError::Position { .. }
         | ServerError::FileUnknown { .. }
-        | ServerError::FileOfSite
+        | ServerError::FileOfDefSite
+        | ServerError::FileOfMadeCall
         | ServerError::FileOfMadeToken => {
             CallError::Refused(fmt_err(format_args!("{err}")).as_str().into())
         }
@@ -626,10 +627,10 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
             if granted_rel_roots.is_empty() {
                 return SnapshotOutcome::Complete(OwnVec::new_in(SharedAlloc::global()));
             }
-            // For `Files::Listed`, snapshot the ACTUAL materialized directory on disk that the
-            // confined worker reads (never just the in-memory `Files::Listed` bytes).
-            if matches!(sb.package().files, Files::Listed(_))
-                && let Some(dir) = paths.manifest_dir
+            // For `Files::Listed` / `Files::Repo`, snapshot the ACTUAL materialized directory on
+            // disk that the confined worker reads (never just the in-memory listing bytes).
+            if matches!(sb.package().files, Files::Listed(_) | Files::Repo { .. })
+                && let Some(dir) = paths.workspace_root.or(paths.manifest_dir)
             {
                 return snapshot_disk_tree(
                     Path::new(dir),
@@ -664,8 +665,8 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
             SnapshotOutcome::Uncacheable => None,
             SnapshotOutcome::Complete(pre) => {
                 if !granted_rel_roots.is_empty()
-                    && matches!(sandbox.package().files, Files::Listed(_))
-                    && paths.manifest_dir.is_some()
+                    && matches!(sandbox.package().files, Files::Listed(_) | Files::Repo { .. })
+                    && paths.workspace_root.or(paths.manifest_dir).is_some()
                 {
                     match sandbox.snapshot_granted_roots(
                         granted_rel_roots,
@@ -1363,7 +1364,7 @@ mod tests {
             helpers: Vec::new(),
         };
         let input = lex("SELECT 1", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
         let paths = NativePaths { manifest_dir: Some(mat_dir_str), workspace_root: None };
 
         // Expansion 1: verifies tokens + tracked reads (with virtual machine-independent paths!)
@@ -1426,7 +1427,7 @@ mod tests {
         let pkg = make_test_package(&[], &[]);
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "m".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         // 1. Bad handshake version
         let (mut srv, h) = run_loopback_peer(
@@ -1701,7 +1702,7 @@ mod tests {
         );
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         // Peer produces output WITHOUT ever calling `TrackPath` (simulating direct `std::fs::read`).
         let (mut srv, h) = run_loopback_peer(
@@ -1775,7 +1776,7 @@ mod tests {
         let pkg = make_test_package(&[], &[]);
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "leak".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         let (mut srv, h) = run_loopback_peer(
             |mut fd| {
@@ -1845,7 +1846,7 @@ mod tests {
         );
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         let target_file = dir.join(".sqlx/q1.json");
         let (mut srv, h) = run_loopback_peer(
@@ -1914,7 +1915,7 @@ mod tests {
         );
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         let (mut srv, h) = run_loopback_peer(
             |mut fd| {
@@ -1988,7 +1989,7 @@ mod tests {
         );
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         let cfg = NativeBinConfig {
             snapshot_max_file_bytes: 1024,
@@ -2055,7 +2056,7 @@ mod tests {
         );
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("crates/app/src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("crates/app/src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         let (mut srv, h) = run_loopback_peer(
             |mut fd| {
@@ -2122,7 +2123,7 @@ mod tests {
         let pkg = make_test_package(&[("BIG_ENV", big_env.as_str())], &[]);
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "big".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         let (mut srv, h) = run_loopback_peer(
             |mut fd| {
@@ -2189,7 +2190,7 @@ mod tests {
         );
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         let (mut srv, h) = run_loopback_peer(
             |mut fd| {
@@ -2242,7 +2243,7 @@ mod tests {
         );
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
         let cfg = NativeBinConfig {
             call_timeout: Duration::ZERO,
@@ -2297,7 +2298,7 @@ mod tests {
         );
         let export = Exported { index: 0, kind: ProcKind::FnLike, name: "q".to_owned(), helpers: Vec::new() };
         let input = lex("", Edition::E2021, alloc).expect("lex");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
         let mat_str = mat_dir.to_str().expect("utf8");
 
         // 1. Clean materialized dir matching Files::Listed -> cacheable=true.

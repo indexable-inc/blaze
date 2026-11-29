@@ -154,7 +154,7 @@ impl<'f> World<'f> {
         let mut store = self.open(self.plant)?;
         let mut effects = Vec::new_in(Global);
         for &n in puts {
-            store.put(key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| format!("a put of record {n}: {why:?}"))?;
+            store.put(key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| super::oracle_text(&format!("a put of record {n}"), why))?;
         }
         roots(&mut store)?;
         if fold {

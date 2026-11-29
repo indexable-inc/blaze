@@ -17,7 +17,13 @@ doctest = false
 # blaze-own's. The deterministic CBOR is blaze-cbor, named here as `cbor` (its one home,
 # rule 30).
 [dependencies]
+# An event's `data:` line (standard, padded) and a page's key (URL-safe, unpadded).
+blaze-base64.workspace = true
 blaze-cbor.workspace = true
+# A socket's name and a pairing ticket in the URL: hex's one home.
+blaze-hex.workspace = true
+# The recording's numbers (pack.rs): LEB128's one home, shortest form on read.
+blaze-leb128.workspace = true
 blaze-own.workspace = true
 # The rings (`blaze_trace::ring`, their one home): the emitter is their 64-byte width.
 blaze-trace.workspace = true
@@ -25,6 +31,8 @@ blaze-trace.workspace = true
 [dev-dependencies]
 # `check` and `control`: every machine's simulation and its planted-bug controls.
 blaze-sim.workspace = true
+# `testing::TestHeap`: the tests' root allocator, in place of `Global` (D102).
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

@@ -14,10 +14,14 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-blaze-data.workspace = true
+# A report as a value (src/data.rs); `std` for the impls of std's `String` and `Vec`, which
+# the report family still holds.
+blaze-data = { workspace = true, features = ["std"] }
+# A report's JSON (`json`, `json_message`).
+blaze-json.workspace = true
+# Hex digits of escapes (`\u00XX`, `\xNN`, `\u{..}`) and percent-encoded links.
+blaze-hex.workspace = true
 blaze-toml.workspace = true
-serde = { workspace = true, features = ["derive"] }
-sonic-rs.workspace = true
 blaze-unicode.workspace = true
 # The frame's highlighting: blaze's own lexer.
 blaze-lex.workspace = true
@@ -26,7 +30,8 @@ blaze-own.workspace = true
 blaze-text.workspace = true
 
 [dev-dependencies]
-blaze-protocol.workspace = true
+# The report's deterministic CBOR, round-tripped in src/tests.rs.
+blaze-cbor.workspace = true
 stdx.workspace = true
 # The frame's properties and their planted-bug control.
 blaze-sim.workspace = true

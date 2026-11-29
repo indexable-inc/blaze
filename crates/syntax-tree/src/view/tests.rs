@@ -436,7 +436,7 @@ fn a_walk_with_ranges_gives_each_elements_text_range() {
     for seed in 0..300 {
         let tree = tree(seed);
         let root = View::root(&tree);
-        for node in std::iter::once(root).chain(root.descendants()) {
+        for node in core::iter::once(root).chain(root.descendants()) {
             let ranged: Vec<_> = node.descendants_with_ranges().collect();
             let asked: Vec<_> =
                 node.descendants_with_tokens().map(|it| (it, it.text_range())).collect();
@@ -477,8 +477,8 @@ fn views_are_small_copy_and_shared_across_threads() {
     shared::<View<'_>>();
     shared::<crate::view::Token<'_, Raw>>();
     shared::<ViewElement<'_>>();
-    assert_eq!(std::mem::size_of::<View<'_>>(), 24);
-    assert_eq!(std::mem::size_of::<crate::view::Token<'_, Raw>>(), 24);
+    assert_eq!(core::mem::size_of::<View<'_>>(), 24);
+    assert_eq!(core::mem::size_of::<crate::view::Token<'_, Raw>>(), 24);
     let tree = tree(7);
     let root = View::root(&tree);
     let counts: Vec<usize> = std::thread::scope(|scope| {

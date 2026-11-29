@@ -94,7 +94,9 @@ pub struct ThinVec<T, A: Allocator> {
     _marker: PhantomData<T>,
 }
 
-#[cfg(any(test, feature = "std"))]
+// The one-word layout over a zero-sized allocator, checked where std's `Global` (the one at
+// hand) is: in this crate's test build, not in what ships.
+#[cfg(test)]
 const _: () = {
     assert!(size_of::<ThinVec<u8, std::alloc::Global>>() == size_of::<usize>());
     assert!(size_of::<Option<ThinVec<u8, std::alloc::Global>>>() == size_of::<usize>());

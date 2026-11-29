@@ -2,8 +2,8 @@
 //! the quirks vt-inventory.md §1–§2 lists, plus a property: any split of the input into feeds
 //! gives the same events as one feed.
 
-use std::vec::Vec;
-use std::{format, vec};
+use alloc::vec::Vec;
+use alloc::{format, vec};
 
 use crate::parser::{Csi, Dcs, Esc, MAX_PARAMS, Parser, Sink, Terminator};
 

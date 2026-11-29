@@ -22,7 +22,7 @@
 //! `the_oracle_catches_*` controls, `judge_follows_the_reference` and
 //! `postings_refuse_rows_out_of_order` `... ok`.
 
-use blaze_own::{Alloc, Vec as Own};
+use blaze_own::Vec as Own;
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -253,9 +253,9 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 pairs.extend(row.asks.iter().map(|ask| (*ask, test_id(t))));
             }
         }
-        let bytes = encode(&pairs, Alloc::global()).map_err(harness)?;
+        let bytes = encode(&pairs, blaze_own::testing::heap().alloc()).map_err(harness)?;
         pairs.reverse();
-        let again = encode(&pairs, Alloc::global()).map_err(harness)?;
+        let again = encode(&pairs, blaze_own::testing::heap().alloc()).map_err(harness)?;
         oracle(bytes.as_slice() == again.as_slice(), || "postings bytes depend on the order of their rows".to_owned())?;
         let postings = Postings::open(bytes.as_slice()).map_err(harness)?;
 
@@ -273,9 +273,9 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             .collect();
         let head_before = head.clone();
 
-        let mut plan = Plan::new(config, Alloc::global()).map_err(harness)?;
+        let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).map_err(harness)?;
         plan.plant = plant;
-        let mut out = Own::new_in(Alloc::global());
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
         let mut now = Nanos(0);
         plan.decide(&asked, &kept, &moved, &postings, now, &mut out).map_err(harness)?;
 
@@ -486,9 +486,9 @@ fn judge_follows_the_reference() {
 #[test]
 fn postings_refuse_rows_out_of_order() {
     let pairs = [(Ask::Fn(fn_name(1)), test_id(0)), (Ask::Read(read_name(0)), test_id(1))];
-    let bytes = encode(&pairs, Alloc::global()).expect("two rows encode");
+    let bytes = encode(&pairs, blaze_own::testing::heap().alloc()).expect("two rows encode");
     let open = Postings::open(bytes.as_slice()).expect("written bytes open");
-    let mut found = Own::new_in(Alloc::global());
+    let mut found = Own::new_in(blaze_own::testing::heap().alloc());
     open.tests_of(Ask::Read(read_name(0)), &mut found);
     assert_eq!(found.as_slice(), &[test_id(1)]);
     // The two 72-byte rows swapped: refused at the second row, by name.
@@ -530,8 +530,8 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         filter: Filter::All,
         skip: &NO_SKIP,
     };
-    let mut plan = Plan::new(config, Alloc::global()).expect("plan");
-    let mut out = Own::new_in(Alloc::global());
+    let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).expect("plan");
+    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
     plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("cold decide");
     let mut started: Vec<TestId> = Vec::new();
     for step in 0..3u64 {
@@ -564,7 +564,7 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
     kept.sort_by_key(|row| row.test);
     let mut warm = Plan::new(
         Config { width: 1, ..config },
-        Alloc::global(),
+        blaze_own::testing::heap().alloc(),
     )
     .expect("warm plan");
     out.clear();

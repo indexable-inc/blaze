@@ -114,7 +114,7 @@ pub enum Unhosted {
     Direct,
 }
 
-/// A blaze-edition program crate exports no hosted entry ([`crate::front::HOSTED_START`]):
+/// A blaze-edition program crate exports no hosted entry ([`crate::front_words::HOSTED_START`]):
 /// D104's `bstd::main` expansion of its root's `fn main` should have made it. The one refusal
 /// both fronts give: the record walk as [`EntryRefusal::NoHostedStart`], the solved front as
 /// `Front2Refusal::NoHostedStart`; never a start at `main` directly (that would skip the
@@ -124,7 +124,7 @@ pub struct HostedStartMissing;
 
 impl core::fmt::Display for HostedStartMissing {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "a blaze-edition program exports no `{}` (D104: its root's `fn main` is expanded by `bstd::main`, which exports it)", crate::front::HOSTED_START)
+        write!(f, "a blaze-edition program exports no `{}` (D104: its root's `fn main` is expanded by `bstd::main`, which exports it)", crate::front_words::HOSTED_START)
     }
 }
 
@@ -181,9 +181,10 @@ impl core::fmt::Display for EntryRefusal {
 }
 
 /// THE RUN'S ENTRY over any names source: the entry rule ([`exported_entry`]), then
-/// `start`. Reads only crate 0's items record (its rows, its fns' texts).
-pub fn run_entry<'n, S: NamesSource<'n>>(names: S, start: RootStart) -> Result<RunEntry, EntryRefusal> {
-    match exported_entry(names).map_err(EntryRefusal::Rule)? {
+/// `start`. Reads only crate 0's items record (its rows, its fns' texts). `alloc` holds the
+/// entry rule's lists for the call.
+pub fn run_entry<'n, S: NamesSource<'n>>(names: S, start: RootStart, alloc: Alloc<'n>) -> Result<RunEntry, EntryRefusal> {
+    match exported_entry(names, alloc).map_err(EntryRefusal::Rule)? {
         Some(Entry2::Hosted(lib)) => return Ok(RunEntry { key: checker_of(lib), lib, how: EntryHow::Hosted }),
         Some(Entry2::CMain(lib)) => return Ok(RunEntry { key: checker_of(lib), lib, how: EntryHow::CMain }),
         // `exported_entry` answers only the two exported arms.

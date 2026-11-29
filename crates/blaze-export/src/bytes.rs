@@ -69,15 +69,3 @@ pub fn get_be64(bytes: &[u8], at: usize) -> u64 {
     (u64::from(get_be32(bytes, at)) << 32) | u64::from(get_be32(bytes, at + 4))
 }
 
-/// An unsigned LEB128 (`LC_FUNCTION_STARTS`' deltas).
-pub fn uleb(out: &mut AVec<'_, u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}

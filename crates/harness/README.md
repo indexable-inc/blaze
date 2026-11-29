@@ -4,15 +4,17 @@ The harness daemon and CLI (`harness`) and its native macOS app (`harness-native
 on den's flecs stack, libghostty for terminal state). Imported with its history from the standalone
 `indexable-inc/harness` repository on 2026-11-03.
 
-harness is its own cargo workspace with its own `Cargo.lock`, excluded from blaze's workspace
-(blaze's root `Cargo.toml`): blaze's gate does not build or check it, and blaze's astlog rules,
-the `rustcsites` and `docs` scripts (`scripts/src/bin/`) skip this directory. Build it with blaze, on the Mac:
+Every `harness*` crate here is a member of blaze's one workspace (the root `Cargo.toml` lists each; one
+`Cargo.lock` and `blaze.lock` at the root; docs/v2/plan/decisions.json D223, 2026-11-27). Build it with the
+current blaze, on the Mac, from the repository root:
 
-    cd crates/harness && blaze build --release    # harness, harness-native, harness-video
+    blaze build --release -p harness -p harness-native -p harness-video
 
-Only blaze can: harness-native-render takes Kip's shaders from blaze's device build of
-harness-native-shaders (`artifact = "gpu"`, docs/future/gpu/shaders.md), a dependency cargo
-refuses to read.
+The app is macOS (and iOS) only: off Apple targets harness-vt, harness-native-model,
+harness-native-render and harness-native are empty crates, and the `harness`, `harness-browser`,
+`harness-video` and `harness-native` binaries are stubs that say so, so the workspace's check and tests
+on Linux pass over them. `vendor/` (the hyperion crates and cef-dll-sys) are path dependencies, not
+members, as the root's `vendor/` forks are.
 
 Install the existing release build as a regular macOS app (Finder, Spotlight and Dock):
 
@@ -28,8 +30,6 @@ an existing harness installation. Agent CLIs use the tool PATH captured at insta
 
 | Path | What |
 | --- | --- |
-| `Cargo.toml`, `Cargo.lock` | the workspace: every `harness*` directory below is a member |
-| `.cargo/config.toml` | `ZIG=scripts/zig` for libghostty-vt-sys's build |
 | `harness/` | the daemon and CLI |
 | `harness-proto/` | the one schema the daemon, every client and the chat logs speak: deterministic CBOR, frames, messages, chat events, the log format and its migration |
 | `harness-vt/` | terminal state through libghostty-vt (built by zig) |

@@ -149,6 +149,80 @@ impl Path {
         Path(FileName::new(&joined).expect("two paths joined are a path"))
     }
 
+    /// Its `/`-separated parts, in order: each non-empty and none `.` or `..` (what
+    /// [`Path::new`] holds), so this is std's `components()` with nothing but normal parts.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn parts(&self) -> core::str::Split<'_, char> {
+        self.as_str().split('/')
+    }
+
+    /// The last part (std's `file_name`): always there, since a path is never empty.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn file_name(&self) -> &str {
+        let text = self.as_str();
+        text.rfind('/').map_or(text, |at| &text[at + 1..])
+    }
+
+    /// The text of the path one part shorter (std's `parent`), `None` for a path of one part:
+    /// a relative path's parent is the directory it is joined to, which is no path. The text
+    /// is a path by [`Path::new`]'s rule (a prefix of whole parts), and borrowed, so asking
+    /// allocates nothing; `Path::new` of it makes one when a caller must own it.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn parent_str(&self) -> Option<&str> {
+        let text = self.as_str();
+        text.rfind('/').map(|at| &text[..at])
+    }
+
+    /// The last part's text after its last `.` (std's `extension`): `None` when it has no `.`,
+    /// or its only `.` is its first byte (`.profile` is a name, not an extension).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn extension(&self) -> Option<&str> {
+        let name = self.file_name();
+        match name.rfind('.') {
+            Some(0) | None => None,
+            Some(at) => Some(&name[at + 1..]),
+        }
+    }
+
+    /// The last part without its [`Path::extension`] and that `.` (std's `file_stem`).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn file_stem(&self) -> &str {
+        let name = self.file_name();
+        match name.rfind('.') {
+            Some(0) | None => name,
+            Some(at) => &name[..at],
+        }
+    }
+
+    /// The rest of the path after `base`'s parts, when `base` is its first whole parts (std's
+    /// `strip_prefix`): `a/bc` is not beneath `a/b`. `None` when it is not beneath `base`, and
+    /// when it is `base` itself (the rest would be empty, which is no path).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn strip_prefix(&self, base: &Path) -> Option<&str> {
+        self.as_str().strip_prefix(base.as_str())?.strip_prefix('/')
+    }
+
+    /// Whether `base`'s parts are this path's first parts, or all of them (std's
+    /// `starts_with`, which compares whole parts too).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn starts_with(&self, base: &Path) -> bool {
+        self.as_str() == base.as_str() || self.strip_prefix(base).is_some()
+    }
+
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -183,5 +257,51 @@ impl TryFrom<&str> for Path {
     #[blaze::nonblocking]
     fn try_from(raw: &str) -> Result<Path, PathError> {
         Path::new(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Path;
+
+    fn path(raw: &str) -> Path {
+        Path::new(raw).expect("a path")
+    }
+
+    /// The accessors std's `Path` callers move onto. The law: a path is its parent, a `/`, and
+    /// its file name; and stem, `.` and extension, when there is one. Each edge is said: a
+    /// one-part path has no parent, a leading-dot name no extension, a sibling sharing a
+    /// prefix of bytes (`a/bc` and `a/b`) is not beneath.
+    #[test]
+    fn parts_parent_name_and_extension_rebuild_the_path() {
+        for raw in ["a", "a/b", "src/lib.rs", "x/.profile", "x/archive.tar.gz", "d/e/f."] {
+            let made = path(raw);
+            let name = made.file_name();
+            let rebuilt = match made.parent_str() {
+                Some(parent) => {
+                    assert!(Path::new(parent).is_ok(), "the parent of {raw} is a path");
+                    std::format!("{parent}/{name}")
+                }
+                None => std::string::String::from(name),
+            };
+            assert_eq!(rebuilt, raw);
+            match made.extension() {
+                Some(ext) => assert_eq!(std::format!("{}.{ext}", made.file_stem()), name),
+                None => assert_eq!(made.file_stem(), name),
+            }
+            assert_eq!(made.parts().last(), Some(name));
+        }
+        assert_eq!(path("a").parent_str(), None);
+        assert_eq!(path("x/.profile").extension(), None);
+        assert_eq!(path("x/archive.tar.gz").extension(), Some("gz"));
+        assert_eq!(path("x/archive.tar.gz").file_stem(), "archive.tar");
+        assert_eq!(path("d/e/f.").extension(), Some(""));
+
+        assert_eq!(path("a/b/c").strip_prefix(&path("a/b")), Some("c"));
+        assert_eq!(path("a/bc").strip_prefix(&path("a/b")), None);
+        assert_eq!(path("a/b").strip_prefix(&path("a/b")), None);
+        assert!(path("a/b").starts_with(&path("a/b")));
+        assert!(path("a/b/c").starts_with(&path("a")));
+        assert!(!path("a/bc").starts_with(&path("a/b")));
     }
 }
