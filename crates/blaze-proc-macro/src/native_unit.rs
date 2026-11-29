@@ -567,6 +567,198 @@ fn manifest_all_features_enabled(package_dir: &str, enabled: &[blaze_unit_graph:
     true
 }
 
+/// Returns true ONLY when `<ws_real>` is proven to be a standalone single-member workspace whose
+/// sole member is `<pkg_real>` (no sibling workspace members and no path dependencies that Cargo
+/// implicitly promotes into workspace members). Conservatively returns `false` on any ambiguity or
+/// multi-member layout so `--no-deps` never returns a truncated workspace (Rule 3).
+fn is_single_member_workspace(pkg_real: &str, ws_real: &str) -> bool {
+    if pkg_real != ws_real {
+        return false;
+    }
+    let Ok(bytes) = read_file(ws_real, "Cargo.toml") else {
+        return false;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let mut has_package = false;
+    let mut in_workspace = false;
+    let mut in_deps = false;
+    let mut in_members_array = false;
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_members_array {
+            let inner = line.trim_end_matches(']').trim();
+            for item in inner.split(',') {
+                let s = item.trim().trim_matches('"').trim_matches('\'');
+                if !s.is_empty() && s != "." {
+                    return false;
+                }
+            }
+            if line.contains(']') {
+                in_members_array = false;
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line.trim_start_matches('[').trim_end_matches(']').trim();
+            if section == "package" {
+                has_package = true;
+            }
+            in_workspace = section == "workspace";
+            in_deps = section == "dependencies"
+                || section == "build-dependencies"
+                || section == "dev-dependencies"
+                || (section.starts_with("target.")
+                    && (section.ends_with(".dependencies")
+                        || section.ends_with(".build-dependencies")
+                        || section.ends_with(".dev-dependencies")));
+            continue;
+        }
+        if in_workspace
+            && let Some((key, val)) = line.split_once('=')
+        {
+            let k = key.trim();
+            if k == "members" || k == "default-members" {
+                let v = val.trim();
+                let Some(rest) = v.strip_prefix('[') else {
+                    return false;
+                };
+                let (body, closed) = match rest.split_once(']') {
+                    Some((before, _)) => (before, true),
+                    None => (rest, false),
+                };
+                for item in body.split(',') {
+                    let s = item.trim().trim_matches('"').trim_matches('\'');
+                    if !s.is_empty() && s != "." {
+                        return false;
+                    }
+                }
+                if !closed {
+                    in_members_array = true;
+                }
+            }
+        } else if in_deps
+            && let Some((_, val)) = line.split_once('=')
+            && val.contains("path")
+        {
+            return false;
+        }
+    }
+    has_package && !in_members_array
+}
+
+struct OwnedMetadata<'a> {
+    manifest_path: AString<'a>,
+    package_dir: AString<'a>,
+    enabled_features: AString<'a>,
+    all_features_enabled: bool,
+    full_json: AString<'a>,
+    no_deps_json: AString<'a>,
+    digest: ContentId,
+}
+
+/// Builds the staged `cargo metadata` snapshot for a workspace-member (`Tree::Dir`) native script.
+///
+/// Keying (`digest`, folded into `KeyInputs::answers`) hashes ONLY checkout-independent canonical
+/// sandbox paths (`/workspace` / `/workspace/<rel>`, `/target`) so moving the identical checkout
+/// between host directories preserves the exact same `Script` key (Rule 21, Rule 25), while the
+/// runtime JSON served to the confined script uses the real paths the script can open.
+fn build_staged_metadata<'a>(
+    graph: &UnitGraph<'_>,
+    serves: UnitId,
+    serves_unit: &blaze_unit_graph::Unit<'_>,
+    pkg_rel: &str,
+    pkg_real: &str,
+    ws_real: &str,
+    alloc: Alloc<'a>,
+) -> OwnedMetadata<'a> {
+    let workspace_single_member = is_single_member_workspace(pkg_real, ws_real);
+    let canon_pkg = if pkg_rel.is_empty() {
+        OwnString::from_str_in("/workspace", alloc)
+    } else {
+        blaze_own::format_in!(alloc, "/workspace/{pkg_rel}")
+    };
+    let key_spec = blaze_build_script::metadata_ask::MetadataSpec {
+        graph,
+        package: serves,
+        package_dir: canon_pkg.as_str(),
+        workspace_root: "/workspace",
+        target_dir: "/target",
+        workspace_single_member,
+    };
+    let key_full = blaze_build_script::metadata_ask::format_metadata_json(&key_spec, false, alloc);
+    let key_no_deps = blaze_build_script::metadata_ask::format_metadata_json(&key_spec, true, alloc);
+
+    let runtime_spec = blaze_build_script::metadata_ask::MetadataSpec {
+        graph,
+        package: serves,
+        package_dir: pkg_real,
+        workspace_root: ws_real,
+        target_dir: "/target",
+        workspace_single_member,
+    };
+    let full_json = blaze_build_script::metadata_ask::format_metadata_json(&runtime_spec, false, alloc)
+        .unwrap_or_else(|_| OwnString::new_in(alloc));
+    let no_deps_json = blaze_build_script::metadata_ask::format_metadata_json(&runtime_spec, true, alloc)
+        .unwrap_or_else(|_| OwnString::new_in(alloc));
+
+    let mut enabled_features = OwnString::new_in(alloc);
+    for (idx, feat) in serves_unit.features.iter().enumerate() {
+        if idx > 0 {
+            enabled_features.push('\0');
+        }
+        enabled_features.push_str(feat.as_str());
+    }
+    let all_features_enabled = manifest_all_features_enabled(pkg_real, serves_unit.features.as_slice());
+
+    let mut sha = blaze_sha256::Sha256::new();
+    match key_full.as_ref() {
+        Ok(json) => {
+            sha.update(b"F1\0");
+            sha.update(json.as_bytes());
+        }
+        Err(why) => {
+            sha.update(b"F0\0");
+            sha.update(&[match why {
+                blaze_build_script::metadata_ask::MetadataRefusal::MultiMemberWorkspace => 1,
+                blaze_build_script::metadata_ask::MetadataRefusal::UnstagedDependencies => 2,
+            }]);
+        }
+    }
+    sha.update(b"\0");
+    match key_no_deps.as_ref() {
+        Ok(json) => {
+            sha.update(b"N1\0");
+            sha.update(json.as_bytes());
+        }
+        Err(why) => {
+            sha.update(b"N0\0");
+            sha.update(&[match why {
+                blaze_build_script::metadata_ask::MetadataRefusal::MultiMemberWorkspace => 1,
+                blaze_build_script::metadata_ask::MetadataRefusal::UnstagedDependencies => 2,
+            }]);
+        }
+    }
+    sha.update(b"\0");
+    sha.update(enabled_features.as_bytes());
+    sha.update(&[u8::from(all_features_enabled), u8::from(workspace_single_member)]);
+    let digest = ContentId(sha.finish());
+
+    OwnedMetadata {
+        manifest_path: blaze_own::format_in!(alloc, "{pkg_real}/Cargo.toml"),
+        package_dir: OwnString::from_str_in(pkg_real, alloc),
+        enabled_features,
+        all_features_enabled,
+        full_json,
+        no_deps_json,
+        digest,
+    }
+}
+
 /// `script`'s outputs, run native and confined. `serves` is the unit it serves (its cfg is the
 /// script's `CARGO_CFG_*`), `because` the toolchain-class unit that made it native (for the
 /// error when no setting is given).
@@ -682,62 +874,19 @@ pub fn native_outputs<'a>(
     // `KeyInputs::answers` (Rule 21: zero drift between key and delivered bytes). For `Tree::Mem`
     // (fetched registry/git packages staged into an ephemeral per-run `pkg/<run_key>`), no
     // unkeyed ephemeral path is staged (`None`, cleanly refused with exit 127 if queried).
-    let dir_paths: Option<(String, String)> = match &tree {
+    let dir_paths: Option<(String, String, String)> = match &tree {
         Tree::Dir(dir) => {
             let ws_real = dir.path().to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: dir.path().display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
             let seen_str = root.seen().to_string();
             let rel = seen_str.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
             let pkg_path = if rel.is_empty() { dir.path().to_path_buf() } else { std::fs::canonicalize(dir.path().join(rel)).unwrap_or_else(|_| dir.path().join(rel)) };
             let pkg_real = pkg_path.to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: pkg_path.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
-            Some((pkg_real, ws_real))
+            Some((pkg_real, ws_real, rel.to_owned()))
         }
         Tree::Mem { .. } => None,
     };
-    struct OwnedMetadata<'a> {
-        manifest_path: AString<'a>,
-        package_dir: AString<'a>,
-        enabled_features: AString<'a>,
-        all_features_enabled: bool,
-        full_json: AString<'a>,
-        no_deps_json: AString<'a>,
-        digest: ContentId,
-    }
-    let staged_metadata: Option<OwnedMetadata<'a>> = dir_paths.as_ref().map(|(pkg_real, ws_real)| {
-        let manifest_path = blaze_own::format_in!(alloc, "{pkg_real}/Cargo.toml");
-        let meta_spec = blaze_build_script::metadata_ask::MetadataSpec {
-            graph,
-            package: serves,
-            package_dir: pkg_real.as_str(),
-            workspace_root: ws_real.as_str(),
-            target_dir: "/target",
-        };
-        let full_json = blaze_build_script::metadata_ask::format_metadata_json(&meta_spec, false, alloc);
-        let no_deps_json = blaze_build_script::metadata_ask::format_metadata_json(&meta_spec, true, alloc);
-        let mut enabled_features = OwnString::new_in(alloc);
-        for (idx, feat) in serves_unit.features.iter().enumerate() {
-            if idx > 0 {
-                enabled_features.push('\0');
-            }
-            enabled_features.push_str(feat.as_str());
-        }
-        let all_features_enabled = manifest_all_features_enabled(pkg_real.as_str(), serves_unit.features.as_slice());
-        let mut sha = blaze_sha256::Sha256::new();
-        sha.update(full_json.as_bytes());
-        sha.update(b"\0");
-        sha.update(no_deps_json.as_bytes());
-        sha.update(b"\0");
-        sha.update(enabled_features.as_bytes());
-        sha.update(&[u8::from(all_features_enabled)]);
-        let digest = ContentId(sha.finish());
-        OwnedMetadata {
-            manifest_path,
-            package_dir: OwnString::from_str_in(pkg_real.as_str(), alloc),
-            enabled_features,
-            all_features_enabled,
-            full_json,
-            no_deps_json,
-            digest,
-        }
+    let staged_metadata: Option<OwnedMetadata<'a>> = dir_paths.as_ref().map(|(pkg_real, ws_real, pkg_rel)| {
+        build_staged_metadata(graph, serves, serves_unit, pkg_rel.as_str(), pkg_real.as_str(), ws_real.as_str(), alloc)
     });
     let answers_id = match staged_metadata.as_ref() {
         Some(meta) => {
@@ -772,7 +921,7 @@ pub fn native_outputs<'a>(
     // dependency's repository, D230): granted read-only beside the package, as a member's
     // workspace root is, so `$CARGO_MANIFEST_DIR/../../vendor/x` reads the tree.
     let (package_dir, ws_root_dir, listed, written_root): (String, Option<String>, Option<AVec<'a, AString<'a>>>, Option<String>) = match dir_paths {
-        Some((pkg_real, ws_real)) => (pkg_real, Some(ws_real), None, None),
+        Some((pkg_real, ws_real, _)) => (pkg_real, Some(ws_real), None, None),
         None => match &tree {
             Tree::Mem { files, submodules, .. } => {
                 if let Some((sub, commit)) = submodules.first() {
@@ -1670,5 +1819,97 @@ mod tests {
         assert!(!staged_dir_path.exists(), "RunWorkGuard drop must remove external clang.cfg staging dir");
         jobs.end().expect("end jobs");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_metadata_digest_is_checkout_path_independent_and_honest_about_workspace_shape() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let root = std::env::temp_dir().join(format!("blaze-nu-meta-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws_a = root.join("checkout-alpha");
+        let ws_b = root.join("checkout-beta-longer-path");
+        let ws_multi = root.join("checkout-multi");
+        for ws in [&ws_a, &ws_b] {
+            std::fs::create_dir_all(ws).expect("mkdir ws");
+            std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"solo\"\nversion = \"1.0.0\"\n").expect("Cargo.toml");
+        }
+        std::fs::create_dir_all(ws_multi.join("crates/a")).expect("mkdir multi");
+        std::fs::write(
+            ws_multi.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+        )
+        .expect("multi Cargo.toml");
+        std::fs::write(ws_multi.join("crates/a/Cargo.toml"), "[package]\nname = \"solo\"\nversion = \"1.0.0\"\n")
+            .expect("member Cargo.toml");
+
+        let mut units = AVec::new_in(alloc);
+        units.push(unit("solo", UnitKind::Lib, &[], None));
+        let graph = UnitGraph { units, resolver: Resolver::V3, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
+        let serves_unit = &graph.units[0];
+
+        let meta_a = super::build_staged_metadata(
+            &graph,
+            UnitId(0),
+            serves_unit,
+            "",
+            ws_a.to_str().expect("utf8"),
+            ws_a.to_str().expect("utf8"),
+            alloc,
+        );
+        let meta_b = super::build_staged_metadata(
+            &graph,
+            UnitId(0),
+            serves_unit,
+            "",
+            ws_b.to_str().expect("utf8"),
+            ws_b.to_str().expect("utf8"),
+            alloc,
+        );
+        assert_eq!(meta_a.digest, meta_b.digest, "identical checkouts at different host paths must share metadata_digest");
+        assert!(!meta_a.full_json.is_empty() && !meta_a.no_deps_json.is_empty());
+        assert!(meta_a.full_json.as_str().contains(ws_a.to_str().expect("utf8")));
+        assert!(meta_b.full_json.as_str().contains(ws_b.to_str().expect("utf8")));
+
+        // Multi-member workspace leaves both full_json and no_deps_json empty (refused loudly by shim).
+        let meta_multi = super::build_staged_metadata(
+            &graph,
+            UnitId(0),
+            serves_unit,
+            "crates/a",
+            ws_multi.join("crates/a").to_str().expect("utf8"),
+            ws_multi.to_str().expect("utf8"),
+            alloc,
+        );
+        assert!(meta_multi.full_json.is_empty(), "multi-member full_json must be refused");
+        assert!(meta_multi.no_deps_json.is_empty(), "multi-member no_deps_json must be refused");
+        assert_ne!(meta_multi.digest, meta_a.digest);
+
+        // Single-member package WITH a non-focal dependency: `--no-deps` succeeds while full-deps
+        // refuses loudly instead of advertising nonexistent `/deps/<name>-<version>` paths.
+        let mut dep_units = AVec::new_in(alloc);
+        dep_units.push(unit("solo", UnitKind::Lib, &[1], None));
+        let mut helper = unit("helper", UnitKind::Lib, &[], None);
+        helper.package = LockId(1);
+        dep_units.push(helper);
+        let dep_graph = UnitGraph {
+            units: dep_units,
+            resolver: Resolver::V3,
+            meta: AVec::new_in(alloc),
+            left_out: AVec::new_in(alloc),
+        };
+        let meta_deps = super::build_staged_metadata(
+            &dep_graph,
+            UnitId(0),
+            &dep_graph.units[0],
+            "",
+            ws_a.to_str().expect("utf8"),
+            ws_a.to_str().expect("utf8"),
+            alloc,
+        );
+        assert!(meta_deps.full_json.is_empty(), "non-focal dependencies must refuse full-deps metadata");
+        assert!(!meta_deps.no_deps_json.is_empty(), "single-member --no-deps metadata must still succeed");
+        assert!(!meta_deps.no_deps_json.as_str().contains("/deps/"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

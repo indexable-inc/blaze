@@ -511,8 +511,6 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         let canon_libc6 = fs::canonicalize(fhs_lib_arm.join("libc.so.6")).expect("canon libc6");
         let canon_libstdcxx = fs::canonicalize(fhs_lib_arm.join("libstdc++.so.6.0.33")).expect("canon libstdc++");
         let canon_libgcc_s = fs::canonicalize(fhs_lib_arm.join("libgcc_s.so.1")).expect("canon libgcc_s");
-        let canon_crtbegin = fs::canonicalize(fhs_gcc_arm_14.join("crtbeginS.o")).expect("canon crtbeginS");
-        let canon_libgcc_a = fs::canonicalize(fhs_gcc_arm_14.join("libgcc.a")).expect("canon libgcc.a");
         let canon_ldso = fs::canonicalize(fhs_lib_arm.join("ld-linux-aarch64.so.1")).expect("canon ldso");
         let canon_x86_ldso = fs::canonicalize(fhs_lib_x86.join("ld-linux-x86-64.so.2")).expect("canon x86 ldso");
         let canon_unrelated = fs::canonicalize(fhs_lib_arm.join("libunrelated-desktop.so")).expect("canon unrelated");
@@ -530,8 +528,7 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         assert!(extra_reads.contains(&canon_libc6.to_str().expect("utf8")), "FHS libc.so.6 must be granted: {extra_reads:?}");
         assert!(extra_reads.contains(&canon_libstdcxx.to_str().expect("utf8")), "FHS libstdc++ must be granted: {extra_reads:?}");
         assert!(extra_reads.contains(&canon_libgcc_s.to_str().expect("utf8")), "FHS libgcc_s must be granted: {extra_reads:?}");
-        assert!(extra_reads.contains(&canon_crtbegin.to_str().expect("utf8")), "FHS GCC crtbeginS.o must be granted: {extra_reads:?}");
-        assert!(extra_reads.contains(&canon_libgcc_a.to_str().expect("utf8")), "FHS GCC libgcc.a must be granted: {extra_reads:?}");
+        assert!(extra_reads.contains(&canon_gcc_arm_14.to_str().expect("utf8")), "hashed FHS GCC runtime dir must be granted 1:1: {extra_reads:?}");
         assert!(extra_reads.contains(&canon_ldso.to_str().expect("utf8")), "FHS ld-linux must be granted: {extra_reads:?}");
         assert!(!extra_reads.contains(&canon_fhs_lib.to_str().expect("utf8")), "FHS must grant hashed libc files, not blanket /usr/lib/<arch>: {extra_reads:?}");
         assert!(!extra_reads.contains(&canon_unrelated.to_str().expect("utf8")), "unrelated /usr/lib .so must not be granted: {extra_reads:?}");
@@ -551,8 +548,8 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         assert_eq!(fhs_x86_resolved.sdk_dynamic_linker.as_deref(), canon_x86_ldso.to_str());
         assert!(!fhs_x86_resolved.sdk_extra_reads.iter().any(|p| p.as_str().contains("aarch64")), "x86_64 resolve must never pull in aarch64 libs");
 
-        // Editing a hashed FHS libc file, C++ runtime file, GCC CRT file, OR external symlink
-        // target MUST move `sdk_version`.
+        // Editing a hashed FHS libc file, C++ runtime file, GCC CRT file, any unlisted file in the
+        // granted GCC runtime dir (e.g. `libgomp.a`), OR external symlink target MUST move `sdk_version`.
         fs::write(fhs_lib_arm.join("libc.so.6"), b"fhs-arm-libc6-v2").expect("fhs libc.so.6 v2");
         let fhs_owned_v2 = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -568,10 +565,20 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(fhs_owned_v2b.sdk_version.as_str(), fhs_owned_v2c.sdk_version.as_str(), "updating FHS GCC crtbeginS.o must invalidate sdk_version");
 
+        fs::write(fhs_gcc_arm_14.join("libgomp.a"), b"gcc14-libgomp-v1").expect("fhs libgomp.a v1");
+        let fhs_owned_v2d = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(fhs_owned_v2c.sdk_version.as_str(), fhs_owned_v2d.sdk_version.as_str(), "adding any file (libgomp.a) in granted GCC runtime dir must invalidate sdk_version");
+
+        fs::write(fhs_gcc_arm_14.join("libgomp.a"), b"gcc14-libgomp-v2").expect("fhs libgomp.a v2");
+        let fhs_owned_v2e = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(fhs_owned_v2d.sdk_version.as_str(), fhs_owned_v2e.sdk_version.as_str(), "modifying libgomp.a in granted GCC runtime dir must invalidate sdk_version");
+
         fs::write(ext_clang_inc.join("stddef.h"), b"typedef unsigned long long size_t;\n").expect("ext stddef.h v2");
         let fhs_owned_v3 = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_ne!(fhs_owned_v2c.sdk_version.as_str(), fhs_owned_v3.sdk_version.as_str(), "updating external symlinked header must invalidate sdk_version");
+        assert_ne!(fhs_owned_v2e.sdk_version.as_str(), fhs_owned_v3.sdk_version.as_str(), "updating external symlinked header must invalidate sdk_version");
 
         // Negative control: a symlink loop on `<sdk>/include/linux` propagates `NoSdk` naming
         // `include/linux` instead of silently dropping `sdk_extra`.

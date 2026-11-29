@@ -472,33 +472,6 @@ const FHS_LIBC_FILES: &[&str] = &[
     "rcrt1.o",
 ];
 
-/// Standard GCC runtime and C++ runtime files under `/usr/lib/gcc/<triple>/<ver>` hashed and
-/// granted individually on FHS hosts so `clang++` (`cc::Build::cpp(true)`) can link against the
-/// host `libstdc++` and `libgcc` under Landlock. Sorted.
-const FHS_GCC_FILES: &[&str] = &[
-    "crtbegin.o",
-    "crtbeginS.o",
-    "crtbeginT.o",
-    "crtend.o",
-    "crtendS.o",
-    "crtfastmath.o",
-    "crtprec32.o",
-    "crtprec64.o",
-    "crtprec80.o",
-    "libatomic.a",
-    "libatomic.so",
-    "libgcc.a",
-    "libgcc_eh.a",
-    "libgcc_s.so",
-    "libgcc_s.so.1",
-    "libstdc++.a",
-    "libstdc++.so",
-    "libstdc++.so.6",
-    "libstdc++exp.a",
-    "libstdc++fs.a",
-    "libsupc++.a",
-];
-
 const FHS_LIBC_MARKERS: &[&str] = &["crt1.o", "Scrt1.o", "libc.so", "libc.so.6"];
 const FHS_GCC_MARKERS: &[&str] = &["crtbeginS.o", "crtbegin.o", "libgcc.a", "libstdc++.so", "libstdc++.a"];
 
@@ -898,19 +871,12 @@ pub fn resolve_linux_sysroot<'a>(
             let gcc_slice = if sysroot_prefix != sdk.as_str() { &gcc_bases[..] } else { &gcc_bases[..1] };
             sdk_gcc_lib = find_fhs_gcc_dir(gcc_slice, arch.gcc_triples, alloc);
             if let Some(gcc_dir) = sdk_gcc_lib.as_ref() {
-                sha.update(b"fhs-gcc\0");
-                for name in FHS_GCC_FILES {
-                    let full = text(&[gcc_dir.as_str(), "/", name], alloc);
-                    if stat_meta(full.as_str()).is_ok_and(|m| m.is_file()) {
-                        let real_file = resolved(&full, |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
-                        sha.update(b"F");
-                        sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
-                        sha.update(name.as_bytes());
-                        hash_regular(&mut sha, real_file.as_str())
-                            .map_err(|error| NativeSettingError::NoSdk { path: full, error })?;
-                        push_unique_str(&mut raw_extra_reads, real_file.as_str(), alloc);
-                    }
-                }
+                // Hash the entire granted GCC runtime directory (every regular file, symlink, and
+                // subdir) so Landlock (`sdk_extra_reads`) and `ShelfTree` (`/sdk-gcc` mount) match
+                // `sdk_digest` 1:1 (Rule 21: no unkeyed file such as `libgomp.a` is ever readable).
+                hash_dir(&mut sha, gcc_dir.as_str(), b"fhs-gcc\0", &mut ignored_loader, &mut raw_extra_reads)?;
+                push_unique_str(&mut granted_dirs, gcc_dir.as_str(), alloc);
+                push_unique_str(&mut raw_extra_reads, gcc_dir.as_str(), alloc);
             }
             if sdk_dynamic_linker.is_none() {
                 for loader_rel in arch.fallback_loaders {

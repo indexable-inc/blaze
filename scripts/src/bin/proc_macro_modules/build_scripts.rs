@@ -1192,8 +1192,9 @@ fn collect_elf_runtime_reads(executables: &[&Path]) -> Vec<PathBuf> {
 }
 
 /// Builds the scoped `bwrap` argument vector for `spec`: starts from an empty `--tmpfs /` root
-/// with `--unshare-net` and `--die-with-parent`, binding ONLY the granted `reads` + ELF runtime
-/// closure read-only and ONLY `writes` read-write (NEVER `--ro-bind / /` and NEVER `$HOME`).
+/// with `--unshare-pid` (before `--proc /proc`), `--unshare-net`, and `--die-with-parent`, binding
+/// ONLY the granted `reads` + ELF runtime closure read-only and ONLY `writes` read-write (NEVER
+/// `--ro-bind / /` and NEVER `$HOME`).
 fn build_linux_bwrap_args(bwrap: &Path, argv: Vec<OsString>, spec: &LinuxSandboxSpec<'_>) -> Vec<OsString> {
     let mut out: Vec<OsString> = vec![
         bwrap.as_os_str().to_owned(),
@@ -1201,6 +1202,7 @@ fn build_linux_bwrap_args(bwrap: &Path, argv: Vec<OsString>, spec: &LinuxSandbox
         "/".into(),
         "--dev".into(),
         "/dev".into(),
+        "--unshare-pid".into(),
         "--proc".into(),
         "/proc".into(),
         "--tmpfs".into(),
@@ -1375,6 +1377,9 @@ mod host_tests {
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(args.windows(2).any(|w| w == ["--tmpfs", "/"]), "must start from empty tmpfs root: {args:?}");
+        let unshare_pid_idx = args.iter().position(|a| a == "--unshare-pid").expect("must unshare PID namespace before /proc");
+        let proc_idx = args.iter().position(|a| a == "--proc").expect("must mount private /proc");
+        assert!(unshare_pid_idx < proc_idx, "--unshare-pid must precede --proc /proc: {args:?}");
         assert!(args.iter().any(|a| a == "--unshare-net"), "must disable network: {args:?}");
         assert!(!args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]), "must NEVER bind host root `/`: {args:?}");
         assert!(!args.iter().any(|a| a.contains("fake-home")), "must NEVER mount $HOME: {args:?}");

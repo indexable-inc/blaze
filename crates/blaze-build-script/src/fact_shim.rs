@@ -303,7 +303,16 @@ pub fn ask_cargo_metadata<'a>(
             }
         }
     }
-    let mut stdout = String::from_str_in(if ask.no_deps { meta.no_deps_json } else { meta.full_json }, alloc);
+    let selected_json = if ask.no_deps { meta.no_deps_json } else { meta.full_json };
+    if selected_json.is_empty() {
+        let why = if ask.no_deps {
+            "`cargo metadata --no-deps` is unavailable for multi-member workspaces because sibling workspace members are not materialized in the staged snapshot"
+        } else {
+            "full-deps `cargo metadata` is unavailable because dependency source trees or sibling workspace members are not staged in the native sandbox"
+        };
+        return refuse(format_args!("{why}"), raw_subject);
+    }
+    let mut stdout = String::from_str_in(selected_json, alloc);
     if !stdout.as_str().ends_with('\n') {
         stdout.push('\n');
     }
@@ -995,5 +1004,20 @@ mod tests {
         }
         let no_meta = super::ask_cargo_metadata(&["metadata", "--format-version", "1"], "/work/pkg", None, alloc);
         assert_eq!((no_meta.code, no_meta.answered), (REFUSED_CODE, false));
+
+        // 6. Empty `full_json` (unstaged non-focal dependencies) or empty `no_deps_json`
+        //    (multi-member workspace) MUST be refused loudly with exit 127 instead of returning
+        //    empty stdout or synthetic `/deps/...` paths (Rule 3).
+        let unstaged_deps = super::MetadataSnapshot { full_json: "", ..snapshot };
+        let refused_full = super::ask_cargo_metadata(&["metadata", "--format-version", "1"], "/work/pkg", Some(&unstaged_deps), alloc);
+        assert_eq!((refused_full.code, refused_full.answered), (REFUSED_CODE, false));
+        assert!(refused_full.stderr.as_str().contains("dependency source trees"), "{}", refused_full.stderr.as_str());
+        let ok_nodeps = super::ask_cargo_metadata(&["metadata", "--no-deps", "--format-version", "1"], "/work/pkg", Some(&unstaged_deps), alloc);
+        assert_eq!((ok_nodeps.code, ok_nodeps.answered), (0, true));
+
+        let multi_member = super::MetadataSnapshot { full_json: "", no_deps_json: "", ..snapshot };
+        let refused_multi = super::ask_cargo_metadata(&["metadata", "--no-deps", "--format-version", "1"], "/work/pkg", Some(&multi_member), alloc);
+        assert_eq!((refused_multi.code, refused_multi.answered), (REFUSED_CODE, false));
+        assert!(refused_multi.stderr.as_str().contains("multi-member workspaces"), "{}", refused_multi.stderr.as_str());
     }
 }

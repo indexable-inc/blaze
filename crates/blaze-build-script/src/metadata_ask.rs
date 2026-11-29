@@ -332,12 +332,40 @@ pub struct MetadataSpec<'s> {
     pub graph: &'s UnitGraph<'s>,
     /// The served unit (library/binary) whose package is the focal package of the build script.
     pub package: UnitId,
-    /// Directory of `package` (`CARGO_MANIFEST_DIR`, e.g. real host path or `/package` for keying).
+    /// Directory of `package` (`CARGO_MANIFEST_DIR`, e.g. real host path or `/workspace` for keying).
     pub package_dir: &'s str,
-    /// Workspace root directory (same as `package_dir` for non-workspace packages).
+    /// Workspace root directory (same as `package_dir` for single-package workspaces).
     pub workspace_root: &'s str,
     /// Stated target directory path.
     pub target_dir: &'s str,
+    /// True only when the focal package is proven to be the sole workspace member (no sibling
+    /// workspace members omitted from `packages` / `workspace_members`).
+    pub workspace_single_member: bool,
+}
+
+/// Typed refusal when `format_metadata_json` cannot produce a truthful, complete Cargo format-1
+/// metadata document whose advertised paths exist inside the native sandbox (Rule 3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MetadataRefusal {
+    /// The workspace has sibling members (or cannot be proven single-member), so returning only
+    /// the focal package would silently omit workspace members.
+    MultiMemberWorkspace,
+    /// Full-deps `cargo metadata` was requested for a package with non-focal dependencies whose
+    /// source trees are not staged in the native sandbox; never advertise nonexistent `/deps/...`.
+    UnstagedDependencies,
+}
+
+impl core::fmt::Display for MetadataRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            MetadataRefusal::MultiMemberWorkspace => {
+                f.write_str("workspace has multiple members that are not all materialized in metadata")
+            }
+            MetadataRefusal::UnstagedDependencies => {
+                f.write_str("package has non-focal dependencies whose source trees are not staged in the native sandbox")
+            }
+        }
+    }
 }
 
 fn push_json_str(out: &mut AString<'_>, s: &str) {
@@ -397,7 +425,13 @@ fn target_kind_str<'u>(kind: &'u UnitKind<'u>) -> (&'static str, &'static str, b
 
 /// Formats deterministic Cargo format-1 `cargo metadata` JSON for `spec` covering every field
 /// required by `cbindgen` and `cargo_metadata` ([`FIELDS`]) without spawning `cargo` (Rule 1).
-pub fn format_metadata_json<'a>(spec: &MetadataSpec<'_>, no_deps: bool, alloc: Alloc<'a>) -> AString<'a> {
+///
+/// Refuses loudly (Rule 3) rather than emitting a partial multi-member workspace or advertising
+/// synthetic `/deps/<name>-<version>` paths that do not exist inside the native sandbox.
+pub fn format_metadata_json<'a>(spec: &MetadataSpec<'_>, no_deps: bool, alloc: Alloc<'a>) -> Result<AString<'a>, MetadataRefusal> {
+    if !spec.workspace_single_member {
+        return Err(MetadataRefusal::MultiMemberWorkspace);
+    }
     let mut out = String::new_in(alloc);
     let Some(focal_unit) = spec.graph.units.get(spec.package.index()) else {
         out.push_str("{\"packages\":[],\"workspace_members\":[],\"workspace_default_members\":[],\"resolve\":null,\"target_directory\":");
@@ -405,7 +439,7 @@ pub fn format_metadata_json<'a>(spec: &MetadataSpec<'_>, no_deps: bool, alloc: A
         out.push_str(",\"version\":1,\"workspace_root\":");
         push_json_str(&mut out, spec.workspace_root);
         out.push_str(",\"metadata\":null}");
-        return out;
+        return Ok(out);
     };
     let focal_pkg = focal_unit.package;
 
@@ -447,6 +481,16 @@ pub fn format_metadata_json<'a>(spec: &MetadataSpec<'_>, no_deps: bool, alloc: A
             pkg_reps.push(idx);
         }
     }
+    // Never advertise synthetic `/deps/<name>-<version>` paths when non-focal dependencies are not
+    // staged inside the native sandbox (Rule 3): only zero-dependency full-deps queries can return
+    // real, readable manifest and source paths for every listed package.
+    if !no_deps
+        && pkg_reps
+            .iter()
+            .any(|&rep| spec.graph.units.get(rep).is_some_and(|u| u.package != focal_pkg))
+    {
+        return Err(MetadataRefusal::UnstagedDependencies);
+    }
     pkg_reps.sort_unstable_by(|&a, &b| {
         let ua = spec.graph.units.get(a);
         let ub = spec.graph.units.get(b);
@@ -463,19 +507,14 @@ pub fn format_metadata_json<'a>(spec: &MetadataSpec<'_>, no_deps: bool, alloc: A
             out.push(',');
         }
         let is_focal = rep.package == focal_pkg;
-        let pkg_base = if is_focal { spec.package_dir } else { "/deps" };
+        let pkg_base = spec.package_dir;
         out.push_str("{\"name\":");
         push_json_str(&mut out, rep.name.as_str());
         out.push_str(",\"version\":");
         push_json_str(&mut out, rep.version.as_str());
         out.push_str(",\"id\":");
         push_pkg_id(&mut out, is_focal, spec.package_dir, rep.name.as_str(), rep.version.as_str());
-        out.push_str(",\"source\":");
-        if is_focal {
-            out.push_str("null");
-        } else {
-            out.push_str("\"registry+https://github.com/rust-lang/crates.io-index\"");
-        }
+        out.push_str(",\"source\":null");
 
         // Dependencies from all units of this package in the unit graph (deduplicated by dep pkg + kind + rename).
         out.push_str(",\"dependencies\":[");
@@ -552,12 +591,6 @@ pub fn format_metadata_json<'a>(spec: &MetadataSpec<'_>, no_deps: bool, alloc: A
             push_json_str(&mut out, tgt_name);
             out.push_str(",\"src_path\":");
             let mut src_path = String::from_str_in(pkg_base, alloc);
-            if !is_focal {
-                src_path.push('/');
-                src_path.push_str(rep.name.as_str());
-                src_path.push('-');
-                src_path.push_str(rep.version.as_str());
-            }
             src_path.push('/');
             src_path.push_str(root_rel);
             push_json_str(&mut out, src_path.as_str());
@@ -601,12 +634,6 @@ pub fn format_metadata_json<'a>(spec: &MetadataSpec<'_>, no_deps: bool, alloc: A
         // Manifest path.
         out.push_str(",\"manifest_path\":");
         let mut manifest_path = String::from_str_in(pkg_base, alloc);
-        if !is_focal {
-            manifest_path.push('/');
-            manifest_path.push_str(rep.name.as_str());
-            manifest_path.push('-');
-            manifest_path.push_str(rep.version.as_str());
-        }
         manifest_path.push_str("/Cargo.toml");
         push_json_str(&mut out, manifest_path.as_str());
 
@@ -635,5 +662,5 @@ pub fn format_metadata_json<'a>(spec: &MetadataSpec<'_>, no_deps: bool, alloc: A
     out.push_str(",\"version\":1,\"workspace_root\":");
     push_json_str(&mut out, spec.workspace_root);
     out.push_str(",\"metadata\":null}");
-    out
+    Ok(out)
 }
