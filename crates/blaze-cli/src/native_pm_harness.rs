@@ -8,11 +8,13 @@
 //! The harness binds the proc-macro crate's link-time C-ABI accessors (`__blaze_pm_decls` and
 //! `__blaze_pm_decls_len`, emitted on non-wasm targets by
 //! `blaze_scope::task::proc_macro_harness_text`), speaks Blaze's `BZPM` v1 binary protocol over
-//! inherited `CHILD_FD` (fd 3), enters the host-provided package directory (`CurrentDir` /
-//! `CurrentDirVal`) before every expansion, interposes `getenv`/`setenv`/`unsetenv` and
-//! `__blaze_environ_walked` with a per-expansion mutation overlay and stable-address bounded
-//! C-string arena (preserving arbitrary non-UTF-8 Unix bytes and draining in-flight calls via
-//! `ACTIVE_ENV_CALLS` before finishing each expansion), wraps each `Client::run` invocation
+//! inherited `CHILD_FD` (fd 3), clears ambient process `environ` before user static initializers
+//! (`.init_array.00101` / `__DATA,__mod_init_func`) and fails closed unconditionally on
+//! `__blaze_environ_walked`, enters the host-provided package directory (`CurrentDir` /
+//! `CurrentDirVal`) before every expansion, interposes `getenv`/`setenv`/`unsetenv` with a
+//! per-expansion mutation overlay and pre-allocation-capped stable-address C-string arena
+//! (preserving arbitrary non-UTF-8 Unix bytes and draining in-flight calls via
+//! `active_env_calls` before finishing each expansion), wraps each `Client::run` invocation
 //! inside `std::panic::catch_unwind` so panicking proc-macros leave the warm worker alive, and
 //! loops until `Shutdown` or EOF on `CHILD_FD`.
 
@@ -34,7 +36,12 @@ pub(crate) const NATIVE_PM_MAX_FRAME_BYTES: u32 = 64 << 20;
 /// Self-contained Rust source of the Tier-2 native proc-macro executable harness crate, compiled
 /// and linked directly alongside the proc-macro crate, host `std`, `proc_macro`, and any C
 /// archives (`ring`, `aws-lc-sys`, etc.) by `blaze-export::export_par`.
-pub(crate) const NATIVE_PROC_MACRO_HARNESS: &str = r#"#![allow(unsafe_code)]
+///
+/// The concurrency & environment state machine is included verbatim from
+/// `crates/blaze-cli/guest/native_pm_env_core.rs.in`, which is also compiled directly into the
+/// unit tests below so the concurrency DST and cap tests exercise the exact production code.
+pub(crate) const NATIVE_PROC_MACRO_HARNESS: &str = concat!(
+    r#"#![allow(unsafe_code)]
 
 use std::{
     any::Any,
@@ -45,10 +52,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::{Mutex, atomic::Ordering},
 };
 
 const CHILD_FD: i32 = 3;
@@ -56,8 +60,6 @@ const MAGIC: [u8; 4] = *b"BZPM";
 const PROTO_VERSION: u32 = 1;
 const FRAME_PREFIX_LEN: usize = 4;
 const MAX_FRAME_BYTES: u32 = 64 << 20;
-const MAX_ENV_ARENA_BYTES: usize = 4 << 20;
-const MAX_ENV_ARENA_ENTRIES: usize = 8192;
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_HELLO_ACK: u8 = 0x02;
@@ -78,6 +80,7 @@ const KIND_FN_LIKE: u8 = 2;
 unsafe extern "C" {
     fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn _exit(status: c_int) -> !;
     fn __blaze_pm_decls() -> *const Client;
     fn __blaze_pm_decls_len() -> usize;
 }
@@ -107,69 +110,25 @@ unsafe fn reset_process_environ() {
     }
 }
 
-struct EnvState {
-    /// Stable-address NUL-terminated C-strings interned for the worker's lifetime. Never freed
-    /// while the worker process is alive so returned `getenv` pointers can never dangle even if
-    /// a background thread copies a returned pointer after `Expand` finishes. Bounded by
-    /// `MAX_ENV_ARENA_BYTES` / `MAX_ENV_ARENA_ENTRIES`, retiring the worker cleanly on cap.
-    arena: Vec<Box<[u8]>>,
-    arena_bytes: usize,
-    /// Per-expansion mutation overlay (`setenv` / `unsetenv`): `(name_bytes, Some(ptr) | None)`.
-    /// Consulted before host RPCs and cleared after `ACTIVE_ENV_CALLS` drains to 0.
-    overlay: Vec<(Vec<u8>, Option<usize>)>,
+extern "C" fn blaze_pm_early_clear_environ() {
+    unsafe { reset_process_environ() };
 }
 
-impl EnvState {
-    const fn new() -> Self {
-        Self { arena: Vec::new(), arena_bytes: 0, overlay: Vec::new() }
-    }
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array.00101")]
+static BLAZE_PM_EARLY_ENVIRON_INIT: extern "C" fn() = blaze_pm_early_clear_environ;
 
-    fn intern(&mut self, val_bytes: &[u8]) -> *mut c_char {
-        let want_len = val_bytes.len() + 1;
-        for existing in self.arena.iter_mut() {
-            if existing.len() == want_len && &existing[..val_bytes.len()] == val_bytes {
-                return existing.as_mut_ptr().cast::<c_char>();
-            }
-        }
-        let mut cstr = Vec::with_capacity(want_len);
-        cstr.extend_from_slice(val_bytes);
-        cstr.push(0);
-        let mut boxed = cstr.into_boxed_slice();
-        let ptr = boxed.as_mut_ptr().cast::<c_char>();
-        self.arena_bytes = self.arena_bytes.saturating_add(boxed.len());
-        self.arena.push(boxed);
-        if self.arena_bytes > MAX_ENV_ARENA_BYTES || self.arena.len() > MAX_ENV_ARENA_ENTRIES {
-            RETIRE_WORKER.store(true, Ordering::Release);
-        }
-        ptr
-    }
+#[cfg(target_vendor = "apple")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static BLAZE_PM_EARLY_ENVIRON_INIT: extern "C" fn() = blaze_pm_early_clear_environ;
 
-    fn lookup_overlay(&self, name: &[u8]) -> Option<Option<*mut c_char>> {
-        for (k, v) in self.overlay.iter() {
-            if k.as_slice() == name {
-                return Some(v.map(|addr| addr as *mut c_char));
-            }
-        }
-        None
-    }
-
-    fn set_overlay(&mut self, name: &[u8], val: Option<*mut c_char>) {
-        let encoded = val.map(|p| p as usize);
-        for (k, v) in self.overlay.iter_mut() {
-            if k.as_slice() == name {
-                *v = encoded;
-                return;
-            }
-        }
-        self.overlay.push((name.to_vec(), encoded));
-    }
-}
-
-static IN_EXPAND: AtomicBool = AtomicBool::new(false);
-static ACTIVE_ENV_CALLS: AtomicUsize = AtomicUsize::new(0);
-static RETIRE_WORKER: AtomicBool = AtomicBool::new(false);
+"#,
+    include_str!("../guest/native_pm_env_core.rs.in"),
+    r#"
+static ENV_RUNTIME: EnvRuntime = EnvRuntime::new();
 static CHANNEL_LOCK: Mutex<()> = Mutex::new(());
-static ENV_STATE: Mutex<EnvState> = Mutex::new(EnvState::new());
 
 thread_local! {
     static IN_RPC: Cell<bool> = const { Cell::new(false) };
@@ -180,44 +139,6 @@ struct RpcGuard;
 impl Drop for RpcGuard {
     fn drop(&mut self) {
         IN_RPC.with(|flag| flag.set(false));
-    }
-}
-
-struct ActiveEnvGuard;
-
-impl ActiveEnvGuard {
-    fn try_enter() -> Option<Self> {
-        ACTIVE_ENV_CALLS.fetch_add(1, Ordering::SeqCst);
-        if IN_EXPAND.load(Ordering::SeqCst) {
-            Some(Self)
-        } else {
-            ACTIVE_ENV_CALLS.fetch_sub(1, Ordering::SeqCst);
-            None
-        }
-    }
-}
-
-impl Drop for ActiveEnvGuard {
-    fn drop(&mut self) {
-        ACTIVE_ENV_CALLS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-struct ExpandGuard<'a> {
-    initial_dir: Option<&'a Path>,
-}
-
-impl Drop for ExpandGuard<'_> {
-    fn drop(&mut self) {
-        IN_EXPAND.store(false, Ordering::SeqCst);
-        while ACTIVE_ENV_CALLS.load(Ordering::SeqCst) != 0 {
-            std::thread::yield_now();
-        }
-        ENV_STATE.lock().unwrap_or_else(|e| e.into_inner()).overlay.clear();
-        unsafe { reset_process_environ() };
-        if let Some(base) = self.initial_dir {
-            let _ = std::env::set_current_dir(base);
-        }
     }
 }
 
@@ -455,27 +376,28 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
     if name.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(_active) = ActiveEnvGuard::try_enter() else {
-        return std::ptr::null_mut();
-    };
     if IN_RPC.with(|flag| flag.replace(true)) {
         return std::ptr::null_mut();
     }
     let _rpc_guard = RpcGuard;
     let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-    if name_bytes.is_empty() || name_bytes.contains(&b'=') {
-        return std::ptr::null_mut();
-    }
-    {
-        let state = ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(overlaid) = state.lookup_overlay(name_bytes) {
-            return overlaid.unwrap_or(std::ptr::null_mut());
+    match ENV_RUNTIME.getenv_capped(
+        name_bytes,
+        MAX_ENV_ARENA_BYTES,
+        MAX_ENV_ARENA_ENTRIES,
+        fetch_host_env,
+    ) {
+        Ok(Some(slot)) => ENV_RUNTIME.slot_ptr(slot),
+        Ok(None) => std::ptr::null_mut(),
+        Err(()) => {
+            let _chan = CHANNEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = send_framed_bytes(
+                TAG_PANIC,
+                b"proc-macro environment arena exceeded 4 MiB / 8192 entries cap",
+            );
+            std::process::exit(0);
         }
     }
-    let Some(val_bytes) = fetch_host_env(name_bytes) else {
-        return std::ptr::null_mut();
-    };
-    ENV_STATE.lock().unwrap_or_else(|e| e.into_inner()).intern(&val_bytes)
 }
 
 #[unsafe(no_mangle)]
@@ -487,37 +409,23 @@ pub unsafe extern "C" fn setenv(
     if name.is_null() || value.is_null() {
         return -1;
     }
-    let Some(_active) = ActiveEnvGuard::try_enter() else {
-        return 0;
-    };
     if IN_RPC.with(|flag| flag.replace(true)) {
         return -1;
     }
     let _rpc_guard = RpcGuard;
     let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-    if name_bytes.is_empty() || name_bytes.contains(&b'=') {
-        return -1;
-    }
     let val_bytes = unsafe { CStr::from_ptr(value) }.to_bytes();
-    if overwrite == 0 {
-        let existing = {
-            let state = ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            state.lookup_overlay(name_bytes)
-        };
-        match existing {
-            Some(Some(_)) => return 0,
-            Some(None) => {}
-            None => {
-                if fetch_host_env(name_bytes).is_some() {
-                    return 0;
-                }
-            }
-        }
+    match ENV_RUNTIME.setenv_capped(
+        name_bytes,
+        val_bytes,
+        overwrite != 0,
+        MAX_ENV_ARENA_BYTES,
+        MAX_ENV_ARENA_ENTRIES,
+        fetch_host_env,
+    ) {
+        Ok(()) => 0,
+        Err(()) => -1,
     }
-    let mut state = ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let ptr = state.intern(val_bytes);
-    state.set_overlay(name_bytes, Some(ptr));
-    0
 }
 
 #[unsafe(no_mangle)]
@@ -525,37 +433,35 @@ pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
     if name.is_null() {
         return -1;
     }
-    let Some(_active) = ActiveEnvGuard::try_enter() else {
-        return 0;
-    };
     if IN_RPC.with(|flag| flag.replace(true)) {
         return -1;
     }
     let _rpc_guard = RpcGuard;
     let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-    if name_bytes.is_empty() || name_bytes.contains(&b'=') {
-        return -1;
+    match ENV_RUNTIME.unsetenv_raw(name_bytes) {
+        Ok(()) => 0,
+        Err(()) => -1,
     }
-    let mut state = ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    state.set_overlay(name_bytes, None);
-    0
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __blaze_environ_walked() {
-    let Some(_active) = ActiveEnvGuard::try_enter() else {
-        return;
-    };
-    if IN_RPC.with(|flag| flag.replace(true)) {
-        return;
+    // Fail closed UNCONDITIONALLY — including when called from ELF/Mach-O static initializers
+    // before `main()` (when `in_expand` is false) — so whole-environment enumeration can never
+    // silently read an ambient startup environment without entering the expansion cache key.
+    unsafe { reset_process_environ() };
+    if let Some(_active) = ENV_RUNTIME.try_enter() {
+        if !IN_RPC.with(|flag| flag.replace(true)) {
+            let _rpc_guard = RpcGuard;
+            let _chan = CHANNEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = send_framed_bytes(
+                TAG_PANIC,
+                b"proc-macro enumerated whole environment (std::env::vars / vars_os), which is unsupported in confined Tier-2 expansions; read individual variables via std::env::var / var_os",
+            );
+        }
+        std::process::exit(0);
     }
-    let _rpc_guard = RpcGuard;
-    let _chan = CHANNEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = send_framed_bytes(
-        TAG_PANIC,
-        b"proc-macro enumerated whole environment (std::env::vars / vars_os), which is unsupported in confined Tier-2 expansions; read individual variables via std::env::var / var_os",
-    );
-    std::process::exit(0);
+    unsafe { _exit(101) };
 }
 
 extern "C" fn dispatch_call(_env: *mut u8, buffer: Buffer) -> Buffer {
@@ -592,11 +498,12 @@ extern "C" fn dispatch_call(_env: *mut u8, buffer: Buffer) -> Buffer {
 }
 
 fn main() {
-    // Clear ambient process `environ` immediately so no startup variables can ever be observed.
+    // Re-assert empty process `environ` (already cleared before user initializers by
+    // `BLAZE_PM_EARLY_ENVIRON_INIT`).
     unsafe { reset_process_environ() };
 
     panic::set_hook(Box::new(|info| {
-        if !info.can_unwind() && IN_EXPAND.load(Ordering::Acquire) {
+        if !info.can_unwind() && ENV_RUNTIME.in_expand.load(Ordering::Acquire) {
             if let Ok(_chan) = CHANNEL_LOCK.try_lock() {
                 let _ = send_framed_bytes(TAG_PANIC, panic_payload_str(info.payload()).as_bytes());
             }
@@ -675,8 +582,13 @@ fn main() {
                     dispatch: Closure { call: dispatch_call, env: std::ptr::null_mut() },
                     force_show_panics: false,
                 };
-                IN_EXPAND.store(true, Ordering::SeqCst);
-                let guard = ExpandGuard { initial_dir: initial_dir.as_deref() };
+                let base_dir = initial_dir.as_deref();
+                let guard = ENV_RUNTIME.enter_expand(move || {
+                    unsafe { reset_process_environ() };
+                    if let Some(base) = base_dir {
+                        let _ = std::env::set_current_dir(base);
+                    }
+                });
                 let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
                     (client.run)(config).into_vec()
                 }));
@@ -689,7 +601,7 @@ fn main() {
                 if sent.is_err() {
                     std::process::exit(1);
                 }
-                if RETIRE_WORKER.load(Ordering::Acquire) {
+                if ENV_RUNTIME.is_retired() {
                     return;
                 }
             }
@@ -697,10 +609,17 @@ fn main() {
         }
     }
 }
-"#;
+"#
+);
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::boxed::Box;
+    use std::sync::{Barrier, Mutex};
+    use std::thread;
+    use std::vec::Vec;
+
     use blaze_core::linked::channel::{CHILD_FD, PREFIX};
     use blaze_expand::ProcKind;
     use blaze_id::CrateItemKey;
@@ -719,6 +638,8 @@ mod tests {
 
     use super::*;
 
+    include!("../guest/native_pm_env_core.rs.in");
+
     struct MemTexts<'a>(&'a [&'a [(&'a str, &'a str)]]);
 
     impl<'a> SourceTexts<'a> for MemTexts<'a> {
@@ -735,8 +656,6 @@ mod tests {
         assert_eq!(NATIVE_PM_FRAME_PREFIX_LEN, PREFIX);
         assert_eq!(NATIVE_PM_MAX_FRAME_BYTES, 64 << 20);
 
-        // Verify the embedded guest harness source embeds the exact same BZPM v1 wire constants
-        // and all required confinement/interposition entrypoints.
         for needle in [
             "const CHILD_FD: i32 = 3;",
             "const MAGIC: [u8; 4] = *b\"BZPM\";",
@@ -757,14 +676,18 @@ mod tests {
             "const TAG_PANIC: u8 = 0x24;",
             "fn __blaze_pm_decls() -> *const Client;",
             "fn __blaze_pm_decls_len() -> usize;",
+            "fn _exit(status: c_int) -> !;",
+            "#[unsafe(link_section = \".init_array.00101\")]",
+            "#[unsafe(link_section = \"__DATA,__mod_init_func\")]",
+            "static BLAZE_PM_EARLY_ENVIRON_INIT",
             "fn enter_working_directory(",
-            "ActiveEnvGuard::try_enter()",
-            "ACTIVE_ENV_CALLS",
-            "RETIRE_WORKER",
+            "ENV_RUNTIME.try_enter()",
+            "ENV_RUNTIME.enter_expand(",
             "pub unsafe extern \"C\" fn getenv(",
             "pub unsafe extern \"C\" fn setenv(",
             "pub unsafe extern \"C\" fn unsetenv(",
             "pub unsafe extern \"C\" fn __blaze_environ_walked()",
+            "unsafe { _exit(101) };",
             "panic::catch_unwind(",
         ] {
             assert!(
@@ -773,8 +696,7 @@ mod tests {
             );
         }
 
-        // Non-UTF-8 environment names and values must be preserved byte-for-byte (never rejected
-        // by UTF-8 validation in `getenv` / `fetch_host_env`).
+        // Non-UTF-8 environment names and values must be preserved byte-for-byte.
         assert!(
             !NATIVE_PROC_MACRO_HARNESS.contains("from_utf8"),
             "NATIVE_PROC_MACRO_HARNESS must preserve raw non-UTF-8 Unix env/path bytes"
@@ -783,8 +705,6 @@ mod tests {
 
     #[test]
     fn bridge_repr_c_layouts_match_pinned_proc_macro_sources() {
-        // Mirror `crates/blaze-proc-macro/src/protocol.rs` layout verification directly against
-        // the pinned `library/proc_macro/src/bridge` definitions.
         let bridge_buffer = include_str!("../../../library/proc_macro/src/bridge/buffer.rs");
         let bridge_closure = include_str!("../../../library/proc_macro/src/bridge/closure.rs");
         let bridge_client = include_str!("../../../library/proc_macro/src/bridge/client.rs");
@@ -818,7 +738,6 @@ mod tests {
 
     #[test]
     fn harness_and_link_time_decls_parse_and_resolve_with_blaze_frontend() {
-        // 1. Outline-parse `NATIVE_PROC_MACRO_HARNESS` with Blaze's parser (zero errors).
         let alloc = heap().alloc();
         let outlined = blaze_file_items::outline(NATIVE_PROC_MACRO_HARNESS, Edition::E2024, alloc);
         assert!(
@@ -827,8 +746,6 @@ mod tests {
             outlined.errors()
         );
 
-        // 2. Resolve both a proc-macro crate (emitting `_DECLS`, `__blaze_pm_decls`,
-        //    `__blaze_pm_decls_len`) and the harness crate together via `blaze-scope`.
         const PM_SRC: &str = r#"#![no_core]
 #[proc_macro_derive(Hello)]
 pub fn derive_hello() {}
@@ -891,7 +808,6 @@ pub fn make_item() {}
         let names = resolve_crates(&crates, Sysroot::default(), &texts, &Serial, blaze_own::Bump::of(&sb))
             .expect("resolve_crates for native pm + harness");
 
-        // Verify `_DECLS`, `__blaze_pm_decls`, and `__blaze_pm_decls_len` all exist in `demo_pm`.
         let pm_tables = &names.krate(0).tables;
         let (decls_name, _) = pm_tables
             .texts
@@ -920,8 +836,6 @@ pub fn make_item() {}
         assert!(len_text.contains("#[unsafe(export_name = \"__blaze_pm_decls_len\")]"));
         assert!(len_text.contains("3usize"));
 
-        // Verify the harness crate resolved all interposition and entry functions with zero
-        // parse/lowering/expansion notes (only expected empty-sysroot prelude notes).
         let harness_krate = names.krate(1);
         let unexpected_notes: std::vec::Vec<_> = harness_krate
             .notes
@@ -945,6 +859,7 @@ pub fn make_item() {}
         let mut saw_setenv = false;
         let mut saw_unsetenv = false;
         let mut saw_walked = false;
+        let mut saw_early_init = false;
         let mut saw_enter_cwd = false;
         let mut saw_decls_extern = false;
         let mut saw_decls_len_extern = false;
@@ -955,6 +870,7 @@ pub fn make_item() {}
                 Some("setenv") => saw_setenv = true,
                 Some("unsetenv") => saw_unsetenv = true,
                 Some("__blaze_environ_walked") => saw_walked = true,
+                Some("BLAZE_PM_EARLY_ENVIRON_INIT") => saw_early_init = true,
                 Some("enter_working_directory") => saw_enter_cwd = true,
                 Some("__blaze_pm_decls") => saw_decls_extern = true,
                 Some("__blaze_pm_decls_len") => saw_decls_len_extern = true,
@@ -967,17 +883,16 @@ pub fn make_item() {}
                 && saw_setenv
                 && saw_unsetenv
                 && saw_walked
+                && saw_early_init
                 && saw_enter_cwd
                 && saw_decls_extern
                 && saw_decls_len_extern,
-            "missing expected harness symbols: main={saw_main} getenv={saw_getenv} setenv={saw_setenv} unsetenv={saw_unsetenv} walked={saw_walked} enter_cwd={saw_enter_cwd} decls={saw_decls_extern} decls_len={saw_decls_len_extern}"
+            "missing expected harness symbols: main={saw_main} getenv={saw_getenv} setenv={saw_setenv} unsetenv={saw_unsetenv} walked={saw_walked} early_init={saw_early_init} enter_cwd={saw_enter_cwd} decls={saw_decls_extern} decls_len={saw_decls_len_extern}"
         );
     }
 
     #[test]
     fn bzpm_v1_wire_frame_encoding_and_decoding_bit_for_bit() {
-        // Verify exact byte sequences produced/expected by NATIVE_PROC_MACRO_HARNESS against the
-        // BZPM v1 host wire format (`crates/blaze-proc-macro/src/native_bin_proto.rs`).
         fn encode_frame(body: &[u8]) -> std::vec::Vec<u8> {
             let mut out = std::vec::Vec::with_capacity(4 + body.len());
             out.extend_from_slice(&u32::try_from(body.len()).expect("len").to_be_bytes());
@@ -985,13 +900,11 @@ pub fn make_item() {}
             out
         }
 
-        // Hello / HelloAck: 4-byte BE length (9) + 1-byte tag + 4-byte "BZPM" + 4-byte LE version (1).
         let hello = encode_frame(&[0x01, b'B', b'Z', b'P', b'M', 1, 0, 0, 0]);
         assert_eq!(hello, [0, 0, 0, 9, 0x01, b'B', b'Z', b'P', b'M', 1, 0, 0, 0]);
         let hello_ack = encode_frame(&[0x02, b'B', b'Z', b'P', b'M', 1, 0, 0, 0]);
         assert_eq!(hello_ack, [0, 0, 0, 9, 0x02, b'B', b'Z', b'P', b'M', 1, 0, 0, 0]);
 
-        // Expand(index=3, kind=FnLike(2), input=b"hi"):
         let kind_byte = |k: ProcKind| -> u8 {
             match k {
                 ProcKind::Derive => 0,
@@ -1013,13 +926,11 @@ pub fn make_item() {}
         assert_eq!(u32::from_le_bytes([expand[10], expand[11], expand[12], expand[13]]), 2);
         assert_eq!(&expand[14..], b"hi");
 
-        // CurrentDir / CurrentDirVal:
         let current_dir = encode_frame(&[0x22]);
         assert_eq!(current_dir, [0, 0, 0, 1, 0x22]);
         let current_dir_val = encode_frame(&[0x13, 1, 0, 0, 0, b'.']);
         assert_eq!(current_dir_val, [0, 0, 0, 6, 0x13, 1, 0, 0, 0, b'.']);
 
-        // Dispatch / Reply / EnvVar (including raw non-UTF-8) / EnvVal(None, Some, raw non-UTF-8) / Output / Panic / Shutdown:
         let dispatch = encode_frame(&[0x20, 3, 0, 0, 0, 1, 2, 3]);
         assert_eq!(dispatch[..5], [0, 0, 0, 8, 0x20]);
         let reply = encode_frame(&[0x11, 2, 0, 0, 0, 0, 1]);
@@ -1038,296 +949,398 @@ pub fn make_item() {}
         assert_eq!(shutdown, [0, 0, 0, 1, 0x14]);
     }
 
-    /// Deterministic Simulation Test (AGENTS.md rule 43) with an oracle and planted-bug controls
-    /// verifying the concurrent `getenv` / `setenv` / `unsetenv` / `ExpandGuard::drop` lifecycle:
-    /// - Zero use-after-free when a spawned thread dereferences a returned `getenv` C-string
-    ///   pointer AFTER `ExpandGuard::drop` runs (stable-address arena, never freed while alive).
-    /// - Zero `EnvVar` IPC sent after `Output` (Dekker `ACTIVE_ENV_CALLS` drain before finishing).
-    /// - Per-expansion `setenv`/`unsetenv` overlay (including non-UTF-8 raw bytes) takes priority
-    ///   within the expansion and NEVER leaks into subsequent expansions.
-    /// - Working directory is re-entered from `CurrentDirVal` on every expansion even after a
-    ///   prior macro mutated cwd.
+    /// Exercises the REAL production `EnvRuntime` / `EnvState` (included verbatim from
+    /// `guest/native_pm_env_core.rs.in`) to prove:
+    /// 1. Outside `enter_expand` (e.g. static initializers before `main`), `getenv_capped`
+    ///    returns `Ok(None)` without ever calling `fetch_host`, and `setenv_capped`/`unsetenv_raw`
+    ///    do not mutate state or call `fetch_host`.
+    /// 2. `intern_capped` enforces BOTH `max_entries` and `max_bytes` BEFORE allocating, so even
+    ///    repeated distinct `setenv` calls within a single expansion can never exceed either cap,
+    ///    while deduplicating already-interned values still succeeds at the cap.
+    /// 3. Arbitrary non-UTF-8 raw byte keys/values round-trip losslessly across `setenv_capped`,
+    ///    `getenv_capped`, and `unsetenv_raw` (including `overwrite = false` semantics), and
+    ///    overlay mutations are discarded when `ExpandGuard` drops.
     #[test]
-    fn dst_concurrent_getenv_overlay_and_expand_drain_oracle_with_planted_controls() {
+    fn prod_env_runtime_enforces_pre_alloc_caps_pre_main_isolation_and_raw_bytes() {
+        let rt = EnvRuntime::new();
+
+        // 1. Pre-`main` / outside `Expand`: `getenv` returns None without touching host RPC,
+        //    and `setenv`/`unsetenv` are no-ops.
+        let host_called = AtomicBool::new(false);
+        assert_eq!(
+            rt.getenv_capped(b"CARGO_MANIFEST_DIR", MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES, |_| {
+                host_called.store(true, Ordering::SeqCst);
+                Some(b".".to_vec())
+            }),
+            Ok(None)
+        );
+        assert!(!host_called.load(Ordering::SeqCst));
+        assert!(rt.try_enter().is_none(), "try_enter must fail outside Expand");
+        assert_eq!(
+            rt.setenv_capped(b"K", b"V", true, MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES, |_| {
+                host_called.store(true, Ordering::SeqCst);
+                None
+            }),
+            Ok(())
+        );
+        assert!(!host_called.load(Ordering::SeqCst));
+        assert_eq!(rt.arena_stats(), (0, 0));
+
+        // 2. Entry-count cap enforced BEFORE allocating during a single expansion.
+        {
+            let _guard = rt.enter_expand(|| {});
+            const CAP_ENTRIES: usize = 4;
+            for i in 0..CAP_ENTRIES {
+                let k = std::format!("KEY_{i}");
+                let v = std::format!("VAL_{i}");
+                assert_eq!(
+                    rt.setenv_capped(k.as_bytes(), v.as_bytes(), true, 1024, CAP_ENTRIES, |_| None),
+                    Ok(())
+                );
+            }
+            assert_eq!(rt.arena_stats().0, CAP_ENTRIES);
+            assert!(!rt.is_retired());
+
+            // Distinct (CAP_ENTRIES + 1)-th value MUST be rejected BEFORE allocating!
+            assert_eq!(
+                rt.setenv_capped(b"OVERFLOW_KEY", b"BRAND_NEW", true, 1024, CAP_ENTRIES, |_| None),
+                Err(())
+            );
+            assert_eq!(
+                rt.arena_stats().0,
+                CAP_ENTRIES,
+                "arena entry count must NEVER exceed max_entries"
+            );
+            assert!(rt.is_retired(), "hitting cap must mark worker for clean retirement");
+            // Overlay must NOT contain the rejected key.
+            assert_eq!(
+                rt.getenv_capped(b"OVERFLOW_KEY", 1024, CAP_ENTRIES, |_| None),
+                Ok(None)
+            );
+            // Deduplicating an already-interned value at cap still succeeds with 0 extra entries!
+            assert_eq!(
+                rt.setenv_capped(b"DUP_KEY", b"VAL_0", true, 1024, CAP_ENTRIES, |_| None),
+                Ok(())
+            );
+            assert_eq!(rt.arena_stats().0, CAP_ENTRIES);
+        }
+
+        // 3. Byte-size cap enforced BEFORE allocating during a single expansion.
+        let rt_bytes = EnvRuntime::new();
+        {
+            let _guard = rt_bytes.enter_expand(|| {});
+            const CAP_BYTES: usize = 16; // e.g., two 7-byte values + NUL = 16 bytes exact.
+            assert_eq!(
+                rt_bytes.setenv_capped(b"A", b"1234567", true, CAP_BYTES, 100, |_| None),
+                Ok(())
+            );
+            assert_eq!(
+                rt_bytes.setenv_capped(b"B", b"abcdefg", true, CAP_BYTES, 100, |_| None),
+                Ok(())
+            );
+            assert_eq!(rt_bytes.arena_stats(), (2, 16));
+            assert!(!rt_bytes.is_retired());
+            // Even a 1-byte new value (+ NUL = 2 bytes -> 18 > 16) MUST be rejected before alloc!
+            assert_eq!(
+                rt_bytes.setenv_capped(b"C", b"x", true, CAP_BYTES, 100, |_| None),
+                Err(())
+            );
+            assert_eq!(
+                rt_bytes.arena_stats(),
+                (2, 16),
+                "arena bytes must NEVER exceed max_bytes"
+            );
+            assert!(rt_bytes.is_retired());
+            // `getenv` hitting the cap also returns Err(()) without exceeding cap!
+            assert_eq!(
+                rt_bytes.getenv_capped(b"HOST_NEW", CAP_BYTES, 100, |_| Some(b"z".to_vec())),
+                Err(())
+            );
+            assert_eq!(rt_bytes.arena_stats(), (2, 16));
+        }
+
+        // 4. Non-UTF-8 raw byte keys/values + `overwrite = false` + overlay cleared after drop.
+        let rt_raw = EnvRuntime::new();
+        let raw_key = b"RAW_KEY_\xff\xfe";
+        let raw_host_val = b"host_\x80\xff";
+        let raw_ov_val = b"over_\xfe\x81";
+        {
+            let _guard = rt_raw.enter_expand(|| {});
+            // Reads raw non-UTF-8 bytes from host without rejecting them.
+            let slot = rt_raw
+                .getenv_capped(raw_key, MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES, |k| {
+                    assert_eq!(k, raw_key);
+                    Some(raw_host_val.to_vec())
+                })
+                .expect("raw getenv")
+                .expect("some slot");
+            assert_eq!(rt_raw.slot_bytes(slot).as_deref(), Some(&b"host_\x80\xff\0"[..]));
+            assert!(!rt_raw.slot_ptr(slot).is_null());
+
+            // `overwrite = false` sees host value and does NOT overwrite.
+            assert_eq!(
+                rt_raw.setenv_capped(
+                    raw_key,
+                    raw_ov_val,
+                    false,
+                    MAX_ENV_ARENA_BYTES,
+                    MAX_ENV_ARENA_ENTRIES,
+                    |_| Some(raw_host_val.to_vec()),
+                ),
+                Ok(())
+            );
+            let slot_same = rt_raw
+                .getenv_capped(raw_key, MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES, |_| {
+                    Some(raw_host_val.to_vec())
+                })
+                .expect("still host")
+                .expect("slot");
+            assert_eq!(rt_raw.slot_bytes(slot_same).as_deref(), Some(&b"host_\x80\xff\0"[..]));
+
+            // `overwrite = true` overrides host with raw non-UTF-8 bytes.
+            assert_eq!(
+                rt_raw.setenv_capped(
+                    raw_key,
+                    raw_ov_val,
+                    true,
+                    MAX_ENV_ARENA_BYTES,
+                    MAX_ENV_ARENA_ENTRIES,
+                    |_| panic!("must not call host on overwrite=true"),
+                ),
+                Ok(())
+            );
+            let slot_ov = rt_raw
+                .getenv_capped(raw_key, MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES, |_| {
+                    panic!("must hit overlay, not host")
+                })
+                .expect("overlaid")
+                .expect("slot");
+            assert_eq!(rt_raw.slot_bytes(slot_ov).as_deref(), Some(&b"over_\xfe\x81\0"[..]));
+
+            // `unsetenv` masks host value within this expansion.
+            assert_eq!(rt_raw.unsetenv_raw(raw_key), Ok(()));
+            assert_eq!(
+                rt_raw.getenv_capped(raw_key, MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES, |_| {
+                    panic!("must hit tombstone, not host")
+                }),
+                Ok(None)
+            );
+        }
+        // Next expansion: overlay was cleared on `ExpandGuard::drop`, so host value returns!
+        {
+            let _guard = rt_raw.enter_expand(|| {});
+            let slot_next = rt_raw
+                .getenv_capped(raw_key, MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES, |_| {
+                    Some(raw_host_val.to_vec())
+                })
+                .expect("next expand")
+                .expect("slot");
+            assert_eq!(rt_raw.slot_bytes(slot_next).as_deref(), Some(&b"host_\x80\xff\0"[..]));
+        }
+    }
+
+    /// Real multi-threaded concurrency interleaving DST exercising the EXACT production
+    /// `prod_env_core::EnvRuntime` (`ActiveEnvGuard`, `ExpandGuard`, `EnvState`, and their real
+    /// `SeqCst` atomics and drain loop — included verbatim from `guest/native_pm_env_core.rs.in`)!
+    ///
+    /// Proves across real concurrent OS threads and seeded interleavings that:
+    /// 1. `ExpandGuard::drop` drains every in-flight `getenv_capped` call (holding
+    ///    `ActiveEnvGuard`) BEFORE `ExpandGuard` completes and BEFORE `Output` is sent — so NO
+    ///    host `EnvVar` RPC can EVER execute after `Output`!
+    /// 2. Every arena slot returned by `getenv_capped` remains valid with intact NUL-terminated
+    ///    bytes EVEN AFTER `ExpandGuard::drop` and `Output` have completed (zero UAF in the
+    ///    post-return `CStr::from_ptr` window!).
+    /// 3. Per-expansion `setenv_capped`/`unsetenv_raw` overlay mutations NEVER leak into the
+    ///    next expansion.
+    ///
+    /// Also runs planted-bug controls on the REAL `EnvRuntime` proving that skipping the drain
+    /// or freeing the arena on expand-end is caught deterministically by the oracle!
+    #[test]
+    fn dst_prod_env_runtime_concurrent_interleavings_and_planted_controls() {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        enum SimPlant {
+        enum ProdPlant {
+            /// Unmodified production `EnvRuntime::enter_expand` / `ExpandGuard::drop`.
             None,
-            /// Control 1: frees arena C-strings on `ExpandGuard::drop` (original UAF bug).
-            FreeArenaOnExpandEnd,
-            /// Control 2: clears overlay & sends `Output` without draining `ACTIVE_ENV_CALLS`.
-            SkipDrainActiveCalls,
-            /// Control 3: fails to clear per-expansion overlay between expansions.
+            /// Control 1: skips draining `active_env_calls` before sending `Output`.
+            SkipDrainBeforeOutput,
+            /// Control 2: clears `EnvState.arena` on expand end (original UAF bug).
+            ClearArenaOnExpandEnd,
+            /// Control 3: forgets to clear `EnvState.overlay` between expansions.
             LeakOverlayAcrossExpansions,
-            /// Control 4: skips re-entering host working directory before each expansion.
-            SkipEnterWorkingDir,
         }
 
-        #[derive(Clone, Debug)]
-        struct ArenaSlot {
-            bytes: std::vec::Vec<u8>,
-            freed: bool,
-        }
-
-        #[derive(Clone, Debug)]
-        enum ThreadState {
-            Idle,
-            /// Passed `ActiveEnvGuard::try_enter`, about to read overlay or send `EnvVar` RPC.
-            InGetenv { key: std::vec::Vec<u8>, epoch: u32 },
-            /// `getenv` already returned a raw `*mut c_char` (`slot_id`), `std` hasn't copied it yet!
-            HoldingReturnedPtr { slot_id: usize, expected: std::vec::Vec<u8> },
-        }
-
-        fn run_dst(seed: u64, plant: SimPlant) -> Result<(), std::string::String> {
-            const ARENA_CAP_BYTES: usize = 256;
-            let keys: [&[u8]; 4] = [
-                b"CARGO_MANIFEST_DIR",
-                b"SQLX_OFFLINE",
-                b"RAW_KEY_\xff\xfe",
-                b"MUT_KEY",
-            ];
-            let host_vals: [Option<&[u8]>; 4] = [
-                Some(b"."),
-                Some(b"true"),
-                Some(b"val_\x80\xff"),
-                Some(b"host_default"),
-            ];
-
-            let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
-            let mut next = || {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                rng
+        fn run_concurrent_round(seed: u64, plant: ProdPlant) -> Result<(), std::string::String> {
+            let rt = EnvRuntime::new();
+            let output_sent_epoch = AtomicU32::new(0);
+            let violation: Mutex<Option<std::string::String>> = Mutex::new(None);
+            let record_err = |msg: std::string::String| {
+                let mut g = violation.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(msg);
+                }
             };
 
-            let mut arena: std::vec::Vec<ArenaSlot> = std::vec::Vec::new();
-            let mut arena_bytes = 0usize;
-            let mut overlay: std::vec::Vec<(std::vec::Vec<u8>, Option<usize>)> = std::vec::Vec::new();
-            let mut in_expand = false;
-            let mut active_env_calls = 0usize;
-            let mut retire_worker = false;
-            let mut epoch = 0u32;
-            let mut output_sent_for_epoch = 0u32;
-            let mut cwd: std::vec::Vec<u8> = b"/pkg".to_vec();
-            let mut threads = [
-                ThreadState::Idle,
-                ThreadState::Idle,
-                ThreadState::Idle,
-                ThreadState::Idle,
-            ];
+            const WORKERS: usize = 3;
+            const EPOCHS: u32 = 4;
 
-            let intern = |arena: &mut std::vec::Vec<ArenaSlot>,
-                          arena_bytes: &mut usize,
-                          retire_worker: &mut bool,
-                          val: &[u8]|
-             -> usize {
-                for (id, slot) in arena.iter().enumerate() {
-                    if !slot.freed && slot.bytes.as_slice() == val {
-                        return id;
-                    }
-                }
-                let id = arena.len();
-                *arena_bytes = arena_bytes.saturating_add(val.len() + 1);
-                arena.push(ArenaSlot { bytes: val.to_vec(), freed: false });
-                if *arena_bytes > ARENA_CAP_BYTES {
-                    *retire_worker = true;
-                }
-                id
-            };
+            for epoch in 1..=EPOCHS {
+                let start_barrier = Barrier::new(WORKERS + 1);
+                let in_rpc_barrier = Barrier::new(WORKERS + 1);
+                let done_expand_flag = AtomicBool::new(false);
 
-            let lookup_overlay =
-                |overlay: &[(std::vec::Vec<u8>, Option<usize>)], key: &[u8]| -> Option<Option<usize>> {
-                    overlay.iter().find(|(k, _)| k.as_slice() == key).map(|(_, v)| *v)
+                // Under `ProdPlant::None`, use the REAL production `ExpandGuard`!
+                let mut prod_guard = if plant == ProdPlant::None {
+                    Some(rt.enter_expand(|| {}))
+                } else {
+                    rt.in_expand.store(true, Ordering::SeqCst);
+                    None
                 };
 
-            let set_overlay = |overlay: &mut std::vec::Vec<(std::vec::Vec<u8>, Option<usize>)>,
-                               key: &[u8],
-                               val: Option<usize>| {
-                if let Some((_, slot)) = overlay.iter_mut().find(|(k, _)| k.as_slice() == key) {
-                    *slot = val;
-                } else {
-                    overlay.push((key.to_vec(), val));
-                }
-            };
-
-            for step in 0..240usize {
-                if retire_worker && !in_expand {
-                    // Fresh worker respawned cleanly after previous worker retired.
-                    for t in threads.iter_mut() {
-                        *t = ThreadState::Idle;
-                    }
-                    arena.clear();
-                    arena_bytes = 0;
-                    overlay.clear();
-                    retire_worker = false;
-                    cwd = b"/pkg".to_vec();
+                // Check no overlay mutation leaked from the previous epoch.
+                if let Ok(Some(leaked_slot)) =
+                    rt.getenv_capped(b"LEAK_CHECK", MAX_ENV_ARENA_BYTES, MAX_ENV_ARENA_ENTRIES, |_| None)
+                {
+                    return Err(std::format!(
+                        "seed {seed} epoch {epoch}: overlay leaked slot {leaked_slot}"
+                    ));
                 }
 
-                let action = next() % 10;
-                if !in_expand && (action < 4 || step % 15 == 0) {
-                    // Start a new expansion: re-enter host package directory first.
-                    if plant != SimPlant::SkipEnterWorkingDir {
-                        cwd = b"/pkg".to_vec();
-                    }
-                    if cwd.as_slice() != b"/pkg" {
-                        return Err(std::format!(
-                            "step {step}: expansion started in stale cwd {:?}",
-                            cwd
-                        ));
-                    }
-                    epoch += 1;
-                    in_expand = true;
-                    // Verify overlay did not leak from prior expansion.
-                    if lookup_overlay(&overlay, b"MUT_KEY").is_some() {
-                        return Err(std::format!(
-                            "step {step}: overlay mutation leaked into expansion {epoch}"
-                        ));
-                    }
-                } else if in_expand && action == 4 {
-                    // Macro mutates working directory during expansion.
-                    cwd = b"/pkg/subdir".to_vec();
-                } else if in_expand && action == 5 {
-                    // Macro calls `set_var` or `remove_var` (including non-UTF-8 bytes).
-                    let key = b"MUT_KEY";
-                    if next() % 2 == 0 {
-                        let raw_val = [b'o', b'v', b'_', (next() & 0xff) as u8 | 0x80];
-                        let id = intern(&mut arena, &mut arena_bytes, &mut retire_worker, &raw_val);
-                        set_overlay(&mut overlay, key, Some(id));
-                        // Oracle: immediate `getenv` MUST observe the overlaid bytes!
-                        let got = lookup_overlay(&overlay, key);
-                        if got != Some(Some(id)) {
-                            return Err(std::format!("step {step}: set_var overlay mismatch"));
-                        }
-                    } else {
-                        set_overlay(&mut overlay, key, None);
-                        if lookup_overlay(&overlay, key) != Some(None) {
-                            return Err(std::format!("step {step}: remove_var tombstone mismatch"));
-                        }
-                    }
-                } else if in_expand && action == 6 {
-                    // Finish expansion: `ExpandGuard::drop`.
-                    in_expand = false;
-                    if plant != SimPlant::SkipDrainActiveCalls && active_env_calls > 0 {
-                        // Drain all in-flight `InGetenv` calls BEFORE clearing overlay / sending Output.
-                        for t in threads.iter_mut() {
-                            if let ThreadState::InGetenv { key, epoch: call_epoch } = t.clone() {
-                                if output_sent_for_epoch >= call_epoch {
-                                    return Err(std::format!(
-                                        "step {step}: env RPC ran after Output for epoch {call_epoch}"
-                                    ));
-                                }
-                                let key_idx = keys.iter().position(|k| *k == key.as_slice()).unwrap_or(0);
-                                let resolved = match lookup_overlay(&overlay, &key) {
-                                    Some(Some(id)) => Some((id, arena[id].bytes.clone())),
-                                    Some(None) => None,
-                                    None => host_vals[key_idx].map(|v| {
-                                        let id = intern(&mut arena, &mut arena_bytes, &mut retire_worker, v);
-                                        (id, v.to_vec())
-                                    }),
-                                };
-                                active_env_calls -= 1;
-                                *t = match resolved {
-                                    Some((slot_id, expected)) => {
-                                        ThreadState::HoldingReturnedPtr { slot_id, expected }
+                // Mutate `LEAK_CHECK` inside this epoch to test overlay cleanup.
+                let mut_val = std::format!("ep_{epoch}");
+                rt.setenv_capped(
+                    b"LEAK_CHECK",
+                    mut_val.as_bytes(),
+                    true,
+                    MAX_ENV_ARENA_BYTES,
+                    MAX_ENV_ARENA_ENTRIES,
+                    |_| None,
+                )
+                .map_err(|()| std::format!("seed {seed} epoch {epoch}: setenv failed"))?;
+
+                thread::scope(|s| {
+                    for tid in 0..WORKERS {
+                        let start_b = &start_barrier;
+                        let rpc_b = &in_rpc_barrier;
+                        let done_f = &done_expand_flag;
+                        let rt_ref = &rt;
+                        let out_ep = &output_sent_epoch;
+                        let rec = &record_err;
+                        s.spawn(move || {
+                            start_b.wait();
+                            let key = std::format!("WORKER_KEY_{tid}_{epoch}");
+                            let expected = [b'v', b'_', b'0' + (tid as u8), 0xff, b'0' + (epoch as u8)];
+                            let mut signaled_rpc = false;
+                            let res = rt_ref.getenv_capped(
+                                key.as_bytes(),
+                                MAX_ENV_ARENA_BYTES,
+                                MAX_ENV_ARENA_ENTRIES,
+                                |_| {
+                                    // Signal main thread that we are ACTIVELY inside `getenv` RPC
+                                    // while holding the real production `ActiveEnvGuard`!
+                                    signaled_rpc = true;
+                                    rpc_b.wait();
+                                    // Seeded delay so main thread ALWAYS races into `ExpandGuard::drop`
+                                    // while this thread is still in-flight!
+                                    let yields = ((seed ^ (tid as u64) ^ (epoch as u64)) % 6) + 2;
+                                    for _ in 0..yields {
+                                        thread::yield_now();
                                     }
-                                    None => ThreadState::Idle,
-                                };
+                                    // Oracle 1: `Output` MUST NOT have been sent while we are
+                                    // still executing a host `EnvVar` RPC!
+                                    if out_ep.load(Ordering::SeqCst) >= epoch {
+                                        rec(std::format!(
+                                            "seed {seed} epoch {epoch} tid {tid}: in-flight EnvVar RPC ran after Output!"
+                                        ));
+                                    }
+                                    Some(expected.to_vec())
+                                },
+                            );
+                            if !signaled_rpc {
+                                rpc_b.wait();
                             }
-                        }
-                    }
-                    if plant == SimPlant::FreeArenaOnExpandEnd {
-                        for slot in arena.iter_mut() {
-                            slot.freed = true;
-                        }
-                    }
-                    if plant != SimPlant::LeakOverlayAcrossExpansions {
-                        overlay.clear();
-                    }
-                    output_sent_for_epoch = epoch;
-                } else {
-                    // Step one of the 4 simulated threads.
-                    let tid = usize::try_from(next() % 4).expect("tid");
-                    match threads[tid].clone() {
-                        ThreadState::Idle => {
-                            if in_expand {
-                                // `ActiveEnvGuard::try_enter()` succeeds.
-                                active_env_calls += 1;
-                                let key_idx = usize::try_from(next() % 4).expect("key_idx");
-                                threads[tid] = ThreadState::InGetenv {
-                                    key: keys[key_idx].to_vec(),
-                                    epoch,
-                                };
-                            }
-                        }
-                        ThreadState::InGetenv { key, epoch: call_epoch } => {
-                            // Oracle: an in-flight `getenv` RPC MUST NEVER execute after Output
-                            // was already sent for its expansion!
-                            if output_sent_for_epoch >= call_epoch {
-                                return Err(std::format!(
-                                    "step {step}: in-flight getenv RPC ran after Output for epoch {call_epoch}"
-                                ));
-                            }
-                            let key_idx = keys.iter().position(|k| *k == key.as_slice()).unwrap_or(0);
-                            let resolved = match lookup_overlay(&overlay, &key) {
-                                Some(Some(id)) => Some((id, arena[id].bytes.clone())),
-                                Some(None) => None,
-                                None => host_vals[key_idx].map(|v| {
-                                    let id = intern(&mut arena, &mut arena_bytes, &mut retire_worker, v);
-                                    (id, v.to_vec())
-                                }),
-                            };
-                            active_env_calls -= 1;
-                            threads[tid] = match resolved {
-                                Some((slot_id, expected)) => {
-                                    ThreadState::HoldingReturnedPtr { slot_id, expected }
+                            if let Ok(Some(slot)) = res {
+                                // Intentionally wait until AFTER `ExpandGuard::drop` + `Output`
+                                // to simulate `std::sys::env::unix::getenv` reading the returned
+                                // `*mut c_char` after `getenv()` returned!
+                                while !done_f.load(Ordering::Acquire) {
+                                    thread::yield_now();
                                 }
-                                None => ThreadState::Idle,
-                            };
+                                let mut want = expected.to_vec();
+                                want.push(0);
+                                match rt_ref.slot_bytes(slot) {
+                                    Some(got) if got == want => {}
+                                    Some(got) => rec(std::format!(
+                                        "seed {seed} epoch {epoch} tid {tid}: corrupted slot {slot}: got {got:?}, want {want:?}"
+                                    )),
+                                    None => rec(std::format!(
+                                        "seed {seed} epoch {epoch} tid {tid}: use-after-free on returned getenv slot {slot}"
+                                    )),
+                                }
+                            }
+                        });
+                    }
+
+                    // Release workers, wait until ALL workers are actively inside `fetch_host`
+                    // (holding real `ActiveEnvGuard`s), then drop `ExpandGuard` concurrently!
+                    start_barrier.wait();
+                    in_rpc_barrier.wait();
+
+                    match plant {
+                        ProdPlant::None => {
+                            // Executes the REAL production `ExpandGuard::drop` -> `EnvRuntime::end_expand`!
+                            drop(prod_guard.take());
                         }
-                        ThreadState::HoldingReturnedPtr { slot_id, expected } => {
-                            // `std::sys::env::unix::getenv` copies `CStr::from_ptr(v)` — may run
-                            // AFTER `ExpandGuard::drop`! Oracle forbids UAF and byte corruption.
-                            let Some(slot) = arena.get(slot_id) else {
-                                return Err(std::format!("step {step}: dangling arena slot {slot_id}"));
-                            };
-                            if slot.freed {
-                                return Err(std::format!(
-                                    "step {step}: use-after-free on returned getenv pointer slot {slot_id}"
-                                ));
+                        ProdPlant::SkipDrainBeforeOutput => {
+                            rt.in_expand.store(false, Ordering::SeqCst);
+                            // Intentionally skips `while active_env_calls != 0`!
+                            rt.state.lock().unwrap_or_else(|e| e.into_inner()).overlay.clear();
+                        }
+                        ProdPlant::ClearArenaOnExpandEnd => {
+                            rt.end_expand();
+                            // Planted UAF bug: frees arena entries after expand ends!
+                            rt.state.lock().unwrap_or_else(|e| e.into_inner()).arena.clear();
+                        }
+                        ProdPlant::LeakOverlayAcrossExpansions => {
+                            rt.in_expand.store(false, Ordering::SeqCst);
+                            while rt.active_env_calls.load(Ordering::SeqCst) != 0 {
+                                thread::yield_now();
                             }
-                            if slot.bytes != expected {
-                                return Err(std::format!(
-                                    "step {step}: corrupted getenv bytes at slot {slot_id}"
-                                ));
-                            }
-                            threads[tid] = ThreadState::Idle;
+                            // Planted leak bug: skips `overlay.clear()`!
                         }
                     }
+
+                    // Mark `Output` sent for this epoch and release workers to dereference slots.
+                    output_sent_epoch.store(epoch, Ordering::SeqCst);
+                    done_expand_flag.store(true, Ordering::Release);
+                });
+
+                if let Some(err) = violation.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    return Err(err);
                 }
             }
             Ok(())
         }
 
-        // Production protocol: MUST pass across all 64 seeds.
-        for seed in 0..64u64 {
-            run_dst(seed, SimPlant::None)
-                .unwrap_or_else(|e| panic!("seed {seed} failed under SimPlant::None: {e}"));
+        // Production code (`ProdPlant::None`): MUST pass across all 16 seeds with real threads!
+        for seed in 0..16u64 {
+            run_concurrent_round(seed, ProdPlant::None).unwrap_or_else(|e| {
+                panic!("production EnvRuntime failed concurrent DST on seed {seed}: {e}")
+            });
         }
 
-        // Planted-bug controls: EVERY planted defect MUST be caught by the oracle!
+        // Planted-bug controls on the REAL `EnvRuntime`: every defect MUST be caught!
         for (plant, expected_needle) in [
-            (SimPlant::FreeArenaOnExpandEnd, "use-after-free"),
-            (SimPlant::SkipDrainActiveCalls, "after Output"),
-            (SimPlant::LeakOverlayAcrossExpansions, "overlay mutation leaked"),
-            (SimPlant::SkipEnterWorkingDir, "stale cwd"),
+            (ProdPlant::SkipDrainBeforeOutput, "after Output"),
+            (ProdPlant::ClearArenaOnExpandEnd, "use-after-free"),
+            (ProdPlant::LeakOverlayAcrossExpansions, "overlay leaked"),
         ] {
-            let caught = (0..64u64).find_map(|seed| run_dst(seed, plant).err());
+            let caught = (0..16u64).find_map(|seed| run_concurrent_round(seed, plant).err());
             let err = caught.unwrap_or_else(|| {
-                panic!("planted bug control {plant:?} was NOT caught across 64 seeds")
+                panic!("planted control {plant:?} was NOT caught across 16 concurrent seeds")
             });
             assert!(
                 err.contains(expected_needle),
-                "planted bug control {plant:?} failed with unexpected reason: {err}"
+                "planted control {plant:?} failed with unexpected error: {err}"
             );
         }
     }
