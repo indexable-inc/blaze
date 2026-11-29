@@ -98,8 +98,6 @@ const CALL_ARG_PHYS_MASK: u64 = 0x0000_01ff | (0x0000_00ffu64 << 32);
 /// Bitmask of AAPCS64 return-value physical regs (`X0..=X7`, `V0..=V7`).
 const RET_VAL_PHYS_MASK: u64 = 0x0000_00ff | (0x0000_00ffu64 << 32);
 
-/// Maximum `SP`-relative byte offset addressable via 1-word `add imm12, lsl #12` + `ldr/str imm12`.
-const MAX_SPILL_BYTE_OFF: u32 = 0x00ff_f000;
 
 #[inline]
 fn to_idx(v: u32) -> usize {
@@ -109,11 +107,6 @@ fn to_idx(v: u32) -> usize {
 #[inline]
 fn u32_of(v: usize) -> Option<u32> {
     u32::try_from(v).ok()
-}
-
-#[inline]
-fn u16_of(v: u32) -> Option<u16> {
-    u16::try_from(v).ok()
 }
 
 #[inline]
@@ -291,7 +284,7 @@ pub enum MRaError {
     NotInSsa,
     /// Function exceeds `u32` indexing limits.
     FunctionTooLarge,
-    /// `MRaOpts::spill_base_off` is not 16-byte aligned or spill slot offsets exceed AArch64 range.
+    /// `MRaOpts::spill_base_off` is not 16-byte aligned, or a spill slot offset passes `u32`.
     InvalidSpillOffset { off: u32 },
     /// A `VReg` operand carries unsupported class `VRegClass::Nzcv`.
     UnsupportedVRegClass { vreg: VReg, class: VRegClass },
@@ -1799,9 +1792,6 @@ impl SpillSlots {
             .base_off
             .checked_add(rel)
             .ok_or(MRaError::InvalidSpillOffset { off: u32::MAX })?;
-        if abs_off > MAX_SPILL_BYTE_OFF {
-            return Err(MRaError::InvalidSpillOffset { off: abs_off });
-        }
         let next_rel = rel
             .checked_add(slot_bytes)
             .ok_or(MRaError::InvalidSpillOffset { off: abs_off })?;
@@ -1984,6 +1974,23 @@ impl<'a> RewriteOut<'a> {
         );
     }
 
+    /// Forms the address of a spill slot past the direct `ldr`/`str` reach in `addr_scratch`:
+    /// returns the access's base and immediate. Any `u32` offset (`super::FrameOffForm`); below
+    /// 16 MiB the low twelve bits stay in the access (`add x, sp, #hi, lsl #12; ldr [x, #lo]`:
+    /// slots are aligned to their size, so `lo` scales). Never touches NZCV.
+    fn emit_far_spill_base(&mut self, off: u32, addr_scratch: PReg) -> (MReg, i32) {
+        let scratch = MReg::P(addr_scratch);
+        let (page_off, lo) = match super::FrameOffForm::of(off) {
+            super::FrameOffForm::HighLow(_, lo) => (off & !0xfff, lo),
+            _ => (off, 0),
+        };
+        let (ops, len) = super::frame_off_ops(scratch, MReg::SP, page_off, scratch, false);
+        for &op in ops.iter().take(len) {
+            self.push(op, MInstFlags::NONE, NO_VFLAG, NO_VFLAG, NO_NOTE);
+        }
+        (scratch, i32::from(lo))
+    }
+
     /// Emits a spill-slot load `dst <- [SP + off]` (never touches NZCV).
     fn emit_spill_load(
         &mut self,
@@ -2009,28 +2016,11 @@ impl<'a> RewriteOut<'a> {
             );
             return Ok(());
         }
-        let hi_pages = off >> 12;
-        let lo12 = off & 0xfff;
-        let hi_u16 = u16_of(hi_pages).ok_or(MRaError::InvalidSpillOffset { off })?;
-        let lo_i32 = i32_of(lo12).ok_or(MRaError::InvalidSpillOffset { off })?;
-        self.push(
-            MOp::AddImm {
-                dst: MReg::P(addr_scratch),
-                rn: MReg::SP,
-                imm12: hi_u16,
-                shift12: true,
-                wide: true,
-                sets_flags: false,
-            },
-            MInstFlags::NONE,
-            NO_VFLAG,
-            NO_VFLAG,
-            NO_NOTE,
-        );
+        let (base, lo) = self.emit_far_spill_base(off, addr_scratch);
         self.push(
             MOp::Ldr {
                 dst: MReg::P(dst),
-                addr: AddrMode::BaseOff { base: MReg::P(addr_scratch), off: lo_i32 },
+                addr: AddrMode::BaseOff { base, off: lo },
                 size,
                 signed: false,
             },
@@ -2066,28 +2056,11 @@ impl<'a> RewriteOut<'a> {
             );
             return Ok(());
         }
-        let hi_pages = off >> 12;
-        let lo12 = off & 0xfff;
-        let hi_u16 = u16_of(hi_pages).ok_or(MRaError::InvalidSpillOffset { off })?;
-        let lo_i32 = i32_of(lo12).ok_or(MRaError::InvalidSpillOffset { off })?;
-        self.push(
-            MOp::AddImm {
-                dst: MReg::P(addr_scratch),
-                rn: MReg::SP,
-                imm12: hi_u16,
-                shift12: true,
-                wide: true,
-                sets_flags: false,
-            },
-            MInstFlags::NONE,
-            NO_VFLAG,
-            NO_VFLAG,
-            NO_NOTE,
-        );
+        let (base, lo) = self.emit_far_spill_base(off, addr_scratch);
         self.push(
             MOp::Str {
                 src: MReg::P(src),
-                addr: AddrMode::BaseOff { base: MReg::P(addr_scratch), off: lo_i32 },
+                addr: AddrMode::BaseOff { base, off: lo },
                 size,
             },
             MInstFlags::MEM_WRITE,
@@ -3003,7 +2976,7 @@ pub fn allocate_mfunc<'a>(
     if !func.is_ssa {
         return Err(MRaError::NotInSsa);
     }
-    if (opts.spill_base_off & 15) != 0 || opts.spill_base_off > MAX_SPILL_BYTE_OFF {
+    if (opts.spill_base_off & 15) != 0 {
         return Err(MRaError::InvalidSpillOffset { off: opts.spill_base_off });
     }
     mverify(func).map_err(MRaError::InputMalformed)?;
