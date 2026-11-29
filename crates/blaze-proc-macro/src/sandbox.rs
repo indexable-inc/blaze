@@ -458,6 +458,18 @@ impl SnapshotThreads {
         }
     }
 
+    fn try_acquire(&self) -> Option<SnapshotSlotGuard> {
+        let mut guard = match self.inner.active.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if *guard < self.inner.max_threads {
+            *guard += 1;
+            return Some(SnapshotSlotGuard(Some(self.share())));
+        }
+        None
+    }
+
     fn acquire(&self, timeout: Duration) -> Option<SnapshotSlotGuard> {
         let mut guard = match self.inner.active.lock() {
             Ok(g) => g,
@@ -493,11 +505,32 @@ pub(crate) fn sandbox_shared_alloc() -> blaze_own::SharedAlloc<'static> {
     blaze_own::SharedAlloc::global()
 }
 
-/// Runs a potentially blocking filesystem read/verification step on a dedicated helper thread and
-/// bounds wall-clock waiting to `timeout`, setting `cancel` and returning `Err(())` promptly if
-/// the underlying kernel `open`/`read` stalls on FUSE or NFS.
+/// Maximum concurrent helper threads used by deadline-bounded module verification I/O so repeated
+/// stalled-mount lookups cannot spawn unbounded detached threads.
+const MAX_IO_HELPER_THREADS: usize = 16;
+
+static IO_HELPER_THREADS: std::sync::OnceLock<SnapshotThreads> = std::sync::OnceLock::new();
+
+fn io_helper_threads() -> &'static SnapshotThreads {
+    IO_HELPER_THREADS.get_or_init(|| SnapshotThreads::new(MAX_IO_HELPER_THREADS))
+}
+
+/// Runs a potentially blocking filesystem read/verification step through the bounded
+/// [`SnapshotThreads`] pool and bounds wall-clock waiting (including slot wait) to `timeout`,
+/// setting `cancel` and returning `Err(())` promptly if the underlying kernel `open`/`read` stalls
+/// on FUSE or NFS.
 pub(crate) fn run_with_io_timeout<T: Send + 'static>(
     timeout: Duration,
+    work: impl FnOnce(blaze_own::Arc<bstd::sync::Flag, blaze_own::SharedAlloc<'static>>) -> T
+        + Send
+        + 'static,
+) -> Result<T, ()> {
+    run_with_io_timeout_in(timeout, io_helper_threads(), work)
+}
+
+fn run_with_io_timeout_in<T: Send + 'static>(
+    timeout: Duration,
+    threads: &SnapshotThreads,
     work: impl FnOnce(blaze_own::Arc<bstd::sync::Flag, blaze_own::SharedAlloc<'static>>) -> T
         + Send
         + 'static,
@@ -505,19 +538,37 @@ pub(crate) fn run_with_io_timeout<T: Send + 'static>(
     if timeout.is_zero() {
         return Err(());
     }
+    // Fast path: non-blocking slot acquisition costs 0 ms so the full `timeout` goes to the I/O
+    // operation. Saturated path: split `timeout` into `slot_budget + io_budget == timeout` so
+    // total wall time stays strictly bounded by `timeout` with zero ambient clock calls.
+    let (slot, io_budget) = match threads.try_acquire() {
+        Some(guard) => (guard, timeout),
+        None => {
+            let slot_budget = timeout / 2;
+            let io_budget = timeout.saturating_sub(slot_budget);
+            if slot_budget.is_zero() || io_budget.is_zero() {
+                return Err(());
+            }
+            let Some(guard) = threads.acquire(slot_budget) else {
+                return Err(());
+            };
+            (guard, io_budget)
+        }
+    };
     let cancel = blaze_own::Arc::new_in(bstd::sync::Flag::new(), sandbox_shared_alloc());
     let worker_cancel = blaze_own::Share::share(&cancel);
     let (tx, rx) = mpsc::sync_channel(1);
     let spawned = thread::Builder::new()
         .name("blaze-pm-io".into())
         .spawn(move || {
+            let _slot = slot;
             let result = work(worker_cancel);
             let _ = tx.send(result);
         });
     if spawned.is_err() {
         return Err(());
     }
-    match rx.recv_timeout(timeout) {
+    match rx.recv_timeout(io_budget) {
         Ok(val) => Ok(val),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             cancel.set();
@@ -3144,6 +3195,45 @@ mod dir_fd_tests {
             "slot-wait (80ms) must be subtracted from 120ms budget so total stays ~120ms, elapsed={elapsed3:?}"
         );
         h3.join().expect("join h3");
+        let drain_limit = Instant::now() + Duration::from_secs(2);
+        while pool.active() > 0 && Instant::now() < drain_limit {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pool.active(), 0);
+    }
+
+    #[test]
+    fn io_helper_timeout_bounds_concurrent_stalled_threads() {
+        use std::{sync::mpsc, thread, time::{Duration, Instant}};
+        use super::{SnapshotThreads, run_with_io_timeout_in};
+        let pool = SnapshotThreads::with_cap(1);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let pool_first = pool.share();
+        let h1 = thread::spawn(move || {
+            run_with_io_timeout_in(Duration::from_millis(20), &pool_first, move |_cancel| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                1u32
+            })
+        });
+        entered_rx.recv().expect("first stalled io helper entered");
+        assert_eq!(pool.active(), 1);
+
+        // Second concurrent stalled verification read MUST time out promptly within `timeout`
+        // without spawning a second helper thread beyond `max_threads = 1`.
+        let t0 = Instant::now();
+        let res2 = run_with_io_timeout_in(Duration::from_millis(80), &pool, |_cancel| 2u32);
+        let elapsed = t0.elapsed();
+        assert_eq!(res2, Err(()));
+        assert!(
+            elapsed >= Duration::from_millis(25) && elapsed < Duration::from_millis(250),
+            "expected bounded slot wait timeout <= 80ms, elapsed={elapsed:?}"
+        );
+        assert_eq!(pool.active(), 1, "must never exceed bounded helper thread cap");
+
+        let _ = release_tx.send(());
+        assert_eq!(h1.join().expect("join h1"), Err(()));
         let drain_limit = Instant::now() + Duration::from_secs(2);
         while pool.active() > 0 && Instant::now() < drain_limit {
             thread::sleep(Duration::from_millis(5));

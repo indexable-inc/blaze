@@ -12,11 +12,7 @@
     reason = "a std Mutex and Condvar bound concurrent one-shot worker slots across expansion threads, matching hook.rs and host.rs"
 )]
 
-use core::{
-    fmt,
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use core::{fmt, time::Duration};
 use std::{
     path::Path,
     sync::{Condvar, Mutex},
@@ -168,11 +164,17 @@ impl fmt::Display for TransportError {
 }
 
 /// Maximum synchronous reap grace after `SIGKILL` before handing an uninterruptible (`D`-state)
-/// worker off to a bounded background reaper thread so callers never hang past their deadline.
+/// worker off to the pool's persistent background reaper thread so callers never hang past their
+/// deadline.
 const MAX_REAP_GRACE: Duration = Duration::from_millis(250);
 
-/// Maximum concurrent background reaper threads for uninterruptible (`D`-state) workers.
-const MAX_ASYNC_REAPERS: usize = 16;
+/// Maximum queued uninterruptible (`D`-state) workers awaiting asynchronous reap before
+/// [`NativeBinPool::expand`] refuses new worker spawns (preventing unbounded handle accumulation).
+const MAX_STUCK_REAP_QUEUE: usize = 64;
+
+/// Non-blocking poll interval used by the persistent background reaper thread while uninterruptible
+/// (`D`-state) workers remain queued.
+const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Bidirectional framed IPC transport seam for [`NativeBinServer`].
 pub trait NativeBinTransport {
@@ -198,67 +200,206 @@ pub trait NativeBinTransport {
     fn shutdown_and_reap_by(self, deadline: Deadline);
 }
 
-fn try_reserve_async_reaper(counter: &AtomicUsize) -> bool {
-    let mut cur = counter.load(Ordering::Acquire);
-    loop {
-        if cur >= MAX_ASYNC_REAPERS {
-            return false;
-        }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
+/// Non-blocking reap seam for the persistent pool-owned asynchronous reaper.
+trait Reapable: Send + 'static {
+    /// Polls once without blocking (`Deadline::after(now, ZERO)`). Returns `None` once the worker
+    /// has exited and been reaped, or `Some(self)` if it is still uninterruptible (`D`-state).
+    fn try_reap(self) -> Option<Self>
+    where
+        Self: Sized;
+}
+
+impl Reapable for Served {
+    fn try_reap(self) -> Option<Self> {
+        let now = self.now();
+        match self.kill_by(Deadline::after(now, Duration::ZERO)) {
+            Ok(RunWaited::Running(stuck)) => Some(stuck),
+            Ok(RunWaited::Ended(_)) | Err(_) => None,
         }
     }
 }
 
-fn retire_stuck_worker<T: Send + 'static>(
-    reaper_active: Option<OwnArc<AtomicUsize, SharedAlloc<'static>>>,
-    stuck: T,
-    reap_fn: impl FnOnce(T) + Send + 'static,
-) -> bool {
-    if let Some(ref counter) = reaper_active
-        && !try_reserve_async_reaper(counter)
-    {
-        // All async reaper slots are already wedged in D-state; SIGKILL has already been sent and
-        // dropping `stuck` synchronously on the caller thread would hang past the call deadline.
-        core::mem::forget(stuck);
-        return false;
+struct PoolState<T: Reapable> {
+    core: PoolCore,
+    stuck_reaps: OwnVec<T, SharedAlloc<'static>>,
+    reaper_running: bool,
+    pool_dropped: bool,
+    #[cfg(test)]
+    fail_spawn: bool,
+}
+
+struct PoolShared<T: Reapable> {
+    state: Mutex<PoolState<T>>,
+    slot_ready: Condvar,
+    reaper_wake: Condvar,
+}
+
+impl<T: Reapable> PoolShared<T> {
+    fn new(max_workers: usize) -> OwnArc<Self, SharedAlloc<'static>> {
+        let shared = native_shared_alloc();
+        OwnArc::new_in(
+            Self {
+                state: Mutex::new(PoolState {
+                    core: PoolCore::new(max_workers, PoolPlant::None),
+                    stuck_reaps: OwnVec::new_in(shared),
+                    reaper_running: false,
+                    pool_dropped: false,
+                    #[cfg(test)]
+                    fail_spawn: false,
+                }),
+                slot_ready: Condvar::new(),
+                reaper_wake: Condvar::new(),
+            },
+            shared,
+        )
     }
-    let counter_on_err = reaper_active.as_ref().map(OwnArc::share);
+}
+
+fn spawn_reaper_thread<T: Reapable>(shared: &OwnArc<PoolShared<T>, SharedAlloc<'static>>) {
+    #[cfg(test)]
+    {
+        if crate::host::lock(&shared.state).fail_spawn {
+            crate::host::lock(&shared.state).reaper_running = false;
+            return;
+        }
+    }
+    let worker_shared = shared.share();
     let spawned = thread::Builder::new()
         .name("blaze-pm-reaper".into())
-        .spawn(move || {
-            reap_fn(stuck);
-            if let Some(counter) = reaper_active {
-                counter.fetch_sub(1, Ordering::AcqRel);
-            }
-        });
+        .spawn(move || reaper_loop(worker_shared));
     if spawned.is_err() {
-        if let Some(counter) = counter_on_err {
-            counter.fetch_sub(1, Ordering::AcqRel);
-        }
-        return false;
+        // Leave all queued handles safely inside `stuck_reaps` (never dropped on caller thread,
+        // never leaked via `mem::forget`); later sweeps will reap them non-blockingly and retry
+        // starting the background reaper thread.
+        crate::host::lock(&shared.state).reaper_running = false;
     }
-    true
+}
+
+fn reaper_loop<T: Reapable>(shared: OwnArc<PoolShared<T>, SharedAlloc<'static>>) {
+    let alloc = native_shared_alloc();
+    loop {
+        let batch = {
+            let mut guard = crate::host::lock(&shared.state);
+            if guard.stuck_reaps.is_empty() {
+                if guard.pool_dropped {
+                    guard.reaper_running = false;
+                    return;
+                }
+                let (mut next, _) = match shared
+                    .reaper_wake
+                    .wait_timeout(guard, Duration::from_millis(200))
+                {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if next.stuck_reaps.is_empty() {
+                    next.reaper_running = false;
+                    return;
+                }
+                core::mem::replace(&mut next.stuck_reaps, OwnVec::new_in(alloc))
+            } else {
+                core::mem::replace(&mut guard.stuck_reaps, OwnVec::new_in(alloc))
+            }
+        };
+
+        let mut remaining = OwnVec::new_in(alloc);
+        for item in batch {
+            if let Some(still_stuck) = item.try_reap() {
+                remaining.push(still_stuck);
+            }
+        }
+
+        let mut guard = crate::host::lock(&shared.state);
+        for item in remaining {
+            guard.stuck_reaps.push(item);
+        }
+        if !guard.stuck_reaps.is_empty() {
+            let _ = shared.reaper_wake.wait_timeout(guard, REAPER_POLL_INTERVAL);
+        }
+    }
+}
+
+/// Non-blockingly polls every queued stuck worker, ensures the single persistent reaper thread is
+/// running whenever any stuck worker remains, and returns the remaining queued count.
+fn sweep_stuck_reaps<T: Reapable>(shared: &OwnArc<PoolShared<T>, SharedAlloc<'static>>) -> usize {
+    let alloc = native_shared_alloc();
+    let batch = {
+        let mut guard = crate::host::lock(&shared.state);
+        if guard.stuck_reaps.is_empty() {
+            return 0;
+        }
+        core::mem::replace(&mut guard.stuck_reaps, OwnVec::new_in(alloc))
+    };
+    let mut still_stuck = OwnVec::new_in(alloc);
+    for item in batch {
+        if let Some(stuck) = item.try_reap() {
+            still_stuck.push(stuck);
+        }
+    }
+    let (count, should_spawn, should_wake) = {
+        let mut guard = crate::host::lock(&shared.state);
+        for item in still_stuck {
+            guard.stuck_reaps.push(item);
+        }
+        let count = guard.stuck_reaps.len();
+        if count == 0 {
+            (0, false, false)
+        } else if !guard.reaper_running {
+            guard.reaper_running = true;
+            (count, true, false)
+        } else {
+            (count, false, true)
+        }
+    };
+    if should_spawn {
+        spawn_reaper_thread(shared);
+    } else if should_wake {
+        shared.reaper_wake.notify_one();
+    }
+    count
+}
+
+/// Retains `stuck` inside `shared.stuck_reaps` BEFORE attempting reaper-thread startup so thread
+/// creation failures can never synchronously drop `stuck` on the caller thread or leak it via
+/// `mem::forget`.
+fn enqueue_stuck_reap<T: Reapable>(
+    shared: &OwnArc<PoolShared<T>, SharedAlloc<'static>>,
+    stuck: T,
+) {
+    let (should_spawn, should_wake) = {
+        let mut guard = crate::host::lock(&shared.state);
+        guard.stuck_reaps.push(stuck);
+        if !guard.reaper_running {
+            guard.reaper_running = true;
+            (true, false)
+        } else {
+            (false, true)
+        }
+    };
+    if should_spawn {
+        spawn_reaper_thread(shared);
+    } else if should_wake {
+        shared.reaper_wake.notify_one();
+    }
 }
 
 /// Production transport backed by a confined [`bstd::procs::Served`] child process.
 pub struct ServedTransport {
     served: Served,
     budget: Budget,
-    reaper_active: Option<OwnArc<AtomicUsize, SharedAlloc<'static>>>,
+    reaper: Option<OwnArc<PoolShared<Served>, SharedAlloc<'static>>>,
 }
 
 impl ServedTransport {
     pub fn new(served: Served, budget: Budget) -> Self {
-        Self { served, budget, reaper_active: None }
+        Self { served, budget, reaper: None }
     }
 
-    fn with_reaper_counter(
+    fn with_reaper(
         mut self,
-        reaper_active: OwnArc<AtomicUsize, SharedAlloc<'static>>,
+        reaper: OwnArc<PoolShared<Served>, SharedAlloc<'static>>,
     ) -> Self {
-        self.reaper_active = Some(reaper_active);
+        self.reaper = Some(reaper);
         self
     }
 
@@ -337,16 +478,18 @@ impl NativeBinTransport for ServedTransport {
     fn shutdown_and_reap_by(self, deadline: Deadline) {
         let now = self.served.now();
         let reap_deadline = Deadline::after(now, MAX_REAP_GRACE).min(deadline);
-        let reaper_active = self.reaper_active;
+        let reaper = self.reaper;
         match self.served.kill_by(reap_deadline) {
             Ok(RunWaited::Ended(_)) => {}
             Ok(RunWaited::Running(stuck)) => {
                 // Worker is still uninterruptible (`D`-state) past `reap_deadline` after `SIGKILL`.
-                // Hand it off to a bounded async reaper thread so the caller returns within its
-                // deadline without blocking in `waitpid`.
-                let _ = retire_stuck_worker(reaper_active, stuck, |child| {
-                    let _ = child.kill();
-                });
+                // Retain it inside the pool's persistent async reaper queue so the caller returns
+                // within its deadline without blocking in `waitpid` and without `mem::forget`.
+                if let Some(pool_shared) = reaper {
+                    enqueue_stuck_reap(&pool_shared, stuck);
+                } else {
+                    let _ = stuck.kill();
+                }
             }
             Err(_) => {}
         }
@@ -1383,8 +1526,8 @@ struct SlotGuard<'a> {
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            crate::host::lock(&self.pool.core).release(slot);
-            self.pool.slot_ready.notify_one();
+            crate::host::lock(&self.pool.shared.state).core.release(slot);
+            self.pool.shared.slot_ready.notify_one();
         }
     }
 }
@@ -1397,10 +1540,15 @@ impl Drop for SlotGuard<'_> {
 pub struct NativeBinPool {
     config: NativeBinConfig,
     world: PublishOnce<(Io, Dir<ReadWrite>)>,
-    core: Mutex<PoolCore>,
-    slot_ready: Condvar,
+    shared: OwnArc<PoolShared<Served>, SharedAlloc<'static>>,
     snapshot_threads: SnapshotThreads,
-    reaper_active: OwnArc<AtomicUsize, SharedAlloc<'static>>,
+}
+
+impl Drop for NativeBinPool {
+    fn drop(&mut self) {
+        crate::host::lock(&self.shared.state).pool_dropped = true;
+        self.shared.reaper_wake.notify_all();
+    }
 }
 
 impl NativeBinPool {
@@ -1408,10 +1556,8 @@ impl NativeBinPool {
         Self {
             config,
             world: PublishOnce::new(),
-            core: Mutex::new(PoolCore::new(config.max_workers, PoolPlant::None)),
-            slot_ready: Condvar::new(),
+            shared: PoolShared::new(config.max_workers),
             snapshot_threads: SnapshotThreads::new(config.max_workers),
-            reaper_active: OwnArc::new_in(AtomicUsize::new(0), native_shared_alloc()),
         }
     }
 
@@ -1420,9 +1566,9 @@ impl NativeBinPool {
     }
 
     fn acquire_slot(&self, deadline: Deadline, clock: &dyn Clock) -> Result<SlotGuard<'_>, CallError> {
-        let mut guard = crate::host::lock(&self.core);
+        let mut guard = crate::host::lock(&self.shared.state);
         loop {
-            if let Some(slot) = guard.try_acquire() {
+            if let Some(slot) = guard.core.try_acquire() {
                 return Ok(SlotGuard { pool: self, slot: Some(slot) });
             }
             let left = deadline.left(clock.now());
@@ -1437,9 +1583,11 @@ impl NativeBinPool {
                 });
             }
             let (next_guard, _) = match self
+                .shared
                 .slot_ready
-                .wait_timeout_while(guard, left, |core| core.active() >= core.max_workers())
-            {
+                .wait_timeout_while(guard, left, |state| {
+                    state.core.active() >= state.core.max_workers()
+                }) {
                 Ok(pair) => pair,
                 Err(poisoned) => poisoned.into_inner(),
             };
@@ -1534,7 +1682,7 @@ impl NativeBinPool {
                 .into()
             })?;
             ServedTransport::new(started.child, self.config.worker_budget)
-                .with_reaper_counter(self.reaper_active.share())
+                .with_reaper(self.shared.share())
         };
 
         #[cfg(not(target_os = "linux"))]
@@ -1615,6 +1763,19 @@ impl NativeBinPool {
             .into()
         })?);
         let call_deadline = Deadline::after(io_clock.now(), self.config.call_timeout);
+
+        // Drain any previously stuck D-state workers that have exited, retry reaper startup if
+        // an earlier thread spawn failed, and refuse new spawns if the stuck queue is saturated.
+        if sweep_stuck_reaps(&self.shared) >= MAX_STUCK_REAP_QUEUE {
+            return Err(CallError::Limit {
+                limit: ProcLimit::Fuel,
+                why: fmt_err(format_args!(
+                    "confined native proc-macro pool has {MAX_STUCK_REAP_QUEUE} uninterruptible workers awaiting reap"
+                ))
+                .as_str()
+                .into(),
+            });
+        }
 
         let _slot = self.acquire_slot(call_deadline, &io_clock)?;
 
@@ -2709,7 +2870,7 @@ mod tests {
         assert_ne!(id3, id2, "live worker ID must never be reused");
         drop(s2);
         drop(s3);
-        assert_eq!(crate::host::lock(&pool.core).active(), 0);
+        assert_eq!(crate::host::lock(&pool.shared.state).core.active(), 0);
     }
 
     #[cfg(unix)]
@@ -3346,15 +3507,49 @@ mod tests {
         );
     }
 
-    /// `NativeBinServer::shutdown_by` must bound worker reaping by the caller's deadline and hand
-    /// an uninterruptible (`D`-state) worker off to a bounded async reaper thread instead of
-    /// hanging indefinitely in `waitpid`.
+    /// `NativeBinServer::shutdown_by` and the pool-owned persistent reaper must:
+    /// 1. Return within the caller's deadline without blocking on uninterruptible (`D`-state)
+    ///    workers,
+    /// 2. Retain many (20+) stuck handles in the single persistent reaper queue with zero
+    ///    `mem::forget` and reap every single one once exitable, and
+    /// 3. On reaper thread creation failure (`fail_spawn = true`), never synchronously drop the
+    ///    unreaped handle on the caller's thread — keep it in the queue so a subsequent
+    ///    non-blocking sweep or recovered reaper thread reaps it cleanly.
     #[test]
     fn shutdown_by_bounds_reap_wait_and_retires_uninterruptible_worker_asynchronously() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FakeStuckWorker {
+            can_exit: Arc<AtomicBool>,
+            reaped_count: Arc<AtomicUsize>,
+            dropped_unreaped: Arc<AtomicBool>,
+            reaped: bool,
+        }
+
+        impl Drop for FakeStuckWorker {
+            fn drop(&mut self) {
+                if !self.reaped {
+                    self.dropped_unreaped.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        impl Reapable for FakeStuckWorker {
+            fn try_reap(mut self) -> Option<Self> {
+                if self.can_exit.load(Ordering::Acquire) {
+                    self.reaped = true;
+                    self.reaped_count.fetch_add(1, Ordering::SeqCst);
+                    None
+                } else {
+                    Some(self)
+                }
+            }
+        }
+
         struct StuckReapTransport {
             clock: TestClock,
-            reaper_active: OwnArc<AtomicUsize, SharedAlloc<'static>>,
-            reap_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            pool_shared: OwnArc<PoolShared<FakeStuckWorker>, SharedAlloc<'static>>,
+            worker: FakeStuckWorker,
         }
 
         impl NativeBinTransport for StuckReapTransport {
@@ -3380,25 +3575,30 @@ mod tests {
                 if !left.is_zero() {
                     thread::sleep(left);
                 }
-                // Simulate uninterruptible D-state child still not reaped at `deadline`: retire to
-                // bounded async reaper so caller returns promptly without waiting 350 ms.
-                let done = self.reap_done;
-                let retired = retire_stuck_worker(Some(self.reaper_active), done, |flag| {
-                    thread::sleep(Duration::from_millis(250));
-                    flag.store(true, Ordering::SeqCst);
-                });
-                assert!(retired, "expected async reaper slot to be reserved");
+                if let Some(stuck) = self.worker.try_reap() {
+                    enqueue_stuck_reap(&self.pool_shared, stuck);
+                }
             }
         }
 
-        let reaper_active = OwnArc::new_in(AtomicUsize::new(0), native_shared_alloc());
-        let reap_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // 1. Enqueue 20 stuck handles (exceeding old 16-slot limit) through the single persistent
+        //    reaper queue -> zero `mem::forget`, caller returns within deadline, all 20 reaped!
+        let pool_shared = PoolShared::<FakeStuckWorker>::new(2);
+        let can_exit = Arc::new(AtomicBool::new(false));
+        let reaped_count = Arc::new(AtomicUsize::new(0));
+        let dropped_unreaped = Arc::new(AtomicBool::new(false));
+
         let clock = TestClock::new();
-        let deadline = Deadline::after(clock.now(), Duration::from_millis(60));
+        let deadline = Deadline::after(clock.now(), Duration::from_millis(50));
         let transport = StuckReapTransport {
             clock,
-            reaper_active: reaper_active.share(),
-            reap_done: std::sync::Arc::clone(&reap_done),
+            pool_shared: pool_shared.share(),
+            worker: FakeStuckWorker {
+                can_exit: Arc::clone(&can_exit),
+                reaped_count: Arc::clone(&reaped_count),
+                dropped_unreaped: Arc::clone(&dropped_unreaped),
+                reaped: false,
+            },
         };
         let server = NativeBinServer::new(transport, NativeBinConfig::STANDARD);
         let t0 = std::time::Instant::now();
@@ -3406,26 +3606,70 @@ mod tests {
         let shutdown_elapsed = t0.elapsed();
         assert!(
             shutdown_elapsed < Duration::from_millis(180),
-            "shutdown_by blocked past deadline instead of retiring asynchronously: {shutdown_elapsed:?}"
+            "shutdown_by blocked past deadline instead of queuing asynchronously: {shutdown_elapsed:?}"
         );
-        assert!(
-            !reap_done.load(Ordering::SeqCst),
-            "shutdown_by should have returned before the 250 ms stuck reap completed"
-        );
+        for _ in 0..19 {
+            enqueue_stuck_reap(
+                &pool_shared,
+                FakeStuckWorker {
+                    can_exit: Arc::clone(&can_exit),
+                    reaped_count: Arc::clone(&reaped_count),
+                    dropped_unreaped: Arc::clone(&dropped_unreaped),
+                    reaped: false,
+                },
+            );
+        }
+        assert_eq!(reaped_count.load(Ordering::SeqCst), 0);
+        assert!(!dropped_unreaped.load(Ordering::SeqCst));
 
-        // Wait for the async reaper to finish and verify it releases its slot back to 0.
+        // Release all 20 stuck workers: the single persistent reaper thread must reap every one.
+        can_exit.store(true, Ordering::Release);
         let wait_start = std::time::Instant::now();
-        while !reap_done.load(Ordering::SeqCst) || reaper_active.load(Ordering::Acquire) != 0 {
+        while reaped_count.load(Ordering::SeqCst) < 20 {
             assert!(
                 wait_start.elapsed() < Duration::from_secs(3),
-                "async reaper did not finish and release its slot"
+                "persistent reaper did not reap all 20 queued workers (got {})",
+                reaped_count.load(Ordering::SeqCst)
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(reaper_active.load(Ordering::Acquire), 0);
+        assert!(!dropped_unreaped.load(Ordering::SeqCst), "no queued worker may be dropped unreaped");
+        assert_eq!(crate::host::lock(&pool_shared.state).stuck_reaps.len(), 0);
+        crate::host::lock(&pool_shared.state).pool_dropped = true;
+        pool_shared.reaper_wake.notify_all();
 
-        // On Linux, also verify `Served::kill_by` kills & reaps a live sleeping confined worker
-        // cleanly within a bounded deadline.
+        // 2. Simulated thread-spawn failure (`fail_spawn = true`): enqueue MUST NOT drop the
+        //    unreaped handle on the caller thread, MUST retain it in `stuck_reaps`, and a
+        //    subsequent non-blocking `sweep_stuck_reaps` once exitable MUST reap it cleanly!
+        let fail_pool = PoolShared::<FakeStuckWorker>::new(1);
+        crate::host::lock(&fail_pool.state).fail_spawn = true;
+        let can_exit2 = Arc::new(AtomicBool::new(false));
+        let reaped2 = Arc::new(AtomicUsize::new(0));
+        let dropped_unreaped2 = Arc::new(AtomicBool::new(false));
+        enqueue_stuck_reap(
+            &fail_pool,
+            FakeStuckWorker {
+                can_exit: Arc::clone(&can_exit2),
+                reaped_count: Arc::clone(&reaped2),
+                dropped_unreaped: Arc::clone(&dropped_unreaped2),
+                reaped: false,
+            },
+        );
+        assert!(!dropped_unreaped2.load(Ordering::SeqCst), "spawn failure must NOT drop handle synchronously");
+        assert_eq!(crate::host::lock(&fail_pool.state).stuck_reaps.len(), 1);
+        assert!(!crate::host::lock(&fail_pool.state).reaper_running);
+        assert_eq!(sweep_stuck_reaps(&fail_pool), 1);
+        assert!(!dropped_unreaped2.load(Ordering::SeqCst));
+
+        // Once the worker exits, a non-blocking sweep reaps it cleanly even while thread spawn
+        // stays disabled!
+        can_exit2.store(true, Ordering::Release);
+        assert_eq!(sweep_stuck_reaps(&fail_pool), 0);
+        assert_eq!(reaped2.load(Ordering::SeqCst), 1);
+        assert!(!dropped_unreaped2.load(Ordering::SeqCst));
+
+        // 3. On Linux, also verify `Served::kill_by` kills & reaps a live busy-loop confined
+        //    worker cleanly within a bounded deadline.
         #[cfg(target_os = "linux")]
         {
             let heap = blaze_own::testing::heap();

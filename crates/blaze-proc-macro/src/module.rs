@@ -949,13 +949,17 @@ pub const NATIVE_BIN_FILENAME: &str = "native.bin";
 /// Filename holding the SHA-256 hex digest of [`NATIVE_BIN_FILENAME`] in a module record.
 pub const BIN_SHA256_FILENAME: &str = "bin-sha256";
 
+/// Filename holding the authenticated SHA-256 record statement digest binding `key`, `identity`,
+/// `macros`, `decls`, and `bin-sha256` together for a Tier-2 native proc-macro module.
+pub const RECORD_SHA256_FILENAME: &str = "record-sha256";
+
 /// Maximum accepted size of a Tier-2 standalone native proc-macro executable (`native.bin`),
 /// enforced during streaming SHA-256 verification and `memfd` sealing so a corrupt, sparse, or
 /// concurrently growing file can never cause unbounded memory allocation or I/O (rule 18).
 pub const MAX_NATIVE_BIN_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Maximum accepted size of a module record text metadata file (`identity`, `macros`, `decls`,
-/// `bin-sha256`, `wasm-sha256`) (rule 18).
+/// `bin-sha256`, `record-sha256`, `wasm-sha256`) (rule 18).
 pub const MAX_MODULE_META_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Default wall-clock timeout for verifying/reading a single module record file so a stalled
@@ -971,8 +975,9 @@ impl ModuleRecord {
         self.macros.iter().find(|it| it.kind == kind && it.name == name)
     }
 
-    /// Verifies `native.bin` incrementally against [`Self::wasm_sha256`] within
-    /// [`MAX_NATIVE_BIN_BYTES`] and returns its path.
+    /// Verifies the complete Tier-2 native module record (`identity` bound to `key`, `macros`,
+    /// `decls`, `bin-sha256`, `native.bin`, and `record-sha256`) incrementally within
+    /// [`MAX_NATIVE_BIN_BYTES`] and returns the path to `native.bin`.
     pub fn verify_native_bin(&self) -> Result<&Path, ModuleError> {
         self.verify_native_bin_with_limit(MAX_NATIVE_BIN_BYTES)
     }
@@ -985,13 +990,17 @@ impl ModuleRecord {
                 key: self.key.as_str().into(),
             });
         };
-        let found_buf = hash_file_bounded(path, max_bin_bytes)?;
-        let found_str = core::str::from_utf8(&found_buf).unwrap_or("");
-        if !is_valid_sha256_hex(self.wasm_sha256.as_str()) || found_str != self.wasm_sha256 {
+        let verified = verify_native_record_in_dir_with_limit(
+            &self.dir,
+            self.key.as_str(),
+            max_bin_bytes,
+            crate::sandbox::sandbox_shared_alloc(),
+        )?;
+        if !is_valid_sha256_hex(self.wasm_sha256.as_str()) || verified.bin_sha256.as_str() != self.wasm_sha256 {
             return Err(ModuleError::Digest {
                 key: self.key.as_str().into(),
                 held: self.wasm_sha256.as_str().into(),
-                found: found_str.into(),
+                found: verified.bin_sha256.as_str().into(),
             });
         }
         Ok(path.as_path())
@@ -1219,44 +1228,121 @@ fn read_file_bounded_into<A: core::alloc::Allocator>(
     read_file_bounded_into_with_timeout(path, max_bytes, DEFAULT_MODULE_VERIFY_TIMEOUT, out)
 }
 
-/// Verifies `bin-sha256` (strict 64-char lowercase hex) and hashes `native.bin` incrementally
-/// within `max_bin_bytes` before declaring any Tier-2 native module present or readable (rule 74 /
-/// rule 18).
-fn verify_native_bin_in_dir_with_limit<'a>(
+/// Computes the authenticated record statement digest binding `key`, `identity`, `macros`,
+/// `decls`, and `bin_sha256` together for a Tier-2 native proc-macro module record.
+pub fn compute_native_record_sha256(
+    key: &str,
+    identity: &[u8],
+    macros: &[u8],
+    decls: &[u8],
+    bin_sha256: &str,
+) -> [u8; 64] {
+    let mut hasher = blaze_sha256::Sha256::new();
+    hasher.update(b"blaze native proc-macro record 1\n");
+    hasher.update(key.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(&digest_to_hex_buf(&blaze_sha256::digest(identity)));
+    hasher.update(b"\n");
+    hasher.update(&digest_to_hex_buf(&blaze_sha256::digest(macros)));
+    hasher.update(b"\n");
+    hasher.update(&digest_to_hex_buf(&blaze_sha256::digest(decls)));
+    hasher.update(b"\n");
+    hasher.update(bin_sha256.as_bytes());
+    hasher.update(b"\n");
+    digest_to_hex_buf(&hasher.finish())
+}
+
+struct VerifiedNativeRecord<A: core::alloc::Allocator> {
+    bin_sha256: blaze_own::String<A>,
+    record_sha256: blaze_own::String<A>,
+    macros: blaze_own::Vec<u8, A>,
+    decls: blaze_own::Vec<u8, A>,
+}
+
+/// Authenticates the complete Tier-2 native module record in `dir` against `key`:
+/// 1. `identity` hashes to `key` (strictly binding metadata to the content-addressed store key),
+/// 2. `bin-sha256` is valid 64-char hex and matches the incremental SHA-256 of `native.bin`,
+/// 3. `record-sha256` is valid 64-char hex and matches [`compute_native_record_sha256`] over
+///    `(key, identity, macros, decls, bin-sha256)`.
+/// Returns the verified digests together with the exact authenticated `macros` and `decls` bytes
+/// so callers parse the exact bytes that passed verification with zero TOCTOU.
+fn verify_native_record_in_dir_with_limit<A: core::alloc::Allocator + Copy>(
     dir: &Path,
     key: &str,
     max_bin_bytes: u64,
-    alloc: blaze_own::Alloc<'a>,
-) -> Result<blaze_own::AString<'a>, ModuleError> {
-    let digest_path = dir.join(BIN_SHA256_FILENAME);
-    let mut raw = blaze_own::Vec::new_in(alloc);
-    read_file_bounded_into(&digest_path, MAX_MODULE_META_BYTES, &mut raw)?;
-    let held_str = core::str::from_utf8(raw.as_slice()).map(str::trim).unwrap_or("");
-    let bin_path = dir.join(NATIVE_BIN_FILENAME);
-    let found_buf = hash_file_bounded(&bin_path, max_bin_bytes)?;
-    let found_str = core::str::from_utf8(&found_buf).unwrap_or("");
-    if !is_valid_sha256_hex(held_str) || found_str != held_str {
+    alloc: A,
+) -> Result<VerifiedNativeRecord<A>, ModuleError> {
+    let mut identity_bytes = blaze_own::Vec::new_in(alloc);
+    read_file_bounded_into(&dir.join("identity"), MAX_MODULE_META_BYTES, &mut identity_bytes)?;
+    let id_digest_buf = digest_to_hex_buf(&blaze_sha256::digest(identity_bytes.as_slice()));
+    let id_digest_str = core::str::from_utf8(&id_digest_buf).unwrap_or("");
+    if !is_valid_sha256_hex(key) || id_digest_str != key {
         return Err(ModuleError::Digest {
             key: key.into(),
-            held: held_str.into(),
-            found: found_str.into(),
+            held: key.into(),
+            found: id_digest_str.into(),
         });
     }
-    Ok(blaze_own::AString::from_str_in(held_str, alloc))
+
+    let mut macros = blaze_own::Vec::new_in(alloc);
+    read_file_bounded_into(&dir.join("macros"), MAX_MODULE_META_BYTES, &mut macros)?;
+
+    let mut decls = blaze_own::Vec::new_in(alloc);
+    read_file_bounded_into(&dir.join("decls"), MAX_MODULE_META_BYTES, &mut decls)?;
+
+    let mut raw_bin_sha = blaze_own::Vec::new_in(alloc);
+    read_file_bounded_into(&dir.join(BIN_SHA256_FILENAME), MAX_MODULE_META_BYTES, &mut raw_bin_sha)?;
+    let held_bin_sha = core::str::from_utf8(raw_bin_sha.as_slice()).map(str::trim).unwrap_or("");
+    let bin_path = dir.join(NATIVE_BIN_FILENAME);
+    let found_bin_buf = hash_file_bounded(&bin_path, max_bin_bytes)?;
+    let found_bin_str = core::str::from_utf8(&found_bin_buf).unwrap_or("");
+    if !is_valid_sha256_hex(held_bin_sha) || found_bin_str != held_bin_sha {
+        return Err(ModuleError::Digest {
+            key: key.into(),
+            held: held_bin_sha.into(),
+            found: found_bin_str.into(),
+        });
+    }
+
+    let mut raw_rec_sha = blaze_own::Vec::new_in(alloc);
+    read_file_bounded_into(&dir.join(RECORD_SHA256_FILENAME), MAX_MODULE_META_BYTES, &mut raw_rec_sha)?;
+    let held_rec_sha = core::str::from_utf8(raw_rec_sha.as_slice()).map(str::trim).unwrap_or("");
+    let expected_rec_buf = compute_native_record_sha256(
+        key,
+        identity_bytes.as_slice(),
+        macros.as_slice(),
+        decls.as_slice(),
+        held_bin_sha,
+    );
+    let expected_rec_str = core::str::from_utf8(&expected_rec_buf).unwrap_or("");
+    if !is_valid_sha256_hex(held_rec_sha) || expected_rec_str != held_rec_sha {
+        return Err(ModuleError::Digest {
+            key: key.into(),
+            held: held_rec_sha.into(),
+            found: expected_rec_str.into(),
+        });
+    }
+
+    Ok(VerifiedNativeRecord {
+        bin_sha256: blaze_own::String::from_str_in(held_bin_sha, alloc),
+        record_sha256: blaze_own::String::from_str_in(held_rec_sha, alloc),
+        macros,
+        decls,
+    })
 }
 
 fn verify_native_bin_in_dir<'a>(
     dir: &Path,
     key: &str,
     alloc: blaze_own::Alloc<'a>,
-) -> Result<blaze_own::AString<'a>, ModuleError> {
-    verify_native_bin_in_dir_with_limit(dir, key, MAX_NATIVE_BIN_BYTES, alloc)
+) -> Result<VerifiedNativeRecord<blaze_own::Alloc<'a>>, ModuleError> {
+    verify_native_record_in_dir_with_limit(dir, key, MAX_NATIVE_BIN_BYTES, alloc)
 }
 
 /// Looks up a Tier-2 `native.bin` module for `id` under its host-target-keyed directory
-/// ([`native_module_key`]), verifying `bin-sha256` and `native.bin`'s SHA-256 digest before
-/// returning `Ok((key, digest))`. Rejects truncated/corrupt binaries and malformed digests with
-/// [`ModuleError::Digest`] (never treats a corrupted record as present).
+/// ([`native_module_key`]), verifying `identity`, `macros`, `decls`, `bin-sha256`, `native.bin`,
+/// and `record-sha256` before returning `Ok((key, record_sha256))`. Rejects truncated, partial, or
+/// tampered records with [`ModuleError::Digest`].
 pub fn find_native_module<'a>(
     store: &Path,
     id: &CrateId<'_>,
@@ -1267,22 +1353,23 @@ pub fn find_native_module<'a>(
     let dir = store.join("proc-macro/modules").join(key.as_str());
     let has_digest = dir.join(BIN_SHA256_FILENAME).is_file();
     let has_bin = dir.join(NATIVE_BIN_FILENAME).is_file();
-    if !has_digest && !has_bin {
+    let has_record = dir.join(RECORD_SHA256_FILENAME).is_file();
+    if !has_digest && !has_bin && !has_record {
         return Err(ModuleError::Missing {
             name: id.name.into(),
             version: id.version.into(),
             key: key.as_str().into(),
         });
     }
-    if !has_digest || !has_bin {
+    if !has_digest || !has_bin || !has_record {
         return Err(ModuleError::Digest {
             key: key.as_str().into(),
-            held: if has_digest { "present" } else { "missing" }.into(),
-            found: if has_bin { "present" } else { "missing" }.into(),
+            held: if has_record { "record-present" } else { "record-missing" }.into(),
+            found: if has_bin && has_digest { "bin-present" } else { "bin-missing" }.into(),
         });
     }
     let verified = verify_native_bin_in_dir(&dir, key.as_str(), alloc)?;
-    Ok((key, verified))
+    Ok((key, verified.record_sha256))
 }
 
 /// Reads a Tier-2 `native.bin` module for `id` under its host-target-keyed directory
@@ -1338,14 +1425,16 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
     let bin_path = dir.join(NATIVE_BIN_FILENAME);
     let has_bin_digest = dir.join(BIN_SHA256_FILENAME).is_file();
     let has_bin_file = bin_path.is_file();
-    if has_bin_digest != has_bin_file {
+    let has_record_digest = dir.join(RECORD_SHA256_FILENAME).is_file();
+    let any_native = has_bin_digest || has_bin_file || has_record_digest;
+    let is_native_bin = has_bin_digest && has_bin_file && has_record_digest;
+    if any_native && !is_native_bin {
         return Err(ModuleError::Digest {
             key,
-            held: if has_bin_digest { "present" } else { "missing" }.into(),
-            found: if has_bin_file { "present" } else { "missing" }.into(),
+            held: if has_record_digest { "record-present" } else { "record-missing" }.into(),
+            found: if has_bin_digest && has_bin_file { "bin-present" } else { "bin-missing" }.into(),
         });
     }
-    let is_native_bin = has_bin_digest && has_bin_file;
     if !is_native_bin && !dir.join("wasm-sha256").exists() {
         return Err(ModuleError::Missing { name: name.to_owned(), version: version.to_owned(), key });
     }
@@ -1356,14 +1445,18 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
         read_file_bounded_into(&path, MAX_MODULE_META_BYTES, &mut raw)?;
         Ok(String::from_utf8_lossy(raw.as_slice()).into_owned())
     };
-    let held = if is_native_bin {
+    let (held, macros_text, decls) = if is_native_bin {
+        // Parse `macros` and `decls` from the exact authenticated bytes that matched
+        // `record-sha256` and `key == sha256(identity)` (zero TOCTOU).
         let verified = verify_native_bin_in_dir(&dir, key.as_str(), alloc)?;
-        verified.as_str().into()
+        let macros_str = String::from_utf8_lossy(verified.macros.as_slice()).into_owned();
+        let decls_str = String::from_utf8_lossy(verified.decls.as_slice()).trim().to_owned();
+        (verified.bin_sha256.as_str().into(), macros_str, decls_str)
     } else {
-        text("wasm-sha256")?.trim().to_owned()
+        (text("wasm-sha256")?.trim().to_owned(), text("macros")?, text("decls")?.trim().to_owned())
     };
     let mut macros = Vec::new();
-    for line in text("macros")?.lines() {
+    for line in macros_text.lines() {
         let bad = || ModuleError::Macros { key: key.clone(), line: line.to_owned() };
         let mut parts = line.split(' ');
         let index = parts.next().and_then(|it| it.parse().ok()).ok_or_else(bad)?;
@@ -1377,15 +1470,6 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
         let helpers = parts.next().unwrap_or("").split(',').filter(|it| !it.is_empty()).map(str::to_owned).collect();
         macros.push(Exported { index, kind, name: macro_name, helpers });
     }
-    let decls = if is_native_bin {
-        if dir.join("decls").is_file() {
-            text("decls")?.trim().to_owned()
-        } else {
-            Default::default()
-        }
-    } else {
-        text("decls")?.trim().to_owned()
-    };
     Ok(ModuleRecord {
         key,
         name: name.to_owned(),
@@ -1514,21 +1598,43 @@ fn verify_published_dir_with_limit(
     max_bin_bytes: u64,
     shared: blaze_own::SharedAlloc<'static>,
 ) -> Result<(), ModuleError> {
-    let mut buf = blaze_own::Vec::new_in(shared);
-    for (required, want) in [
-        ("identity", expected.identity),
-        ("macros", expected.macros),
-        ("decls", expected.decls_line),
-    ] {
-        let path = final_dir.join(required);
-        fs_ops.read_file(&path, MAX_MODULE_META_BYTES, &mut buf)?;
-        if check_conflict && buf.as_slice() != want {
-            return Err(ModuleError::Conflict {
-                key: blaze_own::String::from_str_in(key, shared),
-                file: required,
-            });
-        }
+    let mut identity_buf = blaze_own::Vec::new_in(shared);
+    fs_ops.read_file(&final_dir.join("identity"), MAX_MODULE_META_BYTES, &mut identity_buf)?;
+    let id_digest_buf = digest_to_hex_buf(&blaze_sha256::digest(identity_buf.as_slice()));
+    let id_digest_str = core::str::from_utf8(&id_digest_buf).unwrap_or("");
+    if check_conflict && identity_buf.as_slice() != expected.identity {
+        return Err(ModuleError::Conflict {
+            key: blaze_own::String::from_str_in(key, shared),
+            file: "identity",
+        });
     }
+    if !is_valid_sha256_hex(key) || id_digest_str != key {
+        return Err(ModuleError::Digest {
+            key: key.into(),
+            held: key.into(),
+            found: id_digest_str.into(),
+        });
+    }
+
+    let mut macros_buf = blaze_own::Vec::new_in(shared);
+    fs_ops.read_file(&final_dir.join("macros"), MAX_MODULE_META_BYTES, &mut macros_buf)?;
+    if check_conflict && macros_buf.as_slice() != expected.macros {
+        return Err(ModuleError::Conflict {
+            key: blaze_own::String::from_str_in(key, shared),
+            file: "macros",
+        });
+    }
+
+    let mut decls_buf = blaze_own::Vec::new_in(shared);
+    fs_ops.read_file(&final_dir.join("decls"), MAX_MODULE_META_BYTES, &mut decls_buf)?;
+    if check_conflict && decls_buf.as_slice() != expected.decls_line {
+        return Err(ModuleError::Conflict {
+            key: blaze_own::String::from_str_in(key, shared),
+            file: "decls",
+        });
+    }
+
+    let mut buf = blaze_own::Vec::new_in(shared);
     let digest_path = final_dir.join(BIN_SHA256_FILENAME);
     fs_ops.read_file(&digest_path, MAX_MODULE_META_BYTES, &mut buf)?;
     let held_str = core::str::from_utf8(buf.as_slice()).unwrap_or("").trim();
@@ -1575,12 +1681,38 @@ fn verify_published_dir_with_limit(
             });
         }
     }
+
+    let rec_path = final_dir.join(RECORD_SHA256_FILENAME);
+    fs_ops.read_file(&rec_path, MAX_MODULE_META_BYTES, &mut buf)?;
+    let held_rec_str = core::str::from_utf8(buf.as_slice()).unwrap_or("").trim();
+    let computed_rec_buf = compute_native_record_sha256(
+        key,
+        identity_buf.as_slice(),
+        macros_buf.as_slice(),
+        decls_buf.as_slice(),
+        held.as_str(),
+    );
+    let computed_rec_str = core::str::from_utf8(&computed_rec_buf).unwrap_or("");
+    if !is_valid_sha256_hex(held_rec_str) || computed_rec_str != held_rec_str {
+        return Err(ModuleError::Digest {
+            key: key.into(),
+            held: held_rec_str.into(),
+            found: computed_rec_str.into(),
+        });
+    }
+    if check_conflict && buf.as_slice() != expected.record_digest_line {
+        return Err(ModuleError::Conflict {
+            key: blaze_own::String::from_str_in(key, shared),
+            file: RECORD_SHA256_FILENAME,
+        });
+    }
     Ok(())
 }
 
 struct PublishPayload<'a> {
     identity: &'a [u8],
     digest_line: &'a [u8],
+    record_digest_line: &'a [u8],
     macros: &'a [u8],
     decls_line: &'a [u8],
     bin_bytes: &'a [u8],
@@ -1660,6 +1792,7 @@ fn publish_native_bin_dir(
         let defer_digest = false;
         if !defer_digest {
             put(BIN_SHA256_FILENAME, payload.digest_line, false)?;
+            put(RECORD_SHA256_FILENAME, payload.record_digest_line, false)?;
         }
         #[cfg(test)]
         let skip_stage_sync = plant == PublishPlant::SkipStageDirSync;
@@ -1687,6 +1820,10 @@ fn publish_native_bin_dir(
                 fs_ops
                     .write_and_sync_file(&path, payload.digest_line, false)
                     .map_err(|error| ModuleError::Io { path, error })?;
+                let rec_path = final_dir.join(RECORD_SHA256_FILENAME);
+                fs_ops
+                    .write_and_sync_file(&rec_path, payload.record_digest_line, false)
+                    .map_err(|error| ModuleError::Io { path: rec_path, error })?;
             }
             fs_ops.sync_dir(modules_dir).map_err(|error| ModuleError::Io {
                 path: modules_dir.to_path_buf(),
@@ -1787,9 +1924,21 @@ pub fn write_native_bin_module(
     let mut decls_line = blaze_own::String::new_in(shared);
     let _ = core::fmt::Write::write_fmt(&mut decls_line, format_args!("{decls}\n"));
 
+    let record_sha_buf = compute_native_record_sha256(
+        key.as_str(),
+        identity_text.as_str().as_bytes(),
+        macros_text.as_str().as_bytes(),
+        decls_line.as_str().as_bytes(),
+        digest.as_str(),
+    );
+    let record_sha_str = core::str::from_utf8(&record_sha_buf).unwrap_or("");
+    let mut record_digest_line = blaze_own::String::new_in(shared);
+    let _ = core::fmt::Write::write_fmt(&mut record_digest_line, format_args!("{record_sha_str}\n"));
+
     let payload = PublishPayload {
         identity: identity_text.as_str().as_bytes(),
         digest_line: digest_line.as_str().as_bytes(),
+        record_digest_line: record_digest_line.as_str().as_bytes(),
         macros: macros_text.as_str().as_bytes(),
         decls_line: decls_line.as_str().as_bytes(),
         bin_bytes,
@@ -1800,6 +1949,7 @@ pub fn write_native_bin_module(
         ("macros", payload.macros),
         ("decls", payload.decls_line),
         (BIN_SHA256_FILENAME, payload.digest_line),
+        (RECORD_SHA256_FILENAME, payload.record_digest_line),
     ] {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MODULE_META_BYTES {
             return Err(ModuleError::TooLarge {
@@ -1970,24 +2120,73 @@ mod header_tests {
 
         let (found_key, found_digest) = find_module(&store, &id).expect("find_module");
         assert_eq!(found_key, expected_key.as_str());
-        assert_eq!(found_digest, sha256_hex(bin_bytes));
+        let expected_rec_sha = fs::read_to_string(rec.dir.join(RECORD_SHA256_FILENAME)).expect("record-sha256");
+        assert_eq!(found_digest, expected_rec_sha.trim());
 
         let reread = read_module(&store, &id).expect("read_module");
         assert_eq!(reread.native_bin.as_deref(), Some(bin_path.as_path()));
         assert_eq!(reread.macros, exports);
 
-        // Truncating or tampering with native.bin MUST fail find_module AND read_module with Digest!
+        // 1. Truncating or tampering with native.bin MUST fail find_module, read_module, verify_native_bin!
         fs::write(bin_path, b"\x7fELF-trunc").expect("truncate");
         assert!(matches!(find_module(&store, &id), Err(ModuleError::Digest { .. })));
         assert!(matches!(read_module(&store, &id), Err(ModuleError::Digest { .. })));
         assert!(matches!(rec.verify_native_bin(), Err(ModuleError::Digest { .. })));
 
-        // Restoring binary but writing malformed/non-UTF-8 bin-sha256 MUST fail find_module!
+        // 2. Restoring binary but writing malformed/non-UTF-8 bin-sha256 MUST fail!
+        let orig_bin_sha = fs::read(rec.dir.join(BIN_SHA256_FILENAME)).expect("orig bin-sha256");
         fs::write(bin_path, bin_bytes).expect("restore bin");
         fs::write(rec.dir.join(BIN_SHA256_FILENAME), b"\xff\xfe\x00bad").expect("bad digest");
         assert!(matches!(find_module(&store, &id), Err(ModuleError::Digest { .. })));
         fs::write(rec.dir.join(BIN_SHA256_FILENAME), b"not-64-hex\n").expect("short digest");
         assert!(matches!(find_module(&store, &id), Err(ModuleError::Digest { .. })));
+        fs::write(rec.dir.join(BIN_SHA256_FILENAME), &orig_bin_sha).expect("restore bin-sha256");
+
+        // 3. Swapping two macro indices in `macros` while keeping `native.bin` and `bin-sha256`
+        //    untouched MUST fail closed (find_module, read_module, verify_native_bin)!
+        let orig_macros = fs::read(rec.dir.join("macros")).expect("orig macros");
+        fs::write(
+            rec.dir.join("macros"),
+            b"1 bang expand_query\n0 derive FromRow sqlx\n2 attr test\n",
+        )
+        .expect("swap macros");
+        assert!(matches!(find_module(&store, &id), Err(ModuleError::Digest { .. })));
+        assert!(matches!(read_module(&store, &id), Err(ModuleError::Digest { .. })));
+        assert!(matches!(rec.verify_native_bin(), Err(ModuleError::Digest { .. })));
+        fs::write(rec.dir.join("macros"), &orig_macros).expect("restore macros");
+
+        // 4. Tampering `decls` MUST fail closed!
+        let orig_decls = fs::read(rec.dir.join("decls")).expect("orig decls");
+        fs::write(rec.dir.join("decls"), b"__tampered_decls__\n").expect("tamper decls");
+        assert!(matches!(find_module(&store, &id), Err(ModuleError::Digest { .. })));
+        assert!(matches!(read_module(&store, &id), Err(ModuleError::Digest { .. })));
+        assert!(matches!(rec.verify_native_bin(), Err(ModuleError::Digest { .. })));
+        fs::write(rec.dir.join("decls"), &orig_decls).expect("restore decls");
+
+        // 5. Tampering `identity` (even if `record-sha256` were recomputed to match!) MUST fail
+        //    closed because `sha256(identity)` no longer equals `key`!
+        let orig_identity = fs::read(rec.dir.join("identity")).expect("orig identity");
+        let forged_identity = b"forged-identity\n";
+        let orig_rec_sha = fs::read(rec.dir.join(RECORD_SHA256_FILENAME)).expect("orig rec sha");
+        let forged_rec_buf = compute_native_record_sha256(
+            rec.key.as_str(),
+            forged_identity,
+            &orig_macros,
+            &orig_decls,
+            rec.wasm_sha256.as_str(),
+        );
+        fs::write(rec.dir.join("identity"), forged_identity).expect("tamper identity");
+        fs::write(rec.dir.join(RECORD_SHA256_FILENAME), forged_rec_buf).expect("forged rec sha");
+        assert!(matches!(find_module(&store, &id), Err(ModuleError::Digest { .. })));
+        assert!(matches!(read_module(&store, &id), Err(ModuleError::Digest { .. })));
+        assert!(matches!(rec.verify_native_bin(), Err(ModuleError::Digest { .. })));
+        fs::write(rec.dir.join("identity"), &orig_identity).expect("restore identity");
+        fs::write(rec.dir.join(RECORD_SHA256_FILENAME), &orig_rec_sha).expect("restore rec sha");
+
+        // 6. Deleting or corrupting `record-sha256` MUST fail closed!
+        fs::remove_file(rec.dir.join(RECORD_SHA256_FILENAME)).expect("remove record-sha256");
+        assert!(matches!(find_module(&store, &id), Err(ModuleError::Digest { .. })));
+        assert!(matches!(read_module(&store, &id), Err(ModuleError::Digest { .. })));
 
         let _ = fs::remove_dir_all(&store);
     }
@@ -2029,16 +2228,18 @@ mod header_tests {
             Err(ModuleError::TooLarge { limit, .. }) if limit == small_cap
         ));
         assert!(matches!(
-            verify_native_bin_in_dir_with_limit(&rec.dir, rec.key.as_str(), small_cap, alloc),
+            verify_native_record_in_dir_with_limit(&rec.dir, rec.key.as_str(), small_cap, alloc),
             Err(ModuleError::TooLarge { limit, .. }) if limit == small_cap
         ));
         let digest_line = fs::read(rec.dir.join(BIN_SHA256_FILENAME)).expect("digest");
+        let record_digest_line = fs::read(rec.dir.join(RECORD_SHA256_FILENAME)).expect("record digest");
         let identity_bytes = fs::read(rec.dir.join("identity")).expect("identity");
         let macros_bytes = fs::read(rec.dir.join("macros")).expect("macros");
         let decls_bytes = fs::read(rec.dir.join("decls")).expect("decls");
         let payload = PublishPayload {
             identity: &identity_bytes,
             digest_line: &digest_line,
+            record_digest_line: &record_digest_line,
             macros: &macros_bytes,
             decls_line: &decls_bytes,
             bin_bytes,
@@ -2155,12 +2356,14 @@ mod header_tests {
         let id_path = rec.dir.join("identity");
         let id_bytes = fs::read(&id_path).expect("id bytes");
         let digest_line = fs::read(rec.dir.join(BIN_SHA256_FILENAME)).expect("digest");
+        let record_digest_line = fs::read(rec.dir.join(RECORD_SHA256_FILENAME)).expect("record digest");
         let macros_bytes = fs::read(rec.dir.join("macros")).expect("macros");
         let decls_bytes = fs::read(rec.dir.join("decls")).expect("decls");
         make_fifo(&id_path);
         let payload = PublishPayload {
             identity: &id_bytes,
             digest_line: &digest_line,
+            record_digest_line: &record_digest_line,
             macros: &macros_bytes,
             decls_line: &decls_bytes,
             bin_bytes,
@@ -2231,13 +2434,15 @@ mod header_tests {
         let r_la = write_native_bin_module(&store, &id, linux_arm64, b"elf-arm64", &exports, "").expect("la");
         let r_ma = write_native_bin_module(&store, &id, macos_arm64, b"macho-arm64", &exports, "").expect("ma");
         assert_ne!(r_la.dir, r_ma.dir);
+        let la_rec_sha = fs::read_to_string(r_la.dir.join(RECORD_SHA256_FILENAME)).expect("la rec sha");
+        let ma_rec_sha = fs::read_to_string(r_ma.dir.join(RECORD_SHA256_FILENAME)).expect("ma rec sha");
         assert_eq!(
             find_native_module(&store, &id, linux_arm64, alloc).expect("find la").1.as_str(),
-            sha256_hex(b"elf-arm64")
+            la_rec_sha.trim()
         );
         assert_eq!(
             find_native_module(&store, &id, macos_arm64, alloc).expect("find ma").1.as_str(),
-            sha256_hex(b"macho-arm64")
+            ma_rec_sha.trim()
         );
         assert!(matches!(find_native_module(&store, &id, linux_x64, alloc), Err(ModuleError::Missing { .. })));
         let _ = fs::remove_dir_all(&store);
@@ -2458,15 +2663,25 @@ mod header_tests {
         let modules_dir = proc_macro_dir.join("modules");
         let stage = modules_dir.join(".tmp-key-1-0");
         let stage_b = modules_dir.join(".tmp-key-2-0");
-        let final_dir = modules_dir.join("key-native-1");
+        let identity_bytes = b"id\n";
+        let key_hex = sha256_hex(identity_bytes);
+        let final_dir = modules_dir.join(&key_hex);
         let bin_bytes = b"\x7fELF-crash-dst-native-bin";
         let expected_digest = sha256_hex(bin_bytes);
         let digest_line = format!("{expected_digest}\n");
+        let macros_bytes = b"0 bang query\n";
+        let decls_bytes = b"__decls__\n";
+        let make_rec_line = |id_b: &[u8], m_b: &[u8], d_b: &[u8], bin_hex: &str| -> String {
+            let buf = compute_native_record_sha256(&key_hex, id_b, m_b, d_b, bin_hex);
+            format!("{}\n", core::str::from_utf8(&buf).expect("utf8"))
+        };
+        let rec_line = make_rec_line(identity_bytes, macros_bytes, decls_bytes, &expected_digest);
         let payload = PublishPayload {
-            identity: b"id\n",
+            identity: identity_bytes,
             digest_line: digest_line.as_bytes(),
-            macros: b"0 bang query\n",
-            decls_line: b"__decls__\n",
+            record_digest_line: rec_line.as_bytes(),
+            macros: macros_bytes,
+            decls_line: decls_bytes,
             bin_bytes,
         };
 
@@ -2485,7 +2700,14 @@ mod header_tests {
                 }
                 return Ok(());
             }
-            for req in ["identity", "macros", "decls", BIN_SHA256_FILENAME, NATIVE_BIN_FILENAME] {
+            for req in [
+                "identity",
+                "macros",
+                "decls",
+                BIN_SHA256_FILENAME,
+                RECORD_SHA256_FILENAME,
+                NATIVE_BIN_FILENAME,
+            ] {
                 if !disk.files.contains_key(&final_dir.join(req)) {
                     return Err(format!("durable final_dir missing `{req}` after crash"));
                 }
@@ -2501,6 +2723,20 @@ mod header_tests {
             if !is_valid_sha256_hex(held) || held != found {
                 return Err(format!("durable digest mismatch: held={held:?} found={found:?}"));
             }
+            let rec_held = core::str::from_utf8(&disk.files[&final_dir.join(RECORD_SHA256_FILENAME)].bytes)
+                .unwrap_or("")
+                .trim();
+            let rec_want_buf = compute_native_record_sha256(
+                &key_hex,
+                &disk.files[&final_dir.join("identity")].bytes,
+                &disk.files[&final_dir.join("macros")].bytes,
+                &disk.files[&final_dir.join("decls")].bytes,
+                held,
+            );
+            let rec_want = core::str::from_utf8(&rec_want_buf).unwrap_or("");
+            if !is_valid_sha256_hex(rec_held) || rec_held != rec_want {
+                return Err(format!("durable record-sha256 mismatch: held={rec_held:?} want={rec_want:?}"));
+            }
             Ok(())
         };
 
@@ -2509,7 +2745,7 @@ mod header_tests {
             // 1. Clean publish on a fresh store (only `/store` exists) must succeed and satisfy
             //    full ancestor + file reachability oracle with must_exist=true.
             let mut clean = SimCrashFs::new(&store_root, None, None, true);
-            publish_native_bin_dir(&mut clean, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant, shared)
+            publish_native_bin_dir(&mut clean, &modules_dir, &stage, &final_dir, &key_hex, &payload, plant, shared)
                 .map_err(|e| format!("clean publish failed: {e}"))?;
             check_durable_oracle(&clean.durable, true)?;
             let total_ops = clean.op_count;
@@ -2517,14 +2753,14 @@ mod header_tests {
             // 2. Inject I/O error at EVERY op index 0..total_ops.
             for fail_at in 0..total_ops {
                 let mut fs_sim = SimCrashFs::new(&store_root, Some(fail_at), None, true);
-                let _ = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant, shared);
+                let _ = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, &key_hex, &payload, plant, shared);
                 check_durable_oracle(&fs_sim.durable, false)?;
             }
 
             // 3. Inject power-loss crash at EVERY op index 0..=total_ops.
             for crash_at in 0..=total_ops {
                 let mut fs_sim = SimCrashFs::new(&store_root, None, Some(crash_at), true);
-                let res = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, "key-native-1", &payload, plant, shared);
+                let res = publish_native_bin_dir(&mut fs_sim, &modules_dir, &stage, &final_dir, &key_hex, &payload, plant, shared);
                 check_durable_oracle(&fs_sim.durable, res.is_ok())?;
             }
 
@@ -2540,11 +2776,12 @@ mod header_tests {
             race_fs.write_and_sync_file(&stage.join("decls"), payload.decls_line, false).expect("decls");
             race_fs.write_and_sync_file(&stage.join(NATIVE_BIN_FILENAME), payload.bin_bytes, true).expect("bin");
             race_fs.write_and_sync_file(&stage.join(BIN_SHA256_FILENAME), payload.digest_line, false).expect("sha");
+            race_fs.write_and_sync_file(&stage.join(RECORD_SHA256_FILENAME), payload.record_digest_line, false).expect("rec sha");
             race_fs.sync_dir(&stage).expect("sync stage A");
             race_fs.rename(&stage, &final_dir).expect("writer A rename");
             // Writer A paused BEFORE `sync_dir(modules_dir)` -> `durable` does NOT have `final_dir` yet!
             assert!(!race_fs.durable.dirs.contains(&final_dir));
-            publish_native_bin_dir(&mut race_fs, &modules_dir, &stage_b, &final_dir, "key-native-1", &payload, plant, shared)
+            publish_native_bin_dir(&mut race_fs, &modules_dir, &stage_b, &final_dir, &key_hex, &payload, plant, shared)
                 .map_err(|e| format!("writer B race-loser failed: {e}"))?;
             // Immediate crash after Writer B returned Ok -> `final_dir` MUST be durable!
             check_durable_oracle(&race_fs.durable, true)?;
@@ -2554,25 +2791,43 @@ mod header_tests {
             //    `native.bin` + `bin-sha256`. Writer B MUST fail with `ModuleError::Conflict`
             //    naming the conflicting file instead of silently adopting the winner!
             let alt_bin = b"\x7fELF-different-native-bin";
-            let alt_digest = format!("{}\n", sha256_hex(alt_bin));
+            let alt_bin_hex = sha256_hex(alt_bin);
+            let alt_digest = format!("{alt_bin_hex}\n");
+            let alt_id_rec = make_rec_line(b"id-conflict\n", macros_bytes, decls_bytes, &expected_digest);
+            let alt_macros_rec = make_rec_line(identity_bytes, b"0 bang different_macro\n", decls_bytes, &expected_digest);
+            let alt_decls_rec = make_rec_line(identity_bytes, macros_bytes, b"__other_decls__\n", &expected_digest);
+            let alt_bin_rec = make_rec_line(identity_bytes, macros_bytes, decls_bytes, &alt_bin_hex);
             let conflict_cases: [(&'static str, PublishPayload<'_>); 4] = [
                 (
                     "identity",
-                    PublishPayload { identity: b"id-conflict\n", ..payload },
+                    PublishPayload {
+                        identity: b"id-conflict\n",
+                        record_digest_line: alt_id_rec.as_bytes(),
+                        ..payload
+                    },
                 ),
                 (
                     "macros",
-                    PublishPayload { macros: b"0 bang different_macro\n", ..payload },
+                    PublishPayload {
+                        macros: b"0 bang different_macro\n",
+                        record_digest_line: alt_macros_rec.as_bytes(),
+                        ..payload
+                    },
                 ),
                 (
                     "decls",
-                    PublishPayload { decls_line: b"__other_decls__\n", ..payload },
+                    PublishPayload {
+                        decls_line: b"__other_decls__\n",
+                        record_digest_line: alt_decls_rec.as_bytes(),
+                        ..payload
+                    },
                 ),
                 (
                     BIN_SHA256_FILENAME,
                     PublishPayload {
                         bin_bytes: alt_bin,
                         digest_line: alt_digest.as_bytes(),
+                        record_digest_line: alt_bin_rec.as_bytes(),
                         ..payload
                     },
                 ),
@@ -2584,7 +2839,7 @@ mod header_tests {
                     &modules_dir,
                     &stage,
                     &final_dir,
-                    "key-native-1",
+                    &key_hex,
                     &winner_payload,
                     PublishPlant::None,
                     shared,
@@ -2595,7 +2850,7 @@ mod header_tests {
                     &modules_dir,
                     &stage_b,
                     &final_dir,
-                    "key-native-1",
+                    &key_hex,
                     &payload,
                     plant,
                     shared,
